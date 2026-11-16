@@ -123,6 +123,9 @@ pub(super) struct HelperSignature {
     pub(super) source_name: Option<HelperName>,
     pub(super) params: Vec<(String, SourceType)>,
     pub(super) result: SourceType,
+    /// Named non-parameter locals keyed by their text IDs in the linked IR.
+    /// These IDs can change when BX imports the function into a package.
+    pub(super) node_bindings: BTreeMap<usize, (String, SourceType)>,
 }
 
 /// Resolve a name within the collected leaf declarations, rejecting unknowns.

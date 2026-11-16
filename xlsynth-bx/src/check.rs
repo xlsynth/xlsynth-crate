@@ -2289,7 +2289,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None, |_| {}, None)
+    check_sources_with_tests(root, imports, options, None, |batch| batch.plain_ir(), None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2357,38 +2357,45 @@ pub(crate) fn check_sources_for_editor(
                 .map(|(name, info)| (name.clone(), info.path.clone()))
         })
         .collect();
-    check_sources_impl(root, imports, options, None, Some(body_spans), |_| {}, None).map_err(
-        |error| {
-            let subject = error
-                .owner
-                .as_deref()
-                .and_then(crate::bx_import::library_item)
-                .map(|(subject, _)| subject);
-            let file = subject
-                .and_then(|name| paths.get(name))
-                .map_or(root_path, |p| p.as_path());
-            crate::EditorDiagnostic {
-                file: file.to_owned(),
-                span: error.span,
-                message: crate::bx_import::diagnostic_in_module(error.message, subject),
-                severity: crate::EditorSeverity::Error,
-            }
-        },
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        None,
+        Some(body_spans),
+        |batch| batch.plain_ir(),
+        None,
     )
+    .map_err(|error| {
+        let subject = error
+            .owner
+            .as_deref()
+            .and_then(crate::bx_import::library_item)
+            .map(|(subject, _)| subject);
+        let file = subject
+            .and_then(|name| paths.get(name))
+            .map_or(root_path, |p| p.as_path());
+        crate::EditorDiagnostic {
+            file: file.to_owned(),
+            span: error.span,
+            message: crate::bx_import::diagnostic_in_module(error.message, subject),
+            severity: crate::EditorSeverity::Error,
+        }
+    })
 }
 
 /// Elaborate test-only harnesses before draining the shared specialization
 /// queues.
 ///
-/// The import callback receives one checked DSLX module per retained batch, in
-/// the order stored on the checked module. Supplying `captured_sources` also
-/// retains written struct annotations, even for imports used only as types.
+/// Each retained DSLX import batch goes through `convert` once. Its returned
+/// IR supplies the function bodies used by lowering, so callers that need loop
+/// bindings must collect them during that conversion.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
-    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    convert: impl FnMut(crate::dslx_import::ImportConversion) -> Result<String, String>,
     captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, String> {
     check_sources_impl(
@@ -2397,7 +2404,7 @@ pub(crate) fn check_sources_with_tests(
         options,
         tests,
         None,
-        on_import,
+        convert,
         captured_sources,
     )
     .map_err(|error| match error.import_context {
@@ -2412,7 +2419,7 @@ fn check_sources_impl(
     options: &ImportOptions<'_>,
     mut tests: Option<&mut crate::test_runner::TestSuite>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
-    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    convert: impl FnMut(crate::dslx_import::ImportConversion) -> Result<String, String>,
     captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, CheckFailure> {
     let linked = imports.libraries.as_ref();
@@ -2996,7 +3003,7 @@ fn check_sources_impl(
     if let Some(sources) = captured_sources {
         *sources = resolver.take_sources();
     }
-    checked.imports = resolver.finish_with_calls(used.as_ref(), on_import)?;
+    checked.imports = resolver.finish_with_calls(used.as_ref(), convert)?;
     Ok(checked)
 }
 
