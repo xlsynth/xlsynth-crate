@@ -182,7 +182,14 @@ fn unknown_declaration(kind: &str, name: &str) -> String {
 }
 
 /// Choose the physical output ports from the source result's outermost type.
-pub(crate) fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
+///
+/// A named struct contributes its fields in declaration order. A tuple
+/// contributes `out_0`, `out_1`, and so on, with no ports for the empty tuple.
+/// Every other type contributes one `out` port. Nested aggregates stay intact.
+/// Use the declarations from the module that owns the result type. An unknown
+/// struct name returns an error, and sorting the fields would change the port
+/// positions even when their types are identical.
+pub fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
     match result {
         Type::Named(name) => structs
             .iter()
@@ -1043,7 +1050,11 @@ fn lookup_use(
 }
 
 /// Copy a source type into the checked module, resolving qualified names as
-/// we go. Bound the walk before cloning any recursive types from AST callers.
+/// we go.
+///
+/// Bound the walk before cloning recursive types from AST callers. When
+/// capture is enabled, save imported struct annotations under their written
+/// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
     is_local: &dyn Fn(&str) -> bool,
@@ -1117,9 +1128,21 @@ fn resolve_type<'m>(
                         &member,
                         StructLiteralArgs::Integers(args),
                     )?;
-                    types.resolver.resolve_applied(&subject, &member, &values)
+                    let resolved = types.resolver.resolve_applied(&subject, &member, &values)?;
+                    types.resolver.record_written_type(
+                        ty,
+                        &subject,
+                        &member,
+                        Some(&values),
+                        &resolved,
+                    )?;
+                    Ok(resolved)
                 } else {
-                    types.resolver.resolve_named(&subject, &member)
+                    let resolved = types.resolver.resolve_named(&subject, &member)?;
+                    types
+                        .resolver
+                        .record_written_type(ty, &subject, &member, None, &resolved)?;
+                    Ok(resolved)
                 }
             } else if let Some((qualifier, _)) = name.split_once("::") {
                 Err(format!("unknown use binding '{qualifier}' in '{name}'"))
@@ -2276,7 +2299,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None)
+    check_sources_with_tests(root, imports, options, None, |_| {}, None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2344,37 +2367,52 @@ pub(crate) fn check_sources_for_editor(
                 .map(|(name, info)| (name.clone(), info.path.clone()))
         })
         .collect();
-    check_sources_impl(root, imports, options, None, Some(body_spans)).map_err(|error| {
-        let subject = error
-            .owner
-            .as_deref()
-            .and_then(crate::bx_import::library_item)
-            .map(|(subject, _)| subject);
-        let file = subject
-            .and_then(|name| paths.get(name))
-            .map_or(root_path, |p| p.as_path());
-        crate::EditorDiagnostic {
-            file: file.to_owned(),
-            span: error.span,
-            message: crate::bx_import::diagnostic_in_module(error.message, subject),
-            severity: crate::EditorSeverity::Error,
-        }
-    })
+    check_sources_impl(root, imports, options, None, Some(body_spans), |_| {}, None).map_err(
+        |error| {
+            let subject = error
+                .owner
+                .as_deref()
+                .and_then(crate::bx_import::library_item)
+                .map(|(subject, _)| subject);
+            let file = subject
+                .and_then(|name| paths.get(name))
+                .map_or(root_path, |p| p.as_path());
+            crate::EditorDiagnostic {
+                file: file.to_owned(),
+                span: error.span,
+                message: crate::bx_import::diagnostic_in_module(error.message, subject),
+                severity: crate::EditorSeverity::Error,
+            }
+        },
+    )
 }
 
 /// Elaborate test-only harnesses before draining the shared specialization
 /// queues.
+///
+/// The import callback receives one checked DSLX module per retained batch, in
+/// the order stored on the checked module. Supplying `captured_sources` also
+/// retains written struct annotations, even for imports used only as types.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
+    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, String> {
-    check_sources_impl(root, imports, options, tests, None).map_err(|error| {
-        match error.import_context {
-            Some(context) => format!("{context}: {}", error.message),
-            None => error.message,
-        }
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        tests,
+        None,
+        on_import,
+        captured_sources,
+    )
+    .map_err(|error| match error.import_context {
+        Some(context) => format!("{context}: {}", error.message),
+        None => error.message,
     })
 }
 
@@ -2384,6 +2422,8 @@ fn check_sources_impl(
     options: &ImportOptions<'_>,
     mut tests: Option<&mut crate::test_runner::TestSuite>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
+    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, CheckFailure> {
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
@@ -2441,6 +2481,7 @@ fn check_sources_impl(
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
+    resolver.capture_written_types(captured_sources.is_some());
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -2950,7 +2991,7 @@ fn check_sources_impl(
             .collect();
         checked.resolve_pure_test_dependencies(harnesses);
     }
-    checked.imports = if linked.is_some()
+    let used = if linked.is_some()
         || declarations.constexpr_instantiated_callee.get()
         || resolver.call_count() != 0
     {
@@ -2958,10 +2999,14 @@ fn check_sources_impl(
         if linked.is_some() {
             checked.restore_extern_names();
         }
-        resolver.finish_with_calls(Some(&calls))?
+        Some(calls)
     } else {
-        resolver.finish()?
+        None
     };
+    if let Some(sources) = captured_sources {
+        *sources = resolver.take_sources();
+    }
+    checked.imports = resolver.finish_with_calls(used.as_ref(), on_import)?;
     Ok(checked)
 }
 
