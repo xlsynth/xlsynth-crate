@@ -3807,6 +3807,8 @@ and a single-bitvector adapter `evalPacked`. Export runs entirely in Rust.
 - `--top <FUNCTION>` overrides the package top. A package without a top
   uses its sole function or requires an explicit selection.
 - `--module <NAME>` sets the dotted Lean module name (default `Generated.Function`).
+- `--proof-only` emits noncomputable definitions. Use this for kernel-checked
+  proofs that do not require executable code. The default emits executable definitions.
 
 For a new project, compile the shared library once. From the repository root,
 use the Lean version pinned in `xlsynth-lean/lean/lean-toolchain` for both

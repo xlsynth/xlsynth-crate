@@ -76,6 +76,24 @@ pub fn export_ir_function(
     top: Option<&str>,
     module_name: &LeanModuleName,
 ) -> Result<LeanFunction, LeanError> {
+    export_with_mode(package, top, module_name, false)
+}
+
+/// Exports the same definitions without generating executable Lean code.
+pub fn export_ir_function_for_proofs(
+    package: &Package,
+    top: Option<&str>,
+    module_name: &LeanModuleName,
+) -> Result<LeanFunction, LeanError> {
+    export_with_mode(package, top, module_name, true)
+}
+
+fn export_with_mode(
+    package: &Package,
+    top: Option<&str>,
+    module_name: &LeanModuleName,
+    proof_only: bool,
+) -> Result<LeanFunction, LeanError> {
     let entry = match top {
         Some(name) => package.get_named_or_top_or_sole_fn(name),
         None => package.get_top_or_sole_fn(),
@@ -86,7 +104,9 @@ pub fn export_ir_function(
     let mut source =
         format!("{MODULE_HEADER}namespace {ns}\nset_option linter.unusedVariables false\n\n");
     write_elaboration_limits(&mut source, functions.iter().map(|f| &f.graph));
+    let qualifier = if proof_only { "noncomputable " } else { "" };
     for f in &functions {
+        source.push_str(qualifier);
         emit_function(&mut source, f, &|name| Ok(function_name(name)))?;
     }
     let signature = entry.get_type();
@@ -103,8 +123,13 @@ pub fn export_ir_function(
             .ok_or_else(|| LeanError::InvalidIr("combined input width overflow".into()))?;
     }
     let result_width = width(&signature.return_type)?;
-    writeln!(source, "abbrev eval := {}\n", function_name(&entry.name)).unwrap();
-    writeln!(source, "def evalPacked (inputs : BitVec {input_width}) : BitVec {result_width} :=\n  BitVec.ofNat _ (_root_.XlsynthLean.IR.Packed.pack ({call}))\n\nend {ns}").unwrap();
+    writeln!(
+        source,
+        "{qualifier}abbrev eval := {}\n",
+        function_name(&entry.name)
+    )
+    .unwrap();
+    writeln!(source, "{qualifier}def evalPacked (inputs : BitVec {input_width}) : BitVec {result_width} :=\n  BitVec.ofNat _ (_root_.XlsynthLean.IR.Packed.pack ({call}))\n\nend {ns}").unwrap();
     Ok(LeanFunction {
         module_name: module_name.clone(),
         signature,

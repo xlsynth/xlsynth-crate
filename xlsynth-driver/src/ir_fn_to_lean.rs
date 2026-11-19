@@ -2,8 +2,11 @@
 
 use std::path::{Path, PathBuf};
 
-use clap::{Arg, ArgMatches, Command, value_parser};
-use xlsynth_lean::{LeanModuleName, export_ir_function, prepare_ir_function_equivalence_target};
+use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use xlsynth_lean::{
+    LeanModuleName, export_ir_function, export_ir_function_for_proofs,
+    prepare_ir_function_equivalence_target,
+};
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_parser::Parser;
 
@@ -30,6 +33,12 @@ pub fn command() -> Command {
                 .help("Dotted Lean module name"),
         )
         .arg(
+            Arg::new("proof-only")
+                .long("proof-only")
+                .action(ArgAction::SetTrue)
+                .help("Emit noncomputable definitions for kernel-checked proofs"),
+        )
+        .arg(
             Arg::new("output-dir")
                 .long("output-dir")
                 .value_name("DIR")
@@ -44,7 +53,12 @@ pub fn handle(matches: &ArgMatches) -> Result<(), String> {
     let package = parse_package(path)?;
     let module = LeanModuleName::new(matches.get_one::<String>("module").expect("module default"))
         .map_err(|e| e.to_string())?;
-    let function = export_ir_function(
+    let export = if matches.get_flag("proof-only") {
+        export_ir_function_for_proofs
+    } else {
+        export_ir_function
+    };
+    let function = export(
         &package,
         matches.get_one::<String>("top").map(String::as_str),
         &module,
