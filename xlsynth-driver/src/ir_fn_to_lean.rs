@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use xlsynth_lean::{
-    LeanModuleName, export_ir_function, export_ir_function_for_proofs,
-    prepare_ir_function_equivalence_target,
+    LeanFunctionExportOptions, LeanModuleName, prepare_ir_function_equivalence_target,
+    write_ir_function_modules,
 };
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_parser::Parser;
@@ -33,6 +34,13 @@ pub fn command() -> Command {
                 .help("Dotted Lean module name"),
         )
         .arg(
+            Arg::new("partition-size")
+                .long("partition-size")
+                .value_name("NODES")
+                .value_parser(value_parser!(NonZeroUsize))
+                .help("Elaborate long functions as independently compilable typed fragments"),
+        )
+        .arg(
             Arg::new("proof-only")
                 .long("proof-only")
                 .action(ArgAction::SetTrue)
@@ -53,25 +61,19 @@ pub fn handle(matches: &ArgMatches) -> Result<(), String> {
     let package = parse_package(path)?;
     let module = LeanModuleName::new(matches.get_one::<String>("module").expect("module default"))
         .map_err(|e| e.to_string())?;
-    let export = if matches.get_flag("proof-only") {
-        export_ir_function_for_proofs
-    } else {
-        export_ir_function
-    };
-    let function = export(
+    write_ir_function_modules(
         &package,
         matches.get_one::<String>("top").map(String::as_str),
         &module,
+        matches
+            .get_one::<PathBuf>("output-dir")
+            .expect("required directory"),
+        LeanFunctionExportOptions {
+            partition_size: matches.get_one::<NonZeroUsize>("partition-size").copied(),
+            proof_only: matches.get_flag("proof-only"),
+        },
     )
-    .map_err(|e| e.to_string())?;
-    function
-        .write_to(
-            matches
-                .get_one::<PathBuf>("output-dir")
-                .expect("required directory"),
-        )
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    .map_err(|e| e.to_string())
 }
 
 /// Prepares a typed, pointwise equivalence proposition for two pure IR

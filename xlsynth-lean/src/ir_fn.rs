@@ -23,6 +23,8 @@ use crate::local_expr::{
 use crate::support::write_file;
 use crate::{LeanError, LeanModuleName};
 
+pub mod partition;
+
 const MODULE_HEADER: &str = "-- SPDX-License-Identifier: Apache-2.0\nimport XlsynthLean.IR\n\n";
 
 /// An executable word-level Lean module and the XLS signature of its public
@@ -94,22 +96,55 @@ fn export_with_mode(
     module_name: &LeanModuleName,
     proof_only: bool,
 ) -> Result<LeanFunction, LeanError> {
+    let (functions, entry) = prepare_entry(package, top)?;
+    single_module(&functions, entry, module_name, proof_only)
+}
+
+/// Select the top and prepare each reachable function in dependency order.
+fn prepare_entry<'a>(
+    package: &'a Package,
+    top: Option<&str>,
+) -> Result<(Vec<IrFn>, &'a IrFn), LeanError> {
     let entry = match top {
         Some(name) => package.get_named_or_top_or_sole_fn(name),
         None => package.get_top_or_sole_fn(),
     }
     .map_err(LeanError::InvalidIr)?;
     let functions = prepare_function_defs(package, &[&entry.name])?;
+    Ok((functions, entry))
+}
+
+fn qualifier(proof_only: bool) -> &'static str {
+    if proof_only { "noncomputable " } else { "" }
+}
+
+fn single_module(
+    functions: &[IrFn],
+    entry: &IrFn,
+    module_name: &LeanModuleName,
+    proof_only: bool,
+) -> Result<LeanFunction, LeanError> {
     let ns = module_name.lean_identifier();
     let mut source =
         format!("{MODULE_HEADER}namespace {ns}\nset_option linter.unusedVariables false\n\n");
     write_elaboration_limits(&mut source, functions.iter().map(|f| &f.graph));
-    let qualifier = if proof_only { "noncomputable " } else { "" };
-    for f in &functions {
-        source.push_str(qualifier);
+    for f in functions {
+        source.push_str(qualifier(proof_only));
         emit_function(&mut source, f, &|name| Ok(function_name(name)))?;
     }
+    emit_entry(&mut source, entry, proof_only)?;
+    writeln!(source, "\nend {ns}").unwrap();
+    Ok(LeanFunction {
+        module_name: module_name.clone(),
+        signature: entry.get_type(),
+        source,
+    })
+}
+
+/// Emit the typed and packed aliases for the selected top.
+fn emit_entry(source: &mut String, entry: &IrFn, proof_only: bool) -> Result<(), LeanError> {
     let signature = entry.get_type();
+    let qualifier = qualifier(proof_only);
     let mut input_width = 0usize;
     let mut call = "eval".to_owned();
     for ty in &signature.param_types {
@@ -129,12 +164,8 @@ fn export_with_mode(
         function_name(&entry.name)
     )
     .unwrap();
-    writeln!(source, "{qualifier}def evalPacked (inputs : BitVec {input_width}) : BitVec {result_width} :=\n  BitVec.ofNat _ (_root_.XlsynthLean.IR.Packed.pack ({call}))\n\nend {ns}").unwrap();
-    Ok(LeanFunction {
-        module_name: module_name.clone(),
-        signature,
-        source,
-    })
+    writeln!(source, "{qualifier}def evalPacked (inputs : BitVec {input_width}) : BitVec {result_width} :=\n  BitVec.ofNat _ (_root_.XlsynthLean.IR.Packed.pack ({call}))").unwrap();
+    Ok(())
 }
 
 /// Checks and normalizes reachable helpers in Lean declaration order. The
@@ -259,39 +290,51 @@ pub(crate) fn emit_function(
     let name = |r: NodeRef| LeanOperand::Atom(format!("n{}", f.get_node(r).text_id));
     writeln!(out, "def {function}{signature} : {result_type} :=").unwrap();
     for (index, n) in f.nodes.iter().enumerate() {
-        let e = match &n.payload {
-            P::Nil | P::Param => continue,
-            P::Map { array, to_apply } => {
-                format!(
-                    "Vector.map {} {}",
-                    callee_name(to_apply)?,
-                    name(*array).into_argument()
-                )
-            }
-            P::Invoke { to_apply, operands } => {
-                invoke_expr(callee_name(to_apply)?, operands.iter().copied().map(name))
-            }
-            _ => renderer
-                .local_rhs(f, NodeRef { index }, |r| {
-                    Ok::<_, std::convert::Infallible>(name(r))
-                })
-                .map_err(|error| match error {
-                    RenderError::Unsupported => LeanError::UnsupportedIr {
-                        function: f.name.clone(),
-                        op: n.payload.get_operator().to_owned(),
-                        id: n.text_id,
-                        reason: "no word-level translation",
-                    },
-                    RenderError::Invalid(reason) => LeanError::InvalidIr(reason),
-                    RenderError::Operand(never) => match never {},
-                })?,
-        };
+        if matches!(n.payload, P::Nil | P::Param) {
+            continue;
+        }
+        let e = node_rhs(f, NodeRef { index }, callee_name)?;
         let ty = renderer.lean_type(&n.ty);
         writeln!(out, "  let n{} : {ty} := {e}", n.text_id).unwrap();
     }
     let result = f.ret_node_ref.expect("verified return");
     writeln!(out, "  {}\n", name(result).into_argument()).unwrap();
     Ok(())
+}
+
+/// Render the same right-hand side for a local let and a partition fragment.
+fn node_rhs(
+    f: &IrFn,
+    r: NodeRef,
+    callee_name: &dyn Fn(&str) -> Result<String, LeanError>,
+) -> Result<String, LeanError> {
+    let renderer = LocalRenderer::Function;
+    let n = f.get_node(r);
+    let name = |r: NodeRef| LeanOperand::Atom(format!("n{}", f.get_node(r).text_id));
+    Ok(match &n.payload {
+        P::Map { array, to_apply } => {
+            format!(
+                "Vector.map {} {}",
+                callee_name(to_apply)?,
+                name(*array).into_argument()
+            )
+        }
+        P::Invoke { to_apply, operands } => {
+            invoke_expr(callee_name(to_apply)?, operands.iter().copied().map(name))
+        }
+        _ => renderer
+            .local_rhs(f, r, |r| Ok::<_, std::convert::Infallible>(name(r)))
+            .map_err(|error| match error {
+                RenderError::Unsupported => LeanError::UnsupportedIr {
+                    function: f.name.clone(),
+                    op: n.payload.get_operator().to_owned(),
+                    id: n.text_id,
+                    reason: "no word-level translation",
+                },
+                RenderError::Invalid(reason) => LeanError::InvalidIr(reason),
+                RenderError::Operand(never) => match never {},
+            })?,
+    })
 }
 
 #[cfg(test)]
