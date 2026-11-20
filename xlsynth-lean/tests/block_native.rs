@@ -153,6 +153,84 @@ example (x : Input) : XLS.ops.Second := x.b.item
     Ok(())
 }
 
+#[test]
+#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn linked_specializations_distinguish_same_named_enums() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("ops.x"),
+        r#"
+#![feature(generics)]
+pub fn classify<T: type>(x: T) -> bool { x == T::A }
+pub fn forward<T: type>(x: T) -> bool { classify(x.0[u32:0]) }
+"#,
+    )?;
+    for (module, members) in [("first", "A = 0, B = 1"), ("second", "A = 1, B = 0")] {
+        fs::write(
+            dir.path().join(format!("{module}.x")),
+            format!(
+                r#"
+import ops;
+pub enum Mode : u2 {{ {members} }}
+pub fn sample(a: bool) -> bool {{
+    let mode = if a {{ Mode::A }} else {{ Mode::B }};
+    ops::forward(([mode], a))
+}}
+"#
+            ),
+        )?;
+    }
+    fs::write(
+        dir.path().join("again.x"),
+        r#"
+#![feature(generics)]
+import first;
+import ops;
+enum Empty : u2 {}
+fn recheck<Unused: type, T: type>(x: T) -> bool { ops::classify<first::Mode>(x) }
+pub fn sample(a: bool) -> bool {
+    let mode = if a { first::Mode::A } else { first::Mode::B };
+    recheck<Empty>(mode)
+}
+"#,
+    )?;
+    let mut bundle = compile_bx(
+        "design",
+        r#"
+use first;
+use second;
+use again;
+block pair(clk, a: bool) -> (bool, bool) { (first::sample(again::sample(a)), second::sample(a)) }
+"#,
+        xlsynth_bx::empty_package("example"),
+        Default::default(),
+        &xlsynth_bx::ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        },
+    )?
+    .emit_readable(None)?;
+    bundle.files.push((
+        "Check.lean".into(),
+        r#"import ReadableCorrespondence
+open XlsReadable
+open XLS.ops
+#check_failure «classify<Mode>»
+#guard XLS.again.«recheck<Empty,Mode>» XLS.first.Mode.A
+#guard («classify<first::Mode>» XLS.first.Mode.A, «classify<second::Mode>» XLS.second.Mode.A) == (true, true)
+#check_failure «classify<first::Mode>» XLS.second.Mode.A
+#check_failure «classify<second::Mode>» XLS.first.Mode.A
+#guard «forward<(first::Mode[1],bool)>» (#v[XLS.first.Mode.A], true)
+#guard «forward<(second::Mode[1],bool)>» (#v[XLS.second.Mode.A], true)
+#guard observe {} {a := true} == (true, true)
+#guard observe {} {a := false} == (false, false)
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "same-named enum specializations");
+    Ok(())
+}
+
 // Verifies: BX state and ports retain both 4-bit and 8-bit Packet types.
 // Catches: assigning a nested field or register the wrong specialization.
 #[test]

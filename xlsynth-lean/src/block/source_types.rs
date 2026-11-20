@@ -118,6 +118,8 @@ pub(super) struct HelperSignature {
     pub(super) source_name: Option<(String, String)>,
     pub(super) params: Vec<(String, SourceType)>,
     pub(super) result: SourceType,
+    /// Alternative local name with module-qualified enum type arguments.
+    pub(super) qualified_local: String,
 }
 
 /// Resolve a name within the collected leaf declarations, rejecting unknowns.

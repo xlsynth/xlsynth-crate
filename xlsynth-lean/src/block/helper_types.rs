@@ -146,6 +146,35 @@ impl DslxLink {
     }
 }
 
+/// Qualify a public helper name only if it represents different enum
+/// specializations among the selected block's reachable linked functions.
+pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSignature>) {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for signature in helpers.values_mut() {
+        if let Some(name) = &mut signature.source_name {
+            groups
+                .entry(name.clone())
+                .or_default()
+                .push((&mut name.1, &signature.qualified_local));
+        }
+    }
+    for group in groups.into_values() {
+        if group.iter().any(|(_, qualified)| *qualified != group[0].1) {
+            for (local, qualified) in group {
+                local.clone_from(qualified);
+            }
+        }
+    }
+}
+
+/// An enum member retains the module that declared the enum.
+fn enum_owner(ty: &dslx::Type) -> Result<(dslx::Module, String)> {
+    let enumeration = ty.get_enum_def()?;
+    ensure!(enumeration.get_member_count() != 0, "empty enum");
+    let module = enumeration.get_member(0).get_value().get_owner_module();
+    Ok((module, enumeration.get_identifier()))
+}
+
 /// Merge the checked DSLX declarations with types already collected for the
 /// block.
 ///
@@ -855,6 +884,51 @@ impl Catalogue<'_> {
         Ok(())
     }
 
+    /// Recover enum ownership from the checked type argument. An unused type
+    /// need not be representable in Lean, so keep its spelling if unavailable.
+    fn qualified_argument(&self, binding: &dslx::ParametricBinding) -> Option<String> {
+        let annotation = binding.get_type_annotation()?;
+        let ty = self
+            .context
+            .type_info
+            .get_type_for_type_annotation(&annotation)?;
+        let mut contains_enum = false;
+        let candidate = self.qualified_type_argument(&ty, &mut contains_enum).ok()?;
+        contains_enum.then_some(candidate)
+    }
+
+    /// Render the type with each enum qualified in its original position.
+    fn qualified_type_argument(&self, ty: &dslx::Type, contains_enum: &mut bool) -> Result<String> {
+        if ty.is_enum() {
+            *contains_enum = true;
+            let (module, local) = enum_owner(ty)?;
+            let module = module.get_name();
+            let qualifier = self
+                .module_names
+                .map_or(module.as_str(), |names| names.source_module_name(&module));
+            Ok(format!("{qualifier}::{local}"))
+        } else if let Some(members) = ty.get_tuple_members() {
+            let parts = members
+                .iter()
+                .map(|member| self.qualified_type_argument(member, contains_enum))
+                .collect::<Result<Vec<_>>>()?;
+            let comma = if parts.len() == 1 { "," } else { "" };
+            Ok(format!("({}{comma})", parts.join(",")))
+        } else if let Some((signed, width)) = ty.is_bits_like() {
+            Ok(match (signed, width) {
+                (false, 1) => "bool".to_owned(),
+                (true, _) => format!("s{width}"),
+                (false, _) => format!("u{width}"),
+            })
+        } else if ty.is_array() {
+            let element =
+                self.qualified_type_argument(&ty.get_array_element_type(), contains_enum)?;
+            Ok(format!("{element}[{}]", ty.get_array_size()))
+        } else {
+            Ok(ty.to_string()?)
+        }
+    }
+
     /// Recover a source signature for each reachable specialization recorded by
     /// the caller.
     ///
@@ -911,29 +985,38 @@ impl Catalogue<'_> {
                 ..owner.clone()
             };
             let values: BTreeMap<_, _> = env.bindings().into_iter().collect();
-            let arguments = keys
-                .iter()
-                .map(|name| {
-                    let value = values
-                        .get(name)
-                        .with_context(|| format!("missing binding for {name}"))?;
-                    // Type arguments have DSLX spellings but no IR value.
-                    Ok(match value.convert_to_ir() {
-                        Ok(bits) => bits.to_string_fmt_no_prefix(
+            let mut arguments = Vec::new();
+            let mut qualified = Vec::new();
+            for (key, binding) in keys.iter().zip(&bindings) {
+                let value = values
+                    .get(key)
+                    .with_context(|| format!("missing binding for {key}"))?;
+                let (short, alternative) = match value.convert_to_ir() {
+                    Ok(bits) => (
+                        bits.to_string_fmt_no_prefix(
                             xlsynth::ir_value::IrFormatPreference::UnsignedDecimal,
                         )?,
-                        Err(_) => value.to_text().replace(", ", ","),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let name = format!("{}<{}>", function.get_identifier(), arguments.join(","));
+                        None,
+                    ),
+                    Err(_) => (
+                        value.to_text().replace(", ", ","),
+                        self.qualified_argument(binding),
+                    ),
+                };
+                qualified.push(alternative.unwrap_or_else(|| short.clone()));
+                arguments.push(short);
+            }
+            let display =
+                |args: &[String]| format!("{}<{}>", function.get_identifier(), args.join(","));
+            let name = display(&arguments);
             // As with ordinary helpers, an unrepresentable source type can
             // still execute through the raw IR signature.
-            if let Ok(signature) = self.helper_signature(
+            if let Ok(mut signature) = self.helper_signature(
                 &name,
                 params.iter().map(|(name, ty)| (name.as_str(), ty)),
                 returns.as_ref(),
             ) {
+                signature.qualified_local = display(&qualified);
                 self.helpers.insert(symbol, signature);
             }
         }
@@ -976,12 +1059,8 @@ impl Catalogue<'_> {
                 }
             })
         } else {
-            let enumeration = ty.get_enum_def()?;
-            ensure!(enumeration.get_member_count() != 0, "empty enum");
-            let module = enumeration.get_member(0).get_value().get_owner_module();
-            self.with_declaration_owner(module, |catalogue| {
-                catalogue.nominal_reference(&enumeration.get_identifier())
-            })
+            let (module, name) = enum_owner(ty)?;
+            self.with_declaration_owner(module, |catalogue| catalogue.nominal_reference(&name))
         }
     }
 
@@ -1006,6 +1085,7 @@ impl Catalogue<'_> {
             source_name: Some((self.source_qualifier().to_owned(), name.to_owned())),
             params,
             result,
+            qualified_local: name.to_owned(),
         })
     }
 }

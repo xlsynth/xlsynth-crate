@@ -222,6 +222,7 @@ impl CompiledBx {
                 Ok(())
             })?;
         }
+        super::helper_types::qualify_ambiguous_helpers(&mut interface.helpers);
         // Root and library BX keys are distinct from qualified DSLX keys,
         // but both languages can declare the same name in the same Lean
         // namespace.
