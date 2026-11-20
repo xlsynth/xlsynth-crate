@@ -415,21 +415,20 @@ impl ImportedStructs {
         name: &str,
         data: &mut ImportData,
     ) -> Result<dslx::TypecheckedModule, String> {
-        let files = self
-            .files
-            .as_ref()
-            .expect("DSLX probe has a source snapshot");
-        let source = files.native_source(source);
+        let source = self.source_files().native_source(source);
         dslx::parse_and_typecheck(&source, &format!("{name}.x"), name, data)
             .map_err(|e| self.remap_diagnostic(e.to_string()))
     }
 
     /// Start an independent native type context over the same frozen sources.
     pub(crate) fn fresh_import_data(&self) -> ImportData {
+        self.source_files().import_data()
+    }
+
+    pub(crate) fn source_files(&self) -> &NativeSourceFiles {
         self.files
-            .as_ref()
-            .expect("DSLX batch has a source snapshot")
-            .import_data()
+            .as_deref()
+            .expect("DSLX imports have a source snapshot")
     }
 
     pub(crate) fn has_module(&self, subject: &str) -> bool {

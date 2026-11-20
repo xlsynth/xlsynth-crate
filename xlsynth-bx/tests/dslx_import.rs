@@ -1492,6 +1492,96 @@ fn sample(x: u8) -> {ty} {{
 }
 
 #[test]
+fn retained_enum_bindings_identify_the_renamed_linked_functions() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(root.path(), "first.x", "pub enum Mode: u2 { A=0, B=1 }")?;
+    write_module(root.path(), "second.x", "pub enum Mode: u2 { A=1, B=0 }")?;
+    write_module(
+        root.path(),
+        "ops.x",
+        "#![feature(generics)]\npub fn classify<T: type>(x: T) -> bool { x == T::A }",
+    )?;
+    write_module(
+        root.path(),
+        "wrappers.x",
+        r#"
+import ops;
+import first;
+import second;
+pub fn classify_first(x: first::Mode) -> bool { ops::classify(x) }
+pub fn classify_again(x: first::Mode) -> bool { ops::classify(x) }
+pub fn classify_second(x: second::Mode) -> bool { ops::classify(x) }
+"#,
+    )?;
+    let compiled = xlsynth_bx::compile_with_source(
+        r#"
+use ops; use first; use second; use wrappers;
+block sample(clk, x: first::Mode, y: second::Mode) -> (bool, bool, bool, bool, bool) {
+    (ops::classify(x), ops::classify(y), wrappers::classify_first(x),
+     wrappers::classify_again(x), wrappers::classify_second(y))
+}
+"#,
+        empty_package("top"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    let [ops, wrappers] = &*compiled.imports else {
+        panic!("expected two batches")
+    };
+    let info = wrappers.module.get_type_info();
+    let graph = info.build_function_call_graph(&wrappers.module.get_module())?;
+    let probe = graph.get_function(0).unwrap();
+    let wrapper = graph.get_callee(&probe, 0).unwrap();
+    let classify = graph.get_callee(&wrapper, 0).unwrap();
+    assert_eq!(classify.get_identifier(), "classify");
+    let module = classify.get_body().get_owner_module().get_name();
+    let sites = info.get_all_invocation_callee_data(&classify).unwrap();
+    let mut targets = std::collections::BTreeMap::new();
+    for index in 0..sites.len() {
+        let site = sites.get(index).unwrap();
+        let caller = info
+            .get_root_invocation_data(&site.invocation().unwrap())
+            .unwrap()
+            .caller()
+            .unwrap();
+        let name = caller.get_identifier();
+        if !name.starts_with("classify_") {
+            continue;
+        }
+        let native = xlsynth::mangle_dslx_name_with_env(
+            &module,
+            "classify",
+            xlsynth::DslxCallingConvention::Typical,
+            &["T"],
+            Some(&site.callee_bindings().unwrap()),
+            None,
+        )?;
+        let key = wrappers.module_names.restore_ir_name(&native);
+        let linked = wrappers
+            .symbols
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert_ne!(linked, &key);
+        assert_ne!(linked, &ops.symbols[&key]);
+        let function = compiled
+            .package
+            .get_fn(&format!("__wrappers__{name}"))
+            .unwrap();
+        assert_eq!(
+            xlsynth_pir::ir_utils::direct_function_references(function),
+            [linked.as_str()].into()
+        );
+        let result =
+            eval_fn_in_package_value(&compiled.package, function, &[IrValue::make_ubits(2, 0)?]);
+        assert_eq!(result, IrValue::bool(name != "classify_second"));
+        targets.insert(name, linked);
+    }
+    assert_eq!(targets["classify_first"], targets["classify_again"]);
+    assert_ne!(targets["classify_first"], targets["classify_second"]);
+    Ok(())
+}
+
+#[test]
 fn ordered_roots_select_the_body_and_qualified_and_direct_calls_share_one_specialization()
 -> Result<(), Box<dyn Error>> {
     let first = tempdir()?;

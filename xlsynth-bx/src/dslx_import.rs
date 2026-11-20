@@ -1238,10 +1238,7 @@ fn compile_batch(
             explicit_values,
         )?;
     }
-    let files = structs
-        .files
-        .as_ref()
-        .expect("imported batch has a snapshot");
+    let files = structs.source_files();
     let ir = checked
         .to_ir_text()
         .map_err(|e| files.remap_diagnostic(e.to_string()))?;
