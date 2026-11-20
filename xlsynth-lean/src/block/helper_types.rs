@@ -151,12 +151,10 @@ impl DslxLink {
 pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSignature>) {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for signature in helpers.values_mut() {
-        if let Some(name) = &mut signature.source_name {
-            groups
-                .entry(name.clone())
-                .or_default()
-                .push((&mut name.1, &signature.qualified_local));
-        }
+        groups
+            .entry(signature.source_name.clone())
+            .or_default()
+            .push((&mut signature.source_name.1, &signature.qualified_local));
     }
     for group in groups.into_values() {
         if group.iter().any(|(_, qualified)| *qualified != group[0].1) {
