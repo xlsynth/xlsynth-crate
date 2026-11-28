@@ -78,7 +78,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             match formal {
                 StructParametricRef::Type(name) => scope.bind_as(name, Local::Formal),
                 StructParametricRef::Value(value) => {
-                    value_parametrics.push(scope.dslx_value_parametric(value)?);
+                    value_parametrics.push(scope.value_parametric(value)?);
                 }
             }
         }
@@ -160,7 +160,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         for formal in def.parametric_bindings() {
             match formal {
                 FunctionParametricRef::Value(value) => {
-                    value_parametrics.push(scope.dslx_value_parametric(value)?);
+                    value_parametrics.push(scope.value_parametric(value)?);
                 }
                 FunctionParametricRef::Callback(callback) => {
                     callback_params.push(scope.callback(callback)?);
@@ -649,24 +649,12 @@ impl<'a> Scope<'a> {
         fields.iter().map(|p| self.param(p)).collect()
     }
 
-    /// A DSLX function or struct introduces a value formal before its
-    /// annotation.
-    fn dslx_value_parametric(
-        &mut self,
-        value: &ParametricBinding,
-    ) -> Result<ParametricBinding, String> {
-        self.bind(&value.name);
-        self.value_parametric(value)
-    }
-
-    /// Qualify one value binding and bring it into scope for following formals.
+    /// The formal hides module names in its own annotation and default.
     fn value_parametric(&mut self, value: &ParametricBinding) -> Result<ParametricBinding, String> {
-        let ty = self.ty(&value.ty)?;
-        // The binding shadows an outer constant in its own default.
         self.bind(&value.name);
         Ok(ParametricBinding {
             name: value.name.clone(),
-            ty,
+            ty: self.ty(&value.ty)?,
             default: value
                 .default
                 .as_ref()
@@ -701,8 +689,7 @@ impl<'a> Scope<'a> {
     }
 
     fn callback(&mut self, param: &CallbackParam) -> Result<CallbackParam, String> {
-        self.bind_as(&param.name, Local::Formal);
-        Ok(CallbackParam {
+        let signature = CallbackParam {
             name: param.name.clone(),
             params: param
                 .params
@@ -710,7 +697,9 @@ impl<'a> Scope<'a> {
                 .map(|ty| self.ty(ty))
                 .collect::<Result<_, _>>()?,
             result: self.ty(&param.result)?,
-        })
+        };
+        self.bind_as(&param.name, Local::Formal);
+        Ok(signature)
     }
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
@@ -823,31 +812,21 @@ impl<'a> Scope<'a> {
         for name in &def.type_params {
             self.bind_as(name, Local::Formal);
         }
-        // Value-formal annotations see preceding explicit binders. Callback
-        // signatures retain their block-wide value-formal scope below.
-        let value_parametrics = self.nested(|scope| {
-            let mut values = Vec::with_capacity(def.value_parametrics.len());
-            for formal in def.parametric_bindings() {
-                match formal {
-                    FunctionParametricRef::Value(value) => {
-                        values.push(scope.value_parametric(value)?)
-                    }
-                    FunctionParametricRef::Callback(callback) => scope.bind(&callback.name),
+        let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
+        let mut callback_params = Vec::with_capacity(def.callback_params.len());
+        for formal in def.parametric_bindings() {
+            match formal {
+                FunctionParametricRef::Value(value) => {
+                    value_parametrics.push(self.value_parametric(value)?)
+                }
+                FunctionParametricRef::Callback(callback) => {
+                    callback_params.push(self.callback(callback)?)
                 }
             }
-            if values.len() != def.value_parametrics.len() {
-                return Err("invalid argument position for block value parametric".into());
-            }
-            Ok(values)
-        })?;
-        for value in &def.value_parametrics {
-            self.bind(&value.name);
         }
-        let callback_params = def
-            .callback_params
-            .iter()
-            .map(|p| self.callback(p))
-            .collect::<Result<_, _>>()?;
+        if value_parametrics.len() != def.value_parametrics.len() {
+            return Err("invalid argument position for block value parametric".into());
+        }
         self.timing_ports(def.clock.as_deref(), def.reset.as_deref());
         let params = self.params(&def.params, Local::Hardware)?;
         let result = self.ty(&def.result)?;

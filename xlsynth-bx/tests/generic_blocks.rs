@@ -318,7 +318,7 @@ fn unused_block_signatures_reject_unavailable_dimension_names() -> Result<(), St
     for source in [
         "block b<T>(clk, xs: T[N]) -> T { xs[0] } const N = u32:2;",
         "const N = u32:2; block b<N>(clk, xs: N[N]) -> N { xs[0] }",
-        "const N = u32:2; block b<T, N: fn(T[N]) -> T>(clk, x: T) -> T { x }",
+        "const N = u32:2; block b<T, N: fn(T) -> T, F: fn(T[N]) -> T>(clk, x: T) -> T { x }",
     ] {
         let error = check_module(&parse_module(source)?).unwrap_err();
         assert!(error.contains("'N'"), "{source}\n{error}");
@@ -417,7 +417,9 @@ block wrapper(clk, c: bool, x: u8, y: u12) -> ((u8, u12), (u8[2], u12)[1], (u8, 
 "#;
     let package = compile(source, empty_package("design"), ResetBehavior::default())?;
     xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
-    let missing = source.replace("(0, y)", "(0, 1)");
+    let contextual = source.replacen("(0, y)", "(0, 1)", 1);
+    check_module(&parse_module(&contextual)?)?;
+    let missing = contextual.replace("(pair, array, only, conditional, matched)", "zero!()");
     assert!(
         check_module(&parse_module(&missing)?)
             .unwrap_err()
@@ -450,9 +452,9 @@ block same<T>(clk, x: T, y: T) -> T { x }
             "block 'wrapper': let 'bad': cannot infer type parameter 'T' in call to block 'same'; give a data argument an explicit type",
         ),
         (
-            "block missing<T>(clk) -> T { zero!<T>() }",
+            "block missing<T>(clk) -> bool { true }",
             "let bad = missing();",
-            "block 'missing': cannot infer type parameter 'T': it does not appear in any data input",
+            "block 'missing': cannot infer type parameter 'T': it does not appear in any data input or the expected result",
         ),
     ] {
         let source = format!("{template} block wrapper(clk) -> () {{ {statement} () }}");
@@ -586,6 +588,22 @@ block capture(clk, wire: Packet, local: Local) -> (u8, s8) {
             .count(),
         3
     );
+    xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
+    let factory = r#"
+use payload_types::Packet;
+block cleared<T>(clk) -> T { reg q: T = zero!(); q := q; q }
+fn read(x: Packet) -> u8 { x.value }
+block capture(clk) -> u8 {
+    let z = cleared();
+    read(z)
+}
+"#;
+    let package = xlsynth_bx::compile_with_options(
+        factory,
+        empty_package("inferred_import"),
+        ResetBehavior::default(),
+        &options,
+    )?;
     xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
     Ok(())
 }

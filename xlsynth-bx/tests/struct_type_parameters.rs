@@ -33,6 +33,30 @@ block sample(clk, value: u8) -> u8 { (Wrap { value }).value }
 }
 
 #[test]
+fn nested_record_fields_constrain_prior_literal_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Boxed<T> { item: T }
+struct Wrap<T> { inner: Boxed<T> }
+fn observe() -> (u16, u16) {
+    let x = 1;
+    let earlier = (!x) as u16;
+    let wrapped = Wrap<u8> { inner: Boxed { item: x } };
+    let y = 1;
+    let prior = (!y) as u16;
+    let _ = y == wrapped.inner.item;
+    (earlier, prior)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[16]:254, bits[16]:254)")?
+    );
+    Ok(())
+}
+
+#[test]
 fn contextual_struct_fields_can_use_later_type_witnesses() -> Result<(), Box<dyn Error>> {
     let source = r#"
 struct Wrap<T> { value: T }
@@ -636,6 +660,30 @@ const RESULT = compare(u8:9, u16:77, false);
         IrValue::parse_typed(
             "(bits[8]:2, bits[16]:1, bits[8]:4, bits[16]:77, bits[8]:6, bits[16]:77)"
         )?
+    );
+    Ok(())
+}
+
+#[test]
+fn applied_struct_fields_constrain_shared_literal_bindings() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Pair<T, N: u32> { a: uN[N], b: T }
+fn tag<N: u32>(p: Pair<u8, N>, witness: sN[N]) -> u8 { p.b }
+fn observe() -> (u32, u32, u8, u8) {
+    let a = 1;
+    let early = (!a) as u32;
+    let p = Pair<u8, 8> { a, b: u8:7 };
+    let b = 2;
+    let other = (!b) as u32;
+    let q = tag(Pair { a: b, b: u8:9 }, s12:0);
+    (early, other, p.b, q)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:254, bits[32]:4093, bits[8]:7, bits[8]:9)")?
     );
     Ok(())
 }

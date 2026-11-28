@@ -238,8 +238,8 @@ fn match_subject_distinguishes_the_zero_intrinsic_from_a_call() -> Result<(), Bo
 }
 
 #[test]
-fn match_result_widths_include_scoped_literals_across_call_arms() {
-    for (anchor, valid) in [("anchor()", false), ("anchor() + 0", false), ("s3:3", true)] {
+fn match_result_widths_include_scoped_literals_across_call_arms() -> Result<(), Box<dyn Error>> {
+    for (anchor, dslx_infers) in [("anchor()", false), ("anchor() + 0", false), ("s3:3", true)] {
         let source = format!(
             r#"
 fn anchor() -> s3 {{ s3:3 }}
@@ -258,13 +258,20 @@ fn f(x: u2) -> s3 {{
             "match_test",
             &mut ImportData::default(),
         );
-        assert_eq!(native.is_ok(), valid, "DSLX {:?}\n{source}", native.err());
+        assert_eq!(
+            native.is_ok(),
+            dslx_infers,
+            "DSLX {:?}\n{source}",
+            native.err()
+        );
+        let annotated = source.replace("let raw =", "let raw: s3 =");
+        dslx::parse_and_typecheck(&annotated, "typed.x", "typed", &mut ImportData::default())?;
         let block = source.replace("fn f(x: u2)", "block f(clk, x: u2)");
         for program in [&source, &block] {
-            let bx = parse_module(program).and_then(|m| check_module(&m));
-            assert_eq!(bx.is_ok(), valid, "BX {:?}\n{program}", bx.err());
+            check_module(&parse_module(program)?).map_err(|e| format!("{program}: {e}"))?;
         }
     }
+    Ok(())
 }
 
 #[test]

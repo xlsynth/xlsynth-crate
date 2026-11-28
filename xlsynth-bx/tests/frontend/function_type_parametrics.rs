@@ -26,6 +26,180 @@ pub fn zip_with<A, B, R, F: fn(A, B) -> R, N: u32>(xs: A[N], ys: B[N]) -> R[N] {
 "#;
 
 #[test]
+fn factory_results_take_concrete_record_and_operand_types() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+enum Mode : u3 { Off = 0, On = 1 }
+struct Packet<N:u32> { payload:uN[N] }
+struct Pair<T:type, N:u32> { item:T, tag:uN[N] }
+fn cleared<T>() -> T { zero!<T>() }
+fn probe() -> (u8, u7, bool, bool, bool, bool) {
+    let p = zero!();
+    let annotated: Packet<8> = p;
+    let pair = cleared();
+    type Nested = Pair<Packet<7>, 3>;
+    let nested: Nested = pair;
+    let e = zero!();
+    type State = Mode;
+    let bytes = cleared();
+    let word = zero!();
+    let lanes = cleared();
+    (!annotated.payload, !nested.item.payload, e == State::Off, bytes == "abc",
+     word == u4:0 ++ u4:0, lanes == [u8:0] ++ [u8:1])
+}
+const ANSWER = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[8]:255, bits[7]:127, bits[1]:1, bits[1]:0, bits[1]:1, bits[1]:0)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn an_imported_record_annotation_types_an_earlier_factory() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("records.x"),
+        "pub struct Word<N:u32, M:u32={N}> { value:uN[M] }",
+    )?;
+    let source = r#"
+use records;
+struct Local { valid:bool }
+fn probe() -> u9 {
+    let pair = zero!();
+    let n = u32:8;
+    let (w, local): (records::Word<{n+u32:1}>, Local) = pair;
+    if local.valid { w.value } else { !w.value }
+}
+"#;
+    for shadow in ["type Word = u32;", "type records = u32;"] {
+        let source = format!(
+            r#"
+use records;
+use records::Word;
+fn take<N:u32>(x:Word<N>) -> uN[N] {{ x.value }}
+fn take_qualified<N:u32>(x:records::Word<N>) -> uN[N] {{ x.value }}
+fn run() -> (u8,u9) {{
+    {shadow}
+    let a=zero!(); let b=zero!();
+    (take<8>(a), take_qualified<9>(b))
+}}
+const OK = run();
+"#
+        );
+        let module = check_source_with_options(&source, &search_paths(&[dir.path()]))?;
+        assert_eq!(
+            module.constants()[0].value,
+            IrValue::parse_typed("(bits[8]:0, bits[9]:0)")?
+        );
+    }
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let package = lower_module(&checked, empty_package("records"), ResetBehavior::default())?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[]),
+        IrValue::make_ubits(9, 511)?
+    );
+    Ok(())
+}
+
+#[test]
+fn later_uses_type_unannotated_factory_results() -> Result<(), Box<dyn Error>> {
+    let declarations = r#"
+struct Config { word: u8, valid: bool }
+fn cleared<T>() -> T { zero!() }
+fn use_config(x: Config) -> u8 { if x.valid { x.word } else { !x.word } }
+"#;
+    let body = r#"
+    let z = cleared();
+    let alias = z;
+    let xs = zero!();
+    let lane = xs[u32:0];
+    (use_config(alias), lane, xs)
+"#;
+    let result = "(u8, u4, u4[2])";
+    for program in [
+        format!("{declarations} fn run() -> {result} {{ {body} }}"),
+        format!(
+            "{declarations} #[allow(combinational_block)] pub block run() -> {result} {{ {body} }}"
+        ),
+    ] {
+        let module = check_module(&parse_module(&program)?)?;
+        let package = lower_module(
+            &module,
+            empty_package("factories"),
+            ResetBehavior::default(),
+        )?;
+        let actual = if let Some(block) = package.get_top_block() {
+            let func = combinational_block_to_fn(block)?;
+            eval_fn_in_package_value(&package, &func, &[])
+        } else {
+            let func = package.get_fn("run").ok_or("missing run")?;
+            eval_fn_in_package_value(&package, func, &[])
+        };
+        assert_eq!(
+            actual,
+            IrValue::parse_typed("(bits[8]:255, bits[4]:0, [bits[4]:0, bits[4]:0])")?
+        );
+    }
+    for body in [
+        "let z = cleared(); true",
+        "let z = cleared(); let a: u8 = z; let b: s8 = z; true",
+    ] {
+        let source = format!("{declarations} fn bad() -> bool {{ {body} }}");
+        assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
+    }
+    for body in [
+        "let pair = (cleared(), zero!()); pair",
+        "let (x, y) = cleared(); (x, y)",
+    ] {
+        let source = format!("{declarations} fn build() -> (u8, u16) {{ {body} }}");
+        let module = check_module(&parse_module(&source)?)?;
+        let package = lower_module(
+            &module,
+            empty_package("tuple_factory"),
+            ResetBehavior::default(),
+        )?;
+        let function = package.get_fn("build").ok_or("missing build")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, function, &[]),
+            IrValue::parse_typed("(bits[8]:0,bits[16]:0)")?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn array_factory_result_can_infer_its_element_from_an_indexed_use() -> Result<(), Box<dyn Error>> {
+    for (declaration, call) in [
+        ("fn fill<T>() -> T[2] { zero!() }", "fill()"),
+        ("fn fill<T, N: u32>() -> T[N] { zero!() }", "fill<2>()"),
+        (
+            "fn fill<T, N: u32>(anchor: u8[N]) -> T[N] { zero!() }",
+            "fill([u8:0, u8:1])",
+        ),
+        (
+            "fn fill<T, N: u32>(anchor: uN[N]) -> T[N] { zero!() }",
+            "fill(u2:1)",
+        ),
+    ] {
+        let source = format!(
+            "{declaration}\n{}",
+            bx_source("", "u8", &format!("let xs = {call}; xs[u32:0]"))
+        );
+        let module = check_module(&parse_module(&source)?)?;
+        assert_eq!(
+            BlockEvaluator::lower(&module, &source)?.evaluate(&[])?,
+            IrValue::parse_typed("bits[8]:0")?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn expected_register_type_specializes_a_library_factory() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(

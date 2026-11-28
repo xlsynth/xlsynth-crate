@@ -550,7 +550,7 @@ impl Function {
 }
 
 /// Merge the value and callback formals in explicit call argument order.
-fn explicit_parametric_bindings<'a>(
+pub(crate) fn explicit_parametric_bindings<'a>(
     values: &'a [ParametricBinding],
     callbacks: &'a [CallbackParam],
 ) -> impl Iterator<Item = FunctionParametricRef<'a>> {

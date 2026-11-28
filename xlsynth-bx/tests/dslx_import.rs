@@ -44,6 +44,55 @@ fn run_block(package: &Package, x: u8) -> Result<IrValue, Box<dyn Error>> {
     Ok(eval_fn_in_package_value(package, &function, &[input]))
 }
 
+#[test]
+fn imported_function_formal_constrains_every_use_of_a_local_literal() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"
+pub fn take_byte(x: u8) -> u8 { x }
+pub fn take_word(x: u16) -> u16 { x }
+pub fn width<N: u32>(x: uN[N]) -> u32 { N }
+pub fn value<K: u16>() -> u16 { K }
+"#,
+    )?;
+    let bx = r#"
+use native;
+fn observed(x: u8) -> (u8, u32, u32, u32, u32, u16) {
+    let tiny = 1;
+    let isolated = 3;
+    let early = (!tiny) as u32;
+    let k = 1;
+    let prior = (!k) as u32;
+    (native::take_byte(tiny) ^ x, early, native::width(tiny), native::width(isolated), prior, native::value<k>())
+}
+#[allow(combinational_block)]
+pub block sample(x: u8) -> (u8, u32, u32, u32, u32, u16) { observed(x) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    let package = compile_with_options(
+        bx,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    assert_eq!(
+        run_block(&package, 0)?,
+        IrValue::parse_typed(
+            "(bits[8]:1, bits[32]:254, bits[32]:8, bits[32]:2, bits[32]:65534, bits[16]:1)"
+        )?
+    );
+    let conflicting = bx.replace("(!tiny) as u32", "native::take_word(tiny) as u32");
+    let error = check_source_with_options(&conflicting, &options).unwrap_err();
+    assert_eq!(
+        error,
+        "fn 'observed': conflicting widths for inferred binding 'tiny': 16 and 8"
+    );
+    Ok(())
+}
+
 /// Compare rejection at the public BX compiler and native DSLX typechecker.
 fn assert_import_rejected(module: &str, body: &str, result: &str, options: &ImportOptions) {
     let bx = format!(
@@ -907,16 +956,11 @@ fn native_signed_array_arguments_preserve_repeated_literal_bindings() -> Result<
 }
 
 #[test]
-fn imported_and_local_arrays_keep_bound_literals_at_their_original_width()
+fn imported_and_local_array_formals_fix_the_element_width_of_a_shared_literal()
 -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     let options = search_paths(&[root.path()]);
-    for (ty, accepts) in [
-        ("u8[2]", true),
-        ("s8[2]", true),
-        ("u16[2]", false),
-        ("s16[2]", false),
-    ] {
+    for (ty, width) in [("u8[2]", 8), ("s8[2]", 8), ("u16[2]", 16), ("s16[2]", 16)] {
         let declaration = format!("pub fn take(xs: {ty}) -> {ty} {{ xs }}");
         write_module(root.path(), "lanes.x", &declaration)?;
         let block = format!("#[allow(combinational_block)] block b(x: u8) -> {ty}");
@@ -925,8 +969,17 @@ fn imported_and_local_arrays_keep_bound_literals_at_their_original_width()
             ("use lanes;", "lanes::take"),
         ] {
             let source = format!("{module} {block} {{ let h = 0xff; {callee}([h, h]) }}");
-            let checked = check_source_with_options(&source, &options);
-            assert_eq!(checked.is_ok(), accepts, "{source}\n{:?}", checked.err());
+            let package = compile_with_options(
+                &source,
+                empty_package("design"),
+                ResetBehavior::default(),
+                &options,
+            )?;
+            let lane = IrValue::make_ubits(width, 255)?;
+            assert_eq!(
+                run_block(&package, 0)?,
+                IrValue::make_array(&[lane.clone(), lane])?
+            );
         }
     }
     Ok(())

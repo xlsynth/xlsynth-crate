@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::directed_expr_eval::{
-    assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx_module,
+    assert_expr_matches_dslx, assert_expr_matches_dslx_reference, assert_expr_rejected_by_both,
+    compile_dslx_module,
 };
 use super::expr_eval::{BlockEvaluator, ExpressionEvaluator, bx_source, dslx_source};
 use std::error::Error;
@@ -158,25 +159,29 @@ fn projection_and_conditional_type_scoped_counted_seeds() -> Result<(), Box<dyn 
         direct.replace("0xff", "0x81")
     );
     let bound = format!("let xs = {projected}; for (e, a): (s8, s8) in xs {{ a + e }}(x)");
-    assert_expr_matches_dslx(
+    // The signed binder fixes the seed through the projection, so the inner
+    // shift is arithmetic. Spell that constraint in the DSLX reference.
+    assert_expr_matches_dslx_reference(
         "x: s8",
         "s8",
         &bound,
+        &bound.replace("0xff", "s8:0xff"),
         [(
             vec![IrValue::make_ubits(8, 0)?],
-            IrValue::make_ubits(8, 127)?,
+            IrValue::make_ubits(8, 255)?,
         )],
     );
     for (iterable, at_zero, at_one) in [
-        (projected, 127, 128),
+        (projected, 255, 0),
         (direct, 255, 0),
         (conditional.as_str(), 255, 193),
     ] {
         let fold = format!("for (e, a): (s8, s8) in {iterable} {{ a + e }}(x)");
-        assert_expr_matches_dslx(
+        assert_expr_matches_dslx_reference(
             "x: s8",
             "s8",
             &fold,
+            &fold.replace("0xff", "s8:0xff").replace("0x81", "s8:0x81"),
             [
                 (
                     vec![IrValue::make_ubits(8, 0)?],

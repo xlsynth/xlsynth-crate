@@ -41,6 +41,12 @@ pub struct ImportedCall {
     pub result: Type,
 }
 
+/// Concrete native annotations available to BX before checking call operands.
+pub(crate) struct FixedNativeSignature {
+    pub(crate) params: Vec<Option<Type>>,
+    pub(crate) result: Option<Type>,
+}
+
 /// Concrete signatures and IR bodies captured from the same DSLX import graph.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ResolvedImports {
@@ -382,6 +388,21 @@ impl ImportResolver {
         self.structs.function_has_parametrics(subject, member)
     }
 
+    /// Expose declared types without constructing or specializing an
+    /// invocation.
+    pub(crate) fn fixed_function_signature(
+        &mut self,
+        subject: &str,
+        member: &str,
+    ) -> Result<Option<Rc<FixedNativeSignature>>, String> {
+        if !self.structs.has_public_function(subject, member)
+            || self.function_has_parametrics(subject, member)
+        {
+            return Ok(None);
+        }
+        self.with_imports(|structs, data| structs.fixed_function_signature(subject, member, data))
+    }
+
     pub(crate) fn is_struct_type(&self, subject: &str, member: &str) -> bool {
         self.structs.is_struct_type(subject, member)
     }
@@ -474,6 +495,34 @@ impl ImportResolver {
                 .resolve_applied(subject, member, args, imports)
                 .map(Type::Named)
         })
+    }
+
+    /// Check for a complete trailing default sequence without instantiating the
+    /// record.
+    pub(crate) fn has_struct_argument_defaults(
+        &self,
+        subject: &str,
+        member: &str,
+        supplied: usize,
+    ) -> bool {
+        self.structs
+            .has_struct_argument_defaults(subject, member, supplied)
+    }
+
+    /// Obtain independent formal-type metadata for inference probes over this
+    /// import graph.
+    pub(crate) fn isolated_struct_formals(&self) -> ImportedStructs {
+        self.structs.isolated_formal_types()
+    }
+
+    /// Read a reflected nominal identity without instantiating another record.
+    pub(crate) fn cached_struct_application(
+        &self,
+        subject: &str,
+        member: &str,
+        values: &[BoundParametricValue],
+    ) -> Option<Type> {
+        self.structs.cached_application(subject, member, values)
     }
 
     /// Return the next BX scalar formal type under the supplied prefix.

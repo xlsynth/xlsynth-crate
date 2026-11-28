@@ -5,6 +5,7 @@
 use crate::eval::expr_eval::bx_source;
 use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program};
 use crate::input_seed;
+use xlsynth_pir::{IrBits, IrFormatPreference};
 
 const FOLD: &str = r#"
     let folded = unroll_for! (i, acc): (u32, u32) in u32:0..N {
@@ -13,11 +14,51 @@ const FOLD: &str = r#"
     (x, folded)
 "#;
 
-/// Compare scalar and record value bindings on BX blocks with DSLX functions.
+/// The declared type of the block parameter observed by a generated caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueFormal {
+    Bits,
+    Enum,
+    DependentWidth,
+    InferredType,
+    AggregateAlias,
+}
+
+/// Compare concrete and dependent value bindings on BX blocks with DSLX
+/// functions.
 pub fn check_block_value_parametrics(data: &[u8]) -> Result<(), String> {
     let mut bytes = data.iter().copied().chain(std::iter::repeat(0));
     let flags = bytes.next().unwrap();
-    let width = usize::from(bytes.next().unwrap() % 129) + 1;
+    let width_byte = bytes.next().unwrap();
+    let formal = match data.get(5).copied().unwrap_or(0) % 6 {
+        1 => Some(ValueFormal::Bits),
+        2 => Some(ValueFormal::Enum),
+        3 => Some(ValueFormal::DependentWidth),
+        4 => Some(ValueFormal::InferredType),
+        5 => Some(ValueFormal::AggregateAlias),
+        _ => None,
+    };
+    if let Some(formal) = formal {
+        // Enum samples require two distinct member values.
+        let width = usize::from(if formal == ValueFormal::Enum {
+            width_byte.max(1)
+        } else {
+            width_byte
+        });
+        let value = bytes.next().unwrap();
+        let other_width = usize::from(bytes.next().unwrap());
+        let mutation = bytes.next().unwrap() % 7;
+        return compare_typed_bindings(
+            formal,
+            flags,
+            width,
+            other_width,
+            value,
+            mutation,
+            input_seed(data),
+        );
+    }
+    let width = usize::from(width_byte % 129) + 1;
     if flags & 128 != 0 {
         let first = 1 + bytes.next().unwrap() % 8;
         let second = 1 + bytes.next().unwrap() % 8;
@@ -115,6 +156,183 @@ pub fn check_block_value_parametrics(data: &[u8]) -> Result<(), String> {
             dynamic_index: None,
         },
         input_seed(data),
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &[],
+    )
+}
+
+/// Observe three calls to the same declaration, varying the binding's type,
+/// bits, or constness while keeping its concrete representation observable.
+fn compare_typed_bindings(
+    formal: ValueFormal,
+    flags: u8,
+    width: usize,
+    other_width: usize,
+    value: u8,
+    mutation: u8,
+    seed: u64,
+) -> Result<(), String> {
+    let sign = if flags & 1 == 0 { "u" } else { "s" };
+    let bits = format!("{sign}N[{width}]");
+    let base = IrBits::from_lsb_fn(width, |i| i + 1 < width && i < 8 && value & (1 << i) != 0);
+    let hex = |v: &IrBits| v.to_string_fmt(IrFormatPreference::Hex, false);
+    let first_bits = format!("{bits}:{}", hex(&base));
+    let other_hex = hex(&base.or(&IrBits::signed_min_value(width)));
+    let second_bits = format!("{bits}:{other_hex}");
+    let tuple_alias = flags & 4 != 0;
+    let (types, first, second) = match formal {
+        ValueFormal::Enum => (
+            format!(
+                "enum Mode: {bits} {{ A = {first_bits}, B = {second_bits} }}
+                     enum Other: {bits} {{ B = {second_bits} }}
+                     type Alias = Mode;"
+            ),
+            "Mode::A".into(),
+            "Mode::B".into(),
+        ),
+        ValueFormal::AggregateAlias if tuple_alias => (
+            format!("type Alias = ({bits}, {bits});"),
+            format!("({first_bits}, {first_bits})"),
+            format!("({first_bits}, {second_bits})"),
+        ),
+        ValueFormal::AggregateAlias => (
+            format!("type Alias = {bits}[2];"),
+            format!("[{first_bits}, {first_bits}]"),
+            format!("[{first_bits}, {second_bits}]"),
+        ),
+        _ => (format!("type Alias = {bits};"), first_bits, second_bits),
+    };
+    let declarations = format!("{types}\nconst FIRST = {first};\nconst SECOND = {second};");
+    let symbolic_bits = format!("{sign}N[N]");
+    let port = match formal {
+        ValueFormal::DependentWidth => symbolic_bits.as_str(),
+        ValueFormal::InferredType => "T",
+        _ => bits.as_str(),
+    };
+    let inferred_widths = formal == ValueFormal::DependentWidth && mutation == 0;
+    let other_port = if inferred_widths {
+        format!("{sign}N[{other_width}]")
+    } else {
+        bits.clone()
+    };
+    let default = match (mutation, formal) {
+        (6, ValueFormal::Enum) => "Other::B".into(),
+        (6, _) => format!("{sign}N[{}]:0", width + 1),
+        (_, ValueFormal::DependentWidth) => format!("N as {symbolic_bits}"),
+        _ => "FIRST".into(),
+    };
+    let expr = match formal {
+        ValueFormal::Enum => format!("x ^ (K as {bits})"),
+        ValueFormal::AggregateAlias if tuple_alias => "x ^ K.0 ^ K.1".into(),
+        ValueFormal::AggregateAlias => "x ^ K[u32:0] ^ K[u32:1]".into(),
+        _ => "x ^ K".into(),
+    };
+    let forward = flags & 2 != 0;
+    let definitions = |native: bool| {
+        let alias = flags & 4 != 0;
+        let binding = match formal {
+            ValueFormal::Bits | ValueFormal::Enum if alias => "K: Alias".to_owned(),
+            ValueFormal::AggregateAlias => "K: Alias".into(),
+            ValueFormal::Bits => format!("K: {bits}"),
+            ValueFormal::Enum => "K: Mode".into(),
+            // Pinned DSLX needs a concrete formal type to check an explicit
+            // K at an outer call. Inferred K uses the same dependent signature.
+            ValueFormal::DependentWidth if native && !inferred_widths => {
+                format!("N: u32, K: {bits}")
+            }
+            ValueFormal::DependentWidth => format!("N: u32, K: {symbolic_bits}"),
+            ValueFormal::InferredType if native => "T: type, K: T".into(),
+            ValueFormal::InferredType => "T, K: T".into(),
+        };
+        let feature = if native && formal == ValueFormal::InferredType {
+            "#![feature(generics)]\n"
+        } else {
+            ""
+        };
+        let (decl, clock) = if native {
+            ("fn", "")
+        } else {
+            ("#[allow(combinational_block)]\nblock", "clk, ")
+        };
+        let sig = format!("<{binding} = {{{default}}}>({clock}x: {port}) -> {port}");
+        let mut source = format!("{feature}{declarations}\n{decl} apply{sig} {{ {expr} }}");
+        if forward {
+            let args = match formal {
+                ValueFormal::DependentWidth => "N, K",
+                ValueFormal::InferredType if native => "T, K",
+                _ => "K",
+            };
+            source.push_str(&format!(
+                "\n{decl} relay{sig} {{ let y = apply<{args}>(x); y }}"
+            ));
+        }
+        source
+    };
+    let callee = if forward { "relay" } else { "apply" };
+    let body = |native: bool| {
+        let prefix = match formal {
+            ValueFormal::DependentWidth => format!("{width}, "),
+            ValueFormal::InferredType if native => format!("{bits}, "),
+            _ => String::new(),
+        };
+        let first_args = if inferred_widths || mutation == 6 || flags & 8 != 0 {
+            String::new()
+        } else {
+            format!("<{prefix}FIRST>")
+        };
+        let args = match mutation {
+            0 if inferred_widths => format!("<{other_width}>"),
+            0 => format!("<{prefix}SECOND>"),
+            1 if flags & 16 != 0
+                && !matches!(formal, ValueFormal::Enum | ValueFormal::AggregateAlias) =>
+            {
+                format!("<{prefix}{other_hex}>")
+            }
+            1 => format!("<{prefix}{{{second}}}>"),
+            2 => format!("<{prefix}local>"),
+            3 => format!("<{prefix}runtime>"),
+            4 if formal == ValueFormal::Enum => format!("<{prefix}Other::B>"),
+            4 if formal == ValueFormal::AggregateAlias && tuple_alias => {
+                format!("<{{({bits}:0,)}}>")
+            }
+            4 if formal == ValueFormal::AggregateAlias => format!("<{{[{bits}:0]}}>"),
+            4 => format!("<{prefix}{sign}N[{}]:0>", width + 1),
+            5 if formal == ValueFormal::Enum => format!("<{prefix}{bits}:0>"),
+            5 => {
+                let opposite = if sign == "u" { "s" } else { "u" };
+                format!("<{prefix}{opposite}N[{width}]:0>")
+            }
+            _ => String::new(),
+        };
+        format!(
+            "let local = SECOND;
+             let runtime = if flag {{ FIRST }} else {{ SECOND }};
+             let first = {callee}{first_args}(a);
+             let second = {callee}{args}(b);
+             let again = {callee}{first_args}(a);
+             (first, second, again)"
+        )
+    };
+    let params = format!("a: {bits}, b: {other_port}, flag: bool");
+    let result = format!("({bits}, {other_port}, {bits})");
+    let bx = format!(
+        "{}\n{}",
+        definitions(false),
+        bx_source(&params, &result, &body(false))
+    );
+    compare_bx_program(
+        &bx,
+        FunctionProgram {
+            functions: definitions(true),
+            params,
+            result,
+            body: body(true),
+            valid: Some(mutation < 3),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        seed,
         DslxExecution::ConcreteConstants,
         Vec::new(),
         &[],
@@ -263,6 +481,18 @@ mod tests {
                 // register_pop false. Use equal depths and then different ones.
                 check_block_value_parametrics(&[flags, 7, 2, 2, mutation])?;
                 check_block_value_parametrics(&[flags, 128, 2, 5, mutation])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_typed_block_value_parametrics() -> Result<(), String> {
+        for family in 1..=5 {
+            for (flags, width) in [(0, 0), (3, 1), (4, 65), (31, 255)] {
+                for mutation in 0..7 {
+                    check_block_value_parametrics(&[flags, width, 0xeb, 83, mutation, family])?;
+                }
             }
         }
         Ok(())

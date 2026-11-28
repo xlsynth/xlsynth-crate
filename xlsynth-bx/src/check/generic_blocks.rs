@@ -14,11 +14,12 @@ use crate::parser::{is_identifier, is_use_identifier};
 use crate::typed::BoundParametricValue;
 
 use super::module_constants::BlockDimensionFormals;
-use super::struct_parametrics::{BoundStructArgument, references_formal};
+use super::struct_parametrics::BoundStructArgument;
+use super::value_parametrics::{ExplicitScope, InferredBindings};
 use super::{
-    BlockCallbackFormal, BlockPortLayout, BlockTemplate, BodyChecker, MAX_ELABORATION_DEPTH,
-    ModuleDimensions, StructTable, TypeResolver, TypeShape, compatible, resolve_signature,
-    resolve_type, source_type_nodes, type_parameter_references,
+    BlockCallbackFormal, BlockPortLayout, BlockTemplate, BodyChecker, BoundCallback,
+    MAX_ELABORATION_DEPTH, ModuleDimensions, StructTable, TypeResolver, TypeShape, compatible,
+    resolve_signature, resolve_type, source_type_nodes, type_parameter_references,
 };
 
 /// A callable argument identifies a function in the caller's lexical scope.
@@ -30,7 +31,7 @@ pub(super) fn callback_argument_name(expr: &Expr) -> Result<&str, String> {
 }
 
 /// Check the template's parameter namespace and ensure every type parameter
-/// can be inferred from data inputs and then callback results, in order.
+/// can be inferred from data ports, the expected result, or callback results.
 pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
     let mut type_params = BTreeSet::new();
     for name in &block.type_params {
@@ -92,11 +93,11 @@ pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
         &block.type_params,
         &block.params,
         &block.callback_params,
-        None,
+        Some(&block.result),
     )
 }
 
-/// Type formals must be inferable from data, the expected function result, or
+/// Type formals must be inferable from data, the expected result, or
 /// the result of a callback with already inferable inputs.
 pub(super) fn validate_inference_sources(
     types: &[String],
@@ -110,7 +111,7 @@ pub(super) fn validate_inference_sources(
         type_parameter_references(ty, &mut input_names);
     }
     let result_source = if result.is_some() {
-        " or the function result"
+        " or the expected result"
     } else {
         ""
     };
@@ -160,69 +161,68 @@ pub(super) struct BlockPortTypes {
     pub(super) result: Type,
 }
 
-impl BlockPortTypes {
-    /// Compute the minimum layout using written formal occurrences. An alias
-    /// expands to a concrete type, even if a struct in that expansion shares
-    /// a name with a block type formal.
-    fn minimum_layout(&self, block: &Block, formals: &Bindings) -> Self {
-        fn minimum(source: &Type, ty: &Type, formals: &Bindings) -> Type {
-            match (source, ty) {
-                (Type::Named(name), _) if formals.declares(name) => Type::unsigned(1),
-                (_, Type::ParametricBits { width, .. }) => {
-                    // A symbolic sign does not change the cost of a known
-                    // width.
-                    let width = match width.as_ref() {
-                        Expr::Literal { ty: None, text } => {
-                            text.parse().expect("resolved decimal width")
-                        }
-                        _ => 1,
-                    };
-                    Type::unsigned(width)
-                }
-                (
-                    Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
-                    Type::ParametricArray { element, .. },
-                ) => Type::array(minimum(src, element, formals), 1),
-                (
-                    Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
-                    Type::Array { element, size },
-                ) => Type::array(minimum(src, element, formals), *size),
-                (Type::Tuple(src), Type::Tuple(fields)) => Type::Tuple(
-                    src.iter()
-                        .zip(fields)
-                        .map(|(src, ty)| minimum(src, ty, formals))
-                        .collect(),
-                ),
-                (Type::TypeApplied { args: src, .. }, Type::TypeApplied { name, args }) => {
-                    Type::TypeApplied {
-                        name: name.clone(),
-                        args: src
-                            .iter()
-                            .zip(args)
-                            .map(|(src, ty)| minimum(src, ty, formals))
-                            .collect(),
-                    }
-                }
-                (Type::MixedApplied { args: src, .. }, Type::MixedApplied { name, args }) => {
-                    Type::MixedApplied {
-                        name: name.clone(),
-                        args: src
-                            .iter()
-                            .zip(args)
-                            .map(|(src, arg)| match arg {
-                                StructArgument::Type(ty) => StructArgument::Type(minimum(
-                                    src.as_type().expect("resolved type argument"),
-                                    ty,
-                                    formals,
-                                )),
-                                StructArgument::Value(_) => arg.clone(),
-                            })
-                            .collect(),
-                    }
-                }
-                _ => ty.clone(),
+/// Compute the minimum layout using written formal occurrences. An alias
+/// expands to a concrete type, even if a struct in that expansion shares
+/// a name with a block type formal.
+fn minimum_type(source: &Type, ty: &Type, formals: &Bindings) -> Type {
+    match (source, ty) {
+        (Type::Named(name), _) if formals.declares(name) => Type::unsigned(1),
+        (_, Type::ParametricBits { width, .. }) => {
+            // A symbolic sign does not change the cost of a known
+            // width.
+            let width = match width.as_ref() {
+                Expr::Literal { ty: None, text } => text.parse().expect("resolved decimal width"),
+                _ => 1,
+            };
+            Type::unsigned(width)
+        }
+        (
+            Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
+            Type::ParametricArray { element, .. },
+        ) => Type::array(minimum_type(src, element, formals), 1),
+        (
+            Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
+            Type::Array { element, size },
+        ) => Type::array(minimum_type(src, element, formals), *size),
+        (Type::Tuple(src), Type::Tuple(fields)) => Type::Tuple(
+            src.iter()
+                .zip(fields)
+                .map(|(src, ty)| minimum_type(src, ty, formals))
+                .collect(),
+        ),
+        (Type::TypeApplied { args: src, .. }, Type::TypeApplied { name, args }) => {
+            Type::TypeApplied {
+                name: name.clone(),
+                args: src
+                    .iter()
+                    .zip(args)
+                    .map(|(src, ty)| minimum_type(src, ty, formals))
+                    .collect(),
             }
         }
+        (Type::MixedApplied { args: src, .. }, Type::MixedApplied { name, args }) => {
+            Type::MixedApplied {
+                name: name.clone(),
+                args: src
+                    .iter()
+                    .zip(args)
+                    .map(|(src, arg)| match arg {
+                        StructArgument::Type(ty) => StructArgument::Type(minimum_type(
+                            src.as_type().expect("resolved type argument"),
+                            ty,
+                            formals,
+                        )),
+                        StructArgument::Value(_) => arg.clone(),
+                    })
+                    .collect(),
+            }
+        }
+        _ => ty.clone(),
+    }
+}
+
+impl BlockPortTypes {
+    fn minimum_layout(&self, block: &Block, formals: &Bindings) -> Self {
         Self {
             params: block
                 .params
@@ -230,11 +230,66 @@ impl BlockPortTypes {
                 .zip(&self.params)
                 .map(|(src, p)| Param {
                     name: p.name.clone(),
-                    ty: minimum(&src.ty, &p.ty, formals),
+                    ty: minimum_type(&src.ty, &p.ty, formals),
                 })
                 .collect(),
-            result: minimum(&block.result, &self.result, formals),
+            result: minimum_type(&block.result, &self.result, formals),
         }
+    }
+}
+
+impl BlockCallbackFormal {
+    /// Resolve the independent parts of a callback signature and mark any
+    /// dimensions that need the earlier block bindings at the call site.
+    fn resolve<'m>(
+        callback: &CallbackParam,
+        formal_names: &BTreeSet<&str>,
+        bindings: &Bindings,
+        dimensions: ModuleDimensions<'_, 'm>,
+        types: &mut TypeResolver<'_, 'm>,
+    ) -> Result<Self, String> {
+        let mut resolve = |ty: &Type| {
+            resolve_type(
+                ty,
+                &|name| formal_names.contains(name),
+                Some(bindings),
+                dimensions,
+                types,
+                MAX_ELABORATION_DEPTH,
+            )
+        };
+        let signature = CallbackParam {
+            name: callback.name.clone(),
+            params: callback
+                .params
+                .iter()
+                .map(&mut resolve)
+                .collect::<Result<_, _>>()?,
+            result: resolve(&callback.result)?,
+        };
+        types.structs.update_imports(types.resolver)?;
+        let mut formal = BlockCallbackFormal::new(signature, bindings);
+        for (source, ty) in callback.params.iter().chain([&callback.result]).zip(
+            formal
+                .signature
+                .params
+                .iter()
+                .chain([&formal.signature.result]),
+        ) {
+            if dimensions.has_dependent_port_operand(source) {
+                formal.dependent_signature = true;
+                types
+                    .structs
+                    .validate_type(&minimum_type(source, ty, bindings))
+            } else {
+                types
+                    .structs
+                    .formal_shape(ty, MAX_ELABORATION_DEPTH, Some(bindings))
+                    .map(|_| ())
+            }
+            .map_err(|e| format!("callable parameter '{}': {e}", callback.name))?;
+        }
+        Ok(formal)
     }
 }
 
@@ -306,51 +361,98 @@ impl<'m> BlockTemplate<'m> {
     ) -> Result<Self, String> {
         let mut value_types = Vec::with_capacity(block.value_parametrics.len());
         let mut required_arguments = 0;
+        let inferable_values = super::direct_value_witnesses(
+            block.params.iter().map(|p| &p.ty).chain([&block.result]),
+        );
+        let result_context = if !block.type_params.is_empty()
+            && validate_inference_sources(
+                &block.type_params,
+                &block.params,
+                &block.callback_params,
+                None,
+            )
+            .is_err()
+        {
+            Some(super::ResultContext::TypeParameter)
+        } else {
+            let inputs = super::direct_value_witnesses(block.params.iter().map(|p| &p.ty));
+            block
+                .value_parametrics
+                .iter()
+                .rev()
+                .find(|p| {
+                    p.default.is_none()
+                        && inferable_values.contains(p.name.as_str())
+                        && !inputs.contains(p.name.as_str())
+                })
+                .map(|p| super::ResultContext::ExplicitValues(p.index + 1))
+        };
         if block.value_parametrics.iter().any(|p| p.default.is_some()) {
             let mut checker = types.struct_scope(dimensions);
             checker.function_type_bindings = Some(bindings.clone());
             checker.check_block_default_names(block)?;
         }
         let mut formal_names = BTreeSet::new();
+        let mut callback_indices = BTreeMap::new();
+        let mut callback_params = Vec::with_capacity(block.callback_params.len());
+        let mut formals = BlockDimensionFormals {
+            values: BTreeSet::new(),
+            types: bindings,
+        };
         for (index, formal) in block.parametric_bindings().enumerate() {
+            let mut formal_dimensions = dimensions;
+            formal_dimensions.block_formals = Some(&formals);
             match formal {
                 FunctionParametricRef::Callback(callback) => {
                     required_arguments = index + 1;
+                    callback_indices.insert(callback.name.clone(), callback_params.len());
+                    callback_params.push(BlockCallbackFormal::resolve(
+                        callback,
+                        &formal_names,
+                        bindings,
+                        formal_dimensions,
+                        types,
+                    )?);
                     formal_names.insert(callback.name.as_str());
                 }
                 FunctionParametricRef::Value(value) => {
-                    // A value formal shadows module declarations starting at
-                    // its own annotation, before its type or value is known.
+                    // The current name hides module declarations in its own
+                    // annotation. Only preceding values can determine its type.
                     formal_names.insert(value.name.as_str());
-                    if !block.type_params.is_empty()
-                        && references_formal(SourceNode::Annotation(&value.ty), |name| {
-                            bindings.declares(name)
-                        })
-                    {
-                        return Err(format!(
-                            "block value parametric '{}' requires a concrete type independent of the block's type parameters",
-                            value.name
-                        ));
-                    }
+                    let dependent = bindings.has_unbound_variable(&value.ty)
+                        || formal_dimensions.has_dependent_port_operand(&value.ty);
                     let ty = resolve_type(
                         &value.ty,
-                        &|name| formal_names.contains(name) || bindings.declares(name),
-                        None,
-                        dimensions,
+                        &|name| {
+                            formal_names.contains(name) || (!dependent && bindings.declares(name))
+                        },
+                        dependent.then_some(bindings),
+                        formal_dimensions,
                         types,
                         MAX_ELABORATION_DEPTH,
                     )?;
-                    if matches!(&ty, Type::Named(_)) {
-                        types.structs.update_imports(types.resolver)?;
-                        types.structs.validate_type(&ty)?;
-                    } else if !matches!(crate::typed::bits(&ty), Some((false, 1 | 32))) {
+                    // Functions permit a named alias to carry an aggregate.
+                    // The restriction applies to the written formal type.
+                    if matches!(
+                        value.ty,
+                        Type::Tuple(_) | Type::Array { .. } | Type::ParametricArray { .. }
+                    ) {
                         return Err(format!(
-                            "block value parametric '{}' must have type u32, bool, or a concrete struct",
+                            "block value parametric '{}' requires a bits, bool, enum, or struct type, got {ty}",
                             value.name
                         ));
                     }
-                    value_types.push(ty);
-                    if value.default.is_none() {
+                    types.structs.update_imports(types.resolver)?;
+                    if dependent {
+                        let minimum = minimum_type(&value.ty, &ty, bindings);
+                        types.structs.validate_type(&minimum)?;
+                        value_types.push(None);
+                    } else {
+                        types.structs.validate_type(&ty)?;
+                        value_types.push(Some(ty));
+                    }
+                    formals.values.insert(value.name.clone());
+                    if value.default.is_none() && !inferable_values.contains(value.name.as_str()) {
                         required_arguments = index + 1;
                     }
                 }
@@ -362,14 +464,6 @@ impl<'m> BlockTemplate<'m> {
             .chain(&block.reset)
             .chain(block.callback_params.iter().map(|p| &p.name))
             .chain(block.value_parametrics.iter().map(|p| &p.name));
-        let formals = BlockDimensionFormals {
-            values: block
-                .value_parametrics
-                .iter()
-                .map(|p| p.name.clone())
-                .collect(),
-            types: bindings,
-        };
         let mut port_dimensions = dimensions;
         port_dimensions.block_formals = Some(&formals);
         let (params, result) = resolve_signature(
@@ -380,43 +474,10 @@ impl<'m> BlockTemplate<'m> {
             port_dimensions,
             types,
         )?;
-        let mut callback_indices = BTreeMap::new();
-        let mut callback_params = Vec::with_capacity(block.callback_params.len());
-        for (index, callback) in block.callback_params.iter().enumerate() {
-            callback_indices.insert(callback.name.clone(), index);
-            let mut resolve = |ty: &Type| {
-                resolve_type(
-                    ty,
-                    &|name| callback_indices.contains_key(name) || formals.values.contains(name),
-                    Some(bindings),
-                    dimensions,
-                    types,
-                    MAX_ELABORATION_DEPTH,
-                )
-            };
-            let signature = CallbackParam {
-                name: callback.name.clone(),
-                params: callback
-                    .params
-                    .iter()
-                    .map(&mut resolve)
-                    .collect::<Result<_, _>>()?,
-                result: resolve(&callback.result)?,
-            };
-            callback_params.push(BlockCallbackFormal::new(signature, bindings));
-        }
         let TypeResolver {
             resolver, structs, ..
         } = types;
         structs.update_imports(resolver)?;
-        for formal in &callback_params {
-            let signature = &formal.signature;
-            for ty in signature.params.iter().chain([&signature.result]) {
-                structs
-                    .formal_shape(ty, MAX_ELABORATION_DEPTH, Some(bindings))
-                    .map_err(|e| format!("callable parameter '{}': {e}", signature.name))?;
-            }
-        }
         let (input_pattern_work, port_binding_work) = {
             if port_dimensions.has_dependent_signature(&params, &result) {
                 let types = params.iter().map(|p| &p.ty).chain([&result]);
@@ -472,6 +533,7 @@ impl<'m> BlockTemplate<'m> {
         }
         Ok(Self {
             block,
+            result_context,
             stages: dimensions.block_stages(block)?,
             ports,
             port_binding_work,
@@ -483,24 +545,84 @@ impl<'m> BlockTemplate<'m> {
         })
     }
 
-    /// Complete the caller's explicit value prefix in the block's own scope.
+    /// Bind explicit values and named callbacks in order. Each actual uses
+    /// the caller's scope. The declaration sees earlier values and any types
+    /// inferred from a callback's result.
+    pub(super) fn bind_explicit_formals(
+        &self,
+        caller: &mut BodyChecker<'_, 'm>,
+        actuals: &[Expr],
+        types: Bindings,
+        inferred: &mut InferredBindings<'_>,
+    ) -> Result<(Bindings, Vec<Rc<BoundCallback<'m>>>), String> {
+        let owner = &self.block.name;
+        let mut scope = ExplicitScope::default();
+        scope.types = Some(types);
+        let mut prior = None;
+        let mut slots = inferred.values.iter_mut().zip(&self.value_types);
+        let mut callbacks = Vec::with_capacity(self.callback_params.len());
+        for (formal, arg) in self.block.parametric_bindings().zip(actuals) {
+            match formal {
+                FunctionParametricRef::Value(formal) => {
+                    let (slot, fixed) = slots.next().expect("one slot per value formal");
+                    let ty =
+                        scope.evaluate(caller, owner, prior.take(), |definition| match fixed {
+                            Some(ty) => Ok(ty.clone()),
+                            None => definition.value_binding_type(formal),
+                        })?;
+                    let value = caller.parametric_value(arg, &ty).map_err(|e| {
+                        format!("value parametric '{}' of block '{owner}': {e}", formal.name)
+                    })?;
+                    let bound = slot.insert(BoundParametricValue { ty, value });
+                    prior = Some((formal.name.as_str(), &*bound));
+                }
+                FunctionParametricRef::Callback(callback) => {
+                    let index = callbacks.len();
+                    let formal = &self.callback_params[index];
+                    let name = callback_argument_name(arg)?;
+                    let bound = if formal.dependent_signature {
+                        let source =
+                            caller.callback_source(name, |head| caller.has_local_name(head))?;
+                        scope.evaluate(caller, owner, prior.take(), |definition| {
+                            definition.bind_dependent_block_callback(callback, &source)
+                        })
+                    } else {
+                        caller.resolve_block_callback(
+                            name,
+                            owner,
+                            index,
+                            formal,
+                            scope.types.as_mut().expect("block type bindings"),
+                        )
+                    }
+                    .map_err(|e| {
+                        format!(
+                            "callable parameter '{}' of block '{owner}': {e}",
+                            callback.name
+                        )
+                    })?;
+                    callbacks.push(bound);
+                    scope.names.insert(callback.name.clone());
+                }
+            }
+        }
+        Ok((scope.types.expect("block type bindings"), callbacks))
+    }
+
+    /// Complete omitted values in declaration order with inference and
+    /// defaults.
     pub(super) fn apply_value_defaults(
         &self,
         caller: &mut BodyChecker<'_, 'm>,
-        supplied: Vec<BoundParametricValue>,
+        supplied: Vec<Option<BoundParametricValue>>,
         types: &Bindings,
     ) -> Result<Vec<BoundParametricValue>, String> {
-        if self
-            .block
-            .value_parametrics
-            .iter()
-            .all(|p| p.default.is_none())
-        {
-            return Ok(supplied);
+        if self.value_types.is_empty() {
+            return Ok(Vec::new());
         }
         caller.with_value_definition(&self.block.name, |definition| {
             definition.function_type_bindings = Some(types.clone());
-            let mut supplied = supplied.iter();
+            let mut supplied = supplied.into_iter();
             let mut bound = Vec::with_capacity(self.value_types.len());
             for formal in self.block.parametric_bindings() {
                 match formal {
@@ -508,12 +630,15 @@ impl<'m> BlockTemplate<'m> {
                         definition.names.insert(callback.name.clone());
                     }
                     FunctionParametricRef::Value(formal) => {
-                        let ty = self.value_types[bound.len()].clone();
+                        let ty = match &self.value_types[bound.len()] {
+                            Some(ty) => ty.clone(),
+                            None => definition.value_binding_type(formal)?,
+                        };
                         let value = definition.value_or_default(
                             &self.block.name,
                             formal,
                             ty,
-                            supplied.next(),
+                            supplied.next().expect("one slot per value formal").as_ref(),
                         )?;
                         definition.bind_parametric_value(&formal.name, &value);
                         bound.push(value);
@@ -672,7 +797,9 @@ impl Bindings {
     ) -> Result<(), String> {
         charge(result.types.len())?;
         for (name, inferred) in &result.types {
-            let inferred = inferred.as_ref().expect("matched result type parameter");
+            let inferred = inferred.as_ref().ok_or_else(|| {
+                format!("cannot infer type parameter '{name}' from the callback result")
+            })?;
             let binding = self.types.get_mut(name).expect("declared type parameter");
             if let Some(prior) = binding {
                 charge(prior.comparison_nodes(inferred))?;
@@ -964,15 +1091,28 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
 }
 "#;
         crate::check_module(&parse_module(source)?)?;
-        for ty in ["T", "Wrapped<T>"] {
-            let symbolic = source.replace(
-                "stage<T, O: Wrapped<Options>>",
-                &format!("stage<T, O: {ty}>"),
+        for (formal_type, input_type) in [("T", "Wrapped<Options>"), ("Wrapped<T>", "Options")] {
+            let symbolic = source
+                .replace("O: Wrapped<Options>", &format!("O: {formal_type}"))
+                .replace("x: bool", &format!("x: {input_type}"))
+                .replace("(bool, u32)", &format!("({input_type}, u32)"));
+            crate::check_module(&parse_module(&symbolic)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unused_value_annotations_validate_independent_parts() -> Result<(), String> {
+        for (ty, reason) in [
+            ("u8[W]", "requires a bits, bool, enum, or struct type"),
+            ("uN[W + Missing]", "unknown value 'Missing'"),
+            ("Tagged<uN[W], true>", "expected u32, got bool"),
+        ] {
+            let source = format!(
+                "struct Tagged<T, N: u32> {{ x: T }} block stage<W: u32, K: {ty}>(clk) -> bool {{ true }}"
             );
-            assert_eq!(
-                crate::check_module(&parse_module(&symbolic)?).map(|_| ()),
-                Err("block 'stage': block value parametric 'O' requires a concrete type independent of the block's type parameters".into())
-            );
+            let error = crate::check_module(&parse_module(&source)?).unwrap_err();
+            assert!(error.contains(reason), "{ty}: {error}");
         }
         Ok(())
     }

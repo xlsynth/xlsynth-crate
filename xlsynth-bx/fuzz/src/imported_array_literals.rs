@@ -61,11 +61,15 @@ pub fn check_imported_array_literals(data: &[u8]) -> Result<(), String> {
             functions: "import lanes;".into(),
             params: params.into(),
             result,
-            body,
-            // Let the installed DSLX frontend decide whether independently
-            // written radix literals retain their signed bit-pattern meaning.
+            // The imported array formal constrains the stored BX binding.
+            // Pin its type at the declaration for the forward-flow DSLX
+            // checker.
+            body: if kind == 6 {
+                body
+            } else {
+                body.replace("let h =", &format!("let h: {element} ="))
+            },
             valid: match (signed, kind) {
-                (true, 5) => None,
                 (true, 2 | 4 | 6 | 7) => Some(false),
                 _ => Some(true),
             },

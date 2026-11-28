@@ -11,6 +11,92 @@ use xlsynth_bx::{check_module, check_source_with_options, parse_module};
 use xlsynth_pir::{IrValue, ir::NodePayload};
 
 #[test]
+fn shared_call_dimensions_infer_sign_and_width_independently() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn width<N: u32>(x: sN[N], y: uN[N]) -> u32 { N }
+fn signs<S: bool>(x: xN[S][4], y: xN[S][8]) -> u4 { x as u4 }
+fn observe() -> (u32, u32, u32) {
+    let x = 0xff;
+    let y = 0xf;
+    let shifted = ((x >> u1:1) as u32, (y >> u1:1) as u32);
+    let witness = (width(x, u16:0), signs(y, s8:0));
+    (shifted.0, shifted.1, witness.0)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:127, bits[32]:4294967295, bits[32]:16)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_value_arguments_and_named_map_constrain_earlier_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn get<K: u8>() -> u8 { K }
+fn mapped(x: s8) -> bool { x < s8:0 }
+fn observe() -> (u32, u32, u8, bool[1]) {
+    let k = 1;
+    let seen_k = (!k) as u32;
+    let x = 0xff;
+    let seen_x = (x >> u1:1) as u32;
+    (seen_k, seen_x, get<k>(), map([x], mapped))
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:254, bits[32]:4294967295, bits[8]:1, [bits[1]:1])")?
+    );
+    Ok(())
+}
+
+#[test]
+fn scoped_constexpr_operands_preserve_inferred_local_widths() -> Result<(), Box<dyn Error>> {
+    let argument = "({ let x = 1; let seen = (!x) as u32; let _ = take8(x); seen })";
+    let declarations = r#"
+fn take8(x: u8) -> u8 { x }
+fn get<K: u32>() -> u32 { K }
+fn add<K: u32>(x: u32) -> u32 { K + x }
+fn width<N: u32>(x: uN[N]) -> u32 { N }
+struct Tag<N: u32> { field: uN[N] }
+struct Mixed<T, N: u32> { field: uN[N], tag: T }
+"#;
+    for (expression, expected) in [
+        (format!("get<{{{argument}}}>()"), 254),
+        (format!("map([u32:0], add<{{{argument}}}>)[u32:0]"), 254),
+        (
+            format!("width((Tag<{{{argument}}}> {{ field: 0 }}).field)"),
+            254,
+        ),
+        (
+            format!("width((Mixed<u8, {{{argument}}}> {{ field: 0, tag: 0 }}).field)"),
+            254,
+        ),
+        (format!("width(zero!<Tag<{{{argument}}}>>().field)"), 254),
+        (format!("bit_count<uN[{argument}]>()"), 254),
+        (format!("width((uN[256]:7)[0+:uN[{argument}]])"), 254),
+        (
+            format!("get<{{{}}}>()", argument.replace("= 1;", "= zero!();")),
+            255,
+        ),
+    ] {
+        let source =
+            format!("{declarations} fn probe() -> u32 {{ {expression} }} const Q = probe();");
+        let checked = check_module(&parse_module(&source)?)?;
+        assert_eq!(
+            checked.constants()[0].value,
+            IrValue::make_ubits(32, expected)?,
+            "{expression}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn result_width_uses_a_value_parametric_or_input_shape() -> Result<(), Box<dyn Error>> {
     let source = r#"
 fn f<X: u32>() -> uN[X] { zero!() }

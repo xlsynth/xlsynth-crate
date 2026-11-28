@@ -386,7 +386,7 @@ impl BodyChecker<'_, '_> {
 
     /// Evaluate a compile-time Boolean in its lexical scope without emitting
     /// the predicate's temporary lets into the enclosing body.
-    fn constant_predicate(&mut self, predicate: &Expr) -> Result<bool, String> {
+    pub(super) fn constant_predicate(&mut self, predicate: &Expr) -> Result<bool, String> {
         self.with_erased_declaration(|checker| {
             let expr = checker.dslx_argument(predicate, &Type::Bool)?;
             checker

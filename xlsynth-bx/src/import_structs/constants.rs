@@ -2,6 +2,7 @@
 
 //! Read constexpr values from their declaring module in the frozen DSLX graph.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::rc::Rc;
 
@@ -13,23 +14,29 @@ use xlsynth_pir::{
 use super::{DeclId, ImportedStructs};
 use crate::ast::Type;
 use crate::check::ImportedValueShapes;
-use crate::dslx_import::TypeWitness;
+use crate::dslx_import::{FixedNativeSignature, TypeWitness};
 use crate::layout::Layouts;
 use crate::typed::{BoundParametricValue, CheckedConstant};
 
-/// Native constant declarations and the context that evaluated their
-/// initializers.
-struct ConstantOwner {
+/// Native declaration handles and the type information from their module.
+struct DeclarationOwner {
     context: dslx::TypeInfo,
     declarations: BTreeMap<String, dslx::ConstantDef>,
     templates: BTreeMap<String, dslx::StructDef>,
+    functions: BTreeMap<String, FixedFunction>,
+}
+
+/// A non-parametric function's declared types, reflected on first demand.
+struct FixedFunction {
+    function: dslx::Function,
+    signature: OnceCell<Rc<FixedNativeSignature>>,
 }
 
 /// Snapshot-scoped native declarations, materialized BX values and their
 /// layouts.
 #[derive(Default)]
 pub(super) struct ImportedConstants {
-    owners: BTreeMap<String, ConstantOwner>,
+    owners: BTreeMap<String, DeclarationOwner>,
     values: BTreeMap<String, Rc<CheckedConstant>>,
     shapes: ImportedValueShapes,
     default_demand: BTreeMap<DeclId, Rc<[bool]>>,
@@ -72,13 +79,14 @@ impl ImportedStructs {
 
     /// Index original AST handles once per owner without materializing any
     /// values.
-    fn index_constant_owner(&mut self, subject: &str, data: &mut ImportData) -> Result<(), String> {
+    fn index_owner(&mut self, subject: &str, data: &mut ImportData) -> Result<(), String> {
         if self.constants.owners.contains_key(subject) {
             return Ok(());
         }
         let (owner, context) = self.native_owner(subject, data)?;
         let mut declarations = BTreeMap::new();
         let mut templates = BTreeMap::new();
+        let mut functions = BTreeMap::new();
         for index in 0..owner.get_member_count() {
             match owner.get_member(index).to_matchable() {
                 Some(MatchableModuleMember::ConstantDef(def)) => {
@@ -90,18 +98,61 @@ impl ImportedStructs {
                         templates.insert(name, def);
                     }
                 }
-                _ => { /* Other declarations supply neither constants nor their templates. */ }
+                Some(MatchableModuleMember::Function(function)) if !function.is_parametric() => {
+                    functions.insert(
+                        function.get_identifier(),
+                        FixedFunction {
+                            function,
+                            signature: OnceCell::new(),
+                        },
+                    );
+                }
+                _ => { /* Other declarations do not supply a constexpr name or a fixed signature. */
+                }
             }
         }
         self.constants.owners.insert(
             subject.to_owned(),
-            ConstantOwner {
+            DeclarationOwner {
                 context,
                 declarations,
                 templates,
+                functions,
             },
         );
         Ok(())
+    }
+
+    /// Read concrete scalar and aggregate annotations in the declaring module.
+    /// The ordinary import checker resolves nominal identities on invocation.
+    pub(crate) fn fixed_function_signature(
+        &mut self,
+        subject: &str,
+        member: &str,
+        data: &mut ImportData,
+    ) -> Result<Option<Rc<FixedNativeSignature>>, String> {
+        self.index_owner(subject, data)?;
+        let owner = &self.constants.owners[subject];
+        let Some(fixed) = owner.functions.get(member) else {
+            return Ok(None);
+        };
+        let signature = fixed.signature.get_or_init(|| {
+            let reflect = |annotation: &dslx::TypeAnnotation| {
+                let ty = owner.context.get_type_for_type_annotation(annotation)?;
+                if ty.is_enum() || ty.is_struct() {
+                    return None;
+                }
+                crate::parser::parse_value_type(&ty.to_string().ok()?).ok()
+            };
+            let function = &fixed.function;
+            Rc::new(FixedNativeSignature {
+                params: (0..function.get_param_count())
+                    .map(|i| reflect(&function.get_param(i).get_type_annotation()))
+                    .collect(),
+                result: function.get_return_type().as_ref().and_then(reflect),
+            })
+        });
+        Ok(Some(Rc::clone(signature)))
     }
 
     /// Check omitted trailing struct bindings using the DSLX declaration's
@@ -113,7 +164,7 @@ impl ImportedStructs {
         mut previous: Vec<Option<BoundParametricValue>>,
         data: &mut ImportData,
     ) -> Result<(), String> {
-        self.index_constant_owner(subject, data)?;
+        self.index_owner(subject, data)?;
         let graph = Rc::clone(&self.graph);
         let template = graph
             .struct_template(subject, member)
@@ -163,7 +214,7 @@ impl ImportedStructs {
                 .public_struct_template_arity(&m.subject, &name)
                 .is_some()
         }) {
-            self.index_constant_owner(&module.subject, data)?;
+            self.index_owner(&module.subject, data)?;
             if self.constants.owners[&module.subject].templates.get(&name) == Some(def) {
                 self.bind_declaration(
                     def,
@@ -193,7 +244,7 @@ impl ImportedStructs {
         if !self.has_public_constant(subject, member) {
             return Err(format!("'{name}' is not a public DSLX constant"));
         }
-        self.index_constant_owner(subject, data)?;
+        self.index_owner(subject, data)?;
         let owner = &self.constants.owners[subject];
         let def = owner
             .declarations

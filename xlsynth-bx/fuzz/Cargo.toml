@@ -145,6 +145,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_binding_inference"
+path = "fuzz_targets/fuzz_bx_dslx_binding_inference.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_block_port_dimensions"
 path = "fuzz_targets/fuzz_bx_dslx_block_port_dimensions.rs"
 test = false

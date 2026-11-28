@@ -164,6 +164,39 @@ impl ImportedStructs {
         }
     }
 
+    /// A fully written annotation may omit a trailing sequence of declared
+    /// defaults.
+    pub(crate) fn has_struct_argument_defaults(
+        &self,
+        subject: &str,
+        member: &str,
+        supplied: usize,
+    ) -> bool {
+        self.graph
+            .struct_template(subject, member)
+            .and_then(|template| template.formals.get(supplied..))
+            .is_some_and(|rest| rest.iter().all(|formal| formal.default_expr.is_some()))
+    }
+
+    /// Check formal argument annotations against the frozen graph without
+    /// touching live import state.
+    pub(crate) fn isolated_formal_types(&self) -> Self {
+        Self::for_snapshot(Rc::clone(&self.graph), None)
+    }
+
+    /// Reuse a record specialization that ordinary checking has already
+    /// reflected.
+    pub(crate) fn cached_application(
+        &self,
+        subject: &str,
+        member: &str,
+        values: &[BoundParametricValue],
+    ) -> Option<Type> {
+        let spelling = instance_spelling(member, values).ok()?;
+        let index = self.named_layouts.get(&format!("{subject}::{spelling}"))?;
+        Some(Type::Named(self.definitions[*index].name.clone()))
+    }
+
     /// Pair public, concrete structs and enums, including aliases, with their
     /// native DSLX declaration handles.
     fn bind_exports(&mut self, data: &mut ImportData) -> Result<(), String> {

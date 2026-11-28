@@ -1,0 +1,374 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Solve the independent signedness and width constraints of inferred bit
+//! types.
+
+use std::collections::BTreeMap;
+
+use super::{BindingInference, InferredLiteral, Member, Refinements, Term, minima::Minima};
+use crate::ast::{Expr, Type};
+use crate::check::builtin_calls::BuiltinWidth;
+use crate::infer_literal::LiteralWidth;
+use crate::typed::bits;
+
+/// The width of a builtin result after its input acquires an exact width.
+pub(super) struct BuiltinWidthConstraint {
+    pub(super) input: Term,
+    pub(super) output: Term,
+    pub(super) builtin: BuiltinWidth,
+}
+
+/// Equality classes for one component of a bit type, with exact and minimum
+/// evidence.
+struct Dimension<T> {
+    parents: Vec<usize>,
+    fixed: BTreeMap<usize, (T, Option<T>)>,
+    minima: BTreeMap<usize, T>,
+}
+
+impl<T: Copy + Ord + std::fmt::Display> Dimension<T> {
+    fn new(count: usize) -> Self {
+        Self {
+            parents: (0..count).collect(),
+            fixed: BTreeMap::new(),
+            minima: BTreeMap::new(),
+        }
+    }
+
+    fn root(&mut self, mut i: usize) -> usize {
+        while self.parents[i] != i {
+            self.parents[i] = self.parents[self.parents[i]];
+            i = self.parents[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let a = self.root(a);
+        let b = self.root(b);
+        self.parents[a.max(b)] = a.min(b);
+    }
+
+    fn fix(&mut self, i: usize, value: T) {
+        let root = self.root(i);
+        let (first, conflict) = self.fixed.entry(root).or_insert((value, None));
+        if *first != value {
+            conflict.get_or_insert(value);
+        }
+    }
+
+    fn require(&mut self, i: usize, value: T) {
+        let root = self.root(i);
+        self.minima
+            .entry(root)
+            .and_modify(|v| *v = (*v).max(value))
+            .or_insert(value);
+    }
+
+    fn value(&mut self, i: usize) -> Option<T> {
+        let root = self.root(i);
+        self.fixed
+            .get(&root)
+            .map(|(v, _)| *v)
+            .or_else(|| self.minima.get(&root).copied())
+    }
+
+    fn check(&mut self, i: usize, name: &str, component: &str) -> Result<(), String> {
+        let root = self.root(i);
+        if let Some((a, Some(b))) = self.fixed.get(&root) {
+            return Err(format!(
+                "conflicting {component} for inferred binding '{name}': {a} and {b}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The literal minima from one full type class and whether a separate
+/// expression contributed to those minima. An isolated initializer keeps
+/// ordinary BX defaulting.
+struct Bounds {
+    minima: Minima,
+    first_owner: (Option<*const Expr>, Option<Term>),
+    separate: bool,
+    first_minimum: (bool, usize),
+    different_minima: bool,
+}
+
+impl BindingInference<'_, '_> {
+    /// Propagate exact input widths through builtin calls after all uses have
+    /// unified. Each dependent call is visited once, including nested calls.
+    fn propagate_builtin_widths(&mut self, width: &mut Dimension<usize>) -> Result<(), String> {
+        let mut dependents: BTreeMap<usize, Vec<(usize, BuiltinWidth)>> = BTreeMap::new();
+        for constraint in std::mem::take(&mut self.builtin_widths) {
+            let input = width.root(self.root(constraint.input).0);
+            let output = width.root(self.root(constraint.output).0);
+            dependents
+                .entry(input)
+                .or_default()
+                .push((output, constraint.builtin));
+        }
+        let mut pending: Vec<_> = dependents
+            .keys()
+            .filter_map(|&input| width.fixed.get(&input).map(|&(size, _)| (input, size)))
+            .collect();
+        while let Some((input, size)) = pending.pop() {
+            for (output, builtin) in dependents.remove(&input).unwrap_or_default() {
+                let computed = builtin.result_width(size)?;
+                if !width.fixed.contains_key(&output) && dependents.contains_key(&output) {
+                    pending.push((output, computed));
+                }
+                width.fix(output, computed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Materialize the known type of a data argument before elaborating its
+    /// callee's constexpr defaults and dependent annotations.
+    pub(super) fn known_type(&mut self, term: Term, remaining: &mut usize) -> Option<Type> {
+        self.term_type(
+            term,
+            &mut None,
+            false,
+            crate::check::MAX_ELABORATION_DEPTH,
+            remaining,
+        )
+    }
+
+    /// Reconstruct a complete type from concrete anchors or the solved
+    /// dimensions of a context-dependent result.
+    fn term_type(
+        &mut self,
+        term: Term,
+        solved: &mut Option<(&mut Dimension<bool>, &mut Dimension<usize>)>,
+        for_annotation: bool,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<Type> {
+        if depth == 0 || *remaining == 0 {
+            return None;
+        }
+        *remaining -= 1;
+        let root = self.root(term).0;
+        if let Some(ty) = &self.nodes[root].nominal {
+            return Some(ty.clone());
+        }
+        if let Some(ty) = self.materialize_record(root) {
+            return Some(ty);
+        }
+        if for_annotation && let Some(application) = self.imported_applications.get(&root) {
+            return Some(Type::Named(application.alias.clone()));
+        }
+        if let Some(arity) = self.nodes[root].arity {
+            if arity > *remaining {
+                return None;
+            }
+            let mut fields = Vec::with_capacity(arity);
+            for index in 0..arity {
+                let term = *self.nodes[root].members.get(&Member::Tuple(index))?;
+                fields.push(self.term_type(term, solved, for_annotation, depth - 1, remaining)?);
+            }
+            return Some(Type::Tuple(fields));
+        }
+        if let Some(&term) = self.nodes[root].members.get(&Member::Element) {
+            let size = match solved {
+                Some((_, width)) => width.value(root)?,
+                None => self.nodes[root].array_size?,
+            };
+            let element = self.term_type(term, solved, for_annotation, depth - 1, remaining)?;
+            return Some(Type::Array {
+                size,
+                element: Box::new(element),
+            });
+        }
+        match solved {
+            Some((sign, width)) => Some(Type::Bits {
+                signed: sign.value(root)?,
+                width: width.value(root)?,
+            }),
+            None => Some(self.anchors[self.nodes[root].anchor?].1.clone()),
+        }
+    }
+
+    pub(super) fn refinements(mut self) -> Result<Refinements, String> {
+        if self.record_work > crate::check::MAX_TYPE_SIZE {
+            return Err(format!(
+                "record field inference exceeds the expansion limit of {}",
+                crate::check::MAX_TYPE_SIZE
+            ));
+        }
+        let mut solved = Refinements::default();
+        if self.literals.is_empty() && self.contextual_calls.is_empty() {
+            return Ok(solved);
+        }
+        let mut sign = Dimension::new(self.nodes.len());
+        let mut width = Dimension::new(self.nodes.len());
+        for (a, b) in std::mem::take(&mut self.same_width) {
+            width.join(self.root(a).0, self.root(b).0);
+        }
+        for (a, b) in std::mem::take(&mut self.same_sign) {
+            sign.join(self.root(a).0, self.root(b).0);
+        }
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.parent == Term(i)
+                && let Some(length) = node.array_size
+            {
+                width.fix(i, length);
+            }
+        }
+        for (term, ty) in std::mem::take(&mut self.anchors) {
+            if let Some((s, w)) = bits(&ty) {
+                let root = self.root(term).0;
+                sign.fix(root, s);
+                width.fix(root, w);
+            }
+        }
+        for (term, s, w) in std::mem::take(&mut self.partial_bits) {
+            let root = self.root(term).0;
+            if let Some(s) = s {
+                sign.fix(root, s);
+            }
+            if let Some(w) = w {
+                width.fix(root, w);
+            }
+        }
+
+        self.propagate_builtin_widths(&mut width)?;
+
+        // A generic call may need a later argument or result use to
+        // supply its full type. Finish these probes before inserting
+        // literal minima, which alone cannot choose the specialization.
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        for (site, term) in std::mem::take(&mut self.exact_witness_probes) {
+            if solved.probe_types.contains_key(&site) {
+                // A nested call's result can also witness its enclosing call's
+                // input.
+                continue;
+            }
+            if let Some(ty) = self.term_type(
+                term,
+                &mut Some((&mut sign, &mut width)),
+                false,
+                crate::check::MAX_ELABORATION_DEPTH,
+                &mut remaining,
+            ) {
+                solved.retry_selectors |= self.prior_probe_types.get(&site) != Some(&ty);
+                solved.probe_types.insert(site, ty);
+            }
+        }
+
+        let mut classes = BTreeMap::new();
+        for (term, text, origin) in std::mem::take(&mut self.bounds) {
+            let root = self.root(term).0;
+            let origin = (origin, self.initial_classes.get(&term.0).copied());
+            let literal = LiteralWidth::parse(&text)?;
+            let minimum = (literal.negative, literal.width);
+            let bounds = classes.entry(root).or_insert_with(|| Bounds {
+                minima: Minima::default(),
+                first_owner: origin,
+                separate: false,
+                first_minimum: minimum,
+                different_minima: false,
+            });
+            bounds.separate |= origin != bounds.first_owner;
+            bounds.different_minima |= minimum != bounds.first_minimum;
+            bounds.minima.include(&literal);
+        }
+        for (&root, bounds) in &classes {
+            sign.require(root, bounds.minima.requires_signed());
+        }
+        for (&root, bounds) in &classes {
+            let s = sign.value(root).unwrap_or(false);
+            width.require(root, bounds.minima.width_for(s));
+        }
+        // Propagate exact evidence before falling back to literal minima. A
+        // newly selected arm may determine another guard's operand type.
+        let mut defaults = BTreeMap::new();
+        for (site, (term, observed)) in std::mem::take(&mut self.probe_inputs) {
+            let root = self.root(term).0;
+            if let (Some(s), Some(w)) = (sign.value(root), width.value(root)) {
+                let ty = Type::Bits {
+                    signed: s,
+                    width: w,
+                };
+                let sign_root = sign.root(root);
+                let width_root = width.root(root);
+                if observed.as_ref().and_then(bits) == Some((s, w)) {
+                    solved.probe_types.insert(site, ty);
+                } else if sign.fixed.contains_key(&sign_root)
+                    && width.fixed.contains_key(&width_root)
+                {
+                    solved.probe_types.insert(site, ty);
+                    solved.retry_selectors = true;
+                } else {
+                    defaults.insert(site, ty);
+                }
+            }
+        }
+        if !solved.retry_selectors && !defaults.is_empty() {
+            solved.probe_types.extend(defaults);
+            solved.retry_selectors = true;
+        }
+        if solved.retry_selectors {
+            // A guard checked with a provisional type can select a different
+            // arm on the next pass. Diagnose conflicts in the final selection.
+            return Ok(solved);
+        }
+        for InferredLiteral {
+            site,
+            term,
+            binding: name,
+            needs_exact_type,
+        } in std::mem::take(&mut self.literals)
+        {
+            let root = self.root(term).0;
+            let width_root = width.root(root);
+            let sign_root = sign.root(root);
+            if needs_exact_type
+                && !(width.fixed.contains_key(&width_root) && sign.fixed.contains_key(&sign_root))
+            {
+                continue;
+            }
+            sign.check(root, &name, "signedness")?;
+            width.check(root, &name, "widths")?;
+            let bounds = &classes[&root];
+            let s = sign.value(root).unwrap();
+            let w = width.value(root).unwrap();
+            let ty = Type::Bits {
+                signed: s,
+                width: w,
+            };
+            if !bounds.minima.fits(&ty) {
+                return Err(format!(
+                    "integer literal in inferred binding '{name}' does not fit in {ty}"
+                ));
+            }
+            if (bounds.separate && bounds.different_minima)
+                || width.fixed.contains_key(&width_root)
+                || sign.fixed.contains_key(&sign_root)
+                || w != bounds.minima.width_for(s)
+                || s != bounds.minima.requires_signed()
+            {
+                solved.literals.insert(site, ty);
+            }
+        }
+        for (initializer, term) in std::mem::take(&mut self.contextual_calls) {
+            if let Some(ty) = self.term_type(
+                term,
+                &mut Some((&mut sign, &mut width)),
+                true,
+                crate::check::MAX_ELABORATION_DEPTH,
+                &mut remaining,
+            ) {
+                solved.bindings.insert(initializer, ty);
+            }
+        }
+        solved.imported_applications = self
+            .imported_applications
+            .into_values()
+            .map(|application| (application.alias.clone(), application))
+            .collect();
+        Ok(solved)
+    }
+}

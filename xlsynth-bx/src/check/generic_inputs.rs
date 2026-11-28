@@ -6,10 +6,11 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::ast::{Expr, Param, Type};
-use crate::typed::{BoundParametricValue, TypedExpr, TypedExprKind as K};
+use crate::typed::{TypedExpr, TypedExprKind as K};
 
 use super::generic_blocks::Bindings;
 use super::struct_parametrics::StructWitness;
+use super::value_parametrics::InferredBindings;
 use super::{
     BlockParametricArguments, BlockSpecialization, BlockTemplate, BodyChecker, BranchSelector,
     MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, MatchSelector, TypeResolver, has_aggregate_literal,
@@ -165,8 +166,8 @@ impl<'m> BodyChecker<'_, 'm> {
         &mut self,
         template: &BlockTemplate<'m>,
         args: &[Expr],
-        callbacks: &[String],
-        supplied: Vec<BoundParametricValue>,
+        actuals: &[Expr],
+        expected: Option<&Type>,
     ) -> Result<BlockArguments<'m>, String> {
         let target = &template.block.name;
         let formals = &template.ports.params;
@@ -178,7 +179,7 @@ impl<'m> BodyChecker<'_, 'm> {
             ));
         }
         let previous = self.checking_callback_inputs;
-        self.checking_callback_inputs |= !callbacks.is_empty();
+        self.checking_callback_inputs |= !template.callback_params.is_empty();
         let call = self.with_scope_aliases(|checker| {
             let prepared = formals
                 .iter()
@@ -196,8 +197,8 @@ impl<'m> BodyChecker<'_, 'm> {
             checker.infer_prepared_inputs(
                 template,
                 prepared.iter().map(|arg| arg.as_ref()),
-                callbacks,
-                supplied,
+                actuals,
+                expected,
             )
         });
         self.checking_callback_inputs = previous;
@@ -210,8 +211,8 @@ impl<'m> BodyChecker<'_, 'm> {
         &mut self,
         template: &BlockTemplate<'m>,
         args: impl Iterator<Item = &'e Expr>,
-        actuals: &[String],
-        supplied: Vec<BoundParametricValue>,
+        actuals: &[Expr],
+        expected: Option<&Type>,
     ) -> Result<BlockArguments<'m>, String> {
         let target = template.block.name.as_str();
         // Source patterns retain the distinction between a type formal and
@@ -226,20 +227,36 @@ impl<'m> BodyChecker<'_, 'm> {
         let input_error =
             |p: &Param, e: String| format!("input '{}', call to block '{target}': {e}", p.name);
         let mut bindings = Bindings::new(type_params);
+        let mut inferred = InferredBindings::new(&template.block.value_parametrics, actuals.len());
+        if let Some(result) = expected {
+            bindings.infer_source_type(&template.block.result, result, self.structs, false)?;
+            inferred.infer(&template.block.result, result, self.structs, self.resolver)?;
+            inferred.finish_argument();
+        }
         let mut inputs = Vec::with_capacity(formals.len());
         self.charge_expansion("block input types", template.input_pattern_work)?;
         for (p, arg) in formals.iter().zip(args) {
             // An argument of type T[N] can supply T before a default computes N
             // from that type. The concrete port below checks the array length.
-            let pattern = if dependent {
-                InputPattern::Function(None)
+            let input = if inferred.needs_witness(&p.ty) {
+                let input = self.infer_parametric_input(
+                    &p.ty,
+                    arg,
+                    &mut bindings,
+                    &mut inferred,
+                    !type_params.is_empty(),
+                );
+                inferred.finish_argument();
+                input
             } else {
-                InputPattern::Block
-            };
-            inputs.push(
+                let pattern = if dependent || expected.is_some() && !type_params.is_empty() {
+                    InputPattern::Function(None)
+                } else {
+                    InputPattern::Block
+                };
                 self.infer_input(&p.ty, arg, &mut bindings, pattern)
-                    .map_err(|e| input_error(p, e))?,
-            );
+            };
+            inputs.push(input.map_err(|e| input_error(p, e))?);
         }
         self.infer_input_groups(
             &mut inputs,
@@ -247,27 +264,25 @@ impl<'m> BodyChecker<'_, 'm> {
             &mut bindings,
             &format!("block '{target}'"),
         )?;
-        let mut callbacks = Vec::with_capacity(actuals.len());
-        for (index, (formal, actual)) in template.callback_params.iter().zip(actuals).enumerate() {
-            let error = |e: String| {
-                format!(
-                    "callable parameter '{}' of block '{target}': {e}",
-                    formal.signature.name
-                )
-            };
-            let callback = self
-                .resolve_block_callback(actual, target, index, formal, &mut bindings)
-                .map_err(error)?;
-            callbacks.push(callback);
-        }
+        let (bindings, callbacks) =
+            template.bind_explicit_formals(self, actuals, bindings, &mut inferred)?;
         for name in type_params {
             if bindings.get(name).is_none() {
+                let hint = if bindings
+                    .referenced_parameters(formals.iter().map(|port| &port.ty))
+                    .contains(name)
+                {
+                    "give a data argument an explicit type"
+                } else {
+                    "give the block result an explicit type"
+                };
                 return Err(format!(
-                    "cannot infer type parameter '{name}' in call to block '{target}'; give a data argument an explicit type"
+                    "cannot infer type parameter '{name}' in call to block '{target}'; {hint}"
                 ));
             }
         }
-        let values = template.apply_value_defaults(self, supplied, &bindings)?;
+        self.infer_contextual_defaults(&mut inputs, formals, target, &bindings, &mut inferred)?;
+        let values = template.apply_value_defaults(self, inferred.values, &bindings)?;
         let path = self.specialization.map_or(&[][..], |s| s.path.as_slice());
         let specialization = self
             .specializations
@@ -293,14 +308,16 @@ impl<'m> BodyChecker<'_, 'm> {
             .into_iter()
             .zip(&specialization.interface.params)
             .map(|(input, p)| {
-                if self.dslx_value_context
-                    && let Some(expr) = input.source()
-                {
-                    self.check_dslx_argument_widths(expr, &p.ty)
-                        .map_err(|e| input_error(p, e))?;
-                }
-                self.finish_input(input, &p.ty)
-                    .map_err(|e| input_error(p, e))
+                // Once the port type is known, unsized let bindings can adopt
+                // its width. During inference their existing types can still
+                // supply a missing block binding.
+                self.with_parametric_context(|checker| {
+                    if let Some(expr) = input.source() {
+                        checker.check_dslx_argument_widths(expr, &p.ty)?;
+                    }
+                    checker.finish_input(input, &p.ty)
+                })
+                .map_err(|e| input_error(p, e))
             })
             .collect::<Result<_, _>>()?;
         Ok(BlockArguments {

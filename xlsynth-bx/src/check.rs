@@ -13,9 +13,9 @@ use xlsynth_pir::{IrBits, IrValue};
 use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, Block, BlockStages, CallbackParam, Expr, ExternBlock, ExternFn, ForIterable,
-    Function, FunctionParametricRef, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument,
-    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern, Module, Param,
+    SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef, StructLiteralArgs,
+    StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
 use crate::infer_literal::{
@@ -26,6 +26,7 @@ use crate::infer_literal::{
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
 use crate::warnings::WarningCollector;
+mod binding_inference;
 mod builtin_arrays;
 mod builtin_calls;
 mod builtin_types;
@@ -346,6 +347,50 @@ fn compatible(a: &Type, b: &Type) -> bool {
     }
 }
 
+/// Compute the concatenation result from two independently typed operands.
+fn concat_type(left: &Type, right: &Type) -> Result<Type, String> {
+    Ok(match (left, right) {
+        (
+            Type::Array { element, size },
+            Type::Array {
+                element: other,
+                size: tail,
+            },
+        ) => {
+            if !compatible(element, other) {
+                return Err(format!(
+                    "array concatenation requires matching element types, got {element} and {other}"
+                ));
+            }
+            Type::Array {
+                element: element.clone(),
+                size: size
+                    .checked_add(*tail)
+                    .ok_or("concatenation length overflow")?,
+            }
+        }
+        (Type::Array { .. }, _) | (_, Type::Array { .. }) => {
+            return Err(format!(
+                "array concatenation requires two arrays, got {left} and {right}"
+            ));
+        }
+        _ => {
+            let (Some((false, left_width)), Some((false, right_width))) = (bits(left), bits(right))
+            else {
+                return Err(format!(
+                    "bit concatenation requires unsigned operands, got {left} and {right}"
+                ));
+            };
+            Type::Bits {
+                signed: false,
+                width: left_width
+                    .checked_add(right_width)
+                    .ok_or("concatenation width overflow")?,
+            }
+        }
+    })
+}
+
 /// Data arguments and output wires of a local or linked child.
 struct BlockInterface {
     params: Vec<Param>,
@@ -365,6 +410,9 @@ struct BlockPortLayout {
 /// scope.
 struct BlockTemplate<'m> {
     block: &'m Block,
+    /// Parametrics that need the caller's result type to choose a
+    /// specialization.
+    result_context: Option<ResultContext>,
     /// Module constants give every specialization the same local port stages.
     stages: BlockStages<u64>,
     ports: BlockPortTypes,
@@ -373,9 +421,9 @@ struct BlockTemplate<'m> {
     port_binding_work: usize,
     /// Written input type nodes matched against data on every dependent call.
     input_pattern_work: usize,
-    /// Concrete annotation for each value formal, resolved in declaration
-    /// scope.
-    value_types: Vec<Type>,
+    /// Fixed annotations resolve at declaration. Dependent ones resolve with
+    /// the earlier constexpr values and inferred types at specialization.
+    value_types: Vec<Option<Type>>,
     /// Position after the last required value or callback in the explicit
     /// prefix.
     required_arguments: usize,
@@ -574,15 +622,15 @@ impl<'m> BlockSpecializations<'m> {
             values,
             callbacks,
         } = arguments;
-        // Even a cache hit hashes the record's contents and nominal name.
-        // A specialized struct name can contain large phantom arguments.
+        // Even a cache hit hashes the value and any nominal type name.
+        // Single-word scalar values have fixed lookup cost.
         for value in &values {
-            let Type::Named(name) = &value.ty else {
-                continue;
+            let work = match &value.ty {
+                Type::Named(name) | Type::Enum { name, .. } => name
+                    .len()
+                    .saturating_add(crate::typed::constant_work(&value.value)),
+                _ => crate::typed::constant_work(&value.value).saturating_sub(1),
             };
-            let work = name
-                .len()
-                .saturating_add(crate::typed::constant_work(&value.value));
             self.expansion_work = self.expansion_work.saturating_add(work);
             if self.expansion_work > MAX_TYPE_SIZE {
                 return Err(format!(
@@ -1507,6 +1555,24 @@ fn type_parameter_references<'a>(ty: &'a Type, result: &mut Vec<&'a str>) {
     );
 }
 
+/// Bare names in dimensions and nominal value arguments can be inferred from a
+/// concrete signature. A computed expression gets checked after binding.
+fn direct_value_witnesses<'a>(types: impl Iterator<Item = &'a Type>) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    for ty in types {
+        type_dependencies(
+            ty,
+            |_, _| {},
+            |expr| {
+                if let Expr::Name(name) = expr {
+                    names.insert(name.as_str());
+                }
+            },
+        );
+    }
+    names
+}
+
 /// A symbolic mixed application retains constexpr arguments until its type
 /// arguments bind.
 fn has_mixed_application(ty: &Type) -> bool {
@@ -1615,7 +1681,6 @@ impl<'a> Declarations<'a> {
         if let Some(function) = local {
             let dimensions = self.module_dimensions(name);
             for callback in &function.callback_params {
-                declare(&mut names, &callback.name)?;
                 let mut resolve = |ty: &Type| {
                     self.check_type_visibility(ty, dimensions.position, |_| false)?;
                     resolve_type(
@@ -1636,6 +1701,7 @@ impl<'a> Declarations<'a> {
                         .collect::<Result<_, _>>()?,
                     result: resolve(&callback.result)?,
                 });
+                declare(&mut names, &callback.name)?;
             }
             if !callback_params.is_empty() {
                 self.function_templates.insert(name, function);
@@ -3466,8 +3532,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         for p in &interface.params {
             self.bind_data_parameter(&p.name, &p.ty);
         }
+        let body = self.infer_function_bindings(&function.body, &interface.result)?;
         let output = self
-            .scoped_result(&function.body, Some(&interface.result), false)
+            .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
         let bindings = self
             .statements
@@ -3553,7 +3620,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         for p in &interface.params {
             c.bind_data_parameter(&p.name, &p.ty);
         }
-        c.body(block, &block.statements, false)?;
+        // An invariant returns one Boolean before the prover's lemma tuple is
+        // built.
+        let result = if invariant.is_some() {
+            &interface.outputs[0].ty
+        } else {
+            &interface.result
+        };
+        let body = c.infer_block_bindings(block, result)?;
+        c.body(block, &body.statements, false)?;
         for (name, driven) in &c.wires {
             if !driven {
                 return Err(format!("wire '{name}' has no driver"));
@@ -3565,15 +3640,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
         }
         c.statement_span = block.source.as_ref().map(|source| source.output);
-        // An invariant returns one Boolean. Check the trailing expression
-        // against that type before building the tuple the prover reads.
-        let result = if invariant.is_some() {
-            &interface.outputs[0].ty
-        } else {
-            &interface.result
-        };
         let main = c
-            .scoped_result(&block.output, Some(result), true)
+            .scoped_result(&body.output, Some(result), true)
             .map_err(|e| format!("result: {e}"))?;
         let output = if let Some(property) = invariant {
             // Field 0 is the returned predicate. Each #[lemma] gets the next
@@ -3718,26 +3786,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let spec;
         let template = self.decls.templates.get(target);
         let (symbol, child) = if let Some(template) = template {
-            let mut values = Vec::with_capacity(template.block.value_parametrics.len());
-            let mut callbacks = Vec::with_capacity(template.callback_params.len());
-            for (formal, actual) in template.block.parametric_bindings().zip(parametrics) {
-                match formal {
-                    FunctionParametricRef::Value(formal) => {
-                        let ty = template.value_types[values.len()].clone();
-                        let value = self.parametric_value(actual, &ty).map_err(|e| {
-                            format!(
-                                "value parametric '{}' of block '{target}': {e}",
-                                formal.name
-                            )
-                        })?;
-                        values.push(BoundParametricValue { ty, value });
-                    }
-                    FunctionParametricRef::Callback(_) => {
-                        callbacks.push(generic_blocks::callback_argument_name(actual)?.to_owned());
-                    }
-                }
-            }
-            let call = self.generic_inputs(template, args, &callbacks, values)?;
+            let call = self.generic_inputs(template, args, parametrics, expected)?;
             spec = call.specialization;
             prepared = Some(call.inputs.into_iter());
             (spec.name.as_str(), &spec.interface)
@@ -6501,49 +6550,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 // literals. The result type does not size their elements.
                 let l = self.inferred_expr(left)?;
                 let r = self.inferred_expr(right)?;
-                let ty = match (&l.ty, &r.ty) {
-                    (
-                        Type::Array { element, size },
-                        Type::Array {
-                            element: other,
-                            size: tail,
-                        },
-                    ) => {
-                        if !compatible(element, other) {
-                            return Err(format!(
-                                "array concatenation requires matching element types, got {element} and {other}"
-                            ));
-                        }
-                        Type::Array {
-                            element: element.clone(),
-                            size: size
-                                .checked_add(*tail)
-                                .ok_or("concatenation length overflow")?,
-                        }
-                    }
-                    (Type::Array { .. }, _) | (_, Type::Array { .. }) => {
-                        return Err(format!(
-                            "array concatenation requires two arrays, got {} and {}",
-                            l.ty, r.ty
-                        ));
-                    }
-                    _ => {
-                        let (Some((false, left_width)), Some((false, right_width))) =
-                            (bits(&l.ty), bits(&r.ty))
-                        else {
-                            return Err(format!(
-                                "bit concatenation requires unsigned operands, got {} and {}",
-                                l.ty, r.ty
-                            ));
-                        };
-                        Type::Bits {
-                            signed: false,
-                            width: left_width
-                                .checked_add(right_width)
-                                .ok_or("concatenation width overflow")?,
-                        }
-                    }
-                };
+                let ty = concat_type(&l.ty, &r.ty)?;
                 self.structs.validate_type(&ty)?;
                 (ty, l, r)
             }
@@ -6664,7 +6671,7 @@ block scalar<N: u32>() -> bool { true }
                 let args = BlockParametricArguments {
                     bindings: bindings.clone(),
                     values: vec![BoundParametricValue {
-                        ty: template.value_types[0].clone(),
+                        ty: template.value_types[0].clone().expect("fixed test formal"),
                         value,
                     }],
                     callbacks: Vec::new(),
