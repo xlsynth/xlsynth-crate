@@ -1890,15 +1890,7 @@ impl<'s> Parser<'s> {
             if self.peek(0) == ">" {
                 return Err(self.error("expected a function parameter"));
             }
-            for (formal, kind) in
-                declared_parametrics(&self.tokens[self.pos..], is_function_identifier)
-            {
-                if kind == StructParametricKind::Type {
-                    self.type_params.insert(formal);
-                    self.bind_local(formal, NameKind::FunctionTypeParameter);
-                    self.hide_callable(formal);
-                }
-            }
+            self.bind_inferred_type_parameters(is_function_identifier);
             self.list(">", |p| {
                 if p.peek(1) != ":" || p.peek(2) == "type" {
                     type_params.push(p.take_identifier(is_use_identifier)?);
@@ -1971,11 +1963,22 @@ impl<'s> Parser<'s> {
         })
     }
 
+    /// Inferred type parameters are in scope throughout the template header,
+    /// including literal annotations in earlier constexpr defaults.
+    fn bind_inferred_type_parameters(&mut self, is_formal_name: fn(&str) -> bool) {
+        for (formal, kind) in declared_parametrics(&self.tokens[self.pos..], is_formal_name) {
+            if kind == StructParametricKind::Type {
+                self.type_params.insert(formal);
+                self.bind_local(formal, NameKind::FunctionTypeParameter);
+                self.hide_callable(formal);
+            }
+        }
+    }
+
     /// Parse a named callable in a function or block's compile-time parameter
     /// list.
     fn callback_param(&mut self) -> Result<CallbackParam, String> {
         let name = self.take_identifier(is_use_identifier)?;
-        self.bind_local_name(&name);
         self.expect(":")?;
         self.expect("fn")?;
         self.expect("(")?;
@@ -2239,6 +2242,8 @@ impl<'s> Parser<'s> {
         if self.peek(0) == ">" {
             return Err(self.error("expected a block type parameter"));
         }
+        self.dependent_types = true;
+        self.bind_inferred_type_parameters(is_identifier);
         let mut names = BTreeSet::new();
         self.list(">", |p| {
             let token = p.tokens[p.pos];
@@ -2256,26 +2261,22 @@ impl<'s> Parser<'s> {
                 ));
             }
             match annotation {
-                Some("fn") => params.callback_params.push(p.callback_param()?),
+                Some("fn") => {
+                    let callback = p.callback_param()?;
+                    p.shadow_callable(&callback.name);
+                    params.callback_params.push(callback);
+                }
                 None | Some("type") => {
                     let name = p.ident()?;
                     if p.eat(":") {
                         p.expect("type")?;
                     }
-                    p.type_params.insert(token.text);
                     params.type_params.push(name);
                 }
                 Some(_) => {
                     let formal = p.value_parametric(
                         params.value_parametrics.len() + params.callback_params.len(),
                     )?;
-                    if formal.ty.constructor_head().is_none()
-                        && !matches!(crate::typed::bits(&formal.ty), Some((false, 1 | 32)))
-                    {
-                        return Err(p.error(
-                            "block value parameters require type 'u32', 'bool', or a concrete struct",
-                        ));
-                    }
                     params.value_parametrics.push(formal);
                 }
             }
@@ -8022,6 +8023,22 @@ block stage<T, N: u32, F: fn(T) -> T, M: u32>(clk, x: T) -> T {
     }
 
     #[test]
+    fn block_and_function_value_annotations_share_generic_syntax() -> Result<(), String> {
+        let formals = "W: u8, E: Mode, K: T = {T:0}, T: type, V: sN[W], R: Record<T, W>";
+        let source = format!(
+            "enum Mode : u2 {{ A = 0 }} struct Record<U, N: u8> {{ x: U }}
+             fn sample<{formals}>(x: T) -> T {{ x }}
+             block stage<{formals}>(clk, x: T) -> T {{ x }}"
+        );
+        let module = parse_module(&source)?;
+        let function = &module.functions[0];
+        let block = &module.blocks[0];
+        assert_eq!(block.type_params, function.type_params);
+        assert_eq!(block.value_parametrics, function.value_parametrics);
+        Ok(())
+    }
+
+    #[test]
     fn block_parameter_lists_require_distinct_binders() {
         for (params, error) in [
             ("<>", "expected a block type parameter"),
@@ -8036,7 +8053,6 @@ block stage<T, N: u32, F: fn(T) -> T, M: u32>(clk, x: T) -> T {
                 "duplicate block callable parameter 'F'",
             ),
             ("<T, T: u32>", "duplicate block value parameter 'T'"),
-            ("<N: u8>", "block value parameters require type 'u32'"),
             ("<SPLIT: bool = false>", "expected '{'"),
             ("<T = u32>", "expected ','"),
             ("<T,,U>", "expected identifier"),

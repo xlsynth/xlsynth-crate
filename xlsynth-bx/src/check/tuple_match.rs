@@ -294,6 +294,38 @@ impl BodyChecker<'_, '_> {
         Ok(widths)
     }
 
+    /// Evaluate a constexpr match selector without checking or capturing any
+    /// arm.
+    pub(super) fn select_const_match(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+    ) -> Result<(usize, BindingInitializer), String> {
+        self.with_erased_declaration(|checker| {
+            checker.with_match_bytecode(|checker| {
+                checker.with_prepared_value(subject, |checker, subject| {
+                    let selector = checker.check_match_selector(subject, arms, MatchKind::Const)?;
+                    let value = checker
+                        .checked_constant_for(&selector.subject, ConstantUse::MatchSubject)?
+                        .ok_or("subject must evaluate to a compile-time constant")?;
+                    let index = selector.selected_arm(&value)?;
+                    let ty = selector.subject.ty;
+                    let widths = if arms[index].has_bindings() {
+                        checker.match_binding_widths(subject, &ty, arms)?
+                    } else {
+                        None
+                    };
+                    let value = TypedExpr {
+                        ty,
+                        kind: TypedExprKind::Literal(value),
+                    };
+                    Ok((index, BindingInitializer { value, widths }))
+                })
+            })
+        })
+        .map_err(|err| format!("const match: {err}"))
+    }
+
     /// Select a compile-time match arm and capture its projected constants in
     /// the caller's alias scope so its result can receive contextual types.
     pub(super) fn const_match_arm<'e>(
@@ -301,31 +333,7 @@ impl BodyChecker<'_, '_> {
         subject: &Expr,
         arms: &'e [MatchArm],
     ) -> Result<Cow<'e, Expr>, String> {
-        let (selected, init) = self
-            .with_erased_declaration(|checker| {
-                checker.with_match_bytecode(|checker| {
-                    checker.with_prepared_value(subject, |checker, subject| {
-                        let selector =
-                            checker.check_match_selector(subject, arms, MatchKind::Const)?;
-                        let value = checker
-                            .checked_constant_for(&selector.subject, ConstantUse::MatchSubject)?
-                            .ok_or("subject must evaluate to a compile-time constant")?;
-                        let index = selector.selected_arm(&value)?;
-                        let ty = selector.subject.ty;
-                        let widths = if arms[index].has_bindings() {
-                            checker.match_binding_widths(subject, &ty, arms)?
-                        } else {
-                            None
-                        };
-                        let value = TypedExpr {
-                            ty,
-                            kind: TypedExprKind::Literal(value),
-                        };
-                        Ok((index, BindingInitializer { value, widths }))
-                    })
-                })
-            })
-            .map_err(|err| format!("const match: {err}"))?;
+        let (selected, init) = self.select_const_match(subject, arms)?;
 
         for (index, arm) in arms.iter().enumerate() {
             if index != selected {

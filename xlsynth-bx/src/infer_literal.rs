@@ -328,22 +328,13 @@ impl Minimum {
 
     /// Count the fewest bits that hold the unsigned or two's-complement value.
     fn from_literal(text: &str) -> Result<Self, String> {
-        let signed = text.starts_with('-');
-        let (digits, radix) = radix_digits(text.strip_prefix('-').unwrap_or(text));
-        let magnitude = BigUint::parse_bytes(digits.as_bytes(), radix)
-            .ok_or_else(|| format!("invalid integer literal '{text}'"))?;
-        let mut width = magnitude.bits();
-        // -2^k fits in k+1 signed bits. Other nonzero negative values need
-        // another bit beyond their magnitude. Both 0 and -0 have width zero.
-        if signed && width != 0 && magnitude.count_ones() != 1 {
-            width += 1;
-        }
+        let literal = LiteralWidth::parse(text)?;
         Ok(Self {
-            width: usize::try_from(width).map_err(|_| "integer literal is too wide")?,
-            signed,
+            width: literal.width,
+            signed: literal.negative,
             bound_scope: None,
             infer_at_use: false,
-            has_prefix: radix != 10,
+            has_prefix: literal.prefixed,
             origin: None,
             has_inline_literal: true,
             needs_accumulator_type: None,
@@ -384,6 +375,34 @@ impl Minimum {
             has_inline_literal: self.has_inline_literal || other.has_inline_literal,
             needs_accumulator_type: self.needs_accumulator_type.or(other.needs_accumulator_type),
         }
+    }
+}
+
+/// Minimum width of a written integer, preserving signed and bit-pattern
+/// spellings.
+pub(crate) struct LiteralWidth {
+    pub(crate) width: usize,
+    pub(crate) negative: bool,
+    pub(crate) prefixed: bool,
+}
+
+impl LiteralWidth {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let negative = text.starts_with('-');
+        let (digits, radix) = radix_digits(text.strip_prefix('-').unwrap_or(text));
+        let magnitude = BigUint::parse_bytes(digits.as_bytes(), radix)
+            .ok_or_else(|| format!("invalid integer literal '{text}'"))?;
+        let mut width = magnitude.bits();
+        // -2^k fits in k+1 signed bits. Other nonzero negative values need
+        // another bit beyond their magnitude. Both 0 and -0 have width zero.
+        if negative && width != 0 && magnitude.count_ones() != 1 {
+            width += 1;
+        }
+        Ok(Self {
+            width: usize::try_from(width).map_err(|_| "integer literal is too wide")?,
+            negative,
+            prefixed: radix != 10,
+        })
     }
 }
 

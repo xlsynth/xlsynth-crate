@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Collect shared type constraints before materializing the values of local
+//! lets.
+
+use super::{
+    BUILTIN_PREFIX, Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver,
+    ResultContext, StructTable,
+};
+use crate::ast::{Block, Expr, Stmt, Type};
+use crate::typed::{ConstantFunctions, TypedExprKind};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+mod calls;
+mod conditions;
+mod dimensions;
+mod expressions;
+mod minima;
+mod rewrite;
+
+/// The source annotations needed to materialize this body's inferred types.
+#[derive(Default)]
+struct Refinements {
+    literals: BTreeMap<*const Expr, Type>,
+    bindings: BTreeMap<*const Expr, Type>,
+    /// Types needed to evaluate selectors whose lexical operands were open.
+    probe_types: BTreeMap<*const Expr, Type>,
+    retry_selectors: bool,
+    /// Imported applications available for identity lookup when committing a
+    /// factory's type.
+    imported_applications: BTreeMap<String, calls::ImportedApplication>,
+}
+
+impl Refinements {
+    fn is_empty(&self) -> bool {
+        self.literals.is_empty() && self.bindings.is_empty()
+    }
+
+    /// A nominal result was resolved in its declaration scope. Preserve that
+    /// identity even if the caller imports it under a different name.
+    fn preserve_nominal_results(
+        &mut self,
+        checker: &mut BodyChecker<'_, '_>,
+    ) -> Result<(), String> {
+        let mut pending = self.bindings.values_mut().collect::<Vec<_>>();
+        let mut aliases = BTreeMap::new();
+        let mut imports = BTreeMap::new();
+        while let Some(ty) = pending.pop() {
+            match ty {
+                Type::Named(nominal) => {
+                    if let Some(application) = self.imported_applications.get(nominal) {
+                        imports.insert(nominal.clone(), application);
+                    } else {
+                        let name = format!("$inferred_result_{}", aliases.len());
+                        let ty = std::mem::replace(ty, Type::Named(name.clone()));
+                        aliases.insert(name, ty);
+                    }
+                }
+                Type::Array { element, .. } => pending.push(element),
+                Type::Tuple(fields) => pending.extend(fields),
+                _ => { /* Builtin types and explicit enum identities need no alias. */ }
+            }
+        }
+        // Commit only imports selected for a factory. Term identifiers give
+        // this lookup a deterministic order, and subject/member retain
+        // declaration scope.
+        for (name, application) in imports {
+            let ty = checker.resolver.resolve_applied(
+                &application.subject,
+                &application.member,
+                &application.values,
+            )?;
+            checker.structs.update_imports(checker.resolver)?;
+            aliases.insert(name, ty);
+        }
+        checker
+            .local_type_aliases
+            .extend(aliases.into_iter().map(|(name, ty)| {
+                (
+                    name,
+                    super::scope::LocalTypeAlias {
+                        ty,
+                        can_construct: false,
+                        constructor: None,
+                    },
+                )
+            }));
+        Ok(())
+    }
+}
+
+impl Declarations<'_> {
+    fn contextual_binding_call(&self, expr: &Expr) -> bool {
+        let (name, explicit) = match expr {
+            Expr::Call { name, .. } => (name.as_str(), 0),
+            Expr::ParametricCall {
+                name, parametrics, ..
+            } => (name.as_str(), parametrics.len()),
+            _ => return false,
+        };
+        name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name) == "zero!"
+            || match self
+                .result_context
+                .get(name)
+                .or_else(|| self.templates.get(name)?.result_context.as_ref())
+            {
+                Some(ResultContext::TypeParameter) => true,
+                Some(ResultContext::ExplicitValues(n)) => explicit < *n,
+                None => false,
+            }
+    }
+}
+
+/// Source operands of a block after its shared literal types have been
+/// resolved.
+pub(super) struct InferredBlock<'s> {
+    pub(super) statements: Cow<'s, [Stmt]>,
+    pub(super) output: Cow<'s, Expr>,
+}
+
+impl<'s> InferredBlock<'s> {
+    fn borrowed(block: &'s Block) -> Self {
+        Self {
+            statements: Cow::Borrowed(&block.statements),
+            output: Cow::Borrowed(&block.output),
+        }
+    }
+}
+
+/// A type variable. Every reference to a lexical binding uses its declaration's
+/// variable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Term(usize);
+
+/// Structural positions whose type variables must also unify when their parents
+/// unify.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Member {
+    Element,
+    Tuple(usize),
+    Field(String),
+    /// Parameter position within a particular record declaration.
+    RecordArgument(String, usize),
+}
+
+/// A union-find class together with its observed tuple or array member types.
+struct Node {
+    parent: Term,
+    size: usize,
+    members: BTreeMap<Member, Term>,
+    arity: Option<usize>,
+    array_size: Option<usize>,
+    is_bits: bool,
+    /// First exact bits type in this class, indexed into the anchor list.
+    anchor: Option<usize>,
+    nominal: Option<Type>,
+}
+
+/// An integer initializer that can acquire a type from uses of its binding.
+struct InferredLiteral {
+    site: *const Expr,
+    term: Term,
+    binding: String,
+    /// A generic call can consume a caller-supplied type for its argument.
+    /// Its own unsized argument is insufficient to choose a specialization.
+    needs_exact_type: bool,
+}
+
+/// Declaration-site and call-site constraints for one concrete BX body.
+struct BindingInference<'a, 'm> {
+    decls: &'a Declarations<'m>,
+    structs: &'a mut StructTable<'m>,
+    resolver: &'a mut ImportResolver,
+    functions: Option<&'a mut super::FunctionSpecializations<'m>>,
+    types: Option<&'a Bindings>,
+    callbacks: BTreeMap<&'a str, &'a CallbackParam>,
+    unqualified_builtin_map: bool,
+    nodes: Vec<Node>,
+    /// Updates whose index has yet to acquire a scalar or tuple shape.
+    indexed_updates: BTreeMap<usize, Vec<(Term, Term)>>,
+    anchors: Vec<(Term, Type)>,
+    literals: Vec<InferredLiteral>,
+    initializer_literals: Vec<InferredLiteral>,
+    initializer_needs_result: bool,
+    /// Independent inferred fields at declaration, before later expressions
+    /// unite them.
+    initial_classes: BTreeMap<usize, Term>,
+    contextual_calls: Vec<(*const Expr, Term)>,
+    bounds: Vec<(Term, String, Option<*const Expr>)>,
+    origin: Option<*const Expr>,
+    partial_bits: Vec<(Term, Option<bool>, Option<usize>)>,
+    same_width: Vec<(Term, Term)>,
+    builtin_widths: Vec<dimensions::BuiltinWidthConstraint>,
+    same_sign: Vec<(Term, Term)>,
+    names: BTreeMap<String, expressions::Local>,
+    aliases: BTreeMap<String, Term>,
+    nominal_types: BTreeMap<String, Term>,
+    /// Unobserved record fields grouped by type class and source field name.
+    record_fields: BTreeMap<usize, BTreeMap<Member, Vec<calls::RecordField<'m>>>>,
+    /// Fully determined record applications awaiting a request for nominal
+    /// identity.
+    record_applications: BTreeMap<usize, calls::RecordApplication<'m>>,
+    /// Closed imported applications used as source annotations only after
+    /// constraints are solved.
+    imported_applications: BTreeMap<usize, calls::ImportedApplication>,
+    record_work: usize,
+    /// Scalar constexpr bindings available to type dimensions and selectors.
+    uses_scalar_context: bool,
+    prior_probe_types: &'a BTreeMap<*const Expr, Type>,
+    /// Integer declarations read by a constexpr probe and the type used there.
+    probe_inputs: BTreeMap<*const Expr, (Term, Option<Type>)>,
+    /// Complete types supplied by later uses of data or results of a generic
+    /// call.
+    exact_witness_probes: Vec<(*const Expr, Term)>,
+    /// Open literals in lexical initializers, including nested scopes replayed
+    /// as part of an enclosing constexpr value.
+    probe_literals: BTreeMap<*const Expr, Term>,
+    constant_functions: Option<ConstantFunctions>,
+    constant_budgets: super::ConstantBudgets,
+    function_position: Option<usize>,
+    block_position: Option<usize>,
+    shadows: Vec<expressions::Shadow>,
+}
+
+impl BindingInference<'_, '_> {
+    fn fresh(&mut self) -> Term {
+        let id = Term(self.nodes.len());
+        self.nodes.push(Node {
+            parent: id,
+            size: 1,
+            members: BTreeMap::new(),
+            arity: None,
+            array_size: None,
+            is_bits: false,
+            anchor: None,
+            nominal: None,
+        });
+        id
+    }
+
+    fn fresh_bits(&mut self) -> Term {
+        let term = self.fresh();
+        self.nodes[term.0].is_bits = true;
+        term
+    }
+
+    /// Link the replacement to the element at the depth selected by its index.
+    /// A scalar consumes one dimension and a tuple consumes its arity.
+    fn update_edge(&mut self, index: Term, array: Term, value: Term) -> Option<(Term, Term)> {
+        let node = &self.nodes[index.0];
+        let Some(depth) = node.arity.or(node.is_bits.then_some(1)) else {
+            self.indexed_updates
+                .entry(index.0)
+                .or_default()
+                .push((array, value));
+            return None;
+        };
+        let element = (0..depth).fold(array, |t, _| self.member(t, Member::Element));
+        Some((element, value))
+    }
+
+    fn root(&mut self, mut id: Term) -> Term {
+        while self.nodes[id.0].parent != id {
+            let parent = self.nodes[id.0].parent;
+            let grandparent = self.nodes[parent.0].parent;
+            self.nodes[id.0].parent = grandparent;
+            id = grandparent;
+        }
+        id
+    }
+
+    fn same(&mut self, lhs: Term, rhs: Term) {
+        let mut pending = vec![(lhs, rhs)];
+        while let Some((a, b)) = pending.pop() {
+            let mut a = self.root(a);
+            let mut b = self.root(b);
+            if a == b {
+                continue;
+            }
+            if self.nodes[a.0].size < self.nodes[b.0].size {
+                std::mem::swap(&mut a, &mut b);
+            }
+            self.nodes[b.0].parent = a;
+            self.nodes[a.0].size += self.nodes[b.0].size;
+            self.nodes[a.0].arity = self.nodes[a.0].arity.or(self.nodes[b.0].arity);
+            self.nodes[a.0].array_size = self.nodes[a.0].array_size.or(self.nodes[b.0].array_size);
+            self.nodes[a.0].anchor = self.nodes[a.0].anchor.or(self.nodes[b.0].anchor);
+            self.nodes[a.0].is_bits |= self.nodes[b.0].is_bits;
+            if self.nodes[a.0].nominal.is_none() {
+                self.nodes[a.0].nominal = self.nodes[b.0].nominal.take();
+            }
+            if let Some(ty) = self.imported_applications.remove(&b.0) {
+                self.imported_applications.entry(a.0).or_insert(ty);
+            }
+            if let Some(application) = self.record_applications.remove(&b.0) {
+                self.record_applications.entry(a.0).or_insert(application);
+            }
+            if let Some(fields) = self.record_fields.remove(&b.0) {
+                for (member, declarations) in fields {
+                    if let Some(&term) = self.nodes[a.0].members.get(&member) {
+                        self.constrain_record_field(term, declarations, &mut pending);
+                    } else {
+                        self.record_fields
+                            .entry(a.0)
+                            .or_default()
+                            .entry(member)
+                            .or_default()
+                            .extend(declarations);
+                    }
+                }
+            }
+            for (member, ty) in std::mem::take(&mut self.nodes[b.0].members) {
+                if let Some(declarations) = self
+                    .record_fields
+                    .get_mut(&a.0)
+                    .and_then(|fields| fields.remove(&member))
+                {
+                    self.constrain_record_field(ty, declarations, &mut pending);
+                }
+                match self.nodes[a.0].members.entry(member) {
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(ty);
+                    }
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        pending.push((*entry.get(), ty))
+                    }
+                }
+            }
+            if let Some(updates) = self.indexed_updates.remove(&b.0) {
+                self.indexed_updates.entry(a.0).or_default().extend(updates);
+            }
+            if (self.nodes[a.0].is_bits || self.nodes[a.0].arity.is_some())
+                && let Some(updates) = self.indexed_updates.remove(&a.0)
+            {
+                for (array, value) in updates {
+                    pending.extend(self.update_edge(a, array, value));
+                }
+            }
+        }
+    }
+
+    fn member(&mut self, parent: Term, member: Member) -> Term {
+        let parent = self.root(parent);
+        if let Some(&ty) = self.nodes[parent.0].members.get(&member) {
+            return ty;
+        }
+        let ty = self.fresh();
+        let declarations = self
+            .record_fields
+            .get_mut(&parent.0)
+            .and_then(|fields| fields.remove(&member));
+        self.nodes[parent.0].members.insert(member, ty);
+        if let Some(declarations) = declarations {
+            let mut edges = Vec::new();
+            self.constrain_record_field(ty, declarations, &mut edges);
+            for (a, b) in edges {
+                self.same(a, b);
+            }
+        }
+        ty
+    }
+
+    fn tuple(&mut self, fields: &[Term]) -> Term {
+        let result = self.fresh();
+        let node = &mut self.nodes[result.0];
+        node.arity = Some(fields.len());
+        node.members.extend(
+            fields
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, field)| (Member::Tuple(i), field)),
+        );
+        result
+    }
+
+    fn array(&mut self, element: Term) -> Term {
+        let result = self.fresh();
+        self.nodes[result.0]
+            .members
+            .insert(Member::Element, element);
+        result
+    }
+
+    /// Translate the known part of a source annotation into exact bit types and
+    /// member constraints.
+    fn concrete(&mut self, ty: &Type) -> Term {
+        self.annotation(ty, true)
+    }
+
+    fn canonical(&mut self, ty: &Type) -> Term {
+        self.annotation(ty, false)
+    }
+
+    fn annotation(&mut self, ty: &Type, lexical: bool) -> Term {
+        if lexical
+            && let Some((name, args)) = ty.struct_application()
+            && let Some(term) = self.lexical_struct(name, args, /* is_annotation= */ true)
+        {
+            return term;
+        }
+        match ty {
+            Type::Tuple(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|ty| self.annotation(ty, lexical))
+                    .collect::<Vec<_>>();
+                self.tuple(&fields)
+            }
+            Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
+                let field = self.annotation(element, lexical);
+                let result = self.array(field);
+                self.nodes[result.0].array_size = match ty {
+                    Type::Array { size, .. } => Some(*size),
+                    Type::ParametricArray { size, .. } if lexical => self.dimension_value(size),
+                    _ => None,
+                };
+                result
+            }
+            Type::Named(name) => {
+                if lexical && let Some(&alias) = self.aliases.get(name) {
+                    return alias;
+                }
+                if lexical && let Some(ty) = self.types.and_then(|bindings| bindings.get(name)) {
+                    return self.canonical(ty);
+                }
+                if let Some(alias) = self.decls.type_aliases.get(name.as_str()) {
+                    return self.canonical(&alias.ty);
+                }
+                if let Some(definition) = self.structs.local_enum(name) {
+                    return self.canonical(&definition.ty());
+                }
+                if let Some(&term) = self.nominal_types.get(name) {
+                    return term;
+                }
+                let term = self.fresh();
+                if let Ok(def) = self.structs.definition(name) {
+                    self.nominal_types.insert(name.clone(), term);
+                    self.nodes[term.0].nominal = Some(Type::Named(name.clone()));
+                    for field in def.fields.clone() {
+                        let ty = self.canonical(&field.ty);
+                        self.nodes[term.0]
+                            .members
+                            .insert(Member::Field(field.name.clone()), ty);
+                    }
+                }
+                term
+            }
+            Type::ParametricBits { signed, width } => {
+                let term = self.fresh_bits();
+                if lexical
+                    && let (Some(signed), Some(width)) =
+                        (self.signedness_value(signed), self.dimension_value(width))
+                {
+                    self.nodes[term.0].anchor = Some(self.anchors.len());
+                    self.anchors.push((term, Type::Bits { signed, width }));
+                }
+                term
+            }
+            Type::Bool | Type::Bits { .. } => {
+                let term = self.fresh_bits();
+                self.nodes[term.0].anchor = Some(self.anchors.len());
+                self.anchors.push((term, ty.clone()));
+                term
+            }
+            Type::Enum { .. } => {
+                let term = self.fresh();
+                self.nodes[term.0].nominal = Some(ty.clone());
+                term
+            }
+            _ => self.fresh(), // Other type applications are resolved during specialization.
+        }
+    }
+}
+
+impl<'a, 'm> BodyChecker<'a, 'm> {
+    fn is_contextual_binding_call(&self, expr: &Expr) -> bool {
+        self.decls.contextual_binding_call(expr)
+    }
+    fn binding_inference<'s>(
+        &'s mut self,
+        uses_scalar_context: bool,
+        prior_probe_types: &'s BTreeMap<*const Expr, Type>,
+    ) -> BindingInference<'s, 'm> {
+        let unqualified_builtin_map = self.is_builtin_map("map", |_| false).unwrap_or(false);
+        let callbacks = self
+            .callback_indices()
+            .into_iter()
+            .flatten()
+            .map(|(name, &i)| (name.as_str(), self.bound_formal(i).0))
+            .collect();
+        let mut infer = BindingInference {
+            callbacks,
+            unqualified_builtin_map,
+            decls: self.decls,
+            structs: self.structs,
+            resolver: self.resolver,
+            functions: self.function_registry.as_deref_mut(),
+            types: self
+                .function_type_bindings
+                .as_ref()
+                .or_else(|| self.specialization.map(|s| &s.bindings)),
+            nodes: Vec::new(),
+            indexed_updates: BTreeMap::new(),
+            anchors: Vec::new(),
+            literals: Vec::new(),
+            initializer_literals: Vec::new(),
+            initializer_needs_result: false,
+            initial_classes: BTreeMap::new(),
+            contextual_calls: Vec::new(),
+            bounds: Vec::new(),
+            origin: None,
+            partial_bits: Vec::new(),
+            same_width: Vec::new(),
+            builtin_widths: Vec::new(),
+            same_sign: Vec::new(),
+            names: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            nominal_types: BTreeMap::new(),
+            record_fields: BTreeMap::new(),
+            record_applications: BTreeMap::new(),
+            imported_applications: BTreeMap::new(),
+            record_work: 0,
+            uses_scalar_context,
+            prior_probe_types,
+            probe_inputs: BTreeMap::new(),
+            exact_witness_probes: Vec::new(),
+            probe_literals: BTreeMap::new(),
+            constant_functions: None,
+            constant_budgets: super::ConstantBudgets::default(),
+            function_position: self.function_position,
+            block_position: self.block_position,
+            shadows: Vec::new(),
+        };
+        for (name, ty) in &self.values {
+            let term = infer.canonical(ty);
+            let literal = self
+                .function_values
+                .get(name)
+                .and_then(|typed| match &typed.kind {
+                    TypedExprKind::Literal(value) => Some((typed, value)),
+                    _ => None,
+                });
+            infer.names.insert(
+                name.clone(),
+                expressions::Local {
+                    ty: term,
+                    boolean: literal.and_then(|(_, value)| value.to_bool().ok()),
+                    dimension: literal.and_then(|(_, value)| {
+                        xlsynth_pir::ir_value_utils::ir_bits_to_usize(value.as_bits().ok()?)
+                    }),
+                    constant: literal.filter(|_| uses_scalar_context).map(|(typed, _)| {
+                        Box::new(conditions::ScalarConstant::Known(typed.clone()))
+                    }),
+                },
+            );
+        }
+        infer
+    }
+
+    /// Retry constexpr selection when a later use determines a selector input's
+    /// type. Each pass visits only the arm selected by its known operands.
+    fn binding_refinements(
+        &mut self,
+        statements: &[Stmt],
+        body: &Expr,
+        ty: &Type,
+        needs: rewrite::InferenceNeeds,
+    ) -> Result<Refinements, String> {
+        let mut prior_types = BTreeMap::new();
+        let mut constant_functions = self
+            .function_registry
+            .as_ref()
+            .map(|registry| ConstantFunctions::new(Rc::clone(&registry.available)));
+        let mut constant_budgets = super::ConstantBudgets::default();
+        let mut remaining = super::MAX_TYPE_SIZE;
+        loop {
+            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior_types);
+            infer.constant_functions = constant_functions.take();
+            infer.constant_budgets = std::mem::take(&mut constant_budgets);
+            infer.statements(statements);
+            let result = infer.expr(body, None);
+            let expected = infer.canonical(ty);
+            infer.same(result, expected);
+            constant_functions = infer.constant_functions.take();
+            constant_budgets = std::mem::take(&mut infer.constant_budgets);
+            let work = infer.nodes.len();
+            let solved = infer.refinements()?;
+            if !solved.retry_selectors {
+                return Ok(solved);
+            }
+            remaining = remaining.checked_sub(work).ok_or_else(|| {
+                format!(
+                    "constexpr binding inference exceeds the work limit of {}",
+                    super::MAX_TYPE_SIZE
+                )
+            })?;
+            prior_types = solved.probe_types;
+        }
+    }
+
+    pub(super) fn infer_function_bindings<'s>(
+        &mut self,
+        body: &'s Expr,
+        ty: &Type,
+    ) -> Result<Cow<'s, Expr>, String> {
+        let Some(needs) = rewrite::needs_binding_inference(&[], body, |expr| {
+            self.is_contextual_binding_call(expr)
+        })?
+        else {
+            return Ok(Cow::Borrowed(body));
+        };
+        let mut solved = self.binding_refinements(&[], body, ty, needs)?;
+        solved.preserve_nominal_results(self)?;
+        Ok(if solved.is_empty() {
+            Cow::Borrowed(body)
+        } else {
+            Cow::Owned(rewrite::refine_expr(body, &solved))
+        })
+    }
+
+    pub(super) fn infer_block_bindings<'s>(
+        &mut self,
+        block: &'s Block,
+        ty: &Type,
+    ) -> Result<InferredBlock<'s>, String> {
+        let Some(needs) =
+            rewrite::needs_binding_inference(&block.statements, &block.output, |expr| {
+                self.is_contextual_binding_call(expr)
+            })?
+        else {
+            return Ok(InferredBlock::borrowed(block));
+        };
+        let mut solved = self.binding_refinements(&block.statements, &block.output, ty, needs)?;
+        solved.preserve_nominal_results(self)?;
+        if solved.is_empty() {
+            return Ok(InferredBlock::borrowed(block));
+        }
+        Ok(InferredBlock {
+            statements: Cow::Owned(rewrite::refine_statements(&block.statements, &solved)),
+            output: Cow::Owned(rewrite::refine_expr(&block.output, &solved)),
+        })
+    }
+}

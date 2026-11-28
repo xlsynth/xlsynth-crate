@@ -147,7 +147,7 @@ fn specializing_a_block_checks_the_types_of_forwarded_struct_arguments()
             format!("block 'top': let 'q': call to block 'stage': {context}expected u32, got bool"),
         );
         // N may be one, in which case S is a valid argument for Value.
-        let dependent = source.replace("<32, S>", "<N, S>");
+        let dependent = called.replace("<32, S>", "<N, S>");
         check_module_with_options(&parse_module(&dependent)?, &options)?;
     }
     Ok(())
@@ -653,6 +653,287 @@ pub block circuit(x: uN[128]) -> (uN[128], uN[128]) {
 }
 
 #[test]
+fn signed_block_parametrics_preserve_all_reset_bits_and_reuse_specializations()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+type Word = sN[96];
+block capture<V: Word = {Word:-2}>(clk, x: Word) -> Word {
+    reg q: Word = V;
+    q := x;
+    q
+}
+pub block circuit(clk, x: Word) -> (Word, Word, Word) {
+    let a = capture(x);
+    let b = capture<{-2}>(x);
+    let c = capture<Word:0x1_ffff_ffff_ffff_fffe>(x);
+    (a, b, c)
+}
+"#;
+    let package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    let circuit = package.get_top_block().ok_or("missing circuit")?;
+    let [a, b, c] = circuit.instantiations.as_slice() else {
+        panic!("expected three capture instances");
+    };
+    assert_eq!(a.block, b.block);
+    assert_ne!(b.block, c.block);
+    for (instance, reset) in [
+        (a, "bits[96]:0xffff_ffff_ffff_ffff_ffff_fffe"),
+        (c, "bits[96]:0x1_ffff_ffff_ffff_fffe"),
+    ] {
+        let capture = package
+            .get_block(&instance.block)
+            .ok_or("missing capture")?;
+        let [q] = capture.registers.as_slice() else {
+            panic!("expected one register");
+        };
+        assert_eq!(q.reset_value, Some(IrValue::parse_typed(reset)?));
+    }
+    Ok(())
+}
+
+#[test]
+fn input_and_result_inference_supply_dependent_block_defaults() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(combinational_block)]
+block mask<N: u32, V: uN[N] = {N as uN[N]}>(x: uN[N]) -> uN[N] { x ^ V }
+#[allow(combinational_block)]
+block seed<N: u32, V: uN[N] = {N as uN[N]}>() -> uN[N] { V }
+#[allow(combinational_block)]
+block clear<T>() -> T { zero!<T>() }
+pub block circuit(x: u11) -> (u11, u5, (u9, bool)) {
+    let masked = mask(x);
+    let seeded: u5 = seed();
+    let cleared: (u9, bool) = clear();
+    (masked, seeded, cleared)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[IrValue::make_ubits(11, 255)?]),
+        IrValue::parse_typed("(bits[11]:244, bits[5]:5, (bits[9]:0, bits[1]:0))")?,
+    );
+    Ok(())
+}
+
+#[test]
+fn expected_block_result_constrains_earlier_uses_of_a_literal_binding() -> Result<(), Box<dyn Error>>
+{
+    let source = r#"
+#[allow(combinational_block)]
+block add<T, BIAS: T = {T:1}>(x: T) -> T { x + BIAS }
+#[allow(combinational_block)]
+block invert<N: u32>(x: uN[N]) -> uN[N] { !x }
+pub block circuit() -> (u16, u8, u8, u1) {
+    let x = 1;
+    let earlier = add(x);
+    let y: u8 = add(x);
+    let z: u8 = invert(x);
+    let unconstrained = 1;
+    let compact = add(unconstrained);
+    (earlier as u16, y, z, compact)
+}
+"#;
+    let mut package = compile(
+        source,
+        empty_package("typed_call"),
+        ResetBehavior::default(),
+    )?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[]),
+        IrValue::parse_typed("(bits[16]:2, bits[8]:2, bits[8]:254, bits[1]:0)")?
+    );
+    let typed = parse_module(&source.replace("let x = 1;", "let x: u1 = 1;"))?;
+    assert_eq!(
+        check_module(&typed).unwrap_err(),
+        "block 'circuit': let 'y': input 'x', call to block 'add': expected u8, got u1"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_later_use_types_generic_call_literal_arguments() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(combinational_block)]
+block same<N:u32>(x:uN[N]) -> uN[N] { x }
+fn pair<T>(x:T, y:T) -> (T,T) { (x,y) }
+pub block circuit() -> (u8,(s7,s7)) {
+    let a = same(1);
+    let b = pair(-1,2);
+    (a,b)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[]),
+        IrValue::parse_typed("(bits[8]:1, (bits[7]:127, bits[7]:2))")?,
+    );
+    Ok(())
+}
+
+#[test]
+fn computed_parametric_port_dimensions_type_earlier_literal_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+const OFFSET = u32:3;
+fn next(x: u32) -> u32 { x + u32:1 }
+#[allow(combinational_block)]
+block pass<N:u32={OFFSET + u32:1}, W:u32={N + N}>(x:uN[W]) -> bool { x == 1 }
+fn odd<N:u32>(x:uN[next(N)]) -> bool { x == 1 }
+pub block circuit() -> (u16, u16, u16, bool, bool, bool) {
+    let OFFSET = u32:6;
+    let a = 1;
+    let b = 1;
+    let c = 1;
+    let first = (!a) as u16;
+    let second = (!b) as u16;
+    let third = (!c) as u16;
+    let defaulted = pass(a);
+    let explicit = pass<{OFFSET + u32:1}>(b);
+    let calculated = odd<{next(OFFSET)}>(c);
+    (first, second, third, defaulted, explicit, calculated)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[]),
+        IrValue::parse_typed(
+            "(bits[16]:254, bits[16]:16382, bits[16]:254, bits[1]:1, bits[1]:1, bits[1]:1)"
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+fn inferred_data_widths_and_record_defaults_type_dependent_port_operands()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Options { width:u32 }
+const DEFAULT = Options { width:u32:12 };
+#[allow(combinational_block)]
+block selected<C:Options={DEFAULT}>(x:uN[C.width]) -> bool { x == 1 }
+fn wider<N:u32>(xs:u7[N], x:uN[N+u32:1]) -> bool { x == 1 }
+fn next_width<N:u32>(witness:uN[N], x:uN[N+u32:1]) -> bool { x == 1 }
+pub block circuit(xs:u7[2]) -> (u16, u16, u16, bool, bool, bool) {
+    let a = 1;
+    let b = 1;
+    let first = (!a) as u16;
+    let second = (!b) as u16;
+    let c = 1;
+    let witness = 1;
+    let third = (!c) as u16;
+    let ok = selected(a);
+    let wide = wider(xs, b);
+    let late = next_width(witness, c);
+    let typed:u7 = witness;
+    (first, second, third, ok, wide, late)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    let input = IrValue::parse_typed("[bits[7]:0, bits[7]:0]")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[input]),
+        IrValue::parse_typed(
+            "(bits[16]:4094, bits[16]:6, bits[16]:254, bits[1]:1, bits[1]:1, bits[1]:1)"
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+fn expected_results_and_projected_data_witnesses_type_computed_input_widths()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(combinational_block)]
+block draw<N:u32>(x:uN[N+u32:1]) -> uN[N] { x as uN[N] }
+fn combine<N:u32, M:u32>(anchor:uN[M], x:uN[N+M]) -> (bool,uN[N]) { (true,x as uN[N]) }
+pub block circuit() -> (u16,u16,u16,u8,(bool,u8),(bool,u8)) {
+    let a = 1;
+    let b = 1;
+    let c = 1;
+    let anchor = 1;
+    let observed = ((!a) as u16, (!b) as u16, (!c) as u16);
+    let result = draw(a);
+    let inverted = combine(!anchor,b);
+    let projected = combine((anchor,true).0,c);
+    let _:u3 = anchor;
+    (observed.0,observed.1,observed.2,result,inverted,projected)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[]),
+        IrValue::parse_typed(
+            "(bits[16]:510, bits[16]:2046, bits[16]:2046, bits[8]:1, (bits[1]:1, bits[8]:1), (bits[1]:1, bits[8]:1))"
+        )?,
+    );
+    Ok(())
+}
+
+#[test]
+fn enum_block_parametrics_keep_definition_scope_and_caller_identity() -> Result<(), Box<dyn Error>>
+{
+    let directory = tempdir()?;
+    let options = search_paths(&[directory.path()]);
+    fs::write(
+        directory.path().join("settings.bx"),
+        r#"
+pub enum Phase: u8 { Cold = 2, Hot = 7 }
+type Mode = Phase;
+const DEFAULT = Phase::Cold;
+#[allow(combinational_block)]
+block configured<T, INIT: T>(x: T) -> T { INIT }
+pub block stage<P: Mode = {DEFAULT}>(x: Phase) -> Phase {
+    let q = configured<P>(x);
+    q
+}
+"#,
+    )?;
+    let source = r#"
+use settings;
+enum Phase: u8 { Hot = 7 }
+const DEFAULT = settings::Phase::Hot;
+pub block circuit(x: settings::Phase) -> (u8, u8) {
+    let a = settings::stage(x);
+    let b = settings::stage<DEFAULT>(x);
+    (a as u8, b as u8)
+}
+"#;
+    let mut package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[IrValue::make_ubits(8, 7)?]),
+        IrValue::parse_typed("(bits[8]:2, bits[8]:7)")?,
+    );
+    for (argument, diagnostic) in [
+        ("{Phase::Hot}", "got Phase"),
+        ("u8:7", "got u8"),
+        ("x", "requires a compile-time constant"),
+    ] {
+        let wrong = source.replace("stage<DEFAULT>", &format!("stage<{argument}>"));
+        let error = check_module_with_options(&parse_module(&wrong)?, &options).unwrap_err();
+        assert!(error.contains(diagnostic), "{argument}: {error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn value_and_callable_arguments_follow_declaration_order() -> Result<(), Box<dyn Error>> {
     let source = r#"
 fn inc(x: u8) -> u8 { x + u8:1 }
@@ -685,6 +966,35 @@ pub block pipeline(clk, x: u8) -> (u8, u32) {
     assert_eq!(
         eval_fn_in_package_value(&package, &function, &[input]),
         expected
+    );
+    Ok(())
+}
+
+#[test]
+fn a_dependent_callback_result_types_the_next_block_value_argument() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn extend(x: u4) -> u8 { x as u8 }
+fn truncate(x: u12) -> s6 { x as s6 }
+#[allow(combinational_block)]
+block adjust<Out, N: u32, F: fn(uN[N]) -> Out, OFFSET: Out>(x: uN[N]) -> Out {
+    F(x) + OFFSET
+}
+pub block circuit(x: u4, y: u12) -> (u8, s6) {
+    let a = adjust<4, extend, 200>(x);
+    let b = adjust<12, truncate, {-5}>(y);
+    (a, b)
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(
+            &package,
+            &function,
+            &[IrValue::make_ubits(4, 15)?, IrValue::make_ubits(12, 65)?],
+        ),
+        IrValue::parse_typed("(bits[8]:215, bits[6]:60)")?,
     );
     Ok(())
 }
@@ -732,6 +1042,10 @@ block circuit(clk, x:u32) -> u32 { let q = relay<3, u32:5>(x); q }
     for source in [
         "type Dim = s32; block b<N:Dim>(clk, x:u32)->u32 { x }",
         "type Dim = u32; block b<Dim,N:Dim>(clk,x:Dim)->Dim { x }",
+    ] {
+        check_module_with_options(&parse_module(source)?, &options)?;
+    }
+    for source in [
         "use shape; block b<shape:u32,N:shape::Dim>(clk,x:u32)->u32 { x }",
         "use shape; block b<shape:fn(u8)->u8,N:shape::Dim>(clk,x:u32)->u32 { x }",
         "use shape::Dim; block b<Dim:fn(u8)->u8,N:Dim>(clk,x:u32)->u32 { x }",
@@ -742,11 +1056,6 @@ block circuit(clk, x:u32) -> u32 { let q = relay<3, u32:5>(x); q }
             "{source}"
         );
     }
-    let tuple = "type Dim = (u32,); block b<N:Dim>(clk, x:u32)->u32 { x }";
-    assert_eq!(
-        check_module(&parse_module(tuple)?).unwrap_err(),
-        "block 'b': block value parametric 'N' must have type u32, bool, or a concrete struct"
-    );
     let forward = "block b<N:Dim>(clk,x:u32)->u32 { x } type Dim=u32;";
     check_module(&parse_module(forward)?)?;
     assert_eq!(
@@ -756,6 +1065,45 @@ block circuit(clk, x:u32) -> u32 { let q = relay<3, u32:5>(x); q }
         .unwrap_err(),
         "in 'b': 'Dim' is declared later in the module"
     );
+    Ok(())
+}
+
+#[test]
+fn block_value_parametrics_accept_tuple_and_array_aliases() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+type Pair = (u8, s5);
+type Row = u4[2];
+#[allow(combinational_block)]
+block settings<P: Pair, R: Row>() -> (Pair, Row) { (P, R) }
+pub block circuit() -> (Pair, Row) {
+    let q = settings<{(42, -5)}, {[7, 13]}>();
+    q
+}
+"#;
+    let mut package = compile(source, empty_package("design"), ResetBehavior::default())?;
+    inline_all_blocks_in_package(&mut package)?;
+    let function = combinational_block_to_fn(package.get_top_block().ok_or("missing circuit")?)?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &[]),
+        IrValue::parse_typed("((bits[8]:42, bits[5]:27), [bits[4]:7, bits[4]:13])")?,
+    );
+    let aggregate_type_param = r#"
+block configured<T, V: T>(x: T) -> T { V }
+pub block circuit(x: u4[2]) -> u4[2] { let q = configured<{[7, 13]}>(x); q }
+"#;
+    for wrong in [
+        source.replace("P: Pair", "P: (u8, s5)"),
+        source.replace("R: Row", "R: u4[2]"),
+        aggregate_type_param.to_owned(),
+    ] {
+        let error = parse_module(&wrong)
+            .and_then(|m| check_module(&m))
+            .unwrap_err();
+        assert!(
+            error.contains("bits, bool, enum, or struct type"),
+            "{error}"
+        );
+    }
     Ok(())
 }
 

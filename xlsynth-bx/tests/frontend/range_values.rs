@@ -158,8 +158,9 @@ fn nested_range_projections_keep_their_inferred_element_width() -> Result<(), St
         "fn f() -> (u8[3], u8[3]) { let group = (2..5, [2, 3, 4]); group }",
         "fn f(x: u8[1]) -> u8[3][1] { let group = (2..5,); map(x, |_| -> u8[3] { group.0 }) }",
     ] {
-        let error = check_module(&parse_module(source)?).unwrap_err();
-        assert!(error.contains("expected"), "{source}: {error}");
+        check_module(&parse_module(source)?)?;
+        let rigid = source.replace("2..5", "u3:2..u3:5");
+        assert!(check_module(&parse_module(&rigid)?).is_err(), "{rigid}");
     }
     Ok(())
 }

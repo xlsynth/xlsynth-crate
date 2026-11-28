@@ -546,6 +546,44 @@ Write `fn name(parameters) -> ResultType { ... }` or `pub fn` at module scope. F
 
 Inside a function, `let` can bind a name or destructure a tuple, as in `let (data, valid) = packet;`. Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
 
+In functions and blocks, uses of a local integer literal can determine the
+type of its unannotated `let` binding. In this example, `take8(x)` fixes
+`x` at `u8` everywhere. The earlier complement therefore produces 254.
+
+```text
+fn take8(x: u8) -> u8 { x }
+fn example() -> (u16, u8) {
+    let x = 1;
+    let observed = (!x) as u16;
+    (observed, take8(x))
+}
+```
+
+A second call requiring the same `x` to be `u16` or `s8` is a type error.
+Write `x as u16` to request a conversion. Aliases of `x` share its type.
+A later `let x = ...` introduces a fresh binding. Exact constraints can
+come from annotations, function or block signatures, and typed operands.
+When only literal magnitudes constrain an integer, they determine its
+minimum width. For source shared with DSLX, writing `let x: u8 = 1;`
+makes the intended type explicit in both frontends.
+
+A later use can also supply the result type of a generic factory. For
+example, `let z = zero!(); take8(z)` constructs a `u8` zero. The same
+rule applies to `let z = cleared();` when `cleared<T>() -> T` returns a
+tuple, an array, or a record required by the caller.
+
+BX collects these constraints within one concrete function or block.
+For a generic DSLX import, DSLX determines the specialized signature. If
+that signature supplies the only evidence for a local’s intended width or
+signedness, an explicit BX binding type also fixes how earlier uses evaluate.
+The same annotation can help when the only use is in a `const if` or
+`const match` arm. BX collects constraints from the selected arm when it
+can evaluate the selector using known operands and already-checked BX
+helper bodies. A selector that needs a new helper specialization can
+require an explicit type on the binding used inside the arm.
+Use an explicit binding type when its only width constraint comes from
+a compile-time arm selected by an individual unrolled iteration's element.
+
 Use `const NAME = expression;` or `const NAME: Type = expression;` inside a
 function to require a compile-time value. The initializer can read preceding
 constants, compile-time `let` values, and the function's parametric bindings.
@@ -779,9 +817,9 @@ element uses the current value of `base`. A nested lambda can also capture
 the outer lambda's element. Parameters and local lets shadow enclosing names.
 The callback is pure and can call visible pure helpers.
 
-Captured values keep the width they had at the binding. For example, use
-`let bias = u8:3` when adding a constant bias to each element of a `u8`
-array. For compatibility with the pinned DSLX typechecker, annotate a
+Captured values keep their inferred type across the lambda boundary. For
+example, in `let bias = 3; map(xs, |x| x + bias)`, a `u8[4]` input fixes
+`bias` at `u8`. For compatibility with the pinned DSLX typechecker, annotate a
 capturing callback that returns a tuple or array literal, as in
 `map(xs, |x| -> (u8, u8) { (x, bias) })`.
 
@@ -1661,7 +1699,7 @@ reports combinational cycles at their participating source connections.
 
 ### Generic blocks
 
-Declare a type parameter after the block name and use it for ports, registers, and local type annotations. At each call, BX infers the type parameter from the data arguments.
+Declare a type parameter after the block name and use it for ports, registers, and local type annotations. At each call, BX can infer a type parameter from the data arguments, the expected result type, or a named callback's result.
 
 ```text
 block pipe_reg<T>(clk, valid_in: bool, data_in: T) -> (bool, T) {
@@ -1688,18 +1726,38 @@ Use a call binding to supply the arguments for inference. When a payload literal
 
 ### Value parametrics on blocks
 
-A block can take `bool`, `u32`, and concrete struct values as parametrics.
+A block can take constexpr values of signed and unsigned bit types, `bool`,
+hardware enums, and concrete structs. As in BX functions, use a named type
+alias to declare a tuple or array value parametric, such as
+`type Table = u8[4]; block lookup<LUT: Table>(...)`.
+The type of a value parametric can use an earlier binding. For example,
+
+```text
+block hold<N: u32, INIT: uN[N] = {zero!<uN[N]>()}>(clk, x: uN[N]) -> uN[N] {
+    reg q: uN[N] = INIT;
+    q := x;
+    q
+}
+```
+
+For an input of type `u8`, `hold(x)` infers `N = 8` from the input type and
+uses a zero reset value. `hold<8, u8:255>(x)` selects a different reset
+value. A type-generic declaration can likewise write `hold<T, INIT: T>` and
+infer `T` from a port of type `T`. An explicit `INIT` must be constexpr.
+
 For a block declared as `route<SPLIT: bool = {false}>`,
 `route(data)` binds `SPLIT` to `false` and `route<true>(data)` binds it to
-`true`. Omitted trailing value arguments use their braced defaults, evaluated
-in the block's declaration scope with preceding value parameters in scope.
+`true`. Declared defaults take precedence over inference and use the
+block's declaration scope. A directly named width, signedness, array length,
+or struct argument can be inferred from data types or an expected result type.
 Input ports, results, and registers can use a `u32` constexpr expression for
 a bit width or array length. For example, `xs: uN[ceillog2(N)][N + u32:1]`
-has type `u4[10]` when `N = 9`. The caller supplies `N` or uses its default.
+has type `u4[10]` when `N = 9`. For a computed dimension, supply `N`, give
+it a default, or infer it from another port.
 
-BX resolves names in the block's declaration scope. At each call it infers
-type parameters from data inputs, including the element type of `T[N]`,
-then evaluates dependent dimensions and checks the concrete port types.
+BX resolves names in the block's declaration scope. At each call it can infer
+both the element type `T` and the length `N` from an input of type `T[N]`.
+It then evaluates dependent dimensions and checks the concrete port types.
 A width can also use `bit_count<T>()` when another input supplies `T`.
 
 The same bindings apply to struct arguments and bit signedness in input and
@@ -1757,7 +1815,7 @@ block storage<W: u32, N: u32>(clk, data: bits[W][N]) -> bits[W][N] {
 }
 
 block samples(clk, data: u12[4]) -> u12[4] {
-    let previous = storage<12, 4>(data);
+    let previous = storage(data);
     previous
 }
 ```
@@ -1800,9 +1858,9 @@ definition when the concrete types, values, and callback identities all agree.
 A block can declare type and callable parameters together. Supply the callback names in angle brackets at the call site. BX first infers types from data inputs, then resolves callbacks in declaration order. Each callback's input types must already be known. Its return type can supply a new type parameter or must agree with one already bound.
 
 For a callback on a parameterized payload, use an inferred type parameter as
-in `block stage<T, F: fn(T) -> T>(clk, x: T) -> T`. BX resolves callback
-signatures before applying block value defaults, so a signature such as
-`F: fn(uN[W]) -> uN[W]` cannot use a block value parameter `W`.
+in `block stage<T, F: fn(T) -> T>(clk, x: T) -> T`. A callback signature can
+also use an earlier value parametric. For `stage<W: u32, F: fn(uN[W]) -> uN[W]>`,
+the call `stage<8, step>(x)` requires `step` to accept and return `u8`.
 
 ```text
 use math;

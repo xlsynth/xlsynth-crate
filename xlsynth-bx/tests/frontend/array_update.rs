@@ -3,10 +3,41 @@
 use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx, compile_dslx_module,
 };
-use super::expr_eval::{ExpressionEvaluator, bx_source, dslx_source};
+use super::expr_eval::{BlockEvaluator, ExpressionEvaluator, bx_source, dslx_source};
 use xlsynth_bx::check::CheckedStmt;
 use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
+
+#[test]
+fn array_builtin_lengths_propagate_from_later_uses() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+fn add(x: u8) -> u8 { x + u8:1 }
+fn add_k<K: u8>(x: u8) -> u8 { x + K }
+fn by_name() -> u8[2] { let xs = zero!(); map(xs, add) }
+fn by_parametric_name() -> u8[2] { let xs = zero!(); map(xs, add_k<2>) }
+fn by_lambda() -> u8[2] { let xs = zero!(); map(xs, |x| x + u8:3) }
+fn zipped() -> (u16, u8)[2] { let xs = zero!(); zip(xs, [u8:4, u8:5]) }
+fn selected() -> (u16, u16) {
+    let one = 1;
+    let priority = 1;
+    let observed = ((!one) as u16, (!priority) as u16);
+    let cases = zero!();
+    let _ = one_hot_sel(one, cases);
+    let _ = priority_sel(priority, cases, u8:0);
+    let rest: u8[8] = cases;
+    observed
+}
+const VALUES = (by_name(), by_parametric_name(), by_lambda(), zipped(), selected());
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "([bits[8]:1,bits[8]:1], [bits[8]:2,bits[8]:2], [bits[8]:3,bits[8]:3], [(bits[16]:0,bits[8]:4),(bits[16]:0,bits[8]:5)], (bits[16]:254,bits[16]:254))"
+        )?
+    );
+    Ok(())
+}
 
 #[test]
 fn zero_and_update_preserve_nested_struct_layout_and_wide_indices()
@@ -62,6 +93,54 @@ fn update_infers_its_arguments_independently() {
     ] {
         assert_expr_rejected_by_both("x: u8[2]", "u8[2]", body);
     }
+}
+
+#[test]
+fn update_refines_the_replacement_using_the_index_shape() -> Result<(), Box<dyn std::error::Error>>
+{
+    let vector = "[bits[8]:3, bits[8]:4, bits[8]:5]";
+    let matrix = "[[bits[8]:3, bits[8]:4], [bits[8]:5, bits[8]:6]]";
+    for (array_type, input, changed, define_index, later_type) in [
+        (
+            "u8[3]",
+            vector,
+            "[bits[8]:1, bits[8]:4, bits[8]:5]",
+            "let i = 0;",
+            "",
+        ),
+        (
+            "u8[2][2]",
+            matrix,
+            "[[bits[8]:3, bits[8]:4], [bits[8]:1, bits[8]:6]]",
+            "let p = (false, (1, 0)); let i = p.1;",
+            "",
+        ),
+        (
+            "u8[2][2]",
+            matrix,
+            "[[bits[8]:1, bits[8]:4], [bits[8]:5, bits[8]:6]]",
+            "let i = zero!();",
+            "let tuple_index: (u1, u1) = i;",
+        ),
+    ] {
+        let body = format!(
+            "{define_index} let x = 1; let observed = (!x) as u16;
+             let updated = update(xs, i, x); {later_type} (observed, updated)"
+        );
+        let source = bx_source(
+            &format!("xs: {array_type}"),
+            &format!("(u16, {array_type})"),
+            &body,
+        );
+        let checked = check_module(&parse_module(&source)?)?;
+        let actual =
+            BlockEvaluator::lower(&checked, &source)?.evaluate(&[IrValue::parse_typed(input)?])?;
+        assert_eq!(
+            actual,
+            IrValue::parse_typed(&format!("(bits[16]:254, {changed})"))?
+        );
+    }
+    Ok(())
 }
 
 #[test]

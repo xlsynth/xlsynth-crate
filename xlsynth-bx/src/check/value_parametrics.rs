@@ -110,18 +110,7 @@ impl<'m> Declarations<'m> {
         } else if !f.value_parametrics.is_empty() {
             // The specialization binds missing dimensions from data arguments
             // before it checks callback signatures.
-            let mut dimensions = BTreeSet::new();
-            for param in &f.params {
-                super::type_dependencies(
-                    &param.ty,
-                    |_, _| {},
-                    |expr| {
-                        if let Expr::Name(name) = expr {
-                            dimensions.insert(name.as_str());
-                        }
-                    },
-                );
-            }
+            let dimensions = super::direct_value_witnesses(f.params.iter().map(|p| &p.ty));
             if let Some(formal) = f
                 .value_parametrics
                 .iter()
@@ -254,7 +243,7 @@ impl<'f> InferredBindings<'f> {
         .then_some(i)
     }
 
-    fn needs_witness(&self, ty: &Type) -> bool {
+    pub(super) fn needs_witness(&self, ty: &Type) -> bool {
         match ty {
             Type::ParametricBits { signed, width } => {
                 self.missing(signed).is_some() || self.missing(width).is_some()
@@ -356,7 +345,7 @@ impl<'f> InferredBindings<'f> {
         Ok(())
     }
 
-    fn infer(
+    pub(super) fn infer(
         &mut self,
         formal: &Type,
         actual: &Type,
@@ -658,7 +647,7 @@ fn required_bindings<'n>(
 #[derive(Default)]
 pub(super) struct ExplicitScope {
     pub(super) types: Option<Bindings>,
-    names: BTreeSet<String>,
+    pub(super) names: BTreeSet<String>,
     values: BTreeMap<String, Type>,
     literals: BTreeMap<String, TypedExpr>,
     constexpr_names: BTreeSet<String>,
@@ -680,14 +669,14 @@ impl ExplicitScope {
         );
     }
 
-    fn evaluate<'m, T>(
+    pub(super) fn evaluate<'m, T>(
         &mut self,
         caller: &mut BodyChecker<'_, 'm>,
-        f: &'m Function,
+        owner: &'m str,
         preceding_value: Option<(&str, &BoundParametricValue)>,
         evaluate: impl FnOnce(&mut BodyChecker<'_, 'm>) -> Result<T, String>,
     ) -> Result<T, String> {
-        caller.with_value_definition(&f.name, |definition| {
+        caller.with_value_definition(owner, |definition| {
             self.exchange(definition);
             if let Some((name, value)) = preceding_value {
                 definition.bind_parametric_value(name, value);
@@ -1215,7 +1204,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Resolve a constexpr formal's annotation with its name already in scope.
-    fn value_binding_type(&mut self, formal: &ParametricBinding) -> Result<Type, String> {
+    pub(super) fn value_binding_type(
+        &mut self,
+        formal: &ParametricBinding,
+    ) -> Result<Type, String> {
         self.names.insert(formal.name.clone());
         let ty = self.source_type(&formal.ty)?;
         if let Type::Named(name) = &formal.ty
@@ -1491,6 +1483,45 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .collect())
     }
 
+    /// Gather dimension witnesses from a data argument, then infer its type
+    /// variables using the same prepared operands.
+    pub(super) fn infer_parametric_input<'e>(
+        &mut self,
+        formal: &Type,
+        expr: &'e Expr,
+        types: &mut Bindings,
+        inferred: &mut InferredBindings<'_>,
+        infer_types: bool,
+    ) -> Result<Input<'e>, String> {
+        inferred.infer_literal_values(formal, expr, self, MAX_ELABORATION_DEPTH)?;
+        let mut input = self
+            .dimension_input_group(
+                formal,
+                &[expr],
+                inferred,
+                /* aggregate_member= */ false,
+            )?
+            .pop()
+            .expect("one input per argument");
+        if infer_types {
+            // Dimension witnesses share a column; type parameters
+            // bind in the original order of the caller's rows and
+            // fields.
+            input.visit_leaves(formal, &mut |formal, leaf| {
+                if let Input::Contextual { expr, prepared } = leaf {
+                    *leaf = self.infer_input(
+                        formal,
+                        expr,
+                        types,
+                        InputPattern::Function(prepared.take()),
+                    )?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(input)
+    }
+
     /// Check each data argument for witnesses in source order, retaining its
     /// checked leaves for application of the complete function signature.
     fn infer_function_inputs<'e>(
@@ -1503,35 +1534,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut inputs = Vec::with_capacity(args.len());
         for (arg, param) in args.into_iter().zip(&f.params) {
             let input = match arg {
-                DataArgument::Source(expr) => {
-                    inferred.infer_literal_values(&param.ty, expr, self, MAX_ELABORATION_DEPTH)?;
-                    let mut input = self
-                        .dimension_input_group(
-                            &param.ty,
-                            &[expr],
-                            inferred,
-                            /* aggregate_member= */ false,
-                        )?
-                        .pop()
-                        .expect("one input per argument");
-                    if !f.type_params.is_empty() {
-                        // Dimension witnesses share a column; type parameters
-                        // bind in the original order of the caller's rows and
-                        // fields.
-                        input.visit_leaves(&param.ty, &mut |formal, leaf| {
-                            if let Input::Contextual { expr, prepared } = leaf {
-                                *leaf = self.infer_input(
-                                    formal,
-                                    expr,
-                                    types,
-                                    InputPattern::Function(prepared.take()),
-                                )?;
-                            }
-                            Ok(())
-                        })?;
-                    }
-                    input
-                }
+                DataArgument::Source(expr) => self.infer_parametric_input(
+                    &param.ty,
+                    expr,
+                    types,
+                    inferred,
+                    !f.type_params.is_empty(),
+                )?,
                 DataArgument::Checked(value) => {
                     types.infer_source_type(
                         &param.ty,
@@ -1582,11 +1591,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if inferred.values.iter().all(Option::is_some) {
             return Ok(());
         }
-        let function = self.decls.function_templates.get(owner).copied();
+        let owner_params = self
+            .decls
+            .function_templates
+            .get(owner)
+            .map(|f| &f.params)
+            .or_else(|| self.decls.templates.get(owner).map(|t| &t.block.params));
         for (index, (input, param)) in inputs.iter_mut().zip(params).enumerate() {
             let scope = ConstructorScope {
                 owner,
-                params: function.map_or(&[][..], |f| &f.params[..=index]),
+                params: owner_params.map_or(&[][..], |params| &params[..=index]),
             };
             input.visit_leaves(&param.ty, &mut |pattern, leaf| {
                 if let Input::Contextual {
@@ -1777,10 +1791,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .map(|param| (param.name.as_str(), &param.ty, None)),
                 ),
         );
-        let function = self.decls.function_templates[scope.owner];
+        let (values, callbacks) = if let Some(f) = self.decls.function_templates.get(scope.owner) {
+            (&f.value_parametrics, &f.callback_params)
+        } else {
+            let block = self.decls.templates[scope.owner].block;
+            self.names
+                .extend(block.clock.iter().chain(&block.reset).cloned());
+            (&block.value_parametrics, &block.callback_params)
+        };
+        let formals = crate::ast::explicit_parametric_bindings(values, callbacks);
         self.probing_constructor_types = true;
         let mut values = inferred.values.iter();
-        for formal in function.parametric_bindings() {
+        for formal in formals {
             let formal = match formal {
                 FunctionParametricRef::Callback(callback) => {
                     self.names.insert(callback.name.clone());
@@ -1890,7 +1912,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             let prior = preceding_value.take();
             match formal {
                 FunctionParametricRef::Value(value) => {
-                    let ty = scope.evaluate(self, f, prior, |d| {
+                    let ty = scope.evaluate(self, &f.name, prior, |d| {
                         if let Some(ty) = d
                             .function_registry
                             .as_deref()
@@ -1937,7 +1959,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             source.clone(),
                         ))?;
                     let target = scope
-                        .evaluate(self, f, prior, |d| {
+                        .evaluate(self, &f.name, prior, |d| {
                             d.infer_callback_result(callback, &source, environment)
                         })
                         .map_err(|e| {
@@ -1996,27 +2018,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         callback: &CallbackParam,
         source: &CallbackSource<'m>,
     ) -> Result<InferredCallback<'m>, String> {
-        let mut params = Vec::with_capacity(callback.params.len());
-        for ty in &callback.params {
-            let ty = self.source_type(ty)?;
-            self.charge_expansion("callback bindings", source_type_nodes(&ty))?;
-            params.push(ty);
-        }
+        let call = self.check_dependent_callback_inputs(callback, source)?;
+        let target = call.target;
+        let result = call.result;
         let pattern = self.resolve_dimensions(&callback.result, MAX_ELABORATION_DEPTH)?;
         self.structs.update_imports(self.resolver)?;
         self.structs
             .formal_shape(&pattern, MAX_ELABORATION_DEPTH, self.type_bindings())?;
-        let input_nodes = if matches!(source, CallbackSource::Imported { .. }) {
-            Some(params.iter().try_fold(0usize, |sum, ty| {
-                self.structs
-                    .type_shape(ty, MAX_ELABORATION_DEPTH)
-                    .map(|shape| sum.saturating_add(shape.ir_nodes))
-            })?)
-        } else {
-            None
-        };
-        let (target, result) = self.callback_result(&params, source, input_nodes)?;
-        self.charge_expansion("callback bindings", source_type_nodes(&result))?;
         let bindings = self
             .function_type_bindings
             .as_ref()

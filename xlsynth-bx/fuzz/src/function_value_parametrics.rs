@@ -4,7 +4,7 @@
 
 use crate::eval::expr_eval::bx_source;
 use crate::function_oracle::{
-    DslxExecution, FunctionProgram, compare_imported_program, compare_program,
+    DslxExecution, FunctionProgram, compare_bx_program, compare_imported_program, compare_program,
 };
 use crate::input_seed;
 use xlsynth_pir::{IrBits, IrFormatPreference};
@@ -420,7 +420,7 @@ fn adjust<K:{ty}, ADD:bool={{true}}>(x:{ty}) -> {ty} {{
 
     /// Both tuple fields supply width evidence, including the independently
     /// inferred width of an untyped literal when N was omitted.
-    fn tuple_witnesses(&self) -> FunctionProgram {
+    fn tuple_witnesses(&self, seed: u64) -> Result<(), String> {
         let value = self.value.max(1);
         let minimum = (u8::BITS - value.leading_zeros()) as usize;
         let width = if self.nested_call {
@@ -449,20 +449,40 @@ fn adjust<K:{ty}, ADD:bool={{true}}>(x:{ty}) -> {ty} {{
         } else {
             format!("observe{actual}({pair})")
         };
-        FunctionProgram {
+        let mut program = FunctionProgram {
             functions:
                 "fn observe<N:u32>(p:(uN[N],uN[N]))->u32 { (p.0 as u32) + (p.1 as u32) + N }".into(),
             params: format!("x:{ty}"),
             result: "u32".into(),
             body,
             valid: Some(match self.mutation {
-                0 | 6 => width == minimum,
+                0 => width == minimum,
                 4 | 5 => false,
                 _ => true,
             }),
             dslx_ir: true,
             dynamic_index: None,
+        };
+        let bx = format!(
+            "{}\n{}",
+            program.functions,
+            bx_source(&program.params, &program.result, &program.body)
+        );
+        if self.mutation == 6 {
+            // BX infers the stored pair's second member from the callee's
+            // shared N. Make that constraint explicit at the DSLX declaration.
+            program.body = program
+                .body
+                .replace("let pair =", &format!("let pair: ({ty}, {ty}) ="));
         }
+        compare_bx_program(
+            &bx,
+            program,
+            seed,
+            DslxExecution::ConcreteConstants,
+            Vec::new(),
+            &[],
+        )
     }
 
     /// Observe two bindings of one nominal type and reject a value from a
@@ -686,7 +706,7 @@ pub fn check_function_value_parametrics(data: &[u8]) -> Result<(), String> {
         2 => sample.derived_dimension(),
         3 => sample.map(),
         4 => sample.dependent_binding(),
-        5 => sample.tuple_witnesses(),
+        5 => return sample.tuple_witnesses(input_seed(data)),
         6 => sample.nominal_binding(),
         7 => sample.body_uses(),
         8 => sample.literal_arguments(),

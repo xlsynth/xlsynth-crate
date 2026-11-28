@@ -1173,6 +1173,34 @@ use library::W;
 }
 
 #[test]
+fn callback_signatures_see_module_names_before_the_callback_binds() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let caller = r#"
+fn increment(x: u8) -> u8 { x + u8:1 }
+pub block circuit(clk, x: u8) -> u8 {
+    let y = stage<4, increment>(x);
+    fixed<increment>(apply<4, increment>(y))
+}
+"#;
+    for (declaration, offset) in [("const F = u32:4;", "F"), ("type F = u32;", "F:4")] {
+        let templates = format!(
+            r#"{declaration}
+pub fn fixed<F: fn(uN[{offset} + u32:4]) -> u8>(x: u8) -> u8 {{ F(x) }}
+pub fn apply<N: u32, F: fn(uN[{offset} + N]) -> u8>(x: u8) -> u8 {{ F(x) }}
+#[allow(combinational_block)]
+pub block stage<N: u32, F: fn(uN[{offset} + N]) -> u8>(clk, x: u8) -> u8 {{ F(x) }}"#
+        );
+        write_module(dir.path(), "library.bx", &templates)?;
+        for header in [templates.as_str(), "use library::{fixed, apply, stage};"] {
+            let package = compile_design(&format!("{header}\n{caller}"), &options)?;
+            assert_eq!(run(package, 19)?, IrValue::make_ubits(8, 22)?);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn bx_libraries_keep_their_extern_link_symbols() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     write_module(
