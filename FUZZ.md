@@ -232,6 +232,9 @@ uses the full width. Fresh whole-subject names supply scalar and aggregate
 results. Rejected cases cover a rest marker on a scalar and bindings in
 multi-pattern arms. Result arms mix unsized literals with explicit signed
 values and local calls, both directly and inside aggregate results.
+For a let-bound high-bit hexadecimal literal inside a result arm, BX infers
+the signed width from the match. The DSLX reference declares that width on
+the binding so both executions compare the same bit pattern.
 For runtime subjects, the target exercises every pattern endpoint and its
 immediate neighbors alongside random inputs. Distinct arm results expose priority inversions,
 and an array read confined to the zero arm exposes eager evaluation of

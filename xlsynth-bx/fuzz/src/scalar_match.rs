@@ -2,7 +2,8 @@
 
 //! Compare scalar pattern coverage and first-match priority with native DSLX.
 
-use crate::function_oracle::{DslxExecution, FunctionProgram, compare_program};
+use crate::eval::expr_eval::bx_source;
+use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program, compare_program};
 use xlsynth_pir::{IrBits, IrFormatPreference, IrValue};
 
 /// Scalar type and endpoints in its source comparison order.
@@ -106,7 +107,7 @@ fn compare_signed_results(
     let result = match shape {
         1 => format!("({ty}, u8)"),
         2 => format!("{ty}[1]"),
-        _ => ty,
+        _ => ty.clone(),
     };
     let arms = leaves
         .into_iter()
@@ -139,19 +140,36 @@ fn compare_signed_results(
         .map(|x| IrValue::make_ubits(2, x).map(|value| vec![value]))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    compare_program(
-        FunctionProgram {
-            functions,
-            params,
-            result,
-            body,
-            valid: None,
-            dslx_ir: true,
-            dynamic_index: None,
-        },
+    let scoped = flags & 8 != 0;
+    let mut program = FunctionProgram {
+        functions,
+        params,
+        result,
+        body,
+        valid: scoped.then_some(true),
+        dslx_ir: true,
+        dynamic_index: None,
+    };
+    if !scoped {
+        return compare_program(program, seed, DslxExecution::BytecodeTests, inputs);
+    }
+    let bx = format!(
+        "{}\n{}",
+        program.functions,
+        bx_source(&program.params, &program.result, &program.body)
+    );
+    // The signed match result fixes the type of the arm-local BX binding.
+    // Give DSLX the same type whether the match is in sample or in route.
+    let declaration = format!("let raw: {ty} =");
+    program.body = program.body.replace("let raw =", &declaration);
+    program.functions = program.functions.replace("let raw =", &declaration);
+    compare_bx_program(
+        &bx,
+        program,
         seed,
         DslxExecution::BytecodeTests,
         inputs,
+        &[],
     )
 }
 
@@ -380,6 +398,17 @@ pub fn check_scalar_match(data: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_scalar_match;
+
+    #[test]
+    fn compare_scoped_signed_match_results() -> Result<(), String> {
+        check_scalar_match(b"Jfn")?;
+        for flags in (8..14).chain(40..46) {
+            for anchor in 0..5 {
+                check_scalar_match(&[8, 9, flags, anchor, anchor])?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compare_whole_scalar_patterns() -> Result<(), String> {
