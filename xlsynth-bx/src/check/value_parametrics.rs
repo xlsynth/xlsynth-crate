@@ -3,6 +3,7 @@
 //! Bind DSLX-style function value parametrics from constexpr actuals, argument
 //! types and defaults, then typecheck each concrete function specialization.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -1164,7 +1165,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             let supplied = &provided[values.len()];
             let ty = self.value_binding_type(formal)?;
             let bound = self.value_or_default(&f.name, formal, ty, supplied.as_ref())?;
-            charge(self, 1 + literal_copy_work(&bound.value))?;
+            let shape = self.structs.aggregate_value_shape(&bound.ty)?;
+            charge(
+                self,
+                shape.source_nodes + shape.name_bytes + literal_copy_work(&bound.value),
+            )?;
             self.bind_parametric_value(&formal.name, &bound);
             values.push(bound);
         }
@@ -1210,21 +1215,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<Type, String> {
         self.names.insert(formal.name.clone());
         let ty = self.source_type(&formal.ty)?;
-        if let Type::Named(name) = &formal.ty
-            && self
-                .type_bindings()
-                .is_some_and(|bindings| bindings.declares(name))
-            && !matches!(
-                ty,
-                Type::Bits { .. } | Type::Bool | Type::Enum { .. } | Type::Named(_)
-            )
-        {
-            return Err(format!(
-                "value parametric '{}' requires a bits, bool, enum, or struct type, got {ty}",
-                formal.name
-            ));
-        }
-        Ok(ty)
+        self.retain_value_binding_type(Cow::Owned(ty))
+    }
+
+    /// Account for each concrete value formal before retaining its source
+    /// type in a call or declaration scope.
+    pub(super) fn retain_value_binding_type(&self, ty: Cow<'_, Type>) -> Result<Type, String> {
+        let shape = self.structs.aggregate_value_shape(&ty)?;
+        self.charge_reference_copy(shape.source_nodes - 1 + shape.name_bytes)?;
+        Ok(ty.into_owned())
     }
 
     /// Explicit actuals and input types come from the caller. Defaults and
@@ -1243,7 +1242,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .function_registry
             .as_deref_mut()
             .expect("module function registry");
-        if let Some(bound) = registry.cached_value_signature(f, &supplied)? {
+        if let Some(bound) = registry.cached_value_signature(f, &supplied, self.structs)? {
             return Ok(bound);
         }
         let signature = self.with_value_definition(&f.name, |definition| {
@@ -1897,10 +1896,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .function_registry
             .as_deref_mut()
             .expect("module function registry")
-            .explicit_environment(ExplicitEnvironment::DataTypes(
-                &f.name,
-                types.partial_arguments(),
-            ))?;
+            .explicit_environment(
+                ExplicitEnvironment::DataTypes(&f.name, types.partial_arguments()),
+                self.structs,
+            )?;
         let mut scope = ExplicitScope {
             types: Some(types),
             ..Default::default()
@@ -1919,7 +1918,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             .expect("module function registry")
                             .explicit_value_type(environment)
                         {
-                            return Ok(ty);
+                            return d.retain_value_binding_type(Cow::Borrowed(ty));
                         }
                         let ty = d.value_binding_type(value)?;
                         d.function_registry
@@ -1940,10 +1939,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             .function_registry
                             .as_deref_mut()
                             .expect("module function registry")
-                            .explicit_environment(ExplicitEnvironment::Value(
-                                environment,
-                                bound.clone(),
-                            ))?;
+                            .explicit_environment(
+                                ExplicitEnvironment::Value(environment, bound.clone()),
+                                self.structs,
+                            )?;
                     }
                     preceding_value = Some((&value.name, bound));
                 }
@@ -1954,10 +1953,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .function_registry
                         .as_deref_mut()
                         .expect("module function registry")
-                        .explicit_environment(ExplicitEnvironment::Callback(
-                            environment,
-                            source.clone(),
-                        ))?;
+                        .explicit_environment(
+                            ExplicitEnvironment::Callback(environment, source.clone()),
+                            self.structs,
+                        )?;
                     let target = scope
                         .evaluate(self, &f.name, prior, |d| {
                             d.infer_callback_result(callback, &source, environment)
@@ -2152,8 +2151,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bindings, BodyChecker, BodyKind, Declarations, StructTable, Type};
+    use super::{
+        Bindings, BodyChecker, BodyKind, Declarations, InferredBindings, StructTable, Type,
+    };
+    use crate::ast::Expr;
     use crate::check::{FunctionSpecializations, ImportResolver, MAX_TYPE_SIZE};
+    use crate::typed::CheckedConstant;
     use crate::{ImportOptions, check_module, parse_module};
     use xlsynth_pir::IrValue;
 
@@ -2179,6 +2182,70 @@ mod tests {
         assert_eq!(
             error,
             Some(format!(
+                "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
+            ))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn inferred_aggregate_function_bindings_charge_nested_nominal_names() -> Result<(), String> {
+        let module = parse_module("fn configured<T, V: T = {ARG}>(x: T) -> bool { true }")?;
+        let f = &module.functions[0];
+        let name = "PacketTag";
+        let ty = Type::array(
+            Type::Enum {
+                name: name.into(),
+                signed: false,
+                width: 1,
+            },
+            1,
+        );
+        let value = IrValue::make_array(&[IrValue::bool(false)]).map_err(|e| e.to_string())?;
+        let mut structs = StructTable::default();
+        let mut types = Bindings::new(&f.type_params);
+        types.match_input(&f.params[0].ty, &ty, &structs)?;
+        let mut decls = Declarations::default();
+        decls.add_value_template(f, &structs)?;
+        decls.constants.insert(
+            "ARG",
+            CheckedConstant {
+                name: "ARG".into(),
+                public: false,
+                ty,
+                value,
+            },
+        );
+        let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
+        let mut registry = FunctionSpecializations::new(Default::default());
+        let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
+        checker.function_registry = Some(&mut registry);
+        let actuals = [Expr::Name("ARG".into())];
+        for call in 1..=2 {
+            let mut inferred = InferredBindings::new(&f.value_parametrics, actuals.len());
+            checker.infer_explicit_formals(f, types.clone(), &actuals, &mut inferred)?;
+            // Both inserting and reading the cached array type copy its element
+            // name.
+            assert_eq!(
+                checker
+                    .function_registry
+                    .as_ref()
+                    .unwrap()
+                    .reference_copy_work
+                    .get(),
+                call * (1 + name.len())
+            );
+        }
+
+        let defaulted = checker.specialized_signature(f, types, vec![None])?;
+        checker.intern_function(f, Vec::new(), Some(defaulted.clone()))?;
+        // A cache hit needs two source type nodes, one slot, and two IR value
+        // nodes. The defaulted value's nominal element name also belongs to the
+        // key.
+        checker.function_registry.as_mut().unwrap().expansion_work = MAX_TYPE_SIZE - 5;
+        assert_eq!(
+            checker.intern_function(f, Vec::new(), Some(defaulted)),
+            Err(format!(
                 "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
             ))
         );
@@ -2610,13 +2677,46 @@ fn tuple_width<T,N:u32>(p:(T,uN[N]))->u32 { N }
     }
 
     #[test]
-    fn value_formals_keep_their_supported_types_after_inference() -> Result<(), String> {
-        let source = "fn f<T,V:T>(x:T)->T { V } fn test()->u8[1] { f<{[u8:0]}>([u8:1]) }";
-        let error = check_module(&parse_module(source)?).unwrap_err();
-        assert!(
-            error.contains("requires a bits, bool, enum, or struct type"),
-            "{error}"
+    fn inferred_value_parametric_uses_the_concrete_aggregate_type() -> Result<(), String> {
+        let source = r#"
+fn configured<T, V: T = {zero!<T>()}>(x: T) -> T { V }
+fn relay<T, V: T>(x: T) -> T { configured<V>(x) }
+const ANSWER = (
+    configured<{[7, 13]}>([u8:1, u8:2]),
+    relay<{([s4:-1], true)}>(([s4:2], false)),
+    configured(([s4:2], true))
+);
+"#;
+        let checked = check_module(&parse_module(source)?)?;
+        assert_eq!(
+            checked.constants()[0].value,
+            IrValue::parse_typed(
+                "([bits[8]:7, bits[8]:13], ([bits[4]:15], bits[1]:1), ([bits[4]:0], bits[1]:0))"
+            )
+            .map_err(|e| e.to_string())?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inferred_aggregate_members_preserve_nominal_types_and_require_constants()
+    -> Result<(), String> {
+        let source = r#"
+struct Tag { value: u8 }
+struct Other { value: u8 }
+type Payload = (Tag, bool);
+fn configured<T, INIT: T>(x: T) -> T { INIT }
+fn sample(x: Payload, valid: bool) -> Payload { configured<{(Tag { value: 1 }, true)}>(x) }
+"#;
+        check_module(&parse_module(source)?)?;
+        for (actual, diagnostic) in [
+            ("(Other { value: 1 }, true)", "expected Tag, got Other"),
+            ("(Tag { value: 1 }, valid)", "compile-time constant"),
+        ] {
+            let invalid = source.replace("(Tag { value: 1 }, true)", actual);
+            let error = check_module(&parse_module(&invalid)?).unwrap_err();
+            assert!(error.contains(diagnostic), "{error}");
+        }
         Ok(())
     }
 

@@ -625,11 +625,20 @@ impl<'m> BlockSpecializations<'m> {
         // Even a cache hit hashes the value and any nominal type name.
         // Single-word scalar values have fixed lookup cost.
         for value in &values {
+            let value_work = crate::typed::constant_work(&value.value);
             let work = match &value.ty {
-                Type::Named(name) | Type::Enum { name, .. } => name
-                    .len()
-                    .saturating_add(crate::typed::constant_work(&value.value)),
-                _ => crate::typed::constant_work(&value.value).saturating_sub(1),
+                Type::Named(name) | Type::Enum { name, .. } => {
+                    value_work.saturating_add(name.len())
+                }
+                ty @ (Type::Tuple(_) | Type::Array { .. }) => {
+                    value_work.saturating_sub(1).saturating_add(
+                        types
+                            .structs
+                            .type_shape(ty, MAX_ELABORATION_DEPTH)?
+                            .name_bytes,
+                    )
+                }
+                _ => value_work.saturating_sub(1),
             };
             self.expansion_work = self.expansion_work.saturating_add(work);
             if self.expansion_work > MAX_TYPE_SIZE {
@@ -6620,12 +6629,11 @@ mod tests {
     }
 
     #[test]
-    fn cached_block_specializations_charge_the_record_value() -> Result<(), String> {
+    fn cached_block_specializations_charge_values_and_nominal_type_names() -> Result<(), String> {
         let module = parse_module(
             r#"
 struct Config { count: u32, enabled: bool }
-block stage<C: Config>() -> bool { C.enabled }
-block scalar<N: u32>() -> bool { true }
+block stage<T, C: T>(x: T) -> bool { true }
 "#,
         )?;
         let decls = Declarations::default();
@@ -6641,47 +6649,64 @@ block scalar<N: u32>() -> bool { true }
             functions: None,
         };
         let record = IrValue::make_tuple(&[IrValue::u32(4), IrValue::bool(true)]);
+        let record_type = Type::Named("Config".to_owned());
+        let records =
+            IrValue::make_array(&[record.clone(), record.clone()]).map_err(|e| e.to_string())?;
+        let nested = IrValue::make_tuple(&[record.clone(), records]);
         let cases = [
             // The third lookup of the same record exceeds the budget.
             (
+                record_type.clone(),
                 record.clone(),
                 record,
                 "Config".len() + 3,
                 "block value bindings exceed",
             ),
+            // The type key contains two names. The value contains three
+            // records.
+            (
+                Type::Tuple(vec![record_type.clone(), Type::array(record_type, 2)]),
+                nested.clone(),
+                nested,
+                2 * "Config".len() + 10,
+                "block value bindings exceed",
+            ),
             // A scalar cache hit is free. Only a new scalar specialization
             // needs additional budget.
             (
+                Type::unsigned(32),
                 IrValue::u32(4),
                 IrValue::u32(5),
                 0,
                 "block signature exceeds",
             ),
         ];
-        for (block, (value, final_value, lookup_work, diagnostic)) in
-            module.blocks.iter().zip(cases)
-        {
-            let dimensions = decls.module_dimensions(&block.name);
-            let bindings = Bindings::new(&block.type_params);
-            let template = BlockTemplate::new(block, &bindings, dimensions, &mut types)?;
+        let block = &module.blocks[0];
+        let dimensions = decls.module_dimensions(&block.name);
+        let template_types = Bindings::new(&block.type_params);
+        let template = BlockTemplate::new(block, &template_types, dimensions, &mut types)?;
+        for (ty, value, final_value, lookup_work, diagnostic) in cases {
+            let mut bindings = template_types.clone();
+            bindings.match_input(&block.params[0].ty, &ty, types.structs)?;
             let mut blocks = BlockSpecializations::new(Default::default());
-            // One stored argument, one output port, and two lookups fit.
-            blocks.expansion_work = MAX_TYPE_SIZE - 2 - 2 * lookup_work;
-            let mut intern = |value| {
-                let args = BlockParametricArguments {
-                    bindings: bindings.clone(),
-                    values: vec![BoundParametricValue {
-                        ty: template.value_types[0].clone().expect("fixed test formal"),
-                        value,
-                    }],
-                    callbacks: Vec::new(),
-                };
-                blocks.intern(&template, args, &[], dimensions, &mut types)
+            let args = |value| BlockParametricArguments {
+                bindings: bindings.clone(),
+                values: vec![BoundParametricValue {
+                    ty: ty.clone(),
+                    value,
+                }],
+                callbacks: Vec::new(),
             };
-            let first = intern(value.clone())?;
-            assert!(Rc::ptr_eq(&first, &intern(value)?));
+            let first =
+                blocks.intern(&template, args(value.clone()), &[], dimensions, &mut types)?;
+            blocks.expansion_work = MAX_TYPE_SIZE - lookup_work;
+            let cached = blocks.intern(&template, args(value), &[], dimensions, &mut types)?;
+            assert!(Rc::ptr_eq(&first, &cached));
+            assert_eq!(blocks.expansion_work, MAX_TYPE_SIZE);
             assert_eq!(
-                intern(final_value).map(|_| ()),
+                blocks
+                    .intern(&template, args(final_value), &[], dimensions, &mut types)
+                    .map(|_| ()),
                 Err(format!(
                     "{diagnostic} the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
                 ))

@@ -2,6 +2,7 @@
 
 //! Inference of concrete BX types for generic block input ports.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -567,7 +568,7 @@ impl<'m> BlockTemplate<'m> {
                     let (slot, fixed) = slots.next().expect("one slot per value formal");
                     let ty =
                         scope.evaluate(caller, owner, prior.take(), |definition| match fixed {
-                            Some(ty) => Ok(ty.clone()),
+                            Some(ty) => definition.retain_value_binding_type(Cow::Borrowed(ty)),
                             None => definition.value_binding_type(formal),
                         })?;
                     let value = caller.parametric_value(arg, &ty).map_err(|e| {
@@ -631,7 +632,7 @@ impl<'m> BlockTemplate<'m> {
                     }
                     FunctionParametricRef::Value(formal) => {
                         let ty = match &self.value_types[bound.len()] {
-                            Some(ty) => ty.clone(),
+                            Some(ty) => definition.retain_value_binding_type(Cow::Borrowed(ty))?,
                             None => definition.value_binding_type(formal)?,
                         };
                         let value = definition.value_or_default(
@@ -1065,8 +1066,8 @@ mod tests {
     use super::*;
     use crate::ImportOptions;
     use crate::check::{
-        BlockParametricArguments, BlockSpecializations, Declarations, FunctionSpecializations,
-        ImportResolver, MAX_TYPE_SIZE,
+        BlockParametricArguments, BlockSpecializations, BodyKind, Declarations,
+        FunctionSpecializations, ImportResolver, MAX_TYPE_SIZE,
     };
     use crate::parser::parse_module;
     use xlsynth_pir::IrValue;
@@ -1159,6 +1160,55 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
             ))
         );
         assert!(!functions.checking_definition());
+        Ok(())
+    }
+
+    #[test]
+    fn applying_block_defaults_charges_each_inferred_aggregate_type() -> Result<(), String> {
+        let module = parse_module("block stage<T, A: T, B: T = {A}>(x: T) -> bool { true }")?;
+        let block = &module.blocks[0];
+        let decls = Declarations::default();
+        let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
+        let mut structs = StructTable::default();
+        let mut functions = FunctionSpecializations::new(BTreeSet::new());
+        let mut bindings = Bindings::new(&block.type_params);
+        let template = BlockTemplate::new(
+            block,
+            &bindings,
+            decls.module_dimensions(&block.name),
+            &mut TypeResolver {
+                resolver: &mut resolver,
+                structs: &mut structs,
+                functions: Some(&mut functions),
+            },
+        )?;
+        let enum_name = "PacketTag";
+        let ty = Type::array(
+            Type::Enum {
+                name: enum_name.into(),
+                signed: false,
+                width: 1,
+            },
+            1,
+        );
+        bindings.match_input(&block.params[0].ty, &ty, &structs)?;
+        let value = IrValue::make_array(&[IrValue::bool(false)]).map_err(|e| e.to_string())?;
+        let supplied = vec![Some(BoundParametricValue { ty, value }), None];
+        // One array annotation fits, with one extra node for the default's
+        // reference to A. Resolving B copies the enum name again.
+        let type_copy = 1 + enum_name.len();
+        functions
+            .reference_copy_work
+            .set(MAX_TYPE_SIZE - type_copy - 1);
+        let mut caller = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Block);
+        caller.function_registry = Some(&mut functions);
+        assert_eq!(
+            template.apply_value_defaults(&mut caller, supplied, &bindings),
+            Err(format!(
+                "value reference exceeds the expansion limit of {MAX_TYPE_SIZE}"
+            ))
+        );
+        assert_eq!(functions.reference_copy_work.get(), MAX_TYPE_SIZE - 1);
         Ok(())
     }
 

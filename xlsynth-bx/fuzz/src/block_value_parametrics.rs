@@ -177,10 +177,22 @@ fn compare_typed_bindings(
     let bits = format!("{sign}N[{width}]");
     let base = IrBits::from_lsb_fn(width, |i| i + 1 < width && i < 8 && value & (1 << i) != 0);
     let hex = |v: &IrBits| v.to_string_fmt(IrFormatPreference::Hex, false);
-    let first_bits = format!("{bits}:{}", hex(&base));
-    let other_hex = hex(&base.or(&IrBits::signed_min_value(width)));
+    let base_hex = hex(&base);
+    let first_bits = format!("{bits}:{base_hex}");
+    let other = base.or(&IrBits::signed_min_value(width));
+    let other_hex = hex(&other);
     let second_bits = format!("{bits}:{other_hex}");
-    let tuple_alias = flags & 4 != 0;
+    let inferred_aggregate = formal == ValueFormal::InferredType && flags & 32 != 0;
+    let aggregate = formal == ValueFormal::AggregateAlias || inferred_aggregate;
+    let tuple = flags & 4 != 0;
+    let concrete_port = if inferred_aggregate { "Alias" } else { &bits };
+    let aggregate_literal = |a: &str, b: &str| {
+        if tuple {
+            format!("({a}, {b})")
+        } else {
+            format!("[{a}, {b}]")
+        }
+    };
     let (types, first, second) = match formal {
         ValueFormal::Enum => (
             format!(
@@ -191,15 +203,14 @@ fn compare_typed_bindings(
             "Mode::A".into(),
             "Mode::B".into(),
         ),
-        ValueFormal::AggregateAlias if tuple_alias => (
-            format!("type Alias = ({bits}, {bits});"),
-            format!("({first_bits}, {first_bits})"),
-            format!("({first_bits}, {second_bits})"),
-        ),
-        ValueFormal::AggregateAlias => (
-            format!("type Alias = {bits}[2];"),
-            format!("[{first_bits}, {first_bits}]"),
-            format!("[{first_bits}, {second_bits}]"),
+        _ if aggregate => (
+            if tuple {
+                format!("type Alias = ({bits}, {bits});")
+            } else {
+                format!("type Alias = {bits}[2];")
+            },
+            aggregate_literal(&first_bits, &first_bits),
+            aggregate_literal(&first_bits, &second_bits),
         ),
         _ => (format!("type Alias = {bits};"), first_bits, second_bits),
     };
@@ -214,7 +225,7 @@ fn compare_typed_bindings(
     let other_port = if inferred_widths {
         format!("{sign}N[{other_width}]")
     } else {
-        bits.clone()
+        concrete_port.to_owned()
     };
     let default = match (mutation, formal) {
         (6, ValueFormal::Enum) => "Other::B".into(),
@@ -224,7 +235,8 @@ fn compare_typed_bindings(
     };
     let expr = match formal {
         ValueFormal::Enum => format!("x ^ (K as {bits})"),
-        ValueFormal::AggregateAlias if tuple_alias => "x ^ K.0 ^ K.1".into(),
+        ValueFormal::InferredType if inferred_aggregate => "K".into(),
+        ValueFormal::AggregateAlias if tuple => "x ^ K.0 ^ K.1".into(),
         ValueFormal::AggregateAlias => "x ^ K[u32:0] ^ K[u32:1]".into(),
         _ => "x ^ K".into(),
     };
@@ -273,7 +285,7 @@ fn compare_typed_bindings(
     let body = |native: bool| {
         let prefix = match formal {
             ValueFormal::DependentWidth => format!("{width}, "),
-            ValueFormal::InferredType if native => format!("{bits}, "),
+            ValueFormal::InferredType if native => format!("{concrete_port}, "),
             _ => String::new(),
         };
         let first_args = if inferred_widths || mutation == 6 || flags & 8 != 0 {
@@ -281,32 +293,51 @@ fn compare_typed_bindings(
         } else {
             format!("<{prefix}FIRST>")
         };
+        let mut local = "let local = SECOND;".to_owned();
         let args = match mutation {
             0 if inferred_widths => format!("<{other_width}>"),
             0 => format!("<{prefix}SECOND>"),
-            1 if flags & 16 != 0
-                && !matches!(formal, ValueFormal::Enum | ValueFormal::AggregateAlias) =>
-            {
+            1 if inferred_aggregate && flags & 16 != 0 && width != 0 => {
+                let other_literal = if sign == "s" {
+                    other.to_string_fmt(IrFormatPreference::SignedDecimal, false)
+                } else {
+                    other_hex.clone()
+                };
+                let literal = aggregate_literal(&base_hex, &other_literal);
+                if native {
+                    // Pinned DSLX can narrow inline tuple members or emit
+                    // duplicate specializations for inline signed arrays.
+                    // A typed local preserves the inferred aggregate type.
+                    local = format!("let local: Alias = {literal};");
+                    format!("<{prefix}local>")
+                } else {
+                    format!("<{prefix}{{{literal}}}>")
+                }
+            }
+            1 if flags & 16 != 0 && formal != ValueFormal::Enum && !aggregate => {
                 format!("<{prefix}{other_hex}>")
             }
             1 => format!("<{prefix}{{{second}}}>"),
             2 => format!("<{prefix}local>"),
             3 => format!("<{prefix}runtime>"),
             4 if formal == ValueFormal::Enum => format!("<{prefix}Other::B>"),
-            4 if formal == ValueFormal::AggregateAlias && tuple_alias => {
-                format!("<{{({bits}:0,)}}>")
-            }
-            4 if formal == ValueFormal::AggregateAlias => format!("<{{[{bits}:0]}}>"),
+            4 if aggregate && tuple => format!("<{prefix}{{({bits}:0,)}}>"),
+            4 if aggregate => format!("<{prefix}{{[{bits}:0]}}>"),
             4 => format!("<{prefix}{sign}N[{}]:0>", width + 1),
             5 if formal == ValueFormal::Enum => format!("<{prefix}{bits}:0>"),
             5 => {
                 let opposite = if sign == "u" { "s" } else { "u" };
-                format!("<{prefix}{opposite}N[{width}]:0>")
+                let wrong = format!("{opposite}N[{width}]:0");
+                if inferred_aggregate {
+                    format!("<{prefix}{{{}}}>", aggregate_literal(&wrong, &wrong))
+                } else {
+                    format!("<{prefix}{wrong}>")
+                }
             }
             _ => String::new(),
         };
         format!(
-            "let local = SECOND;
+            "{local}
              let runtime = if flag {{ FIRST }} else {{ SECOND }};
              let first = {callee}{first_args}(a);
              let second = {callee}{args}(b);
@@ -314,8 +345,8 @@ fn compare_typed_bindings(
              (first, second, again)"
         )
     };
-    let params = format!("a: {bits}, b: {other_port}, flag: bool");
-    let result = format!("({bits}, {other_port}, {bits})");
+    let params = format!("a: {concrete_port}, b: {other_port}, flag: bool");
+    let result = format!("({concrete_port}, {other_port}, {concrete_port})");
     let bx = format!(
         "{}\n{}",
         definitions(false),
@@ -493,6 +524,16 @@ mod tests {
                 for mutation in 0..7 {
                     check_block_value_parametrics(&[flags, width, 0xeb, 83, mutation, family])?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_inferred_aggregate_block_value_parametrics() -> Result<(), String> {
+        for (flags, width) in [(32, 0), (36, 1), (49, 2), (59, 65), (54, 255)] {
+            for mutation in 0..7 {
+                check_block_value_parametrics(&[flags, width, 0xeb, 83, mutation, 4])?;
             }
         }
         Ok(())

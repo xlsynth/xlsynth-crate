@@ -15,6 +15,7 @@ use xlsynth_bx::{
 };
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
 use xlsynth_pir::ir::Type;
@@ -1087,14 +1088,9 @@ pub block circuit() -> (Pair, Row) {
         eval_fn_in_package_value(&package, &function, &[]),
         IrValue::parse_typed("((bits[8]:42, bits[5]:27), [bits[4]:7, bits[4]:13])")?,
     );
-    let aggregate_type_param = r#"
-block configured<T, V: T>(x: T) -> T { V }
-pub block circuit(x: u4[2]) -> u4[2] { let q = configured<{[7, 13]}>(x); q }
-"#;
     for wrong in [
         source.replace("P: Pair", "P: (u8, s5)"),
         source.replace("R: Row", "R: u4[2]"),
-        aggregate_type_param.to_owned(),
     ] {
         let error = parse_module(&wrong)
             .and_then(|m| check_module(&m))
@@ -1103,6 +1099,64 @@ pub block circuit(x: u4[2]) -> u4[2] { let q = configured<{[7, 13]}>(x); q }
             error.contains("bits, bool, enum, or struct type"),
             "{error}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn inferred_aggregate_block_parameters_initialize_and_capture_registers()
+-> Result<(), Box<dyn Error>> {
+    for (ty, zero_literal, init_literal, zero, init, data) in [
+        (
+            "(u8, s5)",
+            "(0, 0)",
+            "(42, -5)",
+            "(bits[8]:0, bits[5]:0)",
+            "(bits[8]:42, bits[5]:27)",
+            "(bits[8]:9, bits[5]:3)",
+        ),
+        (
+            "u4[2]",
+            "[0, 0]",
+            "[7, 13]",
+            "[bits[4]:0, bits[4]:0]",
+            "[bits[4]:7, bits[4]:13]",
+            "[bits[4]:9, bits[4]:3]",
+        ),
+    ] {
+        let source = format!(
+            r#"
+block hold<T, INIT: T = {{zero!<T>()}}>(clk, x: T) -> T {{
+    reg q: T = INIT;
+    q := x;
+    q
+}}
+pub block circuit(clk, x: {ty}) -> ({ty}, {ty}, {ty}) {{
+    let implicit = hold(x);
+    let explicit = hold<{{{zero_literal}}}>(x);
+    let other = hold<{{{init_literal}}}>(x);
+    (implicit, explicit, other)
+}}
+"#
+        );
+        let package = compile(&source, empty_package("design"), ResetBehavior::default())?;
+        let circuit = package.get_top_block().ok_or("missing circuit")?;
+        let [implicit, explicit, other] = circuit.instantiations.as_slice() else {
+            panic!("expected three hold instances");
+        };
+        assert_eq!(implicit.block, explicit.block);
+        assert_ne!(implicit.block, other.block);
+
+        let zero = IrValue::parse_typed(zero)?;
+        let init = IrValue::parse_typed(init)?;
+        let data = IrValue::parse_typed(data)?;
+        let eval = BlockEvaluator::prepare(&package, "circuit")?;
+        let state = eval.initial_state(RegisterInit::AllZeros)?;
+        let reset = eval.step(&state, &[IrValue::bool(true), data.clone()])?;
+        let capture = eval.step(&reset.next_state, &[IrValue::bool(false), data.clone()])?;
+        assert_eq!(capture.outputs, [zero.clone(), zero.clone(), init]);
+        let next = eval.step(&capture.next_state, &[IrValue::bool(false), zero])?;
+        assert_eq!(next.outputs, [data.clone(), data.clone(), data]);
     }
     Ok(())
 }

@@ -353,9 +353,15 @@ above bit 63. Dependent formals exercise a width inferred from an input port,
 a default computed at that width, and a value whose type comes from an inferred
 type parameter. The DSLX reference spells out the concrete width of an explicitly
 supplied dependent value where the pinned typechecker requires it. Tuple and
-array alias bindings expose both elements and check shape mismatches. Other
-families use scalar bindings for structural unrolls and record fields for array
-lengths. Calls vary defaults, local and module constants, inline values,
+array bindings use either an alias or a type inferred from the input port.
+Inferred aggregates return the entire bound value, including when a BX caller
+supplies untyped elements. The generic DSLX reference passes the concrete type
+alongside explicit values. It binds untyped aggregate literals to a typed local
+because pinned DSLX can narrow inline tuple members or generate duplicate IR
+function names for inline signed arrays. Mutations
+change the arity, length, or element signedness. Other families
+use scalar bindings for structural unrolls and record fields for array lengths.
+Calls vary defaults, local and module constants, inline values,
 forwarding, and repeated specialization. Invalid samples cover missing, extra,
 mistyped, runtime, and wrong nominal arguments as well as mismatched ports.
 Accepted programs compare flattened BX Block IR with DSLX IR and constexpr
