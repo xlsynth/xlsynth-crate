@@ -92,12 +92,59 @@ impl Refinements {
 }
 
 impl Declarations<'_> {
+    /// Classify a positional argument in its caller scope before aligning it
+    /// with formals.
+    pub(super) fn is_type_actual(
+        &self,
+        actual: &Expr,
+        types: Option<&Bindings>,
+        structs: &StructTable,
+        resolver: &ImportResolver,
+        local_kind: impl FnOnce(&str, &str) -> Option<bool>,
+    ) -> bool {
+        let Expr::Name(name) = actual else {
+            return matches!(actual, Expr::TypeArgument(_));
+        };
+        let head = name
+            .split_once("::")
+            .map_or(name.as_str(), |(head, _)| head);
+        if let Some(is_type) = local_kind(name, head) {
+            return is_type;
+        }
+        types.is_some_and(|types| types.declares(name))
+            || self.type_aliases.contains_key(name.as_str())
+            || structs.declared_records.contains_key(name.as_str())
+            || structs.template(name).is_some()
+            || structs.local_enum(name).is_some()
+            || resolver
+                .lookup(name)
+                .ok()
+                .flatten()
+                .is_some_and(|(module, member)| resolver.has_public_type(&module, &member))
+    }
+
     fn contextual_binding_call(&self, expr: &Expr) -> bool {
         let (name, explicit) = match expr {
             Expr::Call { name, .. } => (name.as_str(), 0),
             Expr::ParametricCall {
                 name, parametrics, ..
-            } => (name.as_str(), parametrics.len()),
+            } => {
+                let may_take_types = self
+                    .templates
+                    .get(name.as_str())
+                    .is_some_and(|template| !template.block.type_params.is_empty());
+                // A separately parsed bare import may still denote a type.
+                // Conservatively retain result inference until the caller's
+                // lexical and import scopes classify it.
+                let explicit = parametrics
+                    .iter()
+                    .filter(|arg| {
+                        !matches!(arg, Expr::TypeArgument(_))
+                            && !(may_take_types && matches!(arg, Expr::Name(_)))
+                    })
+                    .count();
+                (name.as_str(), explicit)
+            }
             _ => return false,
         };
         name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name) == "zero!"
@@ -218,8 +265,10 @@ struct BindingInference<'a, 'm> {
     /// as part of an enclosing constexpr value.
     probe_literals: BTreeMap<*const Expr, Term>,
     constant_functions: Option<ConstantFunctions>,
+    type_probe: Option<Box<conditions::TypeProbe<'m>>>,
     constant_budgets: super::ConstantBudgets,
     function_position: Option<usize>,
+    zero_binding: String,
     block_position: Option<usize>,
     shadows: Vec<expressions::Shadow>,
 }
@@ -529,8 +578,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             exact_witness_probes: Vec::new(),
             probe_literals: BTreeMap::new(),
             constant_functions: None,
+            type_probe: None,
             constant_budgets: super::ConstantBudgets::default(),
             function_position: self.function_position,
+            zero_binding: self.zero_binding.clone(),
             block_position: self.block_position,
             shadows: Vec::new(),
         };

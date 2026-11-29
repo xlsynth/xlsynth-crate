@@ -24,8 +24,9 @@ use super::{
     compatible, declare, literal_copy_work, minimum_type, resolve_type, source_type_nodes,
 };
 use crate::ast::{
-    CallbackParam, Expr, Function, FunctionParametricRef, Param, ParametricBinding, SourceNode,
-    StructArgument, StructArgumentRef, StructLiteralArgs, StructParametricRef, Type,
+    BlockParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
+    ParametricBinding, SourceNode, StructArgument, StructArgumentRef, StructLiteralArgs,
+    StructParametricRef, Type,
 };
 use crate::dslx_import::ImportResolver;
 use crate::typed::{BoundParametricValue, TypedExpr};
@@ -728,6 +729,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Evaluate in the active lexical scope with the binding's declared type.
     pub(super) fn parametric_value(&mut self, expr: &Expr, ty: &Type) -> Result<IrValue, String> {
+        let expr = expr.parametric_operand();
         self.constexpr_operand_value(expr, ty, "value parametric")
     }
 
@@ -1698,7 +1700,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 self.function_registry.as_deref_mut(),
             );
             definition.in_struct_definition = definition.structs.template(scope.owner).is_some();
-            definition.function_type_bindings = Some(types.clone());
             let context_types = template
                 .parametric_bindings()
                 .zip(args)
@@ -1715,7 +1716,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     }
                 })
                 .collect::<Vec<_>>();
-            definition.bind_constructor_input_types(scope, &context_types, inferred)?;
+            definition.bind_constructor_input_types(scope, &context_types, inferred, types)?;
             for (name, ty) in context_types {
                 let actual = definition.source_type(ty)?;
                 child_types.match_input(
@@ -1761,10 +1762,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         scope: ConstructorScope<'_>,
         context_types: &[(&str, &Type)],
         inferred: &InferredBindings<'_>,
+        types: &Bindings,
     ) -> Result<(), String> {
         if context_types.is_empty() {
             return Ok(());
         }
+        let block = self.decls.templates.get(scope.owner).map(|t| t.block);
+        self.function_type_bindings = Some(if block.is_some() {
+            Bindings::new(&[])
+        } else {
+            types.clone()
+        });
         let Some((current, earlier)) = scope.params.split_last() else {
             for (formal, bound) in inferred.formals.iter().zip(&inferred.values) {
                 if let Some(bound) = bound {
@@ -1790,24 +1798,36 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .map(|param| (param.name.as_str(), &param.ty, None)),
                 ),
         );
-        let (values, callbacks) = if let Some(f) = self.decls.function_templates.get(scope.owner) {
-            (&f.value_parametrics, &f.callback_params)
+        let formals: Box<dyn Iterator<Item = BlockParametricRef<'_>>> = if let Some(block) = block {
+            Box::new(block.all_parametric_bindings())
         } else {
-            let block = self.decls.templates[scope.owner].block;
-            self.names
-                .extend(block.clock.iter().chain(&block.reset).cloned());
-            (&block.value_parametrics, &block.callback_params)
+            Box::new(
+                self.decls.function_templates[scope.owner]
+                    .parametric_bindings()
+                    .map(|formal| match formal {
+                        FunctionParametricRef::Value(value) => BlockParametricRef::Value(value),
+                        FunctionParametricRef::Callback(callback) => {
+                            BlockParametricRef::Callback(callback)
+                        }
+                    }),
+            )
         };
-        let formals = crate::ast::explicit_parametric_bindings(values, callbacks);
         self.probing_constructor_types = true;
         let mut values = inferred.values.iter();
         for formal in formals {
             let formal = match formal {
-                FunctionParametricRef::Callback(callback) => {
+                BlockParametricRef::Type(name, _) => {
+                    self.function_type_bindings
+                        .as_mut()
+                        .expect("block declaration scope")
+                        .introduce_from(name, types);
+                    continue;
+                }
+                BlockParametricRef::Callback(callback) => {
                     self.names.insert(callback.name.clone());
                     continue;
                 }
-                FunctionParametricRef::Value(formal) => formal,
+                BlockParametricRef::Value(formal) => formal,
             };
             self.names.insert(formal.name.clone());
             if let Some(bound) = values.next().expect("one slot per value formal") {
@@ -1831,6 +1851,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 self.values.insert(formal.name.clone(), ty);
             }
+        }
+        if let Some(block) = block {
+            self.names
+                .extend(block.clock.iter().chain(&block.reset).cloned());
         }
         for param in earlier {
             self.names.insert(param.name.clone());

@@ -367,6 +367,15 @@ mistyped, runtime, and wrong nominal arguments as well as mismatched ports.
 Accepted programs compare flattened BX Block IR with DSLX IR and constexpr
 execution.
 
+Type-parametric calls specialize a raw port from `bit_count<T>()`. BX and DSLX
+select the type explicitly or through a default referring to an earlier value
+or type. The generated caller changes, repeats, and overrides specializations
+with scalar, tuple, array, aliased, and nominal types. A mismatched raw port
+checks that the supplied type or declared default constrains the input width.
+Generated defaults also distinguish an earlier module alias from a later binder
+of the same name and check rejection when the later binder is its only declaration.
+A self-referential type default is exercised with and without an explicit argument.
+
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_block_value_parametrics -- -max_len=14 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_clocked_test.rs

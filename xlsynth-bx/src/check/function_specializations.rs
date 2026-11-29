@@ -138,6 +138,19 @@ pub(super) struct FunctionSpecializations<'m> {
 }
 
 impl<'m> FunctionSpecializations<'m> {
+    /// Keep checked helper bodies available to speculative constexpr calls
+    /// while reserving generated names and retaining the active recursion
+    /// guard.
+    pub(super) fn for_inference_probe(&self) -> Self {
+        let mut reserved = self.reserved.clone();
+        let available = self.available.borrow();
+        reserved.extend(available.keys().cloned());
+        let mut result = Self::new(reserved);
+        *result.available.borrow_mut() = available.clone();
+        result.active.clone_from(&self.active);
+        result
+    }
+
     pub(super) fn new(reserved: BTreeSet<String>) -> Self {
         Self {
             cache: HashMap::new(),

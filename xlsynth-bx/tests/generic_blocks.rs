@@ -454,7 +454,7 @@ block same<T>(clk, x: T, y: T) -> T { x }
         (
             "block missing<T>(clk) -> bool { true }",
             "let bad = missing();",
-            "block 'missing': cannot infer type parameter 'T': it does not appear in any data input or the expected result",
+            "block 'wrapper': let 'bad': cannot infer type parameter 'T' in call to block 'missing'; supply 'T' explicitly",
         ),
     ] {
         let source = format!("{template} block wrapper(clk) -> () {{ {statement} () }}");

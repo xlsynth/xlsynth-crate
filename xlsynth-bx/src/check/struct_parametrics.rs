@@ -26,6 +26,7 @@ use super::{
 };
 
 /// The source identity and bindings of an interned nominal type.
+#[derive(Clone)]
 pub(super) struct StructInstance<'m> {
     pub(super) template: &'m StructDef,
     pub(super) args: Vec<BoundStructArgument>,
@@ -370,7 +371,7 @@ impl<'m> BodyChecker<'_, 'm> {
         let formals = dimensions.block_formals.expect("dependent block port");
         let mut previous = Vec::with_capacity(args.len());
         for expr in args {
-            self.check_block_dimension_names(expr, &formals.values)?;
+            self.check_block_dimension_names(expr, formals.values)?;
             let ty = self
                 .resolver
                 .partial_struct_parametric_type(subject, member, &previous)?;
@@ -541,7 +542,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 }
                 (StructParametricRef::Value(formal), StructArgumentRef::Value(expr)) => {
                     if let Some(formals) = dimensions.block_formals {
-                        self.check_block_dimension_names(expr, &formals.values)?;
+                        self.check_block_dimension_names(expr, formals.values)?;
                     } else {
                         self.check_deferred_expr_names(expr)?;
                     }

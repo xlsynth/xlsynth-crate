@@ -22,20 +22,54 @@ impl<'a> SourceNode<'a> {
     /// Visit names used as values, annotations or constructors outside their
     /// nested lexical binders. A qualified name depends on its head.
     pub(crate) fn free_names(self) -> impl Iterator<Item = &'a str> {
+        self.lookup_names(false)
+    }
+
+    /// Include callee and applied-type heads that an earlier formal shadows
+    /// when evaluating a block default in declaration scope.
+    pub(crate) fn free_lookup_names(self) -> impl Iterator<Item = &'a str> {
+        self.lookup_names(true)
+    }
+
+    fn lookup_names(self, include_heads: bool) -> impl Iterator<Item = &'a str> {
         let mut nodes = ScopedSourceNodes::default();
         nodes.push(self);
+        let mut second = None;
         std::iter::from_fn(move || {
-            while let Some(node) = nodes.next() {
-                let name = match node {
-                    Annotation(Type::Named(name)) | Expression(Expr::Name(name)) => name.as_str(),
-                    Expression(expr) if let Some(literal) = expr.struct_literal() => literal.name,
-                    _ => continue,
+            loop {
+                let name = if let Some(name) = second.take() {
+                    name
+                } else {
+                    match nodes.next()? {
+                        Annotation(Type::Named(name)) | Expression(Expr::Name(name)) => {
+                            name.as_str()
+                        }
+                        Expression(expr) if let Some(literal) = expr.struct_literal() => {
+                            literal.name
+                        }
+                        Expression(
+                            Expr::Call { name, .. }
+                            | Expr::ParametricCall { name, .. }
+                            | Expr::MapBeforeUse { name, .. },
+                        ) if include_heads => name,
+                        Expression(Expr::NamedMap {
+                            target, callback, ..
+                        }) if include_heads => {
+                            second = Some(callback.as_str());
+                            target
+                        }
+                        Annotation(ty)
+                            if include_heads && let Some((name, _)) = ty.struct_application() =>
+                        {
+                            name
+                        }
+                        _ => continue,
+                    }
                 };
                 if !nodes.is_local(name) {
                     return Some(name.split_once("::").map_or(name, |(head, _)| head));
                 }
             }
-            None
         })
     }
 
@@ -318,7 +352,7 @@ impl<'a> SourceNode<'a> {
                         WidthSliceType::Concrete(ty) => pending.push(Annotation(ty)),
                     }
                 }
-                Expr::Zero(ty) | Expr::Literal { ty: Some(ty), .. } => {
+                Expr::Zero(ty) | Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => {
                     pending.push(Annotation(ty));
                 }
                 Expr::Name(_)

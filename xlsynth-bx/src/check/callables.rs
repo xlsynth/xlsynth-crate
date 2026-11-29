@@ -10,8 +10,7 @@ use std::rc::Rc;
 use super::generic_blocks::TypeArgument;
 use super::{
     BUILTIN_PREFIX, Bindings, BlockSpecializations, BodyChecker, BodyKind, CallbackFormal,
-    CallbackTarget, K, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, Param, TypedExpr, compatible,
-    source_type_nodes,
+    CallbackTarget, K, MAX_ELABORATION_DEPTH, Param, TypedExpr, compatible, source_type_nodes,
 };
 use crate::ast::{CallbackParam, Expr, Function, Type};
 use crate::typed::UNBOUND_CALLBACK;
@@ -61,22 +60,26 @@ pub(super) struct BlockCallbackFormal {
     /// Specialization must evaluate dimensions or nominal arguments in the
     /// declaration's constexpr environment.
     pub(super) dependent_signature: bool,
-    input_type_params: Vec<String>,
-    result_type_params: Vec<String>,
+    pub(super) input_type_params: Vec<String>,
+    pub(super) result_type_params: Vec<String>,
 }
 
 impl BlockCallbackFormal {
-    pub(super) fn new(signature: CallbackParam, bindings: &Bindings) -> Self {
-        let mut input_type_params = bindings.referenced_parameters(&signature.params);
-        let result_type_params = bindings.referenced_parameters([&signature.result]);
-        for param in &signature.params {
+    pub(super) fn new(
+        source: &CallbackParam,
+        signature: CallbackParam,
+        bindings: &Bindings,
+    ) -> Self {
+        let mut input_type_params = bindings.referenced_parameters(&source.params);
+        let result_type_params = bindings.referenced_parameters([&source.result]);
+        for param in &source.params {
             input_type_params.extend(bindings.value_type_dependencies(param));
         }
         // A callback supplies its result type arguments. Other types used to
         // compute its result's value arguments must already come from data.
         input_type_params.extend(
             bindings
-                .value_type_dependencies(&signature.result)
+                .value_type_dependencies(&source.result)
                 .into_iter()
                 .filter(|name| !result_type_params.contains(name)),
         );
@@ -118,13 +121,7 @@ pub(super) struct BlockCallbackBinding<'m> {
 impl BlockSpecializations<'_> {
     /// Reserve shared callback metadata or a newly emitted DSLX signature.
     fn charge_callback_storage(&mut self, nodes: usize) -> Result<(), String> {
-        self.expansion_work = self.expansion_work.saturating_add(nodes);
-        if self.expansion_work > MAX_TYPE_SIZE {
-            return Err(format!(
-                "callback bindings exceed the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-            ));
-        }
-        Ok(())
+        self.charge_binding_storage("callback bindings", nodes)
     }
 }
 
@@ -883,20 +880,18 @@ mod tests {
         checker.specializations = Some(&mut registry);
         let mut bindings = Bindings::new(&[]);
         let formal = |width| {
-            BlockCallbackFormal::new(
-                CallbackParam {
-                    name: "F".into(),
-                    params: vec![
-                        tree.clone(),
-                        Type::Bits {
-                            signed: false,
-                            width,
-                        },
-                    ],
-                    result: tree.clone(),
-                },
-                &Bindings::new(&[]),
-            )
+            let signature = CallbackParam {
+                name: "F".into(),
+                params: vec![
+                    tree.clone(),
+                    Type::Bits {
+                        signed: false,
+                        width,
+                    },
+                ],
+                result: tree.clone(),
+            };
+            BlockCallbackFormal::new(&signature, signature.clone(), &Bindings::new(&[]))
         };
         let first =
             checker.resolve_block_callback("tree::echo", "left", 0, &formal(1), &mut bindings)?;

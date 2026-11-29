@@ -275,7 +275,7 @@ impl<'a> DslxSourceLoader<'a> {
         self.locator.search.file(subject, "bx").map(|p| p.physical)
     }
 
-    /// Disambiguate public DSLX function templates and directly imported
+    /// Disambiguate public DSLX function templates and imported
     /// types in BX expressions. Missing imports are diagnosed during checking.
     pub(crate) fn parser_bindings(
         &mut self,
@@ -295,6 +295,11 @@ impl<'a> DslxSourceLoader<'a> {
             Binding::Module(_) => {
                 let head = path.binding().expect("validated use");
                 names.extend(templates.keys().map(|name| format!("{head}::{name}")));
+                for (name, decl) in &outline.declarations {
+                    if decl.has_public_spelling(name) {
+                        type_structs.insert(format!("{head}::{name}"), Vec::new());
+                    }
+                }
             }
             Binding::Member(id) => {
                 if templates.contains_key(&id.name) {
