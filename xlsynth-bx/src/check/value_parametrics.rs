@@ -76,10 +76,8 @@ impl<'m> Declarations<'m> {
             .iter()
             .any(|decl| decl.default.is_some())
         {
-            return Err(format!(
-                "function '{}' does not support type parameter defaults",
-                f.name
-            ));
+            self.function_type_defaults
+                .insert(&f.name, FunctionTypeDefaults::new(f));
         }
         let mut last = None;
         for p in &f.value_parametrics {
@@ -130,6 +128,226 @@ impl<'m> Declarations<'m> {
     }
 }
 
+/// Inferred values and source actuals available while binding a type default.
+struct FunctionDefaultValues<'a, 'e> {
+    bindings: &'a mut [Option<BoundParametricValue>],
+    actuals: &'a [Option<&'e Expr>],
+}
+
+/// Names an annotation or default captures from its parametric declaration.
+#[derive(Default)]
+pub(super) struct FunctionDefaultReferences<'m> {
+    pub(super) types: Vec<&'m str>,
+    pub(super) values: Vec<(&'m str, usize)>,
+    pub(super) callbacks: Vec<&'m str>,
+}
+
+impl<'m> FunctionDefaultReferences<'m> {
+    fn capture(
+        references: &BTreeSet<&'m str>,
+        types: &BTreeSet<&str>,
+        values: &BTreeMap<&str, usize>,
+        callbacks: &BTreeSet<&str>,
+    ) -> Self {
+        let mut captured = Self::default();
+        for &name in references {
+            if types.contains(name) {
+                captured.types.push(name);
+            } else if let Some(&slot) = values.get(name) {
+                captured.values.push((name, slot));
+            } else if callbacks.contains(name) {
+                captured.callbacks.push(name);
+            }
+        }
+        captured
+    }
+
+    /// Populate the definition scope with only the captured bindings.
+    fn scope(
+        &self,
+        checker: &mut BodyChecker<'_, 'm>,
+        types: &Bindings,
+        values: &[Option<BoundParametricValue>],
+    ) -> ExplicitScope {
+        let mut visible = Bindings::new(&[]);
+        for name in &self.types {
+            visible.introduce_from(name, types);
+        }
+        let mut scope = ExplicitScope {
+            types: Some(visible),
+            names: self
+                .callbacks
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+            ..Default::default()
+        };
+        for &(name, slot) in &self.values {
+            scope.bind_value(
+                checker,
+                name,
+                values[slot].as_ref().expect("resolved value dependency"),
+            );
+        }
+        scope
+    }
+}
+
+/// Earlier declaration bindings referenced by a particular type default.
+pub(super) struct FunctionTypeDefault<'m> {
+    pub(super) annotation: &'m Type,
+    pub(super) references: FunctionDefaultReferences<'m>,
+}
+
+/// Explicit value operands need only their annotation. Omitted operands also
+/// need their declaration's default expression.
+struct FunctionValueReferences<'m> {
+    annotation: FunctionDefaultReferences<'m>,
+    with_default: Option<FunctionDefaultReferences<'m>>,
+}
+
+/// A parametric binding needed to evaluate a function type default.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum FunctionDefaultDependency<'m> {
+    Type(&'m str),
+    Value(usize),
+}
+
+/// Resolve a type default in its declaration scope even when a preceding
+/// function annotation refers forward to the defaulted formal.
+pub(super) struct FunctionTypeDefaults<'m> {
+    defaults: BTreeMap<&'m str, FunctionTypeDefault<'m>>,
+    required_values: BTreeSet<&'m str>,
+    value_references: Vec<FunctionValueReferences<'m>>,
+}
+
+impl<'m> FunctionTypeDefaults<'m> {
+    fn new(f: &'m Function) -> Self {
+        let mut defaults = BTreeMap::new();
+        let mut types = BTreeSet::new();
+        let all_types = f.type_params.iter().map(String::as_str).collect();
+        let mut values = BTreeMap::new();
+        let mut callbacks = BTreeSet::new();
+        let mut value_references = Vec::with_capacity(f.value_parametrics.len());
+        for formal in f.all_parametric_bindings() {
+            match formal {
+                CallParametricRef::Type(name, decl) => {
+                    types.insert(name);
+                    if let Some(annotation) = &decl.default {
+                        let references = SourceNode::Annotation(annotation)
+                            .free_lookup_names()
+                            .collect();
+                        let default = FunctionTypeDefault {
+                            annotation,
+                            references: FunctionDefaultReferences::capture(
+                                &references,
+                                &types,
+                                &values,
+                                &callbacks,
+                            ),
+                        };
+                        defaults.insert(name, default);
+                    }
+                }
+                CallParametricRef::Value(value) => {
+                    let mut refs = SourceNode::Annotation(&value.ty)
+                        .free_lookup_names()
+                        .collect();
+                    let annotation =
+                        FunctionDefaultReferences::capture(&refs, &all_types, &values, &callbacks);
+                    let with_default = value.default.as_ref().map(|expr| {
+                        refs.extend(SourceNode::Expression(expr).free_lookup_names());
+                        FunctionDefaultReferences::capture(&refs, &all_types, &values, &callbacks)
+                    });
+                    value_references.push(FunctionValueReferences {
+                        annotation,
+                        with_default,
+                    });
+                    values.insert(value.name.as_str(), values.len());
+                }
+                CallParametricRef::Callback(callback) => {
+                    callbacks.insert(callback.name.as_str());
+                }
+            }
+        }
+        Self {
+            defaults,
+            required_values: super::generic_blocks::values_for_type_defaults(
+                f.all_parametric_bindings(),
+            ),
+            value_references,
+        }
+    }
+
+    pub(super) fn get(&self, name: &str) -> Option<&FunctionTypeDefault<'m>> {
+        self.defaults.get(name)
+    }
+
+    pub(super) fn value_references(
+        &self,
+        slot: usize,
+        has_actual: bool,
+    ) -> &FunctionDefaultReferences<'m> {
+        let value = &self.value_references[slot];
+        if !has_actual && let Some(references) = &value.with_default {
+            references
+        } else {
+            &value.annotation
+        }
+    }
+
+    /// Order the unresolved prerequisites before their users. A value can
+    /// refer forward to a type whose default refers back to that value.
+    pub(super) fn prerequisites(
+        &self,
+        name: &'m str,
+        pending_type: impl Fn(&str) -> bool,
+        needs_value: impl Fn(usize) -> bool,
+        has_value_actual: impl Fn(usize) -> bool,
+    ) -> Result<Vec<FunctionDefaultDependency<'m>>, String> {
+        let mut stack = vec![(FunctionDefaultDependency::Type(name), false)];
+        let mut active = BTreeSet::new();
+        let mut completed = BTreeSet::new();
+        let mut ordered = Vec::new();
+        while let Some((dep, visited)) = stack.pop() {
+            if visited {
+                active.remove(&dep);
+                completed.insert(dep);
+                ordered.push(dep);
+                continue;
+            }
+            if completed.contains(&dep) {
+                continue;
+            }
+            if !active.insert(dep) {
+                return Err(format!(
+                    "cyclic dependency in default for type parameter '{name}'"
+                ));
+            }
+            let refs = match dep {
+                FunctionDefaultDependency::Type(name) => &self.defaults[name].references,
+                FunctionDefaultDependency::Value(slot) => {
+                    self.value_references(slot, has_value_actual(slot))
+                }
+            };
+            stack.push((dep, true));
+            stack.extend(
+                refs.types
+                    .iter()
+                    .filter(|ty| pending_type(ty))
+                    .map(|&ty| (FunctionDefaultDependency::Type(ty), false)),
+            );
+            stack.extend(
+                refs.values
+                    .iter()
+                    .filter(|(_, slot)| needs_value(*slot))
+                    .map(|&(_, slot)| (FunctionDefaultDependency::Value(slot), false)),
+            );
+        }
+        Ok(ordered)
+    }
+}
+
 /// Identify formals that need explicit arguments or contextual result types
 /// before this call can provide a type to a sibling expression.
 fn formals_without_input_witnesses(f: &Function) -> Vec<usize> {
@@ -153,8 +371,8 @@ fn formals_without_input_witnesses(f: &Function) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, formal)| {
             let needs_argument = match formal {
-                CallParametricRef::Type(name, _) => {
-                    !known.contains(name) || required.contains(name)
+                CallParametricRef::Type(name, decl) => {
+                    decl.default.is_none() && (!known.contains(name) || required.contains(name))
                 }
                 CallParametricRef::Value(p) => {
                     p.default.is_none() && !dimensions.contains(p.name.as_str())
@@ -705,18 +923,26 @@ impl ExplicitScope {
         );
     }
 
+    /// Make a value available to later defaults and annotations in this scope.
+    fn bind_value(
+        &mut self,
+        caller: &mut BodyChecker<'_, '_>,
+        name: &str,
+        bound: &BoundParametricValue,
+    ) {
+        self.exchange(caller);
+        caller.bind_parametric_value(name, bound);
+        self.exchange(caller);
+    }
+
     pub(super) fn evaluate<'m, T>(
         &mut self,
         caller: &mut BodyChecker<'_, 'm>,
         owner: &'m str,
-        preceding_value: Option<(&str, &BoundParametricValue)>,
         evaluate: impl FnOnce(&mut BodyChecker<'_, 'm>) -> Result<T, String>,
     ) -> Result<T, String> {
         caller.with_value_definition(owner, |definition| {
             self.exchange(definition);
-            if let Some((name, value)) = preceding_value {
-                definition.bind_parametric_value(name, value);
-            }
             let result = evaluate(definition);
             self.exchange(definition);
             result
@@ -1931,23 +2157,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut types = Bindings::new(&f.type_params);
         // Value indices count only values and callbacks. A non-type argument
         // skips each still-inferable type slot preceding it.
-        let mut values_and_callbacks = Vec::new();
+        let mut non_type_count = 0;
         for (formal, pos) in f.all_parametric_bindings().zip(positions) {
-            let Some(i) = *pos else { continue };
-            let actual = &actuals[i];
-            if let CallParametricRef::Type(name, _) = formal {
-                let (ty, shape) = self.resolve_type_actual(name, actual)?;
+            if let CallParametricRef::Type(name, decl) = formal {
+                let Some(i) = *pos else {
+                    if decl.default.is_some() {
+                        types.pending_defaults.insert(name.into());
+                    }
+                    continue;
+                };
+                let (ty, shape) = self.resolve_type_actual(name, &actuals[i])?;
                 self.function_registry
                     .as_deref_mut()
                     .expect("module function registry")
                     .charge_bindings(shape.source_nodes + shape.name_bytes)?;
                 types.match_input(&Type::Named(name.to_owned()), &ty, self.structs)?;
-            } else {
-                values_and_callbacks.push(actual);
+            } else if pos.is_some() {
+                non_type_count += 1;
             }
         }
-        let mut inferred =
-            self.function_value_witnesses(f, values_and_callbacks.len(), expected)?;
+        let mut inferred = self.function_value_witnesses(f, non_type_count, expected)?;
         if let Some(result) = expected {
             types.infer_source_type(
                 &f.result,
@@ -1959,7 +2188,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut inputs = self.infer_function_inputs(f, args, &mut types, &mut inferred)?;
         self.infer_input_groups(&mut inputs, &f.params, &mut types, &format!("'{}'", f.name))?;
         let (types, targets) =
-            self.infer_explicit_formals(f, types, &values_and_callbacks, &mut inferred)?;
+            self.bind_function_formals(f, types, actuals, positions, &mut inputs, &mut inferred)?;
         self.infer_contextual_defaults(&mut inputs, &f.params, &f.name, &types, &mut inferred)?;
         let bound = self.specialized_signature(f, types, inferred.values)?;
         let checked = self.finish_function_inputs(f, inputs, &bound.interface.params)?;
@@ -1974,18 +2203,163 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ))
     }
 
+    /// Evaluate a forward value after its lexical prerequisites have been
+    /// bound. Its explicit operand is evaluated in caller scope.
+    fn bind_forward_function_value(
+        &mut self,
+        f: &'m Function,
+        slot: usize,
+        references: &FunctionDefaultReferences<'m>,
+        types: &Bindings,
+        values: &mut FunctionDefaultValues<'_, '_>,
+    ) -> Result<(), String> {
+        let formal = &f.value_parametrics[slot];
+        let actual = values.actuals[slot];
+        let mut scope = references.scope(self, types, values.bindings);
+        let ty = scope.evaluate(self, &f.name, |d| d.value_binding_type(formal))?;
+        let bound = if let Some(actual) = actual {
+            let value = self
+                .parametric_value(actual, &ty)
+                .map_err(|e| format!("parametric '{}': {e}", formal.name))?;
+            BoundParametricValue { ty, value }
+        } else {
+            scope.evaluate(self, &f.name, |d| {
+                d.value_or_default(&f.name, formal, ty, None)
+            })?
+        };
+        values.bindings[slot] = Some(bound);
+        Ok(())
+    }
+
+    /// Resolve an annotation's omitted type defaults and their dependencies
+    /// before checking its explicit value or callback.
+    fn bind_referenced_type_defaults(
+        &mut self,
+        f: &'m Function,
+        defaults: &FunctionTypeDefaults<'m>,
+        references: impl IntoIterator<Item = &'m str>,
+        types: &mut Bindings,
+        values: &mut FunctionDefaultValues<'_, '_>,
+        environment: &mut usize,
+    ) -> Result<(), String> {
+        if types.pending_defaults.is_empty() {
+            return Ok(());
+        }
+        for name in references {
+            if types.pending_defaults.contains(name) {
+                self.bind_function_type_default(
+                    f,
+                    name,
+                    defaults,
+                    types,
+                    values,
+                    Some(environment),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind missing type and value prerequisites in dependency order.
+    fn bind_function_type_default(
+        &mut self,
+        f: &'m Function,
+        name: &'m str,
+        defaults: &FunctionTypeDefaults<'m>,
+        types: &mut Bindings,
+        values: &mut FunctionDefaultValues<'_, '_>,
+        mut environment: Option<&mut usize>,
+    ) -> Result<(), String> {
+        let ordered = defaults.prerequisites(
+            name,
+            |name| types.pending_defaults.contains(name) && types.argument(name).is_none(),
+            |slot| values.bindings[slot].is_none(),
+            |slot| values.actuals[slot].is_some(),
+        )?;
+        for dep in ordered {
+            match dep {
+                FunctionDefaultDependency::Type(name) => self.check_function_type_default(
+                    f,
+                    name,
+                    &defaults.defaults[name],
+                    types,
+                    values,
+                    environment.as_deref_mut(),
+                )?,
+                FunctionDefaultDependency::Value(slot) => self.bind_forward_function_value(
+                    f,
+                    slot,
+                    defaults.value_references(slot, values.actuals[slot].is_some()),
+                    types,
+                    values,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Check one default against the bindings captured at its declaration.
+    fn check_function_type_default(
+        &mut self,
+        f: &'m Function,
+        name: &'m str,
+        default: &FunctionTypeDefault<'m>,
+        types: &mut Bindings,
+        values: &mut FunctionDefaultValues<'_, '_>,
+        environment: Option<&mut usize>,
+    ) -> Result<(), String> {
+        let mut scope = default.references.scope(self, types, values.bindings);
+        let (ty, shape) = scope
+            .evaluate(self, &f.name, |d| {
+                d.source_type_with_shape(default.annotation)
+            })
+            .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
+        self.function_registry
+            .as_deref_mut()
+            .expect("module function registry")
+            .charge_bindings(shape.source_nodes + shape.name_bytes)?;
+        if types.pending_defaults.remove(name) {
+            types.match_input(&Type::Named(name.into()), &ty, self.structs)?;
+            if let Some(environment) = environment {
+                let binding = types.argument(name).expect("resolved type default").clone();
+                *environment = self
+                    .function_registry
+                    .as_deref_mut()
+                    .expect("module function registry")
+                    .explicit_environment(
+                        ExplicitEnvironment::Type(*environment, name, binding),
+                        self.structs,
+                    )?;
+            }
+        }
+        Ok(())
+    }
+
     /// Visit explicit formals in order. A callback's return can determine
     /// later callback inputs, constexpr annotations, and the function result.
-    fn infer_explicit_formals(
+    fn bind_function_formals(
         &mut self,
         f: &'m Function,
         types: Bindings,
-        actuals: &[&Expr],
+        actuals: &[Expr],
+        positions: &[Option<usize>],
+        inputs: &mut [Input<'_>],
         inferred: &mut InferredBindings<'_>,
     ) -> Result<(Bindings, Vec<CallbackTarget<'m>>), String> {
-        if actuals.is_empty() {
+        let defaults = self.decls.function_type_defaults.get(f.name.as_str());
+        let mut explicit_left = inferred.explicit_count;
+        if explicit_left == 0 && defaults.is_none() {
             return Ok((types, Vec::new()));
         }
+        let value_actuals: Vec<_> = if defaults.is_some() {
+            f.all_parametric_bindings()
+                .zip(positions)
+                .filter(|(formal, _)| matches!(formal, CallParametricRef::Value(_)))
+                .map(|(_, pos)| pos.map(|i| &actuals[i]))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut environment = self
             .function_registry
             .as_deref_mut()
@@ -1999,36 +2373,104 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ..Default::default()
         };
         let mut targets = Vec::with_capacity(f.callback_params.len());
-        let mut preceding_value: Option<(&str, &BoundParametricValue)> = None;
-        let mut explicit_values = inferred.values.iter_mut();
-        for (index, (formal, actual)) in f.parametric_bindings().zip(actuals).enumerate() {
-            let prior = preceding_value.take();
+        let mut value_index = 0;
+        for (formal, position) in f.all_parametric_bindings().zip(positions) {
+            let actual = position.map(|i| &actuals[i]);
             match formal {
-                FunctionParametricRef::Value(value) => {
-                    let ty = scope.evaluate(self, &f.name, prior, |d| {
-                        if let Some(ty) = d
-                            .function_registry
-                            .as_deref()
-                            .expect("module function registry")
-                            .explicit_value_type(environment)
+                CallParametricRef::Type(name, decl) => {
+                    if let Some(defaults) = defaults
+                        && decl.default.is_some()
+                    {
+                        let types = scope.types.as_mut().expect("function type scope");
+                        // An earlier annotation may already have resolved an
+                        // omitted default. Explicit overrides still check it.
+                        if actual.is_some() || types.pending_defaults.contains(name) {
+                            self.bind_function_type_default(
+                                f,
+                                name,
+                                defaults,
+                                types,
+                                &mut FunctionDefaultValues {
+                                    bindings: &mut inferred.values,
+                                    actuals: &value_actuals,
+                                },
+                                (explicit_left > 0).then_some(&mut environment),
+                            )?;
+                        }
+                    }
+                }
+                CallParametricRef::Value(value) => {
+                    let index = value_index;
+                    value_index += 1;
+                    if actual.is_none()
+                        && !defaults
+                            .is_some_and(|d| d.required_values.contains(value.name.as_str()))
+                    {
+                        continue;
+                    }
+                    if actual.is_none()
+                        && value.default.is_none()
+                        && inferred.values[index].is_none()
+                    {
+                        self.infer_contextual_defaults(
+                            inputs,
+                            &f.params,
+                            &f.name,
+                            scope.types.as_ref().expect("function type scope"),
+                            inferred,
+                        )?;
+                    }
+                    if let Some(defaults) = defaults {
+                        let refs = defaults.value_references(index, actual.is_some());
+                        self.bind_referenced_type_defaults(
+                            f,
+                            defaults,
+                            refs.types.iter().copied(),
+                            scope.types.as_mut().expect("function type scope"),
+                            &mut FunctionDefaultValues {
+                                bindings: &mut inferred.values,
+                                actuals: &value_actuals,
+                            },
+                            &mut environment,
+                        )?;
+                    }
+                    let ty = scope.evaluate(self, &f.name, |d| {
+                        if actual.is_some()
+                            && let Some(ty) = d
+                                .function_registry
+                                .as_deref()
+                                .expect("module function registry")
+                                .explicit_value_type(environment)
                         {
                             return d.retain_value_binding_type(Cow::Borrowed(ty));
                         }
                         let ty = d.value_binding_type(value)?;
-                        d.function_registry
-                            .as_deref_mut()
-                            .expect("module function registry")
-                            .record_explicit_value_type(environment, &ty);
+                        if actual.is_some() {
+                            d.function_registry
+                                .as_deref_mut()
+                                .expect("module function registry")
+                                .record_explicit_value_type(environment, &ty);
+                        }
                         Ok(ty)
                     })?;
-                    let actual = self
-                        .parametric_value(actual, &ty)
-                        .map_err(|e| format!("parametric '{}': {e}", value.name))?;
-                    let slot = explicit_values
-                        .next()
-                        .expect("value formal in declaration order");
-                    let bound = slot.insert(BoundParametricValue { ty, value: actual });
-                    if index + 1 < actuals.len() {
+                    let bound = if let Some(actual) = actual {
+                        explicit_left -= 1;
+                        if let Some(early) = inferred.values[index].take() {
+                            // A forward type annotation already evaluated this
+                            // actual.
+                            early
+                        } else {
+                            let operand = self
+                                .parametric_value(actual, &ty)
+                                .map_err(|e| format!("parametric '{}': {e}", value.name))?;
+                            BoundParametricValue { ty, value: operand }
+                        }
+                    } else {
+                        scope.evaluate(self, &f.name, |d| {
+                            d.value_or_default(&f.name, value, ty, inferred.values[index].as_ref())
+                        })?
+                    };
+                    if explicit_left > 0 {
                         environment = self
                             .function_registry
                             .as_deref_mut()
@@ -2038,9 +2480,40 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                                 self.structs,
                             )?;
                     }
-                    preceding_value = Some((&value.name, bound));
+                    if explicit_left > 0 || defaults.is_some() {
+                        scope.bind_value(self, &value.name, &bound);
+                    }
+                    inferred.values[index] = Some(bound);
                 }
-                FunctionParametricRef::Callback(callback) => {
+                CallParametricRef::Callback(callback) => {
+                    let actual = actual
+                        .ok_or_else(|| format!("missing callable argument '{}'", callback.name))?;
+                    explicit_left -= 1;
+                    if let Some(defaults) = defaults {
+                        // Direct type variables in the return pattern acquire
+                        // their witnesses from the callback. Only its input
+                        // types and result dimensions require a prior binding.
+                        let mut references: Vec<_> =
+                            callback.params.iter().map(SourceNode::Annotation).collect();
+                        super::type_dependencies(
+                            &callback.result,
+                            |_, _| {},
+                            |e| references.push(SourceNode::Expression(e)),
+                        );
+                        self.bind_referenced_type_defaults(
+                            f,
+                            defaults,
+                            references
+                                .into_iter()
+                                .flat_map(SourceNode::free_lookup_names),
+                            scope.types.as_mut().expect("function type scope"),
+                            &mut FunctionDefaultValues {
+                                bindings: &mut inferred.values,
+                                actuals: &value_actuals,
+                            },
+                            &mut environment,
+                        )?;
+                    }
                     let name = callback_argument_name(actual)?;
                     let source = self.callback_source(name, |head| self.has_local_name(head))?;
                     environment = self
@@ -2052,7 +2525,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             self.structs,
                         )?;
                     let target = scope
-                        .evaluate(self, &f.name, prior, |d| {
+                        .evaluate(self, &f.name, |d| {
                             d.infer_callback_result(callback, &source, environment)
                         })
                         .map_err(|e| {
@@ -2343,11 +2816,17 @@ mod tests {
         let mut registry = FunctionSpecializations::new(Default::default());
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
-        let actual = Expr::Name("ARG".into());
-        let actuals = [&actual];
+        let actuals = [Expr::Name("ARG".into())];
         for call in 1..=2 {
             let mut inferred = InferredBindings::new(&f.value_parametrics, actuals.len());
-            checker.infer_explicit_formals(f, types.clone(), &actuals, &mut inferred)?;
+            checker.bind_function_formals(
+                f,
+                types.clone(),
+                &actuals,
+                &[None, Some(0)],
+                &mut [],
+                &mut inferred,
+            )?;
             // Both inserting and reading the cached array type copy its element
             // name.
             assert_eq!(

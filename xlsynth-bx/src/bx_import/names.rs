@@ -153,6 +153,36 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.functions {
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
+        // Value and callback annotations see every function type parameter.
+        // A type default sees only the prefix at its own declaration.
+        let type_parametric_declarations = if def
+            .type_parametric_declarations
+            .iter()
+            .any(|d| d.default.is_some())
+        {
+            let mut prefix = Scope::new(names, at, &def.name);
+            let mut declarations = Vec::with_capacity(def.type_params.len());
+            for formal in def.all_parametric_bindings() {
+                match formal {
+                    CallParametricRef::Type(name, decl) => {
+                        declarations.push(prefix.type_parametric(name, decl)?);
+                    }
+                    CallParametricRef::Value(value) => prefix.bind(&value.name),
+                    CallParametricRef::Callback(callback) => {
+                        prefix.bind_as(&callback.name, Local::CallbackFormal);
+                    }
+                }
+            }
+            if declarations.len() != def.type_parametric_declarations.len() {
+                return Err(format!(
+                    "invalid type parametric positions for function '{}'",
+                    def.name
+                ));
+            }
+            declarations
+        } else {
+            def.type_parametric_declarations.clone()
+        };
         for name in &def.type_params {
             scope.bind_as(name, Local::TypeFormal);
         }
@@ -174,7 +204,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             name: names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),
-            type_parametric_declarations: def.type_parametric_declarations.clone(),
+            type_parametric_declarations,
             callback_params,
             value_parametrics,
             params,
@@ -658,6 +688,19 @@ impl<'a> Scope<'a> {
         fields.iter().map(|p| self.param(p)).collect()
     }
 
+    /// A type formal enters scope before qualification of its default.
+    fn type_parametric(
+        &mut self,
+        name: &str,
+        declaration: &TypeParametricDeclaration,
+    ) -> Result<TypeParametricDeclaration, String> {
+        self.bind_as(name, Local::TypeFormal);
+        Ok(TypeParametricDeclaration {
+            index: declaration.index,
+            default: self.optional_type(&declaration.default)?,
+        })
+    }
+
     /// The formal hides module names in its own annotation and default.
     fn value_parametric(&mut self, value: &ParametricBinding) -> Result<ParametricBinding, String> {
         self.bind(&value.name);
@@ -824,11 +867,7 @@ impl<'a> Scope<'a> {
         for formal in def.all_parametric_bindings() {
             match formal {
                 CallParametricRef::Type(name, declaration) => {
-                    self.bind_as(name, Local::TypeFormal);
-                    type_parametric_declarations.push(TypeParametricDeclaration {
-                        index: declaration.index,
-                        default: self.optional_type(&declaration.default)?,
-                    });
+                    type_parametric_declarations.push(self.type_parametric(name, declaration)?);
                 }
                 CallParametricRef::Value(value) => {
                     value_parametrics.push(self.value_parametric(value)?);

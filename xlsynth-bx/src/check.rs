@@ -876,6 +876,9 @@ struct Declarations<'a> {
     constants: BTreeMap<&'a str, CheckedConstant>,
     functions: BTreeMap<&'a str, FunctionInterface>,
     function_templates: BTreeMap<&'a str, &'a Function>,
+    /// Functions with type defaults and the earlier value bindings needed to
+    /// resolve them.
+    function_type_defaults: BTreeMap<&'a str, value_parametrics::FunctionTypeDefaults<'a>>,
     /// Factories whose arguments alone cannot determine a specialization.
     result_context: BTreeMap<&'a str, Vec<usize>>,
     /// Value-template source types are borrowed from function_templates until

@@ -697,40 +697,8 @@ impl ImportResolver {
             self.explicit_count += 1;
         }
         let id = self.calls.len();
-        let mut probe_imports = ProbeImports::default();
-        let (params, expr) = probe_call(
-            &mut probe_imports,
-            &self.structs,
-            module,
-            function,
-            &key.args,
-            &key.parametrics,
-        )?;
-        let witness = TypeWitness {
-            imports: probe_imports.declarations(),
-            params,
-            expr,
-        };
-        let source = format!(
-            r#"#![feature(generics)]
-{}
-fn capture<T: type>(_value: T) {{}}
-fn probe_{id}({}) {{ capture({}) }}
-"#,
-            witness.imports, witness.params, witness.expr,
-        );
-        let result = self.with_imports(|structs, data| {
-            structs
-                .check_probe(&source, &format!("0bx_signature_{id}"), data)
-                .and_then(|checked| {
-                    let capture = ProbeCapture::new(&checked, |probe| {
-                        effect::diagnose(&checked, probe, structs, module, function)
-                    })?;
-                    let ty = capture.param_type(0)?;
-                    structs.reflect_result(module, function, &ty, data, &witness)
-                })
-                .map_err(|e| format!("{module}::{function}: {}", structs.remap_diagnostic(e)))
-        })?;
+        let witness = self.call_type_witness(module, function, &key.args, &key.parametrics)?;
+        let result = self.reflect_call_type(module, function, &witness)?;
         self.calls.push(ImportedCall {
             module: key.module.clone(),
             function: key.function.clone(),
@@ -740,6 +708,61 @@ fn probe_{id}({}) {{ capture({}) }}
         });
         self.ids.insert(key, id);
         Ok((id, result))
+    }
+
+    /// Capture a native call's result using type spellings valid in any
+    /// resolver over the same import snapshot.
+    pub(crate) fn call_type_witness(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[Type],
+        parametrics: &[BoundParametricValue],
+    ) -> Result<TypeWitness, String> {
+        let mut imports = ProbeImports::default();
+        let (params, expr) = probe_call(
+            &mut imports,
+            &self.structs,
+            module,
+            function,
+            args,
+            parametrics,
+        )?;
+        Ok(TypeWitness {
+            imports: imports.declarations(),
+            params,
+            expr,
+        })
+    }
+
+    /// Reflect a witnessed result without registering a call in this resolver.
+    pub(crate) fn reflect_call_type(
+        &mut self,
+        module: &str,
+        function: &str,
+        witness: &TypeWitness,
+    ) -> Result<Type, String> {
+        let id = self.structs.next_probe_index();
+        let source = format!(
+            r#"#![feature(generics)]
+{}
+fn capture<T: type>(_value: T) {{}}
+fn probe_{id}({}) {{ capture({}) }}
+"#,
+            witness.imports, witness.params, witness.expr,
+        );
+        self.with_imports(|structs, data| {
+            structs
+                .check_probe(&source, &format!("0bx_signature_{id}"), data)
+                .and_then(|checked| {
+                    let capture = ProbeCapture::new(&checked, |probe| {
+                        effect::diagnose(&checked, probe, structs, module, function)
+                    })?;
+                    let ty = capture.param_type(0)?;
+                    structs.reflect_result(module, function, &ty, data, witness)
+                })
+                .map_err(|e| format!("{module}::{function}: {}", structs.remap_diagnostic(e)))
+        })
     }
 
     /// Reserve memory for a new explicit invocation or literal-context probe
@@ -1003,7 +1026,7 @@ fn probe_call(
 }
 
 /// A DSLX expression whose resolved type is being reflected into BX.
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct TypeWitness {
     pub(crate) imports: String,
     pub(crate) params: String,

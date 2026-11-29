@@ -530,7 +530,7 @@ pub struct ParametricBinding {
 }
 
 /// Position and optional default of a type parameter. Its index counts every
-/// type, value and callback in the declaration. Blocks may specify defaults.
+/// type, value and callback in the declaration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeParametricDeclaration {
     pub index: usize,

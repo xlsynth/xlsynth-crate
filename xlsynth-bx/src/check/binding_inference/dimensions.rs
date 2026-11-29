@@ -260,6 +260,7 @@ impl BindingInference<'_, '_> {
         if self.literals.is_empty() && self.contextual_calls.is_empty() {
             return Ok(solved);
         }
+        self.finish_native_probes(&mut solved);
         let mut sign = Dimension::new(self.nodes.len());
         let mut width = Dimension::new(self.nodes.len());
         for (a, b) in std::mem::take(&mut self.same_width) {

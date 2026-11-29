@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compare explicit and inferred BX function type bindings with DSLX.
+//! Compare explicit, inferred and defaulted BX function type bindings with
+//! DSLX.
 
 use crate::eval::expr_eval::bx_source;
 use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program};
@@ -14,14 +15,127 @@ fn zip_with<A,B,R,F:fn(A,B)->R,N:u32>(xs:A[N], ys:B[N])->R[N] {
 }
 "#;
 
-/// Keep the original six-byte zip samples and select the explicit call
-/// families with an additional byte.
+/// Keep short zip and explicit-call samples and select defaulted calls with
+/// an additional byte.
 pub fn check_function_type_parametrics(data: &[u8]) -> Result<(), String> {
+    if data.get(7).is_some_and(|v| v & 1 != 0) {
+        return check_type_defaults(data);
+    }
     match data.get(6).copied().unwrap_or(0) % 4 {
         0 => check_zip(data, 0),
         family @ (1 | 2) => check_explicit_arguments(data, family),
         _ => check_zip(data, 1 + usize::from(data[0] % 3)),
     }
+}
+
+/// Compare declaration-scoped type defaults with positional overrides in the
+/// caller.
+fn check_type_defaults(data: &[u8]) -> Result<(), String> {
+    let flags = data[0];
+    let width = usize::from(data[1]) + 1;
+    let element = format!("{}N[{width}]", if flags & 1 == 0 { 'u' } else { 's' });
+    let shape = (flags >> 1) & 3;
+    let declared = match shape {
+        0 => element,
+        1 => format!("({element}, bool)"),
+        _ => format!("{element}[{}]", 1 + data[4] % 3),
+    };
+    // Keep the caller's alias observably different even for scalar defaults.
+    let other_width = width + 1 + usize::from(data[3] % 32);
+    let other = format!("uN[{other_width}]");
+    let witness_width = usize::from(data[2]) + 1;
+    let witness = format!("uN[{witness_width}]");
+    let library = format!(
+        "type Word = {declared};
+         pub fn id<T:type=Word>(v:T)->T {{ v }}
+         pub fn cleared<T:type=Word>()->T {{ zero!<T>() }}
+         pub fn width_of<T:type=Word>()->u32 {{ bit_count<T>() }}
+         pub fn derived<N:u32, A:type, T:type=(uN[N],A)>(w:uN[N], x:A, v:T)->T {{ v }}"
+    );
+    let mut directory = None;
+    let (bx_decls, native_decls, bx_prefix, native_prefix) = if flags & 8 != 0 {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        fs::write(dir.path().join("bx_defaults.bx"), &library).map_err(|e| e.to_string())?;
+        fs::write(
+            dir.path().join("native_defaults.x"),
+            format!("#![feature(generics)]\n{library}"),
+        )
+        .map_err(|e| e.to_string())?;
+        directory = Some(dir);
+        (
+            "use bx_defaults;",
+            "import native_defaults;",
+            "bx_defaults::",
+            "native_defaults::",
+        )
+    } else {
+        (library.as_str(), library.as_str(), "", "")
+    };
+    let mutation = data[5] % 9;
+    let output = match mutation {
+        0 | 2 => format!("({declared},{other})"),
+        1 => format!("({declared}[2],{other}[2])"),
+        3 | 4 => format!("(({witness},{declared}),{other})"),
+        6 => format!("{other}[2]"),
+        8 => format!("({witness},{other})"),
+        _ => other.clone(),
+    };
+    let body = |prefix: &str| {
+        let id = format!("{prefix}id");
+        let cleared = format!("{prefix}cleared");
+        let derived = format!("{prefix}derived");
+        let width_of = format!("{prefix}width_of");
+        let selected = match mutation {
+            0 => {
+                let argument = if shape == 0 && flags & 16 != 0 {
+                    "0"
+                } else {
+                    "x"
+                };
+                format!("({id}({argument}), {id}<Word>(y))")
+            }
+            1 => format!("(map([x,x],{id}), map([y,y],{id}<Word>))"),
+            2 => format!("({cleared}(), {cleared}<Word>())"),
+            3 | 4 => {
+                let prefix = if mutation == 3 {
+                    String::new()
+                } else {
+                    format!("<{witness_width}>")
+                };
+                format!(
+                    "({derived}{prefix}(w,x,(w,x)), {derived}<{witness_width},{declared},Word>(w,x,y))"
+                )
+            }
+            5 => format!("{id}(y)"),
+            6 => format!("map([y,y],{id})"),
+            7 => format!("{cleared}()"),
+            _ => format!("{derived}(w,x,(w,y))"),
+        };
+        format!("type Word = {other}; ({selected}, {width_of}(), {width_of}<Word>())")
+    };
+    let params = format!("w:{witness}, x:{declared}, y:{other}");
+    let result = format!("({output},u32,u32)");
+    let bx = format!(
+        "{bx_decls}\nfn run({params})->{result} {{ {} }}\n{}",
+        body(bx_prefix),
+        bx_source(&params, &result, "run(w,x,y)")
+    );
+    compare_bx_program(
+        &bx,
+        FunctionProgram {
+            functions: format!("#![feature(generics)]\n{native_decls}"),
+            params,
+            result,
+            body: body(native_prefix),
+            valid: Some(mutation < 5),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        input_seed(data),
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &directory.iter().map(|dir| dir.path()).collect::<Vec<_>>(),
+    )
 }
 
 /// Vary both element types, the independent result type and the array length.
@@ -320,6 +434,16 @@ fn check_explicit_arguments(data: &[u8], family: u8) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_function_type_parametrics;
+
+    #[test]
+    fn compare_function_type_defaults_and_overrides() -> Result<(), String> {
+        for flags in [0, 3, 4, 9, 10, 15, 24] {
+            for mutation in 0..9 {
+                check_function_type_parametrics(&[flags, 71, 7, 92, 2, mutation, 0, 1])?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compare_generated_function_type_parametrics() -> Result<(), String> {

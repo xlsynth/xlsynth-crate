@@ -20,8 +20,12 @@ use crate::check::{
     builtin_calls::BuiltinWidth,
     generic_blocks::Bindings,
     struct_parametrics::{BoundStructArgument, StructArguments},
-    value_parametrics::{InferredBindings, dimension_type},
+    value_parametrics::{
+        FunctionDefaultDependency, FunctionDefaultReferences, FunctionTypeDefaults,
+        InferredBindings, dimension_type,
+    },
 };
+use crate::dslx_import::TypeWitness;
 use crate::typed::{BoundParametricValue, TypedExpr, TypedExprKind};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
@@ -34,6 +38,55 @@ struct CallBindings<'s> {
     unavailable: BTreeSet<&'s str>,
     position: Option<usize>,
     zero_binding: String,
+}
+
+impl<'s> CallBindings<'s> {
+    /// Limit a forward-evaluated annotation or default to its declaration
+    /// scope.
+    fn captured(&self, refs: &FunctionDefaultReferences<'s>, values: &[CallValue<'s, '_>]) -> Self {
+        Self {
+            types: refs
+                .types
+                .iter()
+                .map(|&name| (name, self.types[name]))
+                .collect(),
+            values: refs
+                .values
+                .iter()
+                .map(|&(name, slot)| {
+                    (
+                        name,
+                        values[slot]
+                            .dimension
+                            .clone()
+                            .expect("resolved dimension dependency"),
+                    )
+                })
+                .collect(),
+            unavailable: refs.callbacks.iter().copied().collect(),
+            position: self.position,
+            zero_binding: self.zero_binding.clone(),
+        }
+    }
+}
+
+/// A call's value argument can supply a dimension before its declaration
+/// becomes visible in the callee's lexical scope.
+struct CallValue<'m, 's> {
+    parameter: &'m ParametricBinding,
+    actual: Option<&'s Expr>,
+    dimension: Option<DimensionValue>,
+}
+
+/// A native invocation whose argument terms may acquire nominal types from
+/// subsequent uses in the BX body.
+pub(super) struct NativeCallProbe {
+    site: *const Expr,
+    subject: String,
+    member: String,
+    inputs: Vec<Term>,
+    parametrics: Vec<BoundParametricValue>,
+    callback: bool,
 }
 
 /// A field type in the scope of its record's actual type and value parameters.
@@ -156,13 +209,21 @@ impl DeferredApplication {
     }
 }
 
-/// A stable export and its optional application arguments in any native
-/// resolver.
+/// The information needed to reproduce an imported type, struct application,
+/// or callback result in another resolver over the same source snapshot.
+#[derive(Eq, Hash, PartialEq)]
+enum ImportedTypeArguments {
+    Named,
+    Applied(Vec<BoundParametricValue>),
+    Call(TypeWitness),
+}
+
+/// A stable lookup of a type or callback result in any native resolver.
 #[derive(Eq, Hash, PartialEq)]
 pub(super) struct ImportedTypeLookup {
     subject: String,
     member: String,
-    values: Option<Vec<BoundParametricValue>>,
+    arguments: ImportedTypeArguments,
 }
 
 impl ImportedTypeLookup {
@@ -171,10 +232,14 @@ impl ImportedTypeLookup {
         resolver: &mut ImportResolver,
         structs: &mut StructTable<'_>,
     ) -> Result<Type, String> {
-        let ty = if let Some(values) = &self.values {
-            resolver.resolve_applied(&self.subject, &self.member, values)?
-        } else {
-            resolver.resolve_named(&self.subject, &self.member)?
+        let ty = match &self.arguments {
+            ImportedTypeArguments::Named => resolver.resolve_named(&self.subject, &self.member)?,
+            ImportedTypeArguments::Applied(values) => {
+                resolver.resolve_applied(&self.subject, &self.member, values)?
+            }
+            ImportedTypeArguments::Call(witness) => {
+                resolver.reflect_call_type(&self.subject, &self.member, witness)?
+            }
         };
         structs.update_imports(resolver)?;
         Ok(ty)
@@ -317,7 +382,15 @@ impl<'m> BindingInference<'_, 'm> {
     /// Look up a caller's imported type without publishing speculative layouts
     /// or native resolution errors.
     pub(super) fn imported_named_type(&mut self, name: &str) -> Option<Term> {
-        if self.shadows_module(name) || !self.decls.visible(name, self.function_position) {
+        if self.shadows_module(name) {
+            return None;
+        }
+        self.imported_type_at(name, self.function_position)
+    }
+
+    /// Reflect a visible module type in the lexical scope of its annotation.
+    fn imported_type_at(&mut self, name: &str, position: Option<usize>) -> Option<Term> {
+        if !self.decls.visible(name, position) {
             return None;
         }
         let (subject, member) = self.resolver.lookup(name).ok()??;
@@ -327,7 +400,7 @@ impl<'m> BindingInference<'_, 'm> {
         self.reflected_import(ImportedTypeLookup {
             subject,
             member,
-            values: None,
+            arguments: ImportedTypeArguments::Named,
         })
     }
 
@@ -341,9 +414,7 @@ impl<'m> BindingInference<'_, 'm> {
         let Some(ty) = self.probe_imported_type(&lookup) else {
             // A fully bound application still supplies a nominal witness. If it
             // is used, ordinary checking reports its native resolution error.
-            return lookup
-                .values
-                .is_some()
+            return matches!(lookup.arguments, ImportedTypeArguments::Applied(_))
                 .then(|| self.imported_nominal(lookup, Vec::new()));
         };
         let term = ReflectedImport {
@@ -474,14 +545,7 @@ impl<'m> BindingInference<'_, 'm> {
             let mut inferred = InferredBindings::new(values, explicit_count);
             let mut known_types = Bindings::new(types);
             let mut remaining = crate::check::MAX_TYPE_SIZE;
-            if !values.is_empty()
-                || block.is_some_and(|b| {
-                    b.block
-                        .type_parametric_declarations
-                        .iter()
-                        .any(|d| d.default.is_some())
-                })
-            {
+            if !values.is_empty() || type_declarations.iter().any(|d| d.default.is_some()) {
                 // Match the expected result first, in the same order as
                 // specialization. These types can establish N before a
                 // default or another input such as uN[N + 1] needs its value.
@@ -536,73 +600,114 @@ impl<'m> BindingInference<'_, 'm> {
                     self.exact_witness_probes.push((site, out));
                 }
             }
-            // Function type names are in scope throughout the signature,
-            // including value and callback annotations that precede their type
-            // parameter. Blocks introduce each type at its position in the
-            // parametric list.
-            let early_type = |formal: &CallParametricRef| {
-                block.is_none() && matches!(formal, CallParametricRef::Type(..))
-            };
-            let in_scope_order = formals
+            // Function value and callback annotations can use any type formal.
+            // Keep their terms available even before their declaration; each
+            // default itself is evaluated in its captured lexical scope.
+            let defaults = decls.function_type_defaults.get(name);
+            let mut pending = BTreeSet::new();
+            if block.is_none() {
+                for &(binding, actual) in &formals {
+                    if let CallParametricRef::Type(name, decl) = binding {
+                        let inferred = known_types.get(name).filter(|_| decl.default.is_none());
+                        let term =
+                            self.call_type_term(actual.map(Expr::parametric_operand), inferred);
+                        bindings.types.insert(name, term);
+                        if actual.is_none() && decl.default.is_some() {
+                            pending.insert(name);
+                        }
+                    }
+                }
+            }
+            let mut values: Vec<_> = formals
                 .iter()
-                .filter(|(formal, _)| early_type(formal))
-                .chain(formals.iter().filter(|(formal, _)| !early_type(formal)));
-            let mut inferred_values = inferred.values.into_iter();
-            for &(binding, actual) in in_scope_order {
+                .filter_map(|(formal, actual)| match formal {
+                    CallParametricRef::Value(parameter) => {
+                        Some((*parameter, actual.map(Expr::parametric_operand)))
+                    }
+                    _ => None,
+                })
+                .zip(inferred.values)
+                .map(|((parameter, actual), bound)| CallValue {
+                    parameter,
+                    actual,
+                    dimension: bound.map(|value| DimensionValue::with_operand(value, self.fresh())),
+                })
+                .collect();
+            let mut value_index = 0;
+            for (binding, actual) in formals {
                 let actual = actual.map(Expr::parametric_operand);
                 match binding {
                     CallParametricRef::Type(name, declaration) => {
-                        let term = match actual {
-                            Some(Expr::TypeArgument(ty)) => self.concrete(ty),
-                            Some(Expr::Name(actual)) => self.concrete(&Type::Named(actual.clone())),
-                            None if let Some((ty, _)) =
-                                block.and_then(|b| b.fixed_type_defaults.get(name)) =>
+                        if let Some(block) = block {
+                            let fixed = block.fixed_type_defaults.get(name).map(|(ty, _)| ty);
+                            let inferred = known_types
+                                .get(name)
+                                .filter(|_| declaration.default.is_none());
+                            let term = self.call_type_term(actual, fixed.or(inferred));
+                            bindings.types.insert(name, term);
+                            if actual.is_none()
+                                && fixed.is_none()
+                                && let Some(default) = &declaration.default
                             {
-                                self.canonical(ty)
+                                let default = self.formal(default, &bindings);
+                                self.same(term, default);
                             }
-                            _ => match (&declaration.default, known_types.get(name)) {
-                                (Some(ty), _) => {
-                                    // A type default can refer to its own
-                                    // formal. An unbound occurrence hides any
-                                    // module alias here.
-                                    let current = self.fresh();
-                                    bindings.types.insert(name, current);
-                                    self.formal(ty, &bindings)
-                                }
-                                (None, Some(ty)) => self.canonical(ty),
-                                (None, None) => self.fresh(),
-                            },
-                        };
-                        bindings.types.insert(name, term);
+                        } else if pending.contains(name)
+                            && let Some(defaults) = defaults
+                        {
+                            self.constrain_function_default(
+                                name,
+                                defaults,
+                                &bindings,
+                                &mut pending,
+                                &mut values,
+                            );
+                        }
                     }
                     CallParametricRef::Value(parameter) => {
-                        let formal_type = self.formal(&parameter.ty, &bindings);
-                        let inferred = inferred_values.next().expect("one slot per value formal");
-                        let dimension = if let Some(bound) = inferred {
-                            DimensionValue::with_operand(bound, self.fresh())
-                        } else if let Some(actual) = actual {
-                            let actual_type = self.expr(actual, None);
-                            self.same(actual_type, formal_type);
-                            self.dimension(Some(actual), formal_type, None)
-                        } else {
-                            bindings.unavailable.insert(&parameter.name);
-                            self.dimension(parameter.default.as_ref(), formal_type, Some(&bindings))
-                        };
-                        bindings.values.insert(&parameter.name, dimension);
+                        if !pending.is_empty()
+                            && let Some(defaults) = defaults
+                        {
+                            for &name in &defaults
+                                .value_references(value_index, actual.is_some())
+                                .types
+                            {
+                                if pending.contains(name) {
+                                    self.constrain_function_default(
+                                        name,
+                                        defaults,
+                                        &bindings,
+                                        &mut pending,
+                                        &mut values,
+                                    );
+                                }
+                            }
+                        }
+                        let value = &mut values[value_index];
+                        let dimension = value.dimension.get_or_insert_with(|| {
+                            self.call_value_dimension(parameter, actual, &mut bindings)
+                        });
+                        bindings.values.insert(&parameter.name, dimension.clone());
+                        value_index += 1;
                     }
                     CallParametricRef::Callback(formal) => {
-                        if let Some(Expr::Name(actual)) = actual
-                            && let Some(callback) = decls.functions.get(actual.as_str())
-                            && !decls.function_templates.contains_key(actual.as_str())
-                        {
-                            for (required, actual) in formal.params.iter().zip(&callback.params) {
-                                let required = self.formal(required, &bindings);
-                                let actual = self.canonical(&actual.ty);
-                                self.same(required, actual);
+                        if let Some(site @ Expr::Name(actual)) = actual {
+                            if let Some(defaults) = defaults {
+                                for ty in &formal.params {
+                                    for name in SourceNode::Annotation(ty).free_lookup_names() {
+                                        if pending.contains(name) {
+                                            self.constrain_function_default(
+                                                name,
+                                                defaults,
+                                                &bindings,
+                                                &mut pending,
+                                                &mut values,
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            let required = self.formal(&formal.result, &bindings);
-                            let actual = self.canonical(&callback.result);
-                            self.same(required, actual);
+                            self.constrain_callback(formal, actual, site, &bindings);
                         }
                         bindings.unavailable.insert(&formal.name);
                     }
@@ -630,13 +735,17 @@ impl<'m> BindingInference<'_, 'm> {
                 out,
             );
         } else if let Ok(Some((subject, member))) = self.resolver.lookup(name) {
-            if !parametrics.is_empty()
-                && self.resolver.function_has_parametrics(&subject, &member)
-                && let Ok(formals) =
-                    self.resolver
-                        .explicit_parametric_types(&subject, &member, parametrics.len())
-            {
-                for (actual, formal) in parametrics.iter().zip(&formals) {
+            let formals = if parametrics.is_empty() {
+                Some(Vec::new())
+            } else if self.resolver.function_has_parametrics(&subject, &member) {
+                self.resolver
+                    .explicit_parametric_types(&subject, &member, parametrics.len())
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(formals) = &formals {
+                for (actual, formal) in parametrics.iter().zip(formals) {
                     let value = self.expr(actual, None);
                     let required = self.canonical(formal);
                     self.same(value, required);
@@ -649,9 +758,234 @@ impl<'m> BindingInference<'_, 'm> {
                     args,
                     out,
                 );
+                if signature.result.is_some() {
+                    return;
+                }
+            }
+            if let Some((site, _)) = sources
+                && let Some(formals) = formals
+                && let Some(parametrics) = parametrics
+                    .iter()
+                    .zip(formals)
+                    .map(|(expr, ty)| {
+                        let value = self.scalar_operand(expr.parametric_operand(), &ty)?;
+                        Some(BoundParametricValue { ty, value })
+                    })
+                    .collect()
+            {
+                self.constrain_native_result(
+                    NativeCallProbe {
+                        site,
+                        subject,
+                        member,
+                        inputs: args.to_vec(),
+                        parametrics,
+                        callback: false,
+                    },
+                    out,
+                );
             }
         } else {
             self.builtin_signature(name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name), args, out);
+        }
+    }
+
+    /// Connect a callback's inputs and result to its callee's generic bindings.
+    fn constrain_callback(
+        &mut self,
+        formal: &CallbackParam,
+        actual: &str,
+        site: &Expr,
+        bindings: &CallBindings,
+    ) {
+        if self.shadows_module(actual) || !self.decls.visible(actual, self.function_position) {
+            return;
+        }
+        let inputs: Vec<_> = formal
+            .params
+            .iter()
+            .map(|ty| self.formal(ty, bindings))
+            .collect();
+        let result = self.formal(&formal.result, bindings);
+        if let Some(callback) = self.decls.functions.get(actual)
+            && !self.decls.function_templates.contains_key(actual)
+        {
+            self.fixed_signature(
+                callback.params.iter().map(|p| Some(&p.ty)),
+                Some(&callback.result),
+                &inputs,
+                result,
+            );
+            return;
+        }
+        let Ok(Some((subject, member))) = self.resolver.lookup(actual) else {
+            return;
+        };
+        if let Ok(Some(signature)) = self.resolver.fixed_function_signature(&subject, &member) {
+            self.fixed_signature(
+                signature.params.iter().map(Option::as_ref),
+                signature.result.as_ref(),
+                &inputs,
+                result,
+            );
+            if signature.result.is_some() {
+                return;
+            }
+        }
+        self.constrain_native_result(
+            NativeCallProbe {
+                site,
+                subject,
+                member,
+                inputs,
+                parametrics: Vec::new(),
+                callback: true,
+            },
+            result,
+        );
+    }
+
+    /// A native callback can depend on an ordinary data argument, even when
+    /// that argument's nominal type is supplied by a later use in the body.
+    fn constrain_native_result(&mut self, probe: NativeCallProbe, result: Term) {
+        let immediate = probe
+            .callback
+            .then(|| self.native_witness(&probe))
+            .flatten();
+        let witness = immediate
+            .as_ref()
+            .or_else(|| self.prior_native_witnesses.get(&probe.site));
+        if let Some(witness) = witness
+            && let Some(actual) = self.reflected_import(ImportedTypeLookup {
+                subject: probe.subject.clone(),
+                member: probe.member.clone(),
+                arguments: ImportedTypeArguments::Call(witness.clone()),
+            })
+        {
+            self.same(result, actual);
+        }
+        if immediate.is_none() {
+            self.native_probes.push(probe);
+        }
+    }
+
+    /// Capture a native invocation with type spellings independent of the
+    /// resolver that materialized its nominal inputs.
+    fn native_witness(&mut self, probe: &NativeCallProbe) -> Option<TypeWitness> {
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        let mut private = false;
+        let types = probe
+            .inputs
+            .iter()
+            .map(|&term| self.scalar_probe_type(term, &mut remaining, &mut private))
+            .collect::<Option<Vec<_>>>()?;
+        let resolver = if private {
+            &self
+                .type_probe
+                .as_ref()
+                .expect("materialized callback input")
+                .resolver
+        } else {
+            &*self.resolver
+        };
+        resolver
+            .call_type_witness(&probe.subject, &probe.member, &types, &probe.parametrics)
+            .ok()
+    }
+
+    /// Replay declaration-order checks with the invocation types found in the
+    /// complete body graph. Ordinary native results can supply callback inputs.
+    pub(super) fn finish_native_probes(&mut self, solved: &mut super::Refinements) {
+        let probes = std::mem::take(&mut self.native_probes);
+        let needs_callback = probes.iter().any(|probe| probe.callback);
+        for probe in probes {
+            let prior = self.prior_native_witnesses.get(&probe.site);
+            if needs_callback {
+                let witness = self.native_witness(&probe);
+                solved.retry_selectors |= witness.as_ref() != prior;
+                if let Some(witness) = witness {
+                    solved.native_witnesses.insert(probe.site, witness);
+                }
+            } else if let Some(witness) = prior {
+                solved.native_witnesses.insert(probe.site, witness.clone());
+            }
+        }
+    }
+
+    /// Link an omitted type default after its required types and dimensions
+    /// have been evaluated in their own lexical scopes.
+    fn constrain_function_default<'s>(
+        &mut self,
+        name: &'s str,
+        defaults: &FunctionTypeDefaults<'s>,
+        bindings: &CallBindings<'s>,
+        pending: &mut BTreeSet<&'s str>,
+        values: &mut [CallValue<'s, '_>],
+    ) {
+        let Ok(dependencies) = defaults.prerequisites(
+            name,
+            |n| pending.contains(n),
+            |slot| values[slot].dimension.is_none(),
+            |slot| values[slot].actual.is_some(),
+        ) else {
+            // Ordinary specialization reports a cycle in the declarations.
+            return;
+        };
+        for dependency in dependencies {
+            match dependency {
+                FunctionDefaultDependency::Type(name) => {
+                    let default = defaults.get(name).expect("pending type default");
+                    let scope = bindings.captured(&default.references, values);
+                    let term = self.formal(default.annotation, &scope);
+                    self.same(bindings.types[name], term);
+                    pending.remove(name);
+                }
+                FunctionDefaultDependency::Value(slot) => {
+                    let actual = values[slot].actual;
+                    let refs = defaults.value_references(slot, actual.is_some());
+                    let mut scope = bindings.captured(refs, values);
+                    let dimension =
+                        self.call_value_dimension(values[slot].parameter, actual, &mut scope);
+                    if dimension.operand.is_none() {
+                        // A later witness may supply the type at its
+                        // declaration.
+                        return;
+                    }
+                    values[slot].dimension = Some(dimension);
+                }
+            }
+        }
+    }
+
+    /// Constrain an explicit actual in the caller or fold a default in its
+    /// declaration scope.
+    fn call_value_dimension<'s>(
+        &mut self,
+        parameter: &'s ParametricBinding,
+        actual: Option<&Expr>,
+        scope: &mut CallBindings<'s>,
+    ) -> DimensionValue {
+        let formal = self.formal(&parameter.ty, scope);
+        if let Some(actual) = actual {
+            let actual_type = self.expr(actual, None);
+            self.same(actual_type, formal);
+            self.dimension(Some(actual), formal, None)
+        } else {
+            scope.unavailable.insert(&parameter.name);
+            self.dimension(parameter.default.as_ref(), formal, Some(scope))
+        }
+    }
+
+    /// Start a call's type parameter with an explicit argument or concrete
+    /// evidence.
+    fn call_type_term(&mut self, actual: Option<&Expr>, inferred: Option<&Type>) -> Term {
+        match actual {
+            Some(Expr::TypeArgument(ty)) => self.concrete(ty),
+            Some(Expr::Name(name)) => self.concrete(&Type::Named(name.clone())),
+            _ => match inferred {
+                Some(ty) => self.canonical(ty),
+                None => self.fresh(),
+            },
         }
     }
 
@@ -887,7 +1221,7 @@ impl<'m> BindingInference<'_, 'm> {
         self.reflected_import(ImportedTypeLookup {
             subject,
             member,
-            values: Some(values),
+            arguments: ImportedTypeArguments::Applied(values),
         })
     }
 
@@ -1085,6 +1419,11 @@ impl<'m> BindingInference<'_, 'm> {
         match ty {
             Type::Named(name) if bindings.types.contains_key(name.as_str()) => {
                 bindings.types[name.as_str()]
+            }
+            Type::Named(name)
+                if let Some(term) = self.imported_type_at(name, bindings.position) =>
+            {
+                term
             }
             Type::Tuple(fields) => {
                 let fields = fields

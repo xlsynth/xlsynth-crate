@@ -1375,6 +1375,40 @@ pub block circuit(x: u8) -> (u32, u32, u32, u8) { sample(x) }
 }
 
 #[test]
+fn function_type_defaults_resolve_in_the_library_declaration_scope() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "library.bx",
+        r#"
+#![require_define_before_use]
+const WIDTH = u32:7;
+type Word = uN[WIDTH];
+pub fn widths<T: type = Word, Word: type = u16>() -> (u32, u32) {
+    (bit_count<T>(), bit_count<Word>())
+}
+pub fn identity<T: type = Word>(x:T) -> T { x }
+"#,
+    )?;
+    let package = compile_design(
+        r#"
+use library;
+type Word = u32;
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> ((u32,u32), (u32,u32), u7[2]) {
+    (library::widths(), library::widths<Word>(), map([x as u7, u7:1], library::identity))
+}
+"#,
+        &search_paths(&[dir.path()]),
+    )?;
+    let expected = IrValue::parse_typed(
+        "((bits[32]:7, bits[32]:16), (bits[32]:32, bits[32]:16), [bits[7]:5, bits[7]:1])",
+    )?;
+    assert_eq!(run(package, 5)?, expected);
+    Ok(())
+}
+
+#[test]
 fn imported_type_arguments_constrain_earlier_uses_of_a_local() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(dir.path(), "wire.x", "pub type Word = u8;")?;
