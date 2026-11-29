@@ -327,6 +327,8 @@ Additional families compare explicit function type arguments with native DSLX fu
 
 Generated structural type arguments can also name a public DSLX alias imported by both programs.
 
+Defaulted calls compare the inferred widths and values of literals, tuples, arrays, factories, and named maps. A type default can depend on an earlier width and element type. Conflicting data or result types must be rejected when the argument is omitted. In multi-module cases the default names a private library alias and the explicit override names a different type with the same spelling in the caller.
+
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_type_parametrics --sanitizer none`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_value_parametrics.rs

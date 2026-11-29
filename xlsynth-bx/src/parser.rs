@@ -343,12 +343,14 @@ fn lex(
                 signature_depth = signature_depth.saturating_sub(1);
             }
             "{" => {
-                // Defaults (= {expr}) and type dimensions can contain braces
-                // before the function body. Keep DSLX lexing through both.
+                // A braced value default follows '=' and a braced parametric
+                // argument follows '<' or ',' in a signature type.
                 if dslx_item == Some("fn")
                     && brace_depth == 0
                     && signature_depth == 0
-                    && tokens.last().is_some_and(|t| t.text != "=")
+                    && tokens
+                        .last()
+                        .is_some_and(|t| !matches!(t.text, "=" | "<" | ","))
                 {
                     in_function_body = true;
                 }
@@ -553,6 +555,10 @@ struct Parser<'s> {
     native_map_import: bool,
     /// Type parameters that can annotate literals in this function or block.
     type_params: BTreeSet<&'s str>,
+    /// Later function type parameters are visible in value and callback
+    /// annotations. A type default uses only the prefix introduced at its
+    /// declaration.
+    forward_function_types: BTreeSet<&'s str>,
     /// Function and struct templates allow full expressions in their type
     /// dimensions.
     dependent_types: bool,
@@ -586,7 +592,8 @@ struct Parser<'s> {
 /// literal and whether a discarded annotation needs module lookup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameKind {
-    Value,
+    LocalValue,
+    ModuleValue,
     ModuleType,
     LocalType,
     FunctionTypeParameter,
@@ -965,6 +972,7 @@ impl<'s> Parser<'s> {
             forward_map_import: false,
             native_map_import: false,
             type_params: BTreeSet::new(),
+            forward_function_types: BTreeSet::new(),
             dependent_types: false,
             callable_templates,
             type_structs,
@@ -1085,7 +1093,7 @@ impl<'s> Parser<'s> {
         if self.forward_callables {
             self.block_map_shadowed
         } else {
-            self.visible_names.contains_key("map") || self.has_type_parameter("map")
+            self.visible_name("map").is_some() || self.has_type_parameter("map")
         }
     }
 
@@ -1113,11 +1121,36 @@ impl<'s> Parser<'s> {
     }
 
     fn bind_local_name(&mut self, name: &str) {
-        self.bind_local(name, NameKind::Value);
+        self.bind_local(name, NameKind::LocalValue);
+    }
+
+    /// Look up a name with the current function header's forward type scope.
+    fn visible_name(&self, name: &str) -> Option<NameKind> {
+        let kind = self.visible_names.get(name).copied();
+        if matches!(
+            kind,
+            None | Some(NameKind::ModuleValue | NameKind::ModuleType)
+        ) && self.forward_function_types.contains(name)
+        {
+            Some(NameKind::FunctionTypeParameter)
+        } else {
+            kind
+        }
+    }
+
+    fn visible_template(&self, name: &str) -> Option<&TemplateBinding> {
+        if self.forward_function_types.contains(name) {
+            None
+        } else {
+            self.callable_templates.get(name)
+        }
     }
 
     fn is_visible_value(&self, name: &str) -> bool {
-        self.visible_names.get(name) == Some(&NameKind::Value)
+        matches!(
+            self.visible_name(name),
+            Some(NameKind::LocalValue | NameKind::ModuleValue)
+        )
     }
 
     fn in_discarded_function_dimension(&self) -> bool {
@@ -1127,15 +1160,15 @@ impl<'s> Parser<'s> {
 
     fn has_type_parameter(&self, name: &str) -> bool {
         if self.in_function_body {
-            self.visible_names.get(name) == Some(&NameKind::FunctionTypeParameter)
+            self.visible_name(name) == Some(NameKind::FunctionTypeParameter)
         } else {
-            self.type_params.contains(name)
+            self.type_params.contains(name) || self.forward_function_types.contains(name)
         }
     }
 
     fn literal_type_head(&self, name: &str) -> bool {
         self.literal_type_heads.contains(name)
-            || self.visible_names.get(name) == Some(&NameKind::LocalType)
+            || self.visible_name(name) == Some(NameKind::LocalType)
     }
 
     fn bind_local(&mut self, name: &str, kind: NameKind) {
@@ -1491,7 +1524,7 @@ impl<'s> Parser<'s> {
             let kind = if declares_type {
                 NameKind::ModuleType
             } else {
-                NameKind::Value
+                NameKind::ModuleValue
             };
             self.visible_names.extend(
                 module.declaration_order[first_declaration..]
@@ -1928,17 +1961,19 @@ impl<'s> Parser<'s> {
             if self.peek(0) == ">" {
                 return Err(self.error("expected a function parameter"));
             }
-            self.bind_inferred_type_parameters(is_function_identifier);
+            self.forward_function_types.extend(
+                declared_parametrics(&self.tokens[self.pos..], is_function_identifier)
+                    .into_iter()
+                    .filter_map(|(name, kind)| {
+                        (kind == StructParametricKind::Type).then_some(name)
+                    }),
+            );
             self.list(">", |p| {
                 if p.peek(1) != ":" || p.peek(2) == "type" {
-                    type_parametric_declarations.push(TypeParametricDeclaration {
-                        index: type_params.len() + callback_params.len() + value_parametrics.len(),
-                        default: None,
-                    });
-                    type_params.push(p.take_identifier(is_use_identifier)?);
-                    if p.eat(":") {
-                        p.expect("type")?;
-                    }
+                    let index = type_params.len() + callback_params.len() + value_parametrics.len();
+                    let (name, declaration) = p.type_parametric(index, is_use_identifier)?;
+                    type_parametric_declarations.push(declaration);
+                    type_params.push(name);
                 } else if p.peek(2) == "fn" {
                     let param = p.callback_param()?;
                     p.shadow_callable(&param.name);
@@ -1950,6 +1985,7 @@ impl<'s> Parser<'s> {
                 Ok(())
             })?;
         }
+        self.forward_function_types.clear();
         self.expect("(")?;
         let params = self.list(")", Self::function_param)?;
         let result = if self.eat("->") {
@@ -2006,13 +2042,29 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Pure BX functions make type parameters visible throughout their header.
-    fn bind_inferred_type_parameters(&mut self, is_formal_name: fn(&str) -> bool) {
-        for (formal, kind) in declared_parametrics(&self.tokens[self.pos..], is_formal_name) {
-            if kind == StructParametricKind::Type {
-                self.bind_type_parameter(formal);
-            }
+    /// Parse a type formal and its optional default in its declaration scope.
+    fn type_parametric(
+        &mut self,
+        index: usize,
+        valid_name: fn(&str) -> bool,
+    ) -> Result<(String, TypeParametricDeclaration), String> {
+        let formal = self.tokens[self.pos].text;
+        let name = self.take_identifier(valid_name)?;
+        self.forward_function_types.remove(formal);
+        self.bind_type_parameter(formal);
+        let annotated = self.eat(":");
+        if annotated {
+            self.expect("type")?;
         }
+        let default = if annotated && self.eat("=") {
+            let future = std::mem::take(&mut self.forward_function_types);
+            let default = self.ty();
+            self.forward_function_types = future;
+            Some(default?)
+        } else {
+            None
+        };
+        Ok((name, TypeParametricDeclaration { index, default }))
     }
 
     fn bind_type_parameter(&mut self, formal: &'s str) {
@@ -2312,20 +2364,11 @@ impl<'s> Parser<'s> {
                     params.callback_params.push(callback);
                 }
                 None | Some("type") => {
-                    let name = p.ident()?;
-                    if p.eat(":") {
-                        p.expect("type")?;
-                    }
-                    p.bind_type_parameter(token.text);
                     let index = params.type_params.len()
                         + params.value_parametrics.len()
                         + params.callback_params.len();
-                    let default = (annotation.is_some() && p.eat("="))
-                        .then(|| p.ty())
-                        .transpose()?;
-                    params
-                        .type_parametric_declarations
-                        .push(TypeParametricDeclaration { index, default });
+                    let (name, declaration) = p.type_parametric(index, p.identifier_predicate())?;
+                    params.type_parametric_declarations.push(declaration);
                     params.type_params.push(name);
                 }
                 Some(_) => {
@@ -2550,7 +2593,7 @@ impl<'s> Parser<'s> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         let type_visible = (allow_bare_type || head != name)
             && (matches!(
-                self.visible_names.get(head),
+                self.visible_name(head),
                 Some(NameKind::ModuleType | NameKind::LocalType)
             ) || crate::check::is_dslx_builtin_type(head));
         if type_visible
@@ -3278,7 +3321,7 @@ impl<'s> Parser<'s> {
                 return Err(self.error(&format!("duplicate match binding '{token}'")));
             }
             if end == 1
-                && !self.visible_names.contains_key(token)
+                && self.visible_name(token).is_none()
                 && !self.has_type_parameter(token)
                 && !self.match_module_names.contains(token)
                 && !self.literal_type_heads.contains(token)
@@ -3292,7 +3335,7 @@ impl<'s> Parser<'s> {
             }
             if self.in_discarded_function_dimension()
                 && end == 1
-                && !self.visible_names.contains_key(self.peek(0))
+                && self.visible_name(self.peek(0)).is_none()
                 && !crate::check::is_dslx_builtin_value(self.peek(0))
             {
                 // An unbound bare pattern introduces a name for this arm.
@@ -4239,10 +4282,9 @@ impl<'s> Parser<'s> {
                 | "decode"
                 | "widening_cast"
                 | "checked_cast"
-        ) && !self.visible_names.contains_key(token.text)
+        ) && self.visible_name(token.text).is_none()
             && !self
-                .callable_templates
-                .get(token.text)
+                .visible_template(token.text)
                 .and_then(|binding| binding.direct)
                 .is_some_and(|(start, _)| {
                     self.value_context != ValueContext::DslxItem || start <= token.start
@@ -4326,11 +4368,11 @@ impl<'s> Parser<'s> {
                 .split_once("::")
                 .map_or(name.as_str(), |(root, _)| root);
             let local_type = matches!(
-                self.visible_names.get(name.as_str()),
+                self.visible_name(name.as_str()),
                 Some(NameKind::FunctionTypeParameter | NameKind::LocalType | NameKind::ModuleType)
             );
             let module_type = (!self.is_visible_value(root)
-                || self.callable_templates.contains_key(root))
+                || self.visible_template(root).is_some())
                 && self
                     .qualified_heads
                     .get(name)
@@ -4386,7 +4428,7 @@ impl<'s> Parser<'s> {
 
     /// A use without an import outline can refer to a template of either kind.
     fn call_grammar(&self, head: &str, member: Option<&str>) -> Option<CallArgumentGrammar> {
-        let binding = self.callable_templates.get(head)?;
+        let binding = self.visible_template(head)?;
         match member {
             None => binding.direct.map(|(_, grammar)| grammar),
             Some(member) => binding
@@ -4430,9 +4472,7 @@ impl<'s> Parser<'s> {
         let template_comma = grammar.is_some()
             && !(grammar == Some(CallArgumentGrammar::Types)
                 && self.is_visible_value(self.tokens[angle + 1].text)
-                && !self
-                    .callable_templates
-                    .contains_key(self.tokens[angle + 1].text)
+                && self.visible_template(self.tokens[angle + 1].text).is_none()
                 && self.tokens[angle + 2].text == ",");
         let end = self.actual_arguments_end(
             angle,
@@ -4529,7 +4569,7 @@ impl<'s> Parser<'s> {
             // Imports have template placeholders even when they could name a
             // type. A known bare value cannot start a symbolic constructor.
             let known_value = bare_name.is_some_and(|name| {
-                self.is_visible_value(name) && !self.callable_templates.contains_key(name)
+                self.is_visible_value(name) && self.visible_template(name).is_none()
             });
             if !known_value
                 || self.tokens[angle + 1..end].iter().all(|token| {
@@ -4566,7 +4606,7 @@ impl<'s> Parser<'s> {
     fn type_struct_before(&self, angle: usize) -> bool {
         let end = angle - usize::from(self.turbofish_at(angle));
         let visible_type =
-            |name: &str| !self.is_visible_value(name) || self.callable_templates.contains_key(name);
+            |name: &str| !self.is_visible_value(name) || self.visible_template(name).is_some();
         match &self.tokens[..end] {
             [.., head, separator, member] if separator.text == "::" => {
                 visible_type(head.text)
@@ -4640,7 +4680,7 @@ impl<'s> Parser<'s> {
     /// with the same name. Without import hints, preserve the intrinsic for a
     /// single type argument and no value arguments.
     fn zero_parametric_call(&self, angle: usize) -> bool {
-        let Some(binding) = self.callable_templates.get("zero!") else {
+        let Some(binding) = self.visible_template("zero!") else {
             return false;
         };
         let Some((start, _)) = binding.direct else {
@@ -4878,7 +4918,7 @@ impl<'s> Parser<'s> {
         let associated = !visible_extern
             && (bindings.is_type
                 || self.has_type_parameter(head)
-                || self.visible_names.get(head) == Some(&NameKind::LocalType));
+                || self.visible_name(head) == Some(NameKind::LocalType));
         if to_bits(offset) && associated {
             return MapCallbackSyntax::ToBits {
                 separator: self.pos + offset,
@@ -5101,21 +5141,21 @@ impl<'s> Parser<'s> {
 
     /// A lexical binding can hide a module alias or an imported type name.
     fn visible_literal_type(&self, head: &str, qualified: bool) -> bool {
-        if self.visible_names.get(head) == Some(&NameKind::LocalType) {
+        if self.visible_name(head) == Some(NameKind::LocalType) {
             return !qualified;
         }
         if !self.literal_type_heads.contains(head) {
             return false;
         }
         let allow_forward = self.value_context != ValueContext::DslxItem;
-        if self.callable_templates.contains_key(head) {
+        if self.visible_template(head).is_some() {
             // All use bindings have a template entry until a local shadows
             // them.
             allow_forward || self.is_visible_value(head)
         } else {
             !qualified
                 && !self.is_visible_value(head)
-                && (allow_forward || self.visible_names.get(head) == Some(&NameKind::ModuleType))
+                && (allow_forward || self.visible_name(head) == Some(NameKind::ModuleType))
         }
     }
 
@@ -5126,7 +5166,7 @@ impl<'s> Parser<'s> {
             .split_once("::")
             .map_or((name, false), |(h, _)| (h, true));
         if self.has_type_parameter(head)
-            || self.visible_names.get(head) == Some(&NameKind::LocalType)
+            || self.visible_name(head) == Some(NameKind::LocalType)
             || crate::check::is_dslx_builtin_type(head)
         {
             return Ok(());
@@ -5146,9 +5186,7 @@ impl<'s> Parser<'s> {
                     )))
                 };
             }
-            if !self.visible_names.contains_key(head)
-                && self.value_context == ValueContext::DslxItem
-            {
+            if self.visible_name(head).is_none() && self.value_context == ValueContext::DslxItem {
                 return Err(self.error(&format!("unknown name '{head}' in literal annotation")));
             }
         }
@@ -6375,6 +6413,48 @@ block cmp_import(clk, x: u8) -> (bool, bool) { (K < x + u8:1, x > (u8:0)) }
     }
 
     #[test]
+    fn function_type_defaults_only_see_type_parameters_introduced_so_far() -> Result<(), String> {
+        // A later type formal can shadow a typed builtin. In the preceding
+        // default the builtin still parses with its own type-argument grammar.
+        let module = parse_module(
+            r#"
+fn widths<F: fn(T) -> T, N: u32, T: type = uN[N], U: type = uN[bit_count<T>()], bit_count: type = U>()
+    -> () { () }
+"#,
+        )?;
+        let f = &module.functions[0];
+        let declarations = &f.type_parametric_declarations;
+        assert_eq!(
+            declarations.iter().map(|t| t.index).collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        assert_eq!(f.callback_params[0].params, [Type::Named("T".into())]);
+        let Some(Type::ParametricBits { width, .. }) = &declarations[1].default else {
+            panic!("expected dependent width");
+        };
+        assert!(matches!(width.as_ref(), Expr::TypeBuiltin { name, .. } if name == "bit_count"));
+        assert_eq!(declarations[2].default, Some(Type::Named("U".into())));
+        assert!(parse_module("fn rejected<T = u8>(x:T) -> T { x }").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn braced_struct_arguments_in_type_defaults_preserve_function_lexing() -> Result<(), String> {
+        for args in ["{u32:1 + u32:2}, 1", "1, {u32:1 + u32:2}"] {
+            let header = format!(
+                "struct Cell<N:u32, M:u32> {{ x:uN[N][M] }}\nfn f<T:type=Cell<{args}>>() -> u3 {{"
+            );
+            // DSLX lexes the bang as part of the identifier before '='.
+            parse_module(&format!("{header}\n    let a!=u3:2; a!\n}}"))?;
+            assert_eq!(
+                parse_module(&format!("{header}\n    /* comment */ u3:2\n}}")).unwrap_err(),
+                "3:5: use a // comment in a function"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn function_type_parameters_are_visible_in_signatures_defaults_and_bodies() -> Result<(), String>
     {
         let module = parse_module(
@@ -7382,7 +7462,7 @@ fn apply(x: u8) -> u8 { zero!<left>(x) }
     fn parametrics_require_well_formed_bindings_and_braced_computed_actuals() {
         for declaration in [
             "fn f<>(x:u8)->u8 {x}",
-            "fn f<T: type = u8>(x:T)->T{x}",
+            "fn f<T: type = {u8}>(x:T)->T{x}",
             "fn f<N:u32=u32:8>(x:u8)->u8 {x}",
             "fn f<F: fn(x:u8) -> u8>(x:u8)->u8 {x}",
             "fn f<F: fn(u8)->fn(u8)->u8>(x:u8)->u8 {x}",

@@ -4,9 +4,9 @@ use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
-    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, FunctionParametricRef,
-    MapExpr, ScopeStatement, StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor,
-    UnrollMap, align_call_parametrics,
+    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, MapExpr, ScopeStatement,
+    StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
+    align_call_parametrics,
 };
 use crate::infer_literal::BindingWidths;
 use crate::typed::TypedIterable;
@@ -1284,9 +1284,23 @@ impl BodyChecker<'_, '_> {
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
         let mut locals = LexicalScope::root(&self.names, &visited);
-        for formal in f.parametric_bindings() {
+        let mut prefix = Bindings::new(&[]);
+        for formal in f.all_parametric_bindings() {
             match formal {
-                FunctionParametricRef::Value(binding) => {
+                CallParametricRef::Type(name, decl) => {
+                    prefix.declare_type_parameter(name);
+                    if let Some(default) = &decl.default {
+                        // Function annotations can refer to any type formal. A
+                        // type default sees only its lexical declaration
+                        // prefix.
+                        let all = self.function_type_bindings.replace(prefix);
+                        let checked = self.check_type_names(default, &locals);
+                        prefix = std::mem::replace(&mut self.function_type_bindings, all)
+                            .expect("function type default scope");
+                        checked.map_err(|e| format!("default for type parameter '{name}': {e}"))?;
+                    }
+                }
+                CallParametricRef::Value(binding) => {
                     // DSLX introduces the formal before its annotation and
                     // default.
                     locals.bind(&binding.name, LexicalKind::Constant);
@@ -1296,7 +1310,7 @@ impl BodyChecker<'_, '_> {
                         self.check_expr_names(default, &locals)?;
                     }
                 }
-                FunctionParametricRef::Callback(callback) => {
+                CallParametricRef::Callback(callback) => {
                     for ty in callback.params.iter().chain([&callback.result]) {
                         self.check_type_names(ty, &locals)?;
                     }

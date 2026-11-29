@@ -65,6 +65,7 @@ pub(super) struct SuppliedParametrics {
 #[derive(Eq, Hash, PartialEq)]
 pub(super) enum ExplicitEnvironment<'m> {
     DataTypes(&'m str, Vec<Option<TypeArgument>>),
+    Type(usize, &'m str, TypeArgument),
     Value(usize, BoundParametricValue),
     Callback(usize, CallbackSource<'m>),
 }
@@ -209,6 +210,7 @@ impl<'m> FunctionSpecializations<'m> {
                 .iter()
                 .flatten()
                 .fold(types.len(), |sum, ty| sum.saturating_add(ty.source_nodes)),
+            ExplicitEnvironment::Type(_, _, ty) => ty.source_nodes,
             ExplicitEnvironment::Value(_, value) => source_type_nodes(&value.ty)
                 .saturating_add(structs.function_value_key_work([value])?),
             ExplicitEnvironment::Callback(_, _) => 1,

@@ -657,6 +657,19 @@ BX emits XLS IR for runtime array operations. For an out-of-range index, IR read
 
 Pure functions accept explicit and inferred type arguments. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Both `id(u8:1)` and `id<u8>(1)` bind `T` to `u8`. An explicit argument can also select a type that appears only in the function body. For example, `fn width<T: type>() -> u32 { bit_count<T>() }` returns 16 at `width<u16>()`.
 
+A type parameter can supply a default in its declaration. For example,
+`fn id<T: type = u8>(x: T) -> T { x }` gives `id(1)` the type `u8`.
+`id<u16>(1)` selects `u16` explicitly. When the caller omits the type,
+the input and expected result must agree with the default, so `id(u16:1)`
+is a type error. Named map callbacks follow the same rule.
+
+Defaults resolve in the defining function's module and can use earlier
+type and value parameters. For example, `fn id<N: u32, T: type = uN[N]>(x: T) -> T { x }`
+gives `id<9>(1)` the type `u9`. An explicit type argument resolves in the
+caller's scope. Put prerequisite parameters first when writing a chain of
+defaults. A value or callback annotation that uses a later defaulted type
+needs enough information to resolve that default when BX checks the annotation.
+
 A pure function can also infer a type parameter from the expected result of a call.
 For example, `let x: u8 = id(0);` binds `T` to `u8` before checking the literal.
 A generic factory needs no data argument when its caller supplies the result type.

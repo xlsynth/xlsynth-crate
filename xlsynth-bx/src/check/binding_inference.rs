@@ -27,6 +27,9 @@ struct Refinements {
     bindings: BTreeMap<*const Expr, Type>,
     /// Types needed to evaluate selectors whose lexical operands were open.
     probe_types: BTreeMap<*const Expr, Type>,
+    /// Native result types whose inputs became known after visiting their
+    /// calls.
+    native_witnesses: BTreeMap<*const Expr, crate::dslx_import::TypeWitness>,
     retry_selectors: bool,
     /// Nominal applications to resolve when committing a factory's type.
     deferred_applications: calls::DeferredApplications,
@@ -251,6 +254,8 @@ struct BindingInference<'a, 'm> {
     /// DSLX exports and applications already reflected for this constraint
     /// graph.
     reflected_imports: HashMap<Rc<calls::ImportedTypeLookup>, Term>,
+    native_probes: Vec<calls::NativeCallProbe>,
+    prior_native_witnesses: &'a BTreeMap<*const Expr, crate::dslx_import::TypeWitness>,
     /// Unobserved record fields grouped by type class and source field name.
     record_fields: BTreeMap<usize, BTreeMap<Member, Vec<calls::RecordField<'m>>>>,
     /// Fully determined record applications awaiting a request for nominal
@@ -543,7 +548,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     fn binding_inference<'s>(
         &'s mut self,
         uses_scalar_context: bool,
-        prior_probe_types: &'s BTreeMap<*const Expr, Type>,
+        prior: &'s Refinements,
     ) -> BindingInference<'s, 'm> {
         let unqualified_builtin_map = self.is_builtin_map("map", |_| false).unwrap_or(false);
         let callbacks = self
@@ -581,12 +586,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             aliases: BTreeMap::new(),
             nominal_types: BTreeMap::new(),
             reflected_imports: HashMap::new(),
+            native_probes: Vec::new(),
+            prior_native_witnesses: &prior.native_witnesses,
             record_fields: BTreeMap::new(),
             record_applications: BTreeMap::new(),
             deferred_applications: BTreeMap::new(),
             record_work: 0,
             uses_scalar_context,
-            prior_probe_types,
+            prior_probe_types: &prior.probe_types,
             probe_inputs: BTreeMap::new(),
             exact_witness_probes: Vec::new(),
             probe_literals: BTreeMap::new(),
@@ -633,7 +640,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         ty: &Type,
         needs: rewrite::InferenceNeeds,
     ) -> Result<Refinements, String> {
-        let mut prior_types = BTreeMap::new();
+        let mut prior = Refinements::default();
         let mut constant_functions = self
             .function_registry
             .as_ref()
@@ -641,7 +648,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut constant_budgets = super::ConstantBudgets::default();
         let mut remaining = super::MAX_TYPE_SIZE;
         loop {
-            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior_types);
+            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior);
             infer.constant_functions = constant_functions.take();
             infer.constant_budgets = std::mem::take(&mut constant_budgets);
             infer.statements(statements);
@@ -661,7 +668,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     super::MAX_TYPE_SIZE
                 )
             })?;
-            prior_types = solved.probe_types;
+            prior = solved;
         }
     }
 

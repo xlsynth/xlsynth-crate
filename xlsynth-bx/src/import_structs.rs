@@ -351,6 +351,14 @@ impl ImportedStructs {
         }
     }
 
+    /// Allocate a unique index for a probe module in this native import
+    /// context.
+    pub(crate) fn next_probe_index(&mut self) -> usize {
+        let index = self.probe_index;
+        self.probe_index += 1;
+        index
+    }
+
     /// Check a generated signature or call using only snapshot-qualified
     /// imports.
     pub(crate) fn check_probe(

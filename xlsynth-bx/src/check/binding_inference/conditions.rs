@@ -31,7 +31,7 @@ pub(super) enum ScalarConstant {
 pub(super) struct TypeProbe<'m> {
     functions: FunctionSpecializations<'m>,
     pub(super) structs: StructTable<'m>,
-    resolver: ImportResolver,
+    pub(super) resolver: ImportResolver,
     /// Concrete nominal applications interned by this probe's checker.
     nominals: BTreeMap<String, Type>,
 }

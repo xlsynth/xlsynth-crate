@@ -4,7 +4,7 @@ use super::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::ast::SourceNode::{Annotation, Expression, Statement, TestStatement};
 use crate::ast::{
     CallbackParam, Expr, MatchArm, MatchPattern, Module, Param, ParametricBinding, ScopeStatement,
-    SourceNode, Stmt, Type,
+    SourceNode, Stmt, Type, TypeParametricDeclaration,
 };
 use std::collections::HashSet;
 
@@ -145,6 +145,7 @@ fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
         pending.extend(signature(&f.params, &f.result));
         pending.extend(callbacks(&f.callback_params));
         pending.extend(parametrics(&f.value_parametrics));
+        pending.extend(type_defaults(&f.type_parametric_declarations));
         pending.push(Expression(&f.body));
     }
     for b in &module.extern_blocks {
@@ -168,12 +169,7 @@ fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
         pending.extend(signature(&b.params, &b.result));
         pending.extend(callbacks(&b.callback_params));
         pending.extend(parametrics(&b.value_parametrics));
-        pending.extend(
-            b.type_parametric_declarations
-                .iter()
-                .filter_map(|p| p.default.as_ref())
-                .map(Annotation),
-        );
+        pending.extend(type_defaults(&b.type_parametric_declarations));
         pending.extend(b.statements.iter().map(Statement));
         pending.push(Expression(&b.output));
     }
@@ -191,6 +187,13 @@ fn callbacks(formals: &[CallbackParam]) -> impl Iterator<Item = SourceNode<'_>> 
     formals
         .iter()
         .flat_map(|c| c.params.iter().chain([&c.result]).map(Annotation))
+}
+
+fn type_defaults(formals: &[TypeParametricDeclaration]) -> impl Iterator<Item = SourceNode<'_>> {
+    formals
+        .iter()
+        .filter_map(|p| p.default.as_ref())
+        .map(Annotation)
 }
 
 fn parametrics(formals: &[ParametricBinding]) -> impl Iterator<Item = SourceNode<'_>> {
@@ -252,28 +255,32 @@ mod tests {
     }
 
     #[test]
-    fn checks_const_match_patterns_in_block_type_defaults() -> Result<(), String> {
-        let mut module = parse_module(
-            r#"
-block stage<FLAG: bool, T: type = uN[const match FLAG { true => u32:8, false => u32:4 }]>()
+    fn checks_const_match_patterns_in_type_defaults() -> Result<(), String> {
+        let declaration = r#"
+KIND stage<FLAG: bool, T: type = uN[const match FLAG { true => u32:8, false => u32:4 }]>()
     -> bool { true }
-"#,
-        )?;
-        assert!(needs_constexpr_operands(&module, false));
-        validate_source_match_patterns(&module)?;
-        let Some(Type::ParametricBits { width, .. }) =
-            &mut module.blocks[0].type_parametric_declarations[0].default
-        else {
-            panic!("expected a parametric bit type");
-        };
-        let Expr::ConstMatch { arms, .. } = width.as_mut() else {
-            panic!("expected a constexpr width selected by a match");
-        };
-        arms[0].patterns[0] = MatchPattern::Rest;
-        assert_eq!(
-            validate_source_match_patterns(&module),
-            Err("rest marker requires a tuple pattern".into())
-        );
+"#;
+        for kind in ["block", "fn"] {
+            let mut module = parse_module(&declaration.replace("KIND", kind))?;
+            assert!(needs_constexpr_operands(&module, false));
+            validate_source_match_patterns(&module)?;
+            let params = if kind == "block" {
+                &mut module.blocks[0].type_parametric_declarations
+            } else {
+                &mut module.functions[0].type_parametric_declarations
+            };
+            let Some(Type::ParametricBits { width, .. }) = &mut params[0].default else {
+                panic!("expected a parametric bit type");
+            };
+            let Expr::ConstMatch { arms, .. } = width.as_mut() else {
+                panic!("expected a constexpr width selected by a match");
+            };
+            arms[0].patterns[0] = MatchPattern::Rest;
+            assert_eq!(
+                validate_source_match_patterns(&module),
+                Err("rest marker requires a tuple pattern".into())
+            );
+        }
         Ok(())
     }
 

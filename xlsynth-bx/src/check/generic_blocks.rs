@@ -276,17 +276,12 @@ impl BlockCallbackFormal {
 
 /// Find the omitted values that must be available while checking type defaults.
 /// Follow preceding value annotations and defaults once at declaration time.
-fn values_for_type_defaults(block: &Block) -> BTreeSet<&str> {
+pub(super) fn values_for_type_defaults<'a>(
+    formals: impl Iterator<Item = CallParametricRef<'a>>,
+) -> BTreeSet<&'a str> {
     let mut required = BTreeSet::new();
-    if block
-        .type_parametric_declarations
-        .iter()
-        .all(|decl| decl.default.is_none())
-    {
-        return required;
-    }
     let mut names = BTreeSet::new();
-    let formals: Vec<_> = block.all_parametric_bindings().collect();
+    let formals: Vec<_> = formals.collect();
     for formal in formals.into_iter().rev() {
         match formal {
             CallParametricRef::Type(name, decl) => {
@@ -595,7 +590,7 @@ impl<'m> BlockTemplate<'m> {
             ports,
             port_binding_work,
             input_pattern_work,
-            values_for_type_defaults: values_for_type_defaults(block),
+            values_for_type_defaults: values_for_type_defaults(block.all_parametric_bindings()),
             callback_params,
             value_types,
             required_arguments,
@@ -642,9 +637,7 @@ impl<'m> BlockTemplate<'m> {
                             fixed
                         } else {
                             resolved = scope
-                                .evaluate(caller, owner, None, |def| {
-                                    def.source_type_with_shape(default)
-                                })
+                                .evaluate(caller, owner, |def| def.source_type_with_shape(default))
                                 .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
                             &resolved
                         };
@@ -681,7 +674,7 @@ impl<'m> BlockTemplate<'m> {
                     {
                         infer_values(caller, &types, &mut inferred)?;
                     }
-                    let ty = scope.evaluate(caller, owner, None, |def| {
+                    let ty = scope.evaluate(caller, owner, |def| {
                         self.concrete_value_type(index, formal, def)
                     })?;
                     if let Some(arg) = actual {
@@ -693,7 +686,7 @@ impl<'m> BlockTemplate<'m> {
                             value,
                         });
                     }
-                    let bound = scope.evaluate(caller, owner, None, |def| {
+                    let bound = scope.evaluate(caller, owner, |def| {
                         let bound = def.value_or_default(
                             owner,
                             formal,
@@ -714,7 +707,7 @@ impl<'m> BlockTemplate<'m> {
                     let bound = if formal.dependent_signature {
                         let source =
                             caller.callback_source(name, |head| caller.has_local_name(head))?;
-                        scope.evaluate(caller, owner, None, |definition| {
+                        scope.evaluate(caller, owner, |definition| {
                             definition.bind_dependent_block_callback(callback, &source)
                         })
                     } else {
@@ -912,8 +905,12 @@ impl Bindings {
         self.types.insert(name.to_owned(), all.types[name].clone());
     }
 
+    pub(super) fn argument(&self, name: &str) -> Option<&TypeArgument> {
+        self.types.get(name)?.as_ref()
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<&Type> {
-        Some(&self.types.get(name)?.as_ref()?.ty)
+        Some(&self.argument(name)?.ty)
     }
 
     /// Use a concrete binding's cached layout, or the minimum layout of a
