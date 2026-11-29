@@ -3,10 +3,13 @@
 //! Carry constexpr BX values and contextual data arguments into DSLX invocation
 //! probes.
 
-use super::{ImportResolver, ImportedStructs, ProbeImports, Type, TypeWitness};
-use crate::import_structs::probe_function;
+use super::{
+    FixedNativeSignature, ImportResolver, ImportedStructs, NativeParametricFormal, ProbeImports,
+    Type, TypeWitness,
+};
+use crate::import_structs::{FunctionAnnotation, FunctionAnnotationPlan, probe_callee};
 use crate::parser::parse_value_type;
-use crate::typed::BoundParametricValue;
+use crate::typed::BoundParametricArgument;
 use std::collections::BTreeSet;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 
@@ -69,8 +72,17 @@ struct ProbeArguments {
 pub(super) struct ContextInputs {
     subject: String,
     function: String,
-    parametrics: Vec<BoundParametricValue>,
+    parametrics: Vec<BoundParametricArgument>,
     args: Vec<NativeDataArg>,
+}
+
+/// The native binding prefix and concrete data evidence in a partial signature.
+#[derive(Eq, Hash, PartialEq)]
+pub(crate) struct SignatureInputs {
+    pub(crate) module: String,
+    pub(crate) function: String,
+    pub(crate) arguments: Vec<Option<BoundParametricArgument>>,
+    pub(crate) data: Vec<Option<Type>>,
 }
 
 impl ProbeImports {
@@ -162,23 +174,24 @@ impl ProbeImports {
 
     /// Reconstruct explicit compile-time operands in every native type and IR
     /// probe.
-    pub(super) fn specialized_name(
+    pub(super) fn specialized_name<'a>(
         &mut self,
         subject: &str,
         function: &str,
-        parametrics: &[BoundParametricValue],
+        parametrics: impl Iterator<Item = (&'a Type, Option<&'a IrValue>)>,
         structs: &ImportedStructs,
     ) -> Result<String, String> {
         let mut name = self.qualify(subject, function);
-        if !parametrics.is_empty() {
-            let values = parametrics
-                .iter()
-                .map(|p| {
-                    self.render_value(&p.ty, &p.value, structs, false)
-                        .map(|v| format!("{{{v}}}"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            name.push_str(&format!("<{}>", values.join(", ")));
+        let arguments = parametrics
+            .map(|(ty, value)| match value {
+                Some(value) => self
+                    .render_value(ty, value, structs, false)
+                    .map(|v| format!("{{{v}}}")),
+                None => self.render_type(ty, structs),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if !arguments.is_empty() {
+            name.push_str(&format!("<{}>", arguments.join(", ")));
         }
         Ok(name)
     }
@@ -287,30 +300,231 @@ fn tuple(items: &[String]) -> String {
 }
 
 impl ImportResolver {
-    /// Resolve the explicitly supplied prefix of value annotations in their
-    /// declaring scope.
-    pub(crate) fn explicit_parametric_types(
+    /// Resolve a compile-time formal using the explicit arguments bound before
+    /// it.
+    pub(crate) fn explicit_parametric_formal<'a>(
         &mut self,
         module: &str,
         function: &str,
-        count: usize,
-    ) -> Result<Vec<Type>, String> {
-        let key = (module.to_owned(), function.to_owned());
-        let previous = self.binding_types.get(&key).map_or(0, Vec::len);
-        if count > previous {
-            let types = self.with_imports(|structs, data| {
-                structs.binding_types(module, function, previous..count, data)
+        index: usize,
+        bound_at: impl Fn(usize) -> Option<&'a BoundParametricArgument>,
+    ) -> Result<NativeParametricFormal, String> {
+        self.function_annotation(
+            module,
+            function,
+            FunctionAnnotation::Binding(index),
+            index,
+            bound_at,
+        )?
+        .ok_or_else(|| {
+            format!(
+                "missing preceding argument for parametric {} of '{module}::{function}'",
+                index + 1
+            )
+        })
+    }
+
+    /// Read the data and result annotations determined by available explicit
+    /// arguments. Only positions beyond the written prefix can use defaults.
+    pub(crate) fn explicit_function_signature<'a>(
+        &mut self,
+        module: &str,
+        function: &str,
+        supplied: usize,
+        bound_at: impl Fn(usize) -> Option<&'a BoundParametricArgument>,
+    ) -> Result<FixedNativeSignature, String> {
+        let count = self
+            .structs
+            .function_parameter_count(module, function)
+            .ok_or_else(|| {
+                format!("unavailable data parameter annotations for '{module}::{function}'")
+            })?;
+        let mut value = |position| -> Result<Option<Type>, String> {
+            match self.function_annotation(module, function, position, supplied, &bound_at)? {
+                Some(NativeParametricFormal::Value(ty)) => Ok(Some(ty)),
+                None => Ok(None),
+                Some(NativeParametricFormal::Type) => {
+                    Err("expected a DSLX value annotation".into())
+                }
+            }
+        };
+        Ok(FixedNativeSignature {
+            params: (0..count)
+                .map(|i| value(FunctionAnnotation::Parameter(i)))
+                .collect::<Result<_, _>>()?,
+            result: value(FunctionAnnotation::Result)?,
+        })
+    }
+
+    /// Cache each annotation by the actuals its native type depends on.
+    fn function_annotation<'a>(
+        &mut self,
+        module: &str,
+        function: &str,
+        position: FunctionAnnotation,
+        supplied: usize,
+        bound_at: impl Fn(usize) -> Option<&'a BoundParametricArgument>,
+    ) -> Result<Option<NativeParametricFormal>, String> {
+        let key = (module.to_owned(), function.to_owned(), position);
+        if !self
+            .binding_types
+            .get(&key)
+            .is_some_and(|cache| cache.plans.contains_key(&supplied))
+        {
+            let plan = self.with_imports(|structs, data| {
+                structs.function_annotation_plan(module, function, position, supplied, data)
             })?;
             self.binding_types
                 .entry(key.clone())
                 .or_default()
-                .extend(types);
+                .plans
+                .insert(supplied, plan);
         }
-        Ok(self
-            .binding_types
-            .get(&key)
-            .map_or(&[][..], |v| &v[..count])
-            .to_vec())
+        let cache = &self.binding_types[&key];
+        let (bindings, actuals) = match &cache.plans[&supplied] {
+            FunctionAnnotationPlan::Unspecified => return Ok(None),
+            FunctionAnnotationPlan::TypeFormal => return Ok(Some(NativeParametricFormal::Type)),
+            FunctionAnnotationPlan::Concrete(ty) => {
+                return Ok(Some(NativeParametricFormal::Value(ty.clone())));
+            }
+            FunctionAnnotationPlan::TypeArgument(index) => {
+                return match bound_at(*index) {
+                    Some(BoundParametricArgument::Type(ty)) => {
+                        Ok(Some(NativeParametricFormal::Value(ty.clone())))
+                    }
+                    Some(BoundParametricArgument::Value(_)) => Err(format!(
+                        "parametric {} of '{module}::{function}' expects a type",
+                        index + 1
+                    )),
+                    None => Ok(None),
+                };
+            }
+            FunctionAnnotationPlan::Witness(bindings) => {
+                let Some(actuals) = bindings
+                    .supplied()
+                    .iter()
+                    .map(|&index| Some((index, bound_at(index)?.clone())))
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(None);
+                };
+                if let Some(ty) = cache.results.get(&actuals) {
+                    return Ok(Some(NativeParametricFormal::Value(ty.clone())));
+                }
+                (bindings.clone(), actuals)
+            }
+        };
+        let work = actuals.iter().fold(1usize, |sum, (_, arg)| {
+            sum.saturating_add(arg.storage_work())
+        });
+        self.reserve_explicit_probe(cache.results.len(), &[], work, 1)?;
+        let ty = self.with_imports(|structs, data| {
+            structs.reflect_function_annotation(
+                module,
+                function,
+                position,
+                &bindings,
+                |name, registry| {
+                    let mut imports = ProbeImports::default();
+                    let wrapper = imports.specialized_name(
+                        module,
+                        name,
+                        actuals.iter().map(|(_, arg)| arg.type_and_value()),
+                        registry,
+                    )?;
+                    Ok(TypeWitness {
+                        imports: imports.declarations(),
+                        params: format!("wrapper: {wrapper}"),
+                        expr: "wrapper.value".into(),
+                    })
+                },
+                data,
+            )
+        })?;
+        self.binding_types
+            .get_mut(&key)
+            .expect("registered native annotation")
+            .results
+            .insert(actuals, ty.clone());
+        Ok(Some(NativeParametricFormal::Value(ty)))
+    }
+
+    /// Infer remaining bindings from concrete data without giving an open
+    /// operand a temporary integer width.
+    pub(crate) fn signature_from_known_data(
+        &mut self,
+        subject: &str,
+        function: &str,
+        arguments: Vec<Option<BoundParametricArgument>>,
+        data_types: Vec<Option<Type>>,
+    ) -> Option<FixedNativeSignature> {
+        let key = SignatureInputs {
+            module: subject.into(),
+            function: function.into(),
+            arguments,
+            data: data_types,
+        };
+        if let Some(cached) = self.data_signatures.get(&key) {
+            return cached.clone();
+        }
+        let work = key.data.iter().flatten().fold(key.data.len(), |work, ty| {
+            work.saturating_add(crate::check::source_type_nodes(ty))
+        });
+        let work = key
+            .arguments
+            .iter()
+            .flatten()
+            .fold(work, |work, arg| work.saturating_add(arg.storage_work()));
+        self.reserve_explicit_probe(self.data_signature_probes, &[], work, 1)
+            .ok()?;
+        let mut probes = self.data_signature_probes + 1;
+        let mut total = self.explicit_work;
+        let resolved = self.with_imports(|structs, data| {
+            structs.signature_from_known_data(
+                &key,
+                |source_bytes| {
+                    let next = total.saturating_add(work).saturating_add(source_bytes);
+                    if probes >= super::MAX_SPECIALIZATIONS || next > super::MAX_TYPE_SIZE {
+                        return false;
+                    }
+                    total = next;
+                    probes += 1;
+                    true
+                },
+                |name, structs, formals, operands| {
+                    let mut imports = ProbeImports::default();
+                    let target = imports.specialized_name(
+                        subject,
+                        name,
+                        formals
+                            .iter()
+                            .filter_map(|&i| key.arguments.get(i)?.as_ref())
+                            .map(BoundParametricArgument::type_and_value),
+                        structs,
+                    )?;
+                    let mut params = Vec::new();
+                    let mut actuals = Vec::new();
+                    for &i in operands {
+                        let ty = key.data[i].as_ref().expect("projected known operand");
+                        let arg = format!("arg_{i}");
+                        params.push(format!("{arg}: {}", imports.render_type(ty, structs)?));
+                        actuals.push(arg);
+                    }
+                    Ok(format!(
+                        "#![feature(generics)]\n{}fn probe({}) {{ {target}({}) }}",
+                        imports.declarations(),
+                        params.join(", "),
+                        actuals.join(", ")
+                    ))
+                },
+                data,
+            )
+        });
+        self.data_signature_probes = probes;
+        self.explicit_work = total;
+        let resolved = resolved.ok()?;
+        self.data_signatures.insert(key, resolved.clone());
+        resolved
     }
 
     /// Typecheck synthetic operands under the concrete native call's
@@ -319,7 +533,7 @@ impl ImportResolver {
         &mut self,
         subject: &str,
         function: &str,
-        parametrics: &[BoundParametricValue],
+        parametrics: &[BoundParametricArgument],
         args: &[NativeDataArg],
     ) -> Result<Vec<Type>, String> {
         let key = ContextInputs {
@@ -336,7 +550,14 @@ impl ImportResolver {
             .fold(0usize, |sum, arg| sum.saturating_add(arg.storage_work()));
         self.reserve_explicit_probe(self.context_types.len(), parametrics, work, 1)?;
         let mut imports = ProbeImports::default();
-        let target = imports.specialized_name(subject, function, parametrics, &self.structs)?;
+        let target = imports.specialized_name(
+            subject,
+            function,
+            parametrics
+                .iter()
+                .map(BoundParametricArgument::type_and_value),
+            &self.structs,
+        )?;
         let mut arguments = ProbeArguments::default();
         let values = args
             .iter()
@@ -355,37 +576,7 @@ impl ImportResolver {
         let module = format!("0bx_context_{}", self.context_types.len());
         let types: Vec<Type> = self.with_imports(|structs, data| {
             let checked = structs.check_probe(&source, &module, data)?;
-            let root = checked.get_type_info();
-            let owner = checked.get_module();
-            let probe = probe_function(&checked)?;
-            let graph = root
-                .build_function_call_graph(&owner)
-                .map_err(|e| e.to_string())?;
-            let callee = (0..graph.callee_count(&probe))
-                .filter_map(|i| graph.get_callee(&probe, i))
-                .find(|f| f.get_identifier() == function)
-                .ok_or("missing native invocation target")?;
-            let info = if callee.is_parametric() {
-                let sites = root
-                    .get_all_invocation_callee_data(&callee)
-                    .ok_or("missing native call sites")?;
-                (0..sites.len())
-                    .rev()
-                    .filter_map(|i| sites.get(i))
-                    .find_map(|site| {
-                        let caller = root
-                            .get_root_invocation_data(&site.invocation()?)?
-                            .caller()?;
-                        (caller == probe)
-                            .then(|| site.derived_type_info())
-                            .flatten()
-                    })
-                    .ok_or("missing type information for specialized native call")?
-            } else {
-                checked
-                    .get_type_info_for_module(&callee.get_body().get_owner_module())
-                    .ok_or("missing type information for native function")?
-            };
+            let (callee, info) = probe_callee(&checked, function)?;
             args.iter()
                 .enumerate()
                 .map(|(i, arg)| {
@@ -500,9 +691,151 @@ fn contextual_shape<'d>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typed::BoundParametricValue;
     use crate::{ImportOptions, parse_module};
     use std::{error::Error, fs};
     use tempfile::tempdir;
+
+    #[test]
+    fn explicit_prefix_resolves_native_formals_and_partial_data_signatures()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(dir.path().join("mode.x"), "pub enum Mode:u2 { A=1, B=2 }")?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+const EXTRA = u32:2;
+pub fn configure<T:type, N:u32, W:uN[N+EXTRA]>(item:T, items:T[N]) -> T[N] { items }
+pub fn chosen<T:type, V:T>() -> T { V }
+pub fn widths<T:type, N:u32, M:u32={N+u32:1}, U:type=T>(x:uN[M]) -> uN[M] { x }
+struct Count { N:u32, a:u32 }
+pub fn scoped<T:type, N:u32>(a:u8[13], labels:T[Count {N:1, a:1}.N],
+    local:T[if true { let N=u32:1; N } else { u32:1 }], b:uN[array_size(a)]) -> uN[array_size(a)] { b }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut resolver =
+            ImportResolver::new(&parse_module("use wire; use mode;")?.uses, &options)?;
+        let mode = resolver.resolve_named("mode", "Mode")?;
+        let mut prefix = vec![BoundParametricArgument::Type(mode.clone())];
+        assert_eq!(
+            resolver.explicit_parametric_formal("wire", "chosen", 0, |_| None)?,
+            NativeParametricFormal::Type
+        );
+        assert_eq!(
+            resolver.explicit_parametric_formal("wire", "chosen", 1, |i| prefix.get(i))?,
+            NativeParametricFormal::Value(mode.clone())
+        );
+        let partial =
+            resolver.explicit_function_signature("wire", "configure", prefix.len(), |i| {
+                prefix.get(i)
+            })?;
+        assert_eq!(partial.params, [Some(mode.clone()), None]);
+        assert_eq!(partial.result, None);
+        let scoped = resolver
+            .explicit_function_signature("wire", "scoped", prefix.len(), |i| prefix.get(i))?;
+        let fixed = Some(Type::array(mode.clone(), 1));
+        assert_eq!(
+            scoped.params,
+            [
+                Some(Type::array(Type::unsigned(8), 13)),
+                fixed.clone(),
+                fixed,
+                None
+            ],
+        );
+        assert_eq!(scoped.result, None);
+
+        prefix.push(BoundParametricArgument::Value(BoundParametricValue {
+            ty: Type::Bits {
+                signed: false,
+                width: 32,
+            },
+            value: IrValue::make_ubits(32, 3)?,
+        }));
+        let width =
+            resolver.explicit_parametric_formal("wire", "configure", 2, |i| prefix.get(i))?;
+        assert_eq!(
+            width,
+            NativeParametricFormal::Value(Type::Bits {
+                signed: false,
+                width: 5
+            })
+        );
+        let concrete =
+            resolver.explicit_function_signature("wire", "configure", prefix.len(), |i| {
+                prefix.get(i)
+            })?;
+        let array = Type::array(mode.clone(), 3);
+        assert_eq!(concrete.params, [Some(mode), Some(array.clone())]);
+        assert_eq!(concrete.result, Some(array));
+        // W depends only on N. Changing T reuses its native witness result.
+        prefix[0] = BoundParametricArgument::Type(Type::Bool);
+        let work = resolver.explicit_work;
+        assert_eq!(
+            resolver.explicit_parametric_formal("wire", "configure", 2, |i| prefix.get(i))?,
+            width
+        );
+        assert_eq!(resolver.explicit_work, work);
+
+        // An equal value bound to N and M influences the witness differently.
+        // A subsequent U override has no effect on the bounds of uN[M].
+        let n = prefix[1].clone();
+        let args = [prefix[0].clone(), n.clone(), n, prefix[0].clone()];
+        for (count, width) in [(2, 4), (3, 3), (4, 3)] {
+            let prior_work = resolver.explicit_work;
+            let signature = resolver
+                .explicit_function_signature("wire", "widths", count, |i| args[..count].get(i))?;
+            let ty = Some(Type::Bits {
+                signed: false,
+                width,
+            });
+            assert_eq!(signature.params.as_slice(), std::slice::from_ref(&ty));
+            assert_eq!(signature.result, ty);
+            if count == 4 {
+                assert_eq!(resolver.explicit_work, prior_work);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grounded_signature_retains_parameter_shadowing_order() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+const a = [u8:1, u8:2, u8:3];
+pub fn widths<T:type,N:u32>(before:uN[array_size(a)+N], a:u8[4], _:uN[N], after:uN[array_size(a)]) -> u32 { before as u32 + after as u32 }
+const_assert!(widths<u16>(u8:1, u8[4]:[0, ...], u5:1, u4:1) == u32:2);
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
+        let known = vec![
+            None,
+            Some(Type::array(Type::unsigned(8), 4)),
+            Some(Type::unsigned(5)),
+            None,
+        ];
+        let signature = resolver
+            .signature_from_known_data(
+                "wire",
+                "widths",
+                vec![Some(BoundParametricArgument::Type(Type::unsigned(16)))],
+                known,
+            )
+            .ok_or("missing grounded signature")?;
+        assert_eq!(signature.params[0], Some(Type::unsigned(8)));
+        assert_eq!(signature.params[3], Some(Type::unsigned(4)));
+        Ok(())
+    }
 
     #[test]
     fn empty_array_operands_retain_nominal_elements_under_a_private_tuple_alias()
@@ -540,7 +873,8 @@ pub fn f<N:u32>(_:Operand)->u32 { N }
                 has_ellipsis: false,
             },
         ]);
-        let types = resolver.contextual_data_types("wire", "f", &values, &[operand])?;
+        let parametrics = values.clone().map(BoundParametricArgument::Value);
+        let types = resolver.contextual_data_types("wire", "f", &parametrics, &[operand])?;
         let expected = Type::Tuple(vec![
             Type::Bits {
                 signed: false,
@@ -572,24 +906,110 @@ pub fn f<N:u32>(_:Operand)->u32 { N }
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
-        let mut values = vec![BoundParametricValue {
+        let mut parametric = BoundParametricValue {
             ty: Type::Bits {
                 signed: false,
                 width: 32,
             },
             value: IrValue::make_ubits(32, 1)?,
-        }];
+        };
         resolver.explicit_count = crate::check::MAX_SPECIALIZATIONS - 1;
+        let values = vec![BoundParametricArgument::Value(parametric.clone())];
         let first = resolver.resolve_explicit("wire", "tag", vec![], values.clone())?;
         assert_eq!(
             resolver.resolve_explicit("wire", "tag", vec![], values.clone())?,
             first
         );
-        values[0].value = IrValue::make_ubits(32, 2)?;
+        parametric.value = IrValue::make_ubits(32, 2)?;
+        let values = vec![BoundParametricArgument::Value(parametric)];
         assert!(
             resolver
                 .resolve_explicit("wire", "tag", vec![], values)
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn phantom_type_arguments_distinguish_constexpr_calls_and_native_symbols()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+pub fn size<T:type, N:u32, U:type>() -> u32 { bit_count<T>() + N + bit_count<U>() }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
+        let value = BoundParametricValue {
+            ty: Type::unsigned(32),
+            value: IrValue::u32(2),
+        };
+        for (id, width) in [8, 16].into_iter().enumerate() {
+            let args = vec![
+                BoundParametricArgument::Type(Type::unsigned(width)),
+                BoundParametricArgument::Value(value.clone()),
+                BoundParametricArgument::Type(Type::array(Type::unsigned(3), 2)),
+            ];
+            let (call, _) = resolver.resolve_explicit("wire", "size", vec![], args.clone())?;
+            assert_eq!(call, id);
+            assert_eq!(
+                resolver.resolve_explicit("wire", "size", vec![], args)?.0,
+                id
+            );
+            assert_eq!(
+                resolver.evaluate_constant_call(id, vec![])?,
+                IrValue::u32(width as u32 + 8)
+            );
+            assert_eq!(
+                resolver.calls[id].parametrics.as_slice(),
+                std::slice::from_ref(&value)
+            );
+            assert_eq!(
+                resolver.calls[id].type_parametrics,
+                [
+                    (0, Type::unsigned(width)),
+                    (2, Type::array(Type::unsigned(3), 2))
+                ]
+            );
+        }
+        let imports = resolver.finish()?;
+        assert_eq!(imports.batches.len(), 1);
+        assert_ne!(imports.batches[0].roots[0], imports.batches[0].roots[1]);
+        Ok(())
+    }
+
+    #[test]
+    fn phantom_concrete_struct_type_argument_uses_native_conversion_guard()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+pub struct Tag<N:u32> { value:u8 }
+pub type Item = Tag<8>;
+pub fn flag<T:type>() -> bool { true }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
+        let item = resolver.resolve_named("wire", "Item")?;
+        resolver.resolve_explicit(
+            "wire",
+            "flag",
+            vec![],
+            vec![BoundParametricArgument::Type(item)],
+        )?;
+        assert_eq!(
+            resolver.finish().unwrap_err(),
+            "compiling DSLX import 'wire': DSLX function 'flag' specializes type parameter 'T' as 'Tag<u32:8>'; BX supports only bits and arrays of bits as type-valued arguments when importing concrete parametric structs"
         );
         Ok(())
     }
@@ -606,13 +1026,13 @@ pub fn f<N:u32>(_:Operand)->u32 { N }
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
-        let parametrics = [BoundParametricValue {
+        let parametrics = [BoundParametricArgument::Value(BoundParametricValue {
             ty: Type::Bits {
                 signed: false,
                 width: 32,
             },
             value: IrValue::make_ubits(32, 2)?,
-        }];
+        })];
         assert!(
             resolver
                 .contextual_data_types(
@@ -646,7 +1066,6 @@ pub fn inspect<N: u32, K: Word, C: Config<8>, M: Mode>(x: Operand) -> (uN[N], Wo
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
-        let bindings = resolver.explicit_parametric_types("wire", "inspect", 4)?;
         let values = [
             "bits[32]:8",
             "bits[80]:-7",
@@ -656,15 +1075,23 @@ pub fn inspect<N: u32, K: Word, C: Config<8>, M: Mode>(x: Operand) -> (uN[N], Wo
         .iter()
         .map(|s| IrValue::parse_typed(s))
         .collect::<Result<Vec<_>, _>>()?;
-        let mut actuals = bindings
-            .iter()
-            .cloned()
-            .zip(values)
-            .map(|(ty, value)| BoundParametricValue { ty, value })
-            .collect::<Vec<_>>();
+        let mut actuals = Vec::new();
+        for (index, value) in values.into_iter().enumerate() {
+            let NativeParametricFormal::Value(ty) =
+                resolver
+                    .explicit_parametric_formal("wire", "inspect", index, |i| actuals.get(i))?
+            else {
+                return Err("expected native value binding".into());
+            };
+            actuals.push(BoundParametricArgument::Value(BoundParametricValue {
+                ty,
+                value,
+            }));
+        }
+        let config_type = actuals[2].ty().clone();
         let args = [NativeDataArg::Tuple(vec![
             NativeDataArg::Inferred("3".into()),
-            NativeDataArg::Typed(bindings[2].clone()),
+            NativeDataArg::Typed(config_type.clone()),
         ])];
         let types = resolver.contextual_data_types("wire", "inspect", &actuals, &args)?;
         let expected = vec![Type::Tuple(vec![
@@ -672,12 +1099,15 @@ pub fn inspect<N: u32, K: Word, C: Config<8>, M: Mode>(x: Operand) -> (uN[N], Wo
                 signed: false,
                 width: 8,
             },
-            bindings[2].clone(),
+            config_type,
         ])];
         assert_eq!(types, expected);
         let (first, _) =
             resolver.resolve_explicit("wire", "inspect", types.clone(), actuals.clone())?;
-        actuals[2].value = IrValue::parse_typed("(bits[8]:11, [bits[2]:1, bits[2]:0])")?;
+        let BoundParametricArgument::Value(config) = &mut actuals[2] else {
+            return Err("expected native value binding".into());
+        };
+        config.value = IrValue::parse_typed("(bits[8]:11, [bits[2]:1, bits[2]:0])")?;
         let (second, _) = resolver.resolve_explicit("wire", "inspect", types, actuals)?;
         assert_ne!(first, second);
         let imports = resolver.finish()?;

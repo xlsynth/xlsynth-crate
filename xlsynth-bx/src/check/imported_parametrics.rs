@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Elaborate explicit value arguments at the BX call site and ask the native
+//! Resolve explicit arguments at the BX call site and ask the native
 //! DSLX typechecker to select the concrete imported function.
 
 use super::{BodyChecker, K, MAX_ELABORATION_DEPTH, TypedExpr, has_aggregate_literal};
 use crate::ast::{Expr, ScopeStatement, Type};
-use crate::dslx_import::NativeDataArg;
+use crate::dslx_import::{NativeDataArg, NativeParametricFormal};
 use crate::infer_literal::{
     ImportLiteralOrigins, has_contextual_result, import_array_witness,
     import_bound_literal_witness, import_literal_witness,
 };
-use crate::typed::BoundParametricValue;
+use crate::typed::{BoundParametricArgument, BoundParametricValue};
 use std::collections::BTreeMap;
 
 /// An independently typed operand can be used directly in IR. A literal
@@ -112,49 +112,63 @@ impl BodyChecker<'_, '_> {
 
     /// Evaluate the explicit prefix in caller scope using the native
     /// declarations' types. DSLX binds defaults and infers the suffix.
-    pub(super) fn imported_value_parametrics(
+    pub(super) fn imported_parametrics(
         &mut self,
         module: &str,
         function: &str,
         actuals: &[Expr],
-    ) -> Result<Vec<BoundParametricValue>, String> {
-        let types = self
-            .resolver
-            .explicit_parametric_types(module, function, actuals.len())?;
-        self.structs.update_imports(self.resolver)?;
-        actuals
-            .iter()
-            .zip(types)
-            .enumerate()
-            .map(|(i, (expr, ty))| {
-                self.structs.validate_type(&ty)?;
-                let value = self.parametric_value(expr, &ty).map_err(|e| {
-                    format!("value parametric {} of '{module}::{function}': {e}", i + 1)
-                })?;
-                if self.replaying_body() {
-                    self.charge_expansion(
-                        "DSLX value parametrics",
-                        crate::typed::constant_work(&value),
-                    )?;
+    ) -> Result<Vec<BoundParametricArgument>, String> {
+        let mut arguments = Vec::with_capacity(actuals.len());
+        for (i, expr) in actuals.iter().enumerate() {
+            let formal = self
+                .resolver
+                .explicit_parametric_formal(module, function, i, |j| arguments.get(j))?;
+            let argument = match formal {
+                NativeParametricFormal::Type => {
+                    if !self.is_type_actual(expr) {
+                        return Err(format!(
+                            "parametric {} of '{module}::{function}' expects a type",
+                            i + 1
+                        ));
+                    }
+                    let (ty, _) = self.resolve_type_actual(function, expr)?;
+                    BoundParametricArgument::Type(ty)
                 }
-                Ok(BoundParametricValue { ty, value })
-            })
-            .collect()
+                NativeParametricFormal::Value(ty) => {
+                    self.structs.update_imports(self.resolver)?;
+                    self.structs.validate_type(&ty)?;
+                    let value = self
+                        .parametric_value(expr.parametric_operand(), &ty)
+                        .map_err(|e| {
+                            format!("value parametric {} of '{module}::{function}': {e}", i + 1)
+                        })?;
+                    if self.replaying_body() {
+                        self.charge_expansion(
+                            "DSLX value parametrics",
+                            crate::typed::constant_work(&value),
+                        )?;
+                    }
+                    BoundParametricArgument::Value(BoundParametricValue { ty, value })
+                }
+            };
+            arguments.push(argument);
+        }
+        Ok(arguments)
     }
 
     /// Materialize only the data arguments in IR. The native import ID
-    /// identifies the selected implementation, including its value bindings.
+    /// identifies the selected implementation, including its explicit bindings.
     pub(super) fn apply_explicit_import(
         &mut self,
         module: &str,
         function: &str,
-        values: Vec<BoundParametricValue>,
+        parametrics: Vec<BoundParametricArgument>,
         args: Vec<TypedExpr>,
     ) -> Result<TypedExpr, String> {
         let types = args.iter().map(|arg| arg.ty.clone()).collect();
         let (id, ty) = self
             .resolver
-            .resolve_explicit(module, function, types, values)?;
+            .resolve_explicit(module, function, types, parametrics)?;
         self.structs.update_imports(self.resolver)?;
         self.structs.validate_type(&ty)?;
         Ok(TypedExpr {
@@ -172,7 +186,7 @@ impl BodyChecker<'_, '_> {
         actuals: &[Expr],
         args: &[Expr],
     ) -> Result<TypedExpr, String> {
-        let values = self.imported_value_parametrics(module, function, actuals)?;
+        let parametrics = self.imported_parametrics(module, function, actuals)?;
         let source_args = args.iter().collect::<Vec<_>>();
         // Parametric formals, ranges and compile-time selections can supply
         // a width. Other fixed formals keep an ordinary binding's hardware
@@ -217,9 +231,12 @@ impl BodyChecker<'_, '_> {
                     checker.charge_expansion("DSLX call arguments", work)?;
                 }
                 let operands = if checked.iter().any(Option::is_none) {
-                    let types = checker
-                        .resolver
-                        .contextual_data_types(module, function, &values, &evidence)?;
+                    let types = checker.resolver.contextual_data_types(
+                        module,
+                        function,
+                        &parametrics,
+                        &evidence,
+                    )?;
                     checker.structs.update_imports(checker.resolver)?;
                     args.iter()
                         .zip(checked)
@@ -235,7 +252,7 @@ impl BodyChecker<'_, '_> {
                 } else {
                     checked.into_iter().flatten().collect()
                 };
-                checker.apply_explicit_import(module, function, values, operands)
+                checker.apply_explicit_import(module, function, parametrics, operands)
             })
         })
     }

@@ -93,6 +93,303 @@ pub block sample(x: u8) -> (u8, u32, u32, u32, u32, u16) { observed(x) }
     Ok(())
 }
 
+#[test]
+fn imported_type_arguments_select_the_same_helpers_in_functions_constants_and_maps()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+pub fn width<T:type>() -> u32 { bit_count<T>() }
+pub fn id<T:type = u8>(x:T) -> T { x }
+pub fn configured<T:type, X:T>() -> T { X }
+pub struct Header { data: u8 }
+"#,
+    )?;
+    write_module(
+        dir.path(),
+        "library.bx",
+        r#"use native;
+pub fn identity<T>(x:T) -> T { native::id<T>(x) }"#,
+    )?;
+    let source = r#"
+use native;
+use native::width;
+use library;
+type Word = u13;
+const DEFAULT = native::configured<Word, 7>();
+type Header = native::Header;
+const HEADERS = map([Header { data: u8:3 }, Header { data: u8:5 }], native::id<Header>);
+const_assert!(HEADERS[u32:1].data == u8:5);
+fn sample(x: u8) -> (u32, u32, u13, u8[2], u13) {
+    type Lane = u8;
+    let n = 1;
+    let before = (!n) as u32;
+    let _ = native::id<Word>(n);
+    (width<Lane>(), before, library::identity<Word>(DEFAULT), map([x, x], native::id<Lane>), native::id<Word>(1))
+}
+#[allow(combinational_block)] block circuit(x:u8) -> (u32, u32, u13, u8[2], u13) { sample(x) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    let package = compile_with_options(
+        source,
+        empty_package("test"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    assert_eq!(
+        run_block(&package, 9)?,
+        IrValue::parse_typed(
+            "(bits[32]:8, bits[32]:8190, bits[13]:7, [bits[8]:9, bits[8]:9], bits[13]:1)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn omitted_native_parametric_defaults_constrain_earlier_literal_uses() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+const WIDTH = u32:8;
+pub fn fixed<T:type, N:u32={WIDTH}>(x:uN[N]) -> u32 { x as u32 }
+pub fn dependent<T:type, U:type=T>(x:U) -> U { x }
+pub fn chain<T:type, U:type=T, N:u32={bit_count<U>()}, M:u32={N+u32:1}>
+    (x:uN[M]) -> uN[M] { x }
+"#,
+    )?;
+    let source = r#"
+use native;
+const WIDTH = u32:16;
+fn observed(x: u8) -> (u32, u32, u32, u32, u32) {
+    let fixed = 1;
+    let a = (!fixed) as u32;
+    let _ = native::fixed<u16>(fixed);
+    let dependent = 1;
+    let b = (!dependent) as u32;
+    let _ = native::dependent<u8>(dependent);
+    let over = 1;
+    let c = (!over) as u32;
+    let _ = native::fixed<u16, u32:5>(over);
+    let chain = 1;
+    let d = (!chain) as u32;
+    let _ = native::chain<u12>(chain);
+    let midway = 1;
+    let e = (!midway) as u32;
+    let _ = native::chain<u12, u7>(midway);
+    (a, b, c, d, e)
+}
+#[allow(combinational_block)]
+block circuit(x:u8) -> (u32, u32, u32, u32, u32) { observed(x) }
+"#;
+    let expected = IrValue::parse_typed(
+        "(bits[32]:254, bits[32]:254, bits[32]:30, bits[32]:8190, bits[32]:254)",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    assert_eq!(run_block(&package, 0)?, expected);
+    Ok(())
+}
+
+#[test]
+fn imported_type_prefix_constrains_operands_with_an_aliased_enum_argument()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+pub enum Mode: u2 { OFF = 0, ON = 1 }
+pub fn id<T:type, M:Mode>(x:T) -> T { x }
+pub fn first<M:Mode, T:type>(xs:T[1]) -> T { xs[u32:0] }
+"#,
+    )?;
+    let source = r#"use native;
+fn sample(x: u8) -> (u32, u32, u32, u8, u8, u8[2]) {
+    const MODE = native::Mode::ON;
+    let direct = 1;
+    let aliased = 1;
+    let mapped = 1;
+    let before = ((!direct) as u32, (!aliased) as u32, (!mapped) as u32);
+    let a = native::id<u8, native::Mode::ON>(direct);
+    let b = native::id<u8, MODE>(aliased);
+    let c = map([[mapped], [mapped]], native::first<MODE, u8>);
+    (before.0, before.1, before.2, a ^ x, b ^ x, c)
+}
+#[allow(combinational_block)]
+block circuit(x: u8) -> (u32, u32, u32, u8, u8, u8[2]) { sample(x) }
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &search_paths(&[dir.path()]),
+    )?;
+    assert_eq!(
+        run_block(&package, 8)?,
+        IrValue::parse_typed(
+            "(bits[32]:254, bits[32]:254, bits[32]:254, bits[8]:9, bits[8]:9, [bits[8]:1, bits[8]:1])"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_function_nominal_signature_constrains_earlier_field_uses() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "packet.x",
+        r#"
+pub struct Header<N:u32> { data:uN[N] }
+pub enum Mode:u2 { OFF = 0, ON = 1 }
+"#,
+    )?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+import packet;
+pub fn read<T:type>(p: packet::Header<13>, m:packet::Mode) -> u32 { (p.data as u32) + (m as u32) }
+pub fn make<T:type>() -> packet::Header<5> { zero!<packet::Header<5>>() }
+"#,
+    )?;
+    let source = r#"
+use native;
+fn zeros<T>() -> T { zero!<T>() }
+fn observe(x:u8) -> u32 {
+    let p = zeros();
+    let before = (!p.data) as u32;
+    let m = zeros();
+    let observed = native::read<u8>(p, m);
+    let q = zeros();
+    let other = (!q.data) as u32;
+    let _ = if x == u8:0 { q } else { native::make<u8>() };
+    before + other + observed + (x as u32)
+}
+#[allow(combinational_block)] block circuit(x:u8) -> u32 { observe(x) }
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &search_paths(&[dir.path()]),
+    )?;
+    assert_eq!(run_block(&package, 1)?, IrValue::make_ubits(32, 8223)?);
+    Ok(())
+}
+
+#[test]
+fn native_annotation_field_labels_and_locals_do_not_capture_inferred_formals()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"#![feature(generics)]
+struct Count { N: u32 }
+pub struct Packet { data: u13 }
+pub fn label<T:type, N:u32>(p:T[Count { N:u32:1 }.N], w:uN[N]) -> u32 {
+    (p[u32:0].data as u32) + (w as u32)
+}
+pub fn from_data<T:type>(lanes:u8[13], pair:(T,uN[array_size(lanes)])) -> u32 { pair.1 as u32 }
+pub fn local<T:type, N:u32>(p:Packet[if true { let N=u32:1; N } else { u32:1 }], w:uN[N]) -> u32 {
+    (p[u32:0].data as u32) + (w as u32)
+}
+"#,
+    )?;
+    let source = r#"
+use wire;
+fn zeros<T>() -> T { zero!<T>() }
+fn observe(w:u8) -> u32 {
+    let a = zeros();
+    let b = zeros();
+    let before = ((!a[u32:0].data) as u32) + ((!b[u32:0].data) as u32);
+    let n = 1;
+    let mask = (!n) as u32;
+    let _ = wire::from_data<wire::Packet>(u8[13]:[w, ...], (b[u32:0], n));
+    mask + before + wire::label<wire::Packet>(a,w) + wire::local<u8>(b,w)
+}
+#[allow(combinational_block)] block circuit(w:u8) -> u32 { observe(w) }
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &search_paths(&[dir.path()]),
+    )?;
+    assert_eq!(run_block(&package, 3)?, IrValue::make_ubits(32, 24578)?);
+    Ok(())
+}
+
+#[test]
+fn imported_type_call_uses_concrete_siblings_to_constrain_earlier_integer_uses()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        r#"#![feature(generics)]
+pub enum Mode:u2 { OFF=0, ON=1 }
+pub fn same<T:type,N:u32>(a:uN[N], b:uN[N])->uN[N] { a+b }
+pub fn separate<T:type,E:Mode,N:u32,M:u32>(a:uN[N], b:uN[N], c:uN[M])->uN[N] { a+b }
+pub fn next<T:type,N:u32,M:u32={N+u32:1}>(a:uN[N], b:uN[M])->uN[M] { b }
+pub fn partial<T:type,N:u32,M:u32,K:u32>(a:uN[N], b:uN[N], c:uN[M], d:uN[K], sum:uN[M+K])->uN[N] { a+b }
+pub fn pair<T:type,N:u32,M:u32,K:u32>(a:uN[N], b:uN[N], c:uN[M], d:uN[K], sum:uN[M+K])->(uN[N],uN[M]) { (a+b,c) }
+pub fn shared<T:type,N:u32,M:u32,K:u32>(a:(T,uN[N]), b:uN[N], c:uN[M], d:uN[K], sum:(T,uN[M+K]))->uN[N] { a.1+b }
+pub fn overlap<T:type,N:u32,M:u32,K:u32>(a:uN[N], b:uN[N], c:uN[M], d:uN[K], sum:uN[N+M+K])->uN[N] { a+b }
+pub fn structured<T:type,N:u32,L:u32,M:u32,K:u32>(a:(uN[N],uN[L]), b:uN[N], c:uN[M], d:uN[K], sum:uN[N+M+K])->uN[N] { a.0+b }
+"#,
+    )?;
+    let source = r#"
+use native;
+const MODE=native::Mode::ON;
+fn observe()->(u32,u32,u32,u32) {
+    let a=1; let first=(!a) as u32; let _=native::same<u16>(a, u8:4);
+    let b=1; let second=(!b) as u32; let _=native::next<u16>(u7:3, b);
+    let c=1; let later=3; let third=(!c) as u32;
+    let _=native::next<u16>(later, c);
+    let _:u5=later;
+    let d=1; let unrelated=1; let fourth=(!d) as u32;
+    let _=native::separate<u16,MODE>(u8:4,d,unrelated);
+    (first, second, third, fourth)
+}
+const_assert!(observe() == (u32:254,u32:254,u32:62,u32:254));
+"#;
+    let options = search_paths(&[dir.path()]);
+    check_source_with_options(source, &options)?;
+    for call in [
+        "native::partial<u16>(u8:1, x, y, z, u2:3)",
+        "native::pair<u16>(u8:1, x, y, z, u2:3)",
+        "native::shared<u16>((u16:1,u8:1), x, y, z, (u16:0,u2:3))",
+        "native::overlap<u16>(u8:1, x, y, z, u10:3)",
+        "native::structured<u16>((u8:1,u3:1), x, y, z, u10:3)",
+    ] {
+        let source = format!(
+            r#"use native;
+fn sample() -> u32 {{
+    let x=1; let y=1; let z=1;
+    let before=(!x) as u32;
+    let _={call};
+    before
+}}
+const_assert!(sample() == u32:254);"#
+        );
+        check_source_with_options(&source, &options).map_err(|e| format!("{call}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Compare rejection at the public BX compiler and native DSLX typechecker.
 fn assert_import_rejected(module: &str, body: &str, result: &str, options: &ImportOptions) {
     let bx = format!(

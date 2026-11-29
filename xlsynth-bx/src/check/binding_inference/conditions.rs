@@ -103,7 +103,7 @@ impl Declarations<'_> {
     }
 }
 
-impl BindingInference<'_, '_> {
+impl<'m> BindingInference<'_, 'm> {
     pub(super) fn shadows_module(&self, name: &str) -> bool {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         self.names.contains_key(head)
@@ -162,15 +162,21 @@ impl BindingInference<'_, '_> {
         self.scalar_checker(expressions, false, check)
     }
 
-    /// Reflect a native export whose name and constexpr arguments have already
-    /// resolved.
-    pub(super) fn probe_imported_type(&mut self, lookup: &ImportedTypeLookup) -> Option<Type> {
-        let probe = TypeProbe::get_or_insert(
+    /// Keep speculative native type checks independent of the resolver that
+    /// will register the selected program's imports.
+    pub(super) fn private_type_probe(&mut self) -> Option<&mut TypeProbe<'m>> {
+        TypeProbe::get_or_insert(
             &mut self.type_probe,
             self.functions.as_deref(),
             self.resolver,
             self.structs,
-        )?;
+        )
+    }
+
+    /// Reflect a native export whose name and constexpr arguments have already
+    /// resolved.
+    pub(super) fn probe_imported_type(&mut self, lookup: &ImportedTypeLookup) -> Option<Type> {
+        let probe = self.private_type_probe()?;
         let result = lookup
             .resolve_in(&mut probe.resolver, &mut probe.structs)
             .and_then(|ty| {

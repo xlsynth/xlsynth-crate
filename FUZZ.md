@@ -327,6 +327,8 @@ Additional families compare explicit function type arguments with native DSLX fu
 
 Generated structural type arguments can also name a public DSLX alias imported by both programs.
 
+BX and native DSLX callers also import the same generic functions from a `.x` module. Direct calls and named maps bind a phantom type, infer an element type and array length, and override trailing value and type defaults. The target varies caller-local aliases, scalar, tuple, array and imported record types. An explicit element type supplies context for unsized data literals in direct calls and determines the type of a subsequent value argument in a second helper. The program returns that bound value alongside the runtime data. Two phantom types with different bit counts share a runtime signature, exposing accidental specialization reuse. Invalid prefixes exercise kind, type, length, constantness, name resolution and arity checks.
+
 Defaulted calls compare the inferred widths and values of literals, tuples, arrays, factories, and named maps. A type default can depend on an earlier width and element type. Conflicting data or result types must be rejected when the argument is omitted. In multi-module cases the default names a private library alias and the explicit override names a different type with the same spelling in the caller.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_type_parametrics --sanitizer none`.

@@ -18,11 +18,14 @@ use std::rc::Rc;
 use xlsynth::dslx::{self, ImportData, MatchableModuleMember};
 
 use crate::ast::{Param, StructDef, Type, UsePath};
-use crate::check::MAX_ELABORATION_DEPTH;
+use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::dslx_import::TypeWitness;
 use crate::parser::outline::ToBitsDerive;
 use crate::parser::parse_value_type;
 use crate::typed::{BoundParametricValue, CheckedEnum};
+pub(crate) use binding_types::{
+    FunctionAnnotation, FunctionAnnotationCache, FunctionAnnotationPlan,
+};
 pub(crate) use effect_source::{EffectFunctionSource, EffectSources, is_token_builtin};
 pub(crate) use outline_graph::DslxSourceLoader;
 use outline_graph::{DeclId, ImportFeatures, NativeSourceFiles, OutlineGraph, ResolvedShape};
@@ -648,12 +651,39 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         ))
     }
 
+    /// Public declaration spelling for a reflected struct or enum, including
+    /// every concrete parametric binding selected by DSLX.
+    pub(crate) fn nominal_spelling<'a>(
+        &'a self,
+        ty: &'a Type,
+    ) -> Result<(&'a str, &'a str), String> {
+        let name = match ty {
+            Type::Named(name) => self.public_spelling(name)?,
+            Type::Enum { name, .. }
+                if self
+                    .enum_definitions()
+                    .iter()
+                    .any(|def| def.name == *name && def.public) =>
+            {
+                name
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported nominal type '{ty}' in imported function signature"
+                ));
+            }
+        };
+        name.split_once("::")
+            .ok_or_else(|| format!("missing DSLX module for nominal type '{name}'"))
+    }
+
     pub(crate) fn resolve_exported_type(
         &mut self,
         subject: &str,
-        member: &str,
+        spelling: &str,
         data: &mut ImportData,
     ) -> Result<Type, String> {
+        let member = spelling.split_once('<').map_or(spelling, |(base, _)| base);
         if member.starts_with("BXConstexprType")
             && self
                 .graph
@@ -670,7 +700,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 "BX supports numeric enums and '{subject}::{member}' is a DSLX sum enum"
             ));
         }
-        self.reflect_spelling(subject, member, member, data)
+        self.reflect_spelling(subject, member, spelling, data)
     }
 
     #[cfg(test)]
@@ -777,7 +807,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             ty
         };
         let written = self.graph.named(subject, member);
-        let reflected = self.reflect_at(&ty, data, &witness, written.as_ref(), false, 0)?;
+        let reflected = self.reflect_at(&ty, data, Some(&witness), written.as_ref(), false, 0)?;
         if let Type::Named(canonical) = &reflected {
             let index = self.named_layouts[canonical];
             self.named_layouts.insert(path, index);
@@ -808,7 +838,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         witness: &TypeWitness,
     ) -> Result<Type, String> {
         let written = self.graph.return_type(subject, function);
-        self.reflect_at(ty, data, witness, written.as_ref(), false, 0)
+        self.reflect_at(ty, data, Some(witness), written.as_ref(), false, 0)
     }
 
     /// Walk the checked value type together with its written nominal leaves.
@@ -816,7 +846,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         &mut self,
         ty: &dslx::Type,
         data: &mut ImportData,
-        witness: &TypeWitness,
+        witness: Option<&TypeWitness>,
         written: Option<&ResolvedShape>,
         constant: bool,
         depth: usize,
@@ -876,7 +906,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 self.reflect_at(
                     &ty.get_array_element_type(),
                     data,
-                    &witness.project(index),
+                    witness.map(|w| w.project(index)).as_ref(),
                     element,
                     constant,
                     depth + 1,
@@ -890,19 +920,22 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         match parse_value_type(&text) {
             Ok(ty) => Ok(ty),
             Err(_) if text.starts_with('(') => {
-                let index = self.probe_index;
-                self.probe_index += 1;
-                let items = witness.tuple_members(ty, index, data, self)?;
+                let items = ty.tuple_members().ok_or("expected native tuple")?;
+                if items.len() >= MAX_TYPE_SIZE {
+                    return Err(format!(
+                        "DSLX tuple exceeds maximum concrete type size {MAX_TYPE_SIZE}"
+                    ));
+                }
                 let mut members = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
+                for (index, item) in items.enumerate() {
                     let field = match written {
                         Some(ResolvedShape::Tuple(fields)) => fields.get(index),
                         _ => None,
                     };
                     members.push(self.reflect_at(
-                        item,
+                        &item,
                         data,
-                        &witness.project(&format!(".{index}")),
+                        witness.map(|w| w.project(&format!(".{index}"))).as_ref(),
                         field,
                         constant,
                         depth + 1,
@@ -950,7 +983,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         &mut self,
         ty: &dslx::Type,
         data: &mut ImportData,
-        witness: &TypeWitness,
+        witness: Option<&TypeWitness>,
         written: Option<&DeclId>,
         constant: bool,
         depth: usize,
@@ -1027,7 +1060,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 .reflect_at(
                     &ty.get_struct_member_type(index),
                     data,
-                    &witness.project(&format!(".{name}")),
+                    witness.map(|w| w.project(&format!(".{name}"))).as_ref(),
                     Some(&shape),
                     constant,
                     depth + 1,
@@ -1078,7 +1111,9 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         // Use the defining module's frozen outline for this exact declaration,
         // including private structs returned through aliases or projections.
         let derive = subject.and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
-        if derive == Some(ToBitsDerive::CheckNative) {
+        if derive == Some(ToBitsDerive::CheckNative)
+            && let Some(witness) = witness
+        {
             self.pending_to_bits.insert(name.clone(), witness.clone());
         }
         self.definitions.push(StructDef {
@@ -1134,6 +1169,45 @@ pub(crate) fn probe_function(checked: &dslx::TypecheckedModule) -> Result<dslx::
             _ => None,
         })
         .ok_or_else(|| "missing DSLX type witness".to_owned())
+}
+
+/// Find the named callee and its concrete type information for an invocation
+/// in a single-function probe module.
+pub(crate) fn probe_callee(
+    checked: &dslx::TypecheckedModule,
+    function: &str,
+) -> Result<(dslx::Function, dslx::TypeInfo), String> {
+    let root = checked.get_type_info();
+    let probe = probe_function(checked)?;
+    let graph = root
+        .build_function_call_graph(&checked.get_module())
+        .map_err(|e| e.to_string())?;
+    let callee = (0..graph.callee_count(&probe))
+        .filter_map(|i| graph.get_callee(&probe, i))
+        .find(|f| f.get_identifier() == function)
+        .ok_or("missing native invocation target")?;
+    let info = if callee.is_parametric() {
+        let sites = root
+            .get_all_invocation_callee_data(&callee)
+            .ok_or("missing native call sites")?;
+        (0..sites.len())
+            .rev()
+            .filter_map(|i| sites.get(i))
+            .find_map(|site| {
+                let caller = root
+                    .get_root_invocation_data(&site.invocation()?)?
+                    .caller()?;
+                (caller == probe)
+                    .then(|| site.derived_type_info())
+                    .flatten()
+            })
+            .ok_or("missing type information for specialized native call")?
+    } else {
+        checked
+            .get_type_info_for_module(&callee.get_body().get_owner_module())
+            .ok_or("missing type information for native function")?
+    };
+    Ok((callee, info))
 }
 
 #[cfg(test)]

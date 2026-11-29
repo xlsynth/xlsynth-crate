@@ -101,6 +101,15 @@ pub(crate) struct ImportFeatures {
 }
 
 impl SourceModule {
+    /// Data parameters and the original byte offset for inserting type
+    /// witnesses.
+    pub(super) fn function_signature(
+        &self,
+        name: &str,
+    ) -> Option<&crate::parser::outline::WrittenFunctionSignature> {
+        self.type_declarations.function_signatures.get(name)
+    }
+
     /// Resolve the qualifier or imported member in an ordinary function call.
     pub(super) fn call_subject(&self, qualifier: Option<&str>, name: &str) -> Option<&str> {
         match (qualifier, self.bindings.get(qualifier.unwrap_or(name))) {
@@ -420,10 +429,19 @@ impl OutlineGraph {
                     source_path.display()
                 )
             })?;
-            for template in type_declarations.struct_parametrics.values_mut() {
-                let end = template.declaration_end;
-                if let Some((&decoded_end, &original_end)) = expansions.range(..=end).next_back() {
-                    template.declaration_end = original_end + (end - decoded_end);
+            for end in type_declarations
+                .struct_parametrics
+                .values_mut()
+                .map(|template| &mut template.declaration_end)
+                .chain(
+                    type_declarations
+                        .function_signatures
+                        .values_mut()
+                        .map(|sig| &mut sig.declaration_end),
+                )
+            {
+                if let Some((&decoded_end, &original_end)) = expansions.range(..=*end).next_back() {
+                    *end = original_end + (*end - decoded_end);
                 }
             }
             // This private snapshot uses enum members for lookup. DSLX

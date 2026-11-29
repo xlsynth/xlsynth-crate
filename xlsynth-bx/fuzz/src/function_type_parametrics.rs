@@ -4,7 +4,9 @@
 //! DSLX.
 
 use crate::eval::expr_eval::bx_source;
-use crate::function_oracle::{DslxExecution, FunctionProgram, compare_bx_program};
+use crate::function_oracle::{
+    DslxExecution, FunctionProgram, compare_bx_program, compare_imported_program,
+};
 use crate::input_seed;
 use crate::struct_type_parameters::Payload;
 use std::fs;
@@ -15,17 +17,142 @@ fn zip_with<A,B,R,F:fn(A,B)->R,N:u32>(xs:A[N], ys:B[N])->R[N] {
 }
 "#;
 
-/// Keep short zip and explicit-call samples and select defaulted calls with
-/// an additional byte.
+/// Keep short zip and explicit-call samples and select defaults or native
+/// imports with an additional byte.
 pub fn check_function_type_parametrics(data: &[u8]) -> Result<(), String> {
-    if data.get(7).is_some_and(|v| v & 1 != 0) {
-        return check_type_defaults(data);
+    match data.get(7).copied().unwrap_or(0) & 3 {
+        1 | 3 => check_type_defaults(data),
+        2 => check_imported_type_arguments(data),
+        _ => match data.get(6).copied().unwrap_or(0) % 4 {
+            0 => check_zip(data, 0),
+            family @ (1 | 2) => check_explicit_arguments(data, family),
+            _ => check_zip(data, 1 + usize::from(data[0] % 3)),
+        },
     }
-    match data.get(6).copied().unwrap_or(0) % 4 {
-        0 => check_zip(data, 0),
-        family @ (1 | 2) => check_explicit_arguments(data, family),
-        _ => check_zip(data, 1 + usize::from(data[0] % 3)),
-    }
+}
+
+/// Apply the same imported DSLX function at distinct phantom types and
+/// compare inferred, defaulted and explicitly bound suffixes.
+fn check_imported_type_arguments(data: &[u8]) -> Result<(), String> {
+    let flags = data[0];
+    let mapped = flags & 1 != 0;
+    let tag_width = 1 + usize::from(data[1]);
+    let bits = format!("sN[{tag_width}]");
+    let tag = match (flags >> 1) & 3 {
+        0 => bits,
+        1 => format!("({bits},bool)"),
+        2 => format!("{bits}[2]"),
+        _ => "shapes::Mark".into(),
+    };
+    let width = 1 + usize::from(data[2]);
+    let bits = format!("{}N[{width}]", if flags & 32 == 0 { 'u' } else { 's' });
+    let ones = format!("!{bits}:0");
+    let (element, literal, bound_value) = match (flags >> 3) & 3 {
+        1 => (
+            format!("({bits},bool)"),
+            "(0,true)",
+            format!("({ones},true)"),
+        ),
+        2 => (format!("{bits}[2]"), "[0,0]", format!("[{bits}:0,{ones}]")),
+        _ => (bits, "0", ones),
+    };
+    let length = 1 + data[4] % 4;
+    let count = 1 + data[3] % 4;
+    let bias = u32::from(data[3]) + 7;
+    let library = format!(
+        r#"#![feature(generics)]
+pub struct Mark {{ payload:uN[{tag_width}] }}
+pub fn observe<P:type,N:u32,T:type,M:u32={{N+u32:1}},U:type=P>(xs:T[N])->(T,u32,u32,u32) {{
+    (xs[N-u32:1],bit_count<P>(),M,bit_count<U>())
+}}
+pub fn bound<P:type,V:P>(x:u32)->(u32,P) {{ (x,V) }}
+"#
+    );
+    let mutation = data[5] % 14;
+    let explicit = if flags & 64 == 0 { "Tag" } else { &tag };
+    let middle = match mutation {
+        0 | 12 | 13 => explicit.to_owned(),
+        1 => format!("{explicit},LENGTH"),
+        2 => format!("{explicit},LENGTH,Element"),
+        3 => format!("{explicit},LENGTH,Element,{bias}"),
+        4 => format!("{explicit},LENGTH,Element,{bias},Element"),
+        5 => format!("{explicit},LENGTH,uN[{}]", width + 1),
+        6 => format!("{explicit},{}", length + 1),
+        7 => format!("{explicit},Element"),
+        8 => "u32:1,LENGTH".to_owned(),
+        9 => format!("{explicit},LENGTH,Element,runtime"),
+        10 => format!("{explicit},LENGTH,Element,{bias},Missing"),
+        _ => format!("{explicit},LENGTH,Element,{bias},Tag,1"),
+    };
+    // Every tag has fewer bits than Other, so merging their otherwise
+    // identical specializations changes an observable result.
+    let other_width = 2 * tag_width + 2;
+    let call = |name: &str, bindings: &str, operand: &str| {
+        if mapped {
+            format!("map({operand},{name}<{bindings}>)")
+        } else {
+            format!("{name}<{bindings}>({operand})")
+        }
+    };
+    let last_operand = if !mapped && flags & 128 != 0 {
+        format!("[{}]", vec![literal; usize::from(length)].join(","))
+    } else {
+        "xs".to_owned()
+    };
+    let body = |name: &str| {
+        let (extra, binding) = match mutation {
+            12 => ("const WRONG=(V,V,V);", "WRONG"),
+            13 => ("", "runtime"),
+            _ => ("", "V"),
+        };
+        let value_operand = if mapped {
+            "[runtime,!runtime]"
+        } else {
+            "runtime"
+        };
+        format!(
+            "type Tag={tag}; type Other=uN[{other_width}]; type Element={element};
+             const LENGTH=u32:{length}; const V:Element={bound_value};
+             {extra} ({},{},{},{})",
+            call("shapes::observe", "Other", "xs"),
+            call(name, &middle, "xs"),
+            call("shapes::observe", "Other,LENGTH,Element", &last_operand),
+            call(
+                "shapes::bound",
+                &format!("Element,{binding}"),
+                value_operand
+            )
+        )
+    };
+    let lanes = if mapped {
+        format!("[{count}]")
+    } else {
+        String::new()
+    };
+    let params = format!("xs:{element}[{length}]{lanes},runtime:u32");
+    let item = format!("({element},u32,u32,u32){lanes}");
+    let bound_result = format!("(u32,{element}){}", if mapped { "[2]" } else { "" });
+    let result = format!("({item},{item},{item},{bound_result})");
+    let bx = format!(
+        "use shapes; use shapes::observe; fn run({params})->{result} {{ {} }}\n{}",
+        body("observe"),
+        bx_source(&params, &result, "run(xs,runtime)")
+    );
+    compare_imported_program(
+        "shapes",
+        &library,
+        &bx,
+        FunctionProgram {
+            functions: "#![feature(generics)]\nimport shapes;".into(),
+            params,
+            result,
+            body: body("shapes::observe"),
+            valid: Some(mutation < 5),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        input_seed(data),
+    )
 }
 
 /// Compare declaration-scoped type defaults with positional overrides in the
@@ -434,6 +561,26 @@ fn check_explicit_arguments(data: &[u8], family: u8) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_function_type_parametrics;
+
+    #[test]
+    fn compare_imported_function_type_arguments() -> Result<(), String> {
+        for (flags, width_byte) in [
+            (32, 0),
+            (3, 15),
+            (6, 31),
+            (52, 127),
+            (71, 7),
+            (109, 95),
+            (128, 200),
+            (140, 15),
+            (146, 63),
+        ] {
+            for mutation in 0..14 {
+                check_function_type_parametrics(&[flags, 71, width_byte, 92, 2, mutation, 0, 2])?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compare_function_type_defaults_and_overrides() -> Result<(), String> {

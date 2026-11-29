@@ -34,7 +34,9 @@ pub(super) struct DefaultInputs {
 }
 
 /// Visit possible lexical references, omitting qualified members and fields.
-fn unqualified_tokens<'s>(tokens: &[Token<'s>]) -> impl Iterator<Item = (&'s str, &'s str)> {
+pub(super) fn unqualified_tokens<'s>(
+    tokens: &[Token<'s>],
+) -> impl Iterator<Item = (&'s str, &'s str)> {
     let mut member_follows = false;
     tokens.windows(2).filter_map(move |pair| {
         let name = pair[0].text;
@@ -42,6 +44,14 @@ fn unqualified_tokens<'s>(tokens: &[Token<'s>]) -> impl Iterator<Item = (&'s str
         member_follows = matches!(name, "::" | ".");
         unqualified.then_some((name, pair[1].text))
     })
+}
+
+/// DSLX constructs that may introduce a lexical binding inside an expression.
+pub(super) fn can_bind_local(token: &str) -> bool {
+    matches!(
+        token,
+        "let" | "const" | "type" | "for" | "unroll_for!" | "match" | "|"
+    )
 }
 
 impl<K, V> FormalResults<K, V> {
@@ -69,14 +79,10 @@ impl<K, V> FormalResults<K, V> {
         // Local declarations, loops and patterns can bind a name. An
         // explicit field label can share a formal's spelling. Braced
         // parametric actuals with ordinary arithmetic need no native probe.
-        let needs_capture = names.iter().any(|name| {
-            matches!(
-                *name,
-                "let" | "const" | "type" | "for" | "unroll_for!" | "match" | "|"
-            )
-        }) || preceding
-            .iter()
-            .any(|formal| labels.contains(formal.name.as_str()));
+        let needs_capture = names.iter().any(|name| can_bind_local(name))
+            || preceding
+                .iter()
+                .any(|formal| labels.contains(formal.name.as_str()));
         if needs_capture && !indices.is_empty() {
             indices = capture(&indices)?;
         }
@@ -168,42 +174,40 @@ fn binding_witness(
 }
 
 impl ImportedStructs {
-    /// Use native lambda capture to distinguish free formals from local names
-    /// and field labels. A tagged control binding identifies the outer lambda
-    /// even when the expression contains nested lambdas.
-    fn captured_formals(
+    /// Ask the native lambda rewriter which lexical bindings a type or value
+    /// references. The tagged control identifies the containing closure even
+    /// when the written operand creates its own lambdas.
+    pub(super) fn captured_formals<'a>(
         &self,
         owner: &SourceModule,
-        template: &WrittenStructTemplate,
-        candidates: &[usize],
-        expression: &str,
-    ) -> Result<Vec<usize>, String> {
-        let mut names = witness_names(&owner.source, "BXStructCapture");
-        let [witness, control, control_type] = std::array::from_fn(|_| {
+        declaration_end: usize,
+        formals: impl Iterator<Item = (&'a str, &'a str)>,
+        syntax: &str,
+        is_type: bool,
+    ) -> Result<Option<BTreeSet<String>>, String> {
+        let mut names = witness_names(&owner.source, "BXFormalCapture");
+        let [witness, control, control_type, local_type] = std::array::from_fn(|_| {
             names
                 .next()
                 .expect("finite source reserves finitely many names")
         });
-        let mut declarations = format!("\ntype {control_type} = u32;\n");
         let mut bindings = vec![format!("{control}: {control_type}")];
-        let tags: Vec<_> = candidates.iter().copied().zip(names).collect();
-        for (index, tag) in &tags {
-            declarations.push_str(&format!("type {tag} = u32;\n"));
-            bindings.push(format!("{}: {tag}", template.formals[*index].name));
-        }
-        // Only lexical identity matters: the witness is never instantiated.
-        // libxls copies each captured parent's type annotation onto the
-        // closure struct, so tags identify bindings across native rewrites.
+        bindings.extend(formals.map(|(name, ty)| format!("{name}: {ty}")));
         let bindings = bindings.join(", ");
-        declarations.push_str(&format!(
-            "fn {witness}<{bindings}>() {{ let _ = map([u32:0], |_: u32| {{ let _ = {control}; let _ = {expression}; }}); }}\n"
-        ));
-        let bytes = template.insert_witness(owner, &declarations);
-        let (mut registry, mut isolated) = self.annotation_snapshot(&owner.subject, bytes)?;
+        let use_site = if is_type {
+            format!("type {local_type} = {syntax};")
+        } else {
+            format!("let _ = {syntax};")
+        };
+        let declarations = format!(
+            "\ntype {control_type} = u32;\nfn {witness}<{bindings}>() {{ let _ = map([u32:0], |_: u32| {{ let _ = {control}; {use_site} }}); }}\n"
+        );
+        let (before, after) = owner.source.split_at(declaration_end);
+        let (mut registry, mut isolated) = self.annotation_snapshot(
+            &owner.subject,
+            [before, declarations.as_bytes(), after].concat(),
+        )?;
         if let Ok((module, _)) = registry.native_owner(&owner.subject, &mut isolated) {
-            // Native closure rewriting inserts structs just before their
-            // containing function. Start there even if later declarations
-            // include unrelated closures and aliases.
             let members = (0..module.get_member_count()).rev()
                 .filter_map(|i| module.get_member(i).to_matchable())
                 .skip_while(|member| {
@@ -212,35 +216,71 @@ impl ImportedStructs {
             for member in members {
                 match member {
                     dslx::MatchableModuleMember::StructDef(closure) => {
-                        let captured: BTreeSet<_> = closure
-                            .parametric_bindings()
-                            .into_iter()
-                            .filter_map(|binding| {
-                                binding
-                                    .get_type_annotation()?
-                                    .to_type_ref_type_annotation()?
-                                    .get_type_ref()
-                                    .get_type_definition()
-                                    .to_type_alias()
-                                    .map(|alias| alias.get_identifier())
-                            })
-                            .collect();
-                        if captured.contains(&control_type) {
-                            return Ok(tags
-                                .iter()
-                                .filter_map(|(i, tag)| captured.contains(tag).then_some(*i))
-                                .collect());
+                        let captured = closure.parametric_bindings();
+                        let control_name = captured.iter().find_map(|binding| {
+                            let alias = binding
+                                .get_type_annotation()?
+                                .to_type_ref_type_annotation()?
+                                .get_type_ref()
+                                .get_type_definition()
+                                .to_type_alias()?;
+                            (alias.get_identifier() == control_type)
+                                .then(|| binding.get_identifier())
+                        });
+                        if let Some(suffix) = control_name
+                            .as_deref()
+                            .and_then(|n| n.strip_prefix(&control))
+                        {
+                            // DSLX appends the same lexical suffix to each
+                            // captured parent formal, including type formals.
+                            return Ok(Some(
+                                captured
+                                    .iter()
+                                    .filter_map(|binding| {
+                                        binding
+                                            .get_identifier()
+                                            .strip_suffix(suffix)
+                                            .map(str::to_owned)
+                                    })
+                                    .collect(),
+                            ));
                         }
                     }
                     dslx::MatchableModuleMember::TypeAlias(_) => break,
-                    _ => { /* The witness and generated impls contain no capture declarations. */ }
+                    _ => { /* The function and generated impls carry no capture declarations. */ }
                 }
             }
         }
-        // If the native frontend cannot reflect this optional witness, retain
-        // every candidate. The concrete type/default probe checks the original
-        // expression once these bindings are supplied.
-        Ok(candidates.to_vec())
+        // Keep all candidates when the native rewriter cannot reflect the
+        // optional capture probe. The concrete witness still checks the
+        // operand.
+        Ok(None)
+    }
+
+    /// Select the struct value bindings captured by the written type or
+    /// default.
+    fn captured_struct_formals(
+        &self,
+        owner: &SourceModule,
+        template: &WrittenStructTemplate,
+        candidates: &[usize],
+        syntax: &str,
+        is_type: bool,
+    ) -> Result<Vec<usize>, String> {
+        let formals = candidates
+            .iter()
+            .map(|&i| (template.formals[i].name.as_str(), "u32"));
+        let captured =
+            self.captured_formals(owner, template.declaration_end, formals, syntax, is_type)?;
+        Ok(candidates
+            .iter()
+            .copied()
+            .filter(|&i| {
+                captured
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&template.formals[i].name))
+            })
+            .collect())
     }
 
     /// Resolve the next formal in its declaring scope with previously bound
@@ -309,7 +349,7 @@ impl ImportedStructs {
             cache
         } else {
             let cache = StructFormalTypes::new(syntax, &formals[..index], |indices| {
-                self.captured_formals(owner, template, indices, &format!("zero!<{syntax}>()"))
+                self.captured_struct_formals(owner, template, indices, syntax, true)
             })?;
             self.struct_formal_types.entry(key.clone()).or_insert(cache)
         };
@@ -385,7 +425,7 @@ fn probe() {{ capture({}) }}"#,
             let cache = StructDefaultValues::new(
                 default,
                 &template.formals[..previous.len()],
-                |indices| self.captured_formals(owner, template, indices, default),
+                |indices| self.captured_struct_formals(owner, template, indices, default, false),
             )?;
             self.struct_default_values
                 .entry(key.clone())

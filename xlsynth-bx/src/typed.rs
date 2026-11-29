@@ -209,6 +209,37 @@ pub struct BoundParametricValue {
     pub value: IrValue,
 }
 
+/// A concrete type or constexpr value supplied to a native function's
+/// positional parametric binding.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum BoundParametricArgument {
+    Type(Type),
+    Value(BoundParametricValue),
+}
+
+impl BoundParametricArgument {
+    /// The supplied type, or the source type of a supplied constexpr value.
+    pub fn ty(&self) -> &Type {
+        match self {
+            Self::Type(ty) => ty,
+            Self::Value(binding) => &binding.ty,
+        }
+    }
+
+    pub(crate) fn type_and_value(&self) -> (&Type, Option<&IrValue>) {
+        match self {
+            Self::Type(ty) => (ty, None),
+            Self::Value(binding) => (&binding.ty, Some(&binding.value)),
+        }
+    }
+
+    /// Work retained by one copy of this checked argument.
+    pub(crate) fn storage_work(&self) -> usize {
+        let (ty, value) = self.type_and_value();
+        crate::check::source_type_nodes(ty).saturating_add(value.map_or(0, constant_work))
+    }
+}
+
 /// A typed module constant, evaluated before checking its consumers.
 #[derive(Clone, Debug)]
 pub struct CheckedConstant {

@@ -6,8 +6,8 @@ mod conversion_guard;
 mod effect;
 mod value_parametrics;
 
-use crate::typed::BoundParametricValue;
-pub(crate) use value_parametrics::NativeDataArg;
+use crate::typed::{BoundParametricArgument, BoundParametricValue};
+pub(crate) use value_parametrics::{NativeDataArg, SignatureInputs};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -21,12 +21,14 @@ use xlsynth_pir::ir_parser;
 use crate::ImportOptions;
 use crate::ast::{StructDef, Type, UsePath};
 use crate::check::{MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
-use crate::import_structs::{DslxSourceLoader, ImportedStructs};
+use crate::import_structs::{
+    DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportedStructs,
+};
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
 
-/// An imported DSLX function specialized for concrete data types and value
-/// bindings.
+/// An imported DSLX function specialized for concrete data types and explicit
+/// parametric bindings.
 #[derive(Clone, Debug)]
 pub struct ImportedCall {
     /// Full dotted DSLX module name, independent of the BX use spelling.
@@ -35,16 +37,44 @@ pub struct ImportedCall {
     pub function: String,
     /// Concrete argument types in call order.
     pub args: Vec<Type>,
-    /// Explicit compile-time arguments in declaration order.
+    /// Explicit constexpr value arguments in declaration order.
     pub parametrics: Vec<BoundParametricValue>,
+    /// Explicit type arguments paired with their zero-based position among
+    /// all parametric arguments, in declaration order.
+    pub type_parametrics: Vec<(usize, Type)>,
     /// Concrete result type inferred by DSLX.
     pub result: Type,
 }
 
+impl ImportedCall {
+    /// Reconstruct the interleaved argument list for native probes without
+    /// copying any constexpr aggregate values.
+    fn parametric_arguments(&self) -> impl Iterator<Item = (&Type, Option<&IrValue>)> {
+        let mut types = self.type_parametrics.iter().peekable();
+        let mut values = self.parametrics.iter();
+        (0..self.type_parametrics.len() + self.parametrics.len()).map(move |index| {
+            if let Some((_, ty)) = types.next_if(|(position, _)| *position == index) {
+                (ty, None)
+            } else {
+                let binding = values.next().expect("explicit value argument position");
+                (&binding.ty, Some(&binding.value))
+            }
+        })
+    }
+}
+
 /// Concrete native annotations available to BX before checking call operands.
+#[derive(Clone)]
 pub(crate) struct FixedNativeSignature {
     pub(crate) params: Vec<Option<Type>>,
     pub(crate) result: Option<Type>,
+}
+
+/// The compile-time argument kind and its concrete value type at one call site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NativeParametricFormal {
+    Type,
+    Value(Type),
 }
 
 /// Concrete signatures and IR bodies captured from the same DSLX import graph.
@@ -78,7 +108,7 @@ struct CallInputs {
     module: String,
     function: String,
     args: Vec<Type>,
-    parametrics: Vec<BoundParametricValue>,
+    parametrics: Vec<BoundParametricArgument>,
 }
 
 /// One pure specialization invoked with concrete data arguments during BX
@@ -99,8 +129,10 @@ pub(crate) struct ImportResolver {
     imports: Result<Option<ImportData>, String>,
     structs: ImportedStructs,
     ids: HashMap<CallInputs, usize>,
-    binding_types: BTreeMap<(String, String), Vec<Type>>,
+    binding_types: BTreeMap<(String, String, FunctionAnnotation), FunctionAnnotationCache>,
     context_types: HashMap<value_parametrics::ContextInputs, Vec<Type>>,
+    data_signatures: HashMap<value_parametrics::SignatureInputs, Option<FixedNativeSignature>>,
+    data_signature_probes: usize,
     calls: Vec<ImportedCall>,
     constant_calls: HashMap<ConstantCall, IrValue>,
     constant_work: usize,
@@ -181,6 +213,8 @@ impl ImportResolver {
             ids: HashMap::new(),
             binding_types: BTreeMap::new(),
             context_types: HashMap::new(),
+            data_signatures: HashMap::new(),
+            data_signature_probes: 0,
             calls: Vec::new(),
             constant_calls: HashMap::new(),
             constant_work: 0,
@@ -208,6 +242,8 @@ impl ImportResolver {
             ids: HashMap::new(),
             binding_types: BTreeMap::new(),
             context_types: HashMap::new(),
+            data_signatures: HashMap::new(),
+            data_signature_probes: 0,
             calls: self.calls.clone(),
             constant_calls: HashMap::new(),
             constant_work: 0,
@@ -237,7 +273,7 @@ impl ImportResolver {
         let name = imports.specialized_name(
             &call.module,
             &call.function,
-            &call.parametrics,
+            call.parametric_arguments(),
             &self.structs,
         )?;
         let args = call
@@ -498,11 +534,26 @@ impl ImportResolver {
                 "invalid imported type reference '{subject}::{member}'"
             ));
         }
+        self.resolve_checked_spelling(subject, member)
+    }
+
+    /// Recover a checked type by its native public spelling. A signature can
+    /// refer to a transitive module or a fully specialized record.
+    pub(crate) fn resolve_checked_spelling(
+        &mut self,
+        subject: &str,
+        member: &str,
+    ) -> Result<Type, String> {
         self.with_imports(|structs, imports| {
             structs
                 .resolve_exported_type(subject, member, imports)
                 .map_err(|e| structs.remap_diagnostic(e))
         })
+    }
+
+    /// The declaration and specialization shared by resolvers over this graph.
+    pub(crate) fn nominal_spelling<'a>(&'a self, ty: &'a Type) -> Option<(&'a str, &'a str)> {
+        self.structs.nominal_spelling(ty).ok()
     }
 
     /// Resolve an explicitly applied public struct template in the same native
@@ -641,14 +692,13 @@ impl ImportResolver {
         self.resolve_inputs(module, function, args, Vec::new(), on_new_inputs)
     }
 
-    /// Resolve an invocation with an explicit prefix of positional value
-    /// bindings.
+    /// Resolve an invocation with an explicit prefix of positional bindings.
     pub(crate) fn resolve_explicit(
         &mut self,
         module: &str,
         function: &str,
         args: Vec<Type>,
-        parametrics: Vec<BoundParametricValue>,
+        parametrics: Vec<BoundParametricArgument>,
     ) -> Result<(usize, Type), String> {
         self.resolve_inputs(module, function, args, parametrics, || Ok(()))
     }
@@ -658,7 +708,7 @@ impl ImportResolver {
         module: &str,
         function: &str,
         mut args: Vec<Type>,
-        mut parametrics: Vec<BoundParametricValue>,
+        mut parametrics: Vec<BoundParametricArgument>,
         on_new_inputs: impl FnOnce() -> Result<(), String>,
     ) -> Result<(usize, Type), String> {
         if !self.subjects.contains(module) {
@@ -671,7 +721,10 @@ impl ImportResolver {
         }
         for arg in args
             .iter_mut()
-            .chain(parametrics.iter_mut().map(|p| &mut p.ty))
+            .chain(parametrics.iter_mut().map(|binding| match binding {
+                BoundParametricArgument::Type(ty) => ty,
+                BoundParametricArgument::Value(value) => &mut value.ty,
+            }))
         {
             normalize_import_type(arg, self.struct_defs(), self.enum_definitions())
                 .map_err(|e| format!("{module}::{function}: {e}"))?;
@@ -699,11 +752,20 @@ impl ImportResolver {
         let id = self.calls.len();
         let witness = self.call_type_witness(module, function, &key.args, &key.parametrics)?;
         let result = self.reflect_call_type(module, function, &witness)?;
+        let mut parametrics = Vec::new();
+        let mut type_parametrics = Vec::new();
+        for (position, binding) in key.parametrics.iter().enumerate() {
+            match binding {
+                BoundParametricArgument::Value(value) => parametrics.push(value.clone()),
+                BoundParametricArgument::Type(ty) => type_parametrics.push((position, ty.clone())),
+            }
+        }
         self.calls.push(ImportedCall {
             module: key.module.clone(),
             function: key.function.clone(),
             args: key.args.clone(),
-            parametrics: key.parametrics.clone(),
+            parametrics,
+            type_parametrics,
             result: result.clone(),
         });
         self.ids.insert(key, id);
@@ -717,7 +779,7 @@ impl ImportResolver {
         module: &str,
         function: &str,
         args: &[Type],
-        parametrics: &[BoundParametricValue],
+        parametrics: &[BoundParametricArgument],
     ) -> Result<TypeWitness, String> {
         let mut imports = ProbeImports::default();
         let (params, expr) = probe_call(
@@ -726,7 +788,9 @@ impl ImportResolver {
             module,
             function,
             args,
-            parametrics,
+            parametrics
+                .iter()
+                .map(BoundParametricArgument::type_and_value),
         )?;
         Ok(TypeWitness {
             imports: imports.declarations(),
@@ -771,7 +835,7 @@ fn probe_{id}({}) {{ capture({}) }}
     fn reserve_explicit_probe(
         &mut self,
         count: usize,
-        values: &[BoundParametricValue],
+        parametrics: &[BoundParametricArgument],
         data_work: usize,
         copies: usize,
     ) -> Result<(), String> {
@@ -780,12 +844,9 @@ fn probe_{id}({}) {{ capture({}) }}
                 "native DSLX function specialization limit of {MAX_SPECIALIZATIONS} exceeded"
             ));
         }
-        let work = values
+        let work = parametrics
             .iter()
-            .fold(data_work, |sum, v| {
-                sum.saturating_add(source_type_nodes(&v.ty))
-                    .saturating_add(crate::typed::constant_work(&v.value))
-            })
+            .fold(data_work, |sum, arg| sum.saturating_add(arg.storage_work()))
             .saturating_mul(copies);
         let total = self.explicit_work.saturating_add(work);
         if total > MAX_TYPE_SIZE {
@@ -820,7 +881,7 @@ fn probe_{id}({}) {{ capture({}) }}
                     .args
                     .iter()
                     .chain([&call.result])
-                    .chain(call.parametrics.iter().map(|p| &p.ty))
+                    .chain(call.parametric_arguments().map(|(ty, _)| ty))
                     .any(|ty| self.structs.contains_parametric_instance(ty));
                 groups.entry((&call.module, concrete)).or_default().push(id);
             }
@@ -954,26 +1015,8 @@ impl ProbeImports {
             return Ok(self.qualify(subject, member));
         }
         match ty {
-            Type::Enum { name, .. } => {
-                if !structs
-                    .enum_definitions()
-                    .iter()
-                    .any(|def| def.name == *name && def.public)
-                {
-                    return Err(format!(
-                        "unsupported nominal type '{name}' in imported function signature"
-                    ));
-                }
-                let (subject, member) = name
-                    .split_once("::")
-                    .ok_or_else(|| format!("missing DSLX import for enum '{name}'"))?;
-                Ok(self.qualify(subject, member))
-            }
-            Type::Named(name) => {
-                let (subject, member) = structs
-                    .public_spelling(name)?
-                    .split_once("::")
-                    .ok_or_else(|| format!("missing DSLX import for struct '{name}'"))?;
+            Type::Named(_) | Type::Enum { .. } => {
+                let (subject, member) = structs.nominal_spelling(ty)?;
                 Ok(self.qualify(subject, member))
             }
             Type::Tuple(items) => {
@@ -1003,13 +1046,13 @@ impl ProbeImports {
 }
 
 /// Build parameter declarations and a call expression usable in a DSLX probe.
-fn probe_call(
+fn probe_call<'a>(
     imports: &mut ProbeImports,
     structs: &ImportedStructs,
     subject: &str,
     function: &str,
     args: &[Type],
-    parametrics: &[BoundParametricValue],
+    parametrics: impl Iterator<Item = (&'a Type, Option<&'a IrValue>)>,
 ) -> Result<(String, String), String> {
     let function = imports.specialized_name(subject, function, parametrics, structs)?;
     let mut params = Vec::with_capacity(args.len());
@@ -1040,70 +1083,6 @@ impl TypeWitness {
             params: self.params.clone(),
             expr: format!("({}){suffix}", self.expr),
         }
-    }
-
-    /// libxls v0.61 exposes concrete struct and array members but only
-    /// *written* tuple annotations. Ask DSLX to destructure the actual
-    /// tuple and capture the type of each binding, including its original
-    /// nominal declaration.
-    pub(crate) fn tuple_members(
-        &self,
-        ty: &dslx::Type,
-        probe_index: usize,
-        imports: &mut ImportData,
-        structs: &ImportedStructs,
-    ) -> Result<Vec<dslx::Type>, String> {
-        // Only arity comes from the display, and DSLX checks it again when
-        // destructuring. A struct's displayed name never identifies a type.
-        let text = ty.to_string().map_err(|e| e.to_string())?;
-        let body = text
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .ok_or_else(|| format!("expected a DSLX tuple, found '{text}'"))?;
-        let mut depth = 0usize;
-        let mut arity = usize::from(!body.is_empty());
-        for c in body.chars() {
-            match c {
-                '(' | '{' | '[' => depth += 1,
-                ')' | '}' | ']' => {
-                    depth = depth
-                        .checked_sub(1)
-                        .ok_or("unbalanced DSLX tuple display")?
-                }
-                ',' if depth == 0 => arity += 1,
-                _ => { /* Nested separators and other characters do not affect arity. */ }
-            }
-        }
-        // Even zero-bit elements count toward BX's layout budget, as does
-        // the enclosing tuple. Check before allocating the capture parameters.
-        if arity >= MAX_TYPE_SIZE {
-            return Err(format!(
-                "DSLX tuple exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-            ));
-        }
-        if arity == 0 || depth != 0 {
-            return Err(format!("expected a nonempty DSLX tuple, found '{text}'"));
-        }
-        let bindings: Vec<_> = (0..arity).map(|i| format!("v{i}")).collect();
-        let types: Vec<_> = (0..arity).map(|i| format!("T{i}: type")).collect();
-        let params: Vec<_> = (0..arity).map(|i| format!("_v{i}: T{i}")).collect();
-        let args = bindings.join(", ");
-        // A runtime index permits type-only projections through empty arrays.
-        let source = format!(
-            r#"#![feature(generics)]
-{}
-fn capture<{}>({}) {{}}
-fn probe(_bx_array_index: u32, {}) {{ let ({args},) = {}; capture({args}) }}
-"#,
-            self.imports,
-            types.join(", "),
-            params.join(", "),
-            self.params,
-            self.expr,
-        );
-        let checked = structs.check_probe(&source, &format!("0bx_tuple_{probe_index}"), imports)?;
-        let capture = ProbeCapture::new(&checked, |_| None)?;
-        (0..arity).map(|index| capture.param_type(index)).collect()
     }
 }
 
@@ -1184,7 +1163,7 @@ fn compile_batch(
             subject,
             &call.function,
             &call.args,
-            &call.parametrics,
+            call.parametric_arguments(),
         )?;
         probes.push_str(&format!("fn probe_{id}({params}) {{ let _ = {expr}; }}\n"));
     }

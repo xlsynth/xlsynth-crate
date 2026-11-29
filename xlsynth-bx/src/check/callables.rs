@@ -780,12 +780,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             MapCallee::Declaration(CallbackSource::Imported { module, member })
                 if !parametrics.is_empty() =>
             {
-                let values = self.imported_value_parametrics(&module, &member, parametrics)?;
-                return self.apply_explicit_import(&module, &member, values, vec![element]);
+                let arguments = self.imported_parametrics(&module, &member, parametrics)?;
+                return self.apply_explicit_import(&module, &member, arguments, vec![element]);
             }
             _ if !parametrics.is_empty() => {
                 return Err(format!(
-                    "map callback '{name}' requires a value-parametric function for explicit arguments"
+                    "map callback '{name}' requires a parametric function for explicit arguments"
                 ));
             }
             MapCallee::Formal(index) => {
