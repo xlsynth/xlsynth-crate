@@ -3,12 +3,13 @@
 //! Reflect the defining module's evaluated enum values and backing type.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 
 use xlsynth::dslx::{self, ImportData};
 use xlsynth_pir::IrBits;
 use xlsynth_pir::libxls_bridge::bits_from_libxls;
 
-use super::ImportedStructs;
+use super::{DeclId, ImportedStructs};
 use crate::ast::Type;
 use crate::typed::CheckedEnum;
 
@@ -31,6 +32,7 @@ impl ImportedStructs {
         &mut self,
         ty: &dslx::Type,
         data: &mut ImportData,
+        written: Option<&DeclId>,
     ) -> Result<Type, String> {
         let def = ty.get_enum_def().map_err(|e| e.to_string())?;
         if let Some(&index) = self.enums.reflected.get(&def) {
@@ -41,8 +43,19 @@ impl ImportedStructs {
         let width = ty.get_total_bit_count().map_err(|e| e.to_string())?;
         let signed = ty.is_signed_bits().map_err(|e| e.to_string())?;
         CheckedEnum::validate_size(width, def.get_member_count())?;
-        let members = if def.get_member_count() == 0 {
-            BTreeMap::new()
+        let public = export.is_some();
+        let private_name = |subject: &str| format!("0bx_private_enum_{subject}::{identifier}");
+        let (name, members) = if def.get_member_count() == 0 {
+            let name = if let Some(name) = export {
+                name
+            } else if let Some(id) = written {
+                private_name(&id.subject)
+            } else {
+                // Empty enums have no member expression exposing their owner.
+                // An inferred DSLX result may also omit a written declaration.
+                private_name(&self.empty_enum_subject(&def, &identifier, data)?)
+            };
+            (name, BTreeMap::new())
         } else {
             let owner = def.get_member(0).get_value().get_owner_module();
             let native = owner.get_name();
@@ -62,16 +75,40 @@ impl ImportedStructs {
                 })?;
                 self.enums.contexts.insert(subject.to_owned(), context);
             }
-            reflect_values(&def, &self.enums.contexts[subject], width)?
+            (
+                export.unwrap_or_else(|| private_name(subject)),
+                reflect_values(&def, &self.enums.contexts[subject], width)?,
+            )
         };
         let index = self.enums.definitions.len();
-        let public = export.is_some();
-        let name = export.unwrap_or_else(|| format!("0bx_private_enum_{index}::{identifier}"));
         let reflected = CheckedEnum::new(name, public, signed, width, members);
         let ty = reflected.ty();
         self.enums.reflected.insert(def, index);
         self.enums.definitions.push(reflected);
         Ok(ty)
+    }
+
+    /// Identify an unannotated empty enum by its declaration handle in the
+    /// frozen modules.
+    fn empty_enum_subject(
+        &mut self,
+        def: &dslx::EnumDef,
+        name: &str,
+        data: &mut ImportData,
+    ) -> Result<String, String> {
+        let graph = Rc::clone(&self.graph);
+        for source in graph
+            .sources()
+            .filter(|m| m.outline.declarations.contains_key(name))
+        {
+            let (owner, _) = self.native_owner(&source.subject, data)?;
+            if (0..owner.get_member_count()).any(|i| {
+                matches!(owner.get_member(i).to_matchable(), Some(dslx::MatchableModuleMember::EnumDef(candidate)) if &candidate == def)
+            }) {
+                return Ok(source.subject.clone());
+            }
+        }
+        Err(format!("missing snapshot owner for DSLX enum '{name}'"))
     }
 }
 

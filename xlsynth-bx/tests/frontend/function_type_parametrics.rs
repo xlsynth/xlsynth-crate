@@ -455,14 +455,18 @@ fn inferred_identity_preserves_nominal_types_in_direct_calls_and_maps() -> Resul
     let records = "struct Left { v:u8 } struct Right { v:u8 }";
     let params = "x:Left, y:Right, z:s8";
     let result = "(Left, Right, Left, s8, u8, Right[2])";
-    let body = "(id(x), id(y), id(x), id(z), id(x.v), map([y,y],id))";
+    let body = "(id(x), id(y), id<Left>(x), id(z), id(x.v), map([y,y],id<Right>))";
     let bx = format!(
         "{records} fn id<T>(x:T)->T {{ x }} {}",
         bx_source(params, result, body)
     );
     let native = format!(
         "#![feature(generics)]\n{records} fn id<T:type>(x:T)->T {{ x }} {}",
-        dslx_source(params, result, body)
+        dslx_source(
+            params,
+            result,
+            "(id(x), id(y), id(x), id(z), id(x.v), map([y,y],id))"
+        )
     );
     let checked = check_module(&parse_module(&bx)?)?;
     let evaluator = BlockEvaluator::lower(&checked, &bx)?;
@@ -607,10 +611,71 @@ let parts = (ys,u16:5);
 }
 
 #[test]
-fn type_parameters_cannot_be_supplied_positionally() {
-    let source = "fn id<T:type>(x:T)->T { x } fn sample(x:u8)->u8 { id<u8>(x) }";
-    let result = parse_module(source).and_then(|module| check_module(&module));
-    assert!(result.is_err(), "{source}");
+fn explicit_types_bind_phantom_and_mixed_function_formals() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn width<T:type>() -> u32 { bit_count<T>() }
+fn plus_one(x:u8) -> u8 { x + u8:1 }
+fn apply<N:u32, T, F:fn(T)->T, U, V:U>(x:T) -> (T,U,u32) { (F(x),V,N) }
+fn probe() -> (u32,u32,(u8,u16,u32),(u8,u16,u32)) {
+    const W = u32:9;
+    type Words = uN[W][2];
+    (width<Words>(), width<(u8,bool)>(),
+     apply<3,u8,plus_one,u16,0xff>(0),
+     apply<3,plus_one,u16,0xff>(u8:0))
+}
+const OUT = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[32]:18,bits[32]:9,(bits[8]:1,bits[16]:255,bits[32]:3),(bits[8]:1,bits[16]:255,bits[32]:3))"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_factory_result_supplies_a_sibling_type() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn cleared<T>() -> T { zero!() }
+fn width<T, N:u32>(xs:T[N]) -> u32 { N + bit_count<T>() }
+fn probe() -> u32 {
+    let rows = [cleared(), cleared<(u8,bool)>()];
+    width(rows)
+}
+const OUT = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(checked.constants()[0].value, IrValue::u32(11));
+    Ok(())
+}
+
+#[test]
+fn invalid_explicit_function_bindings_are_rejected() -> Result<(), Box<dyn Error>> {
+    let declarations = r#"
+struct A { value: u8 }
+struct B { value: u8 }
+fn id<T>(x:T) -> T { x }
+fn width<T>() -> u32 { bit_count<T>() }
+fn mix<T,N:u32>(x:T) -> T { x }
+fn use_fn<T,F:fn(T)->T>(x:T) -> T { F(x) }
+"#;
+    for body in [
+        "let _ = width();",
+        "let _ = id<u8,u8>(u8:0);",
+        "let _ = id<s8>(u8:0);",
+        "let _ = id<A>(B { value: u8:0 });",
+        "let y:u16 = id<u8>(1);",
+        "let _ = mix<u8,u16>(u8:0);",
+        "let _ = use_fn<u8>(0);",
+        "let _ = use_fn<u8,u8>(0);",
+        "let _ = map([u8:0], id<s8>);",
+    ] {
+        let source = format!("{declarations} fn probe() -> u8 {{ {body} u8:0 }}");
+        assert!(check_module(&parse_module(&source)?).is_err(), "{body}");
+    }
+    Ok(())
 }
 
 #[test]

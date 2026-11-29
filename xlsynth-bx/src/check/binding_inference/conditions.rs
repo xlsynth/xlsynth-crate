@@ -6,7 +6,11 @@ use super::super::{
     BUILTIN_PREFIX, BodyChecker, BodyKind, MAX_TYPE_SIZE, generic_blocks::Bindings,
     is_call_builtin, scope::LocalTypeAlias, value_parametrics::dimension_type,
 };
-use super::{BindingInference, Refinements, Term, rewrite};
+use super::{
+    BindingInference, Declarations, Refinements, Term,
+    calls::{ImportedTypeLookup, RecordApplication},
+    rewrite,
+};
 use crate::ast::{Expr, MatchArm, MatchPattern, ScopedSourceNodes, SourceNode, Type};
 use crate::check::{FunctionSpecializations, ImportResolver, StructTable};
 use crate::infer_literal::minimum_type;
@@ -26,12 +30,81 @@ pub(super) enum ScalarConstant {
 /// that requires checking a new native helper or reflecting an imported type.
 pub(super) struct TypeProbe<'m> {
     functions: FunctionSpecializations<'m>,
-    structs: StructTable<'m>,
+    pub(super) structs: StructTable<'m>,
     resolver: ImportResolver,
+    /// Concrete nominal applications interned by this probe's checker.
+    nominals: BTreeMap<String, Type>,
+}
+
+impl<'m> TypeProbe<'m> {
+    /// Keep BX records materialized since this probe's creation available to
+    /// mixed operands.
+    pub(super) fn include_live_record(
+        &mut self,
+        decls: &Declarations<'m>,
+        application: &RecordApplication<'m>,
+        ty: &Type,
+    ) -> Result<(), String> {
+        if let Type::Named(name) = ty
+            && self.structs.indices.contains_key(name)
+        {
+            return Ok(());
+        }
+        let mut checker = BodyChecker::new(
+            decls,
+            &mut self.resolver,
+            &mut self.structs,
+            BodyKind::Function,
+        );
+        checker.function_registry = Some(&mut self.functions);
+        decls
+            .with_private_inference(|| application.resolve_in(&mut checker))
+            .map(|_| ())
+    }
+
+    /// Share a private native resolver and specialization registry for this
+    /// inference pass.
+    fn get_or_insert<'p>(
+        slot: &'p mut Option<Box<Self>>,
+        functions: Option<&FunctionSpecializations<'m>>,
+        resolver: &ImportResolver,
+        structs: &StructTable<'m>,
+    ) -> Option<&'p mut Self> {
+        let functions = functions?;
+        Some(slot.get_or_insert_with(|| {
+            let mut structs = structs.clone();
+            // Each resolver registers imported layouts in its own order.
+            structs.imported_count = 0;
+            structs.imported_enum_count = 0;
+            Box::new(Self {
+                functions: functions.for_inference_probe(),
+                resolver: resolver.for_inference_probe(),
+                structs,
+                nominals: BTreeMap::new(),
+            })
+        }))
+    }
+}
+
+impl Declarations<'_> {
+    /// Isolate diagnostics and counters while a probe elaborates a helper or
+    /// record.
+    fn with_private_inference<T>(&self, check: impl FnOnce() -> T) -> T {
+        let warnings = self.warnings.take();
+        let constexpr_callee = self.constexpr_instantiated_callee.get();
+        let test_discards = self.has_test_discards.get();
+        let alias_work = self.alias_copy_work.get();
+        let result = check();
+        self.warnings.replace(warnings);
+        self.constexpr_instantiated_callee.set(constexpr_callee);
+        self.has_test_discards.set(test_discards);
+        self.alias_copy_work.set(alias_work);
+        result
+    }
 }
 
 impl BindingInference<'_, '_> {
-    fn shadows_module(&self, name: &str) -> bool {
+    pub(super) fn shadows_module(&self, name: &str) -> bool {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         self.names.contains_key(head)
             || self.aliases.contains_key(head)
@@ -87,6 +160,56 @@ impl BindingInference<'_, '_> {
         check: impl FnOnce(&mut BodyChecker<'_, '_>) -> Result<T, String>,
     ) -> Option<T> {
         self.scalar_checker(expressions, false, check)
+    }
+
+    /// Reflect a native export whose name and constexpr arguments have already
+    /// resolved.
+    pub(super) fn probe_imported_type(&mut self, lookup: &ImportedTypeLookup) -> Option<Type> {
+        let probe = TypeProbe::get_or_insert(
+            &mut self.type_probe,
+            self.functions.as_deref(),
+            self.resolver,
+            self.structs,
+        )?;
+        let result = lookup
+            .resolve_in(&mut probe.resolver, &mut probe.structs)
+            .and_then(|ty| {
+                probe.structs.validate_type(&ty)?;
+                Ok(ty)
+            });
+        if result.is_err() {
+            self.type_probe = None;
+        }
+        result.ok()
+    }
+
+    /// Resolve an inferred nominal leaf in the same private context as its
+    /// consumer.
+    pub(super) fn probe_deferred_application(&mut self, root: usize) -> Option<Type> {
+        let probe = TypeProbe::get_or_insert(
+            &mut self.type_probe,
+            self.functions.as_deref(),
+            self.resolver,
+            self.structs,
+        )?;
+        let mut checker = BodyChecker::new(
+            self.decls,
+            &mut probe.resolver,
+            &mut probe.structs,
+            BodyKind::Function,
+        );
+        checker.function_registry = Some(&mut probe.functions);
+        let result = self.decls.with_private_inference(|| {
+            self.deferred_applications[&root].resolve_in(
+                &mut checker,
+                &mut probe.nominals,
+                crate::check::MAX_ELABORATION_DEPTH,
+            )
+        });
+        if result.is_err() {
+            self.type_probe = None;
+        }
+        result.ok()
     }
 
     /// Whether a scalar source node can be checked without reflecting a new
@@ -149,6 +272,7 @@ impl BindingInference<'_, '_> {
         let mut types = Bindings::new(&[]);
         let mut remaining = MAX_TYPE_SIZE;
         let mut nodes = ScopedSourceNodes::default();
+        let mut private = false;
         for expr in expressions {
             nodes.push(SourceNode::Expression(expr));
             // Capture free values, annotations, and lookup heads in the same
@@ -160,7 +284,7 @@ impl BindingInference<'_, '_> {
                         aliases.insert(
                             name.to_owned(),
                             LocalTypeAlias {
-                                ty: self.known_type(term, &mut remaining)?,
+                                ty: self.scalar_probe_type(term, &mut remaining, &mut private)?,
                                 can_construct: false,
                                 constructor: None,
                             },
@@ -179,7 +303,6 @@ impl BindingInference<'_, '_> {
         }
         // This classification only selects the checker. The private context
         // can elaborate any dimension syntax supported by ordinary checking.
-        let mut private = false;
         while let Some(node) = nodes.next() {
             let lexical = match node {
                 SourceNode::Expression(Expr::Name(name))
@@ -190,9 +313,6 @@ impl BindingInference<'_, '_> {
                 private = true;
                 break;
             }
-        }
-        if private && !dimension {
-            return None;
         }
         // Record every open input before returning. Later constraints for any
         // of them can make this same selector evaluable on the next pass.
@@ -206,27 +326,24 @@ impl BindingInference<'_, '_> {
                 None => {
                     // An array's size can be constexpr even when its elements
                     // are runtime values. Install just the operand's type.
-                    runtime_types
-                        .insert((*name).to_owned(), self.known_type(*term, &mut remaining)?);
+                    runtime_types.insert(
+                        (*name).to_owned(),
+                        self.scalar_probe_type(*term, &mut remaining, &mut private)?,
+                    );
                 }
                 Some(ScalarConstant::Known(_)) => { /* Its type and value are already concrete. */ }
             }
         }
+        if private && !dimension {
+            return None;
+        }
         let mut checker = if private {
-            let functions = self.functions.as_deref()?;
-            let probe = self.type_probe.get_or_insert_with(|| {
-                let mut structs = self.structs.clone();
-                // Imported layouts are registered in order by each independent
-                // resolver. The initial nominal table retains caller
-                // identities.
-                structs.imported_count = 0;
-                structs.imported_enum_count = 0;
-                Box::new(TypeProbe {
-                    functions: functions.for_inference_probe(),
-                    resolver: self.resolver.for_inference_probe(),
-                    structs,
-                })
-            });
+            let probe = TypeProbe::get_or_insert(
+                &mut self.type_probe,
+                self.functions.as_deref(),
+                self.resolver,
+                self.structs,
+            )?;
             let mut checker = BodyChecker::new(
                 self.decls,
                 &mut probe.resolver,
@@ -268,25 +385,11 @@ impl BindingInference<'_, '_> {
             checker.constant_functions = self.constant_functions.take();
         }
         checker.constant_budgets = std::mem::take(&mut self.constant_budgets);
-        // Elaborating a helper during inference must not publish diagnostics
-        // or mark erased callees and test operands in the checked module.
-        let effects = private.then(|| {
-            (
-                self.decls.warnings.take(),
-                self.decls.constexpr_instantiated_callee.get(),
-                self.decls.has_test_discards.get(),
-                self.decls.alias_copy_work.get(),
-            )
-        });
-        let result = check(&mut checker);
-        if let Some((warnings, constexpr_callee, test_discards, alias_work)) = effects {
-            self.decls.warnings.replace(warnings);
-            self.decls
-                .constexpr_instantiated_callee
-                .set(constexpr_callee);
-            self.decls.has_test_discards.set(test_discards);
-            self.decls.alias_copy_work.set(alias_work);
-        }
+        let result = if private {
+            self.decls.with_private_inference(|| check(&mut checker))
+        } else {
+            check(&mut checker)
+        };
         if !private {
             self.constant_functions = checker.constant_functions;
         }

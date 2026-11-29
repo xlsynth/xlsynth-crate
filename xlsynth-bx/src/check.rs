@@ -877,7 +877,7 @@ struct Declarations<'a> {
     functions: BTreeMap<&'a str, FunctionInterface>,
     function_templates: BTreeMap<&'a str, &'a Function>,
     /// Factories whose arguments alone cannot determine a specialization.
-    result_context: BTreeMap<&'a str, ResultContext>,
+    result_context: BTreeMap<&'a str, Vec<usize>>,
     /// Value-template source types are borrowed from function_templates until
     /// instantiation. Only their callable lookup table is needed beforehand.
     value_template_callbacks: BTreeMap<&'a str, BTreeMap<String, usize>>,
@@ -900,6 +900,30 @@ struct CheckedTypeAlias {
 }
 
 impl Declarations<'_> {
+    /// An explicit argument can supply a formal that otherwise needs a result
+    /// constraint. Positions count types, values and callbacks together.
+    fn function_needs_result(
+        &self,
+        name: &str,
+        actuals: &[Expr],
+        is_type: impl FnMut(&Expr) -> bool,
+    ) -> bool {
+        let Some(required) = self.result_context.get(name) else {
+            return false;
+        };
+        if actuals.is_empty() {
+            return true;
+        }
+        let kinds = actuals.iter().map(is_type).collect::<Vec<_>>();
+        let formals = self.function_templates[name]
+            .all_parametric_bindings()
+            .map(|formal| formal.kind());
+        let mut required = required.iter().copied().peekable();
+        crate::ast::align_call_parametrics(formals, &kinds)
+            .enumerate()
+            .any(|(i, (_, pos))| required.next_if_eq(&i).is_some() && pos.is_none())
+    }
+
     /// Resolve the spelling shared by a source module's zero intrinsic and
     /// functions.
     fn zero_binding(&self, owner: &str) -> String {
@@ -5424,7 +5448,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     /// Defer an invocation only when its result needs contextual evidence.
-    fn call_needs_result(&self, name: &str, explicit: usize) -> Result<bool, String> {
+    fn call_needs_result(&self, name: &str, actuals: &[Expr]) -> Result<bool, String> {
         if name.strip_prefix(BUILTIN_PREFIX) == Some("zero!") {
             return Ok(true);
         }
@@ -5437,11 +5461,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         {
             return Ok(true);
         }
-        Ok(match self.decls.result_context.get(name) {
-            Some(ResultContext::TypeParameter) => true,
-            Some(ResultContext::ExplicitValues(minimum)) => explicit < *minimum,
-            None => false,
-        })
+        Ok(self
+            .decls
+            .function_needs_result(name, actuals, |arg| self.is_type_actual(arg)))
     }
 
     fn has_concrete_element_type(&mut self, expr: &Expr) -> Result<bool, String> {

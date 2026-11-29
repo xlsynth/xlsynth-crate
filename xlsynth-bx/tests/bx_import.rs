@@ -1326,6 +1326,214 @@ pub block circuit(clk, x: u8) -> u8 {
 }
 
 #[test]
+fn explicit_function_types_resolve_at_the_caller_across_bx_imports() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "wire.x", "pub type Word = u8;")?;
+    write_module(
+        dir.path(),
+        "helpers.bx",
+        r#"
+type Word = u3;
+pub fn id<T>(x: T) -> T { x }
+pub fn width<T: type>() -> u32 { bit_count<T>() }
+pub fn word_width() -> u32 { width<Word>() }
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use wire;
+use helpers;
+fn sample(x: u8) -> (u32, u32, u32, u8) {
+    type Word = u12;
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = helpers::id<Word>(n);
+    let widths = (helpers::width<Word>(), helpers::word_width());
+    let xs = map([x, x], helpers::id<wire::Word>);
+    (observed, widths.0, widths.1, xs[u32:0])
+}
+#[allow(combinational_block)]
+pub block circuit(x: u8) -> (u32, u32, u32, u8) { sample(x) }
+"#;
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(
+            run(package, 19)?,
+            IrValue::make_tuple(&[
+                IrValue::make_ubits(32, 4094)?,
+                IrValue::make_ubits(32, 12)?,
+                IrValue::make_ubits(32, 3)?,
+                IrValue::make_ubits(8, 19)?,
+            ]),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_type_arguments_constrain_earlier_uses_of_a_local() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "wire.x", "pub type Word = u8;")?;
+    let options = search_paths(&[dir.path()]);
+    let program = r#"
+use wire;
+fn id<T>(x: T) -> T { x }
+fn observe() -> u32 {
+    type Word = wire::Word;
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = CALL;
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x: u8) -> u32 { observe() + (x as u32) }
+"#;
+    for call in [
+        "id<wire::Word>(n)",
+        "id<Word>(n)",
+        "map([n], id<wire::Word>)",
+        "id<(wire::Word, bool)>((n, false))",
+        "id<wire::Word[2]>([n, n])",
+    ] {
+        let package = compile_design(&program.replace("CALL", call), &options)
+            .map_err(|e| format!("{call}: {e}"))?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 254)?, "{call}");
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_imported_aggregate_preserves_its_private_record_projection()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"
+struct OtherCell { word: u16 }
+struct Cell { word: u8 }
+pub type Other = (OtherCell, bool);
+pub type Batch = (Cell[2], bool);
+pub type Tagged = (bool, Cell);
+"#,
+    )?;
+    let source = r#"
+use wire;
+fn cleared<T>() -> T { zero!() }
+fn id<T>(value:T) -> T { value }
+fn identical<T>(x:T, y:T) -> T { y }
+fn other() -> u16 { zero!<wire::Other>().0.word }
+fn sample() -> u32 {
+    let cell = cleared();
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = n == cell.word;
+    let batch = id<wire::Batch>(([cell, cell], false));
+    let again = id<wire::Batch>(batch);
+    let tagged = id<wire::Tagged>((true, cell));
+    let _ = identical(tagged.1, again.0[u32:0]);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (other() as u32) + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    let package = compile_design(source, &options)?;
+    assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 254)?);
+    Ok(())
+}
+
+#[test]
+fn explicit_imported_record_application_constrains_private_fields() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"
+struct Cell { word: u8 }
+pub struct Packet<N:u32> { lanes: (Cell[2], uN[N]) }
+"#,
+    )?;
+    let source = r#"
+use wire;
+CACHED_ALIAS
+fn cleared<T>() -> T { zero!() }
+fn id<T>(x:T) -> T { x }
+fn same<T>(x:T,y:T) -> T { y }
+fn sample() -> u32 {
+    let packet = cleared();
+    let cell = cleared();
+    let n = 1;
+    let m = 1;
+    let observed = ((!n) as u32) + ((!m) as u32);
+    let _ = n == cell.word;
+    let _ = m == packet.lanes.1;
+    let _ = same(cell, packet.lanes.0[u32:0]);
+    let _ = id<wire::Packet<8>>(packet);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    for alias in ["", "type BytePacket = wire::Packet<8>;"] {
+        let package = compile_design(&source.replace("CACHED_ALIAS", alias), &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 508)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_type_argument_determines_a_function_value_default() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"struct Cell { word: u8 }
+enum Code : u1 { Z = 0 }
+enum Empty : u2 {}
+pub const EMPTY = Empty[0]:[];
+pub type Packet = (Cell[2], Code);"#,
+    )?;
+    write_module(
+        dir.path(),
+        "header.x",
+        r#"struct Cell { field: u3 }
+enum Code : u1 { Z = 0 }
+enum Empty : u2 {}
+pub type Fields = (Cell, Code);"#,
+    )?;
+    let source = r#"
+use wire;
+use header;
+type Header = header::Fields;
+fn keep<T, U, N:u32={bit_count<T>() + bit_count<U>()}>(x:uN[N]) -> uN[N] { x }
+fn shared_width<T>(left:T, right:T) -> u32 { bit_count<T>() }
+fn keep_shared<T, U, N:u32={shared_width(zero!<T>(), zero!<U>())}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let n = 1;
+    let m = 1;
+    let observed = (!n) as u32;
+    let shared = (!m) as u32;
+    let _ = keep<Header, wire::Packet>(n);
+    let _ = keep_shared<Header, header::Fields>(m);
+    let _ = shared_width(wire::EMPTY, wire::EMPTY);
+    observed + shared
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let package = compile_design(source, &search_paths(&[dir.path()]))?;
+    assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 0x1ffffe + 14)?);
+    Ok(())
+}
+
+#[test]
 fn explicit_block_type_leaves_the_result_width_inferable() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(dir.path(), "native.x", "pub type Word = u8;")?;
@@ -2229,5 +2437,70 @@ fn import_qualification_bounds_guard_nesting_independently_of_expression_height(
     }
     let error = check_module_with_options(&module, &options).unwrap_err();
     assert_eq!(error, "BX import guard exceeds 64 levels");
+    Ok(())
+}
+
+#[test]
+fn nested_bx_record_preserves_imported_type_arguments_for_factories_and_defaults()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        "struct Cell { word: u4 } pub type Packet = (Cell[3], bool);",
+    )?;
+    let source = r#"
+use wire;
+WARM_ALIAS
+struct Envelope<P: type> { payload: P }
+struct Batch<P: type, N: u32> { payload: P[N] }
+fn cleared<T>() -> T { zero!() }
+fn id<T>(x:T) -> T { x }
+fn keep<T, N:u32={bit_count<T>()}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let packet = cleared();
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = keep<Batch<Envelope<PACKET>, 2>>(n);
+    let _ = id<Batch<Envelope<PACKET>, 2>>(packet);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    for (alias, ty) in [("", "wire::Packet"), ("type Warm = wire::Packet;", "Warm")] {
+        let program = source.replace("WARM_ALIAS", alias).replace("PACKET", ty);
+        let package = compile_design(&program, &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, (1 << 26) - 2)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn value_default_uses_a_new_bx_record_and_a_cold_import_together() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        "struct Cell { word: u4 } pub type Packet = (Cell[3], bool);",
+    )?;
+    let source = r#"
+use wire;
+struct Envelope<T> { payload: T }
+fn keep<T, U, N:u32={bit_count<T>() + bit_count<U>()}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let n = 1;
+    let _ = keep<TYPES>(n);
+    (!n) as u32
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    for types in ["Envelope<u4>, wire::Packet", "wire::Packet, Envelope<u4>"] {
+        let package = compile_design(&source.replace("TYPES", types), &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, (1 << 17) - 2)?);
+    }
     Ok(())
 }

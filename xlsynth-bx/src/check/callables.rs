@@ -12,7 +12,7 @@ use super::{
     BUILTIN_PREFIX, Bindings, BlockSpecializations, BodyChecker, BodyKind, CallbackFormal,
     CallbackTarget, K, MAX_ELABORATION_DEPTH, Param, TypedExpr, compatible, source_type_nodes,
 };
-use crate::ast::{CallbackParam, Expr, Function, Type};
+use crate::ast::{CallParametricKind, CallbackParam, Expr, Function, Type, align_call_parametrics};
 use crate::typed::UNBOUND_CALLBACK;
 
 /// A visible declaration before its DSLX specialization (if any) is known.
@@ -125,6 +125,71 @@ impl BlockSpecializations<'_> {
     }
 }
 
+impl Function {
+    /// Align a caller's type, value and callable arguments with declaration
+    /// slots.
+    pub(super) fn actual_positions(
+        &self,
+        type_actuals: &[bool],
+    ) -> Result<Vec<Option<usize>>, String> {
+        let count = type_actuals.len();
+        let maximum =
+            self.type_params.len() + self.value_parametrics.len() + self.callback_params.len();
+        if !self.has_inferred_parametrics() && count != self.callback_params.len() {
+            return Err(format!(
+                "'{}' expects {} callable arguments, got {count}",
+                self.name,
+                self.callback_params.len()
+            ));
+        }
+        if count > maximum {
+            return Err(format!(
+                "'{}' expects at most {maximum} parametric arguments, got {count}",
+                self.name
+            ));
+        }
+        let mut positions = Vec::with_capacity(maximum);
+        let mut consumed = 0;
+        for (kind, pos) in align_call_parametrics(
+            self.all_parametric_bindings().map(|f| f.kind()),
+            type_actuals,
+        ) {
+            if let Some(i) = pos {
+                if !self.type_params.is_empty()
+                    && type_actuals[i]
+                    && kind != CallParametricKind::Type
+                {
+                    let expected = if kind == CallParametricKind::Callback {
+                        "a named function"
+                    } else {
+                        "a constexpr value"
+                    };
+                    return Err(format!(
+                        "argument {} of '{}' expects {expected}, got a type",
+                        i + 1,
+                        self.name
+                    ));
+                }
+                consumed += 1;
+            } else if kind == CallParametricKind::Callback {
+                return Err(format!(
+                    "'{}' requires an explicit callable argument",
+                    self.name
+                ));
+            }
+            positions.push(pos);
+        }
+        if consumed < count {
+            return Err(format!(
+                "unexpected parametric argument {} for '{}'",
+                consumed + 1,
+                self.name
+            ));
+        }
+        Ok(positions)
+    }
+}
+
 impl<'a, 'm> BodyChecker<'a, 'm> {
     /// The declaration-site lookup table is shared by all specializations.
     pub(super) fn callback_indices(&self) -> Option<&'a BTreeMap<String, usize>> {
@@ -151,8 +216,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &self,
         name: &str,
         hidden: bool,
-        callback_count: usize,
-    ) -> Result<&'m Function, String> {
+        type_actuals: &[bool],
+    ) -> Result<(&'m Function, Vec<Option<usize>>), String> {
         if hidden {
             let name = super::scope::source_binding_name(name, &self.scope_alias_names);
             return Err(format!("'{name}' names a local value here"));
@@ -171,29 +236,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .function_templates
             .get(name)
             .ok_or_else(|| format!("'{name}' is not a function with callable parameters"))?;
-        if template.has_inferred_parametrics() {
-            let count = template.callback_params.len() + template.value_parametrics.len();
-            if callback_count > count {
-                return Err(format!(
-                    "'{name}' expects at most {count} parametric arguments, got {callback_count}"
-                ));
-            }
-            if template
-                .parametric_bindings()
-                .skip(callback_count)
-                .any(|p| matches!(p, crate::ast::FunctionParametricRef::Callback(_)))
-            {
-                return Err(format!("'{name}' requires an explicit callable argument"));
-            }
-            return Ok(template);
-        }
-        if callback_count != template.callback_params.len() {
-            return Err(format!(
-                "'{name}' expects {} callable arguments, got {callback_count}",
-                template.callback_params.len()
-            ));
-        }
-        Ok(template)
+        Ok((template, template.actual_positions(type_actuals)?))
     }
 
     /// Resolve a local or external declaration or a public DSLX function in
@@ -551,15 +594,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             let value = self.contextual_import_call(&module, &member, parametrics, args)?;
             return Ok((value.ty, value.kind));
         }
-        let template =
-            self.callable_template(name, self.has_local_name(name), parametrics.len())?;
+        let kinds = parametrics
+            .iter()
+            .map(|arg| self.is_type_actual(arg))
+            .collect::<Vec<_>>();
+        let (template, positions) =
+            self.callable_template(name, self.has_local_name(name), &kinds)?;
         if self.function_registry.is_none() {
             return Err(format!(
                 "cannot specialize function '{name}' in this type annotation"
             ));
         }
         if template.has_inferred_parametrics() {
-            return self.value_function_call(template, parametrics, args, expected);
+            return self.value_function_call(template, parametrics, &positions, args, expected);
         }
         let callbacks = parametrics
             .iter()
@@ -658,7 +705,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if let Some(&template) = self.decls.function_templates.get(name)
             && template.has_inferred_parametrics()
-            && template.callback_params.is_empty()
             && !is_local(head)
             && self.callback_index(head).is_none()
             && self.decls.visible(name, self.function_position)

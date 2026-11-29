@@ -10,7 +10,7 @@ use super::{
 use crate::ast::{Block, Expr, Stmt, Type};
 use crate::typed::{ConstantFunctions, TypedExprKind};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 mod calls;
@@ -28,9 +28,8 @@ struct Refinements {
     /// Types needed to evaluate selectors whose lexical operands were open.
     probe_types: BTreeMap<*const Expr, Type>,
     retry_selectors: bool,
-    /// Imported applications available for identity lookup when committing a
-    /// factory's type.
-    imported_applications: BTreeMap<String, calls::ImportedApplication>,
+    /// Nominal applications to resolve when committing a factory's type.
+    deferred_applications: calls::DeferredApplications,
 }
 
 impl Refinements {
@@ -46,12 +45,12 @@ impl Refinements {
     ) -> Result<(), String> {
         let mut pending = self.bindings.values_mut().collect::<Vec<_>>();
         let mut aliases = BTreeMap::new();
-        let mut imports = BTreeMap::new();
+        let mut selected = BTreeMap::new();
         while let Some(ty) = pending.pop() {
             match ty {
                 Type::Named(nominal) => {
-                    if let Some(application) = self.imported_applications.get(nominal) {
-                        imports.insert(nominal.clone(), application);
+                    if let Some(application) = self.deferred_applications.get(nominal) {
+                        selected.insert(nominal.clone(), application);
                     } else {
                         let name = format!("$inferred_result_{}", aliases.len());
                         let ty = std::mem::replace(ty, Type::Named(name.clone()));
@@ -63,17 +62,10 @@ impl Refinements {
                 _ => { /* Builtin types and explicit enum identities need no alias. */ }
             }
         }
-        // Commit only imports selected for a factory. Term identifiers give
-        // this lookup a deterministic order, and subject/member retain
+        // Commit selected nominal applications and their dependencies in
         // declaration scope.
-        for (name, application) in imports {
-            let ty = checker.resolver.resolve_applied(
-                &application.subject,
-                &application.member,
-                &application.values,
-            )?;
-            checker.structs.update_imports(checker.resolver)?;
-            aliases.insert(name, ty);
+        for application in selected.into_values() {
+            application.resolve_in(checker, &mut aliases, super::MAX_ELABORATION_DEPTH)?;
         }
         checker
             .local_type_aliases
@@ -129,6 +121,17 @@ impl Declarations<'_> {
             Expr::ParametricCall {
                 name, parametrics, ..
             } => {
+                if let Some(template) = self.function_templates.get(name.as_str()) {
+                    // Before entering the caller's lexical scope, a bare
+                    // name might be a type alias or a value. Retain this
+                    // inference candidate until its kind is known.
+                    return self.result_context.contains_key(name.as_str())
+                        && (!template.type_params.is_empty()
+                            && parametrics.iter().any(|arg| matches!(arg, Expr::Name(_)))
+                            || self.function_needs_result(name, parametrics, |arg| {
+                                matches!(arg, Expr::TypeArgument(_))
+                            }));
+                }
                 let may_take_types = self
                     .templates
                     .get(name.as_str())
@@ -148,10 +151,11 @@ impl Declarations<'_> {
             _ => return false,
         };
         name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name) == "zero!"
+            || self.result_context.contains_key(name)
             || match self
-                .result_context
+                .templates
                 .get(name)
-                .or_else(|| self.templates.get(name)?.result_context.as_ref())
+                .and_then(|template| template.result_context.as_ref())
             {
                 Some(ResultContext::TypeParameter) => true,
                 Some(ResultContext::ExplicitValues(n)) => explicit < *n,
@@ -244,14 +248,17 @@ struct BindingInference<'a, 'm> {
     names: BTreeMap<String, expressions::Local>,
     aliases: BTreeMap<String, Term>,
     nominal_types: BTreeMap<String, Term>,
+    /// DSLX exports and applications already reflected for this constraint
+    /// graph.
+    reflected_imports: HashMap<Rc<calls::ImportedTypeLookup>, Term>,
     /// Unobserved record fields grouped by type class and source field name.
     record_fields: BTreeMap<usize, BTreeMap<Member, Vec<calls::RecordField<'m>>>>,
     /// Fully determined record applications awaiting a request for nominal
     /// identity.
     record_applications: BTreeMap<usize, calls::RecordApplication<'m>>,
-    /// Closed imported applications used as source annotations only after
-    /// constraints are solved.
-    imported_applications: BTreeMap<usize, calls::ImportedApplication>,
+    /// Closed nominal applications with DSLX dependencies, resolved in the
+    /// consumer's registry.
+    deferred_applications: BTreeMap<usize, Rc<calls::DeferredApplication>>,
     record_work: usize,
     /// Scalar constexpr bindings available to type dimensions and selectors.
     uses_scalar_context: bool,
@@ -340,8 +347,8 @@ impl BindingInference<'_, '_> {
             if self.nodes[a.0].nominal.is_none() {
                 self.nodes[a.0].nominal = self.nodes[b.0].nominal.take();
             }
-            if let Some(ty) = self.imported_applications.remove(&b.0) {
-                self.imported_applications.entry(a.0).or_insert(ty);
+            if let Some(ty) = self.deferred_applications.remove(&b.0) {
+                self.deferred_applications.entry(a.0).or_insert(ty);
             }
             if let Some(application) = self.record_applications.remove(&b.0) {
                 self.record_applications.entry(a.0).or_insert(application);
@@ -484,18 +491,23 @@ impl BindingInference<'_, '_> {
                 if let Some(&term) = self.nominal_types.get(name) {
                     return term;
                 }
-                let term = self.fresh();
                 if let Ok(def) = self.structs.definition(name) {
+                    let fields = def.fields.clone();
+                    let term = self.fresh();
                     self.nominal_types.insert(name.clone(), term);
                     self.nodes[term.0].nominal = Some(Type::Named(name.clone()));
-                    for field in def.fields.clone() {
+                    for field in fields {
                         let ty = self.canonical(&field.ty);
                         self.nodes[term.0]
                             .members
                             .insert(Member::Field(field.name.clone()), ty);
                     }
+                    return term;
                 }
-                term
+                if lexical && let Some(term) = self.imported_named_type(name) {
+                    return term;
+                }
+                self.fresh()
             }
             Type::ParametricBits { signed, width } => {
                 let term = self.fresh_bits();
@@ -568,9 +580,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             names: BTreeMap::new(),
             aliases: BTreeMap::new(),
             nominal_types: BTreeMap::new(),
+            reflected_imports: HashMap::new(),
             record_fields: BTreeMap::new(),
             record_applications: BTreeMap::new(),
-            imported_applications: BTreeMap::new(),
+            deferred_applications: BTreeMap::new(),
             record_work: 0,
             uses_scalar_context,
             prior_probe_types,

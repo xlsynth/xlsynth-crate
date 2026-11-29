@@ -199,7 +199,7 @@ impl ImportedStructs {
             "fn {witness}<{bindings}>() {{ let _ = map([u32:0], |_: u32| {{ let _ = {control}; let _ = {expression}; }}); }}\n"
         ));
         let bytes = template.insert_witness(owner, &declarations);
-        let (registry, mut isolated) = self.annotation_snapshot(&owner.subject, bytes)?;
+        let (mut registry, mut isolated) = self.annotation_snapshot(&owner.subject, bytes)?;
         if let Ok((module, _)) = registry.native_owner(&owner.subject, &mut isolated) {
             // Native closure rewriting inserts structs just before their
             // containing function. Start there even if later declarations

@@ -504,9 +504,10 @@ impl MatchPattern {
 pub struct Function {
     pub name: String,
     pub public: bool,
-    /// Type parameters inferred from data inputs, callback results, or the
-    /// expected return type.
+    /// Type parameter names in declaration order.
     pub type_params: Vec<String>,
+    /// Positions among all formals in the same order as `type_params`.
+    pub type_parametric_declarations: Vec<TypeParametricDeclaration>,
     /// Named, compile-time function parameters in declaration order.
     pub callback_params: Vec<CallbackParam>,
     /// Compile-time values in declaration order.
@@ -528,17 +529,17 @@ pub struct ParametricBinding {
     pub index: usize,
 }
 
-/// Position and optional default of a block type parameter. Its index counts
-/// every type, value and callback in the block's declaration.
+/// Position and optional default of a type parameter. Its index counts every
+/// type, value and callback in the declaration. Blocks may specify defaults.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TypeParametricDeclaration {
     pub index: usize,
     pub default: Option<Type>,
 }
 
-/// A block formal in source declaration order.
+/// A block or function formal in source declaration order.
 #[derive(Clone, Copy)]
-pub(crate) enum BlockParametricRef<'a> {
+pub(crate) enum CallParametricRef<'a> {
     Type(&'a str, &'a TypeParametricDeclaration),
     Value(&'a ParametricBinding),
     Callback(&'a CallbackParam),
@@ -551,7 +552,7 @@ pub(crate) enum CallParametricKind {
     Callback,
 }
 
-impl BlockParametricRef<'_> {
+impl CallParametricRef<'_> {
     pub(crate) fn kind(self) -> CallParametricKind {
         match self {
             Self::Type(..) => CallParametricKind::Type,
@@ -596,6 +597,39 @@ impl Function {
     pub fn parametric_bindings(&self) -> impl Iterator<Item = FunctionParametricRef<'_>> {
         explicit_parametric_bindings(&self.value_parametrics, &self.callback_params)
     }
+
+    /// Interleave type, value and callback formals in declaration order.
+    pub(crate) fn all_parametric_bindings(&self) -> impl Iterator<Item = CallParametricRef<'_>> {
+        all_parametric_bindings(
+            &self.type_params,
+            &self.type_parametric_declarations,
+            &self.value_parametrics,
+            &self.callback_params,
+        )
+    }
+}
+
+/// Visit type formals by absolute position, merging values and callbacks by
+/// their relative positions between them.
+pub(crate) fn all_parametric_bindings<'a>(
+    type_params: &'a [String],
+    type_declarations: &'a [TypeParametricDeclaration],
+    values: &'a [ParametricBinding],
+    callbacks: &'a [CallbackParam],
+) -> impl Iterator<Item = CallParametricRef<'a>> {
+    let mut types = type_params.iter().zip(type_declarations).peekable();
+    let mut others = explicit_parametric_bindings(values, callbacks);
+    let count = type_params.len() + values.len() + callbacks.len();
+    (0..count).filter_map(move |index| {
+        if let Some((name, decl)) = types.next_if(|(_, decl)| decl.index == index) {
+            Some(CallParametricRef::Type(name, decl))
+        } else {
+            others.next().map(|formal| match formal {
+                FunctionParametricRef::Value(v) => CallParametricRef::Value(v),
+                FunctionParametricRef::Callback(f) => CallParametricRef::Callback(f),
+            })
+        }
+    })
 }
 
 /// Merge the value and callback formals in explicit call argument order.
@@ -1398,25 +1432,13 @@ impl Block {
     }
 
     /// Interleave type, value and callback formals in declaration order.
-    pub(crate) fn all_parametric_bindings(&self) -> impl Iterator<Item = BlockParametricRef<'_>> {
-        let mut types = self
-            .type_params
-            .iter()
-            .zip(&self.type_parametric_declarations)
-            .peekable();
-        let mut others = self.parametric_bindings();
-        let count =
-            self.type_params.len() + self.value_parametrics.len() + self.callback_params.len();
-        (0..count).filter_map(move |index| {
-            if let Some((name, decl)) = types.next_if(|(_, decl)| decl.index == index) {
-                Some(BlockParametricRef::Type(name, decl))
-            } else {
-                others.next().map(|formal| match formal {
-                    FunctionParametricRef::Value(v) => BlockParametricRef::Value(v),
-                    FunctionParametricRef::Callback(f) => BlockParametricRef::Callback(f),
-                })
-            }
-        })
+    pub(crate) fn all_parametric_bindings(&self) -> impl Iterator<Item = CallParametricRef<'_>> {
+        all_parametric_bindings(
+            &self.type_params,
+            &self.type_parametric_declarations,
+            &self.value_parametrics,
+            &self.callback_params,
+        )
     }
 
     /// Visit value and callback formals in their relative declaration order.

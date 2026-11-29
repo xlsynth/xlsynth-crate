@@ -53,13 +53,15 @@ impl ImportedStructs {
     /// Read the imported module with the type information from its declaration
     /// scope.
     pub(super) fn native_owner(
-        &self,
+        &mut self,
         subject: &str,
         data: &mut ImportData,
     ) -> Result<(dslx::Module, dslx::TypeInfo), String> {
+        let index = self.probe_index;
+        self.probe_index += 1;
         let checked = self.check_probe(
             &format!("import {subject} as bx_owner;"),
-            &format!("0bx_const_owner_{}", self.constants.owners.len()),
+            &format!("0bx_declaration_owner_{index}"),
             data,
         )?;
         let import = checked

@@ -484,7 +484,7 @@ pub fn parse_module(source: &str) -> Result<Module, String> {
 /// Parse with the callable and type templates exported by the module's imports.
 pub(crate) fn parse_with_imports(
     source: &str,
-    templates: &BTreeSet<String>,
+    templates: &BTreeMap<String, CallArgumentGrammar>,
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
 ) -> Result<Module, String> {
@@ -607,18 +607,41 @@ enum LiteralTypeContext {
 /// A binding can be a callable template itself, or a module exporting
 /// templates. The syntax-only parser has no member list for a use binding.
 struct TemplateBinding {
-    direct: Option<usize>,
-    members: Option<BTreeSet<String>>,
-    /// Blocks and unresolved imports can take an explicit type argument.
-    accepts_types: bool,
+    direct: Option<(usize, CallArgumentGrammar)>,
+    members: Option<BTreeMap<String, CallArgumentGrammar>>,
 }
 
 impl TemplateBinding {
-    fn local(start: usize, accepts_types: bool) -> Self {
+    fn local(start: usize, grammar: CallArgumentGrammar) -> Self {
         Self {
-            direct: Some(start),
-            members: Some(BTreeSet::new()),
-            accepts_types,
+            direct: Some((start, grammar)),
+            members: Some(BTreeMap::new()),
+        }
+    }
+}
+
+/// Which argument syntax can occur in a callable's angle brackets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallArgumentGrammar {
+    Values,
+    Types,
+    Mixed,
+}
+
+impl CallArgumentGrammar {
+    /// Callback names follow the value grammar. Only type slots admit bare
+    /// type annotations such as tuples and parameterized records.
+    pub(crate) fn from_formals(is_type: impl Iterator<Item = bool>) -> Self {
+        let mut has_types = false;
+        let mut has_values = false;
+        for ty in is_type {
+            has_types |= ty;
+            has_values |= !ty;
+        }
+        match (has_types, has_values) {
+            (false, _) => Self::Values,
+            (true, false) => Self::Types,
+            (true, true) => Self::Mixed,
         }
     }
 }
@@ -885,7 +908,6 @@ impl<'s> Parser<'s> {
     fn new(source: &'s str, dslx_type_display: bool) -> Result<Self, String> {
         let tokens = lex(source, Dialect::Bx, None)?;
         let mut callable_templates = BTreeMap::new();
-        let mut header = None;
         let mut type_structs = BTreeMap::new();
         let mut literal_type_heads = BTreeSet::new();
         let mut braces = 0usize;
@@ -896,11 +918,23 @@ impl<'s> Parser<'s> {
                 ("type", name, "=") if braces == 0 && is_function_identifier(name) => {
                     literal_type_heads.insert(name.to_owned());
                 }
-                ("block", name, "<") => {
-                    callable_templates
-                        .insert(name.to_owned(), TemplateBinding::local(ts[1].start, true));
+                ("block", name, "<") | ("fn", name, "<") if braces == 0 => {
+                    let is_name = if ts[0].text == "fn" {
+                        is_function_identifier
+                    } else {
+                        is_identifier
+                    };
+                    let formals = declared_parametrics(&tokens[index + 3..], is_name);
+                    let grammar = CallArgumentGrammar::from_formals(
+                        formals
+                            .into_iter()
+                            .map(|(_, kind)| kind == StructParametricKind::Type),
+                    );
+                    callable_templates.insert(
+                        name.to_owned(),
+                        TemplateBinding::local(ts[1].start, grammar),
+                    );
                 }
-                ("fn", _, "<") => header = Some(ts[1]),
                 ("struct", name, "<") if braces == 0 => {
                     let kinds: Vec<_> = declared_parametrics(&tokens[index + 3..], is_identifier)
                         .into_iter()
@@ -910,17 +944,6 @@ impl<'s> Parser<'s> {
                         type_structs.insert(name.to_owned(), grammar);
                     }
                 }
-                (":", annotation, _) if annotation != "type" => {
-                    // Pure functions accept explicit value and callable
-                    // arguments.
-                    if let Some(name) = header.take() {
-                        callable_templates.insert(
-                            name.text.to_owned(),
-                            TemplateBinding::local(name.start, false),
-                        );
-                    }
-                }
-                (">", _, _) => header = None,
                 _ => { /* Other tokens do not identify a callable template. */ }
             }
         }
@@ -1254,7 +1277,7 @@ impl<'s> Parser<'s> {
     /// after a block. Local value bindings shadow a module and all its members.
     fn module_with_imports(
         &mut self,
-        templates: Option<&BTreeSet<String>>,
+        templates: Option<&BTreeMap<String, CallArgumentGrammar>>,
     ) -> Result<Module, String> {
         if self
             .tokens
@@ -1266,18 +1289,19 @@ impl<'s> Parser<'s> {
                 let name = path.components.pop().expect("parsed use leaf");
                 let binding = TemplateBinding {
                     direct: templates
-                        .is_none_or(|known| known.contains(&name))
-                        .then_some(start),
-                    members: templates.map(|_| BTreeSet::new()),
-                    accepts_types: true,
+                        .map_or(Some(CallArgumentGrammar::Mixed), |known| {
+                            known.get(&name).copied()
+                        })
+                        .map(|grammar| (start, grammar)),
+                    members: templates.map(|_| BTreeMap::new()),
                 };
                 imports.insert(name, binding);
             })?;
-            for name in templates.into_iter().flatten() {
+            for (name, grammar) in templates.into_iter().flatten() {
                 if let Some((head, member)) = name.split_once("::")
                     && let Some(members) = imports.get_mut(head).and_then(|b| b.members.as_mut())
                 {
-                    members.insert(member.to_owned());
+                    members.insert(member.to_owned(), *grammar);
                 }
             }
             self.literal_type_heads.extend(imports.keys().cloned());
@@ -1894,6 +1918,7 @@ impl<'s> Parser<'s> {
     fn function(&mut self, public: bool) -> Result<Function, String> {
         let name = self.ident()?;
         let mut type_params = Vec::new();
+        let mut type_parametric_declarations = Vec::new();
         let mut value_parametrics = Vec::new();
         let mut callback_params = Vec::new();
         if self.eat("<") {
@@ -1906,6 +1931,10 @@ impl<'s> Parser<'s> {
             self.bind_inferred_type_parameters(is_function_identifier);
             self.list(">", |p| {
                 if p.peek(1) != ":" || p.peek(2) == "type" {
+                    type_parametric_declarations.push(TypeParametricDeclaration {
+                        index: type_params.len() + callback_params.len() + value_parametrics.len(),
+                        default: None,
+                    });
                     type_params.push(p.take_identifier(is_use_identifier)?);
                     if p.eat(":") {
                         p.expect("type")?;
@@ -1943,6 +1972,7 @@ impl<'s> Parser<'s> {
             name,
             public,
             type_params,
+            type_parametric_declarations,
             callback_params,
             value_parametrics,
             params,
@@ -3990,14 +4020,7 @@ impl<'s> Parser<'s> {
         {
             self.expect("<")?;
             let mut height = 0;
-            let head = name
-                .split_once("::")
-                .map_or(name.as_str(), |(head, _)| head);
-            let accepts_types = self
-                .callable_templates
-                .get(head)
-                .is_some_and(|binding| binding.accepts_types);
-            let parametrics = self.parametric_arguments(&mut height, accepts_types)?;
+            let parametrics = self.parametric_arguments(&name, &mut height)?;
             return self.parametric_call(name, parametrics, height);
         }
         let typed_struct_args = (turbofish && type_struct)
@@ -4221,7 +4244,7 @@ impl<'s> Parser<'s> {
                 .callable_templates
                 .get(token.text)
                 .and_then(|binding| binding.direct)
-                .is_some_and(|start| {
+                .is_some_and(|(start, _)| {
                     self.value_context != ValueContext::DslxItem || start <= token.start
                 })
     }
@@ -4249,15 +4272,17 @@ impl<'s> Parser<'s> {
     /// parent.
     fn parametric_arguments(
         &mut self,
+        name: &str,
         height: &mut usize,
-        accepts_types: bool,
     ) -> Result<Vec<Expr>, String> {
+        let (head, member) = name
+            .split_once("::")
+            .map_or((name, None), |(h, m)| (h, Some(m)));
+        let accepts_types = self
+            .call_grammar(head, member)
+            .is_some_and(|g| g != CallArgumentGrammar::Values);
         self.list(">", |p| {
-            let actual = if accepts_types {
-                p.call_parametric_argument()?
-            } else {
-                p.parametric_argument()?
-            };
+            let actual = p.call_parametric_argument(accepts_types)?;
             *height = (*height).max(actual.height);
             Ok(actual.value)
         })
@@ -4265,7 +4290,7 @@ impl<'s> Parser<'s> {
 
     /// An angle-bracket actual can be a type, a typed literal, or a value.
     /// Leave names of unknown import members for the checker to resolve.
-    fn call_parametric_argument(&mut self) -> Result<ParsedExpr, String> {
+    fn call_parametric_argument(&mut self, accepts_types: bool) -> Result<ParsedExpr, String> {
         let head = self.peek(0);
         if (fixed_width(head).is_some() || head == "bool") && self.peek(1) == "::" {
             self.pos += 2;
@@ -4288,12 +4313,15 @@ impl<'s> Parser<'s> {
                 if p.eat(":") {
                     return p.annotated_literal(ty);
                 }
+                if !accepts_types {
+                    return Err(p.error("expected a value parametric argument"));
+                }
                 p.compose(ty.depth, Expr::TypeArgument(ty.value))
             });
         }
         let start = self.tokens[self.pos].start;
         let actual = self.parametric_argument()?;
-        if let Expr::Name(name) = &actual.value {
+        if accepts_types && let Expr::Name(name) = &actual.value {
             let root = name
                 .split_once("::")
                 .map_or(name.as_str(), |(root, _)| root);
@@ -4356,6 +4384,20 @@ impl<'s> Parser<'s> {
         Ok(ParsedExpr::leaf(self.named_value(name)?))
     }
 
+    /// A use without an import outline can refer to a template of either kind.
+    fn call_grammar(&self, head: &str, member: Option<&str>) -> Option<CallArgumentGrammar> {
+        let binding = self.callable_templates.get(head)?;
+        match member {
+            None => binding.direct.map(|(_, grammar)| grammar),
+            Some(member) => binding
+                .members
+                .as_ref()
+                .map_or(Some(CallArgumentGrammar::Mixed), |known| {
+                    known.get(member).copied()
+                }),
+        }
+    }
+
     /// Find the closing angle of a call or map callback reference, skipping
     /// braced expressions, dependent dimensions and parenthesized typed
     /// literals.
@@ -4381,21 +4423,24 @@ impl<'s> Parser<'s> {
         let standalone = head
             .checked_sub(1)
             .is_some_and(|i| matches!(self.tokens[i].text, "{" | ";" | "="));
-        let template = self
-            .callable_templates
-            .get(self.tokens[head].text)
-            .filter(|binding| {
-                if head == angle - 1 {
-                    binding.direct.is_some()
-                } else {
-                    binding.members.as_ref().is_none_or(|m| m.contains(name))
-                }
-            });
+        let grammar =
+            self.call_grammar(self.tokens[head].text, (head != angle - 1).then_some(name));
+        // In a tuple, a lexical value after a type-only template name can
+        // still be the right operand of '<', followed by a second comparison.
+        let template_comma = grammar.is_some()
+            && !(grammar == Some(CallArgumentGrammar::Types)
+                && self.is_visible_value(self.tokens[angle + 1].text)
+                && !self
+                    .callable_templates
+                    .contains_key(self.tokens[angle + 1].text)
+                && self.tokens[angle + 2].text == ",");
         let end = self.actual_arguments_end(
             angle,
-            standalone || template.is_some(),
+            standalone || template_comma,
             false,
-            template.is_some_and(|binding| binding.accepts_types),
+            // A value-only template can still take an annotated array literal
+            // whose element type is a tuple or another parametric type.
+            grammar.is_some(),
         )?;
         following
             .contains(&self.tokens[end + 1].text)
@@ -4598,7 +4643,7 @@ impl<'s> Parser<'s> {
         let Some(binding) = self.callable_templates.get("zero!") else {
             return false;
         };
-        let Some(start) = binding.direct else {
+        let Some((start, _)) = binding.direct else {
             return false;
         };
         if self.value_context == ValueContext::DslxItem && start > self.tokens[self.pos].start {
@@ -4922,7 +4967,7 @@ impl<'s> Parser<'s> {
         self.eat_turbofish();
         self.expect("<")?;
         let (iterable, mut height) = iterable.into_iterable();
-        let parametrics = self.parametric_arguments(&mut height, false)?;
+        let parametrics = self.parametric_arguments(&callback, &mut height)?;
         self.compose(
             height,
             Expr::NamedMap {
@@ -6346,6 +6391,13 @@ fn compare(x:u8, y:u8)->(bool,bool) { (plain < x, y > (x)) }
         let f = &module.functions[0];
         let r = Type::Named("R".into());
         assert_eq!(f.type_params, ["A", "B", "R"]);
+        assert_eq!(
+            f.type_parametric_declarations
+                .iter()
+                .map(|p| p.index)
+                .collect::<Vec<_>>(),
+            [0, 2, 4]
+        );
         assert!(f.has_inferred_parametrics());
         assert_eq!(
             f.callback_params[0].params,
@@ -6777,7 +6829,7 @@ fn make<W: u32>(data: uN[W]) -> (Local<W>, Packet<W>, packets::Packet<W>) {
     (Local<W> { data }, Packet<W> { data }, packets::Packet<W> { data })
 }
 "#;
-        let module = parse_with_imports(source, &BTreeSet::new(), &BTreeMap::new(), false)?;
+        let module = parse_with_imports(source, &BTreeMap::new(), &BTreeMap::new(), false)?;
         assert!(matches!(&module.functions[0].body, Expr::Tuple(fields)
             if fields.len() == 3 && fields.iter().all(|field| matches!(field, Expr::ParametricStruct { .. }))));
         Ok(())
@@ -6929,7 +6981,7 @@ fn wrap<T>(x: T) -> (FlowOut<T>, library::FlowOut<(T, u8)>) {
     (FlowOut<T> { pop_data: x }, library::FlowOut::<(T, u8)> { pop_data: (x, u8:0) })
 }
 "#,
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &BTreeMap::from([
                 ("FlowOut".into(), vec![StructParametricKind::Type]),
                 ("library::FlowOut".into(), vec![StructParametricKind::Type]),
@@ -6999,7 +7051,7 @@ use library;
 fn wrap<T>(value: T) -> library::Row::<T, 2> { library::Row<T> { value } }
 fn empty<T>(value: T) -> library::Row<T, 2> { library::Row::<> { value } }
 "#,
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &BTreeMap::from([(
                 "library::Row".into(),
                 vec![StructParametricKind::Type, StructParametricKind::Value],
@@ -7036,7 +7088,7 @@ block sample(clk, xs: u8[2]) -> (u8[2], u8[2]) {
     (map(ys, local::<u8:3, true>), map(ys, wire::apply::<u8:3, true>))
 }
 "#,
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &BTreeMap::new(),
             false,
         )?;
@@ -7263,7 +7315,10 @@ fn compare(a:u8, b:u8, x:u8) -> (bool,bool) { (lib::K<a,b>(x)) }
 fn compare_member(a:u8, b:u8, x:u8) -> (bool,bool) { (K < a, b > (x)) }
 fn shadow(apply:u8, a:u8, b:u8, x:u8) -> (bool,bool) { (apply < a, b > (x)) }
 "#;
-        let templates = BTreeSet::from(["lib::compose".to_string(), "apply".to_string()]);
+        let templates = BTreeMap::from([
+            ("lib::compose".to_string(), CallArgumentGrammar::Values),
+            ("apply".to_string(), CallArgumentGrammar::Values),
+        ]);
         let module = parse_with_imports(source, &templates, &BTreeMap::new(), false)?;
         assert_eq!(module_uses(source)?, module.uses);
         let Expr::ParametricCall { name, args, .. } = &module.functions[0].body else {
@@ -7314,7 +7369,7 @@ fn apply(x: u8) -> u8 { zero!<left>(x) }
             Expr::ParametricCall { parametrics, args, .. } if parametrics == &names(["left"]) && args.len() == 1
         ));
         let ambiguous = "use wire::zero!; fn f() -> u8 { zero!<Tag>() }";
-        let templates = BTreeSet::from(["zero!".to_string()]);
+        let templates = BTreeMap::from([("zero!".to_string(), CallArgumentGrammar::Values)]);
         let hinted = parse_with_imports(ambiguous, &templates, &BTreeMap::new(), false)?;
         assert!(matches!(
             &hinted.functions[0].body,
@@ -7327,6 +7382,7 @@ fn apply(x: u8) -> u8 { zero!<left>(x) }
     fn parametrics_require_well_formed_bindings_and_braced_computed_actuals() {
         for declaration in [
             "fn f<>(x:u8)->u8 {x}",
+            "fn f<T: type = u8>(x:T)->T{x}",
             "fn f<N:u32=u32:8>(x:u8)->u8 {x}",
             "fn f<F: fn(x:u8) -> u8>(x:u8)->u8 {x}",
             "fn f<F: fn(u8)->fn(u8)->u8>(x:u8)->u8 {x}",
@@ -8096,7 +8152,7 @@ block top(clk, x: (u8, bool)[2]) -> ((u8, bool)[2], (u8, bool)[2]) {
      make::<sizes::Word::MAX, (u8, bool)[2], pass, Wrapped<(u8, bool)>>(x))
 }
 "#,
-            &BTreeSet::new(),
+            &BTreeMap::new(),
             &BTreeMap::from([("sizes::Word".into(), vec![])]),
             false,
         )?;
