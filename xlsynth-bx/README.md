@@ -705,9 +705,10 @@ Type parameters take no call-site argument. Explicit value arguments and named c
 
 #### Value parametrics
 
-Declare DSLX value parametrics between angle brackets. Each binding has a
-bits, boolean, numeric enum, or struct type and is available as a constant in
-the signature and body.
+Declare DSLX value parametrics between angle brackets. Each binding is
+available as a constant in the signature and body. Bits, booleans, numeric
+enums, and structs can be named directly. For a tuple or array, use a type
+alias or an inferred type parameter, as in `fn configured<T, V: T>(x: T) -> T { V }`.
 
 ```text
 fn resize<N: u32, M: u32 = {N + u32:1}>(x: uN[N]) -> uN[M] {
@@ -1743,7 +1744,10 @@ block hold<N: u32, INIT: uN[N] = {zero!<uN[N]>()}>(clk, x: uN[N]) -> uN[N] {
 For an input of type `u8`, `hold(x)` infers `N = 8` from the input type and
 uses a zero reset value. `hold<8, u8:255>(x)` selects a different reset
 value. A type-generic declaration can likewise write `hold<T, INIT: T>` and
-infer `T` from a port of type `T`. An explicit `INIT` must be constexpr.
+infer `T` from a port of type `T`, including a tuple or array payload. For
+example, with `const IDLE = (false, u8:0);` and `packet: (bool, u8)`,
+`hold<IDLE>(packet)` uses `IDLE` as the register's reset value. An explicit
+`INIT` must be constexpr and match the inferred payload type.
 
 For a block declared as `route<SPLIT: bool = {false}>`,
 `route(data)` binds `SPLIT` to `false` and `route<true>(data)` binds it to

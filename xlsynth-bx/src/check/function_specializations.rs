@@ -12,7 +12,7 @@ use super::generic_blocks::{Bindings, TypeArgument};
 use super::{
     BodyChecker, BodyKind, CheckedFunction, ConstantBudgets, Declarations, Function,
     FunctionInterface, ImportResolver, MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE,
-    StructTable, TypeResolver, dependency_order, source_type_nodes,
+    StructTable, TypeResolver, TypeShape, dependency_order, source_type_nodes,
 };
 use crate::ast::{ConstAssert, ConstDef, EnumDef, ExternFn, Module, Type, TypeAlias};
 use crate::typed::BoundParametricValue;
@@ -67,6 +67,31 @@ pub(super) enum ExplicitEnvironment<'m> {
     DataTypes(&'m str, Vec<Option<TypeArgument>>),
     Value(usize, BoundParametricValue),
     Callback(usize, CallbackSource<'m>),
+}
+
+impl StructTable<'_> {
+    /// Source storage of an aggregate value annotation. Scalar formals use a
+    /// fixed type charge.
+    pub(super) fn aggregate_value_shape(&self, ty: &Type) -> Result<TypeShape, String> {
+        match ty {
+            Type::Tuple(_) | Type::Array { .. } => self.type_shape(ty, MAX_ELABORATION_DEPTH),
+            _ => Ok(TypeShape::LEAF),
+        }
+    }
+
+    /// Hashing a value key visits its IR value and the nominal source names in
+    /// its type.
+    fn function_value_key_work<'v>(
+        &self,
+        values: impl IntoIterator<Item = &'v BoundParametricValue>,
+    ) -> Result<usize, String> {
+        values.into_iter().try_fold(0usize, |work, value| {
+            let names = self.aggregate_value_shape(&value.ty)?.name_bytes;
+            Ok(work
+                .saturating_add(constant_work(&value.value))
+                .saturating_add(names))
+        })
+    }
 }
 
 /// The target and type variables determined by a callback in one environment.
@@ -164,15 +189,15 @@ impl<'m> FunctionSpecializations<'m> {
     pub(super) fn explicit_environment(
         &mut self,
         key: ExplicitEnvironment<'m>,
+        structs: &StructTable,
     ) -> Result<usize, String> {
         let work = match &key {
             ExplicitEnvironment::DataTypes(_, types) => types
                 .iter()
                 .flatten()
                 .fold(types.len(), |sum, ty| sum.saturating_add(ty.source_nodes)),
-            ExplicitEnvironment::Value(_, value) => {
-                source_type_nodes(&value.ty).saturating_add(constant_work(&value.value))
-            }
+            ExplicitEnvironment::Value(_, value) => source_type_nodes(&value.ty)
+                .saturating_add(structs.function_value_key_work([value])?),
             ExplicitEnvironment::Callback(_, _) => 1,
         };
         self.charge_bindings(1usize.saturating_add(work))?;
@@ -180,13 +205,11 @@ impl<'m> FunctionSpecializations<'m> {
         Ok(*self.explicit_environments.entry(key).or_insert(next))
     }
 
-    pub(super) fn explicit_value_type(&self, environment: usize) -> Option<Type> {
-        self.explicit_value_types.get(&environment).cloned()
+    pub(super) fn explicit_value_type(&self, environment: usize) -> Option<&Type> {
+        self.explicit_value_types.get(&environment)
     }
 
     pub(super) fn record_explicit_value_type(&mut self, environment: usize, ty: &Type) {
-        // Value annotations are scalar or nominal leaves. The environment
-        // lookup already charged storage for this entry.
         self.explicit_value_types.insert(environment, ty.clone());
     }
 
@@ -208,16 +231,11 @@ impl<'m> FunctionSpecializations<'m> {
         &mut self,
         f: &'m Function,
         supplied: &SuppliedParametrics,
+        structs: &StructTable,
     ) -> Result<Option<Rc<BoundValueSignature>>, String> {
         let type_work: usize = supplied.types.iter().map(|t| t.source_nodes).sum();
-        let work = supplied
-            .values
-            .iter()
-            .flatten()
-            .fold(type_work + supplied.values.len(), |sum, v| {
-                sum.saturating_add(constant_work(&v.value))
-            });
-        self.charge_bindings(work)?;
+        let value_work = structs.function_value_key_work(supplied.values.iter().flatten())?;
+        self.charge_bindings(value_work.saturating_add(type_work + supplied.values.len()))?;
         Ok(self
             .value_signatures
             .get(f.name.as_str())
@@ -654,12 +672,10 @@ impl<'m> BodyChecker<'_, 'm> {
                 None => Vec::new(),
             };
             let type_work: usize = types.iter().map(|ty| ty.source_nodes).sum();
-            let work = values
-                .iter()
-                .fold(type_work + targets.len() + values.len(), |sum, v| {
-                    sum.saturating_add(constant_work(&v.value))
-                });
-            registry.charge_bindings(work)?;
+            let value_work = self.structs.function_value_key_work(values)?;
+            registry.charge_bindings(
+                value_work.saturating_add(type_work + targets.len() + values.len()),
+            )?;
             let key = FunctionKey {
                 template: &template.name,
                 types,
