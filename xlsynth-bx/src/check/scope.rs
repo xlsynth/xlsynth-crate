@@ -1949,7 +1949,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         Expr::Bool(_) | Expr::ByteString(_) | Expr::Literal { ty: None, .. } => {
             /* No names to capture. */
         }
-        Expr::Literal { ty: Some(ty), .. } => rename_type(ty, aliases),
+        Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => rename_type(ty, aliases),
         Expr::Zero(ty) => {
             rename_type(ty, aliases);
             if let Some(alias) = aliases.get("zero!") {

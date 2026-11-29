@@ -1723,7 +1723,22 @@ Here the type of `packet` gives `T = Packet`. The valid register clears on reset
 
 Use `<T, U>` to declare multiple type parameters. You can also spell a type parameter `<T: type>`. Parameters can occur within tuples or fixed-size arrays, as in `pair: (T, U[2])`. Repeated occurrences must agree on the concrete type, including signedness and struct identity. `bool` and `u1` are equivalent.
 
-Use a call binding to supply the arguments for inference. When a payload literal is the only source for its type, give it a width, as in `let stage = pipe_reg(valid, u32:0);`. A concrete wrapper such as `packet_stage` supplies a top for compilation. BX validates each generic signature at declaration time, then checks the body at the concrete types of each instantiated specialization.
+A block call can supply types explicitly, as in `pipe_reg<Packet>(valid, packet)` or `pipe_reg::<u32>(valid, 0)`. Supply explicit arguments in declaration order. A value or callback argument can skip a type parameter that BX will default or infer.
+
+BX resolves the parametric list from left to right, as DSLX does for functions. Declare a type before a value or callback that uses it, as in `<T: type, INIT: T>` or `<T: type = u8, F: fn(T) -> T>`. A type can still acquire its concrete binding later from a data port, a callback result, or the expected result at the call site.
+
+A type default can refer to earlier type and value parameters. The current type name also shadows any outer declaration in its own default, so `<T: type = T>` requires an explicit type argument. Here `N` gives `T` a default bit width.
+
+```text
+#[allow(combinational_block)]
+block width<N: u32 = {32}, T: type = uN[N]>() -> u32 {
+    bit_count<T>()
+}
+```
+
+`width()` returns 32, `width<12>()` returns 12, and `width<12, u8>()` returns 8. An explicit type overrides its default. When the type argument is omitted, the declared default determines the port type even if a data argument or expected result has another type. Those operands must still match the specialized signature.
+
+When a payload literal is the only source for an inferred type, give it a width, as in `let stage = pipe_reg(valid, u32:0);`. A concrete wrapper such as `packet_stage` supplies a top for compilation. BX validates each generic signature at declaration time, then checks the body at the concrete types of each instantiated specialization.
 
 ### Value parametrics on blocks
 
@@ -1746,7 +1761,7 @@ uses a zero reset value. `hold<8, u8:255>(x)` selects a different reset
 value. A type-generic declaration can likewise write `hold<T, INIT: T>` and
 infer `T` from a port of type `T`, including a tuple or array payload. For
 example, with `const IDLE = (false, u8:0);` and `packet: (bool, u8)`,
-`hold<IDLE>(packet)` uses `IDLE` as the register's reset value. An explicit
+`hold<IDLE>(packet)` and `hold<(bool, u8), IDLE>(packet)` both use `IDLE` as the register's reset value. An explicit
 `INIT` must be constexpr and match the inferred payload type.
 
 For a block declared as `route<SPLIT: bool = {false}>`,

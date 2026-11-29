@@ -1142,6 +1142,220 @@ pub block circuit(clk, x: bounds::Word) -> (u8, u32[3], u32[2]) {
 }
 
 #[test]
+fn imported_blocks_resolve_explicit_types_and_type_defaults_in_their_own_scopes()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "native.x", "pub type Word = u12;")?;
+    write_module(
+        dir.path(),
+        "library.bx",
+        r#"
+const OFFSET = u32:4;
+pub type Word = u11;
+#[allow(combinational_block)]
+pub block width<N: u32, T: type = uN[N + OFFSET]>(clk) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block measure<T>(clk) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block measured_input<T>(clk, data: T) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block shadow<T: type = Word, Word: type = u16>(clk, data: T) -> u32 {
+    bit_count<T>() + bit_count<Word>()
+}
+#[allow(combinational_block)]
+pub block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub fn inc(x: u8) -> u8 { x + u8:1 }
+"#,
+    )?;
+    let source = r#"
+use library;
+use native;
+type Word = u8;
+const OFFSET = u32:1;
+pub block circuit(clk, x: u8) -> (u32, u32, u32, u32, u32, u8) {
+    let data = 3;
+    let bumped = library::apply<Word, inc>(data);
+    let default_width = library::width<3>();
+    let native_data = 3;
+    let native_width = library::measured_input<native::Word>(native_data);
+    let bx_width = library::measure<library::Word>();
+    let tuple_width = library::measure<(Word, bool)>();
+    let shadow_data = 4;
+    let shadow_width = library::shadow(shadow_data);
+    (default_width, native_width, bx_width, tuple_width, shadow_width, x + bumped)
+}
+use library::inc;
+"#;
+    let options = search_paths(&[dir.path()]);
+    assert_eq!(
+        run(compile_design(source, &options)?, 19)?,
+        IrValue::parse_typed(
+            "(bits[32]:7, bits[32]:12, bits[32]:11, bits[32]:9, bits[32]:27, bits[8]:23)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn block_parametric_annotations_resolve_before_a_later_type_formal() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "operations.bx",
+        r#"
+type Word = u11;
+#[allow(combinational_block)]
+pub block apply<F: fn(Word) -> Word, Word: type = u8>(clk, x: Word) -> Word {
+    F(x as u11) as Word
+}
+#[allow(combinational_block)]
+pub block constant<V: Word, Word: type = u8>(clk) -> Word { V as Word }
+#[allow(combinational_block)]
+pub block self_width<Word: type = Word>(clk) -> u32 { bit_count<Word>() }
+"#,
+    )?;
+    let source = r#"
+use operations;
+type Word = u16;
+fn increment(x: u11) -> u11 { x + u11:1 }
+pub block circuit(clk, x: u8) -> u8 {
+    let data = 7;
+    let bumped = operations::apply<increment>(data);
+    let value = 259;
+    let c = operations::constant<value>();
+    let width = operations::self_width<u8>();
+    x + bumped + c + (width as u8)
+}
+"#;
+    assert_eq!(
+        run(compile_design(source, &search_paths(&[dir.path()]))?, 19)?,
+        IrValue::make_ubits(8, 38)?
+    );
+    let no_actual = source.replace("self_width<u8>()", "self_width()");
+    assert!(check_source_with_options(&no_actual, &search_paths(&[dir.path()])).is_err());
+    for annotation in ["F: fn(Word) -> Word", "V: Word"] {
+        write_module(
+            dir.path(),
+            "operations.bx",
+            &format!("pub block hold<{annotation}, Word: type = u8>(clk, x: Word) -> Word {{ x }}"),
+        )?;
+        let error =
+            check_source_with_options("use operations;", &search_paths(&[dir.path()])).unwrap_err();
+        assert!(
+            error.contains("unknown name 'Word' in BX module 'operations'"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn braced_parametric_names_keep_their_value_or_callback_meaning() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        "pub type Word = u8; pub const OFFSET = u8:3;",
+    )?;
+    write_module(
+        dir.path(),
+        "ops.bx",
+        r#"
+pub fn inc(x: u8) -> u8 { x + u8:1 }
+#[allow(combinational_block)]
+block apply<T, V: T, F: fn(T) -> T>(clk, x: T) -> T { F(x + V) }
+#[allow(combinational_block)]
+pub block forward<T, V: T, F: fn(T) -> T>(clk, x: T) -> T {
+    let y = const if false { apply<{V}, {F}>(x) } else { apply<{V}, {inc}>(x) };
+    y
+}
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use native;
+use ops;
+pub block circuit(clk, x: u8) -> u8 {
+    let data = 2;
+    let y = ops::forward<{native::OFFSET}, {ops::inc}>(data);
+    x + y
+}
+"#;
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(run(package, 19)?, IrValue::make_ubits(8, 25)?);
+    }
+
+    let measure = r#"
+use native;
+#[allow(combinational_block)]
+block width<T>(clk) -> u32 { bit_count<T>() }
+pub block circuit(clk) -> u32 { let y = width<{ARG}>(); y }
+enum Mode: u2 { A = 1 }
+"#;
+    for imports in ["", "use ops;"] {
+        for arg in ["Mode", "native::Word"] {
+            let source = format!("{imports}{}", measure.replace("ARG", arg));
+            assert!(
+                check_source_with_options(&source, &options).is_err(),
+                "{source}"
+            );
+            let parsed = parse_module(&source)?;
+            assert!(
+                check_module_with_options(&parsed, &options).is_err(),
+                "{source}"
+            );
+        }
+    }
+    let wrong = r#"
+use native;
+use ops;
+#[allow(combinational_block)]
+block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub block circuit(clk, x: u8) -> u8 {
+    let y = apply<{native::Word}, ops::inc>(x);
+    y
+}
+"#;
+    assert!(check_module_with_options(&parse_module(wrong)?, &options).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_block_type_leaves_the_result_width_inferable() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "native.x", "pub type Word = u8;")?;
+    write_module(dir.path(), "ops.bx", "pub fn inc(x: u8) -> u8 { x + u8:1 }")?;
+    let source = r#"
+use native;
+#[allow(combinational_block)]
+block resize<T, N: u32>(clk, x: T) -> uN[N] { x as uN[N] }
+#[allow(combinational_block)]
+block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub block circuit(clk, x: u8) -> u16 {
+    let adjusted = apply<native::Word, inc>(x);
+    let y = resize<native::Word>(adjusted);
+    y
+}
+use ops::inc;
+"#;
+    let options = search_paths(&[dir.path()]);
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(run(package, 19)?, IrValue::make_ubits(16, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_templates_keep_callback_and_value_actuals_in_their_respective_scopes()
 -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;

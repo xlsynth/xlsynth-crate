@@ -55,7 +55,7 @@ struct AggregateProjection {
 pub(crate) struct ImportedStructs {
     graph: Rc<OutlineGraph>,
     /// Native source locations for this import graph's frozen modules.
-    pub(crate) files: Option<NativeSourceFiles>,
+    pub(crate) files: Option<Rc<NativeSourceFiles>>,
     bindings: HashMap<dslx::StructDef, StructBinding>,
     declarations: BTreeMap<DeclId, dslx::StructDef>,
     struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
@@ -111,7 +111,7 @@ impl ImportedStructs {
             .then(|| graph.native_source_files())
             .transpose()?;
         let mut data = files.as_ref().map(NativeSourceFiles::import_data);
-        let registry = Self::for_snapshot(Rc::new(graph), files);
+        let registry = Self::for_snapshot(Rc::new(graph), files.map(Rc::new));
         if let Some(data) = data.as_mut() {
             for (index, path) in uses.iter().enumerate() {
                 let subject = path.components.join(".");
@@ -136,7 +136,7 @@ impl ImportedStructs {
 
     /// Pair the frozen declaration graph with the native handles of one
     /// snapshot.
-    fn for_snapshot(graph: Rc<OutlineGraph>, files: Option<NativeSourceFiles>) -> Self {
+    fn for_snapshot(graph: Rc<OutlineGraph>, files: Option<Rc<NativeSourceFiles>>) -> Self {
         Self {
             graph,
             files,
@@ -182,6 +182,11 @@ impl ImportedStructs {
     /// touching live import state.
     pub(crate) fn isolated_formal_types(&self) -> Self {
         Self::for_snapshot(Rc::clone(&self.graph), None)
+    }
+
+    /// Start an independent native context over the existing frozen files.
+    pub(crate) fn isolated_native_types(&self) -> Self {
+        Self::for_snapshot(Rc::clone(&self.graph), self.files.clone())
     }
 
     /// Reuse a record specialization that ordinary checking has already

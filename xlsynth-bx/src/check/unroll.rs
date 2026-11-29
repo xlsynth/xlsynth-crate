@@ -4,8 +4,9 @@ use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
-    BindingPattern, ForIterable, FunctionParametricRef, MapExpr, ScopeStatement, StructArgumentRef,
-    StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
+    BindingPattern, BlockParametricRef, CallParametricKind, ForIterable, FunctionParametricRef,
+    MapExpr, ScopeStatement, StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor,
+    UnrollMap, align_call_parametrics,
 };
 use crate::infer_literal::BindingWidths;
 use crate::typed::TypedIterable;
@@ -220,9 +221,12 @@ impl BodyChecker<'_, '_> {
             if self.loop_values.contains_key(target) {
                 return Err(format!("'{target}' names a loop-local value"));
             }
-            self.check_block_call_signature(
+            let positions = self.check_block_call_signature(
                 target,
-                parametrics.len(),
+                &parametrics
+                    .iter()
+                    .map(|p| self.is_type_actual(p))
+                    .collect::<Vec<_>>(),
                 self.function_values.contains_key(target)
                     || (!parametrics.is_empty() && self.names.contains(target)),
             )?;
@@ -252,7 +256,7 @@ impl BodyChecker<'_, '_> {
                 }
                 binding
             };
-            return self.block_call(&binding, target, parametrics, args, expected);
+            return self.block_call(&binding, target, parametrics, &positions, args, expected);
         }
         self.scoped_result(expr, expected, structural)
     }
@@ -1214,26 +1218,57 @@ impl BodyChecker<'_, '_> {
 
     /// Check names in block defaults before any call selects their concrete
     /// values.
-    pub(super) fn check_block_default_names(&mut self, block: &Block) -> Result<(), String> {
+    pub(super) fn check_block_default_names<'b>(
+        &mut self,
+        block: &'b Block,
+    ) -> Result<BTreeMap<&'b str, (Type, TypeShape)>, String> {
+        let mut fixed = BTreeMap::new();
         self.function_position = self.function_position.map(|at| at.saturating_sub(1));
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut locals = LexicalScope::root(&self.names, &visited);
-        for formal in block.parametric_bindings() {
+        let names = self.names.clone();
+        let mut locals = LexicalScope::root(&names, &visited);
+        self.function_type_bindings = Some(Bindings::new(&[]));
+        for formal in block.all_parametric_bindings() {
             match formal {
-                FunctionParametricRef::Value(binding) => {
+                BlockParametricRef::Type(name, decl) => {
+                    self.function_type_bindings
+                        .as_mut()
+                        .expect("block type formals")
+                        .declare_type_parameter(name);
+                    if let Some(default) = &decl.default {
+                        self.check_type_names(default, &locals)
+                            .and_then(|()| {
+                                // Validate a fixed default even in an unused
+                                // template. A dependent default needs a
+                                // concrete specialization.
+                                if SourceNode::Annotation(default)
+                                    .free_lookup_names()
+                                    .all(|n| {
+                                        !locals.contains(n)
+                                            && !self
+                                                .type_bindings()
+                                                .is_some_and(|types| types.declares(n))
+                                    })
+                                {
+                                    fixed.insert(name, self.source_type_with_shape(default)?);
+                                }
+                                Ok(())
+                            })
+                            .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
+                    }
+                }
+                BlockParametricRef::Value(binding) => {
                     locals.bind(&binding.name, LexicalKind::Constant);
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)
                             .map_err(|e| format!("default for '{}': {e}", binding.name))?;
                     }
                 }
-                FunctionParametricRef::Callback(callback) => {
-                    locals.bind_pattern_name(&callback.name)
-                }
+                BlockParametricRef::Callback(callback) => locals.bind_pattern_name(&callback.name),
             }
         }
-        Ok(())
+        Ok(fixed)
     }
 
     /// Resolve names at a template's declaration while leaving concrete types
@@ -1837,7 +1872,7 @@ impl BodyChecker<'_, '_> {
     fn check_lexical_block_call(
         &self,
         name: &str,
-        parametric_count: usize,
+        type_actuals: &[bool],
         hidden: bool,
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
@@ -1847,7 +1882,7 @@ impl BodyChecker<'_, '_> {
         if locals.in_const_arm && self.kind == BodyKind::Block && !locals.in_lambda && !hidden {
             self.reject_type_parameter_value(name)?;
         } else {
-            self.check_block_call_signature(name, parametric_count, hidden)?;
+            self.check_block_call_signature(name, type_actuals, hidden)?;
         }
         self.has_block_only_behavior.set(true);
         Ok(())
@@ -1941,7 +1976,7 @@ impl BodyChecker<'_, '_> {
             Expr::Bool(_) | Expr::ByteString(_) | Expr::Literal { ty: None, .. } => {
                 /* No names to resolve. */
             }
-            Expr::Zero(ty) | Expr::Literal { ty: Some(ty), .. } => {
+            Expr::TypeArgument(ty) | Expr::Zero(ty) | Expr::Literal { ty: Some(ty), .. } => {
                 if matches!(expr, Expr::Zero(_))
                     && !locals.contains("zero!")
                     && self.callback_index("zero!").is_some()
@@ -2003,7 +2038,7 @@ impl BodyChecker<'_, '_> {
                             if self.kind == BodyKind::Function || locals.in_lambda {
                                 return Err(format!("pure function cannot call block '{name}'"));
                             }
-                            self.check_lexical_block_call(name, 0, false, locals)?;
+                            self.check_lexical_block_call(name, &[], false, locals)?;
                             child_initializer = true;
                         } else if self.kind != BodyKind::Function
                             && !locals.in_lambda
@@ -2014,7 +2049,7 @@ impl BodyChecker<'_, '_> {
                             // A hardware port or wire can share the structural
                             // child's name. A nearer lexical or iteration
                             // binder shadows it.
-                            self.check_lexical_block_call(name, 0, false, locals)?;
+                            self.check_lexical_block_call(name, &[], false, locals)?;
                             child_initializer = true;
                         }
                     }
@@ -2033,10 +2068,20 @@ impl BodyChecker<'_, '_> {
             } => {
                 let block = self.decls.is_block(name) && self.callback_index(name).is_none();
                 let template = self.decls.function_templates.get(name.as_str());
+                let type_actuals: Vec<_> = parametrics
+                    .iter()
+                    .map(|arg| {
+                        self.is_type_actual_in(arg, |name, head| {
+                            self.lexical_kind(locals, head).map(|kind| {
+                                name == head && matches!(kind, LexicalKind::TypeAlias { .. })
+                            })
+                        })
+                    })
+                    .collect();
                 if block {
                     self.check_lexical_block_call(
                         name,
-                        parametrics.len(),
+                        &type_actuals,
                         self.lexical_callee_hidden(name, locals),
                         locals,
                     )?;
@@ -2054,23 +2099,40 @@ impl BodyChecker<'_, '_> {
                     self.check_value_name(name, locals, /* callee= */ true)?;
                 }
                 let block_formals = self.decls.templates.get(name.as_str()).filter(|_| block);
-                let mut formals = block_formals
-                    .into_iter()
-                    .flat_map(|t| t.block.parametric_bindings())
-                    .chain(template.into_iter().flat_map(|f| f.parametric_bindings()));
+                let mut formals = align_call_parametrics(
+                    block_formals
+                        .into_iter()
+                        .flat_map(|t| {
+                            t.block
+                                .all_parametric_bindings()
+                                .map(|formal| formal.kind())
+                        })
+                        .chain(template.into_iter().flat_map(|f| {
+                            f.parametric_bindings().map(|formal| match formal {
+                                FunctionParametricRef::Callback(_) => CallParametricKind::Callback,
+                                FunctionParametricRef::Value(_) => CallParametricKind::Value,
+                            })
+                        })),
+                    &type_actuals,
+                )
+                .filter_map(|(kind, actual)| actual.map(|_| kind));
                 let skipped_child = block && locals.in_const_arm;
-                for actual in parametrics {
-                    if skipped_child
+                for (actual, is_type) in parametrics.iter().zip(type_actuals.iter()) {
+                    let kind = formals.next();
+                    if block
+                        && *is_type
                         && let Expr::Name(name) = actual
+                    {
+                        self.check_type_names(&Type::Named(name.clone()), locals)?;
+                    } else if skipped_child
+                        && let Expr::Name(name) = actual.parametric_operand()
                         && self.callback_index(name).is_some()
                         && !locals.contains(name)
                     {
                         // The caller's callback is in scope. Forwarding it is
                         // checked when a selected child binds its arguments.
                         locals.visited.set(locals.visited.get().saturating_add(1));
-                    } else if !skipped_child
-                        && matches!(formals.next(), Some(FunctionParametricRef::Callback(_)))
-                    {
+                    } else if !skipped_child && matches!(kind, Some(CallParametricKind::Callback)) {
                         self.check_callback_argument_names(actual, locals)?;
                     } else {
                         self.check_expr_names(actual, locals)?;

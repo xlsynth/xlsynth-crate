@@ -168,6 +168,12 @@ fn module_nodes(module: &Module, include_tests: bool) -> Vec<SourceNode<'_>> {
         pending.extend(signature(&b.params, &b.result));
         pending.extend(callbacks(&b.callback_params));
         pending.extend(parametrics(&b.value_parametrics));
+        pending.extend(
+            b.type_parametric_declarations
+                .iter()
+                .filter_map(|p| p.default.as_ref())
+                .map(Annotation),
+        );
         pending.extend(b.statements.iter().map(Statement));
         pending.push(Expression(&b.output));
     }
@@ -212,8 +218,10 @@ pub(super) fn validate_match_pattern_size(arms: &[MatchArm]) -> Result<(), Strin
 
 #[cfg(test)]
 mod tests {
-    use super::validate_tuple_pattern_bindings;
-    use crate::ast::{Expr, MatchArm, MatchPattern};
+    use super::{
+        needs_constexpr_operands, validate_source_match_patterns, validate_tuple_pattern_bindings,
+    };
+    use crate::ast::{Expr, MatchArm, MatchPattern, Type};
     use crate::{check_module, parse_module};
 
     #[test]
@@ -241,6 +249,32 @@ mod tests {
                 diagnostic
             );
         }
+    }
+
+    #[test]
+    fn checks_const_match_patterns_in_block_type_defaults() -> Result<(), String> {
+        let mut module = parse_module(
+            r#"
+block stage<FLAG: bool, T: type = uN[const match FLAG { true => u32:8, false => u32:4 }]>()
+    -> bool { true }
+"#,
+        )?;
+        assert!(needs_constexpr_operands(&module, false));
+        validate_source_match_patterns(&module)?;
+        let Some(Type::ParametricBits { width, .. }) =
+            &mut module.blocks[0].type_parametric_declarations[0].default
+        else {
+            panic!("expected a parametric bit type");
+        };
+        let Expr::ConstMatch { arms, .. } = width.as_mut() else {
+            panic!("expected a constexpr width selected by a match");
+        };
+        arms[0].patterns[0] = MatchPattern::Rest;
+        assert_eq!(
+            validate_source_match_patterns(&module),
+            Err("rest marker requires a tuple pattern".into())
+        );
+        Ok(())
     }
 
     /// Find the pattern inside a tuple that is cloned during scope capture.

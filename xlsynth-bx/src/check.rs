@@ -409,6 +409,11 @@ struct BlockPortLayout {
 /// A source block with symbolic data ports and a result in its declaration
 /// scope.
 struct BlockTemplate<'m> {
+    /// Declaration-scope defaults whose types are independent of the call.
+    fixed_type_defaults: BTreeMap<&'m str, (Type, TypeShape)>,
+    /// Earlier value bindings used to resolve type defaults in declaration
+    /// order.
+    values_for_type_defaults: BTreeSet<&'m str>,
     block: &'m Block,
     /// Parametrics that need the caller's result type to choose a
     /// specialization.
@@ -597,6 +602,27 @@ impl<'m> BlockSpecializations<'m> {
         }
     }
 
+    /// Reserve storage for concrete arguments and callback signatures across
+    /// block calls.
+    fn charge_binding_storage(&mut self, description: &str, work: usize) -> Result<(), String> {
+        self.expansion_work = self.expansion_work.saturating_add(work);
+        if self.expansion_work > MAX_TYPE_SIZE {
+            return Err(format!(
+                "{description} exceed the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Scalar type arguments have fixed lookup cost. Aggregates and nominal
+    /// names copy additional syntax when the specialization key is built.
+    fn charge_type_argument(&mut self, shape: TypeShape) -> Result<(), String> {
+        self.charge_binding_storage(
+            "block type arguments",
+            shape.source_nodes - 1 + shape.name_bytes,
+        )
+    }
+
     /// Assign one name and interface per binding tuple. Recursive calls can
     /// otherwise request a different (and growing) payload type at each step.
     fn intern(
@@ -671,27 +697,27 @@ impl<'m> BlockSpecializations<'m> {
             &bindings,
             &parametric_values,
         )?;
-        // Distinct explicit bindings can replicate the same wide ports.
-        // Charge the fully bound interface before cloning its concrete types.
+        // A new specialization retains one slot for each type and value
+        // binding. Charge its interface before cloning the concrete ports.
         let mut formal_nodes = 0;
-        let charge_signature = !callbacks.is_empty() || !parametric_values.is_empty();
-        if charge_signature {
-            self.expansion_work = self.expansion_work.saturating_add(parametric_values.len());
-            let (ports, parameters) = match &concrete_ports {
-                Some(ports) => (ports, None),
-                None => (&template.ports, Some(&bindings)),
-            };
-            for ty in ports.params.iter().map(|p| &p.ty).chain([&ports.result]) {
-                let shape = types
-                    .structs
-                    .formal_shape(ty, MAX_ELABORATION_DEPTH, parameters)?;
-                formal_nodes += shape.ir_nodes;
-                self.expansion_work = self.expansion_work.saturating_add(shape.ir_nodes);
-                if self.expansion_work > MAX_TYPE_SIZE {
-                    return Err(format!(
-                        "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-                    ));
-                }
+        self.expansion_work = self
+            .expansion_work
+            .saturating_add(key.types.len())
+            .saturating_add(parametric_values.len());
+        let (ports, parameters) = match &concrete_ports {
+            Some(ports) => (ports, None),
+            None => (&template.ports, Some(&bindings)),
+        };
+        for ty in ports.params.iter().map(|p| &p.ty).chain([&ports.result]) {
+            let shape = types
+                .structs
+                .formal_shape(ty, MAX_ELABORATION_DEPTH, parameters)?;
+            formal_nodes += shape.ir_nodes;
+            self.expansion_work = self.expansion_work.saturating_add(shape.ir_nodes);
+            if self.expansion_work > MAX_TYPE_SIZE {
+                return Err(format!(
+                    "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
+                ));
             }
         }
         let BlockPortTypes { params, result } = if let Some(ports) = concrete_ports {
@@ -729,15 +755,13 @@ impl<'m> BlockSpecializations<'m> {
             types.structs,
             None,
         )?;
-        if charge_signature {
-            self.expansion_work = self
-                .expansion_work
-                .saturating_add(interface.port_type_nodes.saturating_sub(formal_nodes));
-            if self.expansion_work > MAX_TYPE_SIZE {
-                return Err(format!(
-                    "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
-                ));
-            }
+        self.expansion_work = self
+            .expansion_work
+            .saturating_add(interface.port_type_nodes.saturating_sub(formal_nodes));
+        if self.expansion_work > MAX_TYPE_SIZE {
+            return Err(format!(
+                "block signature exceeds the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
+            ));
         }
         let symbol = loop {
             let candidate = format!("{name}__{}", self.next_id);
@@ -956,7 +980,7 @@ impl Declarations<'_> {
 }
 
 /// Checked nominal BX and DSLX types, with cached sizes for struct layouts.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct StructTable<'m> {
     enums: BTreeMap<String, CheckedEnum>,
     imported_enum_count: usize,
@@ -3699,6 +3723,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 
     /// Resolve a source annotation and register its concrete fields.
     fn source_type(&mut self, source: &Type) -> Result<Type, String> {
+        self.source_type_with_shape(source).map(|(ty, _)| ty)
+    }
+
+    /// Retain the validated layout when a specialization needs to budget its
+    /// concrete type.
+    fn source_type_with_shape(&mut self, source: &Type) -> Result<(Type, TypeShape), String> {
         self.decls
             .check_type_visibility(source, self.function_position, |name| {
                 self.local_type_aliases.contains_key(name)
@@ -3706,8 +3736,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             })?;
         let ty = self.concrete_annotation(source)?;
         self.structs.update_imports(self.resolver)?;
-        self.structs.validate_type(&ty)?;
-        Ok(ty)
+        let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
+        Ok((ty, shape))
     }
 
     /// Instantiate a type from a resolved block signature at a call site.
@@ -3788,6 +3818,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         binding: &str,
         target: &str,
         parametrics: &[Expr],
+        positions: &[Option<usize>],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
@@ -3795,7 +3826,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let spec;
         let template = self.decls.templates.get(target);
         let (symbol, child) = if let Some(template) = template {
-            let call = self.generic_inputs(template, args, parametrics, expected)?;
+            let call = self.generic_inputs(template, args, parametrics, positions, expected)?;
             spec = call.specialization;
             prepared = Some(call.inputs.into_iter());
             (spec.name.as_str(), &spec.interface)
@@ -3877,9 +3908,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     fn check_block_call_signature(
         &self,
         target: &str,
-        count: usize,
+        type_actuals: &[bool],
         hidden: bool,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Option<usize>>, String> {
         if hidden {
             let name = scope::source_binding_name(target, &self.scope_alias_names);
             return Err(format!("'{name}' names a local value here"));
@@ -3893,34 +3924,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 format!("clockless block cannot call clocked block '{target}'; add `clk` to the parent signature"),
             ));
         }
-        let (values, callbacks, required) =
-            self.decls
-                .templates
-                .get(target)
-                .map_or((0, 0, 0), |template| {
-                    (
-                        template.value_types.len(),
-                        template.callback_params.len(),
-                        template.required_arguments,
-                    )
-                });
-        let maximum = values + callbacks;
-        if !(required..=maximum).contains(&count) {
-            let expected = if required == maximum {
-                maximum.to_string()
-            } else {
-                format!("{required} to {maximum}")
-            };
-            let kind = if values == 0 {
-                "callable"
-            } else {
-                "explicit parametric"
-            };
+        if let Some(template) = self.decls.templates.get(target) {
+            return template.actual_positions(type_actuals);
+        } else if !type_actuals.is_empty() {
             return Err(format!(
-                "block '{target}' expects {expected} {kind} arguments, got {count}"
+                "block '{target}' expects 0 callable arguments, got {}",
+                type_actuals.len()
             ));
         }
-        Ok(())
+        Ok(Vec::new())
     }
 
     /// Point to the BX statement that needs a clock when source spans are
@@ -4364,6 +4376,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::Bool(value) => Ok((Type::Bool, K::Literal(IrValue::bool(*value)))),
             Expr::ByteString(bytes) => builtin_types::byte_string(bytes),
             Expr::TypeBuiltin { name, types, args } => self.type_builtin(name, types, args),
+            Expr::TypeArgument(ty) => return Err(format!("expected a value, got type '{ty}'")),
             Expr::Zero(ty) => self.zero_value(ty),
             Expr::Literal { ty, text } => self.bit_literal(ty.as_ref(), text, expected),
             Expr::Tuple(items) => self.tuple_literal(items, expected),
@@ -4443,7 +4456,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 if self.decls.is_block(name) && self.callback_index(name).is_none() {
                     self.check_block_call_signature(
                         name,
-                        parametrics.len(),
+                        &parametrics
+                            .iter()
+                            .map(|p| self.is_type_actual(p))
+                            .collect::<Vec<_>>(),
                         self.has_local_name(name),
                     )?;
                     return Err(self.block_in_value_error(name));

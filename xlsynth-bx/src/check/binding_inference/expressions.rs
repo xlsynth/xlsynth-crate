@@ -418,7 +418,9 @@ impl BindingInference<'_, '_> {
             return result;
         }
         match expr {
-            Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) => self.concrete(ty),
+            Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) | Expr::TypeArgument(ty) => {
+                self.concrete(ty)
+            }
             Expr::Literal { ty: None, text } => {
                 let term = self.fresh_bits();
                 self.bounds.push((term, text.clone(), self.origin));

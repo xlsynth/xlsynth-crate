@@ -68,6 +68,12 @@ fn strict_modules_require_earlier_block_dependencies() -> Result<(), String> {
         (helper, map, "top", "step"),
         (stage, unused, "generic", "step"),
         (
+            record,
+            "block measure<T>(clk) -> u32 { bit_count<T>() }\nblock top(clk) -> u32 { let n = measure<Packet>(); n }",
+            "top",
+            "Packet",
+        ),
+        (
             "extern fn chip::step(x: u8) -> u8;",
             "block top(clk, chip: u8) -> u8 { chip::step(chip) }",
             "top",

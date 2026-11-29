@@ -14,7 +14,10 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::ImportOptions;
-use crate::ast::{FunctionParametricRef, Module, StructParametricKind, TestKind, UsePath};
+use crate::ast::{
+    BlockParametricRef, CallParametricKind, FunctionParametricRef, Module, StructParametricKind,
+    TestKind, UsePath,
+};
 use crate::check::MAX_ELABORATION_DEPTH;
 use crate::import_structs::DslxSourceLoader;
 use crate::parser;
@@ -43,19 +46,11 @@ pub(crate) const BUILTIN_MAP: &str = "$builtin$map";
 #[derive(Clone)]
 struct Export {
     name: String,
-    parametrics: Vec<ParametricKind>,
+    parametrics: Vec<CallParametricKind>,
     can_qualify_member: bool,
     is_struct: bool,
     overrides_zero_builtin: bool,
     struct_params: Vec<StructParametricKind>,
-}
-
-/// Callable arguments have the visibility of calls. Value arguments have
-/// the visibility of expressions at the same site.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParametricKind {
-    Value,
-    Callback,
 }
 
 impl Export {
@@ -115,8 +110,11 @@ struct Names {
     /// type.
     enums_or_aliases: BTreeSet<String>,
     structs: BTreeSet<String>,
+    /// Native type names needed to disambiguate calls in an AST parsed without
+    /// access to its import graph.
+    native_type_names: BTreeSet<String>,
     type_structs: BTreeMap<String, Vec<StructParametricKind>>,
-    templates: BTreeMap<String, Vec<ParametricKind>>,
+    templates: BTreeMap<String, Vec<CallParametricKind>>,
     uses: BTreeMap<String, Binding>,
     positions: BTreeMap<String, usize>,
 }
@@ -159,8 +157,8 @@ impl Names {
         }
         let mut templates = BTreeMap::new();
         let kind = |formal| match formal {
-            FunctionParametricRef::Value(_) => ParametricKind::Value,
-            FunctionParametricRef::Callback(_) => ParametricKind::Callback,
+            FunctionParametricRef::Value(_) => CallParametricKind::Value,
+            FunctionParametricRef::Callback(_) => CallParametricKind::Callback,
         };
         for f in &module.functions {
             if !f.value_parametrics.is_empty() || !f.callback_params.is_empty() {
@@ -168,8 +166,16 @@ impl Names {
             }
         }
         for b in &module.blocks {
-            if !b.value_parametrics.is_empty() || !b.callback_params.is_empty() {
-                templates.insert(b.name.clone(), b.parametric_bindings().map(kind).collect());
+            if !b.type_params.is_empty()
+                || !b.value_parametrics.is_empty()
+                || !b.callback_params.is_empty()
+            {
+                templates.insert(
+                    b.name.clone(),
+                    b.all_parametric_bindings()
+                        .map(BlockParametricRef::kind)
+                        .collect(),
+                );
             }
         }
         let positions: BTreeMap<_, _> = module
@@ -203,6 +209,7 @@ impl Names {
                 .chain(module.type_aliases.iter().map(|d| d.name.clone()))
                 .collect(),
             structs: module.structs.iter().map(|d| d.name.clone()).collect(),
+            native_type_names: BTreeSet::new(),
             type_structs: module
                 .structs
                 .iter()
@@ -239,7 +246,7 @@ impl Names {
     }
 
     /// Look up the formals under the spelling used in this source file.
-    fn parametrics(&self, name: &str) -> &[ParametricKind] {
+    fn parametrics(&self, name: &str) -> &[CallParametricKind] {
         if let Some((head, member)) = name.split_once("::")
             && let Some(Binding::Module(library)) = self.uses.get(head)
             && let Some(export) = library.exports.get(member)
@@ -774,7 +781,7 @@ impl<'a> Graph<'a> {
                             if !export.parametrics.is_empty() {
                                 names.insert(format!("{head}::{member}"));
                             }
-                            if !export.struct_params.is_empty() {
+                            if export.is_struct || export.can_qualify_member {
                                 type_structs.insert(
                                     format!("{head}::{member}"),
                                     export.struct_params.clone(),
@@ -800,10 +807,12 @@ impl<'a> Graph<'a> {
         root: &Module,
         bindings: BTreeMap<String, Binding>,
         include_tests: bool,
+        native_type_names: BTreeSet<String>,
     ) -> Result<SourceImports<'a>, String> {
         let linked = !self.loaded.is_empty();
         if linked || root.require_define_before_use {
             let mut names = Names::for_source(root, None, bindings)?;
+            names.native_type_names = native_type_names;
             if linked {
                 self.append(root, &names)?;
             } else {
@@ -839,7 +848,29 @@ pub(crate) fn link<'a>(
 ) -> Result<SourceImports<'a>, String> {
     let mut graph = Graph::new(options);
     let bindings = graph.bindings(module.uses.clone())?;
-    graph.finish(module, bindings, /* include_tests= */ false)
+    // parse_module has no import snapshot. A bare native type can still be
+    // an Expr::Name when this AST reaches the qualification pass.
+    let mut native_types = BTreeMap::new();
+    if !graph.loaded.is_empty() || module.require_define_before_use {
+        for path in &module.uses {
+            if matches!(
+                bindings.get(path.binding().expect("validated use")),
+                Some(Binding::Dslx(_))
+            ) {
+                graph.lookup.native.parser_bindings(
+                    path,
+                    &mut BTreeSet::new(),
+                    &mut native_types,
+                )?;
+            }
+        }
+    }
+    graph.finish(
+        module,
+        bindings,
+        /* include_tests= */ false,
+        native_types.into_keys().collect(),
+    )
 }
 
 impl Graph<'_> {
@@ -908,7 +939,7 @@ fn read_root<'a>(
             }
         }
     }
-    let imports = graph.finish(&module, bindings, include_tests)?;
+    let imports = graph.finish(&module, bindings, include_tests, BTreeSet::new())?;
     Ok((module, imports))
 }
 

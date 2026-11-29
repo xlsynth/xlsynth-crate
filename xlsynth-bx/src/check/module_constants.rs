@@ -23,7 +23,7 @@ pub(super) struct ModuleDimensions<'a, 'm> {
 
 /// Bindings that become concrete when a block's data ports are specialized.
 pub(super) struct BlockDimensionFormals<'a> {
-    pub(super) values: BTreeSet<String>,
+    pub(super) values: &'a BTreeSet<String>,
     pub(super) types: &'a Bindings,
 }
 
@@ -158,7 +158,7 @@ impl<'m> ModuleDimensions<'_, 'm> {
         }
         let formals = self.block_formals.expect("dependent block port");
         let mut checker = types.annotation_scope(*self, is_local, Some(formals.types));
-        checker.check_block_dimension_names(expr, &formals.values)?;
+        checker.check_block_dimension_names(expr, formals.values)?;
         Ok(true)
     }
 

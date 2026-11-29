@@ -30,12 +30,17 @@ pub fn check_block_value_parametrics(data: &[u8]) -> Result<(), String> {
     let mut bytes = data.iter().copied().chain(std::iter::repeat(0));
     let flags = bytes.next().unwrap();
     let width_byte = bytes.next().unwrap();
-    let formal = match data.get(5).copied().unwrap_or(0) % 6 {
+    let formal = match data.get(5).copied().unwrap_or(0) % 7 {
         1 => Some(ValueFormal::Bits),
         2 => Some(ValueFormal::Enum),
         3 => Some(ValueFormal::DependentWidth),
         4 => Some(ValueFormal::InferredType),
         5 => Some(ValueFormal::AggregateAlias),
+        6 => {
+            let other = bytes.next().unwrap();
+            let mutation = bytes.next().unwrap() % 10;
+            return compare_type_arguments(flags, width_byte, other, mutation, input_seed(data));
+        }
         _ => None,
     };
     if let Some(formal) = formal {
@@ -162,6 +167,95 @@ pub fn check_block_value_parametrics(data: &[u8]) -> Result<(), String> {
     )
 }
 
+/// Specialize a raw-bit port using types whose identities cannot be recovered
+/// from its width. The defaults depend on an earlier value and type.
+fn compare_type_arguments(
+    flags: u8,
+    width: u8,
+    element_width: u8,
+    mutation: u8,
+    seed: u64,
+) -> Result<(), String> {
+    let width = usize::from(width) + 1;
+    let element_width = usize::from(element_width) + 1;
+    let sign = if flags & 1 == 0 { 'u' } else { 's' };
+    let element = format!("{sign}N[{element_width}]");
+    let (actual, actual_width) = match flags >> 1 & 3 {
+        0 => (element.clone(), element_width),
+        1 => (format!("({element}, bool)"), element_width + 1),
+        2 => (format!("{element}[2]"), element_width * 2),
+        _ => ("Packet".to_owned(), element_width + 1),
+    };
+    let mut declarations =
+        format!("struct Packet {{ data: {element}, valid: bool }}\ntype Row = {actual};");
+    if mutation == 5 || mutation >= 8 && flags & 8 != 0 {
+        declarations.push_str(&format!("\ntype U = uN[{width}];"));
+    }
+    let type_default = match mutation {
+        5 | 6 => "U",
+        7 => "uN[LATER]",
+        _ => "uN[N]",
+    };
+    let later = if mutation == 7 {
+        ", LATER: u32 = {N}"
+    } else {
+        ""
+    };
+    let result_default = if mutation >= 8 { "U" } else { "(bool, T)" };
+    let type_arg = if flags & 8 == 0 { &actual } else { "Row" };
+    let port = "uN[bit_count<T>()]";
+    let signature = format!(
+        "measure<N: u32 = {{u32:{width}}}, T: type = {type_default}, U: type = {result_default}{later}>(x: {port}) -> ({port}, u32) {{
+            (x, bit_count<U>())
+        }}"
+    );
+    let (selected, input_width) = match mutation {
+        0 | 9 => (format!("<{element_width}, {type_arg}>"), actual_width),
+        1 | 8 => (
+            format!("<{element_width}, {type_arg}, {element}>"),
+            actual_width,
+        ),
+        2 => (format!("<{element_width}>"), element_width),
+        3 => (format!("<{element_width}, {type_arg}>"), actual_width + 1),
+        4 => (String::new(), width + 1),
+        _ => (String::new(), width),
+    };
+    let params = format!("x: uN[{width}], y: uN[{input_width}]");
+    let result = format!("((uN[{width}], u32), (uN[{input_width}], u32), (uN[{width}], u32))");
+    let (first, again) = if mutation >= 8 {
+        let all = format!("<{width}, uN[{width}], (bool, uN[{width}])>");
+        (all.clone(), all)
+    } else {
+        (String::new(), format!("<{width}, uN[{width}]>"))
+    };
+    let body = format!(
+        "let first = measure{first}(x);
+         let second = measure{selected}(y);
+         let again = measure{again}(x);
+         (first, second, again)"
+    );
+    let bx = format!(
+        "{declarations}\n#[allow(combinational_block)]\nblock {signature}\n{}",
+        bx_source(&params, &result, &body)
+    );
+    compare_bx_program(
+        &bx,
+        FunctionProgram {
+            functions: format!("#![feature(generics)]\n{declarations}\nfn {signature}"),
+            params,
+            result,
+            body,
+            valid: Some(mutation < 3 || mutation == 5 || mutation == 8),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        seed,
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &[],
+    )
+}
+
 /// Observe three calls to the same declaration, varying the binding's type,
 /// bits, or constness while keeping its concrete representation observable.
 fn compare_typed_bindings(
@@ -183,6 +277,7 @@ fn compare_typed_bindings(
     let other_hex = hex(&other);
     let second_bits = format!("{bits}:{other_hex}");
     let inferred_aggregate = formal == ValueFormal::InferredType && flags & 32 != 0;
+    let explicit_type = flags & 64 != 0;
     let aggregate = formal == ValueFormal::AggregateAlias || inferred_aggregate;
     let tuple = flags & 4 != 0;
     let concrete_port = if inferred_aggregate { "Alias" } else { &bits };
@@ -272,7 +367,7 @@ fn compare_typed_bindings(
         if forward {
             let args = match formal {
                 ValueFormal::DependentWidth => "N, K",
-                ValueFormal::InferredType if native => "T, K",
+                ValueFormal::InferredType if native || explicit_type => "T, K",
                 _ => "K",
             };
             source.push_str(&format!(
@@ -285,7 +380,7 @@ fn compare_typed_bindings(
     let body = |native: bool| {
         let prefix = match formal {
             ValueFormal::DependentWidth => format!("{width}, "),
-            ValueFormal::InferredType if native => format!("{concrete_port}, "),
+            ValueFormal::InferredType if native || explicit_type => format!("{concrete_port}, "),
             _ => String::new(),
         };
         let first_args = if inferred_widths || mutation == 6 || flags & 8 != 0 {
@@ -531,9 +626,27 @@ mod tests {
 
     #[test]
     fn compare_inferred_aggregate_block_value_parametrics() -> Result<(), String> {
-        for (flags, width) in [(32, 0), (36, 1), (49, 2), (59, 65), (54, 255)] {
+        for (flags, width) in [
+            (32, 0),
+            (36, 1),
+            (49, 2),
+            (59, 65),
+            (54, 255),
+            (123, 65),
+            (118, 255),
+        ] {
             for mutation in 0..7 {
                 check_block_value_parametrics(&[flags, width, 0xeb, 83, mutation, 4])?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compare_explicit_and_defaulted_type_arguments() -> Result<(), String> {
+        for flags in [0, 3, 4, 7, 10, 15] {
+            for mutation in 0..10 {
+                check_block_value_parametrics(&[flags, 9, 128, mutation, 0, 6])?;
             }
         }
         Ok(())

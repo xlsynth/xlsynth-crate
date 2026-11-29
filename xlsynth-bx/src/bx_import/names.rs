@@ -4,14 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BUILTIN_MAP, Binding, Names, ParametricKind, ReferenceKind, ZeroBinding};
+use super::{BUILTIN_MAP, Binding, Names, ReferenceKind, ZeroBinding};
 use crate::ast::{
-    BindingPattern, BitTypeAttribute, Block, CallbackParam, ConstDef, EnumDef, EnumMember, Expr,
-    ExternBlock, ExternFn, ForIterable, ForLoop, Function, FunctionParametricRef, InvariantDecl,
-    LetBinding, MapExpr, MatchArm, MatchPattern, Module, Param, ParametricBinding,
-    QuickCheckSignature, StageAnnotation, Stmt, StructArgument, StructDef, StructParametricRef,
-    StructSplat, TestDecl, TestKind, TestStmt, TestStmtKind, Type, TypeAlias, UnrollFor, UnrollMap,
-    WidthSliceType,
+    BindingPattern, BitTypeAttribute, Block, BlockParametricRef, CallParametricKind, CallbackParam,
+    ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function,
+    FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
+    Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt, StructArgument,
+    StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
+    TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
+    align_call_parametrics,
 };
 use crate::ast::{ConstAssert, ScopeStatement};
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
@@ -809,23 +810,36 @@ impl<'a> Scope<'a> {
             },
             |name| self.callee(name, CallSite::Direct),
         )?;
-        for name in &def.type_params {
-            self.bind_as(name, Local::Formal);
-        }
+        let mut type_parametric_declarations = Vec::with_capacity(def.type_params.len());
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         let mut callback_params = Vec::with_capacity(def.callback_params.len());
-        for formal in def.parametric_bindings() {
+        for formal in def.all_parametric_bindings() {
             match formal {
-                FunctionParametricRef::Value(value) => {
-                    value_parametrics.push(self.value_parametric(value)?)
+                BlockParametricRef::Type(name, declaration) => {
+                    self.bind_as(name, Local::Formal);
+                    type_parametric_declarations.push(TypeParametricDeclaration {
+                        index: declaration.index,
+                        default: self.optional_type(&declaration.default)?,
+                    });
                 }
-                FunctionParametricRef::Callback(callback) => {
-                    callback_params.push(self.callback(callback)?)
+                BlockParametricRef::Value(value) => {
+                    value_parametrics.push(self.value_parametric(value)?);
+                }
+                BlockParametricRef::Callback(callback) => {
+                    callback_params.push(self.callback(callback)?);
                 }
             }
         }
         if value_parametrics.len() != def.value_parametrics.len() {
             return Err("invalid argument position for block value parametric".into());
+        }
+        if type_parametric_declarations.len() != def.type_parametric_declarations.len()
+            || type_parametric_declarations.len() != def.type_params.len()
+        {
+            return Err(format!(
+                "invalid type parametric positions for block '{}'",
+                def.name
+            ));
         }
         self.timing_ports(def.clock.as_deref(), def.reset.as_deref());
         let params = self.params(&def.params, Local::Hardware)?;
@@ -843,6 +857,7 @@ impl<'a> Scope<'a> {
             allowed_warnings: def.allowed_warnings.clone(),
             public: def.public,
             type_params: def.type_params.clone(),
+            type_parametric_declarations,
             callback_params,
             value_parametrics,
             clock: def.clock.clone(),
@@ -953,6 +968,60 @@ impl<'a> Scope<'a> {
             .as_ref()
             .map(|(a, b)| Ok((self.ty(a)?, self.ty(b)?)))
             .transpose()
+    }
+
+    /// Identify a bare BX type when the caller supplied a separately parsed
+    /// AST.
+    fn is_type_actual(&self, expr: &Expr) -> bool {
+        let Expr::Name(name) = expr else {
+            return matches!(expr, Expr::TypeArgument(_));
+        };
+        let (head, member) = name
+            .split_once("::")
+            .map_or((name.as_str(), None), |(h, m)| (h, Some(m)));
+        if let Some(local) = self.locals.get(head) {
+            return *local == Local::TypeAlias && member.is_none();
+        }
+        let export = match (self.names.uses.get(head), member) {
+            (Some(Binding::Member(export)), None) => Some(export),
+            (Some(Binding::Module(library)), Some(member)) => library.exports.get(member),
+            _ => None,
+        };
+        export.is_some_and(|e| e.is_struct || e.can_qualify_member)
+            || self.names.native_type_names.contains(name)
+            || self.names.enums_or_aliases.contains(name)
+            || self.names.structs.contains(name)
+    }
+
+    /// Resolve callback and type actuals at the same visibility as their
+    /// annotations.
+    fn call_parametrics(&mut self, name: &str, actuals: &[Expr]) -> Result<Vec<Expr>, String> {
+        let kinds = self.names.parametrics(name);
+        let types = actuals
+            .iter()
+            .map(|actual| self.is_type_actual(actual))
+            .collect::<Vec<_>>();
+        let mut supplied = align_call_parametrics(kinds.iter().copied(), &types)
+            .filter_map(|(kind, i)| i.map(|_| kind));
+        actuals
+            .iter()
+            .map(
+                |actual| match (supplied.next(), actual.parametric_operand()) {
+                    (Some(CallParametricKind::Callback), Expr::Name(callback)) => {
+                        let qualified = Expr::Name(self.reference(callback, self.at)?);
+                        Ok(if matches!(actual, Expr::Scope { .. }) {
+                            qualified.in_parametric_braces()
+                        } else {
+                            qualified
+                        })
+                    }
+                    (Some(CallParametricKind::Type), Expr::Name(ty)) => Ok(Expr::TypeArgument(
+                        Type::Named(self.reference(ty, self.at)?),
+                    )),
+                    _ => self.expr(actual),
+                },
+            )
+            .collect()
     }
 
     fn expressions(&mut self, exprs: &[Expr]) -> Result<Vec<Expr>, String> {
@@ -1068,6 +1137,7 @@ impl<'a> Scope<'a> {
                 ty: self.optional_type(ty)?,
                 text: text.clone(),
             },
+            Expr::TypeArgument(ty) => Expr::TypeArgument(self.ty(ty)?),
             Expr::Zero(ty) => {
                 // A block lambda drops the hardware scope and checks its result
                 // and body as a function with the enclosing block's call
@@ -1304,18 +1374,7 @@ impl<'a> Scope<'a> {
                         CallSite::Parametric
                     },
                 )?,
-                parametrics: parametrics
-                    .iter()
-                    .enumerate()
-                    .map(
-                        |(i, actual)| match (self.names.parametrics(name).get(i), actual) {
-                            (Some(ParametricKind::Callback), Expr::Name(callback)) => {
-                                Ok(Expr::Name(self.reference(callback, self.at)?))
-                            }
-                            _ => self.expr(actual),
-                        },
-                    )
-                    .collect::<Result<_, _>>()?,
+                parametrics: self.call_parametrics(name, parametrics)?,
                 args: self.expressions(args)?,
             },
             Expr::Map(map) => Expr::Map(Box::new(self.map(map)?)),

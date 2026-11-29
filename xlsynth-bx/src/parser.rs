@@ -17,8 +17,8 @@ use crate::ast::{
     Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function, InvariantDecl, InvariantLemma,
     LetBinding, MapExpr, MatchArm, MatchPattern, Module, OutputCycles, Param, ParametricBinding,
     SourceFile, SourcePosition, SourceSpan, StageAnnotation, Stmt, StructArgument, StructDef,
-    StructParametricKind, StructSplat, Type, TypeAlias, UnaryOp, UnrollFor, UnrollMap, UsePath,
-    WidthSliceType,
+    StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
+    UnrollFor, UnrollMap, UsePath, WidthSliceType,
 };
 use crate::ast::{ConstAssert, ScopeStatement};
 
@@ -473,8 +473,9 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
 /// `f<a,b>(x)` are parsed as calls. Use [`crate::parse_module_with_options`] to
 /// distinguish these calls from tuples of comparisons on imported constants,
 /// distinguish an imported `zero!<callback>()` from the intrinsic
-/// `zero!<Type>()`, parse type arguments to imported BX structs, or distinguish
-/// `map(xs, head::to_bits)` on a directly imported type from a module function.
+/// `zero!<Type>()`, resolve an imported type name in a block call, parse type
+/// arguments to imported BX structs, or distinguish `map(xs, head::to_bits)`
+/// on a directly imported type from a module function.
 /// Syntax diagnostics carry one-based line and column.
 pub fn parse_module(source: &str) -> Result<Module, String> {
     Parser::new(source, false)?.module_with_imports(None)
@@ -491,7 +492,7 @@ pub(crate) fn parse_with_imports(
     parser.native_map_import = native_map_import;
     for (name, kinds) in type_structs {
         parser
-            .map_to_bits_heads
+            .qualified_heads
             .entry(name.clone())
             .or_default()
             .is_type = true;
@@ -561,8 +562,8 @@ struct Parser<'s> {
     callable_templates: BTreeMap<String, TemplateBinding>,
     /// Local and imported structs that accept at least one type argument.
     type_structs: BTreeMap<String, StructArgumentGrammar>,
-    /// Names that disambiguate a bare `Head::to_bits` map callback.
-    map_to_bits_heads: BTreeMap<String, ToBitsHead>,
+    /// Names that can supply a type argument or a `Head::to_bits` callback.
+    qualified_heads: BTreeMap<String, QualifiedHead>,
     /// Module aliases and use bindings that can start a named literal
     /// annotation.
     literal_type_heads: BTreeSet<String>,
@@ -608,13 +609,16 @@ enum LiteralTypeContext {
 struct TemplateBinding {
     direct: Option<usize>,
     members: Option<BTreeSet<String>>,
+    /// Blocks and unresolved imports can take an explicit type argument.
+    accepts_types: bool,
 }
 
 impl TemplateBinding {
-    fn local(start: usize) -> Self {
+    fn local(start: usize, accepts_types: bool) -> Self {
         Self {
             direct: Some(start),
             members: Some(BTreeSet::new()),
+            accepts_types,
         }
     }
 }
@@ -739,6 +743,7 @@ enum PatternSite {
 #[derive(Default)]
 struct BlockParametrics {
     type_params: Vec<String>,
+    type_parametric_declarations: Vec<TypeParametricDeclaration>,
     callback_params: Vec<CallbackParam>,
     value_parametrics: Vec<ParametricBinding>,
 }
@@ -775,11 +780,11 @@ enum MapCallbackSyntax {
     ToBits { separator: usize },
 }
 
-/// A type and a qualified extern can both supply a `Head::to_bits` spelling.
+/// Distinguishes type names and qualified extern callbacks during parsing.
 #[derive(Clone, Copy, Default)]
-struct ToBitsHead {
+struct QualifiedHead {
     is_type: bool,
-    has_qualified_extern: bool,
+    has_extern_to_bits: bool,
 }
 
 /// Source distinctions needed for DSLX postfix and comparison precedence.
@@ -891,7 +896,11 @@ impl<'s> Parser<'s> {
                 ("type", name, "=") if braces == 0 && is_function_identifier(name) => {
                     literal_type_heads.insert(name.to_owned());
                 }
-                ("fn" | "block", _, "<") => header = Some(ts[1]),
+                ("block", name, "<") => {
+                    callable_templates
+                        .insert(name.to_owned(), TemplateBinding::local(ts[1].start, true));
+                }
+                ("fn", _, "<") => header = Some(ts[1]),
                 ("struct", name, "<") if braces == 0 => {
                     let kinds: Vec<_> = declared_parametrics(&tokens[index + 3..], is_identifier)
                         .into_iter()
@@ -902,10 +911,13 @@ impl<'s> Parser<'s> {
                     }
                 }
                 (":", annotation, _) if annotation != "type" => {
-                    // Only value and callable formals take explicit arguments.
+                    // Pure functions accept explicit value and callable
+                    // arguments.
                     if let Some(name) = header.take() {
-                        callable_templates
-                            .insert(name.text.to_owned(), TemplateBinding::local(name.start));
+                        callable_templates.insert(
+                            name.text.to_owned(),
+                            TemplateBinding::local(name.start, false),
+                        );
                     }
                 }
                 (">", _, _) => header = None,
@@ -933,7 +945,7 @@ impl<'s> Parser<'s> {
             dependent_types: false,
             callable_templates,
             type_structs,
-            map_to_bits_heads: BTreeMap::new(),
+            qualified_heads: BTreeMap::new(),
             literal_type_heads,
             overwritten_literal_types: BTreeSet::new(),
             hidden_templates: Vec::new(),
@@ -1195,7 +1207,7 @@ impl<'s> Parser<'s> {
                         self.match_module_names.insert(self.peek(0));
                     }
                     if matches!(token.text, "struct" | "type") {
-                        self.map_to_bits_heads
+                        self.qualified_heads
                             .entry(self.peek(0).to_owned())
                             .or_default()
                             .is_type = true;
@@ -1203,10 +1215,10 @@ impl<'s> Parser<'s> {
                         && self.peek(1) == "::"
                         && self.peek(2) == "to_bits"
                     {
-                        self.map_to_bits_heads
+                        self.qualified_heads
                             .entry(self.peek(0).to_owned())
                             .or_default()
-                            .has_qualified_extern = true;
+                            .has_extern_to_bits = true;
                     }
                     if self.peek(0) == "map"
                         && matches!(
@@ -1257,6 +1269,7 @@ impl<'s> Parser<'s> {
                         .is_none_or(|known| known.contains(&name))
                         .then_some(start),
                     members: templates.map(|_| BTreeSet::new()),
+                    accepts_types: true,
                 };
                 imports.insert(name, binding);
             })?;
@@ -1963,16 +1976,19 @@ impl<'s> Parser<'s> {
         })
     }
 
-    /// Inferred type parameters are in scope throughout the template header,
-    /// including literal annotations in earlier constexpr defaults.
+    /// Pure BX functions make type parameters visible throughout their header.
     fn bind_inferred_type_parameters(&mut self, is_formal_name: fn(&str) -> bool) {
         for (formal, kind) in declared_parametrics(&self.tokens[self.pos..], is_formal_name) {
             if kind == StructParametricKind::Type {
-                self.type_params.insert(formal);
-                self.bind_local(formal, NameKind::FunctionTypeParameter);
-                self.hide_callable(formal);
+                self.bind_type_parameter(formal);
             }
         }
+    }
+
+    fn bind_type_parameter(&mut self, formal: &'s str) {
+        self.type_params.insert(formal);
+        self.bind_local(formal, NameKind::FunctionTypeParameter);
+        self.hide_callable(formal);
     }
 
     /// Parse a named callable in a function or block's compile-time parameter
@@ -2243,7 +2259,6 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected a block type parameter"));
         }
         self.dependent_types = true;
-        self.bind_inferred_type_parameters(is_identifier);
         let mut names = BTreeSet::new();
         self.list(">", |p| {
             let token = p.tokens[p.pos];
@@ -2271,6 +2286,16 @@ impl<'s> Parser<'s> {
                     if p.eat(":") {
                         p.expect("type")?;
                     }
+                    p.bind_type_parameter(token.text);
+                    let index = params.type_params.len()
+                        + params.value_parametrics.len()
+                        + params.callback_params.len();
+                    let default = (annotation.is_some() && p.eat("="))
+                        .then(|| p.ty())
+                        .transpose()?;
+                    params
+                        .type_parametric_declarations
+                        .push(TypeParametricDeclaration { index, default });
                     params.type_params.push(name);
                 }
                 Some(_) => {
@@ -2333,9 +2358,6 @@ impl<'s> Parser<'s> {
             // Only a design block introduces a callable hardware name.
             self.bind_local_name(&signature.name);
         }
-        for name in &params.type_params {
-            self.shadow_callable(name);
-        }
         for formal in &params.callback_params {
             self.shadow_callable(&formal.name);
         }
@@ -2378,6 +2400,7 @@ impl<'s> Parser<'s> {
             allowed_warnings,
             public,
             type_params: params.type_params,
+            type_parametric_declarations: params.type_parametric_declarations,
             callback_params: params.callback_params,
             value_parametrics: params.value_parametrics,
             clock: signature.clock,
@@ -3963,24 +3986,27 @@ impl<'s> Parser<'s> {
         };
         let turbofish = self.eat_turbofish();
         let type_struct = self.type_structs.contains_key(&name);
+        if (!turbofish || !type_struct) && self.parametric_arguments_end(self.pos, &["("]).is_some()
+        {
+            self.expect("<")?;
+            let mut height = 0;
+            let head = name
+                .split_once("::")
+                .map_or(name.as_str(), |(head, _)| head);
+            let accepts_types = self
+                .callable_templates
+                .get(head)
+                .is_some_and(|binding| binding.accepts_types);
+            let parametrics = self.parametric_arguments(&mut height, accepts_types)?;
+            return self.parametric_call(name, parametrics, height);
+        }
         let typed_struct_args = (turbofish && type_struct)
             .then(|| self.struct_arguments(&name))
             .transpose()?;
-        let mut explicit = (turbofish && !type_struct)
+        let explicit = (turbofish && !type_struct)
             .then(|| self.parsed_angle_arguments())
             .transpose()?;
-        if self.peek(0) == "("
-            && let Some(arguments) = explicit.take()
-        {
-            return self.parametric_call(name, arguments.args, arguments.height);
-        }
-        if !turbofish && self.parametric_arguments_end(self.pos, &["("]).is_some() {
-            self.expect("<")?;
-            let mut height = 0;
-            let parametrics = self.parametric_arguments(&mut height)?;
-            return self.parametric_call(name, parametrics, height);
-        }
-        if typed_struct_args.is_none() && self.eat("(") {
+        if typed_struct_args.is_none() && explicit.is_none() && self.eat("(") {
             if name == "map" && self.peek(0) != ")" {
                 let lambda = self.has_lambda_argument();
                 if lambda || self.dslx_value_grammar() {
@@ -4221,12 +4247,85 @@ impl<'s> Parser<'s> {
 
     /// Read actuals after the opening angle and include their heights in the
     /// parent.
-    fn parametric_arguments(&mut self, height: &mut usize) -> Result<Vec<Expr>, String> {
+    fn parametric_arguments(
+        &mut self,
+        height: &mut usize,
+        accepts_types: bool,
+    ) -> Result<Vec<Expr>, String> {
         self.list(">", |p| {
-            let actual = p.parametric_argument()?;
+            let actual = if accepts_types {
+                p.call_parametric_argument()?
+            } else {
+                p.parametric_argument()?
+            };
             *height = (*height).max(actual.height);
             Ok(actual.value)
         })
+    }
+
+    /// An angle-bracket actual can be a type, a typed literal, or a value.
+    /// Leave names of unknown import members for the checker to resolve.
+    fn call_parametric_argument(&mut self) -> Result<ParsedExpr, String> {
+        let head = self.peek(0);
+        if (fixed_width(head).is_some() || head == "bool") && self.peek(1) == "::" {
+            self.pos += 2;
+            let member = self.take_identifier(is_use_identifier)?;
+            return Ok(ParsedExpr::leaf(Expr::Name(format!("{head}::{member}"))));
+        }
+        let end = if self.peek(1) == "::" && self.peek(2) != "<" {
+            3
+        } else {
+            1
+        };
+        let type_syntax = head == "("
+            || self.starts_bit_literal()?
+            || (is_value_identifier(head)
+                && (matches!(self.peek(end), "[" | "<")
+                    || (self.peek(end) == "::" && self.peek(end + 1) == "<")));
+        if type_syntax {
+            return self.nested(|p| {
+                let ty = p.parsed_ty(p.dslx_value_grammar())?;
+                if p.eat(":") {
+                    return p.annotated_literal(ty);
+                }
+                p.compose(ty.depth, Expr::TypeArgument(ty.value))
+            });
+        }
+        let start = self.tokens[self.pos].start;
+        let actual = self.parametric_argument()?;
+        if let Expr::Name(name) = &actual.value {
+            let root = name
+                .split_once("::")
+                .map_or(name.as_str(), |(root, _)| root);
+            let local_type = matches!(
+                self.visible_names.get(name.as_str()),
+                Some(NameKind::FunctionTypeParameter | NameKind::LocalType | NameKind::ModuleType)
+            );
+            let module_type = (!self.is_visible_value(root)
+                || self.callable_templates.contains_key(root))
+                && self
+                    .qualified_heads
+                    .get(name)
+                    .is_some_and(|entry| entry.is_type);
+            if local_type || module_type {
+                if head == "{" {
+                    return Err(diagnostic(
+                        self.source,
+                        start,
+                        "expected a value inside a braced parametric argument",
+                    ));
+                }
+                return Ok(ParsedExpr::leaf(Expr::TypeArgument(Type::Named(
+                    name.clone(),
+                ))));
+            }
+            if head == "{" {
+                // Even an unresolved import or forward declaration must be
+                // consumed as a value or callback when braces enclose its name.
+                return self.compose(actual.height, actual.value.in_parametric_braces());
+            }
+        }
+        Ok(actual)
     }
 
     /// DSLX accepts bare names, numbers and typed literals. Braces enclose
@@ -4265,9 +4364,7 @@ impl<'s> Parser<'s> {
             return None;
         }
         if self.turbofish_at(angle) {
-            let end = self.value_arguments_end(
-                angle, /* allow_comma= */ true, /* allow_combined_close= */ false,
-            )?;
+            let end = self.type_arguments_end(angle)?;
             return following
                 .contains(&self.tokens[end + 1].text)
                 .then_some(end);
@@ -4284,20 +4381,22 @@ impl<'s> Parser<'s> {
         let standalone = head
             .checked_sub(1)
             .is_some_and(|i| matches!(self.tokens[i].text, "{" | ";" | "="));
-        let allow_comma = standalone
-            || match &self.tokens[..angle] {
-                [.., head, separator, _] if separator.text == "::" => self
-                    .callable_templates
-                    .get(head.text)
-                    .is_some_and(|binding| {
-                        binding.members.as_ref().is_none_or(|m| m.contains(name))
-                    }),
-                _ => self
-                    .callable_templates
-                    .get(name)
-                    .is_some_and(|binding| binding.direct.is_some()),
-            };
-        let end = self.value_arguments_end(angle, allow_comma, false)?;
+        let template = self
+            .callable_templates
+            .get(self.tokens[head].text)
+            .filter(|binding| {
+                if head == angle - 1 {
+                    binding.direct.is_some()
+                } else {
+                    binding.members.as_ref().is_none_or(|m| m.contains(name))
+                }
+            });
+        let end = self.actual_arguments_end(
+            angle,
+            standalone || template.is_some(),
+            false,
+            template.is_some_and(|binding| binding.accepts_types),
+        )?;
         following
             .contains(&self.tokens[end + 1].text)
             .then_some(end)
@@ -4305,21 +4404,43 @@ impl<'s> Parser<'s> {
 
     /// Find the first top-level closing angle without scanning into the
     /// enclosing expression.
-    fn value_arguments_end(
+    fn actual_arguments_end(
         &self,
         angle: usize,
         allow_comma: bool,
         allow_combined_close: bool,
+        allow_types: bool,
     ) -> Option<usize> {
         let mut depth = 0usize;
+        let mut angles = 1usize;
         for index in angle + 1..self.tokens.len() {
             let token = &self.tokens[index];
+            let previous = self.tokens[index - 1].text;
             match token.text {
                 "" => return None,
-                ">" if depth == 0 => return Some(index),
-                ">>" | ">=" if depth == 0 && allow_combined_close => return Some(index),
-                "{" if depth != 0 || matches!(self.tokens[index - 1].text, "<" | ",") => depth += 1,
-                "(" if depth != 0 || self.tokens[index - 1].text == ":" => depth += 1,
+                "<" if depth == 0
+                    && allow_types
+                    && (is_value_identifier(previous) || previous == "::") =>
+                {
+                    angles += 1
+                }
+                ">" | ">>" | ">=" if depth == 0 => {
+                    let closes = if token.text == ">>" { 2 } else { 1 };
+                    if closes > angles || token.text == ">=" {
+                        return allow_combined_close.then_some(index);
+                    }
+                    angles -= closes;
+                    if angles == 0 {
+                        return Some(index);
+                    }
+                }
+                "{" if depth != 0 || matches!(previous, "<" | ",") => depth += 1,
+                "(" if depth != 0
+                    || previous == ":"
+                    || allow_types && matches!(previous, "<" | ",") =>
+                {
+                    depth += 1
+                }
                 "[" => depth += 1,
                 ")" | "]" | "}" if depth != 0 => depth -= 1,
                 _ if depth != 0 => { /* A delimited expression can contain any value operator. */ }
@@ -4345,9 +4466,7 @@ impl<'s> Parser<'s> {
         let end = if type_struct {
             self.type_arguments_end(angle)?
         } else {
-            self.value_arguments_end(
-                angle, /* allow_comma= */ true, /* allow_combined_close= */ true,
-            )?
+            self.actual_arguments_end(angle, true, true, false)?
         };
         let close = self.tokens[end].text;
         let next = self.tokens[end + 1].text;
@@ -4426,16 +4545,7 @@ impl<'s> Parser<'s> {
                 .type_builtin_arguments_end(index)
                 .or_else(|| {
                     self.turbofish_at(index)
-                        .then(|| {
-                            if self.type_struct_before(index) {
-                                self.type_arguments_end(index)
-                            } else {
-                                self.value_arguments_end(
-                                    index, /* allow_comma= */ true,
-                                    /* allow_combined_close= */ true,
-                                )
-                            }
-                        })
+                        .then(|| self.actual_arguments_end(index, true, true, true))
                         .flatten()
                 })
                 .or_else(|| self.parametric_arguments_end(index, &["("]))
@@ -4586,7 +4696,7 @@ impl<'s> Parser<'s> {
                         // receives ordinary values, including enum members.
                         return if !self.forward_callables && self.native_map_import
                             || self
-                                .map_to_bits_heads
+                                .qualified_heads
                                 .get("map")
                                 .is_some_and(|head| head.is_type)
                         {
@@ -4716,12 +4826,8 @@ impl<'s> Parser<'s> {
                 // A user function can receive an enum member spelled Type::to_bits.
                 && !self.map_shadowed()
         };
-        let bindings = self
-            .map_to_bits_heads
-            .get(head)
-            .copied()
-            .unwrap_or_default();
-        let visible_extern = bindings.has_qualified_extern
+        let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
+        let visible_extern = bindings.has_extern_to_bits
             && (self.forward_callables
                 || self.visible_names.contains_key(&format!("{head}::to_bits")));
         let associated = !visible_extern
@@ -4816,7 +4922,7 @@ impl<'s> Parser<'s> {
         self.eat_turbofish();
         self.expect("<")?;
         let (iterable, mut height) = iterable.into_iterable();
-        let parametrics = self.parametric_arguments(&mut height)?;
+        let parametrics = self.parametric_arguments(&mut height, false)?;
         self.compose(
             height,
             Expr::NamedMap {
@@ -6192,6 +6298,8 @@ fn get() -> u8 { u8:7 }
 fn after() -> u8 { zero!<get>() }
 fn cmp(x:u8, y:u8, z:u8, w:u8) -> (bool, bool) { (x < y, z > (w)) }
 fn cmp_call(x:u8) -> bool { x < zero!<get>() }
+use modname::K;
+block cmp_import(clk, x: u8) -> (bool, bool) { (K < x + u8:1, x > (u8:0)) }
 "#,
         )?;
         assert!(matches!(&module.functions[0].body, Expr::Zero(_)));
@@ -6217,6 +6325,7 @@ fn cmp_call(x:u8) -> bool { x < zero!<get>() }
         assert!(
             matches!(&module.functions[5].body, Expr::Binary { op: BinaryOp::Lt, right, .. } if matches!(right.as_ref(), Expr::ParametricCall { .. }))
         );
+        assert!(matches!(&module.blocks[0].output, Expr::Tuple(pair) if pair.len() == 2));
         Ok(())
     }
 
@@ -7975,6 +8084,66 @@ block compare(clk, advance: u8, x: u8, y: u8, z: u8) -> (bool, bool) {
     }
 
     #[test]
+    fn block_type_arguments_and_defaults_preserve_declared_types() -> Result<(), String> {
+        let module = parse_with_imports(
+            r#"
+use sizes;
+struct Wrapped<T> { item: T }
+fn pass(x: (u8, bool)[2]) -> (u8, bool)[2] { x }
+block make<N: u32, T: type = uN[N], F: fn(T) -> T, U: type = T[2]>(clk, x: T) -> T { x }
+block top(clk, x: (u8, bool)[2]) -> ((u8, bool)[2], (u8, bool)[2]) {
+    (make<8, (u8, bool)[2], pass, Wrapped<u8>>(x),
+     make::<sizes::Word::MAX, (u8, bool)[2], pass, Wrapped<(u8, bool)>>(x))
+}
+"#,
+            &BTreeSet::new(),
+            &BTreeMap::from([("sizes::Word".into(), vec![])]),
+            false,
+        )?;
+        let formals = &module.blocks[0].type_parametric_declarations;
+        assert_eq!(formals.len(), 2);
+        assert_eq!(formals[0].index, 1);
+        assert!(
+            matches!(&formals[0].default, Some(Type::ParametricBits { width, .. }) if **width == Expr::Name("N".into()))
+        );
+        assert_eq!(formals[1].index, 3);
+        assert_eq!(
+            formals[1].default,
+            Some(Type::Array {
+                element: Box::new(Type::Named("T".into())),
+                size: 2
+            })
+        );
+
+        let Expr::Tuple(pair) = &module.blocks[1].output else {
+            panic!("expected a pair of specializations");
+        };
+        let [
+            Expr::ParametricCall {
+                parametrics: first, ..
+            },
+            Expr::ParametricCall {
+                parametrics: last, ..
+            },
+        ] = pair.as_slice()
+        else {
+            panic!("expected two block calls");
+        };
+        assert!(matches!(
+            first[1],
+            Expr::TypeArgument(Type::Array { size: 2, .. })
+        ));
+        assert!(matches!(
+            first[3],
+            Expr::TypeArgument(Type::TypeApplied { .. })
+        ));
+        assert_eq!(last[0], Expr::Name("sizes::Word::MAX".into()));
+        assert_eq!(last[1], first[1]);
+        assert!(parse_module("type Word = u8; block width<T>() -> u32 { bit_count<T>() } block top() -> u32 { width<{Word}>() }").is_err());
+        Ok(())
+    }
+
+    #[test]
     fn block_value_and_callback_parameters_share_explicit_argument_order() -> Result<(), String> {
         let module = parse_module(
             r#"
@@ -8024,7 +8193,7 @@ block stage<T, N: u32, F: fn(T) -> T, M: u32>(clk, x: T) -> T {
 
     #[test]
     fn block_and_function_value_annotations_share_generic_syntax() -> Result<(), String> {
-        let formals = "W: u8, E: Mode, K: T = {T:0}, T: type, V: sN[W], R: Record<T, W>";
+        let formals = "W: u8, E: Mode, T: type, K: T = {T:0}, V: sN[W], R: Record<T, W>";
         let source = format!(
             "enum Mode : u2 {{ A = 0 }} struct Record<U, N: u8> {{ x: U }}
              fn sample<{formals}>(x: T) -> T {{ x }}

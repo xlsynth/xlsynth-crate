@@ -66,6 +66,7 @@ pub(crate) struct ImportBatch {
 }
 
 /// A use leaf names either a module or a member of its parent module.
+#[derive(Clone)]
 enum UseBinding {
     Module(String),
     Member { subject: String, name: String },
@@ -190,6 +191,29 @@ impl ImportResolver {
 
     pub(crate) fn call_count(&self) -> usize {
         self.calls.len()
+    }
+
+    /// Preserve source bindings and call IDs referenced by already-checked BX
+    /// helpers, while putting new native typechecks and calls in a private
+    /// context.
+    pub(crate) fn for_inference_probe(&self) -> Self {
+        let structs = self.structs.isolated_native_types();
+        let imports = self.has_imports().then(|| structs.fresh_import_data());
+        Self {
+            bindings: self.bindings.clone(),
+            subjects: self.subjects.clone(),
+            stdlib_path: self.stdlib_path.clone(),
+            imports: Ok(imports),
+            structs,
+            ids: HashMap::new(),
+            binding_types: BTreeMap::new(),
+            context_types: HashMap::new(),
+            calls: self.calls.clone(),
+            constant_calls: HashMap::new(),
+            constant_work: 0,
+            explicit_count: 0,
+            explicit_work: 0,
+        }
     }
 
     /// Evaluate a pure call under DSLX constexpr semantics in the checked
