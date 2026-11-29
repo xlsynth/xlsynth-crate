@@ -15,8 +15,7 @@ use std::rc::Rc;
 
 use crate::ImportOptions;
 use crate::ast::{
-    BlockParametricRef, CallParametricKind, FunctionParametricRef, Module, StructParametricKind,
-    TestKind, UsePath,
+    CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
 use crate::import_structs::DslxSourceLoader;
@@ -54,6 +53,15 @@ struct Export {
 }
 
 impl Export {
+    /// Determine how the parser reads type and value arguments to this export.
+    fn call_grammar(&self) -> parser::CallArgumentGrammar {
+        parser::CallArgumentGrammar::from_formals(
+            self.parametrics
+                .iter()
+                .map(|k| *k == CallParametricKind::Type),
+        )
+    }
+
     /// Qualify members of enums and aliases, and defer struct member lookup in
     /// compile-time branches.
     fn reference(&self, member: Option<&str>, in_const_arm: bool) -> Option<String> {
@@ -156,13 +164,14 @@ impl Names {
             }
         }
         let mut templates = BTreeMap::new();
-        let kind = |formal| match formal {
-            FunctionParametricRef::Value(_) => CallParametricKind::Value,
-            FunctionParametricRef::Callback(_) => CallParametricKind::Callback,
-        };
         for f in &module.functions {
-            if !f.value_parametrics.is_empty() || !f.callback_params.is_empty() {
-                templates.insert(f.name.clone(), f.parametric_bindings().map(kind).collect());
+            if f.has_inferred_parametrics() || !f.callback_params.is_empty() {
+                templates.insert(
+                    f.name.clone(),
+                    f.all_parametric_bindings()
+                        .map(CallParametricRef::kind)
+                        .collect(),
+                );
             }
         }
         for b in &module.blocks {
@@ -173,7 +182,7 @@ impl Names {
                 templates.insert(
                     b.name.clone(),
                     b.all_parametric_bindings()
-                        .map(BlockParametricRef::kind)
+                        .map(CallParametricRef::kind)
                         .collect(),
                 );
             }
@@ -762,7 +771,7 @@ impl<'a> Graph<'a> {
         uses: &[UsePath],
         bindings: &BTreeMap<String, Binding>,
     ) -> Result<Module, String> {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut type_structs = BTreeMap::new();
         if source.contains('<') || source.contains("to_bits") && source.contains("::") {
             for path in uses {
@@ -770,7 +779,7 @@ impl<'a> Graph<'a> {
                 match &bindings[head] {
                     Binding::Member(e) => {
                         if !e.parametrics.is_empty() {
-                            names.insert(head.to_owned());
+                            names.insert(head.to_owned(), e.call_grammar());
                         }
                         if e.is_struct || e.can_qualify_member {
                             type_structs.insert(head.to_owned(), e.struct_params.clone());
@@ -779,7 +788,7 @@ impl<'a> Graph<'a> {
                     Binding::Module(lib) => {
                         for (member, export) in &lib.exports {
                             if !export.parametrics.is_empty() {
-                                names.insert(format!("{head}::{member}"));
+                                names.insert(format!("{head}::{member}"), export.call_grammar());
                             }
                             if export.is_struct || export.can_qualify_member {
                                 type_structs.insert(
@@ -859,7 +868,7 @@ pub(crate) fn link<'a>(
             ) {
                 graph.lookup.native.parser_bindings(
                     path,
-                    &mut BTreeSet::new(),
+                    &mut BTreeMap::new(),
                     &mut native_types,
                 )?;
             }
@@ -1141,7 +1150,7 @@ pub struct Bus { lanes: uN[W][N] }
     }
 
     #[test]
-    fn library_function_type_formals_shadow_declarations_and_skip_explicit_slots()
+    fn library_function_type_formals_shadow_declarations_and_align_explicit_arguments()
     -> Result<(), Box<dyn Error>> {
         let dir = tempdir()?;
         fs::write(
@@ -1164,7 +1173,10 @@ pub fn identity<T>(x: T) -> T { x }
 use lib;
 use lib::apply;
 fn id(x:u8)->u8{x}
-fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::identity(x)) }
+fn root(x:u8)->(u8,u8,u8,u8,u8) {
+    (lib::apply<id,1>([x]), apply<id,1>([x]), lib::identity(x),
+     apply::<id,u8,1>([x]), lib::identity<u8>(x))
+}
 "#,
             &options,
         )?;
@@ -1172,6 +1184,7 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
         let apply = &linked.functions[0];
         let t = Type::Named("T".into());
         assert_eq!(apply.type_params, ["T"]);
+        assert_eq!(apply.type_parametric_declarations[0].index, 1);
         assert_eq!(apply.result, t);
         assert_eq!(
             apply.callback_params[0].params.as_slice(),
@@ -1194,6 +1207,48 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
             matches!(&calls[0], Expr::ParametricCall { name, parametrics, .. } if name == "$bx$lib$apply" && matches!(&parametrics[..], [Expr::Name(callback), Expr::Literal { .. }] if callback == "id"))
         );
         assert!(matches!(&calls[2], Expr::Call { name, .. } if name == "$bx$lib$identity"));
+        assert!(
+            matches!(&calls[3], Expr::ParametricCall { name, parametrics, .. }
+            if name == "$bx$lib$apply" && matches!(&parametrics[..], [
+                Expr::Name(callback), Expr::TypeArgument(Type::Bits { width: 8, .. }), Expr::Literal { .. }
+            ] if callback == "id"))
+        );
+        assert!(
+            matches!(&calls[4], Expr::ParametricCall { name, parametrics, .. }
+            if name == "$bx$lib$identity" && matches!(&parametrics[..], [
+                Expr::TypeArgument(Type::Bits { width: 8, .. })
+            ]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linking_syntax_only_zero_calls_recovers_the_imported_function_arguments()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("lib.bx"),
+            "pub fn zero!<T>() -> u32 { bit_count<T>() }",
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let source = r#"
+fn before() -> u8 { zero!<u8>() }
+use lib::zero!;
+fn size<T>() -> u32 { zero!<T>() }
+type Word = u16;
+fn word_size() -> u32 { zero!<Word>() }
+"#;
+        let (_, imports) = read(source, &options)?;
+        let parsed = crate::parse_module(source)?;
+        assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
+        let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
+        assert_eq!(
+            linked.functions,
+            imports.libraries.unwrap().module.functions
+        );
         Ok(())
     }
 
@@ -1204,6 +1259,7 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
             dir.path().join("math.x"),
             r#"
 pub fn resize<W: u32, N: u32>(x: uN[W]) -> uN[N] { x as uN[N] }
+pub fn first<A: (u8, bool)[2]>() -> u8 { A[u32:0].0 }
 pub const LIMIT = u8:7;
 "#,
         )?;
@@ -1217,6 +1273,7 @@ use math;
 use math::{resize, LIMIT};
 fn direct(x:u8)->u12 { resize<8,12>(x) }
 fn qualified(xs:u8[1])->u12[1] { map(xs, math::resize<8,12>) }
+fn array_actual()->u8 { math::first<(u8, bool)[2]:[(u8:7, true), ...]>() }
 fn compare(x:u8, y:u8)->(bool,bool) { (math::LIMIT<x, y>(x)) }
 fn compare_direct(x:u8, y:u8)->(bool,bool) { (LIMIT<x, y>(x)) }
 fn shadow(resize:u8, x:u8, y:u8)->(bool,bool) { (resize<x, y>(x)) }
@@ -1229,7 +1286,11 @@ fn shadow(resize:u8, x:u8, y:u8)->(bool,bool) { (resize<x, y>(x)) }
         assert!(
             matches!(&module.functions[1].body, Expr::NamedMap { callback, parametrics, .. } if callback == "math::resize" && parametrics.len() == 2)
         );
-        for function in &module.functions[2..] {
+        assert!(
+            matches!(&module.functions[2].body, Expr::ParametricCall { parametrics, .. }
+            if matches!(&parametrics[..], [Expr::ArrayLiteral { annotation: Some(Type::Array { size: 2, .. }), .. }]))
+        );
+        for function in &module.functions[3..] {
             assert!(
                 matches!(&function.body, Expr::Tuple(pair) if matches!(&pair[..], [
                     Expr::Binary { op: BinaryOp::Lt, .. },

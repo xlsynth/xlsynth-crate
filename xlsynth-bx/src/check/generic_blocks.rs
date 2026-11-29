@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use crate::ast::{
-    Block, BlockParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
+    Block, CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
     StructArgument, StructArgumentRef, StructLiteralArgs, Type,
 };
 use crate::parser::{is_identifier, is_use_identifier};
@@ -102,63 +102,6 @@ pub(super) fn validate_declaration(block: &Block) -> Result<(), String> {
         return Err(format!(
             "invalid type parametric positions for block '{}'",
             block.name
-        ));
-    }
-    Ok(())
-}
-
-/// Type formals must be inferable from data, the expected result, or
-/// the result of a callback with already inferable inputs.
-pub(super) fn validate_inference_sources(
-    types: &[String],
-    params: &[Param],
-    callbacks: &[CallbackParam],
-    result: Option<&Type>,
-) -> Result<(), String> {
-    let mut type_params: BTreeSet<_> = types.iter().map(String::as_str).collect();
-    let mut input_names = Vec::new();
-    for ty in params.iter().map(|param| &param.ty).chain(result) {
-        type_parameter_references(ty, &mut input_names);
-    }
-    let result_source = if result.is_some() {
-        " or the expected result"
-    } else {
-        ""
-    };
-    for name in input_names {
-        type_params.remove(name);
-    }
-    for callback in callbacks {
-        let mut dependencies = Vec::new();
-        for ty in &callback.params {
-            type_parameter_references(ty, &mut dependencies);
-        }
-        if let Some(missing) = dependencies
-            .iter()
-            .find(|name| type_params.contains(**name))
-        {
-            return Err(format!(
-                "cannot infer type parameter '{missing}' before callable parameter '{}'; its input types must come from a data input or an earlier callback result{result_source}",
-                callback.name
-            ));
-        }
-        dependencies.clear();
-        type_parameter_references(&callback.result, &mut dependencies);
-        for name in dependencies {
-            type_params.remove(name);
-        }
-    }
-    if let Some(missing) = types
-        .iter()
-        .find(|name| type_params.contains(name.as_str()))
-    {
-        let source = if callbacks.is_empty() {
-            "any data input"
-        } else {
-            "any data input or callback result"
-        };
-        return Err(format!(
-            "cannot infer type parameter '{missing}': it does not appear in {source}{result_source}"
         ));
     }
     Ok(())
@@ -346,13 +289,13 @@ fn values_for_type_defaults(block: &Block) -> BTreeSet<&str> {
     let formals: Vec<_> = block.all_parametric_bindings().collect();
     for formal in formals.into_iter().rev() {
         match formal {
-            BlockParametricRef::Type(name, decl) => {
+            CallParametricRef::Type(name, decl) => {
                 if let Some(default) = &decl.default {
                     names.extend(SourceNode::Annotation(default).free_lookup_names());
                 }
                 names.remove(name);
             }
-            BlockParametricRef::Value(p) if names.remove(p.name.as_str()) => {
+            CallParametricRef::Value(p) if names.remove(p.name.as_str()) => {
                 required.insert(p.name.as_str());
                 names.extend(SourceNode::Annotation(&p.ty).free_lookup_names());
                 if let Some(default) = &p.default {
@@ -461,8 +404,8 @@ impl<'m> BlockTemplate<'m> {
             let mut formal_dimensions = dimensions;
             formal_dimensions.block_formals = Some(&formals);
             match formal {
-                BlockParametricRef::Type(name, _) => preceding_types.declare_type_parameter(name),
-                BlockParametricRef::Callback(callback) => {
+                CallParametricRef::Type(name, _) => preceding_types.declare_type_parameter(name),
+                CallParametricRef::Callback(callback) => {
                     required_arguments = index + 1;
                     callback_indices.insert(callback.name.clone(), callback_params.len());
                     callback_params.push(BlockCallbackFormal::resolve(
@@ -474,7 +417,7 @@ impl<'m> BlockTemplate<'m> {
                     )?);
                     formal_names.insert(callback.name.as_str());
                 }
-                BlockParametricRef::Value(value) => {
+                CallParametricRef::Value(value) => {
                     // The current name hides module declarations in its own
                     // annotation. Only preceding values can determine its type.
                     formal_names.insert(value.name.as_str());
@@ -685,7 +628,7 @@ impl<'m> BlockTemplate<'m> {
         for (formal, position) in self.block.all_parametric_bindings().zip(positions) {
             let actual = position.map(|i| &actuals[i]);
             match formal {
-                BlockParametricRef::Type(name, decl) => {
+                CallParametricRef::Type(name, decl) => {
                     scope
                         .types
                         .as_mut()
@@ -721,7 +664,7 @@ impl<'m> BlockTemplate<'m> {
                         }
                     }
                 }
-                BlockParametricRef::Value(formal) => {
+                CallParametricRef::Value(formal) => {
                     let index = value_index;
                     value_index += 1;
                     // A contextual record may provide a dimension only after
@@ -762,7 +705,7 @@ impl<'m> BlockTemplate<'m> {
                     })?;
                     inferred.values[index] = Some(bound);
                 }
-                BlockParametricRef::Callback(callback) => {
+                CallParametricRef::Callback(callback) => {
                     let arg = actual
                         .ok_or_else(|| format!("missing callable argument '{}'", callback.name))?;
                     let name = callback_argument_name(arg)?;
@@ -843,16 +786,16 @@ impl<'m> BlockTemplate<'m> {
             let mut values = Vec::with_capacity(self.value_types.len());
             for (formal, pos) in self.block.all_parametric_bindings().zip(positions) {
                 match formal {
-                    BlockParametricRef::Type(name, _) => {
+                    CallParametricRef::Type(name, _) => {
                         def.function_type_bindings
                             .as_mut()
                             .expect("block type scope")
                             .introduce_from(name, types);
                     }
-                    BlockParametricRef::Callback(p) => {
+                    CallParametricRef::Callback(p) => {
                         def.names.insert(p.name.clone());
                     }
-                    BlockParametricRef::Value(p) => {
+                    CallParametricRef::Value(p) => {
                         let supplied = supplied.next().expect("one slot per value formal");
                         let value = if pos.is_some()
                             || self.values_for_type_defaults.contains(p.name.as_str())

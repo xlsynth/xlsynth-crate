@@ -9,11 +9,11 @@ use std::rc::Rc;
 use super::conditions::ScalarConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
-use super::{BindingInference, Member, Term};
+use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, Term};
 use crate::ast::{
-    BlockParametricRef, CallbackParam, Expr, FunctionParametricRef, Param, ParametricBinding,
-    SourceNode, StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
-    align_call_parametrics,
+    CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
+    StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
+    TypeParametricDeclaration, align_call_parametrics, all_parametric_bindings,
 };
 use crate::check::{
     BUILTIN_PREFIX, BlockTemplate,
@@ -49,19 +49,244 @@ pub(super) struct RecordApplication<'m> {
     arguments: Vec<BoundStructArgument>,
 }
 
-/// A fully bound imported record, retaining its declaration's DSLX module
-/// identity.
-pub(super) struct ImportedApplication {
+impl<'m> RecordApplication<'m> {
+    /// Intern the fully bound BX record in the supplied checker's type table.
+    pub(super) fn resolve_in(&self, checker: &mut BodyChecker<'_, 'm>) -> Result<Type, String> {
+        checker.specialize_struct(
+            self.declaration,
+            StructArguments {
+                explicit: &self.arguments,
+                ..Default::default()
+            },
+            crate::check::MAX_ELABORATION_DEPTH,
+        )
+    }
+}
+
+/// A native type whose nominal identity must be materialized in the final
+/// checker, including private records and enums nested in an exported alias.
+struct ImportedApplication {
+    lookup: Rc<ImportedTypeLookup>,
+    path: Vec<Member>,
+}
+
+/// Nominal applications needed to specialize a record in another checking
+/// context.
+pub(super) type DeferredApplications = BTreeMap<String, Rc<DeferredApplication>>;
+
+/// A closed record or enum whose concrete identity comes from the consuming
+/// checker.
+pub(super) struct DeferredApplication {
     pub(super) alias: String,
-    pub(super) subject: String,
-    pub(super) member: String,
-    pub(super) values: Vec<BoundParametricValue>,
+    source: NominalSource,
+}
+
+/// An exported DSLX member or a BX specialization containing such members.
+enum NominalSource {
+    Imported(ImportedApplication),
+    Record {
+        name: String,
+        arguments: Vec<BoundStructArgument>,
+        dependencies: DeferredApplications,
+    },
+}
+
+impl DeferredApplication {
+    /// Resolve dependencies once in the same checker that interns the
+    /// containing record.
+    pub(super) fn resolve_in(
+        &self,
+        checker: &mut BodyChecker<'_, '_>,
+        resolved: &mut BTreeMap<String, Type>,
+        depth: usize,
+    ) -> Result<Type, String> {
+        if let Some(ty) = resolved.get(&self.alias) {
+            return Ok(ty.clone());
+        }
+        let remaining = depth.checked_sub(1).ok_or_else(|| {
+            format!(
+                "expanded struct nesting exceeds {} levels",
+                crate::check::MAX_ELABORATION_DEPTH
+            )
+        })?;
+        let ty = match &self.source {
+            NominalSource::Imported(application) => {
+                application.resolve_in(checker.resolver, checker.structs)?
+            }
+            NominalSource::Record {
+                name,
+                arguments,
+                dependencies,
+            } => {
+                for dependency in dependencies.values() {
+                    dependency.resolve_in(checker, resolved, remaining)?;
+                }
+                let mut arguments = arguments.clone();
+                for argument in &mut arguments {
+                    if let BoundStructArgument::Type(ty) = argument {
+                        let mut pending = vec![ty];
+                        while let Some(ty) = pending.pop() {
+                            match ty {
+                                Type::Named(name) if dependencies.contains_key(name) => {
+                                    *ty = resolved[name].clone()
+                                }
+                                Type::Array { element, .. } => pending.push(element),
+                                Type::Tuple(fields) => pending.extend(fields),
+                                _ => { /* Other argument types are already concrete. */ }
+                            }
+                        }
+                    }
+                }
+                let template = checker
+                    .structs
+                    .template(name)
+                    .ok_or_else(|| format!("unknown struct template '{name}'"))?;
+                checker.specialize_struct(
+                    template,
+                    StructArguments {
+                        explicit: &arguments,
+                        ..Default::default()
+                    },
+                    crate::check::MAX_ELABORATION_DEPTH,
+                )?
+            }
+        };
+        resolved.insert(self.alias.clone(), ty.clone());
+        Ok(ty)
+    }
+}
+
+/// A stable export and its optional application arguments in any native
+/// resolver.
+#[derive(Eq, Hash, PartialEq)]
+pub(super) struct ImportedTypeLookup {
+    subject: String,
+    member: String,
+    values: Option<Vec<BoundParametricValue>>,
+}
+
+impl ImportedTypeLookup {
+    pub(super) fn resolve_in(
+        &self,
+        resolver: &mut ImportResolver,
+        structs: &mut StructTable<'_>,
+    ) -> Result<Type, String> {
+        let ty = if let Some(values) = &self.values {
+            resolver.resolve_applied(&self.subject, &self.member, values)?
+        } else {
+            resolver.resolve_named(&self.subject, &self.member)?
+        };
+        structs.update_imports(resolver)?;
+        Ok(ty)
+    }
+}
+
+impl ImportedApplication {
+    /// Recover this member's nominal identity in the supplied import context.
+    pub(super) fn resolve_in(
+        &self,
+        resolver: &mut ImportResolver,
+        structs: &mut StructTable<'_>,
+    ) -> Result<Type, String> {
+        let mut ty = self.lookup.resolve_in(resolver, structs)?;
+        for step in &self.path {
+            ty = match (step, ty) {
+                (Member::Element, Type::Array { element, .. }) => *element,
+                (Member::Tuple(i), Type::Tuple(mut fields)) if *i < fields.len() => {
+                    fields.swap_remove(*i)
+                }
+                (Member::Field(field), Type::Named(record)) => structs
+                    .definition(&record)?
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .ok_or_else(|| format!("unknown field '{field}' of '{record}'"))?
+                    .ty
+                    .clone(),
+                _ => {
+                    return Err(format!(
+                        "inconsistent reflected type '{}::{}'",
+                        self.lookup.subject, self.lookup.member
+                    ));
+                }
+            };
+        }
+        Ok(ty)
+    }
+}
+
+/// Member paths in one independently reflected export. The final resolver
+/// can follow the same path even when it allocates different private names.
+struct ReflectedImport {
+    lookup: Rc<ImportedTypeLookup>,
+    path: Vec<Member>,
+    records: BTreeMap<String, Term>,
+}
+
+impl ReflectedImport {
+    fn child(
+        &mut self,
+        inference: &mut BindingInference<'_, '_>,
+        step: Member,
+        ty: &Type,
+    ) -> Option<Term> {
+        self.path.push(step);
+        let term = self.term(inference, ty);
+        self.path.pop();
+        term
+    }
+
+    /// Preserve exact bit widths in aggregates and defer each native nominal
+    /// identity to the final resolver.
+    fn term(&mut self, inference: &mut BindingInference<'_, '_>, ty: &Type) -> Option<Term> {
+        match ty {
+            Type::Tuple(fields) => {
+                let members = fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| self.child(inference, Member::Tuple(i), ty))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(inference.tuple(&members))
+            }
+            Type::Array { element, size } => {
+                let element = self.child(inference, Member::Element, element)?;
+                let term = inference.array(element);
+                inference.nodes[term.0].array_size = Some(*size);
+                Some(term)
+            }
+            Type::Named(name) | Type::Enum { name, .. } => {
+                if let Some(&term) = self.records.get(name) {
+                    return Some(term);
+                }
+                let term = inference.imported_nominal(self.lookup.clone(), self.path.clone());
+                self.records.insert(name.clone(), term);
+                if matches!(ty, Type::Named(_)) {
+                    let fields = inference
+                        .type_probe
+                        .as_ref()?
+                        .structs
+                        .definition(name)
+                        .ok()?
+                        .fields
+                        .clone();
+                    for field in fields {
+                        let key = Member::Field(field.name);
+                        let ty = self.child(inference, key.clone(), &field.ty)?;
+                        inference.nodes[term.0].members.insert(key, ty);
+                    }
+                }
+                Some(term)
+            }
+            _ => Some(inference.canonical(ty)),
+        }
+    }
 }
 
 /// The source signature shared by a function or block template.
 struct TemplateSignature<'s> {
     block: Option<&'s BlockTemplate<'s>>,
     types: &'s [String],
+    type_declarations: &'s [TypeParametricDeclaration],
     values: &'s [ParametricBinding],
     callbacks: &'s [CallbackParam],
     params: &'s [Param],
@@ -89,6 +314,61 @@ impl DimensionValue {
 }
 
 impl<'m> BindingInference<'_, 'm> {
+    /// Look up a caller's imported type without publishing speculative layouts
+    /// or native resolution errors.
+    pub(super) fn imported_named_type(&mut self, name: &str) -> Option<Term> {
+        if self.shadows_module(name) || !self.decls.visible(name, self.function_position) {
+            return None;
+        }
+        let (subject, member) = self.resolver.lookup(name).ok()??;
+        if !self.resolver.has_public_type(&subject, &member) {
+            return None;
+        }
+        self.reflected_import(ImportedTypeLookup {
+            subject,
+            member,
+            values: None,
+        })
+    }
+
+    /// Reuse a checked export's member constraints across occurrences in this
+    /// body.
+    fn reflected_import(&mut self, lookup: ImportedTypeLookup) -> Option<Term> {
+        if let Some(&term) = self.reflected_imports.get(&lookup) {
+            return Some(term);
+        }
+        let lookup = Rc::new(lookup);
+        let Some(ty) = self.probe_imported_type(&lookup) else {
+            // A fully bound application still supplies a nominal witness. If it
+            // is used, ordinary checking reports its native resolution error.
+            return lookup
+                .values
+                .is_some()
+                .then(|| self.imported_nominal(lookup, Vec::new()));
+        };
+        let term = ReflectedImport {
+            lookup: lookup.clone(),
+            path: Vec::new(),
+            records: BTreeMap::new(),
+        }
+        .term(self, &ty)?;
+        self.reflected_imports.insert(lookup, term);
+        Some(term)
+    }
+
+    /// Remember how the final resolver can recover a speculative nominal type.
+    fn imported_nominal(&mut self, lookup: Rc<ImportedTypeLookup>, path: Vec<Member>) -> Term {
+        let term = self.fresh();
+        self.deferred_applications.insert(
+            term.0,
+            Rc::new(DeferredApplication {
+                alias: format!("$inferred_import_{}", term.0),
+                source: NominalSource::Imported(ImportedApplication { lookup, path }),
+            }),
+        );
+        term
+    }
+
     fn require_bits(&mut self, term: Term, sign: Option<bool>, width: Option<usize>) {
         let root = self.root(term);
         if !self.nodes[root.0].is_bits {
@@ -122,6 +402,7 @@ impl<'m> BindingInference<'_, 'm> {
             Some(TemplateSignature {
                 block: None,
                 types: &template.type_params,
+                type_declarations: &template.type_parametric_declarations,
                 values: &template.value_parametrics,
                 callbacks: &template.callback_params,
                 params: &template.params,
@@ -133,6 +414,7 @@ impl<'m> BindingInference<'_, 'm> {
                 TemplateSignature {
                     block: Some(template),
                     types: &block.type_params,
+                    type_declarations: &block.type_parametric_declarations,
                     values: &block.value_parametrics,
                     callbacks: &block.callback_params,
                     params: &block.params,
@@ -143,6 +425,7 @@ impl<'m> BindingInference<'_, 'm> {
         if let Some(TemplateSignature {
             block,
             types,
+            type_declarations,
             values,
             callbacks,
             params,
@@ -157,52 +440,35 @@ impl<'m> BindingInference<'_, 'm> {
                     .map(|position| position.saturating_sub(1)),
                 ..Default::default()
             };
-            let formals: Vec<_> = if let Some(template) = block {
-                let block = template.block;
-                let types = parametrics
-                    .iter()
-                    .map(|actual| {
-                        self.decls.is_type_actual(
-                            actual,
-                            self.types,
-                            self.structs,
-                            self.resolver,
-                            |name, head| {
-                                if self.aliases.contains_key(name) {
-                                    Some(true)
-                                } else {
-                                    self.names.contains_key(head).then_some(false)
-                                }
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                block
-                    .all_parametric_bindings()
-                    .zip(align_call_parametrics(
-                        block
-                            .all_parametric_bindings()
-                            .map(BlockParametricRef::kind),
-                        &types,
-                    ))
-                    .map(|(formal, (_, i))| (formal, i.and_then(|i| parametrics.get(i))))
-                    .collect()
-            } else {
-                crate::ast::explicit_parametric_bindings(values, callbacks)
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let formal = match f {
-                            FunctionParametricRef::Value(v) => BlockParametricRef::Value(v),
-                            FunctionParametricRef::Callback(c) => BlockParametricRef::Callback(c),
-                        };
-                        (formal, parametrics.get(i))
-                    })
-                    .collect()
-            };
+            let type_actuals = parametrics
+                .iter()
+                .map(|actual| {
+                    self.decls.is_type_actual(
+                        actual,
+                        self.types,
+                        self.structs,
+                        self.resolver,
+                        |name, head| {
+                            if self.aliases.contains_key(name) {
+                                Some(true)
+                            } else {
+                                self.names.contains_key(head).then_some(false)
+                            }
+                        },
+                    )
+                })
+                .collect::<Vec<_>>();
+            let declared = || all_parametric_bindings(types, type_declarations, values, callbacks);
+            let positions =
+                align_call_parametrics(declared().map(CallParametricRef::kind), &type_actuals);
+            let formals: Vec<_> = declared()
+                .zip(positions)
+                .map(|(formal, (_, i))| (formal, i.map(|i| &parametrics[i])))
+                .collect();
             let explicit_count = formals
                 .iter()
                 .filter(|(formal, actual)| {
-                    actual.is_some() && !matches!(formal, BlockParametricRef::Type(..))
+                    actual.is_some() && !matches!(formal, CallParametricRef::Type(..))
                 })
                 .count();
             let mut inferred = InferredBindings::new(values, explicit_count);
@@ -270,22 +536,22 @@ impl<'m> BindingInference<'_, 'm> {
                     self.exact_witness_probes.push((site, out));
                 }
             }
-            if block.is_none() {
-                // Functions infer their type parameters separately from the
-                // explicitly supplied value and callback arguments.
-                for name in types {
-                    let term = match known_types.get(name) {
-                        Some(ty) => self.canonical(ty),
-                        None => self.fresh(),
-                    };
-                    bindings.types.insert(name, term);
-                }
-            }
+            // Function type names are in scope throughout the signature,
+            // including value and callback annotations that precede their type
+            // parameter. Blocks introduce each type at its position in the
+            // parametric list.
+            let early_type = |formal: &CallParametricRef| {
+                block.is_none() && matches!(formal, CallParametricRef::Type(..))
+            };
+            let in_scope_order = formals
+                .iter()
+                .filter(|(formal, _)| early_type(formal))
+                .chain(formals.iter().filter(|(formal, _)| !early_type(formal)));
             let mut inferred_values = inferred.values.into_iter();
-            for (binding, actual) in formals {
+            for &(binding, actual) in in_scope_order {
                 let actual = actual.map(Expr::parametric_operand);
                 match binding {
-                    BlockParametricRef::Type(name, declaration) => {
+                    CallParametricRef::Type(name, declaration) => {
                         let term = match actual {
                             Some(Expr::TypeArgument(ty)) => self.concrete(ty),
                             Some(Expr::Name(actual)) => self.concrete(&Type::Named(actual.clone())),
@@ -309,7 +575,7 @@ impl<'m> BindingInference<'_, 'm> {
                         };
                         bindings.types.insert(name, term);
                     }
-                    BlockParametricRef::Value(parameter) => {
+                    CallParametricRef::Value(parameter) => {
                         let formal_type = self.formal(&parameter.ty, &bindings);
                         let inferred = inferred_values.next().expect("one slot per value formal");
                         let dimension = if let Some(bound) = inferred {
@@ -324,7 +590,7 @@ impl<'m> BindingInference<'_, 'm> {
                         };
                         bindings.values.insert(&parameter.name, dimension);
                     }
-                    BlockParametricRef::Callback(formal) => {
+                    CallParametricRef::Callback(formal) => {
                         if let Some(Expr::Name(actual)) = actual
                             && let Some(callback) = decls.functions.get(actual.as_str())
                             && !decls.function_templates.contains_key(actual.as_str())
@@ -618,17 +884,11 @@ impl<'m> BindingInference<'_, 'm> {
         {
             return Some(self.canonical(&ty));
         }
-        let record = self.fresh();
-        self.imported_applications.insert(
-            record.0,
-            ImportedApplication {
-                alias: format!("$inferred_import_{}", record.0),
-                subject,
-                member,
-                values,
-            },
-        );
-        Some(record)
+        self.reflected_import(ImportedTypeLookup {
+            subject,
+            member,
+            values: Some(values),
+        })
     }
 
     fn applied_struct(
@@ -701,11 +961,16 @@ impl<'m> BindingInference<'_, 'm> {
         self.record_work = self.record_work.saturating_add(declaration.fields.len());
         if self.record_work <= crate::check::MAX_TYPE_SIZE {
             let mut remaining = crate::check::MAX_TYPE_SIZE;
+            let mut dependencies = DeferredApplications::new();
             let arguments = declaration
                 .parametric_bindings()
                 .map(|parameter| match parameter {
                     StructParametricRef::Type(name) => self
-                        .known_type(formals.types[name], &mut remaining)
+                        .record_argument_type(
+                            formals.types[name],
+                            &mut remaining,
+                            &mut dependencies,
+                        )
                         .map(BoundStructArgument::Type),
                     StructParametricRef::Value(value) => formals.values[value.name.as_str()]
                         .operand
@@ -715,13 +980,27 @@ impl<'m> BindingInference<'_, 'm> {
                 })
                 .collect::<Option<Vec<_>>>();
             if let Some(arguments) = arguments {
-                self.record_applications.insert(
-                    record.0,
-                    RecordApplication {
-                        declaration,
-                        arguments,
-                    },
-                );
+                if dependencies.is_empty() {
+                    self.record_applications.insert(
+                        record.0,
+                        RecordApplication {
+                            declaration,
+                            arguments,
+                        },
+                    );
+                } else {
+                    self.deferred_applications.insert(
+                        record.0,
+                        Rc::new(DeferredApplication {
+                            alias: format!("$inferred_record_{}", record.0),
+                            source: NominalSource::Record {
+                                name: declaration.name.clone(),
+                                arguments,
+                                dependencies,
+                            },
+                        }),
+                    );
+                }
             }
             let bindings = Rc::new(formals);
             let fields = self.record_fields.entry(record.0).or_default();
@@ -749,16 +1028,17 @@ impl<'m> BindingInference<'_, 'm> {
             crate::check::BodyKind::Function,
         );
         checker.function_registry = self.functions.as_deref_mut();
-        let ty = checker
-            .specialize_struct(
-                application.declaration,
-                StructArguments {
-                    explicit: &application.arguments,
-                    ..Default::default()
-                },
-                crate::check::MAX_ELABORATION_DEPTH,
-            )
-            .ok()?;
+        let ty = application.resolve_in(&mut checker).ok()?;
+        // A private probe created earlier in this body has its own snapshot.
+        // Mixed constexpr operands can refer to the new BX layout and a DSLX
+        // application resolved exclusively in that probe.
+        if let Some(probe) = &mut self.type_probe
+            && probe
+                .include_live_record(self.decls, &application, &ty)
+                .is_err()
+        {
+            self.type_probe = None;
+        }
         self.nodes[root].nominal = Some(ty.clone());
         Some(ty)
     }

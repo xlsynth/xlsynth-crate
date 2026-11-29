@@ -485,12 +485,15 @@ fn collect_minimum(
     collect_minimum_with_calls(expr, bindings, minimum, MinimumContext::Concrete)
 }
 
+/// Whether a call needs its caller to supply the expected result type.
+type NeedsResultType<'a> = dyn Fn(&str, &[Expr]) -> Result<bool, String> + 'a;
+
 /// Which expressions supply a concrete result during minimum-width inference.
 #[derive(Clone, Copy)]
 enum MinimumContext<'a> {
     Concrete,
     /// A sibling can supply a type to a call that needs a result constraint.
-    Siblings(&'a dyn Fn(&str, usize) -> Result<bool, String>),
+    Siblings(&'a NeedsResultType<'a>),
     /// Module declarations need a concrete result even when an operator
     /// constrains both implicit operands to one bit.
     ConstantInitializer,
@@ -555,11 +558,11 @@ fn collect_minimum_with_calls(
             return match calls {
                 MinimumContext::Deferred { .. } => Ok(true),
                 MinimumContext::Siblings(needs_result) => {
-                    let count = match expr {
-                        Expr::ParametricCall { parametrics, .. } => parametrics.len(),
-                        _ => 0,
+                    let actuals = match expr {
+                        Expr::ParametricCall { parametrics, .. } => parametrics.as_slice(),
+                        _ => &[],
                     };
-                    needs_result(name, count)
+                    needs_result(name, actuals)
                 }
                 _ => Ok(false),
             };
@@ -1532,7 +1535,7 @@ pub(crate) fn check_argument_array_sizes(arg: &Expr) -> Result<(), String> {
 pub(crate) fn has_concrete_leaf_type(
     expr: &Expr,
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<bool, String> {
     Ok(!collect_minimum_with_calls(
         expr,
@@ -1547,7 +1550,7 @@ pub(crate) fn has_concrete_leaf_type(
 pub(crate) fn requires_sibling_type(
     expr: &Expr,
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<bool, String> {
     let mut minimum = None;
     Ok(collect_minimum_with_calls(
@@ -1564,7 +1567,7 @@ pub(crate) fn requires_sibling_type(
 pub(crate) fn common_type_hint(
     items: &[&Expr],
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<CommonTypeHint, String> {
     let mut minimum = None;
     let mut constructor = None;

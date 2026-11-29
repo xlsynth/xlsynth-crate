@@ -4,7 +4,7 @@ use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
-    BindingPattern, BlockParametricRef, CallParametricKind, ForIterable, FunctionParametricRef,
+    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, FunctionParametricRef,
     MapExpr, ScopeStatement, StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor,
     UnrollMap, align_call_parametrics,
 };
@@ -1231,7 +1231,7 @@ impl BodyChecker<'_, '_> {
         self.function_type_bindings = Some(Bindings::new(&[]));
         for formal in block.all_parametric_bindings() {
             match formal {
-                BlockParametricRef::Type(name, decl) => {
+                CallParametricRef::Type(name, decl) => {
                     self.function_type_bindings
                         .as_mut()
                         .expect("block type formals")
@@ -1258,14 +1258,14 @@ impl BodyChecker<'_, '_> {
                             .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
                     }
                 }
-                BlockParametricRef::Value(binding) => {
+                CallParametricRef::Value(binding) => {
                     locals.bind(&binding.name, LexicalKind::Constant);
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)
                             .map_err(|e| format!("default for '{}': {e}", binding.name))?;
                     }
                 }
-                BlockParametricRef::Callback(callback) => locals.bind_pattern_name(&callback.name),
+                CallParametricRef::Callback(callback) => locals.bind_pattern_name(&callback.name),
             }
         }
         Ok(fixed)
@@ -2068,16 +2068,7 @@ impl BodyChecker<'_, '_> {
             } => {
                 let block = self.decls.is_block(name) && self.callback_index(name).is_none();
                 let template = self.decls.function_templates.get(name.as_str());
-                let type_actuals: Vec<_> = parametrics
-                    .iter()
-                    .map(|arg| {
-                        self.is_type_actual_in(arg, |name, head| {
-                            self.lexical_kind(locals, head).map(|kind| {
-                                name == head && matches!(kind, LexicalKind::TypeAlias { .. })
-                            })
-                        })
-                    })
-                    .collect();
+                let type_actuals = self.lexical_type_actuals(parametrics, locals);
                 if block {
                     self.check_lexical_block_call(
                         name,
@@ -2093,51 +2084,18 @@ impl BodyChecker<'_, '_> {
                     self.callable_template(
                         name,
                         self.lexical_callee_hidden(name, locals),
-                        parametrics.len(),
+                        &type_actuals,
                     )?;
                 } else {
                     self.check_value_name(name, locals, /* callee= */ true)?;
                 }
-                let block_formals = self.decls.templates.get(name.as_str()).filter(|_| block);
-                let mut formals = align_call_parametrics(
-                    block_formals
-                        .into_iter()
-                        .flat_map(|t| {
-                            t.block
-                                .all_parametric_bindings()
-                                .map(|formal| formal.kind())
-                        })
-                        .chain(template.into_iter().flat_map(|f| {
-                            f.parametric_bindings().map(|formal| match formal {
-                                FunctionParametricRef::Callback(_) => CallParametricKind::Callback,
-                                FunctionParametricRef::Value(_) => CallParametricKind::Value,
-                            })
-                        })),
+                self.check_parametric_argument_names(
+                    name,
+                    block,
+                    parametrics,
                     &type_actuals,
-                )
-                .filter_map(|(kind, actual)| actual.map(|_| kind));
-                let skipped_child = block && locals.in_const_arm;
-                for (actual, is_type) in parametrics.iter().zip(type_actuals.iter()) {
-                    let kind = formals.next();
-                    if block
-                        && *is_type
-                        && let Expr::Name(name) = actual
-                    {
-                        self.check_type_names(&Type::Named(name.clone()), locals)?;
-                    } else if skipped_child
-                        && let Expr::Name(name) = actual.parametric_operand()
-                        && self.callback_index(name).is_some()
-                        && !locals.contains(name)
-                    {
-                        // The caller's callback is in scope. Forwarding it is
-                        // checked when a selected child binds its arguments.
-                        locals.visited.set(locals.visited.get().saturating_add(1));
-                    } else if !skipped_child && matches!(kind, Some(CallParametricKind::Callback)) {
-                        self.check_callback_argument_names(actual, locals)?;
-                    } else {
-                        self.check_expr_names(actual, locals)?;
-                    }
-                }
+                    locals,
+                )?;
                 for arg in args {
                     self.check_expr_names(arg, locals)?;
                 }
@@ -2321,9 +2279,14 @@ impl BodyChecker<'_, '_> {
                 }
                 self.check_iterable_names(iterable, locals)?;
                 self.check_map_callee_name(callback, locals)?;
-                for actual in parametrics {
-                    self.check_expr_names(actual, locals)?;
-                }
+                let type_actuals = self.lexical_type_actuals(parametrics, locals);
+                self.check_parametric_argument_names(
+                    callback,
+                    false,
+                    parametrics,
+                    &type_actuals,
+                    locals,
+                )?;
             }
             Expr::For(fold) => {
                 self.check_iterable_names(&fold.iterable, locals)?;
@@ -2399,6 +2362,66 @@ impl BodyChecker<'_, '_> {
             && let Some(fields) = self.resolver.struct_field_names(&module, &member)
         {
             return check_supplied_fields(literal, fields);
+        }
+        Ok(())
+    }
+
+    /// Classify bare names in a call's parametric list at its lexical position.
+    fn lexical_type_actuals(&self, actuals: &[Expr], locals: &LexicalScope<'_>) -> Vec<bool> {
+        actuals
+            .iter()
+            .map(|arg| {
+                self.is_type_actual_in(arg, |name, head| {
+                    self.lexical_kind(locals, head)
+                        .map(|kind| name == head && matches!(kind, LexicalKind::TypeAlias { .. }))
+                })
+            })
+            .collect()
+    }
+
+    /// Resolve parameter names even in an unselected call or named map.
+    fn check_parametric_argument_names(
+        &self,
+        callee: &str,
+        block: bool,
+        actuals: &[Expr],
+        type_actuals: &[bool],
+        locals: &LexicalScope<'_>,
+    ) -> Result<(), String> {
+        let blocks = self.decls.templates.get(callee).filter(|_| block);
+        let functions = self.decls.function_templates.get(callee);
+        let declared = blocks
+            .into_iter()
+            .flat_map(|t| t.block.all_parametric_bindings())
+            .chain(
+                functions
+                    .into_iter()
+                    .flat_map(|f| f.all_parametric_bindings()),
+            );
+        let mut formals =
+            align_call_parametrics(declared.map(CallParametricRef::kind), type_actuals)
+                .filter_map(|(kind, pos)| pos.map(|_| kind));
+        let skipped_child = block && locals.in_const_arm;
+        for (actual, &is_type) in actuals.iter().zip(type_actuals) {
+            let kind = formals.next();
+            if (kind == Some(CallParametricKind::Type) || skipped_child)
+                && is_type
+                && let Expr::Name(name) = actual
+            {
+                self.check_type_names(&Type::Named(name.clone()), locals)?;
+            } else if skipped_child
+                && let Expr::Name(name) = actual.parametric_operand()
+                && self.callback_index(name).is_some()
+                && !locals.contains(name)
+            {
+                // Forwarding a visible callback is checked when the child is
+                // selected.
+                locals.visited.set(locals.visited.get().saturating_add(1));
+            } else if !skipped_child && kind == Some(CallParametricKind::Callback) {
+                self.check_callback_argument_names(actual, locals)?;
+            } else {
+                self.check_expr_names(actual, locals)?;
+            }
         }
         Ok(())
     }

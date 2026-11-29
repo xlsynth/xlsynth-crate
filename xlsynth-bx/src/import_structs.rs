@@ -609,17 +609,15 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     /// Names of public layouts are valid directly in a generated parameter.
     pub(crate) fn public_spelling<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
         if let Some((subject, member)) = name.split_once("::") {
-            if let Some(index) = subject
-                .strip_prefix("0bx_private_")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
+            if subject.starts_with("0bx_private_") {
                 // An explicitly requested generated/opaque type can expose a
                 // previously unnamed layout without changing its BX identity.
-                if let Some(path) = self
-                    .bindings
-                    .values()
-                    .find(|binding| binding.layouts.get(&[][..]) == Some(&index))
-                    .and_then(|binding| binding.public_name.as_deref())
+                if let Some(index) = self.named_layouts.get(name)
+                    && let Some(path) = self
+                        .bindings
+                        .values()
+                        .find(|binding| binding.layouts.get(&[][..]) == Some(index))
+                        .and_then(|binding| binding.public_name.as_deref())
                 {
                     return Ok(path);
                 }
@@ -827,7 +825,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                     Some(ResolvedShape::Enum(id)) => Some(id),
                     _ => None,
                 };
-                (self.reflect_enum(ty, data)?, id)
+                (self.reflect_enum(ty, data, id)?, id)
             } else {
                 let id = match written {
                     Some(ResolvedShape::Struct(id)) => Some(id),
@@ -1031,7 +1029,20 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         }
         let index = self.definitions.len();
         let public = path.is_some();
-        let name = path.unwrap_or_else(|| format!("0bx_private_{index}::{identifier}"));
+        let owner = def.get_owner_module().get_name();
+        let subject = self
+            .files
+            .as_ref()
+            .and_then(|files| files.original_subject(&owner));
+        // The live checker and an independent inference probe may encounter
+        // private records in different orders. Both need the declaration's
+        // identity when their layouts are available to the same expression.
+        let name = path.unwrap_or_else(|| {
+            format!(
+                "0bx_private_struct_{}::{identifier}",
+                subject.unwrap_or(&owner)
+            )
+        });
         let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
             self.parametric_instances.insert(
@@ -1058,12 +1069,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         // The pinned struct API omits derive attributes from its display.
         // Use the defining module's frozen outline for this exact declaration,
         // including private structs returned through aliases or projections.
-        let owner = def.get_owner_module().get_name();
-        let derive = self
-            .files
-            .as_ref()
-            .and_then(|files| files.original_subject(&owner))
-            .and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
+        let derive = subject.and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
         if derive == Some(ToBitsDerive::CheckNative) {
             self.pending_to_bits.insert(name.clone(), witness.clone());
         }

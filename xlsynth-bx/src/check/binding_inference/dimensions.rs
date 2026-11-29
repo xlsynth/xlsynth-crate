@@ -95,6 +95,14 @@ struct Bounds {
     different_minima: bool,
 }
 
+/// Choose the resolver whose nominal identities may appear in a recovered type.
+enum NominalTypeUse<'a> {
+    Live,
+    SourceAnnotation,
+    ScalarProbe(&'a mut bool),
+    Capture(&'a mut super::calls::DeferredApplications),
+}
+
 impl BindingInference<'_, '_> {
     /// Propagate exact input widths through builtin calls after all uses have
     /// unified. Each dependent call is visited once, including nested calls.
@@ -130,7 +138,41 @@ impl BindingInference<'_, '_> {
         self.term_type(
             term,
             &mut None,
-            false,
+            &mut NominalTypeUse::Live,
+            crate::check::MAX_ELABORATION_DEPTH,
+            remaining,
+        )
+    }
+
+    /// Recover a captured type in the resolver used to check a constexpr
+    /// operand.
+    pub(super) fn scalar_probe_type(
+        &mut self,
+        term: Term,
+        remaining: &mut usize,
+        private: &mut bool,
+    ) -> Option<Type> {
+        self.term_type(
+            term,
+            &mut None,
+            &mut NominalTypeUse::ScalarProbe(private),
+            crate::check::MAX_ELABORATION_DEPTH,
+            remaining,
+        )
+    }
+
+    /// Capture bound record arguments while retaining any nominal imports for
+    /// the consuming checker.
+    pub(super) fn record_argument_type(
+        &mut self,
+        term: Term,
+        remaining: &mut usize,
+        dependencies: &mut super::calls::DeferredApplications,
+    ) -> Option<Type> {
+        self.term_type(
+            term,
+            &mut None,
+            &mut NominalTypeUse::Capture(dependencies),
             crate::check::MAX_ELABORATION_DEPTH,
             remaining,
         )
@@ -142,7 +184,7 @@ impl BindingInference<'_, '_> {
         &mut self,
         term: Term,
         solved: &mut Option<(&mut Dimension<bool>, &mut Dimension<usize>)>,
-        for_annotation: bool,
+        imports: &mut NominalTypeUse<'_>,
         depth: usize,
         remaining: &mut usize,
     ) -> Option<Type> {
@@ -157,8 +199,24 @@ impl BindingInference<'_, '_> {
         if let Some(ty) = self.materialize_record(root) {
             return Some(ty);
         }
-        if for_annotation && let Some(application) = self.imported_applications.get(&root) {
-            return Some(Type::Named(application.alias.clone()));
+        if let Some(application) = self.deferred_applications.get(&root) {
+            match imports {
+                NominalTypeUse::Capture(dependencies) => {
+                    dependencies.insert(application.alias.clone(), application.clone());
+                    return Some(Type::Named(application.alias.clone()));
+                }
+                NominalTypeUse::SourceAnnotation => {
+                    return Some(Type::Named(application.alias.clone()));
+                }
+                NominalTypeUse::ScalarProbe(private) => {
+                    **private = true;
+                    return self.probe_deferred_application(root);
+                }
+                NominalTypeUse::Live => {
+                    // Speculative imports have no nominal identity in the live
+                    // resolver.
+                }
+            }
         }
         if let Some(arity) = self.nodes[root].arity {
             if arity > *remaining {
@@ -167,7 +225,7 @@ impl BindingInference<'_, '_> {
             let mut fields = Vec::with_capacity(arity);
             for index in 0..arity {
                 let term = *self.nodes[root].members.get(&Member::Tuple(index))?;
-                fields.push(self.term_type(term, solved, for_annotation, depth - 1, remaining)?);
+                fields.push(self.term_type(term, solved, imports, depth - 1, remaining)?);
             }
             return Some(Type::Tuple(fields));
         }
@@ -176,7 +234,7 @@ impl BindingInference<'_, '_> {
                 Some((_, width)) => width.value(root)?,
                 None => self.nodes[root].array_size?,
             };
-            let element = self.term_type(term, solved, for_annotation, depth - 1, remaining)?;
+            let element = self.term_type(term, solved, imports, depth - 1, remaining)?;
             return Some(Type::Array {
                 size,
                 element: Box::new(element),
@@ -249,7 +307,7 @@ impl BindingInference<'_, '_> {
             if let Some(ty) = self.term_type(
                 term,
                 &mut Some((&mut sign, &mut width)),
-                false,
+                &mut NominalTypeUse::Live,
                 crate::check::MAX_ELABORATION_DEPTH,
                 &mut remaining,
             ) {
@@ -357,15 +415,15 @@ impl BindingInference<'_, '_> {
             if let Some(ty) = self.term_type(
                 term,
                 &mut Some((&mut sign, &mut width)),
-                true,
+                &mut NominalTypeUse::SourceAnnotation,
                 crate::check::MAX_ELABORATION_DEPTH,
                 &mut remaining,
             ) {
                 solved.bindings.insert(initializer, ty);
             }
         }
-        solved.imported_applications = self
-            .imported_applications
+        solved.deferred_applications = self
+            .deferred_applications
             .into_values()
             .map(|application| (application.alias.clone(), application))
             .collect();

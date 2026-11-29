@@ -408,6 +408,31 @@ fn shifted(xs: u4[2]) -> u4[2] {
 }
 
 #[test]
+fn mapped_function_accepts_type_and_callback_arguments() -> Result<(), Box<dyn Error>> {
+    let bx = r#"
+fn inc(x: u8) -> u8 { x + u8:1 }
+fn apply<T, F: fn(T) -> T>(x: T) -> T { F(x) }
+block sample(clk, xs: u8[2]) -> (u8[2], u8[2]) {
+    (map(xs, apply<u8, inc>), map(xs, apply<inc>))
+}
+"#;
+    let native = r#"
+fn inc(x: u8) -> u8 { x + u8:1 }
+fn sample(xs: u8[2]) -> (u8[2], u8[2]) { (map(xs, inc), map(xs, inc)) }
+"#;
+    let reference = compile_dslx_module(native, &[])?;
+    let evaluator = BlockEvaluator::lower(&check_module(&parse_module(bx)?)?, bx)?;
+    assert_eq!(
+        evaluator.compare_ir(
+            &reference,
+            &[IrValue::parse_typed("[bits[8]:0, bits[8]:255]")?]
+        )?,
+        IrValue::parse_typed("([bits[8]:1, bits[8]:0], [bits[8]:1, bits[8]:0])")?,
+    );
+    Ok(())
+}
+
+#[test]
 fn an_unspecialized_value_template_cannot_supply_an_explicit_callable_argument()
 -> Result<(), Box<dyn Error>> {
     let bx = r#"

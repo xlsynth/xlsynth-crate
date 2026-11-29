@@ -13,7 +13,7 @@ use super::callables::CallbackSource;
 use super::function_specializations::{
     BoundValueSignature, ExplicitEnvironment, InferredCallback, SuppliedParametrics,
 };
-use super::generic_blocks::{Bindings, callback_argument_name, validate_inference_sources};
+use super::generic_blocks::{Bindings, callback_argument_name};
 use super::generic_inputs::{Input, InputPattern};
 use super::struct_parametrics::{
     BoundStructArgument, StructApplication, StructLiteralError, struct_field_map,
@@ -24,7 +24,7 @@ use super::{
     compatible, declare, literal_copy_work, minimum_type, resolve_type, source_type_nodes,
 };
 use crate::ast::{
-    BlockParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
+    CallParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
     ParametricBinding, SourceNode, StructArgument, StructArgumentRef, StructLiteralArgs,
     StructParametricRef, Type,
 };
@@ -57,16 +57,29 @@ impl<'m> Declarations<'m> {
             }
             declare(&mut names, name)?;
         }
-        let needs_result_type = !f.type_params.is_empty()
-            && validate_inference_sources(&f.type_params, &f.params, &f.callback_params, None)
-                .is_err();
-        if needs_result_type {
-            validate_inference_sources(
-                &f.type_params,
-                &f.params,
-                &f.callback_params,
-                Some(&f.result),
-            )?;
+        let formal_count =
+            f.type_params.len() + f.value_parametrics.len() + f.callback_params.len();
+        if f.type_parametric_declarations.len() != f.type_params.len()
+            || f.type_parametric_declarations
+                .iter()
+                .any(|decl| decl.index >= formal_count)
+            || f.type_parametric_declarations
+                .windows(2)
+                .any(|pair| pair[0].index >= pair[1].index)
+        {
+            return Err(format!(
+                "invalid type parametric positions for function '{}'",
+                f.name
+            ));
+        }
+        if f.type_parametric_declarations
+            .iter()
+            .any(|decl| decl.default.is_some())
+        {
+            return Err(format!(
+                "function '{}' does not support type parameter defaults",
+                f.name
+            ));
         }
         let mut last = None;
         for p in &f.value_parametrics {
@@ -106,30 +119,51 @@ impl<'m> Declarations<'m> {
         for p in &f.params {
             declare(&mut names, &p.name)?;
         }
-        if needs_result_type {
-            self.result_context
-                .insert(&f.name, super::ResultContext::TypeParameter);
-        } else if !f.value_parametrics.is_empty() {
-            // The specialization binds missing dimensions from data arguments
-            // before it checks callback signatures.
-            let dimensions = super::direct_value_witnesses(f.params.iter().map(|p| &p.ty));
-            if let Some(formal) = f
-                .value_parametrics
-                .iter()
-                .rev()
-                .find(|p| p.default.is_none() && !dimensions.contains(p.name.as_str()))
-            {
-                self.result_context.insert(
-                    &f.name,
-                    super::ResultContext::ExplicitValues(formal.index + 1),
-                );
-            }
+        let required = formals_without_input_witnesses(f);
+        if !required.is_empty() {
+            self.result_context.insert(&f.name, required);
         }
         self.value_template_callbacks
             .insert(&f.name, callback_indices);
         self.function_templates.insert(&f.name, f);
         Ok(())
     }
+}
+
+/// Identify formals that need explicit arguments or contextual result types
+/// before this call can provide a type to a sibling expression.
+fn formals_without_input_witnesses(f: &Function) -> Vec<usize> {
+    let mut known = Vec::new();
+    for param in &f.params {
+        super::type_parameter_references(&param.ty, &mut known);
+    }
+    let mut known: BTreeSet<_> = known.into_iter().collect();
+    let mut required = BTreeSet::new();
+    for callback in &f.callback_params {
+        let mut refs = Vec::new();
+        for ty in &callback.params {
+            super::type_parameter_references(ty, &mut refs);
+        }
+        required.extend(refs.drain(..).filter(|name| !known.contains(name)));
+        super::type_parameter_references(&callback.result, &mut refs);
+        known.extend(refs);
+    }
+    let dimensions = super::direct_value_witnesses(f.params.iter().map(|p| &p.ty));
+    f.all_parametric_bindings()
+        .enumerate()
+        .filter_map(|(i, formal)| {
+            let needs_argument = match formal {
+                CallParametricRef::Type(name, _) => {
+                    !known.contains(name) || required.contains(name)
+                }
+                CallParametricRef::Value(p) => {
+                    p.default.is_none() && !dimensions.contains(p.name.as_str())
+                }
+                CallParametricRef::Callback(_) => false,
+            };
+            needs_argument.then_some(i)
+        })
+        .collect()
 }
 
 /// Convert a bits or bool value to a host-sized dimension without truncating
@@ -996,6 +1030,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         f: &'m Function,
         actuals: &[Expr],
+        positions: &[Option<usize>],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
@@ -1015,7 +1050,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     .iter()
                     .map(|expr| DataArgument::Source(expr.as_ref()))
                     .collect();
-                checker.instantiate_value_function(f, actuals, args, expected)
+                checker.instantiate_value_function(f, actuals, positions, args, expected)
             })
         })
     }
@@ -1026,15 +1061,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         actuals: &[Expr],
         element: TypedExpr,
     ) -> Result<TypedExpr, String> {
-        if !f.callback_params.is_empty() || actuals.len() > f.value_parametrics.len() {
-            return Err(format!(
-                "invalid parametric arguments for map callback '{}'",
-                f.name
-            ));
-        }
+        let kinds = actuals
+            .iter()
+            .map(|arg| self.is_type_actual(arg))
+            .collect::<Vec<_>>();
+        let positions = f.actual_positions(&kinds)?;
         let (ty, kind) = self.instantiate_value_function(
             f,
             actuals,
+            &positions,
             vec![DataArgument::Checked(element)],
             None,
         )?;
@@ -1798,16 +1833,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .map(|param| (param.name.as_str(), &param.ty, None)),
                 ),
         );
-        let formals: Box<dyn Iterator<Item = BlockParametricRef<'_>>> = if let Some(block) = block {
+        let formals: Box<dyn Iterator<Item = CallParametricRef<'_>>> = if let Some(block) = block {
             Box::new(block.all_parametric_bindings())
         } else {
             Box::new(
                 self.decls.function_templates[scope.owner]
                     .parametric_bindings()
                     .map(|formal| match formal {
-                        FunctionParametricRef::Value(value) => BlockParametricRef::Value(value),
+                        FunctionParametricRef::Value(value) => CallParametricRef::Value(value),
                         FunctionParametricRef::Callback(callback) => {
-                            BlockParametricRef::Callback(callback)
+                            CallParametricRef::Callback(callback)
                         }
                     }),
             )
@@ -1816,18 +1851,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut values = inferred.values.iter();
         for formal in formals {
             let formal = match formal {
-                BlockParametricRef::Type(name, _) => {
+                CallParametricRef::Type(name, _) => {
                     self.function_type_bindings
                         .as_mut()
                         .expect("block declaration scope")
                         .introduce_from(name, types);
                     continue;
                 }
-                BlockParametricRef::Callback(callback) => {
+                CallParametricRef::Callback(callback) => {
                     self.names.insert(callback.name.clone());
                     continue;
                 }
-                BlockParametricRef::Value(formal) => formal,
+                CallParametricRef::Value(formal) => formal,
             };
             self.names.insert(formal.name.clone());
             if let Some(bound) = values.next().expect("one slot per value formal") {
@@ -1868,17 +1903,51 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(())
     }
 
-    /// Infer type variables from the result context, data and callbacks before
-    /// checking contextual arguments and the specialized body.
+    /// Seed missing value parameters from dimensions in the expected result.
+    fn function_value_witnesses<'f>(
+        &mut self,
+        f: &'f Function,
+        non_type_count: usize,
+        expected: Option<&Type>,
+    ) -> Result<InferredBindings<'f>, String> {
+        let mut inferred = InferredBindings::new(&f.value_parametrics, non_type_count);
+        if let Some(result) = expected {
+            inferred.infer(&f.result, result, self.structs, self.resolver)?;
+            inferred.finish_argument();
+        }
+        Ok(inferred)
+    }
+
+    /// Infer type variables from explicit types, result context, data and
+    /// callbacks before checking contextual arguments and the specialized body.
     fn instantiate_type_function(
         &mut self,
         f: &'m Function,
         actuals: &[Expr],
+        positions: &[Option<usize>],
         args: Vec<DataArgument<'_>>,
         expected: Option<&Type>,
-        mut inferred: InferredBindings<'_>,
     ) -> Result<(Type, K), String> {
         let mut types = Bindings::new(&f.type_params);
+        // Value indices count only values and callbacks. A non-type argument
+        // skips each still-inferable type slot preceding it.
+        let mut values_and_callbacks = Vec::new();
+        for (formal, pos) in f.all_parametric_bindings().zip(positions) {
+            let Some(i) = *pos else { continue };
+            let actual = &actuals[i];
+            if let CallParametricRef::Type(name, _) = formal {
+                let (ty, shape) = self.resolve_type_actual(name, actual)?;
+                self.function_registry
+                    .as_deref_mut()
+                    .expect("module function registry")
+                    .charge_bindings(shape.source_nodes + shape.name_bytes)?;
+                types.match_input(&Type::Named(name.to_owned()), &ty, self.structs)?;
+            } else {
+                values_and_callbacks.push(actual);
+            }
+        }
+        let mut inferred =
+            self.function_value_witnesses(f, values_and_callbacks.len(), expected)?;
         if let Some(result) = expected {
             types.infer_source_type(
                 &f.result,
@@ -1889,7 +1958,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut inputs = self.infer_function_inputs(f, args, &mut types, &mut inferred)?;
         self.infer_input_groups(&mut inputs, &f.params, &mut types, &format!("'{}'", f.name))?;
-        let (types, targets) = self.infer_explicit_formals(f, types, actuals, &mut inferred)?;
+        let (types, targets) =
+            self.infer_explicit_formals(f, types, &values_and_callbacks, &mut inferred)?;
         self.infer_contextual_defaults(&mut inputs, &f.params, &f.name, &types, &mut inferred)?;
         let bound = self.specialized_signature(f, types, inferred.values)?;
         let checked = self.finish_function_inputs(f, inputs, &bound.interface.params)?;
@@ -1910,7 +1980,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         f: &'m Function,
         types: Bindings,
-        actuals: &[Expr],
+        actuals: &[&Expr],
         inferred: &mut InferredBindings<'_>,
     ) -> Result<(Bindings, Vec<CallbackTarget<'m>>), String> {
         if actuals.is_empty() {
@@ -2082,6 +2152,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         f: &'m Function,
         actuals: &[Expr],
+        positions: &[Option<usize>],
         args: Vec<DataArgument<'_>>,
         expected: Option<&Type>,
     ) -> Result<(Type, K), String> {
@@ -2099,14 +2170,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args.len()
             ));
         }
-        let mut inferred = InferredBindings::new(&f.value_parametrics, actuals.len());
-        if let Some(result) = expected {
-            inferred.infer(&f.result, result, self.structs, self.resolver)?;
-            inferred.finish_argument();
-        }
         if !f.type_params.is_empty() {
-            return self.instantiate_type_function(f, actuals, args, expected, inferred);
+            return self.instantiate_type_function(f, actuals, positions, args, expected);
         }
+        let mut inferred = self.function_value_witnesses(f, actuals.len(), expected)?;
         if !actuals.is_empty() {
             // Check explicit annotations before instantiating the callee.
             // Each formal hides module declarations starting at its own
@@ -2185,6 +2252,38 @@ mod tests {
     use xlsynth_pir::IrValue;
 
     #[test]
+    fn explicit_phantom_types_charge_their_nominal_name_before_specialization() -> Result<(), String>
+    {
+        let module = parse_module(
+            "struct VeryLongNominalType { x: u8 } fn size<T>() -> u32 { bit_count<T>() }",
+        )?;
+        let f = &module.functions[0];
+        let mut structs = StructTable::default();
+        structs.definitions.push(module.structs[0].clone());
+        structs.index(0)?;
+        let mut decls = Declarations::default();
+        decls.add_value_template(f, &structs)?;
+        let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
+        let mut registry = FunctionSpecializations::new(Default::default());
+        let name = &module.structs[0].name;
+        registry.expansion_work = MAX_TYPE_SIZE - name.len();
+        let actual = Expr::TypeArgument(Type::Named(name.clone()));
+        let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
+        checker.function_registry = Some(&mut registry);
+        let error = checker
+            .value_function_call(f, &[actual], &[Some(0)], &[], None)
+            .err();
+        assert_eq!(
+            error,
+            Some(format!(
+                "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
+            ))
+        );
+        assert_eq!(registry.expansion_work, MAX_TYPE_SIZE + 1);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_type_formals_stop_signature_construction_at_the_expansion_limit()
     -> Result<(), String> {
         let module = parse_module("fn repeat<T>(a:T,b:T)->T { a }")?;
@@ -2244,7 +2343,8 @@ mod tests {
         let mut registry = FunctionSpecializations::new(Default::default());
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
-        let actuals = [Expr::Name("ARG".into())];
+        let actual = Expr::Name("ARG".into());
+        let actuals = [&actual];
         for call in 1..=2 {
             let mut inferred = InferredBindings::new(&f.value_parametrics, actuals.len());
             checker.infer_explicit_formals(f, types.clone(), &actuals, &mut inferred)?;

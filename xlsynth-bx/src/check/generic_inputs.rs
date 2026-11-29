@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::ast::{
-    BlockParametricRef, CallParametricKind, Expr, Param, Type, align_call_parametrics,
+    CallParametricKind, CallParametricRef, Expr, Param, Type, align_call_parametrics,
 };
 use crate::typed::{TypedExpr, TypedExprKind as K};
 
@@ -240,6 +240,19 @@ impl<'m> BodyChecker<'_, 'm> {
         self.is_type_actual_in(arg, |_, _| None)
     }
 
+    /// Resolve a positional type argument in the caller's lexical scope.
+    pub(super) fn resolve_type_actual(
+        &mut self,
+        name: &str,
+        arg: &Expr,
+    ) -> Result<(Type, super::TypeShape), String> {
+        match arg {
+            Expr::TypeArgument(ty) => self.source_type_with_shape(ty),
+            Expr::Name(name) => self.source_type_with_shape(&Type::Named(name.clone())),
+            _ => Err(format!("expected a type argument for '{name}'")),
+        }
+    }
+
     /// Account for syntactic binders when visiting an unselected or unrolled
     /// body.
     pub(super) fn is_type_actual_in(
@@ -337,16 +350,10 @@ impl<'m> BodyChecker<'_, 'm> {
         let mut explicit_type = false;
         let mut non_type_count = 0;
         for (formal, pos) in template.block.all_parametric_bindings().zip(positions) {
-            if let BlockParametricRef::Type(name, decl) = formal {
+            if let CallParametricRef::Type(name, decl) = formal {
                 if let Some(index) = *pos {
                     explicit_type = true;
-                    let (actual, shape) = match &actuals[index] {
-                        Expr::TypeArgument(ty) => self.source_type_with_shape(ty)?,
-                        Expr::Name(name) => {
-                            self.source_type_with_shape(&Type::Named(name.clone()))?
-                        }
-                        _ => return Err(format!("expected a type argument for '{name}'")),
-                    };
+                    let (actual, shape) = self.resolve_type_actual(name, &actuals[index])?;
                     self.specializations
                         .as_deref_mut()
                         .expect("block elaboration")

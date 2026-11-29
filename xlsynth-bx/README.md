@@ -655,7 +655,7 @@ BX emits XLS IR for runtime array operations. For an out-of-range index, IR read
 
 #### Type parameters
 
-Pure functions use the same inferred type parameters as blocks. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Give an integer a width when it is the only source for its type, as in `id(u8:1)`.
+Pure functions accept explicit and inferred type arguments. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Both `id(u8:1)` and `id<u8>(1)` bind `T` to `u8`. An explicit argument can also select a type that appears only in the function body. For example, `fn width<T: type>() -> u32 { bit_count<T>() }` returns 16 at `width<u16>()`.
 
 A pure function can also infer a type parameter from the expected result of a call.
 For example, `let x: u8 = id(0);` binds `T` to `u8` before checking the literal.
@@ -701,7 +701,7 @@ fn join_rows(xs: Left[3], ys: Right[3]) -> Joined[3] {
 }
 ```
 
-Type parameters take no call-site argument. Explicit value arguments and named callbacks retain their declaration order, so `zip_with<join, 3>(xs, ys)` also supplies the array length. BX emits a concrete IR function for each distinct combination of types, values, and callback identities. For a version of this helper that also accepts empty arrays, use `unroll_for!` in place of `for`. With zero iterations it returns the typed seed.
+Supply explicit type, value, and callback arguments in declaration order. A value or callback skips preceding type parameters that the call can infer. For example, `zip_with<join, 3>(xs, ys)` and `zip_with<Left, Right, Joined, join, 3>(xs, ys)` select the same specialization. Explicit types resolve in the caller’s scope, including function-local type aliases. BX emits a concrete IR function for each distinct combination of types, values, and callback identities. For a version of this helper that also accepts empty arrays, use `unroll_for!` in place of `for`. With zero iterations it returns the typed seed.
 
 #### Value parametrics
 
@@ -801,7 +801,7 @@ fn widen(x: u8) -> u16 { x as u16 }
 fn widen_all(xs: u8[4]) -> u16[4] { map(xs, widen) }
 ```
 
-A named callback can be a visible BX function, a public pure DSLX function imported with `use`, a signature-checked `extern fn`, or an enclosing compile-time function parameter such as `F`. Module-qualified names work directly, as in `map(xs, math::widen)`. BX can infer a callback's type and value parameters from the input element type, as in `map(xs, id)` for `fn id<T>(x: T) -> T { x }`. Supply explicit values on a BX or DSLX callback, as in `map(xs, resize<8, 16>)` or `map(xs, std::msbs<4>)`. Give literals their intended width when calling a concrete function, for example `map([u8:1, u8:3], widen)`.
+A named callback can be a visible BX function, a public pure DSLX function imported with `use`, a signature-checked `extern fn`, or an enclosing compile-time function parameter such as `F`. Module-qualified names work directly, as in `map(xs, math::widen)`. BX can infer a callback's type and value parameters from the input element type, as in `map(xs, id)` for `fn id<T>(x: T) -> T { x }`. A BX callback can supply a type explicitly, as in `map(xs, id<u8>)`. Supply explicit values on a BX or DSLX callback, as in `map(xs, resize<8, 16>)` or `map(xs, std::msbs<4>)`. Give literals their intended width when calling a concrete function, for example `map([u8:1, u8:3], widen)`.
 
 The named builtin callbacks are `clz`, `ctz`, `and_reduce`, `or_reduce`, `xor_reduce`, `rev`, and `encode`. For example, `map(xs, xor_reduce)` computes the parity of each element.
 

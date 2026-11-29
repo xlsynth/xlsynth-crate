@@ -13,11 +13,11 @@ mod native_files;
 use super::runfiles::XlsRunfiles;
 use crate::ast::{StructParametricKind, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
-use crate::parser::dslx_tokens;
 use crate::parser::outline::{
     ImportedTypeDeclarations, ToBitsDerive, WrittenStructTemplate, outline_import,
 };
 use crate::parser::source_bytes::decode_dslx_source_with_offsets;
+use crate::parser::{CallArgumentGrammar, dslx_tokens};
 use crate::{DslxOutline, OutlineKind, OutlineShape, OutlineType};
 pub(super) use native_files::NativeSourceFiles;
 
@@ -280,7 +280,7 @@ impl<'a> DslxSourceLoader<'a> {
     pub(crate) fn parser_bindings(
         &mut self,
         path: &UsePath,
-        names: &mut BTreeSet<String>,
+        names: &mut BTreeMap<String, CallArgumentGrammar>,
         type_structs: &mut BTreeMap<String, Vec<StructParametricKind>>,
     ) -> Result<(), String> {
         let Ok(binding) = self.locator.use_binding(&path.components) else {
@@ -294,7 +294,14 @@ impl<'a> DslxSourceLoader<'a> {
         match binding {
             Binding::Module(_) => {
                 let head = path.binding().expect("validated use");
-                names.extend(templates.keys().map(|name| format!("{head}::{name}")));
+                names.extend(templates.iter().map(|(name, formals)| {
+                    (
+                        format!("{head}::{name}"),
+                        CallArgumentGrammar::from_formals(
+                            formals.iter().map(|f| f.ty.syntax == "type"),
+                        ),
+                    )
+                }));
                 for (name, decl) in &outline.declarations {
                     if decl.has_public_spelling(name) {
                         type_structs.insert(format!("{head}::{name}"), Vec::new());
@@ -302,8 +309,13 @@ impl<'a> DslxSourceLoader<'a> {
                 }
             }
             Binding::Member(id) => {
-                if templates.contains_key(&id.name) {
-                    names.insert(id.name);
+                if let Some(formals) = templates.get(&id.name) {
+                    names.insert(
+                        id.name,
+                        CallArgumentGrammar::from_formals(
+                            formals.iter().map(|f| f.ty.syntax == "type"),
+                        ),
+                    );
                 } else if outline
                     .declarations
                     .get(&id.name)
