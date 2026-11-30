@@ -458,13 +458,20 @@ impl VastFile {
         }
         let logic_ref = self.make_named_ref(name, Some(*data_type));
         let port = ModulePort(self.id(self.ast.ports.len()));
-        self.ast.ports.push(PortData {
+        let declaration = PortData {
             direction,
             name: name.to_owned(),
             data_type: *data_type,
             kind,
             logic_ref,
-        });
+        };
+        // Primitive terminals must have a net declaration in the emitted RTL.
+        if emit::port_declaration_kind(self, &declaration) == DataKind::Wire {
+            self.ast.modules[module_index]
+                .nets
+                .insert(logic_ref.to_expr());
+        }
+        self.ast.ports.push(declaration);
         self.ast.modules[module_index].ports.push(port);
         self.ast.modules[module_index]
             .defined_names
@@ -575,6 +582,7 @@ impl VastFile {
             ports: Vec::new(),
             members: Vec::new(),
             defined_names: Default::default(),
+            nets: HashSet::new(),
         });
         self.ast.file_items.push(FileItem::Module(handle));
         handle
@@ -1175,6 +1183,11 @@ impl VastFile {
     ) -> LogicRef {
         let module_index = self.check(module.0);
         let logic_ref = self.make_named_ref(name, Some(*data_type));
+        if kind == DataKind::Wire {
+            self.ast.modules[module_index]
+                .nets
+                .insert(logic_ref.to_expr());
+        }
         self.push_member(
             module,
             MemberData::Declaration {
@@ -1216,7 +1229,7 @@ impl VastFile {
         left: LogicRef,
         right: LogicRef,
     ) -> Result<(), VastError> {
-        self.append_tran(module, name, width, left.to_expr(), right.to_expr())
+        self.add_tran_selects(module, name, width, left.to_expr(), right.to_expr())
     }
 
     /// Joins two named nets or constant selects of named nets with a tran
@@ -1232,11 +1245,12 @@ impl VastFile {
         if width == 0 {
             return Err(VastError("tran requires a positive width".into()));
         }
+        let nets = &self.ast.modules[self.check(module.0)].nets;
         let named_width = |expr: Expr| match self.ast.expressions[self.check(expr.0)] {
             ExprData::Name {
                 data_type: Some(ty),
                 ..
-            } => Some(
+            } if nets.contains(&expr) => Some(
                 self.type_flat_bit_count_as_int64(ty)
                     .ok()
                     .and_then(|w| usize::try_from(w).ok()),
@@ -1248,6 +1262,11 @@ impl VastFile {
             _ => None,
         };
         for terminal in [left, right] {
+            if terminal.0.file_id != self.file_id {
+                return Err(VastError(
+                    "tran terminal belongs to a different file".into(),
+                ));
+            }
             let (subject, bounds) = match self.ast.expressions[self.check(terminal.0)] {
                 ExprData::Index { subject, index } => (subject, constant(index).map(|i| (i, i))),
                 ExprData::Slice { subject, hi, lo } => (subject, constant(hi).zip(constant(lo))),
@@ -1269,24 +1288,6 @@ impl VastFile {
                 return Err(VastError("tran terminals must be named nets or in-bounds constant net selects of matching width".into()));
             }
         }
-        self.append_tran(module, name, width, left, right)
-    }
-
-    /// Appends a primitive instance after the caller has selected its
-    /// terminals.
-    fn append_tran(
-        &mut self,
-        module: VastModule,
-        name: &str,
-        width: usize,
-        left: Expr,
-        right: Expr,
-    ) -> Result<(), VastError> {
-        if width == 0 {
-            return Err(VastError("tran requires a positive width".into()));
-        }
-        self.check(left.0);
-        self.check(right.0);
         self.check_unique_module_name(module, name, "tran")?;
         let index = self.check(module.0);
         self.ast.modules[index]

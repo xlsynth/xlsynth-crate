@@ -1551,3 +1551,44 @@ fn tran_selects_require_compatible_constant_net_terminals() {
     }
     file.add_tran_selects(module, "tie", 2, low, high).unwrap();
 }
+
+#[test]
+fn tran_terminals_must_be_nets_in_the_primitive_module() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let module = file.add_module("pins");
+    let other = file.add_module("other");
+    let byte = file.make_bit_vector_type(8, false).unwrap();
+    let pad = file.add_inout(module, "pad", &byte).unwrap();
+    let wire = file.add_wire(module, "local_net", &byte).unwrap();
+    let reg = file.add_reg(module, "r", &byte).unwrap();
+    let logic = file.add_logic(module, "v", &byte).unwrap();
+    let variable_output = file
+        .add_logic_output(module, "variable_output", &byte)
+        .unwrap();
+    let typedef = file.make_extern_type("byte_t");
+    let typed_output = file.add_output(module, "typed_output", &typedef).unwrap();
+    let variable_input = file
+        .add_logic_input(module, "variable_input", &byte)
+        .unwrap();
+    let foreign = file.add_wire(other, "local_net", &byte).unwrap();
+    let low = file.make_slice(&wire.to_indexable_expr(), 3, 0).to_expr();
+    for invalid in [
+        reg,
+        logic,
+        variable_output,
+        typed_output,
+        variable_input,
+        foreign,
+    ] {
+        let slice = file
+            .make_slice(&invalid.to_indexable_expr(), 3, 0)
+            .to_expr();
+        assert!(file.add_tran(module, "tie", 8, invalid, pad).is_err());
+        assert!(file.add_tran_selects(module, "tie", 4, low, slice).is_err());
+    }
+    assert!(file.add_tran(module, "tie", 4, wire, pad).is_err());
+    file.add_tran(module, "tie", 8, wire, pad).unwrap();
+    let input = file.add_input(module, "i", &byte).unwrap();
+    let output = file.add_output(module, "o", &byte).unwrap();
+    file.add_tran(module, "io_tie", 8, input, output).unwrap();
+}

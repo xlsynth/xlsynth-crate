@@ -2,7 +2,7 @@
 
 //! Passive whole-net, constant-select and concatenated block port bindings.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use crate::ir::{Block, InoutNet, NodePayload, NodeRef, Type};
@@ -203,20 +203,6 @@ pub struct PublicInoutRange {
     pub span: InoutSpan,
 }
 
-/// One public port covering a net segment, at the indicated low port bit.
-#[derive(Clone, Copy, Debug)]
-pub struct PublicPortSpan {
-    pub port: NodeRef,
-    pub start: usize,
-}
-
-/// A maximal run between public binding boundaries, in local net bit order.
-pub struct PublicNetSegment {
-    pub start: usize,
-    pub width: usize,
-    pub ports: Vec<PublicPortSpan>,
-}
-
 impl InoutNetMap<'_> {
     /// Collects public ranges by net in interface order. Adjacent pieces of a
     /// binding are one range when both port and net bit positions advance
@@ -244,53 +230,72 @@ impl InoutNetMap<'_> {
         }
         Ok(ranges)
     }
+}
 
-    /// Partitions nets by the public pins covering them, in interface order.
-    pub fn public_segments(&self, block: &Block) -> Result<Vec<Vec<PublicNetSegment>>, String> {
-        let mut result = Vec::with_capacity(self.nets.len());
-        for (net, pieces) in self.nets.iter().zip(self.public_ranges(block)?) {
-            let mut ends = BTreeMap::<usize, Vec<(bool, usize)>>::new();
-            ends.entry(net.ty.checked_bit_count().ok_or("inout width overflow")?)
-                .or_default();
-            for (id, piece) in pieces.iter().enumerate() {
-                let span = piece.span;
-                ends.entry(span.net_start).or_default().push((true, id));
-                ends.entry(span.net_start + span.width)
-                    .or_default()
-                    .push((false, id));
+/// Visits the ties on one net. The first public range covering each bit is its
+/// representative. Later ranges only visit the representative spans they cross.
+pub(crate) fn visit_public_ties(
+    ranges: &[PublicInoutRange],
+    mut tie: impl FnMut(NodeRef, NodeRef, usize, usize, usize),
+) {
+    // Disjoint half-open intervals, indexed by their low net bit.
+    let mut representatives = BTreeMap::<usize, (usize, PublicInoutRange)>::new();
+    for &range in ranges {
+        let span = range.span;
+        let end = span.net_start + span.width;
+        let mut pos = span.net_start;
+        while pos < end {
+            if let Some((_, &(limit, rep))) = representatives.range(..=pos).next_back()
+                && pos < limit
+            {
+                let next = limit.min(end);
+                tie(
+                    rep.port,
+                    range.port,
+                    rep.span.port_start + (pos - rep.span.net_start),
+                    span.port_start + (pos - span.net_start),
+                    next - pos,
+                );
+                pos = next;
+            } else {
+                let next = representatives
+                    .range(pos..end)
+                    .next()
+                    .map_or(end, |(&lo, _)| lo);
+                representatives.insert(pos, (next, range));
+                pos = next;
             }
-            let mut active = BTreeSet::<usize>::new();
-            let mut start = 0;
-            let mut segments = Vec::new();
-            for (end, changes) in ends {
-                if start < end {
-                    let ports = active
-                        .iter()
-                        .map(|&i| {
-                            let PublicInoutRange { port, span } = pieces[i];
-                            PublicPortSpan {
-                                port,
-                                start: span.port_start + (start - span.net_start),
-                            }
-                        })
-                        .collect();
-                    segments.push(PublicNetSegment {
-                        start,
-                        width: end - start,
-                        ports,
-                    });
-                }
-                for (add, id) in changes {
-                    if add {
-                        active.insert(id);
-                    } else {
-                        active.remove(&id);
-                    }
-                }
-                start = end;
-            }
-            result.push(segments);
         }
-        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InoutSpan, PublicInoutRange, visit_public_ties};
+    use crate::ir::NodeRef;
+
+    #[test]
+    fn nested_aliases_emit_one_run_per_aliased_port() {
+        let count = 2048;
+        let ranges: Vec<_> = (0..count)
+            .map(|index| PublicInoutRange {
+                port: NodeRef { index },
+                span: InoutSpan {
+                    net: 0,
+                    net_start: index,
+                    port_start: 0,
+                    width: count - index,
+                },
+            })
+            .collect();
+        let mut runs = 0;
+        visit_public_ties(&ranges, |a, b, start_a, start_b, width| {
+            runs += 1;
+            assert_eq!(
+                (a.index, b.index, start_a, start_b, width),
+                (0, runs, runs, 0, count - runs)
+            );
+        });
+        assert_eq!(runs, count - 1);
     }
 }

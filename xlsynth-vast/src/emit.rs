@@ -8,9 +8,9 @@ use crate::VastFile;
 use crate::model::{
     AlwaysKind, BinaryOp, CaseStatement, Conditional, DataKind, Expr, ExprData, FileItem,
     FunctionData, GenerateLoop, Instantiation, IntegerTypeKind, LogicState, MemberData, ModuleData,
-    ModulePortDirection, PackageImport, ParameterKind, ParameterPortDeclaration, StatementData,
-    SvArgument, TypeData, UnaryOp, VastAlwaysBase, VastDataType, VastFileType, VastFunction,
-    VastStatementBlock,
+    ModulePortDirection, PackageImport, ParameterKind, ParameterPortDeclaration, PortData,
+    StatementData, SvArgument, TypeData, UnaryOp, VastAlwaysBase, VastDataType, VastFileType,
+    VastFunction, VastStatementBlock,
 };
 
 /// Emits all file members in insertion order, with one terminating newline
@@ -460,16 +460,7 @@ fn emit_module(file: &VastFile, module: &ModuleData) -> String {
                 ModulePortDirection::Output => "output",
                 ModulePortDirection::InOut => "inout",
             };
-            let kind = if base_integer_kind(file, port.data_type) == Some(IntegerTypeKind::Int) {
-                DataKind::Int
-            } else if port.direction != ModulePortDirection::InOut
-                && uses_complete_type(file, port.data_type)
-                && !(port.kind == DataKind::Wire && is_time_type(file, port.data_type))
-            {
-                DataKind::User
-            } else {
-                port.kind
-            };
+            let kind = port_declaration_kind(file, port);
             write!(
                 result,
                 "  {direction} {}",
@@ -490,6 +481,20 @@ fn emit_module(file: &VastFile, module: &ModuleData) -> String {
     }
     result.push_str("endmodule");
     result
+}
+
+/// Determines the declaration keyword emitted for an ANSI port.
+pub(crate) fn port_declaration_kind(file: &VastFile, port: &PortData) -> DataKind {
+    if base_integer_kind(file, port.data_type) == Some(IntegerTypeKind::Int) {
+        DataKind::Int
+    } else if port.direction != ModulePortDirection::InOut
+        && uses_complete_type(file, port.data_type)
+        && !(port.kind == DataKind::Wire && is_time_type(file, port.data_type))
+    {
+        DataKind::User
+    } else {
+        port.kind
+    }
 }
 
 /// Emits the complete spelling of a type, including its built-in base kind.
