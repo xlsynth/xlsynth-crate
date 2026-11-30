@@ -1266,7 +1266,14 @@ fn validate_inout_bindings<'p>(
             }
             _ => continue,
         };
-        for span in nets.resolve(binding, actual_type).map_err(error)? {
+        let spans = nets.resolve(binding, actual_type).map_err(|reason| {
+            error(format!(
+                "{} node {} {reason}",
+                node.payload.get_operator(),
+                node.text_id
+            ))
+        })?;
+        for span in spans {
             connections[span.net].push(span.net_start..span.net_start + span.width);
         }
     }

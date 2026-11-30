@@ -325,7 +325,7 @@ top block"#,
         verify(&foreign_net),
         Err(VerifyError::BlockInvariantViolation {
             block: "boundary".into(),
-            reason: "undeclared inout net 'remote'".into(),
+            reason: "ext_inout_port node 1 undeclared inout net 'remote'".into(),
         })
     );
 }
