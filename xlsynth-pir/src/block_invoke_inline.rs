@@ -177,7 +177,7 @@ impl<'a> BlockInvokeInliner<'a> {
                 let result = copy_callee(
                     function,
                     operands,
-                    call.text_id,
+                    &call,
                     &mut expanded.nodes,
                     &mut names,
                     &mut last_id,
@@ -307,11 +307,12 @@ pub fn expand_iterations(
 fn copy_callee(
     function: &Fn,
     operands: &[NodeRef],
-    call_id: usize,
+    call: &Node,
     nodes: &mut Vec<Node>,
     names: &mut HashSet<String>,
     last_id: &mut usize,
 ) -> Result<NodeRef, String> {
+    let call_id = call.text_id;
     // Bind parameters first, including when the callee returns one directly.
     let mut mapping = vec![NodeRef { index: 0 }; function.nodes.len()];
     for (&parameter, &actual) in function.params.iter().zip(operands) {
@@ -342,7 +343,18 @@ fn copy_callee(
                 .map(|name| call_scoped_name(names, call_id, name)),
             ty: source.ty.clone(),
             payload,
-            pos: source.pos.clone(),
+            pos: {
+                let mut positions = source.pos.clone();
+                if let Some(callsite) = &call.pos {
+                    let all = positions.get_or_insert_with(Vec::new);
+                    for p in callsite {
+                        if !all.contains(p) {
+                            all.push(p.clone());
+                        }
+                    }
+                }
+                positions
+            },
         });
     }
     Ok(mapping[function

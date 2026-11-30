@@ -10,8 +10,8 @@ use xlsynth_pir::{
 };
 
 use crate::ast::{
-    BinaryOp, ExternBlock, ExternFn, OutputCycles, Param, SourceFile, SourcePosition, SourceSpan,
-    StructDef, Type, UnaryOp,
+    BinaryOp, BodyOrigins, ExternBlock, ExternFn, OutputCycles, Param, SourceFile, SourcePosition,
+    SourceSpan, StructDef, Type, UnaryOp,
 };
 use crate::builtin::BuiltinOp;
 use crate::bx_import::library_item;
@@ -252,6 +252,8 @@ pub struct CheckedConstant {
 /// A pure function whose bindings and return value have concrete BX types.
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
+    pub source: Option<SourceFile>,
+    pub origins: Option<BodyOrigins<SourceSpan>>,
     pub name: String,
     pub public: bool,
     pub params: Vec<Param>,
@@ -284,6 +286,8 @@ impl CheckedBinding {
 /// block.
 #[derive(Clone, Debug)]
 pub struct CheckedBlock {
+    /// Locations for the elaborated body when source mapping is enabled.
+    pub origins: Option<BodyOrigins<SourceSpan>>,
     pub name: String,
     /// Declared BX name before specialization and IR symbol assignment.
     pub source_name: String,

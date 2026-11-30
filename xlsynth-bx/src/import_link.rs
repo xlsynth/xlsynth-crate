@@ -156,7 +156,7 @@ struct FileImports {
 
 /// Collects file numbers from positions, including ones lacking a file
 /// declaration.
-fn referenced_file_ids(package: &Package) -> impl Iterator<Item = usize> + '_ {
+pub(crate) fn referenced_file_ids(package: &Package) -> impl Iterator<Item = usize> + '_ {
     package
         .members
         .iter()

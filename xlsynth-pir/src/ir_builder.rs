@@ -150,6 +150,7 @@ pub type FnBuilder = Builder<FunctionState>;
 /// interface stay together; neither is exposed for unchecked mutation.
 pub struct Builder<S: BuilderState> {
     id: usize,
+    source_position: Option<ir::Pos>,
     graph: ir::NodeGraph,
     names: HashMap<String, NodeRef>,
     callees: BTreeMap<String, ir::FunctionType>,
@@ -259,11 +260,34 @@ impl<S: sealed::State> Builder<S> {
             .expect("builder identity space exhausted");
         Self {
             id,
+            source_position: None,
             graph: ir::NodeGraph::new(name),
             names: HashMap::new(),
             callees: BTreeMap::new(),
             state,
         }
+    }
+
+    /// Attribute subsequently built nodes to this source position.
+    pub fn set_source_position(&mut self, pos: Option<ir::Pos>) {
+        self.source_position = pos;
+    }
+
+    /// Record additional expressions that govern this node, such as the
+    /// enclosing conditions of a register write.
+    pub fn add_source_positions(
+        &mut self,
+        value: BValue,
+        positions: &[ir::Pos],
+    ) -> Result<(), BuilderError> {
+        if !positions.is_empty() {
+            let node = self.node(value)?;
+            self.graph.nodes[node.index]
+                .pos
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(positions);
+        }
+        Ok(())
     }
 
     fn node(&self, value: BValue) -> Result<NodeRef, BuilderError> {
@@ -317,7 +341,7 @@ impl<S: sealed::State> Builder<S> {
             name: None,
             ty,
             payload,
-            pos: None,
+            pos: self.source_position.clone().map(|p| vec![p]),
         });
         let validation = verify_node_xls_semantics(&self.graph, node.index)
             .and_then(|()| self.graph.nodes[node.index].payload.validate(&self.graph));
@@ -1007,7 +1031,7 @@ impl Builder<FunctionState> {
             name: Some(name.to_string()),
             ty,
             payload: NodePayload::Param,
-            pos: None,
+            pos: self.source_position.clone().map(|p| vec![p]),
         });
         self.names.insert(name.to_string(), node);
         Ok(BValue {

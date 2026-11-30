@@ -17,7 +17,7 @@ use xlsynth_bx::{
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
-use xlsynth_pir::ir::{MemberType, Package, PackageMember};
+use xlsynth_pir::ir::{MemberType, Package, PackageMember, SourceRange};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
@@ -129,7 +129,11 @@ pub fn bx_test_command() -> Command {
 }
 
 pub fn bx2ir_command() -> Command {
-    add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+    add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package")).arg(
+        Arg::new("source-map-out")
+            .long("source-map-out")
+            .help("Write BX expression ranges as JSON and include source positions in IR"),
+    )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -284,15 +288,32 @@ fn with_bx_input<T>(
 
 /// Compiles the input and its imports, then selects the requested top block.
 fn compile_input(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<Package> {
+    Ok(compile(matches, config, false)?.0)
+}
+
+fn compile(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    sources: bool,
+) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
-        let checked = check_source_file_with_options(&input.source, input.path, &input.imports)
+        let check = if sources {
+            xlsynth_bx::check_source_file_with_provenance
+        } else {
+            check_source_file_with_options
+        };
+        let checked = check(&input.source, input.path, &input.imports)
             .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         let reset = ResetBehavior {
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let mut package = lower_module(&checked, input.package, reset)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
+        let (mut package, catalog) = if sources {
+            xlsynth_bx::lower::lower_module_with_sources(&checked, input.package, reset)
+        } else {
+            lower_module(&checked, input.package, reset).map(|p| (p, Vec::new()))
+        }
+        .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
             &mut package,
             matches.get_one::<String>("top").map(String::as_str),
@@ -303,13 +324,18 @@ fn compile_input(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Resu
         if input.warnings_as_errors && !checked.warnings().is_empty() {
             bail!("BX warnings treated as errors");
         }
-        Ok(package)
+        Ok((package, catalog))
     })
 }
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let package = compile_input(matches, config)?;
+    let dest = matches.get_one::<String>("source-map-out");
+    let (package, sources) = compile(matches, config, dest.is_some())?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    if let Some(path) = dest {
+        fs::write(path, serde_json::to_vec_pretty(&sources)?)
+            .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    }
     write_stdout(&package.to_string());
     Ok(())
 }

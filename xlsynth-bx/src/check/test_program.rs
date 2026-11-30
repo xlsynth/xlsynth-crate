@@ -153,6 +153,8 @@ impl<'m> BodyChecker<'_, 'm> {
                     })
                     .collect();
                 functions.push(CheckedFunction {
+                    origins: None,
+                    source: None,
                     name: harness.clone(),
                     public: false,
                     params: ports.inputs,
@@ -162,6 +164,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 });
             }
             TestKind::Block => blocks.push(CheckedBlock {
+                origins: None,
                 name: harness.clone(),
                 source_name: test.name.clone(),
                 source: None,

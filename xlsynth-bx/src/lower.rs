@@ -3,6 +3,8 @@
 //! Links checked BX declarations to IR functions and blocks and builds their
 //! enclosing hardware.
 
+mod sources;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use xlsynth_pir::ir::{self, NodePayload, Package, PackageMember};
@@ -17,7 +19,7 @@ use xlsynth_pir::{
     RegisterWriteOptions, ResetBehavior,
 };
 
-use crate::ast::{BinaryOp, Param, SourceFile, Type, UnaryOp};
+use crate::ast::{BinaryOp, BodyOrigins, Param, SourceFile, StatementOrigin, Type, UnaryOp};
 use crate::bx_import::library_item;
 use crate::check::{
     CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, TypedExpr, TypedExprKind,
@@ -87,8 +89,29 @@ pub fn lower_module(
     package: Package,
     reset: ResetBehavior,
 ) -> Result<Package, String> {
-    lower_checked_module(module, package, reset, crate::check::MAX_TYPE_SIZE)
+    lower_checked_module(module, package, reset, crate::check::MAX_TYPE_SIZE, None)
         .map_err(|error| error.0)
+}
+
+/// Lower with standard XLS node positions and a catalog extending each position
+/// to the full originating BX expression. Check with
+/// [crate::check_source_file_with_provenance] first and keep the catalog with
+/// this package.
+pub fn lower_module_with_sources(
+    module: &CheckedModule,
+    package: Package,
+    reset: ResetBehavior,
+) -> Result<(Package, Vec<ir::SourceRange>), String> {
+    let mut catalog = BTreeSet::new();
+    let package = lower_checked_module(
+        module,
+        package,
+        reset,
+        crate::check::MAX_TYPE_SIZE,
+        Some(&mut catalog),
+    )
+    .map_err(|e| e.0)?;
+    Ok((package, catalog.into_iter().collect()))
 }
 
 /// A lowering diagnostic ready for display, including any source excerpt.
@@ -106,7 +129,12 @@ fn lower_checked_module(
     mut package: Package,
     reset: ResetBehavior,
     empty_array_limit: usize,
+    catalog: Option<&mut BTreeSet<ir::SourceRange>>,
 ) -> Result<Package, LowerError> {
+    let mut positions = catalog
+        .map(|c| sources::body_positions(module, &mut package, c))
+        .transpose()?
+        .unwrap_or_default();
     verify_package(&package).map_err(|error| error.to_string())?;
     let mut layouts = Layouts::new(&module.structs);
     let named = link_externs(module, &package, &mut layouts)?;
@@ -189,6 +217,7 @@ fn lower_checked_module(
         };
         let index = lower_function(
             function,
+            positions.remove(&function.name),
             &symbol,
             &mut destination,
             &functions,
@@ -219,7 +248,7 @@ fn lower_checked_module(
             budget,
         );
         let (builder, sources) = body
-            .build_block(block, &block_symbols, reset)
+            .build_block(block, &block_symbols, reset, positions.remove(&block.name))
             .map_err(|error| format!("block '{}': {error}", block.name))?;
         destination.batch.append_block(builder).map_err(|error| {
             sources.render(&error, block, ir_block).map_or_else(
@@ -591,6 +620,7 @@ struct Register {
 /// Hardware resources used to wire register and instance inputs in one block.
 #[derive(Default)]
 struct BlockResources {
+    guards: Vec<ir::Pos>,
     registers: BTreeMap<String, Register>,
     instances: BTreeMap<String, BInstantiation>,
     cycle_sources: CycleSources,
@@ -787,6 +817,7 @@ fn encode_register_reset(value: &IrValue) -> Result<IrValue, BuilderError> {
 /// context.
 fn lower_function(
     function: &CheckedFunction,
+    positions: Option<BodyOrigins<ir::Pos>>,
     symbol: &str,
     destination: &mut Destination,
     functions: &LinkedFunctions,
@@ -811,7 +842,8 @@ fn lower_function(
             .param(&param_symbol, body.layouts.lower(&param.ty)?)?;
         body.values.insert(param.name.clone(), value);
     }
-    let result = body.bound_expr(&function.bindings, &function.output)?;
+    let result =
+        body.bound_expr_with_positions(&function.bindings, &function.output, positions.as_ref())?;
     body.destination.batch.append(body.builder, result)
 }
 
@@ -823,6 +855,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         block: &CheckedBlock,
         symbols: &BlockSymbols,
         reset_behavior: ResetBehavior,
+        positions: Option<BodyOrigins<ir::Pos>>,
     ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
         let mut resources = BlockResources::default();
         if let Some(clock) = &block.clock {
@@ -842,18 +875,23 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         } else {
             None
         };
-        for param in &block.params {
+        for (i, param) in block.params.iter().enumerate() {
+            self.builder
+                .set_source_position(positions.as_ref().and_then(|p| p.params.get(i)).cloned());
             let value = self
                 .builder
                 .input_port(&param.name, self.layouts.lower(&param.ty)?)?;
             self.values.insert(param.name.clone(), value);
         }
-        for statement in &block.statements {
+        let origins = positions.as_ref().map_or(&[][..], |p| &p.statements);
+        for (i, statement) in block.statements.iter().enumerate() {
             if let CheckedStmt::Inst {
                 name,
                 block: target,
             } = statement
             {
+                self.builder
+                    .set_source_position(origins.get(i).map(|o| o.location.clone()));
                 let instance = self.add_instance(name, symbols.get(target), reset)?;
                 resources.instances.insert(name.clone(), instance);
             }
@@ -864,7 +902,10 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             reset,
             None,
             block.source.as_ref(),
+            origins,
         )?;
+        self.builder
+            .set_source_position(positions.map(|p| p.output));
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
             // Drive fields separately to preserve their feedback dependencies.
@@ -904,8 +945,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         reset: Option<BValue>,
         guard: Option<BValue>,
         source: Option<&SourceFile>,
+        origins: &[StatementOrigin<ir::Pos>],
     ) -> Result<(), BuilderError> {
-        for statement in statements {
+        for (i, statement) in statements.iter().enumerate() {
+            let origin = origins.get(i);
+            let pos = origin.map(|o| o.location.clone());
+            self.builder.set_source_position(pos.clone());
             match statement {
                 CheckedStmt::Assert {
                     predicate,
@@ -1015,7 +1060,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     } else {
                         data
                     };
-                    self.builder.register_write(
+                    let write = self.builder.register_write(
                         reg.handle,
                         data,
                         RegisterWriteOptions {
@@ -1023,6 +1068,8 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                             reset: reg.reset,
                         },
                     )?;
+                    self.builder
+                        .add_source_positions(write, &resources.guards)?;
                 }
                 CheckedStmt::If { condition, body } => {
                     let condition = self.expr(condition)?;
@@ -1030,7 +1077,17 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         Some(parent) => self.builder.and(parent, condition)?,
                         None => condition,
                     };
-                    self.wire_statements(body, resources, reset, Some(active), source)?;
+                    let count = resources.guards.len();
+                    resources.guards.extend(pos);
+                    self.wire_statements(
+                        body,
+                        resources,
+                        reset,
+                        Some(active),
+                        source,
+                        origin.map_or(&[], |o| o.body.as_slice()),
+                    )?;
+                    resources.guards.truncate(count);
                 }
                 CheckedStmt::Inst { .. } => {
                     // Instance outputs were made available before wiring any
@@ -1307,7 +1364,20 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         bindings: &[CheckedBinding],
         output: &TypedExpr,
     ) -> Result<BValue, BuilderError> {
-        for binding in bindings {
+        self.bound_expr_with_positions(bindings, output, None)
+    }
+
+    fn bound_expr_with_positions(
+        &mut self,
+        bindings: &[CheckedBinding],
+        output: &TypedExpr,
+        positions: Option<&BodyOrigins<ir::Pos>>,
+    ) -> Result<BValue, BuilderError> {
+        for (i, binding) in bindings.iter().enumerate() {
+            if let Some(origin) = positions.and_then(|p| p.statements.get(i)) {
+                self.builder
+                    .set_source_position(Some(origin.location.clone()));
+            }
             if !binding
                 .usage()
                 .runtime(self.destination.evaluate_test_discards)
@@ -1316,6 +1386,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             }
             let value = self.expr(&binding.value)?;
             self.values.insert(binding.name.clone(), value);
+        }
+        if let Some(p) = positions {
+            self.builder.set_source_position(Some(p.output.clone()));
         }
         self.expr(output)
     }
@@ -1798,6 +1871,7 @@ block both(clk, x: u1) -> u1 {
                 empty_package("design"),
                 ResetBehavior::default(),
                 limit,
+                None,
             )
             .map_err(|error| error.0);
             if let Some(scope) = exhausted_scope {

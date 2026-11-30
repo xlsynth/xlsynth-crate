@@ -13,10 +13,10 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ImportOptions;
 use crate::ast::{
-    BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
-    ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
-    Module, Param, SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef,
-    StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    BinaryOp, Block, BlockStages, BodyOrigins, BodySpans, CallbackParam, Expr, ExternBlock,
+    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
+    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
+    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
 use crate::infer_literal::{
@@ -3272,6 +3272,9 @@ struct BodyChecker<'a, 'm> {
     writes: BTreeSet<String>,
     /// Deferred bindings in lexical scope and whether each has a driver.
     wires: BTreeMap<String, bool>,
+    /// Source ranges parallel to the checked statements accumulated so far.
+    origins: Vec<StatementOrigin<SourceSpan>>,
+    function_origins: Option<&'m BodySpans>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
     /// The next lexical scope is the outer function body whose statement spans
@@ -3705,8 +3708,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             regs: BTreeMap::new(),
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
+            origins: Vec::new(),
             statement_span: None,
             function_body_spans: None,
+            function_origins: None,
             specialization_error: None,
             statements: Vec::new(),
             loop_values: BTreeMap::new(),
@@ -3808,10 +3813,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.statement_span = spans.map(|s| s.output);
         // With no outer statements, a scope here belongs to the output
         // expression and its statements share the enclosing output span.
+        self.function_origins = function
+            .source
+            .as_ref()
+            .map(|(_, s)| s)
+            .filter(|s| !s.statements.is_empty());
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
         let output = self
             .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
+        let origins = function
+            .source
+            .as_ref()
+            .map(|(_, spans)| self.finish_origins(vec![], spans.output));
         let bindings = self
             .statements
             .drain(..)
@@ -3821,6 +3835,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             })
             .collect();
         Ok(CheckedFunction {
+            source: function.source.as_ref().map(|(f, _)| f.clone()),
+            origins,
             name: self
                 .function_spec
                 .map_or(&function.name, |s| &s.name)
@@ -3906,8 +3922,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
-        c.body(block, &body.statements, false)
-            .map_err(|e| c.body_failure(&block.name, e))?;
+        let origins = block
+            .source
+            .as_ref()
+            .and_then(|source| source.origins.as_ref());
+        c.body(
+            block,
+            &body.statements,
+            false,
+            origins.map_or(&[], |o| o.statements.as_slice()),
+        )
+        .map_err(|e| c.body_failure(&block.name, e))?;
         let undriven = |name: &str, message: String| {
             let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
                 block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
@@ -3952,6 +3977,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         };
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
+            origins: origins.map(|o| c.finish_origins(o.params.clone(), o.output)),
             name: specialization.map_or(&block.name, |s| &s.name).clone(),
             source_name: block.name.clone(),
             source: block.source.as_ref().map(|source| source.file.clone()),
@@ -4216,6 +4242,29 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map_or(Ok(()), |bindings| bindings.reject_value(name))
     }
 
+    /// A single initializer can generate several checked statements, e.g.
+    /// a child call declares an instance and connects each input.
+    fn record_origin(&mut self, span: Option<SourceSpan>) {
+        if let Some(span) = span {
+            self.origins
+                .resize_with(self.statements.len(), || StatementOrigin::leaf(span));
+        }
+    }
+
+    fn finish_origins(
+        &mut self,
+        params: Vec<SourceSpan>,
+        output: SourceSpan,
+    ) -> BodyOrigins<SourceSpan> {
+        // The result expression can itself introduce bindings or instances.
+        self.record_origin(Some(output));
+        BodyOrigins {
+            params,
+            statements: std::mem::take(&mut self.origins),
+            output,
+        }
+    }
+
     /// Check statements in lexical order, preserving a single expression per
     /// guard.
     fn body(
@@ -4223,10 +4272,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         block: &Block,
         statements: &[Stmt],
         conditional: bool,
+        origins: &[StatementOrigin<SourceSpan>],
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();
         for (index, stmt) in statements.iter().enumerate() {
+            let origin = origins.get(index);
+            let span = origin.map(|o| o.location);
             if !conditional {
                 self.statement_span = self
                     .decls
@@ -4269,6 +4321,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         ));
                     }
                     self.check_const_assert(assertion)?;
+                    self.record_origin(span);
                     continue;
                 }
                 Stmt::Reg { name, ty, reset } => {
@@ -4373,6 +4426,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         if !conditional {
                             lexical_bindings.clear();
                         }
+                        self.record_origin(span);
                         continue;
                     }
                     if conditional {
@@ -4402,6 +4456,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         // result.
                         lexical_bindings.clear();
                     }
+                    self.record_origin(span);
                     continue;
                 }
                 Stmt::Write { name, value } => {
@@ -4429,7 +4484,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .expr(condition, Some(&Type::Bool))
                         .map_err(|e| format!("write guard: {e}"))?;
                     let start = self.statements.len();
-                    self.body(block, body, true)?;
+                    self.record_origin(span);
+                    self.body(block, body, true, origin.map_or(&[], |o| o.body.as_slice()))?;
+                    if let Some(location) = span {
+                        let body = self.origins.split_off(start);
+                        self.origins.push(StatementOrigin { location, body });
+                    }
                     CheckedStmt::If {
                         condition,
                         body: self.statements.split_off(start),
@@ -4437,6 +4497,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             };
             self.statements.push(checked);
+            self.record_origin(span);
         }
         self.leave_scope(lexical_bindings);
         for name in locals {

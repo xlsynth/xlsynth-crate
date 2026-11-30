@@ -488,6 +488,7 @@ impl BxUse {
 
 /// A source snapshot and traversal state for one check or compilation.
 struct Graph<'a> {
+    retain_sources: bool,
     lookup: UseLookup<'a>,
     editor: Option<&'a EditorFiles<'a>>,
     loaded: BTreeMap<PathBuf, Rc<Library>>,
@@ -504,6 +505,7 @@ impl<'a> Graph<'a> {
         Self {
             lookup,
             editor,
+            retain_sources: false,
             loaded: BTreeMap::new(),
             linked: LinkedSources::default(),
             declaration_orders: Vec::new(),
@@ -645,6 +647,11 @@ impl<'a> Graph<'a> {
     ) -> Result<Library, String> {
         let mut module =
             self.parse_with_bindings(&source.text, Some(&source.target), &source.uses, &bindings)?;
+        for function in &mut module.functions {
+            if let Some((file, _)) = &mut function.source {
+                file.path = Some(source.target.path.clone());
+            }
+        }
         for block in &mut module.blocks {
             if let Some(block_source) = &mut block.source {
                 block_source.file.path = Some(source.target.path.clone());
@@ -850,6 +857,7 @@ impl<'a> Graph<'a> {
             &type_structs,
             native_map_import,
             self.editor.is_some(),
+            self.retain_sources,
         );
         self.parsed_module(parsed, target)
     }
@@ -962,7 +970,7 @@ impl Graph<'_> {
             let module = if self.editor.is_some() {
                 self.parsed_module(parser::parse_module_diagnostic(source), None)?
             } else {
-                parser::parse_module(source)?
+                parser::parse_module_tracking(source, self.retain_sources)?
             };
             return Ok((module, BTreeMap::new()));
         }
@@ -987,6 +995,16 @@ pub(crate) fn read<'a>(
     options: &'a ImportOptions<'a>,
 ) -> Result<(Module, SourceImports<'a>), String> {
     read_root(source, Graph::new(options, None), false)
+}
+
+/// Resolve every imported BX file with its expression ranges.
+pub(crate) fn read_traced<'a>(
+    source: &str,
+    options: &'a ImportOptions<'a>,
+) -> Result<(Module, SourceImports<'a>), String> {
+    let mut graph = Graph::new(options, None);
+    graph.retain_sources = true;
+    read_root(source, graph, false)
 }
 
 /// Read an editor snapshot while retaining diagnostic locations and probed

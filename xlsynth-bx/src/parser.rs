@@ -16,12 +16,13 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::BxWarningKind;
 use crate::ast::{
-    BinaryOp, BindingPattern, Block, BlockSource, BodySpans, CallbackParam, ConstDef, EnumDef,
-    EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function, InvariantDecl,
-    InvariantLemma, LetBinding, MapExpr, MatchArm, MatchPattern, Module, OutputCycles, Param,
-    ParametricBinding, SourceFile, SourcePosition, SourceSpan, StageAnnotation, Stmt,
-    StructArgument, StructDef, StructParametricKind, StructSplat, Type, TypeAlias,
-    TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap, UsePath, WidthSliceType,
+    BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallbackParam, ConstDef,
+    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function,
+    InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
+    OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition, SourceSpan,
+    StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef, StructParametricKind,
+    StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap,
+    UsePath, WidthSliceType,
 };
 use crate::ast::{ConstAssert, ScopeStatement};
 
@@ -539,7 +540,13 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
 /// on a directly imported type from a module function.
 /// Syntax diagnostics carry one-based line and column.
 pub fn parse_module(source: &str) -> Result<Module, String> {
-    Parser::new(source, false)?.module_with_imports(None)
+    parse_module_tracking(source, false)
+}
+
+pub(crate) fn parse_module_tracking(source: &str, retain_sources: bool) -> Result<Module, String> {
+    let mut parser = Parser::new(source, false)?;
+    parser.retain_sources = retain_sources;
+    parser.module_with_imports(None)
 }
 
 /// A parsed file and its optional editor-only locations, in its local
@@ -563,9 +570,16 @@ pub(crate) fn parse_with_imports(
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
 ) -> Result<Module, String> {
-    parse_with_imports_diagnostic(source, templates, type_structs, native_map_import, false)
-        .map(|parsed| parsed.module)
-        .map_err(String::from)
+    parse_with_imports_diagnostic(
+        source,
+        templates,
+        type_structs,
+        native_map_import,
+        false,
+        false,
+    )
+    .map(|parsed| parsed.module)
+    .map_err(String::from)
 }
 
 pub(crate) fn parse_with_imports_diagnostic(
@@ -574,8 +588,10 @@ pub(crate) fn parse_with_imports_diagnostic(
     type_structs: &BTreeMap<String, Vec<StructParametricKind>>,
     native_map_import: bool,
     editor: bool,
+    retain_sources: bool,
 ) -> Result<ParsedModule, SyntaxError> {
     let mut parser = Parser::new(source, false)?;
+    parser.retain_sources = retain_sources;
     parser.editor_spans = editor.then(BTreeMap::new);
     parser.native_map_import = native_map_import;
     for (name, kinds) in type_structs {
@@ -619,6 +635,7 @@ struct Parser<'s> {
     /// Structured companion to an error traveling through legacy String APIs.
     last_error: RefCell<Option<SyntaxError>>,
     editor_spans: Option<BTreeMap<String, BodySpans>>,
+    retain_sources: bool,
     diagnostic_source: Option<Arc<str>>,
     /// Last byte offset and line/column recorded for a diagnostic.
     position_cursor: (usize, SourcePosition),
@@ -825,6 +842,7 @@ struct ParsedAngleArguments {
 /// Contents of braces before determining whether they form a guard or a value.
 struct Body {
     statements: Vec<Stmt>,
+    origins: Vec<StatementOrigin<SourceSpan>>,
     statement_spans: Vec<SourceSpan>,
     /// Narrow let diagnostics to their initializer while preserving the full
     /// statement ranges consumed by deferred-wire and timing diagnostics.
@@ -1060,6 +1078,7 @@ impl<'s> Parser<'s> {
             source,
             last_error: RefCell::default(),
             editor_spans: None,
+            retain_sources: false,
             diagnostic_source: None,
             position_cursor: (0, SOURCE_START),
             dialect: Dialect::Bx,
@@ -2146,19 +2165,39 @@ impl<'s> Parser<'s> {
             self.shadow_callable(&param.name);
         }
         self.in_function_body = true;
-        let mut locations = self.editor_spans.as_ref().map(|_| Vec::new());
+        let mut locations = (self.retain_sources || self.editor_spans.is_some()).then(Vec::new);
         let body = self.with_name_scope(|p| p.value_scope_contents(false, locations.as_mut()));
         self.in_function_body = false;
         let body = body?.value;
-        if let (Some(spans), Some(mut statements)) = (&mut self.editor_spans, locations) {
-            let output = statements
+        let body_spans = locations.map(|mut locations| {
+            let output = locations
                 .pop()
                 .expect("a function scope has a trailing value");
-            spans.insert(name.clone(), BodySpans { statements, output });
+            BodySpans {
+                statements: locations,
+                output,
+            }
+        });
+        if let (Some(spans), Some(body_spans)) = (&mut self.editor_spans, &body_spans) {
+            spans.insert(name.clone(), body_spans.clone());
         }
         self.type_params.clear();
         self.dependent_types = false;
         Ok(Function {
+            source: body_spans
+                .filter(|_| self.retain_sources)
+                .map(|body_spans| {
+                    (
+                        SourceFile {
+                            text: self
+                                .diagnostic_source
+                                .get_or_insert_with(|| Arc::from(self.source))
+                                .clone(),
+                            path: None,
+                        },
+                        body_spans,
+                    )
+                }),
             name,
             public,
             type_params,
@@ -2568,8 +2607,13 @@ impl<'s> Parser<'s> {
         }
         let params = self.block_parametrics()?;
         let mut input_cycles = BTreeMap::new();
+        let mut param_spans = Vec::new();
         let signature = self.block_signature(name, |parser| {
+            let start = parser.tokens[parser.pos].start;
             let param = parser.param()?;
+            if parser.retain_sources {
+                param_spans.push(parser.span_since(start));
+            }
             if parser.eat("@") {
                 input_cycles.insert(param.name.clone(), parser.stage_annotation("input")?);
             }
@@ -2636,18 +2680,25 @@ impl<'s> Parser<'s> {
                 },
             );
         }
-        let source = (signature.clock.is_none() || body.statements.iter().any(needs_block_source))
-            .then(|| BlockSource {
-                file: SourceFile {
-                    text: self
-                        .diagnostic_source
-                        .get_or_insert_with(|| Arc::from(self.source))
-                        .clone(),
-                    path: None,
-                },
-                statements: body.statement_spans,
+        let source = (self.retain_sources
+            || signature.clock.is_none()
+            || body.statements.iter().any(needs_block_source))
+        .then(|| BlockSource {
+            origins: self.retain_sources.then_some(BodyOrigins {
+                params: param_spans,
+                statements: body.origins,
                 output: output_span,
-            });
+            }),
+            file: SourceFile {
+                text: self
+                    .diagnostic_source
+                    .get_or_insert_with(|| Arc::from(self.source))
+                    .clone(),
+                path: None,
+            },
+            statements: body.statement_spans,
+            output: output_span,
+        });
         Ok(Block {
             name: signature.name,
             name_position: Some(name_position),
@@ -3091,9 +3142,13 @@ impl<'s> Parser<'s> {
     ) -> Result<Body, String> {
         let mut statements = Vec::new();
         let mut statement_spans = Vec::new();
+        let mut origins = Vec::new();
         let mut editor_initializers = Vec::new();
         while !self.eat("}") {
             let start = self.tokens[self.pos].start;
+            let mut origin_start = start;
+            let mut origin = None;
+            let mut nested = Vec::new();
             // A DSLX use leaf can be named reg. A following name distinguishes
             // a register declaration from a call or constructor.
             if self.peek(0) == "reg" && is_identifier(self.peek(1)) {
@@ -3134,9 +3189,13 @@ impl<'s> Parser<'s> {
                 });
                 statements.push(statement);
                 statement_spans.push(self.span_since(start));
+                if self.retain_sources {
+                    origins.push(StatementOrigin::leaf(self.span_since(start)));
+                }
                 statements.push(observation);
             } else if self.eat("let") {
                 let parsed = self.let_stmt(/* allow_wire= */ true)?;
+                origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
                     editor_initializers.push((statements.len(), span));
                 }
@@ -3167,6 +3226,7 @@ impl<'s> Parser<'s> {
             } else if self.peek(1) == ":=" {
                 let name = self.ident()?;
                 self.expect(":=")?;
+                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
                 statements.push(Stmt::Write {
                     name,
                     value: self.expr()?.value,
@@ -3174,6 +3234,7 @@ impl<'s> Parser<'s> {
             } else if self.peek(1) == "=" {
                 let name = self.ident()?;
                 self.expect("=")?;
+                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
                 statements.push(Stmt::DriveWire {
                     name,
                     value: self.expr()?.value,
@@ -3183,7 +3244,10 @@ impl<'s> Parser<'s> {
                     "pass child inputs as call arguments; use a deferred let for feedback",
                 ));
             } else if self.eat("if") {
-                let condition = self.condition()?;
+                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
+                let condition = self.full_expr(Braces::Body)?;
+                origin = Some(self.span_since(origin_start));
+                self.expect("{")?;
                 if self.delimited_followed_by(0, "{", "}", "else") {
                     let then_value = self.nested(Self::expression_scope)?;
                     let expr = self.if_tail(condition, then_value, ConditionalKind::Runtime)?;
@@ -3192,6 +3256,7 @@ impl<'s> Parser<'s> {
                     self.expect("}")?;
                     return Ok(Body {
                         statements,
+                        origins,
                         statement_spans,
                         editor_initializers,
                         output: Some((output, span)),
@@ -3205,6 +3270,7 @@ impl<'s> Parser<'s> {
                 if then_body.output.is_some() {
                     return Err(self.error("value-producing if requires an else arm"));
                 }
+                nested = then_body.origins;
                 statements.push(Stmt::If {
                     condition: condition.value,
                     body: then_body.statements,
@@ -3215,9 +3281,16 @@ impl<'s> Parser<'s> {
                 self.expect("}")?;
                 return Ok(Body {
                     statements,
+                    origins,
                     statement_spans,
                     editor_initializers,
                     output: Some((output, span)),
+                });
+            }
+            if self.retain_sources {
+                origins.push(StatementOrigin {
+                    location: origin.unwrap_or_else(|| self.span_since(origin_start)),
+                    body: nested,
                 });
             }
             if !matches!(statements.last(), Some(Stmt::If { .. })) {
@@ -3227,6 +3300,7 @@ impl<'s> Parser<'s> {
         }
         Ok(Body {
             statements,
+            origins,
             statement_spans,
             editor_initializers,
             output: None,
@@ -3277,10 +3351,8 @@ impl<'s> Parser<'s> {
         }
         let equals = self.pos;
         let (binding, height) = self.let_initializer(head)?;
-        let initializer = self
-            .editor_spans
-            .as_ref()
-            .map(|_| self.span_since(self.tokens[equals + 1].start));
+        let initializer = (self.retain_sources || self.editor_spans.is_some())
+            .then(|| self.span_since(self.tokens[equals + 1].start));
         let statement = match binding {
             LetBinding {
                 pattern: BindingPattern::Name(name),

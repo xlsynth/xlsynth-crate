@@ -201,6 +201,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let params = scope.params(&def.params, Local::Lexical)?;
         let result = scope.ty(&def.result)?;
         out.functions.push(Function {
+            source: def.source.clone(),
             name: names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),

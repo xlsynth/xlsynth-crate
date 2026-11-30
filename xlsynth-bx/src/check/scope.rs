@@ -557,9 +557,15 @@ impl BodyChecker<'_, '_> {
         }
         let mut saved = Vec::new();
         let mut operands = Vec::new();
+        let sources = self.function_origins.take();
+        let mut previous = None;
         let body_spans = self.function_body_spans.take();
         let mut indexed = statements.iter().enumerate();
         let result = indexed.try_for_each(|(index, statement)| {
+            if let Some(spans) = sources {
+                self.record_origin(previous);
+                previous = spans.statements.get(index).copied();
+            }
             if let Some(spans) = body_spans {
                 self.statement_span = spans.statements.get(index).copied();
             }
@@ -629,6 +635,9 @@ impl BodyChecker<'_, '_> {
         if let Err(error) = result {
             self.leave_scope(saved);
             return Err(error);
+        }
+        if sources.is_some() {
+            self.record_origin(previous);
         }
         if let Some(spans) = body_spans {
             self.statement_span = Some(spans.output);

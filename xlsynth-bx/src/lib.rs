@@ -31,7 +31,7 @@ pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
-pub use lower::lower_module;
+pub use lower::{lower_module, lower_module_with_sources};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
     parse_dslx_outline,
@@ -95,14 +95,35 @@ pub fn check_source_file_with_options(
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
     let mut checked = check_source_with_options(source, options)?;
-    for block in &mut checked.blocks {
-        if let Some(source) = &mut block.source
-            && source.path.is_none()
-        {
+    set_root_path(&mut checked, path);
+    Ok(checked)
+}
+
+/// Check a file and retain expression ranges for [lower_module_with_sources].
+pub fn check_source_file_with_provenance(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+) -> Result<CheckedModule, String> {
+    let (module, imports) = bx_import::read_traced(source, options)?;
+    let mut checked =
+        check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)?;
+    set_root_path(&mut checked, path);
+    Ok(checked)
+}
+
+fn set_root_path(checked: &mut CheckedModule, path: &Path) {
+    for source in checked
+        .functions
+        .iter_mut()
+        .map(|f| &mut f.source)
+        .chain(checked.blocks.iter_mut().map(|b| &mut b.source))
+        .flatten()
+    {
+        if source.path.is_none() {
             source.path = Some(path.to_owned());
         }
     }
-    Ok(checked)
 }
 
 /// Compile BX source with the specified module search paths and treat
