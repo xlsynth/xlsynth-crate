@@ -1285,3 +1285,163 @@ block parent(clk, x: bool) -> bool {
     assert!(module.ports.iter().any(|port| port.net == clock_net));
     Ok(())
 }
+
+#[test]
+fn bx_ranges_follow_a_guarded_helper_call_into_emitted_sv() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let helper = r#"pub fn combine(a: bool, b: bool) -> bool {
+    // One µop
+    let both = a &&
+        b;
+    both
+}
+"#;
+    let design = r#"use logic;
+block latch(clk, en: bool, a: bool, b: bool) -> bool {
+    reg pending: bool;
+    if en {
+        if a {
+            pending := logic::combine(a, b);
+        }
+    }
+    pending
+}
+pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
+    let q = latch(en, x, y);
+    q
+}
+"#;
+    fs::write(root.join("logic.bx"), helper)?;
+    fs::write(root.join("design.bx"), design)?;
+    let plain_ir = stdout(root, &["bx2ir", "design.bx"])?;
+    let traced_ir = stdout(
+        root,
+        &["bx2ir", "design.bx", "--source-map-out", "ranges.json"],
+    )?;
+    fs::write(root.join("plain.ir"), plain_ir)?;
+    fs::write(root.join("traced.ir"), traced_ir)?;
+    for separate in ["true", "false"] {
+        let plain = stdout(
+            root,
+            &["block2sv", "plain.ir", "--separate-lines", separate],
+        )?;
+        let traced = stdout(
+            root,
+            &[
+                "block2sv",
+                "traced.ir",
+                "--separate-lines",
+                separate,
+                "--source-map-in",
+                "ranges.json",
+                "--source-map-out",
+                "sv.json",
+            ],
+        )?;
+        assert_eq!(plain, traced);
+
+        let map: serde_json::Value = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+        assert_eq!(map["schema_version"], 1);
+        let sources: Vec<xlsynth_pir::ir::SourceRange> =
+            serde_json::from_value(map["sources"].clone())?;
+        for s in &sources {
+            let source = fs::read_to_string(root.join(&s.file))?;
+            assert_eq!(&source[s.start_byte..s.end_byte], s.expression);
+        }
+        let signals = map["signals"].as_array().unwrap();
+        let ranges = |signal: &serde_json::Value| {
+            signal["source_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| &sources[id.as_u64().unwrap() as usize])
+                .collect::<Vec<_>>()
+        };
+        let helper_signal = signals
+            .iter()
+            .find(|s| ranges(s).iter().any(|r| r.file == "logic.bx"))
+            .unwrap();
+        assert_eq!(helper_signal["module"], "latch");
+        let expr = helper_signal["expression"].as_str().unwrap();
+        if separate == "true" {
+            assert!(
+                traced
+                    .lines()
+                    .any(|line| line.trim() == format!("assign {expr} = a & b;"))
+            );
+        } else {
+            assert!(traced.contains(expr), "{expr}: {traced}");
+        }
+        let origins = ranges(helper_signal);
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0].expression, "logic::combine(a, b)");
+        assert_eq!(origins[1].expression, "a &&\n        b");
+        assert_eq!(
+            (
+                origins[1].line,
+                origins[1].column,
+                origins[1].end_line,
+                origins[1].end_column
+            ),
+            (3, 16, 4, 10)
+        );
+
+        // The write includes both guards; the read points at the declaration.
+        let pending: Vec<_> = signals
+            .iter()
+            .filter(|s| s["expression"] == "pending")
+            .map(|s| {
+                ranges(s)
+                    .iter()
+                    .map(|r| r.expression.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                vec!["reg pending: bool"],
+                vec!["en", "a", "logic::combine(a, b)"]
+            ]
+        );
+
+        let wire = signals
+            .iter()
+            .find(|s| s["module"] == "controller" && s["expression"] == "q_out")
+            .unwrap();
+        assert_eq!(ranges(wire)[0].expression, "latch(en, x, y)");
+    }
+    Ok(())
+}
+
+#[test]
+fn block2sv_reports_unavailable_ranges_for_ir_without_positions() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("design.bx"),
+        "block pass(clk, x: bool) -> bool { reg q: bool; q := x; q }",
+    )?;
+    let ir = stdout(root, &["bx2ir", "design.bx"])?;
+    fs::write(root.join("plain.ir"), ir)?;
+    fs::write(root.join("empty.json"), "[]")?;
+    stdout(
+        root,
+        &[
+            "block2sv",
+            "plain.ir",
+            "--source-map-in",
+            "empty.json",
+            "--source-map-out",
+            "sv.json",
+        ],
+    )?;
+    let map: serde_json::Value = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+    let signals = map["signals"].as_array().unwrap();
+    assert_eq!(signals.len(), 4);
+    for s in signals {
+        assert_eq!(s["source_ids"], serde_json::json!([]));
+    }
+    Ok(())
+}

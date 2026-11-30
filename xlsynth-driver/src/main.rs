@@ -2119,6 +2119,18 @@ fn main() {
             clap::Command::new("block2sv")
                 .about("Converts an XLS block IR package to SystemVerilog")
                 .arg(
+                    Arg::new("source-map-in")
+                        .long("source-map-in")
+                        .requires("source-map-out")
+                        .help("Expression catalog written by bx2ir"),
+                )
+                .arg(
+                    Arg::new("source-map-out")
+                        .long("source-map-out")
+                        .requires("source-map-in")
+                        .help("JSON mapping emitted SV expressions to BX sources"),
+                )
+                .arg(
                     Arg::new("input_file")
                         .value_name("INPUT_FILE")
                         .help("Input package-form block IR file")

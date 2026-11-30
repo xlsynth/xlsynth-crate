@@ -124,6 +124,10 @@ pub(crate) fn emit_package(
     package: &Package,
     options: &BlockCodegenOptions,
     mut top_register_names: Option<&mut BTreeMap<String, String>>,
+    mut provenance: Option<(
+        &xlsynth_pir::ir::SourceIndex<'_>,
+        &mut Vec<crate::SignalSource>,
+    )>,
 ) -> Result<BlockCodegenOutput, BlockCodegenError> {
     let top = select_top(package, options.top.as_deref())?;
     let ordered = blocks_in_dependency_order(package, top)?;
@@ -193,6 +197,30 @@ pub(crate) fn emit_package(
         let module = file.add_module(module_name);
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
         emitter.emit(stages.as_deref())?;
+        if let Some((index, signals)) = &mut provenance {
+            for (i, node) in block.nodes.iter().enumerate() {
+                let expression = match &node.payload {
+                    NodePayload::Nil => continue,
+                    NodePayload::OutputPort { name, .. } => emitter
+                        .ports
+                        .get(name)
+                        .map(|r| emitter.file.logic_ref_name(*r)),
+                    NodePayload::RegisterWrite { register, .. } => emitter
+                        .register_refs
+                        .get(register)
+                        .map(|r| emitter.file.logic_ref_name(*r)),
+                    _ => emitter.values[i]
+                        .as_ref()
+                        .map(|v| emitter.file.emit_expression(&v.expr)),
+                };
+                signals.push(crate::SignalSource {
+                    module: module_name.to_owned(),
+                    node_id: node.text_id,
+                    expression,
+                    source_ids: index.resolve(&package.file_table, node),
+                });
+            }
+        }
         if block.name == top
             && let Some(names) = top_register_names.take()
         {
