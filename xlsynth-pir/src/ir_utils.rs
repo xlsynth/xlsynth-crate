@@ -471,6 +471,120 @@ pub fn get_topological(f: &NodeGraph) -> Vec<NodeRef> {
     topo_from_nodes(&f.nodes)
 }
 
+/// A strongly connected group of IR nodes. Members have no dependency order
+/// within the group.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Scc {
+    /// The IR nodes in this component.
+    pub nodes: Vec<NodeRef>,
+    /// True for a multi-node cycle or a single node that depends on itself.
+    pub cyclic: bool,
+}
+
+/// A graph dependency refers to a node outside the graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidDependency {
+    pub node: NodeRef,
+    pub dependency: NodeRef,
+}
+
+impl std::fmt::Display for InvalidDependency {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "node {} references missing node {}",
+            self.node.index, self.dependency.index
+        )
+    }
+}
+
+impl std::error::Error for InvalidDependency {}
+
+/// Finds strongly connected components using IR operands and caller-supplied
+/// dependencies. Components are returned in dependency order, including Nil
+/// and unreachable nodes. The callback is called once for each stored node.
+/// Cycles are valid; only an invalid dependency is an error.
+pub fn get_sccs<I>(
+    graph: &NodeGraph,
+    mut extra_dependencies: impl FnMut(NodeRef) -> I,
+) -> Result<Vec<Scc>, InvalidDependency>
+where
+    I: IntoIterator<Item = NodeRef>,
+{
+    let n = graph.nodes.len();
+    let mut dependencies = vec![Vec::new(); n];
+    let mut users = vec![Vec::new(); n];
+
+    // Record both directions once. Kosaraju's algorithm walks dependencies
+    // first, then walks these edges backwards to collect each component.
+    for (index, node) in graph.nodes.iter().enumerate() {
+        let node_ref = NodeRef { index };
+        for dependency in operands(&node.payload)
+            .into_iter()
+            .chain(extra_dependencies(node_ref))
+        {
+            if dependency.index >= n {
+                return Err(InvalidDependency {
+                    node: node_ref,
+                    dependency,
+                });
+            }
+            dependencies[index].push(dependency.index);
+            users[dependency.index].push(index);
+        }
+    }
+
+    // Compute DFS finishing order without using the Rust call stack.
+    let mut visited = vec![false; n];
+    let mut finished = Vec::with_capacity(n);
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0)];
+        while let Some((node, next)) = stack.last_mut() {
+            if let Some(&dependency) = dependencies[*node].get(*next) {
+                *next += 1;
+                if !visited[dependency] {
+                    visited[dependency] = true;
+                    stack.push((dependency, 0));
+                }
+            } else {
+                finished.push(*node);
+                stack.pop();
+            }
+        }
+    }
+
+    // Reverse edges make each remaining DFS visit exactly one component.
+    visited.fill(false);
+    let mut components = Vec::new();
+    for start in finished.into_iter().rev() {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![start];
+        let mut nodes = Vec::new();
+        while let Some(node) = stack.pop() {
+            nodes.push(NodeRef { index: node });
+            for &user in &users[node] {
+                if !visited[user] {
+                    visited[user] = true;
+                    stack.push(user);
+                }
+            }
+        }
+        let cyclic = nodes.len() > 1 || dependencies[start].contains(&start);
+        components.push(Scc { nodes, cyclic });
+    }
+
+    // The reverse-graph walk discovers users before dependencies.
+    components.reverse();
+    Ok(components)
+}
+
 /// Applies [`get_topological`]'s ordering to a standalone node list.
 pub fn get_topological_nodes(nodes: &[Node]) -> Vec<NodeRef> {
     topo_from_nodes(nodes)
@@ -1684,6 +1798,72 @@ fn main(x: bits[8] id=1) -> bits[8] {
         let order = get_topological(&f);
         assert_eq!(order.len(), f.nodes.len());
         verify_topo_property(&f, &order);
+    }
+
+    #[test]
+    fn sccs_group_feedback_in_dependency_order() {
+        let f = parse_fn(
+            r#"fn f(x: bits[8] id=1) -> bits[8] {
+  sum: bits[8] = add(x, x, id=2)
+  ret result: bits[8] = identity(sum, id=3)
+}"#,
+        );
+        let sum = NodeRef { index: 2 };
+        let result = NodeRef { index: 3 };
+        let mut calls = 0;
+        let groups = get_sccs(&f, |node| {
+            calls += 1;
+            (node == sum).then_some(result)
+        })
+        .unwrap();
+
+        assert_eq!(calls, f.nodes.len());
+        assert_eq!(
+            groups,
+            vec![
+                Scc {
+                    nodes: vec![NodeRef { index: 0 }],
+                    cyclic: false,
+                },
+                Scc {
+                    nodes: vec![NodeRef { index: 1 }],
+                    cyclic: false,
+                },
+                Scc {
+                    nodes: vec![sum, result],
+                    cyclic: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn sccs_distinguish_self_loops_and_invalid_dependencies() {
+        let f = parse_fn(
+            r#"fn f() -> bits[1] {
+  ret x: bits[1] = literal(value=0, id=1)
+}"#,
+        );
+        let x = NodeRef { index: 1 };
+        let groups = get_sccs(&f, |node| (node == x).then_some(x)).unwrap();
+        assert_eq!(
+            groups.last(),
+            Some(&Scc {
+                nodes: vec![x],
+                cyclic: true,
+            })
+        );
+
+        let missing = NodeRef {
+            index: f.nodes.len(),
+        };
+        assert_eq!(
+            get_sccs(&f, |node| (node == x).then_some(missing)),
+            Err(InvalidDependency {
+                node: x,
+                dependency: missing,
+            })
+        );
     }
 
     #[test]
