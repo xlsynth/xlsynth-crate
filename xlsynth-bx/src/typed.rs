@@ -253,7 +253,7 @@ pub struct CheckedConstant {
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub source: Option<SourceFile>,
-    pub origins: Option<BodyOrigins<SourceSpan>>,
+    pub origins: Option<BodyOrigins>,
     pub name: String,
     pub public: bool,
     pub params: Vec<Param>,
@@ -287,7 +287,7 @@ impl CheckedBinding {
 #[derive(Clone, Debug)]
 pub struct CheckedBlock {
     /// Locations for the elaborated body when source mapping is enabled.
-    pub origins: Option<BodyOrigins<SourceSpan>>,
+    pub origins: Option<BodyOrigins>,
     pub name: String,
     /// Declared BX name before specialization and IR symbol assignment.
     pub source_name: String,

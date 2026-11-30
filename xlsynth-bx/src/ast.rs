@@ -1270,22 +1270,22 @@ pub struct SourceFile {
 /// Source locations parallel to the parameter, statement and result lists.
 /// Checking expands statements; lowering converts byte spans to XLS positions.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BodyOrigins<T> {
-    pub(crate) params: Vec<T>,
-    pub(crate) statements: Vec<StatementOrigin<T>>,
-    pub(crate) output: T,
+pub struct BodyOrigins {
+    pub(crate) params: Vec<SourceSpan>,
+    pub(crate) statements: Vec<StatementOrigin>,
+    pub(crate) output: SourceSpan,
 }
 
 /// A statement's initializer, update, or condition. For a guard, each
 /// statement inside its braces has its own location.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct StatementOrigin<T> {
-    pub(crate) location: T,
-    pub(crate) body: Vec<StatementOrigin<T>>,
+pub(crate) struct StatementOrigin {
+    pub(crate) location: SourceSpan,
+    pub(crate) body: Vec<StatementOrigin>,
 }
 
-impl<T> StatementOrigin<T> {
-    pub(crate) fn leaf(location: T) -> Self {
+impl StatementOrigin {
+    pub(crate) fn leaf(location: SourceSpan) -> Self {
         Self {
             location,
             body: Vec::new(),
@@ -1296,7 +1296,7 @@ impl<T> StatementOrigin<T> {
 /// Diagnostic source ranges for the statements in a BX block body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockSource {
-    pub(crate) origins: Option<BodyOrigins<SourceSpan>>,
+    pub(crate) origins: Option<BodyOrigins>,
     pub file: SourceFile,
     pub(crate) statements: Vec<SourceSpan>,
     pub(crate) output: SourceSpan,

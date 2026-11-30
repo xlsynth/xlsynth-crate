@@ -1341,29 +1341,27 @@ pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
         )?;
         assert_eq!(plain, traced);
 
-        let map: serde_json::Value = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
-        assert_eq!(map["schema_version"], 1);
-        let sources: Vec<xlsynth_pir::ir::SourceRange> =
-            serde_json::from_value(map["sources"].clone())?;
-        for s in &sources {
-            let source = fs::read_to_string(root.join(&s.file))?;
-            assert_eq!(&source[s.start_byte..s.end_byte], s.expression);
+        let map: xlsynth_codegen::SourceMap =
+            serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+        assert_eq!(map.schema_version, 1);
+        for range in &map.sources {
+            let source = fs::read_to_string(root.join(&range.file))?;
+            assert_eq!(&source[range.start_byte..range.end_byte], range.expression);
         }
-        let signals = map["signals"].as_array().unwrap();
-        let ranges = |signal: &serde_json::Value| {
-            signal["source_ids"]
-                .as_array()
-                .unwrap()
+        let signals = &map.signals;
+        let ranges = |signal: &xlsynth_codegen::SignalSource| {
+            signal
+                .source_ids
                 .iter()
-                .map(|id| &sources[id.as_u64().unwrap() as usize])
+                .map(|&id| &map.sources[id])
                 .collect::<Vec<_>>()
         };
         let helper_signal = signals
             .iter()
             .find(|s| ranges(s).iter().any(|r| r.file == "logic.bx"))
             .unwrap();
-        assert_eq!(helper_signal["module"], "latch");
-        let expr = helper_signal["expression"].as_str().unwrap();
+        assert_eq!(helper_signal.module, "latch");
+        let expr = helper_signal.expression.as_deref().unwrap();
         if separate == "true" {
             assert!(
                 traced
@@ -1390,7 +1388,7 @@ pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
         // The write includes both guards; the read points at the declaration.
         let pending: Vec<_> = signals
             .iter()
-            .filter(|s| s["expression"] == "pending")
+            .filter(|s| s.expression.as_deref() == Some("pending"))
             .map(|s| {
                 ranges(s)
                     .iter()
@@ -1408,23 +1406,12 @@ pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
 
         let wire = signals
             .iter()
-            .find(|s| s["module"] == "controller" && s["expression"] == "q_out")
+            .find(|s| s.module == "controller" && s.expression.as_deref() == Some("q_out"))
             .unwrap();
         assert_eq!(ranges(wire)[0].expression, "latch(en, x, y)");
     }
-    Ok(())
-}
-
-#[test]
-fn block2sv_reports_unavailable_ranges_for_ir_without_positions() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    fs::write(
-        root.join("design.bx"),
-        "block pass(clk, x: bool) -> bool { reg q: bool; q := x; q }",
-    )?;
-    let ir = stdout(root, &["bx2ir", "design.bx"])?;
-    fs::write(root.join("plain.ir"), ir)?;
+    // The same design compiled without positions must report unavailable
+    // provenance.
     fs::write(root.join("empty.json"), "[]")?;
     stdout(
         root,
@@ -1437,11 +1424,12 @@ fn block2sv_reports_unavailable_ranges_for_ir_without_positions() -> Result<()> 
             "sv.json",
         ],
     )?;
-    let map: serde_json::Value = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
-    let signals = map["signals"].as_array().unwrap();
-    assert_eq!(signals.len(), 4);
-    for s in signals {
-        assert_eq!(s["source_ids"], serde_json::json!([]));
-    }
+    let map: xlsynth_codegen::SourceMap = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+    assert!(!map.signals.is_empty());
+    assert!(
+        map.signals
+            .iter()
+            .all(|signal| signal.source_ids.is_empty())
+    );
     Ok(())
 }

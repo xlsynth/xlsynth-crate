@@ -17,9 +17,10 @@ use xlsynth_bx::{
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
-use xlsynth_pir::ir::{MemberType, Package, PackageMember, SourceRange};
+use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
+use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 

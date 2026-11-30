@@ -61,15 +61,10 @@ pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
     let output = if let Some(path) = matches.get_one::<String>("source-map-in") {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read source catalog '{path}'"))?;
-        let sources: Vec<xlsynth_pir::ir::SourceRange> = serde_json::from_slice(&bytes)
+        let sources: Vec<xlsynth_pir::source_map::SourceRange> = serde_json::from_slice(&bytes)
             .with_context(|| format!("invalid source catalog '{path}'"))?;
-        let (output, signals) =
-            xlsynth_codegen::emit_system_verilog_with_sources(&package, &options, &sources)?;
-        let report = serde_json::json!({
-            "schema_version": 1,
-            "sources": sources,
-            "signals": signals,
-        });
+        let (output, report) =
+            xlsynth_codegen::emit_system_verilog_with_sources(&package, &options, sources)?;
         let dest = matches
             .get_one::<String>("source-map-out")
             .expect("clap requires a map output");

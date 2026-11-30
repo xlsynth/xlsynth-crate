@@ -842,7 +842,7 @@ struct ParsedAngleArguments {
 /// Contents of braces before determining whether they form a guard or a value.
 struct Body {
     statements: Vec<Stmt>,
-    origins: Vec<StatementOrigin<SourceSpan>>,
+    origins: Vec<StatementOrigin>,
     statement_spans: Vec<SourceSpan>,
     /// Narrow let diagnostics to their initializer while preserving the full
     /// statement ranges consumed by deferred-wire and timing diagnostics.

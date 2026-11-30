@@ -3273,7 +3273,7 @@ struct BodyChecker<'a, 'm> {
     /// Deferred bindings in lexical scope and whether each has a driver.
     wires: BTreeMap<String, bool>,
     /// Source ranges parallel to the checked statements accumulated so far.
-    origins: Vec<StatementOrigin<SourceSpan>>,
+    origins: Vec<StatementOrigin>,
     function_origins: Option<&'m BodySpans>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
@@ -4251,11 +4251,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
-    fn finish_origins(
-        &mut self,
-        params: Vec<SourceSpan>,
-        output: SourceSpan,
-    ) -> BodyOrigins<SourceSpan> {
+    fn finish_origins(&mut self, params: Vec<SourceSpan>, output: SourceSpan) -> BodyOrigins {
         // The result expression can itself introduce bindings or instances.
         self.record_origin(Some(output));
         BodyOrigins {
@@ -4272,7 +4268,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         block: &Block,
         statements: &[Stmt],
         conditional: bool,
-        origins: &[StatementOrigin<SourceSpan>],
+        origins: &[StatementOrigin],
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();

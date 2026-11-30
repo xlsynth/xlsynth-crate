@@ -12,12 +12,14 @@ mod ops;
 mod options;
 mod priority;
 mod slicing;
+mod source_map;
 mod stages;
 pub mod sv_bridge_builder;
 
 pub use block::inline_invokes_for_codegen;
 pub use error::BlockCodegenError;
 pub use options::{BlockCodegenOptions, BlockCodegenOutput, BlockCodegenWithRegisterNames, Layout};
+pub use source_map::{SignalSource, SourceMap};
 
 use xlsynth_pir::ir::Package;
 
@@ -31,26 +33,19 @@ pub fn emit_system_verilog(
     block::emit_package(package, options, None, None)
 }
 
-/// Emitted expression (including allocated names) for a block IR node.
-/// A sink such as a register write is represented by its destination.
-#[derive(Debug, serde::Serialize)]
-pub struct SignalSource {
-    pub module: String,
-    pub node_id: usize,
-    pub expression: Option<String>,
-    pub source_ids: Vec<usize>,
-}
-
-/// Emit identical RTL plus a map resolving node positions against a BX catalog.
+/// Emit RTL and a source map using the BX catalog from the same compilation.
 pub fn emit_system_verilog_with_sources(
     package: &Package,
     options: &BlockCodegenOptions,
-    sources: &[xlsynth_pir::ir::SourceRange],
-) -> Result<(BlockCodegenOutput, Vec<SignalSource>), BlockCodegenError> {
-    let mut signals = Vec::new();
-    let index = xlsynth_pir::ir::SourceIndex::new(sources);
-    let output = block::emit_package(package, options, None, Some((&index, &mut signals)))?;
-    Ok((output, signals))
+    sources: Vec<xlsynth_pir::source_map::SourceRange>,
+) -> Result<(BlockCodegenOutput, SourceMap), BlockCodegenError> {
+    let mut map = SourceMap {
+        schema_version: 1,
+        sources,
+        signals: Vec::new(),
+    };
+    let output = block::emit_package(package, options, None, Some(&mut map))?;
+    Ok((output, map))
 }
 
 /// Emits the RTL and records the allocated signal name for each representable
