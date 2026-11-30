@@ -99,7 +99,7 @@ impl Value {
 
 /// Extra emitter bookkeeping used only when a source map was requested.
 pub(crate) struct SourceEmission {
-    pub(crate) materialized: Vec<bool>,
+    pub(crate) emitted: Vec<bool>,
     pub(crate) auxiliary: Vec<(NodeRef, LogicRef)>,
 }
 
@@ -204,7 +204,7 @@ pub(crate) fn emit_package(
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
         if source_map.is_some() {
             emitter.sources = Some(SourceEmission {
-                materialized: vec![false; block.nodes.len()],
+                emitted: vec![false; block.nodes.len()],
                 auxiliary: Vec::new(),
             });
         }
@@ -543,6 +543,21 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         Ok(())
     }
 
+    /// Record a declaration or side effect when it is actually emitted. Inline
+    /// operands count only once some emitted RTL consumes them.
+    pub(crate) fn mark_emitted(&mut self, node: NodeRef) {
+        let Some(sources) = &mut self.sources else {
+            return;
+        };
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut sources.emitted[node.index], true) {
+                continue;
+            }
+            pending.extend(operands(&self.block.get_node(node).payload));
+        }
+    }
+
     /// Record the SV names chosen for this module and their BX sources.
     fn record_sources(
         &self,
@@ -551,39 +566,6 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         signals: &mut Vec<SignalSource>,
         sources: &SourceEmission,
     ) {
-        // A cached inline value may never appear in RTL. Follow operands from
-        // actual declarations and enabled side effects to find emitted values.
-        let mut emitted = sources.materialized.clone();
-        let mut pending = Vec::new();
-        for (i, node) in self.block.nodes.iter().enumerate() {
-            let root = emitted[i]
-                || match &node.payload {
-                    NodePayload::InputPort { .. }
-                    | NodePayload::OutputPort { .. }
-                    | NodePayload::RegisterRead { .. }
-                    | NodePayload::RegisterWrite { .. }
-                    | NodePayload::InstantiationInput { .. }
-                    | NodePayload::InstantiationOutput { .. }
-                    | NodePayload::ExtInoutPort { .. }
-                    | NodePayload::ExtInoutRead { .. }
-                    | NodePayload::ExtInoutDrive { .. }
-                    | NodePayload::ExtInstantiationInout { .. }
-                    | NodePayload::Cover { .. }
-                    | NodePayload::Trace { .. } => true,
-                    NodePayload::Assert { .. } => self.options.emit_asserts,
-                    _ => false,
-                };
-            if root {
-                pending.push(NodeRef { index: i });
-            }
-        }
-        emitted.fill(false);
-        while let Some(node) = pending.pop() {
-            if std::mem::replace(&mut emitted[node.index], true) {
-                continue;
-            }
-            pending.extend(operands(&self.block.get_node(node).payload));
-        }
         let record = |node: &xlsynth_pir::ir::Node, expression| SignalSource {
             module: module.to_owned(),
             node_id: node.text_id,
@@ -601,7 +583,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     .register_refs
                     .get(register)
                     .map(|r| self.file.logic_ref_name(*r)),
-                _ if emitted[i] => self.values[i]
+                _ if sources.emitted[i] => self.values[i]
                     .as_ref()
                     .map(|v| self.file.emit_expression(&v.expr)),
                 _ => None,
@@ -700,6 +682,12 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
             };
             self.ports.insert(name.to_owned(), signal);
+            match port {
+                BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
+                    self.mark_emitted(*node)
+                }
+                BlockPort::Clock(_) => { /* The clock has no IR value node. */ }
+            }
         }
 
         self.emit_inout_nets()?;
@@ -718,6 +706,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
                 NodePayload::ExtInoutRead { net } => {
                     self.values[index] = Some(self.inout_nets[net.as_str()]);
+                    self.mark_emitted(NodeRef { index });
                 }
                 _ => {
                     // Other values are computed in topological order.
@@ -774,6 +763,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     if let Some(signal) = self.register_refs.get(register).copied() {
                         self.values[node_ref.index] =
                             Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                        self.mark_emitted(node_ref);
                     }
                 }
                 NodePayload::RegisterWrite { .. } => writes.push(node_ref),
@@ -816,6 +806,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 if let Some(signal) = self.register_refs.get(register).copied() {
                     self.values[node_ref.index] =
                         Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                    self.mark_emitted(node_ref);
                 }
             }
         }
@@ -886,6 +877,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let Some(&signal) = self.register_refs.get(register) else {
                 continue;
             };
+            self.mark_emitted(node_ref);
             let definition = self
                 .block
                 .registers
@@ -1378,9 +1370,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         let unique = self.unique_name(&name);
         let ty = self.value_type(self.block.get_node_ty(node_ref))?;
         let signal = self.file.add_logic(self.module, &unique, &ty)?;
-        if let Some(sources) = &mut self.sources {
-            sources.materialized[node_ref.index] = true;
-        }
+        self.mark_emitted(node_ref);
         Ok(signal)
     }
 
