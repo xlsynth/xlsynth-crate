@@ -6,8 +6,8 @@ mod conversion_guard;
 mod effect;
 mod value_parametrics;
 
-use crate::typed::BoundParametricValue;
-pub(crate) use value_parametrics::NativeDataArg;
+use crate::typed::{BoundParametricArgument, BoundParametricValue};
+pub(crate) use value_parametrics::{NativeDataArg, SignatureInputs};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -20,13 +20,15 @@ use xlsynth_pir::ir_parser;
 
 use crate::ImportOptions;
 use crate::ast::{StructDef, Type, UsePath};
-use crate::check::{MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
-use crate::import_structs::{DslxSourceLoader, ImportedStructs};
+use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
+use crate::import_structs::{
+    DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportedStructs,
+};
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
 
-/// An imported DSLX function specialized for concrete data types and value
-/// bindings.
+/// An imported DSLX function specialized for concrete data types and explicit
+/// parametric bindings.
 #[derive(Clone, Debug)]
 pub struct ImportedCall {
     /// Full dotted DSLX module name, independent of the BX use spelling.
@@ -35,10 +37,44 @@ pub struct ImportedCall {
     pub function: String,
     /// Concrete argument types in call order.
     pub args: Vec<Type>,
-    /// Explicit compile-time arguments in declaration order.
+    /// Explicit constexpr value arguments in declaration order.
     pub parametrics: Vec<BoundParametricValue>,
+    /// Explicit type arguments paired with their zero-based position among
+    /// all parametric arguments, in declaration order.
+    pub type_parametrics: Vec<(usize, Type)>,
     /// Concrete result type inferred by DSLX.
     pub result: Type,
+}
+
+impl ImportedCall {
+    /// Reconstruct the interleaved argument list for native probes without
+    /// copying any constexpr aggregate values.
+    fn parametric_arguments(&self) -> impl Iterator<Item = (&Type, Option<&IrValue>)> {
+        let mut types = self.type_parametrics.iter().peekable();
+        let mut values = self.parametrics.iter();
+        (0..self.type_parametrics.len() + self.parametrics.len()).map(move |index| {
+            if let Some((_, ty)) = types.next_if(|(position, _)| *position == index) {
+                (ty, None)
+            } else {
+                let binding = values.next().expect("explicit value argument position");
+                (&binding.ty, Some(&binding.value))
+            }
+        })
+    }
+}
+
+/// Concrete native annotations available to BX before checking call operands.
+#[derive(Clone)]
+pub(crate) struct FixedNativeSignature {
+    pub(crate) params: Vec<Option<Type>>,
+    pub(crate) result: Option<Type>,
+}
+
+/// The compile-time argument kind and its concrete value type at one call site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NativeParametricFormal {
+    Type,
+    Value(Type),
 }
 
 /// Concrete signatures and IR bodies captured from the same DSLX import graph.
@@ -60,6 +96,7 @@ pub(crate) struct ImportBatch {
 }
 
 /// A use leaf names either a module or a member of its parent module.
+#[derive(Clone)]
 enum UseBinding {
     Module(String),
     Member { subject: String, name: String },
@@ -71,7 +108,7 @@ struct CallInputs {
     module: String,
     function: String,
     args: Vec<Type>,
-    parametrics: Vec<BoundParametricValue>,
+    parametrics: Vec<BoundParametricArgument>,
 }
 
 /// One pure specialization invoked with concrete data arguments during BX
@@ -92,8 +129,10 @@ pub(crate) struct ImportResolver {
     imports: Result<Option<ImportData>, String>,
     structs: ImportedStructs,
     ids: HashMap<CallInputs, usize>,
-    binding_types: BTreeMap<(String, String), Vec<Type>>,
+    binding_types: BTreeMap<(String, String, FunctionAnnotation), FunctionAnnotationCache>,
     context_types: HashMap<value_parametrics::ContextInputs, Vec<Type>>,
+    data_signatures: HashMap<value_parametrics::SignatureInputs, Option<FixedNativeSignature>>,
+    data_signature_probes: usize,
     calls: Vec<ImportedCall>,
     constant_calls: HashMap<ConstantCall, IrValue>,
     constant_work: usize,
@@ -113,7 +152,7 @@ impl ImportResolver {
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
         let native = DslxSourceLoader::new(stdlib, &options.additional_search_paths);
-        Self::with_bindings(declarations, options, None, native)
+        Self::with_bindings(declarations, options, None, native).map_err(|failure| failure.message)
     }
 
     /// Source paths remain intact for native typechecking. Each BX file can
@@ -123,7 +162,7 @@ impl ImportResolver {
         options: &ImportOptions<'_>,
         aliases: Option<&[String]>,
         native: DslxSourceLoader<'_>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CheckFailure> {
         let stdlib_path = options
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
@@ -134,19 +173,23 @@ impl ImportResolver {
                 .to_str()
                 .ok_or_else(|| format!("DSLX import path must be UTF-8: {path:?}"))?;
             if text.as_bytes().contains(&0) {
-                return Err(format!("DSLX import path contains a NUL byte: {path:?}"));
+                return Err(format!("DSLX import path contains a NUL byte: {path:?}").into());
             }
         }
+        let use_failure = |index: usize, message: String| match aliases {
+            Some(aliases) => CheckFailure::declaration(&aliases[index], message),
+            None => message.into(),
+        };
         let mut names = BTreeSet::new();
         for (i, declaration) in declarations.iter().enumerate() {
-            crate::bx_import::validate_use_path(declaration)?;
+            crate::bx_import::validate_use_path(declaration).map_err(|e| use_failure(i, e))?;
             let leaf = declaration.binding().expect("validated use");
             let binding = aliases.map_or(leaf, |a| a[i].as_str());
             if !names.insert(binding) {
-                return Err(format!("duplicate use binding '{binding}'"));
+                return Err(use_failure(i, format!("duplicate use binding '{binding}'")));
             }
         }
-        let (structs, imports) = ImportedStructs::from_sources(declarations, native)?;
+        let (structs, imports) = ImportedStructs::from_sources(declarations, native, use_failure)?;
         let mut bindings = BTreeMap::new();
         let mut subjects = BTreeSet::new();
         for (i, declaration) in declarations.iter().enumerate() {
@@ -174,6 +217,8 @@ impl ImportResolver {
             ids: HashMap::new(),
             binding_types: BTreeMap::new(),
             context_types: HashMap::new(),
+            data_signatures: HashMap::new(),
+            data_signature_probes: 0,
             calls: Vec::new(),
             constant_calls: HashMap::new(),
             constant_work: 0,
@@ -184,6 +229,31 @@ impl ImportResolver {
 
     pub(crate) fn call_count(&self) -> usize {
         self.calls.len()
+    }
+
+    /// Preserve source bindings and call IDs referenced by already-checked BX
+    /// helpers, while putting new native typechecks and calls in a private
+    /// context.
+    pub(crate) fn for_inference_probe(&self) -> Self {
+        let structs = self.structs.isolated_native_types();
+        let imports = self.has_imports().then(|| structs.fresh_import_data());
+        Self {
+            bindings: self.bindings.clone(),
+            subjects: self.subjects.clone(),
+            stdlib_path: self.stdlib_path.clone(),
+            imports: Ok(imports),
+            structs,
+            ids: HashMap::new(),
+            binding_types: BTreeMap::new(),
+            context_types: HashMap::new(),
+            data_signatures: HashMap::new(),
+            data_signature_probes: 0,
+            calls: self.calls.clone(),
+            constant_calls: HashMap::new(),
+            constant_work: 0,
+            explicit_count: 0,
+            explicit_work: 0,
+        }
     }
 
     /// Evaluate a pure call under DSLX constexpr semantics in the checked
@@ -207,7 +277,7 @@ impl ImportResolver {
         let name = imports.specialized_name(
             &call.module,
             &call.function,
-            &call.parametrics,
+            call.parametric_arguments(),
             &self.structs,
         )?;
         let args = call
@@ -378,8 +448,36 @@ impl ImportResolver {
         self.structs.has_public_type(subject, member)
     }
 
+    pub(crate) fn function_has_parametrics(&self, subject: &str, member: &str) -> bool {
+        self.structs.function_has_parametrics(subject, member)
+    }
+
+    /// Expose declared types without constructing or specializing an
+    /// invocation.
+    pub(crate) fn fixed_function_signature(
+        &mut self,
+        subject: &str,
+        member: &str,
+    ) -> Result<Option<Rc<FixedNativeSignature>>, String> {
+        if !self.structs.has_public_function(subject, member)
+            || self.function_has_parametrics(subject, member)
+        {
+            return Ok(None);
+        }
+        self.with_imports(|structs, data| structs.fixed_function_signature(subject, member, data))
+    }
+
     pub(crate) fn is_struct_type(&self, subject: &str, member: &str) -> bool {
         self.structs.is_struct_type(subject, member)
+    }
+
+    /// Borrow declared field names when validating an inactive constructor.
+    pub(crate) fn struct_field_names(
+        &self,
+        subject: &str,
+        member: &str,
+    ) -> Option<impl Iterator<Item = &str>> {
+        self.structs.struct_field_names(subject, member)
     }
 
     /// Check a static callback's declaration even when an empty structural
@@ -409,14 +507,10 @@ impl ImportResolver {
         &self,
         subject: &str,
         member: &str,
-    ) -> Result<(), String> {
-        if self.struct_template_arity(subject, member).is_some() {
-            Ok(())
-        } else {
-            Err(format!(
+    ) -> Result<usize, String> {
+        self.struct_template_arity(subject, member).ok_or_else(|| format!(
                 "type application '{subject}::{member}' requires a public parametric DSLX struct declaration"
-            ))
-        }
+        ))
     }
 
     /// Use the shared native context until the first failed resolution.
@@ -444,11 +538,26 @@ impl ImportResolver {
                 "invalid imported type reference '{subject}::{member}'"
             ));
         }
+        self.resolve_checked_spelling(subject, member)
+    }
+
+    /// Recover a checked type by its native public spelling. A signature can
+    /// refer to a transitive module or a fully specialized record.
+    pub(crate) fn resolve_checked_spelling(
+        &mut self,
+        subject: &str,
+        member: &str,
+    ) -> Result<Type, String> {
         self.with_imports(|structs, imports| {
             structs
                 .resolve_exported_type(subject, member, imports)
                 .map_err(|e| structs.remap_diagnostic(e))
         })
+    }
+
+    /// The declaration and specialization shared by resolvers over this graph.
+    pub(crate) fn nominal_spelling<'a>(&'a self, ty: &'a Type) -> Option<(&'a str, &'a str)> {
+        self.structs.nominal_spelling(ty).ok()
     }
 
     /// Resolve an explicitly applied public struct template in the same native
@@ -457,7 +566,7 @@ impl ImportResolver {
         &mut self,
         subject: &str,
         member: &str,
-        args: &[u32],
+        args: &[BoundParametricValue],
     ) -> Result<Type, String> {
         self.check_struct_template_name(subject, member)?;
         self.with_imports(|structs, imports| {
@@ -467,10 +576,83 @@ impl ImportResolver {
         })
     }
 
+    /// Check for a complete trailing default sequence without instantiating the
+    /// record.
+    pub(crate) fn has_struct_argument_defaults(
+        &self,
+        subject: &str,
+        member: &str,
+        supplied: usize,
+    ) -> bool {
+        self.structs
+            .has_struct_argument_defaults(subject, member, supplied)
+    }
+
+    /// Obtain independent formal-type metadata for inference probes over this
+    /// import graph.
+    pub(crate) fn isolated_struct_formals(&self) -> ImportedStructs {
+        self.structs.isolated_formal_types()
+    }
+
+    /// Read a reflected nominal identity without instantiating another record.
+    pub(crate) fn cached_struct_application(
+        &self,
+        subject: &str,
+        member: &str,
+        values: &[BoundParametricValue],
+    ) -> Option<Type> {
+        self.structs.cached_application(subject, member, values)
+    }
+
+    /// Return the next BX scalar formal type under the supplied prefix.
+    pub(crate) fn struct_parametric_type(
+        &mut self,
+        subject: &str,
+        member: &str,
+        previous: &[BoundParametricValue],
+    ) -> Result<Type, String> {
+        self.with_imports(|structs, _| structs.struct_parametric_type(subject, member, previous))
+    }
+
+    /// Check omitted arguments before a generic block has concrete bindings.
+    pub(crate) fn check_struct_defaults(
+        &mut self,
+        subject: &str,
+        member: &str,
+        previous: Vec<Option<BoundParametricValue>>,
+    ) -> Result<(), String> {
+        self.with_imports(|structs, data| {
+            structs.check_struct_defaults(subject, member, previous, data)
+        })
+    }
+
+    /// Return the next formal type if its dependencies have known values.
+    pub(crate) fn partial_struct_parametric_type(
+        &mut self,
+        subject: &str,
+        member: &str,
+        previous: &[Option<BoundParametricValue>],
+    ) -> Result<Option<Type>, String> {
+        self.with_imports(|structs, _| {
+            structs.struct_parametric_type_at(subject, member, previous.len(), |i| {
+                previous[i].as_ref()
+            })
+        })
+    }
+
     /// Struct layouts discovered through named references and inferred call
     /// results.
     pub(crate) fn struct_defs(&self) -> &[StructDef] {
         self.structs.definitions()
+    }
+
+    /// Validate nontrivial trait resolution only when BX uses the concrete
+    /// layout. An unrelated import can legally contain a failing lazy derive.
+    pub(crate) fn check_to_bits_derive(&mut self, name: &str, width: usize) -> Result<(), String> {
+        if !self.structs.needs_to_bits_probe(name) {
+            return Ok(());
+        }
+        self.with_imports(|structs, data| structs.check_to_bits_derive(name, width, data))
     }
 
     /// Read the bindings of a concrete instance through its source use name.
@@ -478,7 +660,7 @@ impl ImportResolver {
         &self,
         template: &str,
         canonical: &str,
-    ) -> Result<Option<&[u32]>, String> {
+    ) -> Result<Option<&[BoundParametricValue]>, String> {
         let Some((subject, member)) = self.lookup(template)? else {
             return Ok(None);
         };
@@ -514,14 +696,13 @@ impl ImportResolver {
         self.resolve_inputs(module, function, args, Vec::new(), on_new_inputs)
     }
 
-    /// Resolve an invocation with an explicit prefix of positional value
-    /// bindings.
+    /// Resolve an invocation with an explicit prefix of positional bindings.
     pub(crate) fn resolve_explicit(
         &mut self,
         module: &str,
         function: &str,
         args: Vec<Type>,
-        parametrics: Vec<BoundParametricValue>,
+        parametrics: Vec<BoundParametricArgument>,
     ) -> Result<(usize, Type), String> {
         self.resolve_inputs(module, function, args, parametrics, || Ok(()))
     }
@@ -531,7 +712,7 @@ impl ImportResolver {
         module: &str,
         function: &str,
         mut args: Vec<Type>,
-        mut parametrics: Vec<BoundParametricValue>,
+        mut parametrics: Vec<BoundParametricArgument>,
         on_new_inputs: impl FnOnce() -> Result<(), String>,
     ) -> Result<(usize, Type), String> {
         if !self.subjects.contains(module) {
@@ -544,7 +725,10 @@ impl ImportResolver {
         }
         for arg in args
             .iter_mut()
-            .chain(parametrics.iter_mut().map(|p| &mut p.ty))
+            .chain(parametrics.iter_mut().map(|binding| match binding {
+                BoundParametricArgument::Type(ty) => ty,
+                BoundParametricArgument::Value(value) => &mut value.ty,
+            }))
         {
             normalize_import_type(arg, self.struct_defs(), self.enum_definitions())
                 .map_err(|e| format!("{module}::{function}: {e}"))?;
@@ -570,20 +754,63 @@ impl ImportResolver {
             self.explicit_count += 1;
         }
         let id = self.calls.len();
-        let mut probe_imports = ProbeImports::default();
+        let witness = self.call_type_witness(module, function, &key.args, &key.parametrics)?;
+        let result = self.reflect_call_type(module, function, &witness)?;
+        let mut parametrics = Vec::new();
+        let mut type_parametrics = Vec::new();
+        for (position, binding) in key.parametrics.iter().enumerate() {
+            match binding {
+                BoundParametricArgument::Value(value) => parametrics.push(value.clone()),
+                BoundParametricArgument::Type(ty) => type_parametrics.push((position, ty.clone())),
+            }
+        }
+        self.calls.push(ImportedCall {
+            module: key.module.clone(),
+            function: key.function.clone(),
+            args: key.args.clone(),
+            parametrics,
+            type_parametrics,
+            result: result.clone(),
+        });
+        self.ids.insert(key, id);
+        Ok((id, result))
+    }
+
+    /// Capture a native call's result using type spellings valid in any
+    /// resolver over the same import snapshot.
+    pub(crate) fn call_type_witness(
+        &self,
+        module: &str,
+        function: &str,
+        args: &[Type],
+        parametrics: &[BoundParametricArgument],
+    ) -> Result<TypeWitness, String> {
+        let mut imports = ProbeImports::default();
         let (params, expr) = probe_call(
-            &mut probe_imports,
+            &mut imports,
             &self.structs,
             module,
             function,
-            &key.args,
-            &key.parametrics,
+            args,
+            parametrics
+                .iter()
+                .map(BoundParametricArgument::type_and_value),
         )?;
-        let witness = TypeWitness {
-            imports: probe_imports.declarations(),
+        Ok(TypeWitness {
+            imports: imports.declarations(),
             params,
             expr,
-        };
+        })
+    }
+
+    /// Reflect a witnessed result without registering a call in this resolver.
+    pub(crate) fn reflect_call_type(
+        &mut self,
+        module: &str,
+        function: &str,
+        witness: &TypeWitness,
+    ) -> Result<Type, String> {
+        let id = self.structs.next_probe_index();
         let source = format!(
             r#"#![feature(generics)]
 {}
@@ -592,7 +819,7 @@ fn probe_{id}({}) {{ capture({}) }}
 "#,
             witness.imports, witness.params, witness.expr,
         );
-        let result = self.with_imports(|structs, data| {
+        self.with_imports(|structs, data| {
             structs
                 .check_probe(&source, &format!("0bx_signature_{id}"), data)
                 .and_then(|checked| {
@@ -600,19 +827,10 @@ fn probe_{id}({}) {{ capture({}) }}
                         effect::diagnose(&checked, probe, structs, module, function)
                     })?;
                     let ty = capture.param_type(0)?;
-                    structs.reflect_result(module, function, &ty, data, &witness)
+                    structs.reflect_result(module, function, &ty, data, witness)
                 })
                 .map_err(|e| format!("{module}::{function}: {}", structs.remap_diagnostic(e)))
-        })?;
-        self.calls.push(ImportedCall {
-            module: key.module.clone(),
-            function: key.function.clone(),
-            args: key.args.clone(),
-            parametrics: key.parametrics.clone(),
-            result: result.clone(),
-        });
-        self.ids.insert(key, id);
-        Ok((id, result))
+        })
     }
 
     /// Reserve memory for a new explicit invocation or literal-context probe
@@ -621,7 +839,7 @@ fn probe_{id}({}) {{ capture({}) }}
     fn reserve_explicit_probe(
         &mut self,
         count: usize,
-        values: &[BoundParametricValue],
+        parametrics: &[BoundParametricArgument],
         data_work: usize,
         copies: usize,
     ) -> Result<(), String> {
@@ -630,12 +848,9 @@ fn probe_{id}({}) {{ capture({}) }}
                 "native DSLX function specialization limit of {MAX_SPECIALIZATIONS} exceeded"
             ));
         }
-        let work = values
+        let work = parametrics
             .iter()
-            .fold(data_work, |sum, v| {
-                sum.saturating_add(source_type_nodes(&v.ty))
-                    .saturating_add(crate::typed::constant_work(&v.value))
-            })
+            .fold(data_work, |sum, arg| sum.saturating_add(arg.storage_work()))
             .saturating_mul(copies);
         let total = self.explicit_work.saturating_add(work);
         if total > MAX_TYPE_SIZE {
@@ -670,7 +885,7 @@ fn probe_{id}({}) {{ capture({}) }}
                     .args
                     .iter()
                     .chain([&call.result])
-                    .chain(call.parametrics.iter().map(|p| &p.ty))
+                    .chain(call.parametric_arguments().map(|(ty, _)| ty))
                     .any(|ty| self.structs.contains_parametric_instance(ty));
                 groups.entry((&call.module, concrete)).or_default().push(id);
             }
@@ -804,26 +1019,8 @@ impl ProbeImports {
             return Ok(self.qualify(subject, member));
         }
         match ty {
-            Type::Enum { name, .. } => {
-                if !structs
-                    .enum_definitions()
-                    .iter()
-                    .any(|def| def.name == *name && def.public)
-                {
-                    return Err(format!(
-                        "unsupported nominal type '{name}' in imported function signature"
-                    ));
-                }
-                let (subject, member) = name
-                    .split_once("::")
-                    .ok_or_else(|| format!("missing DSLX import for enum '{name}'"))?;
-                Ok(self.qualify(subject, member))
-            }
-            Type::Named(name) => {
-                let (subject, member) = structs
-                    .public_spelling(name)?
-                    .split_once("::")
-                    .ok_or_else(|| format!("missing DSLX import for struct '{name}'"))?;
+            Type::Named(_) | Type::Enum { .. } => {
+                let (subject, member) = structs.nominal_spelling(ty)?;
                 Ok(self.qualify(subject, member))
             }
             Type::Tuple(items) => {
@@ -853,13 +1050,13 @@ impl ProbeImports {
 }
 
 /// Build parameter declarations and a call expression usable in a DSLX probe.
-fn probe_call(
+fn probe_call<'a>(
     imports: &mut ProbeImports,
     structs: &ImportedStructs,
     subject: &str,
     function: &str,
     args: &[Type],
-    parametrics: &[BoundParametricValue],
+    parametrics: impl Iterator<Item = (&'a Type, Option<&'a IrValue>)>,
 ) -> Result<(String, String), String> {
     let function = imports.specialized_name(subject, function, parametrics, structs)?;
     let mut params = Vec::with_capacity(args.len());
@@ -876,6 +1073,7 @@ fn probe_call(
 }
 
 /// A DSLX expression whose resolved type is being reflected into BX.
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct TypeWitness {
     pub(crate) imports: String,
     pub(crate) params: String,
@@ -890,77 +1088,12 @@ impl TypeWitness {
             expr: format!("({}){suffix}", self.expr),
         }
     }
-
-    /// libxls v0.61 exposes concrete struct and array members but only
-    /// *written* tuple annotations. Ask DSLX to destructure the actual
-    /// tuple and capture the type of each binding, including its original
-    /// nominal declaration.
-    pub(crate) fn tuple_members(
-        &self,
-        ty: &dslx::Type,
-        probe_index: usize,
-        imports: &mut ImportData,
-        structs: &ImportedStructs,
-    ) -> Result<Vec<dslx::Type>, String> {
-        // Only arity comes from the display, and DSLX checks it again when
-        // destructuring. A struct's displayed name never identifies a type.
-        let text = ty.to_string().map_err(|e| e.to_string())?;
-        let body = text
-            .strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .ok_or_else(|| format!("expected a DSLX tuple, found '{text}'"))?;
-        let mut depth = 0usize;
-        let mut arity = usize::from(!body.is_empty());
-        for c in body.chars() {
-            match c {
-                '(' | '{' | '[' => depth += 1,
-                ')' | '}' | ']' => {
-                    depth = depth
-                        .checked_sub(1)
-                        .ok_or("unbalanced DSLX tuple display")?
-                }
-                ',' if depth == 0 => arity += 1,
-                _ => { /* Nested separators and other characters do not affect arity. */ }
-            }
-        }
-        // Even zero-bit elements count toward BX's layout budget, as does
-        // the enclosing tuple. Check before allocating the capture parameters.
-        if arity >= MAX_TYPE_SIZE {
-            return Err(format!(
-                "DSLX tuple exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-            ));
-        }
-        if arity == 0 || depth != 0 {
-            return Err(format!("expected a nonempty DSLX tuple, found '{text}'"));
-        }
-        let bindings: Vec<_> = (0..arity).map(|i| format!("v{i}")).collect();
-        let types: Vec<_> = (0..arity).map(|i| format!("T{i}: type")).collect();
-        let params: Vec<_> = (0..arity).map(|i| format!("_v{i}: T{i}")).collect();
-        let args = bindings.join(", ");
-        // A runtime index permits type-only projections through empty arrays.
-        let source = format!(
-            r#"#![feature(generics)]
-{}
-fn capture<{}>({}) {{}}
-fn probe(_bx_array_index: u32, {}) {{ let ({args},) = {}; capture({args}) }}
-"#,
-            self.imports,
-            types.join(", "),
-            params.join(", "),
-            self.params,
-            self.expr,
-        );
-        let checked = structs.check_probe(&source, &format!("0bx_tuple_{probe_index}"), imports)?;
-        let capture = ProbeCapture::new(&checked, |_| None)?;
-        (0..arity).map(|index| capture.param_type(index)).collect()
-    }
 }
 
 /// The specialization of the generic capture call in a generated DSLX probe.
 pub(crate) struct ProbeCapture {
     capture: dslx::Function,
     context: dslx::TypeInfo,
-    invocation: dslx::InvocationCalleeData,
 }
 
 impl ProbeCapture {
@@ -993,24 +1126,13 @@ impl ProbeCapture {
         let context = invocation
             .derived_type_info()
             .ok_or("missing DSLX type information for the capture invocation")?;
-        Ok(Self {
-            capture,
-            context,
-            invocation,
-        })
+        Ok(Self { capture, context })
     }
 
     pub(crate) fn param_type(&self, index: usize) -> Result<dslx::Type, String> {
         self.context
             .get_type_for_type_annotation(&self.capture.get_param(index).get_type_annotation())
             .ok_or_else(|| "could not resolve the captured DSLX type".to_string())
-    }
-
-    /// Concrete value bindings inferred by DSLX for the capture invocation.
-    pub(crate) fn bindings(&self) -> Result<dslx::ParametricEnv, String> {
-        self.invocation
-            .callee_bindings()
-            .ok_or_else(|| "could not resolve the captured DSLX parametric bindings".to_string())
     }
 }
 
@@ -1045,7 +1167,7 @@ fn compile_batch(
             subject,
             &call.function,
             &call.args,
-            &call.parametrics,
+            call.parametric_arguments(),
         )?;
         probes.push_str(&format!("fn probe_{id}({params}) {{ let _ = {expr}; }}\n"));
     }
@@ -1164,6 +1286,111 @@ mod tests {
     use xlsynth_pir::IrValue;
     use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 
+    fn u32_args(values: &[u32]) -> Vec<BoundParametricValue> {
+        values
+            .iter()
+            .map(|&n| BoundParametricValue {
+                ty: Type::Bits {
+                    signed: false,
+                    width: 32,
+                },
+                value: IrValue::u32(n),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mixed_struct_bindings_preserve_alias_types_defaults_and_phantom_identity()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("flags.x"),
+            r#"
+type Enabled = bool;
+type Width = u32;
+pub struct Tag<Z: Width, B: Enabled = {Z == u32:4}> { x: u8 }
+pub type DefaultTag = Tag<4>;
+pub struct Frame { tags: DefaultTag[1] }
+pub fn frame() -> Frame { zero!<Frame>() }
+const W = u32:8;
+pub struct SizedTag<W: Width, V: uN[W]> { x: u8 }
+pub type WideTag = SizedTag<32, u32:13>;
+pub fn flag() -> SizedTag<1, true> { zero!<SizedTag<1, true>>() }
+pub struct Unsupported<T: s1> { x: u8 }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use flags;")?.uses;
+        let mut resolver = ImportResolver::new(&uses, &options)?;
+        let mut values = u32_args(&[4]);
+        values.push(BoundParametricValue {
+            ty: Type::Bool,
+            value: IrValue::bool(true),
+        });
+        // Reflect the nested instance before asking for its alias or template.
+        let (_, result) = resolver.resolve("flags", "frame", vec![])?;
+        let Type::Named(frame) = result else {
+            panic!("expected Frame")
+        };
+        let layout = resolver
+            .struct_defs()
+            .iter()
+            .find(|def| def.name == frame)
+            .ok_or("missing Frame")?;
+        let tag = Type::Named("flags::Tag<u32:4, true>".into());
+        assert_eq!(layout.fields[0].ty, Type::array(tag.clone(), 1));
+        assert_eq!(
+            resolver.struct_parametric_type("flags", "Tag", &[])?,
+            values[0].ty
+        );
+        assert_eq!(
+            resolver.struct_parametric_type("flags", "Tag", &values[..1])?,
+            Type::Bool
+        );
+        assert_eq!(resolver.resolve_named("flags", "DefaultTag")?, tag);
+        assert_eq!(resolver.resolve_applied("flags", "Tag", &values[..1])?, tag);
+        assert_eq!(resolver.resolve_applied("flags", "Tag", &values)?, tag);
+        assert_eq!(
+            resolver.struct_parametric_values("flags::Tag", "flags::Tag<u32:4, true>")?,
+            Some(values.as_slice())
+        );
+        values[1].value = IrValue::bool(false);
+        assert_eq!(
+            resolver.resolve_applied("flags", "Tag", &values)?,
+            Type::Named("flags::Tag<u32:4, false>".into())
+        );
+        let wide = u32_args(&[32, 13]);
+        let wide_name = Type::Named("flags::SizedTag<u32:32, u32:13>".into());
+        assert_eq!(resolver.resolve_named("flags", "WideTag")?, wide_name);
+        assert_eq!(
+            resolver.struct_parametric_type("flags", "SizedTag", &wide[..1])?,
+            wide[1].ty
+        );
+        assert_eq!(
+            resolver.resolve_applied("flags", "SizedTag", &wide)?,
+            wide_name
+        );
+        let narrow_name = Type::Named("flags::SizedTag<u32:1, true>".into());
+        assert_eq!(resolver.resolve("flags", "flag", vec![])?.1, narrow_name);
+        let mut narrow = u32_args(&[1]);
+        assert_eq!(
+            resolver.struct_parametric_type("flags", "SizedTag", &narrow)?,
+            Type::Bool
+        );
+        narrow.push(BoundParametricValue {
+            ty: Type::Bool,
+            value: IrValue::bool(true),
+        });
+        assert_eq!(
+            resolver.resolve_applied("flags", "SizedTag", &narrow)?,
+            narrow_name
+        );
+        Ok(())
+    }
+
     #[test]
     fn applied_structs_share_native_layouts_with_aliases_and_inferred_results()
     -> Result<(), Box<dyn Error>> {
@@ -1195,16 +1422,25 @@ pub fn make(x: u8) -> Seven { Seven { value: x } }
                 );
             }
             for args in [&[][..], &[7], &[7, 14]] {
-                assert_eq!(resolver.resolve_applied("wire", "Tag", args)?, expected);
+                assert_eq!(
+                    resolver.resolve_applied("wire", "Tag", &u32_args(args))?,
+                    expected
+                );
             }
             assert_eq!(resolver.resolve_named("wire", "Tag")?, expected);
             assert_eq!(resolver.resolve_named("wire", "Seven")?, expected);
             assert_eq!(resolver.resolve("wire", "make", vec![byte])?.1, expected);
             assert_eq!(resolver.struct_defs().len(), 1);
             let probes = resolver.structs.type_witnesses();
-            assert_eq!(resolver.resolve_applied("wire", "Tag", &[7])?, expected);
+            assert_eq!(
+                resolver.resolve_applied("wire", "Tag", &u32_args(&[7]))?,
+                expected
+            );
             assert_eq!(resolver.structs.type_witnesses(), probes);
-            assert_ne!(resolver.resolve_applied("wire", "Tag", &[7, 15])?, expected);
+            assert_ne!(
+                resolver.resolve_applied("wire", "Tag", &u32_args(&[7, 15]))?,
+                expected
+            );
             assert_eq!(resolver.struct_defs().len(), 2);
         }
         Ok(())
@@ -1234,7 +1470,9 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
         let mut resolver = ImportResolver::new(&uses, &options)?;
         for member in ["Hidden", "Missing", "Plain", "value", "Alias", "Pair<1, 2>"] {
             assert_eq!(
-                resolver.resolve_applied("wire", member, &[1]).unwrap_err(),
+                resolver
+                    .resolve_applied("wire", member, &u32_args(&[1]))
+                    .unwrap_err(),
                 format!(
                     "type application 'wire::{member}' requires a public parametric DSLX struct declaration"
                 )
@@ -1242,7 +1480,7 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
         }
         assert_eq!(resolver.structs.type_witnesses(), 0);
         assert_eq!(
-            resolver.resolve_applied("wire", "Pair", &[1, 2])?,
+            resolver.resolve_applied("wire", "Pair", &u32_args(&[1, 2]))?,
             Type::Named("wire::Pair<u32:1, u32:2>".into())
         );
         for (member, args) in [
@@ -1254,13 +1492,17 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
             ("Generic", &[1, 2]),
         ] {
             let mut resolver = ImportResolver::new(&uses, &options)?;
-            let error = resolver.resolve_applied("wire", member, args).unwrap_err();
+            let error = resolver
+                .resolve_applied("wire", member, &u32_args(args))
+                .unwrap_err();
             assert!(error.starts_with(&format!("wire::{member}<")), "{error}");
             // Retrying against failed ImportData can abort inside libxls v0.61.
             // Every entrypoint that could issue another probe retains the
             // error.
             assert_eq!(
-                resolver.resolve_applied("wire", "Pair", &[1]).unwrap_err(),
+                resolver
+                    .resolve_applied("wire", "Pair", &u32_args(&[1]))
+                    .unwrap_err(),
                 error
             );
             assert_eq!(resolver.resolve_named("wire", "Alias").unwrap_err(), error);

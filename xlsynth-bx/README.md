@@ -28,7 +28,20 @@ pub block transform_pipe(clk, valid_in: bool, x: u8) -> ResultPorts {
 
 BX supports concrete bit types, booleans, numeric enums, tuples, named structs, and fixed-size arrays. Bit types of width 1 through 64 have shorthand names `u1` through `u64` and `s1` through `s64`. For width zero or widths above 64, use `uN[width]` or `sN[width]`, as in `uN[0]` or `sN[84]`.
 
-The expression subset includes arithmetic, comparisons, bitwise and logical operations, shifts, concatenation, bit casts, field selection, array indexing, value-producing `if` expressions, and width slices such as `word[offset+:u8]`. See the manual’s [width slice examples](https://google.github.io/xls/dslx_reference/#width-slice).
+Bit types provide three constants of their own type. `MIN` and `MAX` are
+the smallest and largest representable values, and `ZERO` is zero. For
+example, `s8::MIN` is −128, `s8::MAX` is 127, and `u8::MAX` is 255.
+Use a type alias to access these attributes on `bool` or a bracketed bit
+type such as `sN[N]`. For a zero-width alias, all three attributes are zero.
+
+```text
+fn at_max<N: u32>(x: sN[N]) -> bool {
+    type Word = sN[N];
+    x == Word::MAX
+}
+```
+
+The expression subset includes arithmetic, comparisons, bitwise and logical operations, shifts, concatenation, bit casts, field selection, array indexing, value-producing `if` and `const if` expressions, and width slices such as `word[offset+:u8]`. See the manual’s [width slice examples](https://google.github.io/xls/dslx_reference/#width-slice).
 
 Use `++` to concatenate arrays with the same element type. The result length is the sum of the operand lengths, and the left operand's elements come first. Each operand is typed independently. For example, `[u8:1, u8:2] ++ [u8:3]` produces a `u8[3]`.
 
@@ -93,8 +106,9 @@ In imported DSLX, cast both enum operands to their backing type before an ordere
 ### Match expressions
 
 Use `match` on a tuple, boolean, numeric enum, or signed or unsigned bit value
-in a function or block. The first matching arm supplies the result. All arms share a result
-type, which can also be an array, tuple, or struct.
+in a function or block. Array and struct subjects support a whole-subject
+binding or `_`. The first matching arm supplies the result. All arms share a
+result type, which can also be an array, tuple, or struct.
 
 ```text
 fn classify(op: u4) -> (u8, bool) {
@@ -129,6 +143,31 @@ fn round_to_even(guard: bool, sticky: bool, odd: bool) -> bool {
 }
 ```
 
+A fresh name in a tuple pattern binds that field for the arm's result.
+Each arm has its own scope, so the same name can select different fields.
+Use `..` once per tuple pattern to skip zero or more fields. A fresh name
+on its own binds the entire subject. BX reserves names declared elsewhere
+in the module, including declarations that follow the match.
+
+```text
+fn pick(input: (bool, u8, u8)) -> u8 {
+    match input {
+        (true, .., last) => last,
+        whole => whole.1,
+    }
+}
+```
+
+Each fresh name must be unique within its pattern. BX rejects `(v, v)`,
+which DSLX interprets as an equality check. To compare two runtime fields
+in BX, bind them separately and write `left == right`. A named scalar
+constant can appear more than once in a pattern, as in `(TAG, .., TAG)`.
+Arms joined with `|` can use wildcards and constant patterns. A visible
+constant in a tuple pattern continues to match its value.
+In BX, a field bound from a compile-time tuple
+can also be used in an arm's `const_assert!` or `const if`, just like a
+destructured `let`. Pinned DSLX v0.65.2 rejects that direct use.
+
 ## Module constants
 
 Declare a value with `const NAME = expression;` or `pub const NAME: Type = expression;`.
@@ -161,6 +200,71 @@ compile-time arguments. For example, after `use config;`, a block can write
 `reg q: u8 = config::initial_value();`. DSLX evaluates the imported helper
 using its own constexpr rules. Extern calls require runtime evaluation.
 
+### Compile-time conditionals
+
+`const if` selects a function or block expression at compile time. BX follows
+the rules exercised by the pinned DSLX implementation.
+
+- BX parses both arms. Even a skipped arm must use valid syntax and refer to
+  names visible in its lexical scope. For a known struct, BX also rejects
+  unknown or duplicate field names and checks that a
+  constructor without a splat supplies every field.
+- For each set of parametric bindings, BX evaluates the predicate as a
+  compile-time `bool`. It typechecks and evaluates an `else if` predicate only
+  when all preceding predicates were false. Omitting the final `else` gives
+  that path the value `()`.
+- Only the selected arm must typecheck for those bindings. It supplies the
+  result type and emits IR, and its value can depend on runtime inputs.
+  The skipped arm contributes no IR and its expressions are never evaluated.
+
+For example, `const if true { u8:7 } else { u8:1 + u16:1 }` produces
+`u8:7` even though the skipped addition has incompatible widths. Replacing
+the addition with an undeclared name is an error. The pinned DSLX sources show
+how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/frontend/parser.cc#L1479-L1511),
+[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L471-L489),
+and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/ir_convert/function_converter.cc#L5674-L5687).
+
+```text
+block stage<T, BYPASS: bool>(clk, data: T) -> T {
+    reg held: T = zero!();
+    held := data;
+    const if BYPASS { data } else { held }
+}
+```
+
+For `stage<false>(data)`, the output comes directly from the register.
+A deferred wire can feed `data` from this output without creating a same-cycle
+dependency. For `stage<true>(data)`, the output comes directly from the input,
+so that feedback would form a combinational cycle. An ordinary `if` emits a
+runtime select whose dependencies include both arms.
+
+`const match` selects among several expressions using a compile-time
+subject. For example, each call to `extend` below picks an arm based on
+its result width, while `x` is still a runtime input.
+
+```text
+fn extend<N: u32>(x: u8) -> uN[N] {
+    const match N {
+        8 => x,
+        16 => x ++ x,
+        24 => x ++ x ++ x,
+    }
+}
+```
+
+The subject must be computable using only compile-time inputs. For example,
+`const match { let _ = x; true } { ... }` reads `x` and requires it to be
+known at compile time, even though the subject returns `true`.
+
+The patterns use the same syntax and name-binding rules as an ordinary BX
+`match`. BX checks each pattern against the subject type and selects the first
+matching arm in source order. A wildcard is optional. Here `extend<16>(x)`
+returns a `u16`, and `extend<32>(x)` fails because no arm matches.
+Only the selected arm supplies the result type and emits IR. Names in every
+arm must resolve. Tuple patterns can bind compile-time values for use in that
+arm, including as type dimensions. Blocks can use `const match` in value
+expressions such as register initializers and outputs.
+
 ### Compile-time assertions
 
 Use `const_assert!(predicate);` at module scope, inside a pure function, or
@@ -180,8 +284,9 @@ fn widen<N: u32>(x: uN[N]) -> u16 {
 ```
 
 Here `widen(u8:1)` compiles, while `widen(u32:1)` fails at the assertion.
-BX also checks assertions in untaken `if` and `match` arms. A predicate that
-depends on runtime data is a compile error. When a predicate calls a BX helper,
+BX also checks assertions in untaken arms of ordinary `if` and `match`
+expressions. A predicate that depends on runtime data is a compile error.
+When a predicate calls a BX helper,
 DSLX constexpr rules require the initializers on the helper's selected path to
 evaluate successfully, including an array read whose result is discarded.
 A successful assertion emits no hardware.
@@ -386,6 +491,36 @@ parameter's type or default can use earlier bindings, as in
 `struct Stamp<N: u32, T, Init: T> { data: T[N] }`. Every binding
 participates in type identity, even when it does not appear in a field.
 
+### Packing a struct with ToBits
+
+Put `#[derive(ToBits)]` on a struct to give its values a `.to_bits()` method.
+It concatenates fields in declaration order, with the first field at the
+most-significant end and no padding.
+
+```text
+#[derive(ToBits)]
+struct Header { kind: u3, urgent: bool, tag: u4 }
+
+const H = Header { kind: u3:5, urgent: true, tag: u4:2 };
+const_assert!(H.to_bits() == u8:0xb2);
+```
+
+Tuples and arrays pack in ascending index order. Signed bits and enums keep
+their bit patterns. Nested structs can derive `ToBits` too. Empty fields
+contribute zero bits, and an entirely empty layout yields `uN[0]`. The
+result width follows the concrete field types of each struct specialization.
+A field named `to_bits` remains accessible as `value.to_bits`, and conflicts
+with a call to the derived method.
+
+Use `map(headers, Header::to_bits)` to pack an array of headers. BX accepts
+this callback immediately after the struct declaration. For compatibility
+with the pinned DSLX compiler, call `.to_bits()` on a concrete receiver
+before using the named callback so the compiler has created the method.
+
+BX recognizes the derive on structs from both `.bx` and `.x` modules. To
+use a handwritten DSLX `to_bits` implementation, call an exported DSLX
+function that invokes the method.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal
@@ -410,6 +545,44 @@ fn invalidate<T>(previous: FlowOut<T>) -> FlowOut<T> {
 Write `fn name(parameters) -> ResultType { ... }` or `pub fn` at module scope. Function signatures can include bits, structs, tuples, and arrays. In function type annotations, both `(u8)` and `(u8,)` mean a one-element tuple. In a value expression, write `(x,)` to construct that tuple.
 
 Inside a function, `let` can bind a name or destructure a tuple, as in `let (data, valid) = packet;`. Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
+
+In functions and blocks, uses of a local integer literal can determine the
+type of its unannotated `let` binding. In this example, `take8(x)` fixes
+`x` at `u8` everywhere. The earlier complement therefore produces 254.
+
+```text
+fn take8(x: u8) -> u8 { x }
+fn example() -> (u16, u8) {
+    let x = 1;
+    let observed = (!x) as u16;
+    (observed, take8(x))
+}
+```
+
+A second call requiring the same `x` to be `u16` or `s8` is a type error.
+Write `x as u16` to request a conversion. Aliases of `x` share its type.
+A later `let x = ...` introduces a fresh binding. Exact constraints can
+come from annotations, function or block signatures, and typed operands.
+When only literal magnitudes constrain an integer, they determine its
+minimum width. For source shared with DSLX, writing `let x: u8 = 1;`
+makes the intended type explicit in both frontends.
+
+A later use can also supply the result type of a generic factory. For
+example, `let z = zero!(); take8(z)` constructs a `u8` zero. The same
+rule applies to `let z = cleared();` when `cleared<T>() -> T` returns a
+tuple, an array, or a record required by the caller.
+
+BX collects these constraints within one concrete function or block.
+For a generic DSLX import, DSLX determines the specialized signature. If
+that signature supplies the only evidence for a local’s intended width or
+signedness, an explicit BX binding type also fixes how earlier uses evaluate.
+The same annotation can help when the only use is in a `const if` or
+`const match` arm. BX collects constraints from the selected arm when it
+can evaluate the selector using known operands and already-checked BX
+helper bodies. A selector that needs a new helper specialization can
+require an explicit type on the binding used inside the arm.
+Use an explicit binding type when its only width constraint comes from
+a compile-time arm selected by an individual unrolled iteration's element.
 
 Use `const NAME = expression;` or `const NAME: Type = expression;` inside a
 function to require a compile-time value. The initializer can read preceding
@@ -482,7 +655,20 @@ BX emits XLS IR for runtime array operations. For an out-of-range index, IR read
 
 #### Type parameters
 
-Pure functions use the same inferred type parameters as blocks. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Give an integer a width when it is the only source for its type, as in `id(u8:1)`.
+Pure functions accept explicit and inferred type arguments. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Both `id(u8:1)` and `id<u8>(1)` bind `T` to `u8`. An explicit argument can also select a type that appears only in the function body. For example, `fn width<T: type>() -> u32 { bit_count<T>() }` returns 16 at `width<u16>()`.
+
+A type parameter can supply a default in its declaration. For example,
+`fn id<T: type = u8>(x: T) -> T { x }` gives `id(1)` the type `u8`.
+`id<u16>(1)` selects `u16` explicitly. When the caller omits the type,
+the input and expected result must agree with the default, so `id(u16:1)`
+is a type error. Named map callbacks follow the same rule.
+
+Defaults resolve in the defining function's module and can use earlier
+type and value parameters. For example, `fn id<N: u32, T: type = uN[N]>(x: T) -> T { x }`
+gives `id<9>(1)` the type `u9`. An explicit type argument resolves in the
+caller's scope. Put prerequisite parameters first when writing a chain of
+defaults. A value or callback annotation that uses a later defaulted type
+needs enough information to resolve that default when BX checks the annotation.
 
 A pure function can also infer a type parameter from the expected result of a call.
 For example, `let x: u8 = id(0);` binds `T` to `u8` before checking the literal.
@@ -528,13 +714,14 @@ fn join_rows(xs: Left[3], ys: Right[3]) -> Joined[3] {
 }
 ```
 
-Type parameters take no call-site argument. Explicit value arguments and named callbacks retain their declaration order, so `zip_with<join, 3>(xs, ys)` also supplies the array length. BX emits a concrete IR function for each distinct combination of types, values, and callback identities. For a version of this helper that also accepts empty arrays, use `unroll_for!` in place of `for`. With zero iterations it returns the typed seed.
+Supply explicit type, value, and callback arguments in declaration order. A value or callback skips preceding type parameters that the call can infer. For example, `zip_with<join, 3>(xs, ys)` and `zip_with<Left, Right, Joined, join, 3>(xs, ys)` select the same specialization. Explicit types resolve in the caller’s scope, including function-local type aliases. BX emits a concrete IR function for each distinct combination of types, values, and callback identities. For a version of this helper that also accepts empty arrays, use `unroll_for!` in place of `for`. With zero iterations it returns the typed seed.
 
 #### Value parametrics
 
-Declare DSLX value parametrics between angle brackets. Each binding has a
-bits, boolean, numeric enum, or struct type and is available as a constant in
-the signature and body.
+Declare DSLX value parametrics between angle brackets. Each binding is
+available as a constant in the signature and body. Bits, booleans, numeric
+enums, and structs can be named directly. For a tuple or array, use a type
+alias or an inferred type parameter, as in `fn configured<T, V: T>(x: T) -> T { V }`.
 
 ```text
 fn resize<N: u32, M: u32 = {N + u32:1}>(x: uN[N]) -> uN[M] {
@@ -551,6 +738,16 @@ members and array elements. Explicit bindings and declared defaults take precede
 For example, `xs: xN[S][N][L]` supplies the signedness, element width, and
 array length. In a computed dimension such as `uN[N + u32:1]`, supply `N`
 explicitly, give it a default, or infer it from another parameter.
+
+Type dimensions must be constexpr. In `fn f<X: u32>() -> uN[X]`, `X` is a
+value parametric, so `f<5>()` has a five-bit result. BX rejects
+`fn f(x: u32) -> uN[x]` because the width depends on a data input, even if
+every caller passes a literal.
+
+Earlier data parameters are in scope in later function and block annotations.
+For example, `array_size(flags)` can supply a width because the length is
+part of the declared array type. Every value of `flags: bool[4]` gives the
+same width of four. The same rule applies to typed lets and local type aliases.
 
 Explicit arguments bind a prefix of the declared parameters in source order.
 Use a bare name, number, boolean, or typed literal for a simple argument.
@@ -592,6 +789,22 @@ helpers from imported BX modules. Callable parameters cannot be assigned to a
 `let`, returned, or forwarded to another template. Inline lambdas remain
 available in `map` expressions. Callable parameters are a BX extension.
 
+### Range expressions
+
+An integer range evaluates to an array in ascending order. Both bounds must
+be compile-time values of the same bit type. `lo..hi` excludes `hi`, and
+`lo..=hi` includes it. Equal bounds produce an empty array with `..` and a
+one-element array with `..=`. A limit below the start is an error.
+
+```text
+fn lane_ids<N: u32>() -> u32[N] { u32:0..N }
+
+const OFFSETS = s8:-1..=s8:1;  // [s8:-1, s8:0, s8:1]
+```
+
+You can bind a range with `let`, pass it to a function, or index it with a
+runtime value just like another array.
+
 ### Map expressions
 
 Use `map(array, function_name)` or `map(array, |element| expression)` in a function or block to transform each element of a nonempty array in order. The callback takes one element, and its return type supplies the output element type. The output has the same length as the input.
@@ -601,7 +814,7 @@ fn widen(x: u8) -> u16 { x as u16 }
 fn widen_all(xs: u8[4]) -> u16[4] { map(xs, widen) }
 ```
 
-A named callback can be a visible BX function, a public pure DSLX function imported with `use`, a signature-checked `extern fn`, or an enclosing compile-time function parameter such as `F`. Module-qualified names work directly, as in `map(xs, math::widen)`. BX can infer a callback's type and value parameters from the input element type, as in `map(xs, id)` for `fn id<T>(x: T) -> T { x }`. Supply explicit values on a BX or DSLX callback, as in `map(xs, resize<8, 16>)` or `map(xs, std::msbs<4>)`. Give literals their intended width when calling a concrete function, for example `map([u8:1, u8:3], widen)`.
+A named callback can be a visible BX function, a public pure DSLX function imported with `use`, a signature-checked `extern fn`, or an enclosing compile-time function parameter such as `F`. Module-qualified names work directly, as in `map(xs, math::widen)`. BX can infer a callback's type and value parameters from the input element type, as in `map(xs, id)` for `fn id<T>(x: T) -> T { x }`. A BX callback can supply a type explicitly, as in `map(xs, id<u8>)`. Supply explicit values on a BX or DSLX callback, as in `map(xs, resize<8, 16>)` or `map(xs, std::msbs<4>)`. Give literals their intended width when calling a concrete function, for example `map([u8:1, u8:3], widen)`.
 
 The named builtin callbacks are `clz`, `ctz`, `and_reduce`, `or_reduce`, `xor_reduce`, `rev`, and `encode`. For example, `map(xs, xor_reduce)` computes the parity of each element.
 
@@ -618,9 +831,9 @@ element uses the current value of `base`. A nested lambda can also capture
 the outer lambda's element. Parameters and local lets shadow enclosing names.
 The callback is pure and can call visible pure helpers.
 
-Captured values keep the width they had at the binding. For example, use
-`let bias = u8:3` when adding a constant bias to each element of a `u8`
-array. For compatibility with the pinned DSLX typechecker, annotate a
+Captured values keep their inferred type across the lambda boundary. For
+example, in `let bias = 3; map(xs, |x| x + bias)`, a `u8[4]` input fixes
+`bias` at `u8`. For compatibility with the pinned DSLX typechecker, annotate a
 capturing callback that returns a tuple or array literal, as in
 `map(xs, |x| -> (u8, u8) { (x, bias) })`.
 
@@ -953,7 +1166,7 @@ selected bit says whether all bounds checks associated with that value hold.
 
 ## Compile and link
 
-Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported signatures to distinguish multi-callback template calls from comma-separated comparisons. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
+Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
@@ -1116,7 +1329,24 @@ The importer consults the additional directories in the supplied order. `dslx_st
 
 BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
 
-An imported DSLX function accepts an explicit prefix of value parametrics.
+An imported DSLX function accepts an explicit prefix of type and value
+parametrics in declaration order. This DSLX helper returns the supplied
+type's bit count.
+
+```text
+#![feature(generics)]
+pub fn width<T: type>() -> u32 { bit_count<T>() }
+```
+
+After `use helpers;`, BX can call `helpers::width<u8>()` and
+`helpers::width<u16>()` to get 8 and 16. Type arguments resolve in the
+BX caller's scope, so a local alias such as `type Word = u16;` works at
+`helpers::width<Word>()`. Named maps accept the same syntax, as in
+`map(xs, helpers::id<Word>)` for `pub fn id<T: type>(x: T) -> T { x }`.
+Bits, tuples, and arrays carry their concrete types across the import. For a
+nominal struct or enum, use a type declared in DSLX so both modules refer to
+the same declaration.
+
 For example, `std::lsbs<R, S, N>(x)` takes the result width first. In this
 BX function, DSLX infers signedness and input width from `x` and from each
 element of `xs`:
@@ -1130,8 +1360,9 @@ fn nibbles(x: u8, xs: u8[2]) -> (u4, u4[2]) {
 ```
 
 A member imported with `use std::lsbs;` also accepts `lsbs<4>(x)`. BX
-evaluates each supplied expression in caller scope with the declared DSLX
-binding type. Omitted bindings use native DSLX inference and defaults. The selected
+evaluates each value argument in caller scope with its declared DSLX
+binding type. For `<T: type, V: T>`, the supplied `T` determines the
+type of `V`. Omitted bindings use native DSLX inference and defaults. The selected
 signature supplies the context for unsized data literals.
 
 BX can name public, non-parametric DSLX structs in ports, registers, and expressions. For example, given `pub struct Header { tag: u8, valid: bool }` in `packet.x`:
@@ -1146,7 +1377,7 @@ fn tag_header(h: Header) -> Header {
 
 BX can read fields through a private struct nested inside a public one. To pass the nested value itself as a DSLX function argument, expose its type through a public name or type alias. A public DSLX type alias preserves the identity of its underlying struct. Imported calls accept these structs as arguments and results, alongside bits, booleans, tuples, and fixed-size arrays. Functions must be public and pure. Linked functions and their module path components use letters, digits, and underscores so their generated names are valid XLS IR identifiers.
 
-BX accepts concrete instances of public DSLX struct templates with `u32` value
+BX accepts concrete instances of public DSLX struct templates with `bool` and `u32` value
 parameters. Write the application directly in a type annotation or struct
 literal.
 DSLX supplies defaults for omitted trailing parameters, including
@@ -1166,8 +1397,19 @@ constructor can use `APFloat<5, 10> { sign: false, bexp: u5:15, fraction: u10:0 
 A public DSLX alias and its direct application are interchangeable, such as
 `float32::F32` and `apfloat::APFloat<8, 23>`. An imported function can
 also return a new instance by naming the public template or a concrete alias
-in its DSLX result type. BX recovers the instance's `u32` bindings from the
+in its DSLX result type. BX recovers the instance's value bindings from the
 checked value, including parameters that do not appear in any field.
+
+For example, a DSLX library can declare
+`pub struct Word<S: bool, N: u32> { data: xN[S][N] }`. With `use words;`,
+a BX function taking `words::Word<true, 8>` reads `data` as `s8`, so
+`w.data as u16` sign-extends. For `words::Word<false, 8>`, the same cast
+zero-extends the `u8` field.
+
+BX applies trailing defaults in a local type annotation. Pinned DSLX can
+infer an omitted parameter from an imported generic function's return value
+even when it differs from the default. Write the full specialization or
+omit the local annotation to give the two frontends the same type.
 
 When a BX call passes or returns a concrete parametric struct, its imported
 DSLX functions can bind a type parameter such as `T: type` to bits or an
@@ -1196,6 +1438,7 @@ Lowering emits an ordinary IR `invoke` and includes the specialized function and
 - Put `clk` first when the block declares registers or instantiates a clocked child. A combinational block takes just its typed data inputs, as in `block add(a: u8, b: u8) -> u8 { a + b }`. Use `()` for a combinational block with no inputs. Its Block IR and generated RTL omit the clock port.
 - Pipelines conventionally put `valid_in` first among the data inputs. The final expression drives the outputs continuously. A struct result exposes its fields as output ports in declaration order, so those field names must be valid XLS IR port names. A tuple exposes `out_0`, `out_1`, and so on. Unit exposes zero outputs, and a scalar or array exposes one port named `out`. Nest a tuple or struct inside a named field to expose it as one aggregate port.
 - A `reg` name in an expression reads its current value. Each register has exactly one `:=` update site. A surrounding `if` supplies the load enable. An ordinary value expression such as `q := if en { x } else { q };` supplies a mux on the data input. All registers update together at the active edge.
+- Output fields and internal bindings have separate namespaces. A register named `valid` can drive `Output { valid }`. BX keeps the port name `valid` and gives the register a free name such as `valid__1` in Block IR. Physical port names must still be unique.
 - A register initializer gives its constant reset value. For example, `reg valid: bool = false;` clears on reset even when its load enable is false. A register without an initializer has an unspecified power-up value and follows its ordinary update on a reset edge.
 - BX infers a physical reset port when a register has an initializer or an instantiated child needs reset. `ResetBehavior` configures polarity and timing for the hierarchy, defaulting to active-high synchronous reset.
 - A module with one concrete block declaration selects it as top. With multiple concrete declarations, a single concrete `pub block` selects the top. For other configurations, select the desired block on the returned package.
@@ -1392,6 +1635,48 @@ stages 1 and 0, and BX reports the mismatch at the adder.
 
 An unconditional `let` with a child-block call as its initializer creates one persistent child instance. Pass the data inputs in declaration order. Either kind of parent can instantiate a clockless child. A clocked child requires a clocked parent, and BX connects the child's clock and any required reset automatically. Reading the binding multiple times reads the same instance's outputs.
 
+A `const if` can choose the child at compile time. This stage uses a one-cycle
+child with the signature `block pipe_reg(clk, x: u8) -> u8`.
+
+```text
+#[allow(combinational_block)]
+block stage<PIPE: bool>(clk, x: u8) -> u8 {
+    let y = const if PIPE { pipe_reg(x) } else { x };
+    y
+}
+```
+
+`stage<true>` contains one `pipe_reg` instance named `y`.
+`stage<false>` wires `x` directly to its output and contains no child or mux.
+The `allow` attribute permits a design that uses only this bypass specialization
+under the default warnings-as-errors setting.
+
+Use `const match` to choose among several implementations. Here the
+specialization `stage_by_mode<1>` instantiates one `pipe_reg` named `y`.
+Mode zero forwards the input directly. Other modes instantiate
+`invert_reg`, a child with the same signature.
+
+```text
+#[allow(combinational_block)]
+block stage_by_mode<MODE: u32>(clk, x: u8) -> u8 {
+    let y = const match MODE {
+        0 => x,
+        1 => pipe_reg(x),
+        _ => invert_reg(x),
+    };
+    y
+}
+```
+
+For either conditional, write the child call as the whole selected arm of
+an unconditional block `let`, a `let` in a structurally unrolled loop, or
+the result of a structural `unroll_map!` iteration. A tuple pattern can
+supply compile-time bindings to the selected child's arguments or
+parametrics. The child's declared port types supply the expected types for
+its arguments, and literals in a selected `const match` arm follow the
+same inference rules as in a value arm. Each specialization emits only the
+selected wiring.
+
 An ordinary block `let` or a tuple pattern can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
 
 Block lets accept DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
@@ -1446,7 +1731,7 @@ reports combinational cycles at their participating source connections.
 
 ### Generic blocks
 
-Declare a type parameter after the block name and use it for ports, registers, and local type annotations. At each call, BX infers the type parameter from the data arguments.
+Declare a type parameter after the block name and use it for ports, registers, and local type annotations. At each call, BX can infer a type parameter from the data arguments, the expected result type, or a named callback's result.
 
 ```text
 block pipe_reg<T>(clk, valid_in: bool, data_in: T) -> (bool, T) {
@@ -1469,18 +1754,108 @@ Here the type of `packet` gives `T = Packet`. The valid register clears on reset
 
 Use `<T, U>` to declare multiple type parameters. You can also spell a type parameter `<T: type>`. Parameters can occur within tuples or fixed-size arrays, as in `pair: (T, U[2])`. Repeated occurrences must agree on the concrete type, including signedness and struct identity. `bool` and `u1` are equivalent.
 
-Use a call binding to supply the arguments for inference. When a payload literal is the only source for its type, give it a width, as in `let stage = pipe_reg(valid, u32:0);`. A concrete wrapper such as `packet_stage` supplies a top for compilation. BX validates each generic signature at declaration time, then checks the body at the concrete types of each instantiated specialization.
+A block call can supply types explicitly, as in `pipe_reg<Packet>(valid, packet)` or `pipe_reg::<u32>(valid, 0)`. Supply explicit arguments in declaration order. A value or callback argument can skip a type parameter that BX will default or infer.
+
+BX resolves the parametric list from left to right, as DSLX does for functions. Declare a type before a value or callback that uses it, as in `<T: type, INIT: T>` or `<T: type = u8, F: fn(T) -> T>`. A type can still acquire its concrete binding later from a data port, a callback result, or the expected result at the call site.
+
+A type default can refer to earlier type and value parameters. The current type name also shadows any outer declaration in its own default, so `<T: type = T>` requires an explicit type argument. Here `N` gives `T` a default bit width.
+
+```text
+#[allow(combinational_block)]
+block width<N: u32 = {32}, T: type = uN[N]>() -> u32 {
+    bit_count<T>()
+}
+```
+
+`width()` returns 32, `width<12>()` returns 12, and `width<12, u8>()` returns 8. An explicit type overrides its default. When the type argument is omitted, the declared default determines the port type even if a data argument or expected result has another type. Those operands must still match the specialized signature.
+
+When a payload literal is the only source for an inferred type, give it a width, as in `let stage = pipe_reg(valid, u32:0);`. A concrete wrapper such as `packet_stage` supplies a top for compilation. BX validates each generic signature at declaration time, then checks the body at the concrete types of each instantiated specialization.
 
 ### Value parametrics on blocks
 
-A block can take `bool` and `u32` value parametrics for compile-time expressions
-in its body. For a block declared as `route<SPLIT: bool = {false}>`,
+A block can take constexpr values of signed and unsigned bit types, `bool`,
+hardware enums, and concrete structs. As in BX functions, use a named type
+alias to declare a tuple or array value parametric, such as
+`type Table = u8[4]; block lookup<LUT: Table>(...)`.
+The type of a value parametric can use an earlier binding. For example,
+
+```text
+block hold<N: u32, INIT: uN[N] = {zero!<uN[N]>()}>(clk, x: uN[N]) -> uN[N] {
+    reg q: uN[N] = INIT;
+    q := x;
+    q
+}
+```
+
+For an input of type `u8`, `hold(x)` infers `N = 8` from the input type and
+uses a zero reset value. `hold<8, u8:255>(x)` selects a different reset
+value. A type-generic declaration can likewise write `hold<T, INIT: T>` and
+infer `T` from a port of type `T`, including a tuple or array payload. For
+example, with `const IDLE = (false, u8:0);` and `packet: (bool, u8)`,
+`hold<IDLE>(packet)` and `hold<(bool, u8), IDLE>(packet)` both use `IDLE` as the register's reset value. An explicit
+`INIT` must be constexpr and match the inferred payload type.
+
+For a block declared as `route<SPLIT: bool = {false}>`,
 `route(data)` binds `SPLIT` to `false` and `route<true>(data)` binds it to
-`true`. Omitted trailing value arguments use their braced defaults, evaluated
-in the block's declaration scope with preceding value parameters in scope.
-A `u32` parameter can supply the bit width or array length of an input port,
-result, or register. BX infers type parameters from the data inputs,
-including the element type of a port declared as `T[N]`.
+`true`. Declared defaults take precedence over inference and use the
+block's declaration scope. A directly named width, signedness, array length,
+or struct argument can be inferred from data types or an expected result type.
+Input ports, results, and registers can use a `u32` constexpr expression for
+a bit width or array length. For example, `xs: uN[ceillog2(N)][N + u32:1]`
+has type `u4[10]` when `N = 9`. For a computed dimension, supply `N`, give
+it a default, or infer it from another port.
+
+BX resolves names in the block's declaration scope. At each call it can infer
+both the element type `T` and the length `N` from an input of type `T[N]`.
+It then evaluates dependent dimensions and checks the concrete port types.
+A width can also use `bit_count<T>()` when another input supplies `T`.
+
+The same bindings apply to struct arguments and bit signedness in input and
+result types. For example, given `struct Word<N: u32> { data: uN[N] }`,
+this block accepts `Word<8>` at a call to `hold<8>(word)`:
+
+```text
+block hold<N: u32>(clk, word: Word<N>) -> uN[N] {
+    reg q: uN[N];
+    q := word.data;
+    q
+}
+```
+
+A port can likewise use an imported struct such as `words::Word<S, N>`
+or a bit type such as `xN[S][N]`, where `S` is a Boolean block parameter.
+At declaration, BX checks struct arguments that are independent of the
+block's parameters. It checks dependent arguments when the block specializes.
+For an omitted DSLX parameter, a default that is constant in the struct's
+declaration scope can supply the type of a later parameter. For example,
+`W: u32 = {u32:8}` makes a subsequent `X: uN[W]` an unsupported `u8`
+parameter. When an imported default refers to an unbound block value through
+an earlier struct parameter, BX waits for a call to evaluate that default.
+The same applies when DSLX cannot resolve the binding in the generic declaration.
+BX checks the size of the expanded struct and any enclosing array when a
+call binds its parameters. An unused block can therefore pass declaration
+checking even if the expanded port would exceed the concrete type size limit.
+
+Group named settings in a struct to pass them as a single compile-time
+argument. Its fields can determine port dimensions and select block behavior.
+
+```text
+struct BufferOpts { depth: u32, register_pop: bool }
+const BUFFER_OPTS = BufferOpts { depth: 3, register_pop: false };
+
+block buffer<OPTS: BufferOpts>(clk, xs: u8[OPTS.depth]) -> u8 {
+    const_assert!(OPTS.depth > u32:0);
+    let last = xs[OPTS.depth - u32:1];
+    reg prev: u8 = zero!();
+    prev := last;
+    const if OPTS.register_pop { prev } else { last }
+}
+
+pub block circuit(clk, xs: u8[3]) -> u8 {
+    let buffer = buffer<BUFFER_OPTS>(xs);
+    buffer
+}
+```
 
 ```text
 block storage<W: u32, N: u32>(clk, data: bits[W][N]) -> bits[W][N] {
@@ -1490,7 +1865,7 @@ block storage<W: u32, N: u32>(clk, data: bits[W][N]) -> bits[W][N] {
 }
 
 block samples(clk, data: u12[4]) -> u12[4] {
-    let previous = storage<12, 4>(data);
+    let previous = storage(data);
     previous
 }
 ```
@@ -1532,6 +1907,11 @@ definition when the concrete types, values, and callback identities all agree.
 
 A block can declare type and callable parameters together. Supply the callback names in angle brackets at the call site. BX first infers types from data inputs, then resolves callbacks in declaration order. Each callback's input types must already be known. Its return type can supply a new type parameter or must agree with one already bound.
 
+For a callback on a parameterized payload, use an inferred type parameter as
+in `block stage<T, F: fn(T) -> T>(clk, x: T) -> T`. A callback signature can
+also use an earlier value parametric. For `stage<W: u32, F: fn(uN[W]) -> uN[W]>`,
+the call `stage<8, step>(x)` requires `step` to accept and return `u8`.
+
 ```text
 use math;
 
@@ -1553,13 +1933,14 @@ The same syntax accepts local BX functions and signature-checked externs. For ex
 
 ### Replicating child blocks
 
-`unroll_for!` folds a half-open integer range at compile time. The initializer
-after the body supplies the first accumulator. Each iteration binds the current
-index and accumulator, evaluates its local lets, and supplies the body result
-to the next iteration. An empty range returns the initializer. BX must be
-able to evaluate both bounds at compile time using literals, prior constant
-lets, and its built-in value operations. The accumulator and the other values
-used in the body can depend on input ports.
+`unroll_for!` expands one copy of its body for each element of a fixed-length
+array or integer range. Array elements and the accumulator can depend on input
+ports. A range requires compile-time bounds and supports `lo..hi` and
+`lo..=hi`. Each iteration binds the element and the previous accumulator,
+evaluates its local lets, and supplies the body result to the next iteration.
+Either binder can destructure a tuple. The expression in `}(seed)` supplies
+the initial accumulator. An empty iterable returns that seed and creates no
+child instances.
 
 ```text
 block delay(clk, enable: bool, x: u8) -> u8 {
@@ -1579,11 +1960,65 @@ pub block delay_array(clk, enables: bool[4], xs: u8[4]) -> u8[4] {
 
 This block elaborates four independently enabled instances named `element_0`
 through `element_3`. Nested loops append one iteration ordinal per level.
+To visit a rectangular grid with one loop, supply an array of coordinate
+pairs. The example library's `product<ROWS, COLS>()` function returns those
+pairs in row-major order. [grid.bx](examples/grid.bx)
+
+```text
+use grid;
+
+pub block delay_grid(clk, data: u8[3][2], enable: bool[3][2]) -> u8[3][2] {
+    unroll_for! ((r, c), acc) in grid::product<2, 3>() {
+        let element = delay(enable[r][c], data[r][c]);
+        update(acc, (r, c), element)
+    }(zero!<u8[3][2]>())
+}
+```
+
+With the `delay` block above, this creates six instances. A coordinate from
+this constant array can also supply a child block's value parameter.
 BX disambiguates generated names that collide with other declarations.
 An unconditional let initializer or block result can elaborate children in
 its loop body. Pure loops can also appear inside other value expressions.
 `zero!<T>()` supplies an all-zero value of a concrete type and
 `update(array, index, value)` returns an array with one element replaced.
+
+### Collecting results with `unroll_map!`
+
+Use `unroll_map! element in iterable { expression }` when each iteration
+produces one result. BX collects the results into an array in source order.
+The input may be a fixed-length array of runtime values or a range with
+compile-time bounds. The binder can unpack a tuple.
+
+```text
+fn sum_pairs(pairs: (u8, u8)[3]) -> u16[3] {
+    unroll_map! (x, y) in pairs { (x as u16) + (y as u16) }
+}
+```
+
+In a block, the body can directly return a child block's output. Using the
+`grid` library and `delay` block above, this creates six independent
+registers and collects their outputs into a flat array.
+
+```text
+pub block delay_lanes(clk, data: u8[3][2], enable: bool[3][2]) -> u8[6] {
+    unroll_map! (r, c) in grid::product<2, 3>() {
+        delay(enable[r][c], data[r][c])
+    }
+}
+```
+
+Lane `r * 3 + c` corresponds to coordinate `(r, c)`. Nest a map over
+columns inside a map over rows to collect a two-dimensional array. Each
+iteration must produce the same element type. For an empty input, give BX
+the output element type through an enclosing return type or a binding such
+as `let outputs: u16[0] = unroll_map! x in xs { x as u16 };`. An empty map
+creates no child instances.
+
+Pure bodies follow the same element order as DSLX `map`. When the body
+instantiates hardware, place the map at an unconditional block binding,
+the block result, or inside another structural unroll.
+
 BX bounds total unrolling work per function or block, accounting for nested iterations
 and materialized constant aggregates.
 

@@ -2,8 +2,10 @@
 
 //! Checked block interfaces, sequential resources, and instantiations.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::block_cycles::BlockHierarchy;
 use super::{BValue, Builder, BuilderError, check_name, check_package_name, checked_flat_width};
 use crate::IrValue;
 use crate::ir::{
@@ -13,8 +15,8 @@ use crate::ir::{
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place};
 use crate::ir_utils::is_valid_identifier_name;
 use crate::ir_verify::{
-    validate_opaque_extern_ports, verify_block_structure_in_package, verify_function_signature,
-    verify_package,
+    CalleeLookup, ExternModelBindings, validate_block_with_targets, validate_opaque_extern_ports,
+    verify_function_signature, verify_package,
 };
 
 /// A register belonging to exactly one block builder.
@@ -67,13 +69,24 @@ struct RegisterState {
 enum PortSignature {
     Input(String, Type),
     Output(String, Type),
-    Inout(String, Type, String),
+    Inout(String, Type),
     Clock(String),
+}
+
+/// Ties `port_a[start_a + i]` to `port_b[start_b + i]` for each `i < width`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PublicTie {
+    port_a: String,
+    port_b: String,
+    start_a: usize,
+    start_b: usize,
+    width: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlockSignature {
     ports: Vec<PortSignature>,
+    aliases: Vec<PublicTie>,
     reset: Option<(String, ResetBehavior)>,
 }
 
@@ -230,29 +243,23 @@ impl Builder<BlockState> {
         })
     }
 
-    /// Binds a public inout pin to a whole local net.
+    /// Binds a full public pin to local nets in MSB-first binding order.
     pub fn ext_inout_port(
         &mut self,
         name: &str,
         port_type: Type,
-        net: BInoutNet,
+        net: impl Into<ir::InoutBinding<BInoutNet>>,
     ) -> Result<BValue, BuilderError> {
         self.check_node_name(name, None)?;
         if checked_flat_width(&port_type)? == 0 || port_type.contains_token() {
             return Err(invalid("inout ports require a nonempty, token-free type"));
         }
-        let def = self.net_definition(net)?;
-        if def.ty != port_type {
-            return Err(invalid(format!(
-                "inout port '{name}' has type {port_type}, net '{}' has type {}",
-                def.name, def.ty
-            )));
-        }
+        let net = self.resolve_inout_binding(net.into(), &port_type)?;
         let port = self.add_node(
             NodePayload::ExtInoutPort {
                 name: name.to_owned(),
                 port_type,
-                net: def.name.clone(),
+                net,
                 sv_type: None,
             },
             Some(Type::nil()),
@@ -264,6 +271,20 @@ impl Builder<BlockState> {
             .insert(name.to_owned(), Some(port.node));
         self.state.ports.push(BlockPort::Inout(port.node));
         Ok(port)
+    }
+
+    fn resolve_inout_binding(
+        &self,
+        binding: ir::InoutBinding<BInoutNet>,
+        ty: &Type,
+    ) -> Result<ir::InoutBinding, BuilderError> {
+        crate::inout::resolve_binding(&binding, ty, |net| {
+            self.net_definition(*net)
+                .map(|d| (net.index, d))
+                .map_err(|e| e.to_string())
+        })
+        .map_err(invalid)?;
+        binding.try_map(|net| self.net_definition(*net).map(|d| d.name.clone()))
     }
 
     /// Rejects handles from another builder before accessing a declaration.
@@ -324,16 +345,15 @@ impl Builder<BlockState> {
         &mut self,
         instance: BInstantiation,
         port_name: &str,
-        parent: BInoutNet,
+        parent: impl Into<ir::InoutBinding<BInoutNet>>,
     ) -> Result<BValue, BuilderError> {
         let index = self.instance_index(instance)?;
-        let pin = self.net_definition(parent)?;
         let state = &self.state.instances[index];
-        if state.inout_types.get(port_name) != Some(&pin.ty) {
-            return Err(invalid(format!(
-                "missing or incompatible child inout {port_name}"
-            )));
-        }
+        let ty = state
+            .inout_types
+            .get(port_name)
+            .ok_or_else(|| invalid(format!("missing child inout {port_name}")))?;
+        let net = self.resolve_inout_binding(parent.into(), ty)?;
         if state.inout_connections.contains(port_name) {
             return Err(invalid(format!(
                 "child inout {port_name} is already connected"
@@ -343,7 +363,7 @@ impl Builder<BlockState> {
             NodePayload::ExtInstantiationInout {
                 instantiation: state.definition.name.clone(),
                 port_name: port_name.to_owned(),
-                net: pin.name.clone(),
+                net,
             },
             None,
         )?;
@@ -726,7 +746,7 @@ impl Builder<BlockState> {
                 PortSignature::Output(name, ty) => {
                     output_types.insert(name.clone(), ty.clone());
                 }
-                PortSignature::Inout(name, ty, _) => {
+                PortSignature::Inout(name, ty) => {
                     inout_types.insert(name.clone(), ty.clone());
                 }
                 PortSignature::Clock(_) => {
@@ -966,7 +986,12 @@ impl Builder<BlockState> {
     }
 
     /// Resolves wire ordering and verifies the completed block in its package.
-    fn finish_block(self, package: &Package) -> Result<Block, BuilderError> {
+    fn finish_block<'p>(
+        self,
+        get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+        hierarchy: &mut BlockHierarchy,
+    ) -> Result<Block, BuilderError> {
         for &index in &self.state.wires {
             if matches!(self.graph.nodes[index].payload, NodePayload::Param) {
                 return Err(invalid(format!("wire {index} has no driver")));
@@ -976,13 +1001,13 @@ impl Builder<BlockState> {
         let mut block = self.into_block();
         if has_wires {
             // Preserve a cycle witness before reordering explicit operands.
-            super::block_cycles::verify_block_combinational_cycles(&block, package)?;
+            hierarchy.check(&block, get_block)?;
             block.compact_and_toposort().map_err(invalid)?;
         }
-        verify_block_structure_in_package(&block, package, package.members.len())
+        validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
-            super::block_cycles::verify_block_combinational_cycles(&block, package)?;
+            hierarchy.check(&block, get_block)?;
         }
         Ok(block)
     }
@@ -1001,7 +1026,7 @@ impl Builder<BlockState> {
                 "blocks containing calls or instances require package-aware finalization",
             ));
         }
-        self.finish_block(&empty_package("builder_context"))
+        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::default())
     }
 
     /// Builds a one-block package with the block selected as top.
@@ -1030,36 +1055,85 @@ impl Builder<BlockState> {
             return Err(BuilderError::DuplicateName(self.graph.name.clone()));
         }
         verify_package(package).map_err(|error| invalid(error.to_string()))?;
-        self.check_callees(|name| package.get_fn(name))?;
+        let block = self.finish_for_verified_package(
+            &|name| package.get_block(name),
+            &|name| package.get_fn(name),
+            package_max_emitted_node_id(package),
+            &mut BlockHierarchy::default(),
+        )?;
+        if block.instantiations.iter().any(|instance| {
+            matches!(
+                instance.kind,
+                InstantiationKind::BehavioralExternBlock { .. }
+            )
+        }) {
+            ExternModelBindings::from_package(package)
+                .and_then(|mut bindings| bindings.try_insert_block(&block))
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+        Ok(block)
+    }
+
+    /// Verifies this block and allocates IDs above those in its verified
+    /// destination.
+    pub(super) fn finish_for_verified_package<'p>(
+        self,
+        get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+        max_node_id: usize,
+        hierarchy: &mut BlockHierarchy,
+    ) -> Result<Block, BuilderError> {
+        self.check_callees(get_fn)?;
+        self.check_instance_signatures(get_block, get_fn)?;
+        let mut block = self.finish_block(get_block, get_fn, hierarchy)?;
+        rebase_block_ids_in_place(&mut block, max_node_id)
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok(block)
+    }
+
+    /// Checks saved interfaces against the immutable destination package.
+    fn check_instance_signatures<'p>(
+        &self,
+        get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+    ) -> Result<(), BuilderError> {
+        // Package members are immutable for this finalization. Each instance
+        // still compares its own snapshot with its destination's signature.
+        let mut signatures = BTreeMap::new();
+        let parent_has_clock = self
+            .state
+            .ports
+            .iter()
+            .any(|p| matches!(p, BlockPort::Clock(_)));
         for instance in &self.state.instances {
-            let target = &instance.definition.block;
-            let actual = match &instance.signature {
-                InstanceSignature::Block(_) => {
-                    let block = package.get_block(target).ok_or_else(|| {
-                        invalid(format!(
-                            "instance target block '{target}' is missing from package"
-                        ))
-                    })?;
-                    if block.clock_port_name().is_some()
-                        && !self
-                            .state
-                            .ports
-                            .iter()
-                            .any(|port| matches!(port, BlockPort::Clock(_)))
-                    {
-                        return Err(invalid(format!(
-                            "clocked instance target '{target}' requires a clock on the parent block"
-                        )));
-                    }
-                    InstanceSignature::Block(block_signature(block)?)
+            let target = instance.definition.block.as_str();
+            let matches = match &instance.signature {
+                InstanceSignature::Block(expected) => {
+                    let actual = match signatures.entry(target) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            let block = get_block(target).ok_or_else(|| {
+                                invalid(format!(
+                                    "instance target block '{target}' is missing from package"
+                                ))
+                            })?;
+                            if !parent_has_clock && block.clock_port_name().is_some() {
+                                return Err(invalid(format!(
+                                    "clocked instance target '{target}' requires a clock on the parent block"
+                                )));
+                            }
+                            entry.insert(block_signature(block)?)
+                        }
+                    };
+                    actual == expected
                 }
-                InstanceSignature::Extern(_) => {
-                    let function = package.get_fn(target).ok_or_else(|| {
+                InstanceSignature::Extern(expected) => {
+                    let function = get_fn(target).ok_or_else(|| {
                         invalid(format!(
                             "external function '{target}' is missing from package"
                         ))
                     })?;
-                    InstanceSignature::Extern(external_signature(function))
+                    external_signature(function) == *expected
                 }
                 InstanceSignature::Opaque => {
                     // Its signature is inline, so there is no package member to
@@ -1067,16 +1141,13 @@ impl Builder<BlockState> {
                     continue;
                 }
             };
-            if actual != instance.signature {
+            if !matches {
                 return Err(invalid(format!(
                     "instance target '{target}' in package has a different signature than the one supplied to the builder"
                 )));
             }
         }
-        let mut block = self.finish_block(package)?;
-        rebase_block_ids_in_place(&mut block, package_max_emitted_node_id(package))
-            .map_err(|error| invalid(error.to_string()))?;
-        Ok(block)
+        Ok(())
     }
 
     /// Appends a verified block, leaving the package untouched on failure.
@@ -1094,8 +1165,6 @@ fn block_signature(block: &Block) -> Result<BlockSignature, BuilderError> {
     let mut names = BTreeSet::new();
     let mut input_names = BTreeMap::new();
     let mut clock_seen = false;
-    // Compare which public pins are tied, independently of internal net names.
-    let mut net_representatives = BTreeMap::new();
     for port in &block.ports {
         let signature =
             match port {
@@ -1111,10 +1180,7 @@ fn block_signature(block: &Block) -> Result<BlockSignature, BuilderError> {
                         invalid("instance target inout references a missing node")
                     })?;
                     let NodePayload::ExtInoutPort {
-                        name,
-                        port_type,
-                        net,
-                        ..
+                        name, port_type, ..
                     } = &node.payload
                     else {
                         return Err(invalid(
@@ -1127,8 +1193,7 @@ fn block_signature(block: &Block) -> Result<BlockSignature, BuilderError> {
                     {
                         return Err(invalid("invalid instance inout port type"));
                     }
-                    let representative = *net_representatives.entry(net).or_insert(name);
-                    PortSignature::Inout(name.clone(), port_type.clone(), representative.clone())
+                    PortSignature::Inout(name.clone(), port_type.clone())
                 }
                 BlockPort::Input(port) => {
                     let node = block.nodes.get(port.index).ok_or_else(|| {
@@ -1189,7 +1254,51 @@ fn block_signature(block: &Block) -> Result<BlockSignature, BuilderError> {
             ))
         })
         .transpose()?;
-    Ok(BlockSignature { ports, reset })
+    let aliases = public_ties(block)?;
+    Ok(BlockSignature {
+        ports,
+        reset,
+        aliases,
+    })
+}
+
+/// Coalesces adjacent public ties even when their spans come from different
+/// local nets or arrive out of bit order.
+fn public_ties(block: &Block) -> Result<Vec<PublicTie>, BuilderError> {
+    let nets = crate::inout::InoutNetMap::new(&block.inout_nets).map_err(invalid)?;
+    // Group parallel ties by their two port names and relative bit offset.
+    // Store only disjoint, nonadjacent intervals in port A coordinates.
+    let mut groups = BTreeMap::<(&str, &str, i128), BTreeMap<usize, usize>>::new();
+    for ranges in nets.public_ranges(block).map_err(invalid)? {
+        crate::inout::visit_public_ties(&ranges, |a, b, start_a, start_b, width| {
+            let offset = start_b as i128 - start_a as i128;
+            let intervals = groups
+                .entry((block.port_name(a), block.port_name(b), offset))
+                .or_default();
+            let end = start_a + width;
+            let end = intervals.remove(&end).unwrap_or(end);
+            if let Some((_, prev_end)) = intervals.range_mut(..start_a).next_back()
+                && *prev_end == start_a
+            {
+                *prev_end = end;
+            } else {
+                intervals.insert(start_a, end);
+            }
+        });
+    }
+    let mut ties = Vec::new();
+    for ((port_a, port_b, offset), intervals) in groups {
+        for (start_a, end) in intervals {
+            ties.push(PublicTie {
+                port_a: port_a.to_owned(),
+                port_b: port_b.to_owned(),
+                start_a,
+                start_b: (start_a as i128 + offset) as usize,
+                width: end - start_a,
+            });
+        }
+    }
+    Ok(ties)
 }
 
 /// Captures named external inputs as well as positional types and return type.
@@ -1224,4 +1333,59 @@ fn empty_package(name: &str) -> Package {
 
 fn invalid(reason: impl Into<String>) -> BuilderError {
     BuilderError::InvalidOperation(reason.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BlockBuilder, PublicTie, public_ties};
+    use crate::ir_parser::Parser;
+    use std::cell::Cell;
+
+    #[test]
+    fn alias_runs_coalesce_across_local_nets_in_declaration_order() {
+        let ir = r#"package aliases
+block pins(a: bits[3], b: bits[4]) {
+  ext_inout_net low(bits[1])
+  ext_inout_net high(bits[1])
+  ext_inout_net mid(bits[1])
+  ext_inout_net spare(bits[1])
+  a: () = ext_inout_port(name=a, net={high, mid, low}, id=1)
+  b: () = ext_inout_port(name=b, net={high, mid, low, spare}, id=2)
+}
+"#;
+        let pkg = Parser::new(ir).parse_and_verify_package().unwrap();
+        assert_eq!(
+            public_ties(pkg.get_block("pins").unwrap()).unwrap(),
+            vec![PublicTie {
+                port_a: "a".into(),
+                port_b: "b".into(),
+                start_a: 0,
+                start_b: 1,
+                width: 3,
+            }]
+        );
+    }
+
+    #[test]
+    fn repeated_instances_share_one_destination_signature_lookup_per_check() {
+        let child = BlockBuilder::new("cell").build().unwrap();
+        let mut parent = BlockBuilder::new("parent");
+        parent.instantiate("left", &child).unwrap();
+        parent.instantiate("right", &child).unwrap();
+        let calls = Cell::new(0);
+        let lookup = |name: &str| {
+            assert_eq!(name, "cell");
+            calls.set(calls.get() + 1);
+            Some(&child)
+        };
+        parent
+            .check_instance_signatures(&lookup, &|_| None)
+            .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(
+            parent
+                .check_instance_signatures(&|_| None, &|_| None)
+                .is_err()
+        );
+    }
 }

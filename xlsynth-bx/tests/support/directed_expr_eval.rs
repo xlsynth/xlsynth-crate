@@ -6,7 +6,7 @@
 use std::{env, ffi::OsStr, fs, path::Path, process::Command};
 use tempfile::tempdir;
 use xlsynth::{IrFunction, IrPackage};
-use xlsynth_bx::{check_module, parse_module};
+use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
 
 use super::expr_eval::{
@@ -90,7 +90,23 @@ pub fn assert_expr_matches_dslx(
     body: &str,
     cases: impl IntoIterator<Item = (Vec<IrValue>, IrValue)>,
 ) {
-    let evaluator = ExpressionEvaluator::compile(params, result, body, compile_dslx).unwrap();
+    assert_expr_matches_dslx_reference(params, result, body, body, cases);
+}
+
+/// Compare BX to an explicitly typed DSLX reference when inference differs.
+pub fn assert_expr_matches_dslx_reference(
+    params: &str,
+    result: &str,
+    body: &str,
+    reference: &str,
+    cases: impl IntoIterator<Item = (Vec<IrValue>, IrValue)>,
+) {
+    let evaluator = ExpressionEvaluator::compile_block(
+        &bx_source(params, result, body),
+        &ImportOptions::default(),
+        compile_dslx(params, result, reference),
+    )
+    .unwrap();
     for (args, expected) in cases {
         let actual = evaluator
             .compare(&args)

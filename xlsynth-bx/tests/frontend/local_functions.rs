@@ -12,12 +12,61 @@ use xlsynth_bx::{
 };
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
 use xlsynth_pir::ir::{MemberType, NodePayload};
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::libxls_bridge::value_from_libxls;
 use xlsynth_vastly::{FixtureRunner, compile_pipeline_module};
+
+#[test]
+fn a_local_type_alias_preserves_the_field_type_of_a_module_constant() -> Result<(), Box<dyn Error>>
+{
+    let source = r#"
+struct Word { data: u8 }
+const WORD = Word { data: u8:1 };
+fn observe() -> (u16, bool) {
+    type Word = u16;
+    let x = 1;
+    let seen = (!x) as u16;
+    (seen, x == WORD.data)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[1].value,
+        IrValue::parse_typed("(bits[16]:254,bits[1]:1)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn encode_and_one_hot_result_widths_constrain_sibling_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn take16(x: u16) -> u16 { x }
+fn observe(v: u16) -> (u32, u32, u32) {
+    let a = 1;
+    let b = 1;
+    let c = 1;
+    let observed = ((!a) as u32, (!b) as u32, (!c) as u32);
+    let input = 1;
+    let _ = a == encode(v);
+    let _ = b == one_hot(v, true);
+    let _ = c == one_hot(encode(input), true);
+    let _ = take16(input);
+    observed
+}
+const OBSERVED = observe(u16:3);
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:14,bits[32]:131070,bits[32]:30)")?
+    );
+    Ok(())
+}
 
 #[test]
 fn block_tuple_patterns_can_rebind_previous_values_in_lexical_order() -> Result<(), String> {
@@ -91,18 +140,16 @@ fn guarded_ordinary_let_restores_the_outer_value_and_its_stage() -> Result<(), B
 }
 
 #[test]
-fn destructured_inferred_bits_can_widen_at_each_use() -> Result<(), Box<dyn Error>> {
+fn destructured_bindings_infer_one_type_per_member() -> Result<(), Box<dyn Error>> {
     let helper = "fn use_part(x:s3)->s3 { x }";
     let body = r#"
-        let ((raw, _), pair) = ((1, x), ([1,2], x));
-        (use_part(raw), raw, pair)
+        let ((raw, other), pair) = ((1, 1), ([1,2], x));
+        (use_part(raw), other, pair)
     "#;
     let result = "(s3, u8, (s8[2], u8))";
     let dslx = format!("{helper} fn sample(x:u8)->{result} {{ {body} }}");
     dslx::parse_and_typecheck(&dslx, "width.x", "width", &mut ImportData::default())?;
-    // The native checker widens the name references, but its converter
-    // supplies the narrow initializer to the invoke. Spell the same concrete
-    // types explicitly in the reference so it has a valid IR signature.
+    // Make the independently inferred types explicit for the native converter.
     let reference =
         format!("{helper} fn sample(x:u8)->{result} {{ (use_part(s3:1), u8:1, ([s8:1,s8:2],x)) }}");
     for bx in [
@@ -121,6 +168,62 @@ fn destructured_inferred_bits_can_widen_at_each_use() -> Result<(), Box<dyn Erro
             actual,
             IrValue::parse_typed("(bits[3]:1, bits[8]:1, ([bits[8]:1,bits[8]:2],bits[8]:17))")?
         );
+        let conflict = bx.replace("use_part(raw), other", "use_part(raw), raw");
+        assert!(check_module(&parse_module(&conflict)?).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn concrete_function_arguments_constrain_sibling_uses_in_any_order() -> Result<(), Box<dyn Error>> {
+    let helper = "fn take8(x: u8) -> u8 { x }";
+    let reference = "fn sample() -> (u16, u8, u16) { (u16:254, u8:1, u16:0) }";
+    for uses in [
+        "let observed = (!alias) as u16; let argument = take8(raw);",
+        "let argument = take8(raw); let observed = (!alias) as u16;",
+    ] {
+        let body = format!(
+            "let raw = 1; let alias = raw; {uses} let raw = 1; (observed, argument, (!raw) as u16)"
+        );
+        for bx in [
+            format!("{helper} block sample(clk) -> (u16, u8, u16) {{ {body} }}"),
+            format!(
+                "{helper} fn project() -> (u16, u8, u16) {{ {body} }} block sample(clk) -> (u16, u8, u16) {{ project() }}"
+            ),
+        ] {
+            let eval = ExpressionEvaluator::compile_block(
+                &bx,
+                &ImportOptions::default(),
+                compile_dslx_module(reference, &[]),
+            )?;
+            eval.compare(&[])?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_call_constraints_reject_an_unannotated_binding() -> Result<(), String> {
+    for other_type in ["u16", "s8"] {
+        let functions = format!(
+            "fn use_byte(x: u8) -> bool {{ x == u8:1 }} fn use_other(x: {other_type}) -> bool {{ x == {other_type}:1 }}"
+        );
+        for (first, second) in [("use_byte", "use_other"), ("use_other", "use_byte")] {
+            let body = format!("let raw = 1; let a = {first}(raw); let b = {second}(raw); a && b");
+            for bx in [
+                format!("{functions} block sample(clk) -> bool {{ {body} }}"),
+                format!(
+                    "{functions} fn project() -> bool {{ {body} }} block sample(clk) -> bool {{ project() }}"
+                ),
+            ] {
+                let repeated = bx.replace(
+                    &format!("let b = {second}(raw)"),
+                    &format!("let b = {first}(raw)"),
+                );
+                check_module(&parse_module(&repeated)?)?;
+                assert!(check_module(&parse_module(&bx)?).is_err(), "{bx}");
+            }
+        }
     }
     Ok(())
 }
@@ -629,27 +732,42 @@ fn select(x: s8, flag: bool) -> (s8, s8, s8) {
         );
         assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
     }
-    for argument in [
-        "[0x80 + 1, x][flag]",
-        "[(0x80 + 1,), (x,)][flag].0",
-        "[(x,), (0x80 + 1,)][flag].0",
-        "(if flag { (x,) } else { (0x80 + 1,) }).0",
-        "(u8:0xff, x).0",
-        "(255, x).0",
-        "(0x80, x).0 + 1",
-        "{ let raw = 0xff; raw + 1 }",
-        "({ let raw = 0xff; (raw + 1,) }).0",
-        "[{ let raw = 0xff; raw + 1 }, x][flag]",
+    for (argument, solves_binding) in [
+        ("[0x80 + 1, x][flag]", false),
+        ("[(0x80 + 1,), (x,)][flag].0", false),
+        ("[(x,), (0x80 + 1,)][flag].0", false),
+        ("(if flag { (x,) } else { (0x80 + 1,) }).0", false),
+        ("(u8:0xff, x).0", false),
+        ("(255, x).0", false),
+        ("(0x80, x).0 + 1", false),
+        ("{ let raw = 0xff; raw + 1 }", true),
+        ("({ let raw = 0xff; (raw + 1,) }).0", true),
+        ("[{ let raw = 0xff; raw + 1 }, x][flag]", true),
     ] {
         let source = format!(
             "fn take(x: s8) -> s8 {{ x }} fn f(x: s8, flag: bool) -> s8 {{ take({argument}) }}"
         );
-        assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
-        assert!(
-            dslx::parse_and_typecheck(&source, "width.x", "width", &mut ImportData::default())
-                .is_err(),
-            "{source}"
-        );
+        check_signed_use(&source, solves_binding)?;
+    }
+    Ok(())
+}
+
+/// Compare a bound bit pattern with the same type written explicitly for DSLX.
+fn check_signed_use(source: &str, solves_binding: bool) -> Result<(), Box<dyn Error>> {
+    let checked = check_module(&parse_module(source)?);
+    assert_eq!(
+        checked.is_ok(),
+        solves_binding,
+        "{source}: {:?}",
+        checked.err()
+    );
+    assert!(
+        dslx::parse_and_typecheck(source, "width.x", "width", &mut ImportData::default()).is_err(),
+        "{source}"
+    );
+    if solves_binding {
+        let annotated = source.replace("0xff", "s8:0xff");
+        dslx::parse_and_typecheck(&annotated, "typed.x", "typed", &mut ImportData::default())?;
     }
     Ok(())
 }
@@ -690,26 +808,29 @@ fn select(x: u4) -> ((s8, u4), s8, s8, s8, (s8, s8, s8, s8)) {
     );
     let native = native_call(helpers, "select(u4:3)")?;
     assert_eq!(actual, value_from_libxls(&native, &actual.type_())?);
-    for (ty, value) in [
-        ("(s8,)", "((u8:0xff,),).0"),
-        ("(s8,)", "((255,),).0"),
-        ("s8[2]", "([0xff, 0x80],).0"),
-        ("s8", "[0x80 + 1, x][0]"),
-        ("s8", "let a = 255; a"),
-        ("s8", "let a: u8 = 0xff; a"),
-        ("s8", "let a = 0xff; take_scoped({ let _ = true; a + 1 })"),
-        ("s8", "let a = 0xff + 1; a"),
-        ("s8", "let a = 0xff; let b = 0xff; let sum = a + b; sum"),
-        ("s8", "let a = 0xff; let a: u8 = a; a"),
+    for (ty, value, solves_binding) in [
+        ("(s8,)", "((u8:0xff,),).0", false),
+        ("(s8,)", "((255,),).0", false),
+        ("s8[2]", "([0xff, 0x80],).0", false),
+        ("s8", "[0x80 + 1, x][0]", false),
+        ("s8", "let a = 255; a", false),
+        ("s8", "let a: u8 = 0xff; a", false),
+        (
+            "s8",
+            "let a = 0xff; take_scoped({ let _ = true; a + 1 })",
+            true,
+        ),
+        ("s8", "let a = 0xff + 1; a", true),
+        (
+            "s8",
+            "let a = 0xff; let b = 0xff; let sum = a + b; sum",
+            true,
+        ),
+        ("s8", "let a = 0xff; let a: u8 = a; a", false),
     ] {
         let source =
             format!("fn take_scoped(x: s8) -> s8 {{ x }} fn f(x: s8) -> {ty} {{ {value} }}");
-        assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
-        assert!(
-            dslx::parse_and_typecheck(&source, "width.x", "width", &mut ImportData::default())
-                .is_err(),
-            "{source}"
-        );
+        check_signed_use(&source, solves_binding)?;
     }
     Ok(())
 }
@@ -770,12 +891,7 @@ fn compare(x: s8) -> (bool, bool, bool, bool, bool, bool, bool, bool) {
         "if flag { raw + 1 } else { x } == x",
     ] {
         let source = format!("fn f(x: s8, flag: bool) -> bool {{ let raw = 0xff; {expression} }}");
-        assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
-        assert!(
-            dslx::parse_and_typecheck(&source, "anchor.x", "anchor", &mut ImportData::default())
-                .is_err(),
-            "{source}"
-        );
+        check_signed_use(&source, true)?;
     }
     Ok(())
 }
@@ -1176,6 +1292,490 @@ fn an_unroll_starting_a_function_expression_ends_at_its_seed() -> Result<(), Box
             dslx::parse_and_typecheck(&source, "fold.x", "fold", &mut ImportData::default())
                 .is_err(),
             "{expression}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn later_integer_minima_fix_the_width_of_an_earlier_use() -> Result<(), Box<dyn Error>> {
+    for (first, second, observed, equal) in [
+        ("1", "255", 254, false),
+        ("0xff", "-1", 0, true),
+        ("255", "-1", 65280, false),
+    ] {
+        let reference = format!("fn sample() -> (u16, bool) {{ (u16:{observed}, {equal}) }}");
+        let observe = "let observed = (!x) as u16;";
+        for body in [
+            format!("let x = {first}; {observe} let y = {second}; (observed, x == y)"),
+            format!("let y = {second}; let x = {first}; {observe} (observed, y == x)"),
+            format!("let x = {first}; {observe} (observed, x == {second})"),
+            format!("let (x,y) = ({first},{second}); {observe} (observed, x == y)"),
+        ] {
+            for source in [
+                format!("block sample(clk) -> (u16, bool) {{ {body} }}"),
+                format!(
+                    "fn compute() -> (u16, bool) {{ {body} }} block sample(clk) -> (u16, bool) {{ compute() }}"
+                ),
+            ] {
+                let evaluator = ExpressionEvaluator::compile_block(
+                    &source,
+                    &ImportOptions::default(),
+                    compile_dslx_module(&reference, &[]),
+                )?;
+                evaluator
+                    .compare(&[])
+                    .map_err(|e| format!("{source}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_use_cannot_constrain_an_integer_beyond_its_representable_range() -> Result<(), String> {
+    let two_to_the_129 = "680564733841876926926749214863536422912";
+    for (ty, literal, fits) in [
+        ("s3", "-4", true),
+        ("s3", "-5", false),
+        ("u3", "-1", false),
+        ("s8", "0xff", true),
+        ("s8", "255", false),
+        ("uN[129]", two_to_the_129, false),
+        ("uN[130]", two_to_the_129, true),
+    ] {
+        for declaration in ["fn f()", "block f(clk)"] {
+            let source = format!("{declaration} -> {ty} {{ let x = {literal}; x }}");
+            let result = check_module(&parse_module(&source)?);
+            assert_eq!(result.is_ok(), fits, "{source}: {:?}", result.err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_selected_compile_time_arm_constrains_a_binding() -> Result<(), Box<dyn Error>> {
+    let helpers = r#"
+const ACTIVE: bool = false;
+fn use8(x: u8) -> () { () }
+fn use16(x: u16) -> () { () }
+"#;
+    for selection in [
+        "const if ACTIVE { use8(x) } else { use16(x) }",
+        "const match MODE + u32:2 { u32:2..=u32:3 => use8(x), _ => use16(x) }",
+        "const match ACTIVE { true => use8(x), false => use16(x) }",
+    ] {
+        let body = format!(
+            "let ACTIVE = MODE * u32:2 == u32:2; let x = 1; let _ = {selection}; (!x) as u32"
+        );
+        let source = format!(
+            r#"
+            {helpers}
+            fn choose<MODE: u32>() -> u32 {{ {body} }}
+            fn probe() -> (u32, u32) {{ (choose<1>(), choose<5>()) }}
+            #[allow(combinational_block)]
+            block stage<MODE: u32>() -> u32 {{ {body} }}
+            pub block stages() -> (u32, u32) {{
+                let byte = stage<1>();
+                let word = stage<5>();
+                (byte, word)
+            }}"#
+        );
+        let mut package = compile(&source, empty_package("select"), ResetBehavior::default())?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        let expected = IrValue::parse_typed("(bits[32]:254, bits[32]:65534)")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &[]),
+            expected,
+            "{selection}"
+        );
+        inline_all_blocks_in_package(&mut package)?;
+        let stages =
+            combinational_block_to_fn(package.get_block("stages").ok_or("missing stages")?)?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, &stages, &[]),
+            expected,
+            "{selection}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn structural_range_bounds_determine_which_uses_constrain_a_binding() -> Result<(), Box<dyn Error>>
+{
+    for bounds in [
+        "u32:0..(u32:1 + u32:1)",
+        "u32:0..stop",
+        "s8:-2..s8:0",
+        "s8:-1..=s8:-1",
+    ] {
+        let source = format!(
+            r#"
+            fn use8(x: u8) -> () {{ () }}
+            fn probe() -> u16 {{
+                let stop = u32:1 + u32:1;
+                let x = 1;
+                let observed = (!x) as u16;
+                let _ = unroll_for! (_, acc) in {bounds} {{ let _ = use8(x); acc }}(u8:0);
+                observed
+            }}
+        "#
+        );
+        let package = compile(
+            &source,
+            empty_package("computed_range"),
+            ResetBehavior::default(),
+        )?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &[]),
+            IrValue::make_ubits(16, 254)?,
+            "{bounds}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bracketed_slice_result_constrains_an_earlier_integer_binding() -> Result<(), Box<dyn Error>> {
+    for slice_type in ["u8", "uN[8]", "uN[W]", "xN[false][local]"] {
+        let source = format!(
+            r#"
+            const W = u32:8;
+            fn probe(v: u16) -> (u16, bool) {{
+                let x = 1;
+                let seen = (!x) as u16;
+                let local = u32:2 * u32:4;
+                (seen, x == v[u32:0+:{slice_type}])
+            }}
+        "#
+        );
+        let package = compile(
+            &source,
+            empty_package("slice_result"),
+            ResetBehavior::default(),
+        )?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &[IrValue::make_ubits(16, 257)?]),
+            IrValue::parse_typed("(bits[16]:254, bits[1]:1)")?,
+            "{slice_type}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_zero_trip_unroll_adds_no_use_of_an_outer_binding() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn use16(x: u16) -> () { () }
+fn probe() -> (u8, u32) {
+    let x = 1;
+    let _ = unroll_for! (_, acc) in u32:3..u32:3 { let _ = use16(x); acc }(u8:0);
+    (x, (!x) as u32)
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("empty_loop"),
+        ResetBehavior::default(),
+    )?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[]),
+        IrValue::parse_typed("(bits[8]:1, bits[32]:254)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn lexical_dimension_arithmetic_refines_earlier_bindings_at_each_specialization()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn f<W: u32>() -> (u16, u32, u32) {
+    let x = 1;
+    let observed = (!x) as u16;
+    let z: uN[W + u32:3] = x;
+    let values = zero!();
+    let shaped: u8[W * u32:2] = values;
+    (observed, z as u32, array_size(values))
+}
+fn probe() -> ((u16, u32, u32), (u16, u32, u32)) { (f<5>(), f<7>()) }
+fn lexical() -> (u32, u16, u16) {
+    let k = 2;
+    let observed = (!k) as u32;
+    let signed = 1;
+    let x = 1;
+    let z: xN[signed][k + u32:3] = x;
+    (observed, (!x) as u16, (!z) as u16)
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("dimensions"),
+        ResetBehavior::default(),
+    )?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[]),
+        IrValue::parse_typed(
+            "((bits[16]:254, bits[32]:1, bits[32]:10), (bits[16]:1022, bits[32]:1, bits[32]:14))"
+        )?
+    );
+    let lexical = package.get_fn("lexical").ok_or("missing lexical")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, lexical, &[]),
+        IrValue::parse_typed("(bits[32]:4294967293, bits[16]:65534, bits[16]:65534)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn selected_arm_uses_the_exact_type_of_an_initially_unsized_constant() -> Result<(), Box<dyn Error>>
+{
+    for (initializer, predicate, complement) in [
+        ("2", "alias == u8:2", 254),
+        ("2", "alias != u8:2", 65534),
+        ("0xff", "alias < s8:0", 254),
+        ("0xff", "alias < s16:0", 65534),
+    ] {
+        let source = format!(
+            r#"
+fn use8(x: u8) -> () {{ () }}
+fn use16(x: u16) -> () {{ () }}
+fn probe() -> u32 {{
+    let x = 1;
+    let y = {initializer};
+    let alias = y;
+    let _ = const if {predicate} {{ use8(x) }} else {{ use16(x) }};
+    (!x) as u32
+}}
+"#
+        );
+        let package = compile(
+            &source,
+            empty_package("condition"),
+            ResetBehavior::default(),
+        )?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &[]),
+            IrValue::make_ubits(32, complement)?,
+            "{predicate}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn constexpr_selectors_refine_bindings_through_helpers_tuples_and_later_uses()
+-> Result<(), Box<dyn Error>> {
+    for (selector, later, expected) in [
+        (
+            "const if bit_count<u8>() == u32:8 { use8(x) } else { use16(x) }",
+            "",
+            254,
+        ),
+        (
+            "const if bit_count<u8>() != u32:8 { use8(x) } else { use16(x) }",
+            "",
+            65534,
+        ),
+        (
+            "const if ceillog2(u8:4) == u8:2 { use8(x) } else { use16(x) }",
+            "",
+            254,
+        ),
+        (
+            "const if ceillog2(u8:4) != u8:2 { use8(x) } else { use16(x) }",
+            "",
+            65534,
+        ),
+        (
+            "const if is_negative(s8:-1) { use8(x) } else { use16(x) }",
+            "",
+            254,
+        ),
+        (
+            "const match (false, true) { (true, _) => use8(x), (_, true) => use16(x), _ => () }",
+            "",
+            65534,
+        ),
+        (
+            "const if y < 0 { use8(x) } else { use16(x) }",
+            "let _: s8 = y;",
+            254,
+        ),
+        (
+            "const if y < 0 { use8(x) } else { use16(x) }",
+            "let gate = 1; let _ = const if gate == 1 { let _: s8 = y; use8(x) } else { () }; let _: u8 = gate;",
+            254,
+        ),
+        (
+            "const if y < 0 { use8(x) } else { use16(x) }",
+            "let _: s16 = y;",
+            65534,
+        ),
+        (
+            "const if pair.0 < 0 { use8(x) } else { use16(x) }",
+            "let _: s8 = pair.0;",
+            254,
+        ),
+        (
+            "const if pair.0 < 0 { use8(x) } else { use16(x) }",
+            "let _: s16 = pair.0;",
+            65534,
+        ),
+        ("const match y { s8:-1 => use8(x), _ => use16(x) }", "", 254),
+        (
+            "const match (false, true) { (_, state) => const if state { use8(x) } else { use16(x) } }",
+            "",
+            254,
+        ),
+    ] {
+        let body = format!(
+            "let x = 1; let y = 0xff; let pair = (0xff, true); let before = (!x) as u32; let _ = {selector}; {later} before"
+        );
+        let source = format!(
+            r#"
+fn use8(x: u8) -> () {{ () }}
+fn use16(x: u16) -> () {{ () }}
+fn is_negative(x: s8) -> bool {{ x < s8:0 }}
+fn probe() -> u32 {{ {body} }}
+#[allow(combinational_block)]
+block dut() -> u32 {{ {body} }}
+"#
+        );
+        let mut package = compile(
+            &source,
+            empty_package("selectors"),
+            ResetBehavior::default(),
+        )?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        let expected = IrValue::make_ubits(32, expected)?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &[]),
+            expected,
+            "{selector} {later}"
+        );
+        inline_all_blocks_in_package(&mut package)?;
+        let stage = combinational_block_to_fn(package.get_block("dut").ok_or("missing dut")?)?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, &stage, &[]),
+            expected,
+            "{selector} {later}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn constexpr_selectors_recover_scoped_and_destructured_binding_values() -> Result<(), Box<dyn Error>>
+{
+    for setup in [
+        "let (on, _) = (true, false);",
+        "let (_, (.., on)) = (runtime, (runtime, true));",
+        "let pair = (true, false); let (on, _) = pair;",
+        "let earlier = true; let (earlier, on) = (false, earlier);",
+        "let on = if true { true } else { false };",
+        "let on: bool = { let t = true; t };",
+        "let t = runtime; let on: bool = { let t = true; t };",
+        "let on = { let local = 0xff; let _: s8 = local; local < s8:0 };",
+        "let input = (true, false); let (on, ..) = if true { input } else { (false, false) };",
+        "let on = const if true { true } else { false };",
+        "let on = const if true { true } else { only_one<0>() };",
+    ] {
+        let body = format!(
+            "let x = 1; let observed = (!x) as u16; {setup} let _ = const if on {{ use8(x) }} else {{ () }}; observed"
+        );
+        let helper = if setup.contains("only_one") {
+            "fn only_one<N: u32>() -> bool { const_assert!(N == u32:1); true }"
+        } else {
+            ""
+        };
+        let source = format!(
+            r#"
+fn use8(x: u8) -> () {{ () }}
+{helper}
+fn probe(runtime: bool) -> u16 {{ {body} }}
+#[allow(combinational_block)]
+block dut(runtime: bool) -> u16 {{ {body} }}
+"#
+        );
+        let mut package = compile(
+            &source,
+            empty_package("scoped_selectors"),
+            ResetBehavior::default(),
+        )
+        .map_err(|error| format!("{setup}: {error}"))?;
+        let probe = package.get_fn("probe").ok_or("missing probe")?;
+        let inputs = [IrValue::make_ubits(1, 0)?];
+        let expected = IrValue::make_ubits(16, 254)?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, probe, &inputs),
+            expected,
+            "{setup}"
+        );
+        inline_all_blocks_in_package(&mut package)?;
+        let dut = combinational_block_to_fn(package.get_block("dut").ok_or("missing dut")?)?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, &dut, &inputs),
+            expected,
+            "{setup}"
+        );
+    }
+    let source = r#"fn use8(x: u8) -> () { () }
+fn local_alias() -> u16 {
+    let x = 1;
+    let on: bool = { type Flag = bool; let t: Flag = true; t };
+    let _ = const if on { use8(x) } else { () };
+    (!x) as u16
+}"#;
+    let package = compile(
+        source,
+        empty_package("local_alias"),
+        ResetBehavior::default(),
+    )?;
+    let probe = package.get_fn("local_alias").ok_or("missing local_alias")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[]),
+        IrValue::make_ubits(16, 254)?
+    );
+    Ok(())
+}
+
+#[test]
+fn constexpr_probe_resolves_a_shadowed_builtin_in_declaration_order() -> Result<(), Box<dyn Error>>
+{
+    let source = r#"
+fn use8(x: u8) -> () { () }
+fn use16(x: u16) -> () { () }
+fn before() -> u16 {
+    let x = 1;
+    let observed = (!x) as u16;
+    let _ = const if ceillog2(u8:4) == u8:2 { use8(x) } else { use16(x) };
+    observed
+}
+fn ceillog2(x: u8) -> u8 { x }
+fn after() -> u16 {
+    let x = 1;
+    let observed = (!x) as u16;
+    let _ = const if ceillog2(u8:4) == u8:2 { use8(x) } else { use16(x) };
+    observed
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("shadowed_builtin"),
+        ResetBehavior::default(),
+    )?;
+    for (name, value) in [("before", 254), ("after", 65534)] {
+        let f = package.get_fn(name).ok_or("missing function")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, f, &[]),
+            IrValue::make_ubits(16, value)?,
+            "{name}"
         );
     }
     Ok(())

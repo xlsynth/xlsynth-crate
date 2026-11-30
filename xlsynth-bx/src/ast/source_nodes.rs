@@ -19,6 +19,60 @@ pub(crate) enum SourceNode<'a> {
 }
 
 impl<'a> SourceNode<'a> {
+    /// Visit names used as values, annotations or constructors outside their
+    /// nested lexical binders. A qualified name depends on its head.
+    pub(crate) fn free_names(self) -> impl Iterator<Item = &'a str> {
+        self.lookup_names(false)
+    }
+
+    /// Include callee and applied-type heads that an earlier formal shadows
+    /// when evaluating a block default in declaration scope.
+    pub(crate) fn free_lookup_names(self) -> impl Iterator<Item = &'a str> {
+        self.lookup_names(true)
+    }
+
+    fn lookup_names(self, include_heads: bool) -> impl Iterator<Item = &'a str> {
+        let mut nodes = ScopedSourceNodes::default();
+        nodes.push(self);
+        let mut second = None;
+        std::iter::from_fn(move || {
+            loop {
+                let name = if let Some(name) = second.take() {
+                    name
+                } else {
+                    match nodes.next()? {
+                        Annotation(Type::Named(name)) | Expression(Expr::Name(name)) => {
+                            name.as_str()
+                        }
+                        Expression(expr) if let Some(literal) = expr.struct_literal() => {
+                            literal.name
+                        }
+                        Expression(
+                            Expr::Call { name, .. }
+                            | Expr::ParametricCall { name, .. }
+                            | Expr::MapBeforeUse { name, .. },
+                        ) if include_heads => name,
+                        Expression(Expr::NamedMap {
+                            target, callback, ..
+                        }) if include_heads => {
+                            second = Some(callback.as_str());
+                            target
+                        }
+                        Annotation(ty)
+                            if include_heads && let Some((name, _)) = ty.struct_application() =>
+                        {
+                            name
+                        }
+                        _ => continue,
+                    }
+                };
+                if !nodes.is_local(name) {
+                    return Some(name.split_once("::").map_or(name, |(head, _)| head));
+                }
+            }
+        })
+    }
+
     fn struct_argument(arg: &'a StructArgument) -> Self {
         match arg {
             StructArgument::Type(ty) => Annotation(ty),
@@ -93,7 +147,7 @@ impl<'a> SourceNode<'a> {
             },
             Iterable(ForIterable::Array(expr)) => pending.push(Expression(expr)),
             Iterable(ForIterable::Range { start, limit, .. }) => {
-                pending.extend([start, limit].map(Expression));
+                pending.extend([limit, start].map(Expression));
             }
             Annotation(ty) => match ty {
                 Type::ParametricBits { signed, width } => {
@@ -119,6 +173,9 @@ impl<'a> SourceNode<'a> {
                 | Type::Applied { .. } => { /* These types contain no value expressions. */ }
             },
             Expression(expr) => match expr {
+                Expr::Range { start, limit, .. } => {
+                    pending.extend([limit.as_ref(), start.as_ref()].map(Expression));
+                }
                 Expr::Array(args) | Expr::Tuple(args) | Expr::Call { args, .. } => {
                     pending.extend(args.iter().map(Expression));
                 }
@@ -144,27 +201,38 @@ impl<'a> SourceNode<'a> {
                 } => {
                     pending.extend(args.iter().chain(parametrics).map(Expression));
                 }
+                Expr::SelectedOperand(value) | Expr::SelectedMatchArm(value) => {
+                    pending.push(Expression(value));
+                }
                 Expr::UnrollFor(fold) => {
                     pending.leave_scope();
                     pending.push(Expression(&fold.result));
                     pending.extend(fold.body.iter().rev().map(Statement));
-                    pending.bind_name(&fold.accumulator);
-                    pending.bind_name(&fold.index);
-                    pending.extend([&fold.seed, &fold.limit, &fold.start].map(Expression));
-                    if let Some((element, accumulator)) = &fold.annotation {
-                        pending.extend([accumulator, element].map(Annotation));
-                    }
+                    pending.push_loop_inputs(
+                        &fold.element,
+                        &fold.accumulator,
+                        &fold.annotation,
+                        &fold.iterable,
+                        &fold.seed,
+                    );
+                }
+                Expr::UnrollMap(map) => {
+                    pending.leave_scope();
+                    pending.push(Expression(&map.result));
+                    pending.extend(map.body.iter().rev().map(Statement));
+                    pending.bind_pattern(&map.element);
+                    pending.push(Iterable(&map.iterable));
                 }
                 Expr::For(fold) => {
                     pending.leave_scope();
                     pending.push(Expression(&fold.body));
-                    pending.bind_pattern(&fold.accumulator);
-                    pending.bind_pattern(&fold.element);
-                    pending.push(Expression(&fold.seed));
-                    pending.push(Iterable(&fold.iterable));
-                    if let Some((element, accumulator)) = &fold.annotation {
-                        pending.extend([accumulator, element].map(Annotation));
-                    }
+                    pending.push_loop_inputs(
+                        &fold.element,
+                        &fold.accumulator,
+                        &fold.annotation,
+                        &fold.iterable,
+                        &fold.seed,
+                    );
                 }
                 Expr::Map(map) => {
                     pending.leave_scope();
@@ -208,13 +276,21 @@ impl<'a> SourceNode<'a> {
                     condition,
                     then_value,
                     else_value,
+                }
+                | Expr::ConstIf {
+                    condition,
+                    then_value,
+                    else_value,
                 } => {
                     pending.extend([condition.as_ref(), then_value, else_value].map(Expression));
                 }
-                Expr::Match { subject, arms } => {
-                    pending.push(Expression(subject));
-                    for arm in arms {
+                Expr::Match { subject, arms } | Expr::ConstMatch { subject, arms } => {
+                    for arm in arms.iter().rev() {
+                        pending.leave_scope();
                         pending.push(Expression(&arm.value));
+                        for name in arm.binding_names() {
+                            pending.bind_name(name);
+                        }
                         pending.extend(
                             arm.patterns
                                 .iter()
@@ -222,6 +298,7 @@ impl<'a> SourceNode<'a> {
                                 .map(Expression),
                         );
                     }
+                    pending.push(Expression(subject));
                 }
                 Expr::Struct { fields, base, .. }
                 | Expr::AppliedStruct { fields, base, .. }
@@ -275,7 +352,7 @@ impl<'a> SourceNode<'a> {
                         WidthSliceType::Concrete(ty) => pending.push(Annotation(ty)),
                     }
                 }
-                Expr::Zero(ty) | Expr::Literal { ty: Some(ty), .. } => {
+                Expr::Zero(ty) | Expr::TypeArgument(ty) | Expr::Literal { ty: Some(ty), .. } => {
                     pending.push(Annotation(ty));
                 }
                 Expr::Name(_)
@@ -352,6 +429,25 @@ trait SourceQueue<'a>: Extend<SourceNode<'a>> {
         self.bind_pattern(&binding.pattern);
         self.push(Expression(&binding.value));
         self.extend(binding.ty.iter().map(Annotation));
+    }
+
+    /// Visit the iterable and seed in the enclosing scope before binding the
+    /// element and accumulator for the loop body.
+    fn push_loop_inputs(
+        &mut self,
+        element: &'a BindingPattern,
+        accumulator: &'a BindingPattern,
+        annotation: &'a Option<(Type, Type)>,
+        iterable: &'a ForIterable,
+        seed: &'a Expr,
+    ) {
+        self.bind_pattern(accumulator);
+        self.bind_pattern(element);
+        self.push(Expression(seed));
+        self.push(Iterable(iterable));
+        if let Some((element, accumulator)) = annotation {
+            self.extend([accumulator, element].map(Annotation));
+        }
     }
 
     fn bind_name(&mut self, name: &'a str);

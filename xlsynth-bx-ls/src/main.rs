@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! BX diagnostics over the Language Server Protocol's stdio transport.
+
+mod workspace;
+
+use std::error::Error;
+
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use lsp_types::notification::{
+    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
+    DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
+};
+use lsp_types::{InitializeParams, Url};
+use serde_json::json;
+
+use crate::workspace::Workspace;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let (connection, threads) = Connection::stdio();
+    serve(&connection)?;
+    drop(connection);
+    threads.join()?;
+    Ok(())
+}
+
+/// Initialize the session, then process file events in the order the client
+/// sent them.
+fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    let (id, params) = connection.initialize_start()?;
+    let params: InitializeParams = serde_json::from_value(params)?;
+    let watch_files = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.did_change_watched_files.as_ref())
+        .and_then(|watch| watch.dynamic_registration)
+        == Some(true);
+    let mut workspace = Workspace::new(params)?;
+    connection.initialize_finish(
+        id,
+        json!({
+            "capabilities": {
+                "positionEncoding": "utf-16",
+                "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": false } },
+                "textDocumentSync": { "openClose": true, "change": 1, "save": true }
+            },
+            "serverInfo": { "name": "xlsynth-bx-ls", "version": env!("CARGO_PKG_VERSION") }
+        }),
+    )?;
+    if watch_files {
+        let request = Request::new(
+            1.into(),
+            "client/registerCapability".into(),
+            json!({
+                "registrations": [{
+                    "id": "bx-import-files",
+                    "method": DidChangeWatchedFiles::METHOD,
+                    "registerOptions": { "watchers": [{"globPattern":"**/*.bx"},{"globPattern":"**/*.x"}] }
+                }]
+            }),
+        );
+        connection.sender.send(request.into())?;
+    }
+    let mut shutdown = false;
+    for message in &connection.receiver {
+        match message {
+            Message::Request(request) => {
+                let response = if shutdown {
+                    Response::new_err(
+                        request.id,
+                        ErrorCode::InvalidRequest as i32,
+                        "Server is shutting down".into(),
+                    )
+                } else if request.method == "shutdown" {
+                    shutdown = true;
+                    Response::new_ok(request.id, ())
+                } else {
+                    Response::new_err(
+                        request.id,
+                        ErrorCode::MethodNotFound as i32,
+                        format!("Unsupported method '{}'", request.method),
+                    )
+                };
+                connection.sender.send(response.into())?;
+            }
+            Message::Notification(notification) => {
+                if notification.method == Exit::METHOD {
+                    return if shutdown {
+                        Ok(())
+                    } else {
+                        Err("client exited without a shutdown request".into())
+                    };
+                }
+                if shutdown {
+                    continue;
+                }
+                let changed = match file_event(&mut workspace, notification) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        eprintln!("xlsynth-bx-ls: invalid file notification: {error}");
+                        continue;
+                    }
+                };
+                for params in workspace.recheck(&changed) {
+                    connection.sender.send(
+                        Notification::new(PublishDiagnostics::METHOD.to_owned(), params).into(),
+                    )?;
+                }
+            }
+            Message::Response(response) => {
+                if let Some(error) = response.error {
+                    eprintln!(
+                        "xlsynth-bx-ls: file watcher registration failed: {}",
+                        error.message
+                    );
+                }
+            }
+        }
+    }
+    Err("client disconnected before shutdown".into())
+}
+
+/// Decode a file notification before changing any document state.
+fn file_event(
+    workspace: &mut Workspace,
+    notification: Notification,
+) -> Result<Vec<Url>, serde_json::Error> {
+    Ok(match notification.method.as_str() {
+        DidOpenTextDocument::METHOD => {
+            let p: lsp_types::DidOpenTextDocumentParams =
+                serde_json::from_value(notification.params)?;
+            workspace.open(p.text_document)
+        }
+        DidChangeTextDocument::METHOD => {
+            let p: lsp_types::DidChangeTextDocumentParams =
+                serde_json::from_value(notification.params)?;
+            workspace.change(p)
+        }
+        DidCloseTextDocument::METHOD => {
+            let p: lsp_types::DidCloseTextDocumentParams =
+                serde_json::from_value(notification.params)?;
+            workspace.close(&p.text_document.uri)
+        }
+        DidSaveTextDocument::METHOD => {
+            let p: lsp_types::DidSaveTextDocumentParams =
+                serde_json::from_value(notification.params)?;
+            vec![p.text_document.uri]
+        }
+        DidChangeWatchedFiles::METHOD => {
+            let p: lsp_types::DidChangeWatchedFilesParams =
+                serde_json::from_value(notification.params)?;
+            p.changes
+                .into_iter()
+                .map(|event| event.uri)
+                .collect::<Vec<Url>>()
+        }
+        _ => Vec::new(), // Notifications for other capabilities need no response.
+    })
+}

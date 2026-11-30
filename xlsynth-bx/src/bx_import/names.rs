@@ -4,13 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{BUILTIN_MAP, Binding, Names, ParametricKind, ReferenceKind, ZeroBinding};
+use super::{BUILTIN_MAP, Binding, Names, ReferenceKind, ZeroBinding};
 use crate::ast::{
-    BindingPattern, Block, CallbackParam, ConstDef, EnumDef, EnumMember, Expr, ExternBlock,
-    ExternFn, ForIterable, ForLoop, Function, FunctionParametricRef, InvariantDecl, LetBinding,
-    MapExpr, MatchArm, MatchPattern, Module, Param, ParametricBinding, QuickCheckSignature,
-    StageAnnotation, Stmt, StructArgument, StructDef, StructParametricRef, StructSplat, TestDecl,
-    TestKind, TestStmt, TestStmtKind, Type, TypeAlias, UnrollFor, WidthSliceType,
+    BindingPattern, BitTypeAttribute, Block, CallParametricKind, CallParametricRef, CallbackParam,
+    ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function,
+    FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
+    Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt, StructArgument,
+    StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
+    TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
+    align_call_parametrics,
 };
 use crate::ast::{ConstAssert, ScopeStatement};
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
@@ -49,7 +51,13 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
                 }
                 names.record_reference(Some(owner), head, name, None);
             } else {
-                bare_types.insert(names.resolve(name, None, Some(owner), ReferenceKind::Name)?);
+                bare_types.insert(names.resolve(
+                    name,
+                    None,
+                    Some(owner),
+                    ReferenceKind::Name,
+                    /* in_const_arm= */ false,
+                )?);
             }
         }
         out.overwritten_literal_types
@@ -69,9 +77,9 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         for formal in def.parametric_bindings() {
             match formal {
-                StructParametricRef::Type(name) => scope.bind_as(name, Local::Formal),
+                StructParametricRef::Type(name) => scope.bind_as(name, Local::TypeFormal),
                 StructParametricRef::Value(value) => {
-                    value_parametrics.push(scope.dslx_value_parametric(value)?);
+                    value_parametrics.push(scope.value_parametric(value)?);
                 }
             }
         }
@@ -80,6 +88,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
         out.structs.push(StructDef {
             name: names.declared(&def.name),
             public: def.public,
+            derives_to_bits: def.derives_to_bits,
             type_params: def.type_params.clone(),
             value_parametrics,
             fields: scope.fields(&def.fields)?,
@@ -144,15 +153,45 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
     for def in &module.functions {
         let at = position(&def.name);
         let mut scope = Scope::new(names, at, &def.name);
+        // Value and callback annotations see every function type parameter.
+        // A type default sees only the prefix at its own declaration.
+        let type_parametric_declarations = if def
+            .type_parametric_declarations
+            .iter()
+            .any(|d| d.default.is_some())
+        {
+            let mut prefix = Scope::new(names, at, &def.name);
+            let mut declarations = Vec::with_capacity(def.type_params.len());
+            for formal in def.all_parametric_bindings() {
+                match formal {
+                    CallParametricRef::Type(name, decl) => {
+                        declarations.push(prefix.type_parametric(name, decl)?);
+                    }
+                    CallParametricRef::Value(value) => prefix.bind(&value.name),
+                    CallParametricRef::Callback(callback) => {
+                        prefix.bind_as(&callback.name, Local::CallbackFormal);
+                    }
+                }
+            }
+            if declarations.len() != def.type_parametric_declarations.len() {
+                return Err(format!(
+                    "invalid type parametric positions for function '{}'",
+                    def.name
+                ));
+            }
+            declarations
+        } else {
+            def.type_parametric_declarations.clone()
+        };
         for name in &def.type_params {
-            scope.bind_as(name, Local::Formal);
+            scope.bind_as(name, Local::TypeFormal);
         }
         let mut callback_params = Vec::with_capacity(def.callback_params.len());
         let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
         for formal in def.parametric_bindings() {
             match formal {
                 FunctionParametricRef::Value(value) => {
-                    value_parametrics.push(scope.dslx_value_parametric(value)?);
+                    value_parametrics.push(scope.value_parametric(value)?);
                 }
                 FunctionParametricRef::Callback(callback) => {
                     callback_params.push(scope.callback(callback)?);
@@ -165,6 +204,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             name: names.declared(&def.name),
             public: def.public,
             type_params: def.type_params.clone(),
+            type_parametric_declarations,
             callback_params,
             value_parametrics,
             params,
@@ -296,7 +336,14 @@ enum Local {
     Lexical,
     TypeAlias,
     Hardware,
-    Formal,
+    TypeFormal,
+    CallbackFormal,
+}
+
+impl Local {
+    fn is_formal(&self) -> bool {
+        matches!(self, Self::TypeFormal | Self::CallbackFormal)
+    }
 }
 
 /// A direct call may be inspected in a skipped loop. Parametric and structural
@@ -331,6 +378,9 @@ struct Scope<'a> {
     introduced: Vec<(String, Option<Local>)>,
     hardware_callees: Option<&'a BTreeSet<&'a str>>,
     region: DeclarationRegion,
+    /// Branches retain type-qualified source names until the checker selects an
+    /// arm.
+    in_const_arm: bool,
     expression_depth: usize,
     guard_depth: usize,
 }
@@ -346,6 +396,7 @@ impl<'a> Scope<'a> {
             formals: BTreeSet::new(),
             hardware_callees: None,
             region: DeclarationRegion::Other,
+            in_const_arm: false,
             introduced: Vec::new(),
             expression_depth: 0,
             guard_depth: 0,
@@ -353,7 +404,7 @@ impl<'a> Scope<'a> {
     }
 
     fn bind_as(&mut self, name: &str, binding: Local) {
-        if binding == Local::Formal {
+        if binding.is_formal() {
             self.formals.insert(name.to_owned());
         }
         if (name != "_" || matches!(binding, Local::Hardware | Local::TypeAlias))
@@ -403,21 +454,30 @@ impl<'a> Scope<'a> {
                 .names
                 .unresolved(name, format!("invalid source reference '{name}'"));
         }
-        if let Some((head, _)) = name.split_once("::")
-            && let Some(binding) = self.locals.get(head)
-        {
-            if *binding == Local::TypeAlias {
-                // The checker resolves enum members against this lexical alias.
+        if let Some((head, member)) = name.split_once("::") {
+            if let Some(binding) = self.locals.get(head) {
+                if *binding == Local::TypeAlias || self.in_const_arm && binding.is_formal() {
+                    // The checker determines which formals can qualify a
+                    // member.
+                    return Ok(name.to_owned());
+                }
+                return self
+                    .names
+                    .unresolved(name, format!("'{head}' names a local value here"));
+            }
+            if crate::parser::fixed_width(head).is_some()
+                && (self.in_const_arm
+                    || matches!(kind, ReferenceKind::Value)
+                        && BitTypeAttribute::parse(member).is_some())
+            {
                 return Ok(name.to_owned());
             }
-            return self
-                .names
-                .unresolved(name, format!("'{head}' names a local value here"));
         }
         if self.locals.contains_key(name) {
             Ok(name.to_owned())
         } else {
-            self.names.resolve(name, at, self.source_owner, kind)
+            self.names
+                .resolve(name, at, self.source_owner, kind, self.in_const_arm)
         }
     }
 
@@ -426,7 +486,7 @@ impl<'a> Scope<'a> {
     fn callee(&self, name: &str, site: CallSite) -> Result<String, String> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if self.formals.contains(head)
-            && self.locals.get(head) != Some(&Local::Formal)
+            && !self.locals.get(head).is_some_and(Local::is_formal)
             && self.names.definitions.contains(name)
         {
             // Keep the source spelling so the checker sees both the formal
@@ -437,11 +497,15 @@ impl<'a> Scope<'a> {
         // value called `chip` does not hide the extern `chip::step`.
         if let Some((head, _)) = name.split_once("::")
             && self.names.definitions.contains(name)
-            && self.locals.get(head) != Some(&Local::Formal)
+            && !self.locals.get(head).is_some_and(Local::is_formal)
         {
-            return self
-                .names
-                .resolve(name, self.at, self.source_owner, ReferenceKind::Name);
+            return self.names.resolve(
+                name,
+                self.at,
+                self.source_owner,
+                ReferenceKind::Name,
+                self.in_const_arm,
+            );
         }
         match self.locals.get(name) {
             Some(Local::Hardware)
@@ -450,8 +514,13 @@ impl<'a> Scope<'a> {
                         .hardware_callees
                         .is_some_and(|known| known.contains(name)) =>
             {
-                self.names
-                    .resolve(name, self.at, self.source_owner, ReferenceKind::Name)
+                self.names.resolve(
+                    name,
+                    self.at,
+                    self.source_owner,
+                    ReferenceKind::Name,
+                    self.in_const_arm,
+                )
             }
             Some(Local::Lexical | Local::Hardware | Local::TypeAlias)
                 if site == CallSite::Direct
@@ -469,7 +538,7 @@ impl<'a> Scope<'a> {
             None if site == CallSite::Direct && (name == "map" || is_call_builtin(name)) => {
                 self.builtin_reference(name, &format!("{BUILTIN_PREFIX}{name}"))
             }
-            Some(Local::Formal) | None => self.reference(name, self.at),
+            Some(Local::TypeFormal | Local::CallbackFormal) | None => self.reference(name, self.at),
         }
     }
 
@@ -499,8 +568,13 @@ impl<'a> Scope<'a> {
         } else {
             self.source_owner
         };
-        self.names
-            .resolve(name, at, owner, ReferenceKind::Builtin(fallback))
+        self.names.resolve(
+            name,
+            at,
+            owner,
+            ReferenceKind::Builtin(fallback),
+            self.in_const_arm,
+        )
     }
 
     /// A map target or named builtin callback can resolve to a later native
@@ -614,24 +688,25 @@ impl<'a> Scope<'a> {
         fields.iter().map(|p| self.param(p)).collect()
     }
 
-    /// A DSLX function or struct introduces a value formal before its
-    /// annotation.
-    fn dslx_value_parametric(
+    /// A type formal enters scope before qualification of its default.
+    fn type_parametric(
         &mut self,
-        value: &ParametricBinding,
-    ) -> Result<ParametricBinding, String> {
-        self.bind(&value.name);
-        self.value_parametric(value)
+        name: &str,
+        declaration: &TypeParametricDeclaration,
+    ) -> Result<TypeParametricDeclaration, String> {
+        self.bind_as(name, Local::TypeFormal);
+        Ok(TypeParametricDeclaration {
+            index: declaration.index,
+            default: self.optional_type(&declaration.default)?,
+        })
     }
 
-    /// Qualify one value binding and bring it into scope for following formals.
+    /// The formal hides module names in its own annotation and default.
     fn value_parametric(&mut self, value: &ParametricBinding) -> Result<ParametricBinding, String> {
-        let ty = self.ty(&value.ty)?;
-        // The binding shadows an outer constant in its own default.
         self.bind(&value.name);
         Ok(ParametricBinding {
             name: value.name.clone(),
-            ty,
+            ty: self.ty(&value.ty)?,
             default: value
                 .default
                 .as_ref()
@@ -666,8 +741,7 @@ impl<'a> Scope<'a> {
     }
 
     fn callback(&mut self, param: &CallbackParam) -> Result<CallbackParam, String> {
-        self.bind_as(&param.name, Local::Formal);
-        Ok(CallbackParam {
+        let signature = CallbackParam {
             name: param.name.clone(),
             params: param
                 .params
@@ -675,7 +749,9 @@ impl<'a> Scope<'a> {
                 .map(|ty| self.ty(ty))
                 .collect::<Result<_, _>>()?,
             result: self.ty(&param.result)?,
-        })
+        };
+        self.bind_as(&param.name, Local::CallbackFormal);
+        Ok(signature)
     }
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
@@ -774,39 +850,44 @@ impl<'a> Scope<'a> {
         let stages = def.map_stages(
             |name| {
                 self.names
-                    .resolve(name, self.value_at, self.source_owner, ReferenceKind::Value)
+                    .resolve(
+                        name,
+                        self.value_at,
+                        self.source_owner,
+                        ReferenceKind::Value,
+                        self.in_const_arm,
+                    )
                     .map(StageAnnotation::Constant)
             },
             |name| self.callee(name, CallSite::Direct),
         )?;
-        for name in &def.type_params {
-            self.bind_as(name, Local::Formal);
-        }
-        // Value-formal annotations see preceding explicit binders. Callback
-        // signatures retain their block-wide value-formal scope below.
-        let value_parametrics = self.nested(|scope| {
-            let mut values = Vec::with_capacity(def.value_parametrics.len());
-            for formal in def.parametric_bindings() {
-                match formal {
-                    FunctionParametricRef::Value(value) => {
-                        values.push(scope.value_parametric(value)?)
-                    }
-                    FunctionParametricRef::Callback(callback) => scope.bind(&callback.name),
+        let mut type_parametric_declarations = Vec::with_capacity(def.type_params.len());
+        let mut value_parametrics = Vec::with_capacity(def.value_parametrics.len());
+        let mut callback_params = Vec::with_capacity(def.callback_params.len());
+        for formal in def.all_parametric_bindings() {
+            match formal {
+                CallParametricRef::Type(name, declaration) => {
+                    type_parametric_declarations.push(self.type_parametric(name, declaration)?);
+                }
+                CallParametricRef::Value(value) => {
+                    value_parametrics.push(self.value_parametric(value)?);
+                }
+                CallParametricRef::Callback(callback) => {
+                    callback_params.push(self.callback(callback)?);
                 }
             }
-            if values.len() != def.value_parametrics.len() {
-                return Err("invalid argument position for block value parametric".into());
-            }
-            Ok(values)
-        })?;
-        for value in &def.value_parametrics {
-            self.bind(&value.name);
         }
-        let callback_params = def
-            .callback_params
-            .iter()
-            .map(|p| self.callback(p))
-            .collect::<Result<_, _>>()?;
+        if value_parametrics.len() != def.value_parametrics.len() {
+            return Err("invalid argument position for block value parametric".into());
+        }
+        if type_parametric_declarations.len() != def.type_parametric_declarations.len()
+            || type_parametric_declarations.len() != def.type_params.len()
+        {
+            return Err(format!(
+                "invalid type parametric positions for block '{}'",
+                def.name
+            ));
+        }
         self.timing_ports(def.clock.as_deref(), def.reset.as_deref());
         let params = self.params(&def.params, Local::Hardware)?;
         let result = self.ty(&def.result)?;
@@ -823,6 +904,7 @@ impl<'a> Scope<'a> {
             allowed_warnings: def.allowed_warnings.clone(),
             public: def.public,
             type_params: def.type_params.clone(),
+            type_parametric_declarations,
             callback_params,
             value_parametrics,
             clock: def.clock.clone(),
@@ -935,6 +1017,60 @@ impl<'a> Scope<'a> {
             .transpose()
     }
 
+    /// Identify a bare BX type when the caller supplied a separately parsed
+    /// AST.
+    fn is_type_actual(&self, expr: &Expr) -> bool {
+        let Expr::Name(name) = expr else {
+            return matches!(expr, Expr::TypeArgument(_));
+        };
+        let (head, member) = name
+            .split_once("::")
+            .map_or((name.as_str(), None), |(h, m)| (h, Some(m)));
+        if let Some(local) = self.locals.get(head) {
+            return matches!(local, Local::TypeAlias | Local::TypeFormal) && member.is_none();
+        }
+        let export = match (self.names.uses.get(head), member) {
+            (Some(Binding::Member(export)), None) => Some(export),
+            (Some(Binding::Module(library)), Some(member)) => library.exports.get(member),
+            _ => None,
+        };
+        export.is_some_and(|e| e.is_struct || e.can_qualify_member)
+            || self.names.native_type_names.contains(name)
+            || self.names.enums_or_aliases.contains(name)
+            || self.names.structs.contains(name)
+    }
+
+    /// Resolve callback and type actuals at the same visibility as their
+    /// annotations.
+    fn call_parametrics(&mut self, name: &str, actuals: &[Expr]) -> Result<Vec<Expr>, String> {
+        let kinds = self.names.parametrics(name);
+        let types = actuals
+            .iter()
+            .map(|actual| self.is_type_actual(actual))
+            .collect::<Vec<_>>();
+        let mut supplied = align_call_parametrics(kinds.iter().copied(), &types)
+            .filter_map(|(kind, i)| i.map(|_| kind));
+        actuals
+            .iter()
+            .map(
+                |actual| match (supplied.next(), actual.parametric_operand()) {
+                    (Some(CallParametricKind::Callback), Expr::Name(callback)) => {
+                        let qualified = Expr::Name(self.reference(callback, self.at)?);
+                        Ok(if matches!(actual, Expr::Scope { .. }) {
+                            qualified.in_parametric_braces()
+                        } else {
+                            qualified
+                        })
+                    }
+                    (Some(CallParametricKind::Type), Expr::Name(ty)) => Ok(Expr::TypeArgument(
+                        Type::Named(self.reference(ty, self.at)?),
+                    )),
+                    _ => self.expr(actual),
+                },
+            )
+            .collect()
+    }
+
     fn expressions(&mut self, exprs: &[Expr]) -> Result<Vec<Expr>, String> {
         exprs.iter().map(|expr| self.expr(expr)).collect()
     }
@@ -952,6 +1088,8 @@ impl<'a> Scope<'a> {
         }
         Ok(match pattern {
             MatchPattern::Wildcard => MatchPattern::Wildcard,
+            MatchPattern::Binding(name) => MatchPattern::Binding(name.clone()),
+            MatchPattern::Rest => MatchPattern::Rest,
             MatchPattern::Literal(value) => MatchPattern::Literal(self.expr(value)?),
             MatchPattern::Range {
                 start,
@@ -1046,7 +1184,29 @@ impl<'a> Scope<'a> {
                 ty: self.optional_type(ty)?,
                 text: text.clone(),
             },
+            Expr::TypeArgument(ty) => Expr::TypeArgument(self.ty(ty)?),
             Expr::Zero(ty) => {
+                // A syntax-only parse of an imported zero! preserves the
+                // intrinsic syntax until its template signature is known.
+                if let Some(Binding::Member(export)) = self.names.uses.get("zero!")
+                    && export.overrides_zero_builtin
+                    && !export.parametrics.is_empty()
+                    && !self.locals.contains_key("zero!")
+                    && self
+                        .at
+                        .zip(self.names.positions.get("zero!"))
+                        .is_none_or(|(at, &pos)| pos <= at)
+                {
+                    let actual = match ty {
+                        Type::Named(name) => Expr::Name(name.clone()),
+                        other => Expr::TypeArgument(other.clone()),
+                    };
+                    return Ok(Expr::ParametricCall {
+                        name: self.callee("zero!", CallSite::Parametric)?,
+                        parametrics: self.call_parametrics("zero!", &[actual])?,
+                        args: Vec::new(),
+                    });
+                }
                 // A block lambda drops the hardware scope and checks its result
                 // and body as a function with the enclosing block's call
                 // visibility.
@@ -1082,6 +1242,15 @@ impl<'a> Scope<'a> {
             },
             Expr::Tuple(fields) => Expr::Tuple(self.expressions(fields)?),
             Expr::Array(items) => Expr::Array(self.expressions(items)?),
+            Expr::Range {
+                start,
+                limit,
+                inclusive,
+            } => Expr::Range {
+                start: Box::new(self.expr(start)?),
+                limit: Box::new(self.expr(limit)?),
+                inclusive: *inclusive,
+            },
             Expr::ArrayLiteral {
                 annotation,
                 members,
@@ -1273,18 +1442,7 @@ impl<'a> Scope<'a> {
                         CallSite::Parametric
                     },
                 )?,
-                parametrics: parametrics
-                    .iter()
-                    .enumerate()
-                    .map(
-                        |(i, actual)| match (self.names.parametrics(name).get(i), actual) {
-                            (Some(ParametricKind::Callback), Expr::Name(callback)) => {
-                                Ok(Expr::Name(self.reference(callback, self.at)?))
-                            }
-                            _ => self.expr(actual),
-                        },
-                    )
-                    .collect::<Result<_, _>>()?,
+                parametrics: self.call_parametrics(name, parametrics)?,
                 args: self.expressions(args)?,
             },
             Expr::Map(map) => Expr::Map(Box::new(self.map(map)?)),
@@ -1297,7 +1455,7 @@ impl<'a> Scope<'a> {
                 target: self.map_reference(target)?,
                 iterable: Box::new(self.iterable(iterable)?),
                 callback: self.map_callback(callback)?,
-                parametrics: self.expressions(parametrics)?,
+                parametrics: self.call_parametrics(callback, parametrics)?,
             },
             Expr::Unary { op, value } => Expr::Unary {
                 op: *op,
@@ -1321,9 +1479,28 @@ impl<'a> Scope<'a> {
                 then_value: Box::new(self.expr(then_value)?),
                 else_value: Box::new(self.expr(else_value)?),
             },
-            Expr::Match { subject, arms } => Expr::Match {
-                subject: Box::new(self.expr(subject)?),
-                arms: arms
+            Expr::SelectedOperand(value) => Expr::SelectedOperand(Box::new(self.expr(value)?)),
+            Expr::SelectedMatchArm(value) => Expr::SelectedMatchArm(Box::new(self.expr(value)?)),
+            Expr::ConstIf {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                let condition = Box::new(self.expr(condition)?);
+                let enclosing = std::mem::replace(&mut self.in_const_arm, true);
+                let then_value = Box::new(self.expr(then_value)?);
+                let else_value = Box::new(self.expr(else_value)?);
+                self.in_const_arm = enclosing;
+                Expr::ConstIf {
+                    condition,
+                    then_value,
+                    else_value,
+                }
+            }
+            Expr::Match { subject, arms } | Expr::ConstMatch { subject, arms } => {
+                let subject = Box::new(self.expr(subject)?);
+                let is_const = matches!(expr, Expr::ConstMatch { .. });
+                let arms = arms
                     .iter()
                     .map(|arm| {
                         let patterns = arm
@@ -1331,15 +1508,41 @@ impl<'a> Scope<'a> {
                             .iter()
                             .map(|pattern| self.match_pattern(pattern, 1))
                             .collect::<Result<_, String>>()?;
-                        Ok(MatchArm {
-                            patterns,
-                            value: self.expr(&arm.value)?,
-                        })
+                        let value = self.nested(|scope| {
+                            for name in arm.binding_names() {
+                                scope.bind(name);
+                            }
+                            let enclosing = scope.in_const_arm;
+                            scope.in_const_arm |= is_const;
+                            let value = scope.expr(&arm.value);
+                            scope.in_const_arm = enclosing;
+                            value
+                        })?;
+                        Ok(MatchArm { patterns, value })
                     })
-                    .collect::<Result<_, String>>()?,
-            },
+                    .collect::<Result<_, String>>()?;
+                if is_const {
+                    Expr::ConstMatch { subject, arms }
+                } else {
+                    Expr::Match { subject, arms }
+                }
+            }
             Expr::For(fold) => Expr::For(Box::new(self.fold(fold)?)),
             Expr::UnrollFor(fold) => Expr::UnrollFor(Box::new(self.unrolled_fold(fold)?)),
+            Expr::UnrollMap(map) => {
+                let iterable = self.iterable(&map.iterable)?;
+                let element = copy_pattern(&map.element, 0)?;
+                let (body, result) = self.nested(|scope| {
+                    scope.bind_pattern(&element);
+                    scope.unrolled_body(&map.body, &map.result)
+                })?;
+                Expr::UnrollMap(Box::new(UnrollMap {
+                    element,
+                    iterable,
+                    body,
+                    result,
+                }))
+            }
         })
     }
 
@@ -1392,34 +1595,37 @@ impl<'a> Scope<'a> {
     /// Resolve an unrolled body's lets in iteration order before its result.
     fn unrolled_fold(&mut self, fold: &UnrollFor) -> Result<UnrollFor, String> {
         let annotation = self.loop_annotation(&fold.annotation)?;
-        let start = self.expr(&fold.start)?;
-        let limit = self.expr(&fold.limit)?;
+        let iterable = self.iterable(&fold.iterable)?;
         let seed = self.expr(&fold.seed)?;
+        let element = copy_pattern(&fold.element, 0)?;
+        let accumulator = copy_pattern(&fold.accumulator, 0)?;
         let (body, result) = self.nested(|scope| {
-            scope.bind(&fold.index);
-            scope.bind(&fold.accumulator);
-            Ok((
-                fold.body
-                    .iter()
-                    .map(|stmt| scope.statement(stmt, Local::Lexical))
-                    .collect::<Result<_, _>>()?,
-                scope.expr(&fold.result)?,
-            ))
+            scope.bind_pattern(&element);
+            scope.bind_pattern(&accumulator);
+            scope.unrolled_body(&fold.body, &fold.result)
         })?;
         Ok(UnrollFor {
-            index: fold.index.clone(),
-            accumulator: fold.accumulator.clone(),
+            element,
+            accumulator,
             annotation,
-            start,
-            limit,
+            iterable,
             body,
             result,
             seed,
         })
     }
+
+    /// Qualify each local initializer before making its pattern visible.
+    fn unrolled_body(&mut self, body: &[Stmt], result: &Expr) -> Result<(Vec<Stmt>, Expr), String> {
+        let statements = body
+            .iter()
+            .map(|stmt| self.statement(stmt, Local::Lexical))
+            .collect::<Result<_, _>>()?;
+        Ok((statements, self.expr(result)?))
+    }
 }
 
-/// Clone one let or counted-loop pattern within the syntax nesting limit.
+/// Clone a binding pattern within the syntax nesting limit.
 fn copy_pattern(pattern: &BindingPattern, depth: usize) -> Result<BindingPattern, String> {
     if depth > MAX_SYNTAX_DEPTH {
         return Err(format!(

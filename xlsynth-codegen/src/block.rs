@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use xlsynth::vast_helpers::{RegisterDefinition, RegisterScope, Reset};
 use xlsynth_pir::ir::{
@@ -313,6 +313,26 @@ fn validate_supported_nodes(
             block.name, net.name
         )));
     }
+    // VAST indexes packed nets with signed 64-bit constants.
+    if block
+        .inout_nets
+        .iter()
+        .map(|n| &n.ty)
+        .chain(block.nodes.iter().filter_map(|node| match &node.payload {
+            NodePayload::ExtInoutPort { port_type, .. } => Some(port_type),
+            _ => None,
+        }))
+        .any(|ty| {
+            ty.checked_bit_count()
+                .and_then(|w| i64::try_from(w).ok())
+                .is_none()
+        })
+    {
+        return Err(BlockCodegenError::InvalidBlock(format!(
+            "inout width in block '{}' exceeds the SystemVerilog emitter's range",
+            block.name
+        )));
+    }
     for node in &block.nodes {
         let (operation, lowering) = match &node.payload {
             NodePayload::Invoke { to_apply, .. } => {
@@ -599,18 +619,14 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
 
     /// Emits representable ports in the source block's original header order.
     fn emit_ports(&mut self) -> Result<(), BlockCodegenError> {
-        let mut aliases = BTreeMap::<&str, Vec<NodeRef>>::new();
         for port in &self.block.ports {
             let (name, ir_type, sv_type) = match port {
                 BlockPort::Clock(name) => (name.as_str(), &Type::Bits(1), None),
                 BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
                     let sv_type = match &self.block.get_node(*node).payload {
                         NodePayload::InputPort { sv_type, .. }
-                        | NodePayload::OutputPort { sv_type, .. } => sv_type.as_deref(),
-                        NodePayload::ExtInoutPort { net, sv_type, .. } => {
-                            aliases.entry(net).or_default().push(*node);
-                            sv_type.as_deref()
-                        }
+                        | NodePayload::OutputPort { sv_type, .. }
+                        | NodePayload::ExtInoutPort { sv_type, .. } => sv_type.as_deref(),
                         _ => unreachable!("verified block data port"),
                     };
                     (
@@ -628,18 +644,20 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 continue;
             }
             validate_external_identifier(name, "port")?;
-            let data_type = self.declared_data_type(ir_type, sv_type);
+            let data_type = self.declared_data_type(ir_type, sv_type)?;
             let signal = match port {
-                BlockPort::Inout(_) => self.file.add_inout(self.module, name, &data_type),
-                BlockPort::Output(_) => self.file.add_logic_output(self.module, name, &data_type),
+                BlockPort::Inout(_) => self.file.add_inout(self.module, name, &data_type)?,
+                BlockPort::Output(_) => {
+                    self.file.add_logic_output(self.module, name, &data_type)?
+                }
                 BlockPort::Input(_) | BlockPort::Clock(_) => {
-                    self.file.add_logic_input(self.module, name, &data_type)
+                    self.file.add_logic_input(self.module, name, &data_type)?
                 }
             };
             self.ports.insert(name.to_owned(), signal);
         }
 
-        self.emit_inout_nets(&aliases)?;
+        self.emit_inout_nets()?;
         for (index, node) in self.block.nodes.iter().enumerate() {
             match &node.payload {
                 NodePayload::InputPort { name, sv_type } => {
@@ -664,60 +682,17 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         Ok(())
     }
 
-    /// Allocates each electrical net and joins its public aliases in header
-    /// order.
-    fn emit_inout_nets(
-        &mut self,
-        aliases: &BTreeMap<&str, Vec<NodeRef>>,
-    ) -> Result<(), BlockCodegenError> {
-        for net in &self.block.inout_nets {
-            let value = if let Some((&first, others)) = aliases
-                .get(net.name.as_str())
-                .and_then(|ports| ports.split_first())
-            {
-                let signal = self.ports[self.block.port_name(first)];
-                for &other in others {
-                    let name = self.block.port_name(other);
-                    let tie = self.unique_name(&format!("{name}_tie"));
-                    self.file.add_tran(
-                        self.module,
-                        &tie,
-                        net.ty.bit_count(),
-                        signal,
-                        self.ports[name],
-                    )?;
-                }
-                let value = Value::signal(signal);
-                if self.options.emit_sv_types
-                    && matches!(
-                        &self.block.get_node(first).payload,
-                        NodePayload::ExtInoutPort {
-                            sv_type: Some(_),
-                            ..
-                        }
-                    )
-                {
-                    value.with_width(net.ty.bit_count())
-                } else {
-                    value.with_type(&net.ty)
-                }
-            } else {
-                let name = self.unique_name(&net.name);
-                let ty = self.value_type(&net.ty);
-                Value::signal(self.file.add_wire(self.module, &name, &ty)).with_type(&net.ty)
-            };
-            self.inout_nets.insert(&net.name, value);
-        }
-        Ok(())
-    }
-
     /// Chooses a declared SystemVerilog type, including optional external
     /// types.
-    fn declared_data_type(&mut self, ty: &Type, sv_type: Option<&str>) -> VastDataType {
+    fn declared_data_type(
+        &mut self,
+        ty: &Type,
+        sv_type: Option<&str>,
+    ) -> Result<VastDataType, BlockCodegenError> {
         if self.options.emit_sv_types
             && let Some(sv_type) = sv_type
         {
-            self.external_data_type(sv_type)
+            Ok(self.external_data_type(sv_type))
         } else {
             self.value_type(ty)
         }
@@ -744,15 +719,19 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
 
     /// Casts to a named destination type when SV requires an explicit
     /// conversion.
-    fn cast_port_value(&mut self, value: Expr, sv_type: Option<&str>) -> Expr {
+    fn cast_port_value(
+        &mut self,
+        value: Expr,
+        sv_type: Option<&str>,
+    ) -> Result<Expr, BlockCodegenError> {
         let Some(name) = sv_type.filter(|_| self.options.emit_sv_types) else {
-            return value;
+            return Ok(value);
         };
         if named_type_root(name).is_none() {
-            return value;
+            return Ok(value);
         }
         let ty = self.external_data_type(name);
-        self.file.make_type_cast(&ty, &value)
+        Ok(self.file.make_type_cast(&ty, &value)?)
     }
 
     /// Emits existing register state and ordinary dependency-ordered logic.
@@ -865,7 +844,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if register.ty.bit_count() == 0 || self.register_refs.contains_key(&register.name) {
             return Ok(());
         }
-        let data_type = self.value_type(&register.ty);
+        let data_type = self.value_type(&register.ty)?;
         let name = self.unique_name(&register.name);
         let signal = self.file.add_logic(self.module, &name, &data_type)?;
         self.register_refs.insert(register.name.clone(), signal);
@@ -1067,7 +1046,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let NodePayload::OutputPort { sv_type, .. } = &self.block.get_node(port).payload else {
                 unreachable!("verified block output")
             };
-            let expr = self.cast_port_value(value.expr, sv_type.as_deref());
+            let expr = self.cast_port_value(value.expr, sv_type.as_deref())?;
             let target = signal.to_expr();
             let target = if self.options.emit_sv_types
                 && sv_type.as_deref().is_some_and(is_inline_enum_type)
@@ -1119,7 +1098,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                             )));
                         }
                         if let Some(value) = instance_connections.get_mut(name) {
-                            value.expr = self.cast_port_value(value.expr, Some(sv_type));
+                            value.expr = self.cast_port_value(value.expr, Some(sv_type))?;
                         }
                     }
                 }
@@ -1198,7 +1177,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                         validate_external_identifier(component, "input cast type")?;
                     }
                     let data_type = self.external_data_type(sv_type);
-                    *expr = self.file.make_type_cast(&data_type, expr);
+                    *expr = self.file.make_type_cast(&data_type, expr)?;
                 }
             }
             let names = connections
@@ -1227,8 +1206,8 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 &parameter_expression_refs,
                 &names,
                 &expressions,
-            );
-            self.file.add_member_instantiation(self.module, handle);
+            )?;
+            self.file.add_member_instantiation(self.module, handle)?;
         }
         Ok(())
     }
@@ -1273,38 +1252,45 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
     }
 
     /// Builds the packed scalar or vector type used for one IR value.
-    pub(crate) fn bits_type(&mut self, width: usize) -> VastDataType {
-        self.file.make_bit_vector_type(width as i64, false)
+    pub(crate) fn bits_type(&mut self, width: usize) -> Result<VastDataType, BlockCodegenError> {
+        let width = i64::try_from(width).map_err(|_| {
+            BlockCodegenError::Unsupported("bit-vector width exceeds i64".to_owned())
+        })?;
+        Ok(self.file.make_bit_vector_type(width, false)?)
     }
 
     /// Preserves outer array dimensions while packing tuple leaves into bits.
-    pub(crate) fn value_type(&mut self, mut ty: &Type) -> VastDataType {
+    pub(crate) fn value_type(&mut self, mut ty: &Type) -> Result<VastDataType, BlockCodegenError> {
         let mut dimensions = Vec::new();
         while let Type::Array(array) = ty {
-            dimensions.push(array.element_count as i64);
+            dimensions.push(i64::try_from(array.element_count).map_err(|_| {
+                BlockCodegenError::Unsupported("array dimension exceeds i64".to_owned())
+            })?);
             ty = &array.element_type;
         }
-        let element = self.bits_type(ty.bit_count());
+        let element = self.bits_type(ty.bit_count())?;
         if dimensions.is_empty() {
-            element
+            Ok(element)
         } else {
-            self.file.make_packed_array_type(element, &dimensions)
+            Ok(self.file.make_packed_array_type(element, &dimensions)?)
         }
     }
 
     /// Converts annotated inputs and electrical reads to their XLS types before
     /// use.
     fn bind_input_ports(&mut self) -> Result<(), BlockCodegenError> {
-        let mut first_inout_types = BTreeMap::new();
-        for port in self.block.inout_ports() {
-            if let NodePayload::ExtInoutPort { net, sv_type, .. } =
-                &self.block.get_node(port).payload
-            {
-                first_inout_types
-                    .entry(net.as_str())
-                    .or_insert(self.options.emit_sv_types && sv_type.is_some());
-            }
-        }
+        let typed_inout_ports: HashSet<_> = self
+            .block
+            .inout_ports()
+            .filter_map(|port| match &self.block.get_node(port).payload {
+                NodePayload::ExtInoutPort {
+                    name,
+                    sv_type: Some(_),
+                    ..
+                } if self.options.emit_sv_types => self.ports.get(name).map(LogicRef::to_expr),
+                _ => None,
+            })
+            .collect();
         for (index, node) in self.block.nodes.iter().enumerate() {
             let Some(value) = self.values[index] else {
                 continue;
@@ -1313,11 +1299,8 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 NodePayload::InputPort { sv_type, .. } => {
                     self.options.emit_sv_types && sv_type.is_some()
                 }
-                NodePayload::ExtInoutRead { net } => {
-                    first_inout_types
-                        .get(net.as_str())
-                        .copied()
-                        .unwrap_or(false)
+                NodePayload::ExtInoutRead { .. } => {
+                    typed_inout_ports.contains(&value.expr)
                         || matches!(node.ty, Type::Array(_)) && value.array_rank == 0
                 }
                 _ => false,
@@ -1427,7 +1410,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
     ) -> Result<LogicRef, BlockCodegenError> {
         let name = self.node_name(node_ref);
         let unique = self.unique_name(&name);
-        let ty = self.value_type(self.block.get_node_ty(node_ref));
+        let ty = self.value_type(self.block.get_node_ty(node_ref))?;
         Ok(self.file.add_logic(self.module, &unique, &ty)?)
     }
 

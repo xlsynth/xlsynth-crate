@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+
+use super::super::{
+    BUILTIN_PREFIX, BodyChecker, BodyKind, MAX_TYPE_SIZE, generic_blocks::Bindings,
+    is_call_builtin, scope::LocalTypeAlias, value_parametrics::dimension_type,
+};
+use super::{
+    BindingInference, Declarations, Refinements, Term,
+    calls::{ImportedTypeLookup, RecordApplication},
+    rewrite,
+};
+use crate::ast::{Expr, MatchArm, MatchPattern, ScopedSourceNodes, SourceNode, Type};
+use crate::check::{FunctionSpecializations, ImportResolver, StructTable};
+use crate::infer_literal::minimum_type;
+use crate::typed::{ConstantUse, TypedExpr, TypedExprKind};
+use xlsynth_pir::IrValue;
+use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
+
+/// A constexpr scalar with a fixed type or an integer awaiting evidence from
+/// its uses. A hexadecimal literal can have a different sign at each width.
+#[derive(Clone)]
+pub(super) enum ScalarConstant {
+    Known(TypedExpr),
+    Integer { text: String, site: *const Expr },
+}
+
+/// Independent specialization and import registries for a type dimension
+/// that requires checking a new native helper or reflecting an imported type.
+pub(super) struct TypeProbe<'m> {
+    functions: FunctionSpecializations<'m>,
+    pub(super) structs: StructTable<'m>,
+    pub(super) resolver: ImportResolver,
+    /// Concrete nominal applications interned by this probe's checker.
+    nominals: BTreeMap<String, Type>,
+}
+
+impl<'m> TypeProbe<'m> {
+    /// Keep BX records materialized since this probe's creation available to
+    /// mixed operands.
+    pub(super) fn include_live_record(
+        &mut self,
+        decls: &Declarations<'m>,
+        application: &RecordApplication<'m>,
+        ty: &Type,
+    ) -> Result<(), String> {
+        if let Type::Named(name) = ty
+            && self.structs.indices.contains_key(name)
+        {
+            return Ok(());
+        }
+        let mut checker = BodyChecker::new(
+            decls,
+            &mut self.resolver,
+            &mut self.structs,
+            BodyKind::Function,
+        );
+        checker.function_registry = Some(&mut self.functions);
+        decls
+            .with_private_inference(|| application.resolve_in(&mut checker))
+            .map(|_| ())
+    }
+
+    /// Share a private native resolver and specialization registry for this
+    /// inference pass.
+    fn get_or_insert<'p>(
+        slot: &'p mut Option<Box<Self>>,
+        functions: Option<&FunctionSpecializations<'m>>,
+        resolver: &ImportResolver,
+        structs: &StructTable<'m>,
+    ) -> Option<&'p mut Self> {
+        let functions = functions?;
+        Some(slot.get_or_insert_with(|| {
+            let mut structs = structs.clone();
+            // Each resolver registers imported layouts in its own order.
+            structs.imported_count = 0;
+            structs.imported_enum_count = 0;
+            Box::new(Self {
+                functions: functions.for_inference_probe(),
+                resolver: resolver.for_inference_probe(),
+                structs,
+                nominals: BTreeMap::new(),
+            })
+        }))
+    }
+}
+
+impl Declarations<'_> {
+    /// Isolate diagnostics and counters while a probe elaborates a helper or
+    /// record.
+    fn with_private_inference<T>(&self, check: impl FnOnce() -> T) -> T {
+        let warnings = self.warnings.take();
+        let constexpr_callee = self.constexpr_instantiated_callee.get();
+        let test_discards = self.has_test_discards.get();
+        let alias_work = self.alias_copy_work.get();
+        let result = check();
+        self.warnings.replace(warnings);
+        self.constexpr_instantiated_callee.set(constexpr_callee);
+        self.has_test_discards.set(test_discards);
+        self.alias_copy_work.set(alias_work);
+        result
+    }
+}
+
+impl<'m> BindingInference<'_, 'm> {
+    pub(super) fn shadows_module(&self, name: &str) -> bool {
+        let head = name.split_once("::").map_or(name, |(head, _)| head);
+        self.names.contains_key(head)
+            || self.aliases.contains_key(head)
+            || self.callbacks.contains_key(head)
+            || self.types.is_some_and(|types| types.declares(head))
+    }
+    /// Record the type used to interpret a lexical integer in this constexpr
+    /// probe. The end-of-body solver can request a retry with later evidence.
+    pub(super) fn probe_type(&mut self, site: *const Expr, term: Term) -> Option<Type> {
+        let root = self.root(term);
+        let ty = self.nodes[root.0]
+            .anchor
+            .map(|i| &self.anchors[i].1)
+            .or_else(|| self.prior_probe_types.get(&site))
+            .cloned();
+        self.probe_inputs
+            .entry(site)
+            .or_insert_with(|| (term, ty.clone()));
+        ty
+    }
+
+    /// Permit calls the ordinary checker can resolve without registering a
+    /// DSLX import or instantiating a BX template. It still performs normal
+    /// declaration-order and builtin resolution during evaluation.
+    fn can_probe_call(&self, name: &str) -> bool {
+        if let Some(builtin) = name.strip_prefix(BUILTIN_PREFIX) {
+            return is_call_builtin(builtin);
+        }
+        if self.shadows_module(name) {
+            return false;
+        }
+        if !self.decls.visible(name, self.function_position) {
+            return is_call_builtin(name);
+        }
+        if self.decls.function_templates.contains_key(name)
+            || self.decls.value_template_callbacks.contains_key(name)
+            || !matches!(self.resolver.lookup(name), Ok(None))
+        {
+            return false;
+        }
+        match self.decls.functions.get(name) {
+            Some(function) => function.local && self.constant_functions.is_some(),
+            None => is_call_builtin(name),
+        }
+    }
+
+    /// Evaluate constexpr operands with the ordinary checker and
+    /// already-checked native functions. Probes do not register callees or
+    /// instantiate types.
+    pub(super) fn with_scalar_checker<'e, T>(
+        &mut self,
+        expressions: impl IntoIterator<Item = &'e Expr>,
+        check: impl FnOnce(&mut BodyChecker<'_, '_>) -> Result<T, String>,
+    ) -> Option<T> {
+        self.scalar_checker(expressions, false, check)
+    }
+
+    /// Keep speculative native type checks independent of the resolver that
+    /// will register the selected program's imports.
+    pub(super) fn private_type_probe(&mut self) -> Option<&mut TypeProbe<'m>> {
+        TypeProbe::get_or_insert(
+            &mut self.type_probe,
+            self.functions.as_deref(),
+            self.resolver,
+            self.structs,
+        )
+    }
+
+    /// Reflect a native export whose name and constexpr arguments have already
+    /// resolved.
+    pub(super) fn probe_imported_type(&mut self, lookup: &ImportedTypeLookup) -> Option<Type> {
+        let probe = self.private_type_probe()?;
+        let result = lookup
+            .resolve_in(&mut probe.resolver, &mut probe.structs)
+            .and_then(|ty| {
+                probe.structs.validate_type(&ty)?;
+                Ok(ty)
+            });
+        if result.is_err() {
+            self.type_probe = None;
+        }
+        result.ok()
+    }
+
+    /// Resolve an inferred nominal leaf in the same private context as its
+    /// consumer.
+    pub(super) fn probe_deferred_application(&mut self, root: usize) -> Option<Type> {
+        let probe = TypeProbe::get_or_insert(
+            &mut self.type_probe,
+            self.functions.as_deref(),
+            self.resolver,
+            self.structs,
+        )?;
+        let mut checker = BodyChecker::new(
+            self.decls,
+            &mut probe.resolver,
+            &mut probe.structs,
+            BodyKind::Function,
+        );
+        checker.function_registry = Some(&mut probe.functions);
+        let result = self.decls.with_private_inference(|| {
+            self.deferred_applications[&root].resolve_in(
+                &mut checker,
+                &mut probe.nominals,
+                crate::check::MAX_ELABORATION_DEPTH,
+            )
+        });
+        if result.is_err() {
+            self.type_probe = None;
+        }
+        result.ok()
+    }
+
+    /// Whether a scalar source node can be checked without reflecting a new
+    /// native type or specializing a helper in the live registries.
+    fn shared_scalar_node(&self, node: SourceNode<'_>) -> bool {
+        match node {
+            SourceNode::Expression(Expr::Name(name)) => {
+                self.names.contains_key(name)
+                    || self.decls.constants.contains_key(name.as_str())
+                    || name.split_once("::").is_some_and(|(head, _)| {
+                        !self.shadows_module(head) && self.structs.enums.contains_key(head)
+                    })
+            }
+            SourceNode::Expression(Expr::Call { name, .. }) => self.can_probe_call(name),
+            SourceNode::Expression(Expr::TypeBuiltin { name, .. }) => name != "to_bits",
+            SourceNode::Annotation(Type::Named(name)) => {
+                self.aliases.contains_key(name)
+                    || self.types.is_some_and(|b| b.declares(name))
+                    || (!self.shadows_module(name)
+                        && (self.decls.type_aliases.contains_key(name.as_str())
+                            || self.structs.declared_records.contains_key(name.as_str())
+                            || self.structs.local_enum(name).is_some()))
+            }
+            SourceNode::Expression(
+                Expr::Bool(_)
+                | Expr::Tuple(_)
+                | Expr::Array(_)
+                | Expr::Field { .. }
+                | Expr::Index { .. }
+                | Expr::If { .. }
+                | Expr::ConstIf { .. }
+                | Expr::Match { .. }
+                | Expr::ConstMatch { .. }
+                | Expr::Scope { .. }
+                | Expr::Literal { .. }
+                | Expr::Cast { .. }
+                | Expr::Unary { .. }
+                | Expr::Binary { .. },
+            )
+            | SourceNode::Annotation(
+                Type::Bool
+                | Type::Bits { .. }
+                | Type::Tuple(_)
+                | Type::Array { .. }
+                | Type::ParametricBits { .. }
+                | Type::ParametricArray { .. },
+            ) => true,
+            _ => false,
+        }
+    }
+
+    fn scalar_checker<'e, T>(
+        &mut self,
+        expressions: impl IntoIterator<Item = &'e Expr>,
+        dimension: bool,
+        check: impl FnOnce(&mut BodyChecker<'_, '_>) -> Result<T, String>,
+    ) -> Option<T> {
+        let mut names = BTreeMap::new();
+        let mut aliases = BTreeMap::new();
+        let mut types = Bindings::new(&[]);
+        let mut remaining = MAX_TYPE_SIZE;
+        let mut nodes = ScopedSourceNodes::default();
+        let mut private = false;
+        for expr in expressions {
+            nodes.push(SourceNode::Expression(expr));
+            // Capture free values, annotations, and lookup heads in the same
+            // lexical scope as the ordinary checker. A new specialization
+            // can only use bindings whose values or types are available.
+            for name in SourceNode::Expression(expr).free_lookup_names() {
+                if let Some(&term) = self.aliases.get(name) {
+                    if !aliases.contains_key(name) {
+                        aliases.insert(
+                            name.to_owned(),
+                            LocalTypeAlias {
+                                ty: self.scalar_probe_type(term, &mut remaining, &mut private)?,
+                                can_construct: false,
+                                constructor: None,
+                            },
+                        );
+                    }
+                } else if let Some(local) = self.names.get(name) {
+                    names.insert(name, local.ty);
+                } else if let Some(caller_types) = self.types.filter(|b| b.declares(name)) {
+                    caller_types.get(name)?;
+                    types.introduce_from(name, caller_types);
+                } else if self.callbacks.contains_key(name) {
+                    // Callback signatures alone cannot execute their targets.
+                    return None;
+                }
+            }
+        }
+        // This classification only selects the checker. The private context
+        // can elaborate any dimension syntax supported by ordinary checking.
+        while let Some(node) = nodes.next() {
+            let lexical = match node {
+                SourceNode::Expression(Expr::Name(name))
+                | SourceNode::Annotation(Type::Named(name)) => nodes.is_local(name),
+                _ => false,
+            };
+            if !lexical && !self.shared_scalar_node(node) {
+                private = true;
+                break;
+            }
+        }
+        // Record every open input before returning. Later constraints for any
+        // of them can make this same selector evaluable on the next pass.
+        let mut integer_types = BTreeMap::new();
+        let mut runtime_types = BTreeMap::new();
+        for (name, term) in &names {
+            match self.names[*name].constant.as_deref() {
+                Some(ScalarConstant::Integer { site, .. }) => {
+                    integer_types.insert(*name, self.probe_type(*site, *term));
+                }
+                None => {
+                    // An array's size can be constexpr even when its elements
+                    // are runtime values. Install just the operand's type.
+                    runtime_types.insert(
+                        (*name).to_owned(),
+                        self.scalar_probe_type(*term, &mut remaining, &mut private)?,
+                    );
+                }
+                Some(ScalarConstant::Known(_)) => { /* Its type and value are already concrete. */ }
+            }
+        }
+        if private && !dimension {
+            return None;
+        }
+        let mut checker = if private {
+            let probe = TypeProbe::get_or_insert(
+                &mut self.type_probe,
+                self.functions.as_deref(),
+                self.resolver,
+                self.structs,
+            )?;
+            let mut checker = BodyChecker::new(
+                self.decls,
+                &mut probe.resolver,
+                &mut probe.structs,
+                BodyKind::Function,
+            );
+            checker.function_registry = Some(&mut probe.functions);
+            checker
+        } else {
+            BodyChecker::new(self.decls, self.resolver, self.structs, BodyKind::Function)
+        };
+        checker.function_position = self.function_position;
+        checker.zero_binding.clone_from(&self.zero_binding);
+        checker.block_position = self.block_position;
+        checker.local_type_aliases = aliases;
+        checker.function_type_bindings = Some(types);
+        checker.values = runtime_types;
+        for name in names.keys().copied() {
+            checker.names.insert(name.to_owned());
+            if checker.values.contains_key(name) {
+                continue;
+            }
+            let value = match self.names[name].constant.as_deref()? {
+                ScalarConstant::Known(value) => value.clone(),
+                ScalarConstant::Integer { text, .. } => {
+                    let ty = integer_types[name].as_ref()?;
+                    let (ty, kind) = checker.bit_literal(None, text, Some(ty)).ok()?;
+                    TypedExpr { ty, kind }
+                }
+            };
+            checker.values.insert(name.to_owned(), value.ty.clone());
+            checker.constexpr_names.insert(name.to_owned());
+            checker.constant_pattern_names.insert(name.to_owned());
+            checker.function_values.insert(name.to_owned(), value);
+        }
+        if private {
+            checker.enable_constant_functions();
+        } else {
+            checker.constant_functions = self.constant_functions.take();
+        }
+        checker.constant_budgets = std::mem::take(&mut self.constant_budgets);
+        let result = if private {
+            self.decls.with_private_inference(|| check(&mut checker))
+        } else {
+            check(&mut checker)
+        };
+        if !private {
+            self.constant_functions = checker.constant_functions;
+        }
+        self.constant_budgets = checker.constant_budgets;
+        if private && result.is_err() {
+            self.type_probe = None;
+        }
+        result.ok()
+    }
+
+    /// Inspect only the active operand of an already decidable compile-time
+    /// conditional. A discarded operand may contain a generic or imported
+    /// callee.
+    fn selected_const_if<'e>(&mut self, mut expr: &'e Expr) -> Option<&'e Expr> {
+        while let Expr::ConstIf {
+            condition,
+            then_value,
+            else_value,
+        } = expr
+        {
+            expr = if self.condition_value(condition)? {
+                then_value
+            } else {
+                else_value
+            };
+        }
+        Some(expr)
+    }
+
+    /// Keep a scalar binding for subsequent compile-time decisions only when
+    /// its value is established independently of later width inference.
+    pub(super) fn scalar_initializer(
+        &mut self,
+        expr: &Expr,
+        annotation: Option<&Type>,
+    ) -> Option<ScalarConstant> {
+        let expr = self.selected_const_if(expr)?;
+        if annotation.is_none() {
+            match expr {
+                Expr::Literal { ty: None, text } => {
+                    return Some(ScalarConstant::Integer {
+                        text: text.clone(),
+                        site: expr,
+                    });
+                }
+                Expr::Name(name) if self.names.contains_key(name) => {
+                    return self.names[name].constant.as_deref().cloned();
+                }
+                _ => { /* Other scalar expressions require constexpr evaluation. */ }
+            }
+        }
+        if annotation.is_some_and(|ty| {
+            !matches!(
+                ty,
+                Type::Bool | Type::Bits { .. } | Type::Tuple(_) | Type::Array { .. }
+            )
+        }) {
+            return None;
+        }
+        // A later use can set an aggregate field's type and thereby change
+        // a guard such as `pair.0 < 0`. Evaluate the initializer using the
+        // exact same literals that the ordinary checker will materialize.
+        let mut types = Refinements::default();
+        let mut ready = true;
+        if !self.probe_literals.is_empty() {
+            let mut pending = vec![SourceNode::Expression(expr)];
+            while let Some(node) = pending.pop() {
+                if let SourceNode::Expression(literal @ Expr::Literal { ty: None, .. }) = node
+                    && let Some(&term) = self.probe_literals.get(&std::ptr::from_ref(literal))
+                {
+                    if let Some(ty) = self.probe_type(literal, term) {
+                        types.literals.insert(literal, ty);
+                    } else {
+                        ready = false;
+                    }
+                }
+                node.push_children(&mut pending);
+            }
+        }
+        if !ready {
+            return None;
+        }
+        let refined;
+        let expr = if types.literals.is_empty() {
+            if annotation.is_none() && minimum_type(expr).ok()?.is_some() {
+                return None;
+            }
+            expr
+        } else {
+            refined = rewrite::refine_expr(expr, &types);
+            &refined
+        };
+        self.with_scalar_checker([expr], |checker| {
+            let value = checker.expr(expr, annotation)?;
+            let constant = checker
+                .checked_constant_for(&value, ConstantUse::Declaration)?
+                .ok_or("scalar binding has a runtime operand")?;
+            Ok(ScalarConstant::Known(TypedExpr {
+                ty: value.ty,
+                kind: TypedExprKind::Literal(constant),
+            }))
+        })
+    }
+
+    pub(super) fn scalar_operand(&mut self, expr: &Expr, ty: &Type) -> Option<IrValue> {
+        self.scalar_checker([expr], true, |checker| {
+            checker.constexpr_operand_value(expr, ty, "type dimension")
+        })
+    }
+
+    /// Collect constraints from the written dimension, including nested lets,
+    /// before trying to fold it with its required scalar type.
+    fn lexical_dimension(&mut self, expr: &Expr, ty: &Type) -> Option<IrValue> {
+        let term = self.expr(expr, None);
+        let expected = self.canonical(ty);
+        self.same(term, expected);
+        self.scalar_operand(expr, ty)
+    }
+
+    /// Evaluate dimensions using the ordinary type finalizer's operand types.
+    pub(super) fn dimension_value(&mut self, expr: &Expr) -> Option<usize> {
+        if matches!(expr, Expr::Literal { .. }) {
+            return self.usize_value(expr);
+        }
+        let value = self.lexical_dimension(expr, &dimension_type())?;
+        ir_bits_to_usize(value.as_bits().ok()?)
+    }
+
+    pub(super) fn signedness_value(&mut self, expr: &Expr) -> Option<bool> {
+        if matches!(expr, Expr::Bool(_) | Expr::Literal { .. }) {
+            return self.bool_value(expr);
+        }
+        self.lexical_dimension(expr, &Type::Bool)?.to_bool().ok()
+    }
+
+    /// Count a structural range at the source width, including signed
+    /// endpoints.
+    pub(super) fn range_length(
+        &mut self,
+        start: &Expr,
+        limit: &Expr,
+        inclusive: bool,
+    ) -> Option<usize> {
+        self.with_scalar_checker([start, limit], |checker| {
+            let range =
+                checker.static_range(start, limit, None, inclusive, "for", ConstantUse::Bx)?;
+            Ok(range.count)
+        })
+    }
+
+    pub(super) fn condition_value(&mut self, condition: &Expr) -> Option<bool> {
+        let condition = self.selected_const_if(condition)?;
+        self.bool_value(condition).or_else(|| {
+            self.with_scalar_checker([condition], |checker| checker.constant_predicate(condition))
+        })
+    }
+
+    /// Use the same literal grouping, pattern order and inclusive-range rules
+    /// as the production selector before visiting the selected result.
+    pub(super) fn selected_arm(
+        &mut self,
+        subject: &Expr,
+        arms: &[MatchArm],
+    ) -> Option<(usize, TypedExpr)> {
+        let patterns = arms.iter().flat_map(|arm| &arm.patterns);
+        let operands = std::iter::once(subject).chain(patterns.flat_map(MatchPattern::literals));
+        self.with_scalar_checker(operands, |checker| {
+            checker
+                .select_const_match(subject, arms)
+                .map(|(index, init)| (index, init.value))
+        })
+    }
+}

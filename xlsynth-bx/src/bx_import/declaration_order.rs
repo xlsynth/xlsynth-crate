@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use super::{BxUse, Names};
+use super::{BxUse, Names, qualified};
 use crate::ast::Module;
+use crate::check::CheckFailure;
 use crate::dslx_import::ImportResolver;
 
 /// Declarations in one source file and its candidate forward references in
@@ -74,16 +75,22 @@ impl DeclarationOrder {
 
     /// Report the first violation in source declaration order, with the file
     /// context for an imported module.
-    pub(crate) fn verify(self, resolver: &ImportResolver) -> Result<(), String> {
-        let context = |error| match &self.library {
-            Some((subject, path)) => format!("BX import '{subject}' ({}): {error}", path.display()),
-            None => error,
-        };
+    pub(crate) fn verify(self, resolver: &ImportResolver) -> Result<(), CheckFailure> {
         for declaration in self.references.into_inner().into_values() {
             for reference in declaration.references {
                 reference
                     .verify(&declaration.owner, resolver)
-                    .map_err(context)?;
+                    .map_err(|e| {
+                        let owner = qualified(
+                            self.library.as_ref().map(|(subject, _)| subject.as_str()),
+                            &declaration.owner,
+                        );
+                        let mut failure = CheckFailure::declaration(&owner, e);
+                        failure.import_context = self.library.as_ref().map(|(subject, path)| {
+                            format!("BX import '{subject}' ({})", path.display())
+                        });
+                        failure
+                    })?;
             }
         }
         Ok(())

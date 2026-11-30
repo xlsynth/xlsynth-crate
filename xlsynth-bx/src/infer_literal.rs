@@ -7,7 +7,9 @@ use std::rc::Rc;
 
 use num_bigint::BigUint;
 
-use crate::ast::{BinaryOp, Expr, Type};
+use crate::ast::{BinaryOp, Expr, MatchArm, MatchPattern, Type};
+use crate::check::TuplePatternLayout;
+use crate::dslx_import::NativeDataArg;
 use crate::parser::radix_digits;
 use crate::typed::bits;
 
@@ -19,6 +21,9 @@ struct Minimum {
     /// Outermost scope in which a contributing value was materialized. A
     /// callback can reuse captured bits' signedness but cannot widen them.
     bound_scope: Option<usize>,
+    /// Range elements and destructured bindings can acquire their final
+    /// width at a reference in the same callback scope.
+    infer_at_use: bool,
     /// A single hex or binary literal can spell a signed bit pattern directly.
     has_prefix: bool,
     /// Aliases of one bound prefixed literal share its minimum annotation.
@@ -42,19 +47,97 @@ pub(crate) enum Member {
 #[derive(Clone, Default)]
 pub(crate) struct BindingWidths {
     members: BTreeMap<Vec<Member>, Minimum>,
-    /// Destructured fields and captured aggregate operands can acquire their
-    /// concrete member types at each use in a block expression.
-    pub(crate) infer_at_use: bool,
 }
 
 impl BindingWidths {
+    /// Mark the inferred leaves of a destructured or captured operand.
+    pub(crate) fn enable_use_site_inference(&mut self) {
+        for minimum in self.members.values_mut() {
+            minimum.infer_at_use = true;
+        }
+    }
+
+    /// Whether a reference selects any leaf with a use-site width.
+    pub(crate) fn infers_at_use(&self, expr: &Expr) -> bool {
+        self.infers_member(expr, |_, minimum| minimum.infer_at_use)
+    }
+
+    /// Whether an imported formal can supply a width or interpret a bound
+    /// array element's prefixed literal at its existing width.
+    pub(crate) fn infers_array_member(&self, expr: &Expr, include_radix: bool) -> bool {
+        self.infers_member(expr, |member, minimum| {
+            member.contains(&Member::ArrayElement)
+                && (minimum.infer_at_use || include_radix && minimum.has_prefix)
+        })
+    }
+
+    fn infers_member(&self, expr: &Expr, matches: impl Fn(&[Member], &Minimum) -> bool) -> bool {
+        let Some((_, path)) = reference_path(expr) else {
+            return false;
+        };
+        self.members
+            .range(path.clone()..)
+            .take_while(|(member, _)| member.starts_with(&path))
+            .any(|(member, minimum)| matches(member, minimum))
+    }
+
+    /// Tuple match literals constrain the same field as a binder in another
+    /// arm. A typed pattern fixes that field; unsized endpoints add minima.
+    pub(crate) fn constrain_match_fields(
+        &mut self,
+        arms: &[MatchArm],
+        ty: &Type,
+    ) -> Result<(), String> {
+        fn visit(
+            widths: &mut BindingWidths,
+            pattern: &MatchPattern,
+            ty: &Type,
+            path: &mut Vec<Member>,
+        ) -> Result<(), String> {
+            if let MatchPattern::Tuple(fields) = pattern {
+                let Type::Tuple(types) = ty else {
+                    return Err(format!("tuple pattern requires a tuple subject, got {ty}"));
+                };
+                let layout = TuplePatternLayout::for_match(fields, types.len())?;
+                for (position, field) in fields
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, field)| !matches!(field, MatchPattern::Rest))
+                {
+                    let index = layout.field_index(position);
+                    path.push(Member::TupleField(index));
+                    visit(widths, field, &types[index], path)?;
+                    path.pop();
+                }
+            } else if let MatchPattern::Literal(_) | MatchPattern::Range { .. } = pattern
+                && let Some(mut minimum) = widths.members.remove(path)
+            {
+                for endpoint in pattern.literals() {
+                    let Expr::Literal { ty: None, text } = endpoint else {
+                        // A named constant, bool or typed literal fixes the
+                        // field.
+                        return Ok(());
+                    };
+                    minimum = minimum.merge(Minimum::from_literal(text)?);
+                }
+                widths.members.insert(path.clone(), minimum);
+            }
+            Ok(())
+        }
+        let mut path = Vec::new();
+        for pattern in arms.iter().flat_map(|arm| &arm.patterns) {
+            visit(self, pattern, ty, &mut path)?;
+        }
+        Ok(())
+    }
+
     /// Distribute the inferred widths of a destructured tuple to its members.
     pub(crate) fn tuple_fields(self, count: usize) -> Vec<Option<Self>> {
         let mut fields = (0..count).map(|_| None).collect::<Vec<_>>();
-        for (path, ty) in self.members {
+        for (path, mut ty) in self.members {
             if let Some((Member::TupleField(i), rest)) = path.split_first() {
                 let field = fields[*i].get_or_insert_with(Self::default);
-                field.infer_at_use = true;
+                ty.infer_at_use = true;
                 field.members.insert(rest.to_vec(), ty);
             }
         }
@@ -73,10 +156,7 @@ impl BindingWidths {
                 Some((rest.to_vec(), ty))
             })
             .collect::<BTreeMap<_, _>>();
-        (!widths.is_empty()).then_some(Self {
-            members: widths,
-            infer_at_use: self.infer_at_use,
-        })
+        (!widths.is_empty()).then_some(Self { members: widths })
     }
 
     /// The inferred scalar type of a range element before use-site constraints.
@@ -85,6 +165,7 @@ impl BindingWidths {
             signed,
             width,
             bound_scope: None,
+            infer_at_use: false,
             has_prefix: false,
             origin: None,
             has_inline_literal: false,
@@ -92,7 +173,6 @@ impl BindingWidths {
         };
         Self {
             members: BTreeMap::from([(Vec::new(), minimum)]),
-            infer_at_use: false,
         }
     }
 
@@ -107,11 +187,36 @@ impl BindingWidths {
 
 pub(crate) type InferredBindings = BTreeMap<String, BindingWidths>;
 
+/// Identify the type member selected by a chain of projections.
+fn reference_path(mut expr: &Expr) -> Option<(&str, Vec<Member>)> {
+    let mut path = Vec::new();
+    loop {
+        match expr {
+            Expr::Field { value, name } => {
+                path.push(Member::TupleField(name.parse().ok()?));
+                expr = value;
+            }
+            Expr::Index { value, .. } => {
+                path.push(Member::ArrayElement);
+                expr = value;
+            }
+            Expr::Name(name) => {
+                path.reverse();
+                return Some((name, path));
+            }
+            _ => return None,
+        }
+    }
+}
+
 /// Minimum annotations visible to a type-inference operation. Block expressions
 /// can retype unrolled locals and destructured inferred values at their use
 /// sites. Type dimensions also consult preceding outer let bindings.
 #[derive(Clone, Copy)]
 pub(crate) enum WidthLookup<'a> {
+    /// Enclosing BX operands have concrete types. Only a nested selected
+    /// match arm may consult the DSLX literal constraints of these bindings.
+    SelectedArmOnly(&'a InferredBindings),
     Bindings {
         widths: &'a InferredBindings,
         locals: Option<&'a BTreeMap<String, crate::typed::TypedExpr>>,
@@ -139,41 +244,51 @@ impl<'a> WidthLookup<'a> {
         }
     }
 
-    fn get(&self, name: &str) -> Option<&'a BindingWidths> {
+    fn member(&self, name: &str, path: &[Member]) -> Option<&'a Minimum> {
         match self {
+            Self::SelectedArmOnly(_) => None,
             Self::Bindings { widths, locals } => {
-                let width = widths.get(name)?;
+                let width = widths.get(name)?.members.get(path)?;
                 if locals.is_some_and(|loops| !loops.contains_key(name)) && !width.infer_at_use {
                     return None;
                 }
                 Some(width)
             }
-            Self::DslxLiterals(widths) => widths.and_then(|w| w.get(name)),
+            Self::DslxLiterals(widths) => widths.and_then(|w| w.get(name))?.members.get(path),
         }
     }
 
     /// Retain the DSLX literal radix for an inferred member when a block
     /// expression determines the common type of several operands.
-    fn dslx_reference(self, mut expr: &Expr) -> Option<Self> {
+    fn dslx_reference(self, expr: &Expr) -> Option<Self> {
+        if matches!(self, Self::SelectedArmOnly(_)) {
+            return None;
+        }
         let Self::Bindings { widths, .. } = self else {
             return Some(self);
         };
-        while let Expr::Field { value, .. } | Expr::Index { value, .. } = expr {
-            expr = value;
-        }
-        let Expr::Name(name) = expr else {
-            return None;
-        };
-        self.get(name)?
+        let (name, path) = reference_path(expr)?;
+        self.member(name, &path)?
             .infer_at_use
             .then_some(Self::DslxLiterals(Some(widths)))
     }
 
     /// A new lexical scope may shadow an outer binding's minimum.
-    fn without_names(self) -> Option<Self> {
+    pub(crate) fn without_names(self) -> Option<Self> {
         match self {
             Self::DslxLiterals(_) => Some(Self::DslxLiterals(None)),
-            Self::Bindings { .. } => None,
+            Self::SelectedArmOnly(_) | Self::Bindings { .. } => None,
+        }
+    }
+
+    /// Restore the literal bindings of a prepared DSLX arm after returning to
+    /// the enclosing BX operand group.
+    fn selected_match_arm(self) -> Self {
+        match self {
+            Self::SelectedArmOnly(widths) | Self::Bindings { widths, .. } => {
+                Self::DslxLiterals(Some(widths))
+            }
+            Self::DslxLiterals(_) => self,
         }
     }
 
@@ -213,21 +328,13 @@ impl Minimum {
 
     /// Count the fewest bits that hold the unsigned or two's-complement value.
     fn from_literal(text: &str) -> Result<Self, String> {
-        let signed = text.starts_with('-');
-        let (digits, radix) = radix_digits(text.strip_prefix('-').unwrap_or(text));
-        let magnitude = BigUint::parse_bytes(digits.as_bytes(), radix)
-            .ok_or_else(|| format!("invalid integer literal '{text}'"))?;
-        let mut width = magnitude.bits();
-        // -2^k fits in k+1 signed bits. Other nonzero negative values need
-        // another bit beyond their magnitude. Both 0 and -0 have width zero.
-        if signed && width != 0 && magnitude.count_ones() != 1 {
-            width += 1;
-        }
+        let literal = LiteralWidth::parse(text)?;
         Ok(Self {
-            width: usize::try_from(width).map_err(|_| "integer literal is too wide")?,
-            signed,
+            width: literal.width,
+            signed: literal.negative,
             bound_scope: None,
-            has_prefix: radix != 10,
+            infer_at_use: false,
+            has_prefix: literal.prefixed,
             origin: None,
             has_inline_literal: true,
             needs_accumulator_type: None,
@@ -236,6 +343,7 @@ impl Minimum {
 
     /// Unify two minimum annotations as DSLX does for same-type operands.
     fn merge(mut self, other: Self) -> Self {
+        let infer_at_use = self.infer_at_use || other.infer_at_use;
         // Map scopes are numbered on entry, so an outer capture has a lower
         // number than every local constraint with which it can be combined.
         let bound_scope = match (self.bound_scope, other.bound_scope) {
@@ -248,6 +356,7 @@ impl Minimum {
             // The same unsized type constraint can reach both operands
             // through aliases. Applying it twice still denotes one literal.
             self.bound_scope = bound_scope;
+            self.infer_at_use = infer_at_use;
             return self;
         }
         let signed = self.signed || other.signed;
@@ -259,12 +368,41 @@ impl Minimum {
             width: width + usize::from(signed && (needs_sign_bit(&self) || needs_sign_bit(&other))),
             signed,
             bound_scope,
+            infer_at_use,
             // A group of distinct minimum annotations loses its radix prefix.
             has_prefix: false,
             origin: None,
             has_inline_literal: self.has_inline_literal || other.has_inline_literal,
             needs_accumulator_type: self.needs_accumulator_type.or(other.needs_accumulator_type),
         }
+    }
+}
+
+/// Minimum width of a written integer, preserving signed and bit-pattern
+/// spellings.
+pub(crate) struct LiteralWidth {
+    pub(crate) width: usize,
+    pub(crate) negative: bool,
+    pub(crate) prefixed: bool,
+}
+
+impl LiteralWidth {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        let negative = text.starts_with('-');
+        let (digits, radix) = radix_digits(text.strip_prefix('-').unwrap_or(text));
+        let magnitude = BigUint::parse_bytes(digits.as_bytes(), radix)
+            .ok_or_else(|| format!("invalid integer literal '{text}'"))?;
+        let mut width = magnitude.bits();
+        // -2^k fits in k+1 signed bits. Other nonzero negative values need
+        // another bit beyond their magnitude. Both 0 and -0 have width zero.
+        if negative && width != 0 && magnitude.count_ones() != 1 {
+            width += 1;
+        }
+        Ok(Self {
+            width: usize::try_from(width).map_err(|_| "integer literal is too wide")?,
+            negative,
+            prefixed: radix != 10,
+        })
     }
 }
 
@@ -283,6 +421,60 @@ pub(crate) fn has_common_bit_type(op: BinaryOp) -> bool {
     )
 }
 
+/// Whether a compile-time branch contributes to an operand's result type.
+/// Calls, casts, indices and branch selectors determine their own operands.
+pub(crate) fn has_compile_time_branch_result(expr: &Expr) -> bool {
+    has_contextual_result(expr, &|value| {
+        matches!(value, Expr::ConstIf { .. } | Expr::ConstMatch { .. }).then_some(true)
+    })
+}
+
+/// Visit the result edges of a value that share constraints with its caller.
+pub(crate) fn has_contextual_result<'e>(
+    expr: &'e Expr,
+    matches: &impl Fn(&'e Expr) -> Option<bool>,
+) -> bool {
+    if let Some(result) = matches(expr) {
+        return result;
+    }
+    if let Some(seed) = expr.unannotated_loop_seed() {
+        return has_contextual_result(seed, matches);
+    }
+    match expr {
+        Expr::Scope { result, .. }
+        | Expr::SelectedMatchArm(result)
+        | Expr::Unary { value: result, .. }
+        | Expr::Binary {
+            op: BinaryOp::Shl | BinaryOp::Shr,
+            left: result,
+            ..
+        } => has_contextual_result(result, matches),
+        Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
+            has_contextual_result(left, matches) || has_contextual_result(right, matches)
+        }
+        Expr::Array(items)
+        | Expr::Tuple(items)
+        | Expr::ArrayLiteral {
+            annotation: None,
+            members: items,
+            ..
+        } => items
+            .iter()
+            .any(|item| has_contextual_result(item, matches)),
+        Expr::If {
+            then_value,
+            else_value,
+            ..
+        } => {
+            has_contextual_result(then_value, matches) || has_contextual_result(else_value, matches)
+        }
+        Expr::Match { arms, .. } => arms
+            .iter()
+            .any(|arm| has_contextual_result(&arm.value, matches)),
+        _ => false,
+    }
+}
+
 /// Accumulate literal constraints in source order. A concrete type encountered
 /// along a same-type edge takes precedence over minimum-width inference.
 fn collect_minimum(
@@ -293,12 +485,15 @@ fn collect_minimum(
     collect_minimum_with_calls(expr, bindings, minimum, MinimumContext::Concrete)
 }
 
+/// Whether a call needs its caller to supply the expected result type.
+type NeedsResultType<'a> = dyn Fn(&str, &[Expr]) -> Result<bool, String> + 'a;
+
 /// Which expressions supply a concrete result during minimum-width inference.
 #[derive(Clone, Copy)]
 enum MinimumContext<'a> {
     Concrete,
     /// A sibling can supply a type to a call that needs a result constraint.
-    Siblings(&'a dyn Fn(&str, usize) -> Result<bool, String>),
+    Siblings(&'a NeedsResultType<'a>),
     /// Module declarations need a concrete result even when an operator
     /// constrains both implicit operands to one bit.
     ConstantInitializer,
@@ -308,14 +503,19 @@ enum MinimumContext<'a> {
     },
 }
 
-/// An implicit scalar seed contributes literal constraints to its enclosing
-/// expression, but cannot by itself establish the accumulator's type.
+/// Merge a scalar seed's minimum into the surrounding expression. A source
+/// literal needs an accumulator type, while a conditional seed can supply
+/// its own minimum after branch selection.
 fn collect_fold_seed(
     seed: &Expr,
     fold_name: &'static str,
     minimum: &mut Option<Minimum>,
     calls: MinimumContext<'_>,
 ) -> Result<bool, String> {
+    let (seed, needs_context) = match seed {
+        Expr::SelectedOperand(selected) => (selected.as_ref(), false),
+        seed => (seed, true),
+    };
     let mut seed_minimum = None;
     if !collect_minimum_with_calls(seed, None, &mut seed_minimum, calls)? {
         return Ok(false);
@@ -326,7 +526,9 @@ fn collect_fold_seed(
             MinimumContext::Deferred { .. } | MinimumContext::Siblings(_)
         ));
     };
-    seed.needs_accumulator_type = Some(fold_name);
+    if needs_context {
+        seed.needs_accumulator_type = Some(fold_name);
+    }
     *minimum = Some(match minimum.take() {
         Some(prior) => prior.merge(seed),
         None => seed,
@@ -341,6 +543,14 @@ fn collect_minimum_with_calls(
     calls: MinimumContext<'_>,
 ) -> Result<bool, String> {
     let next = match expr {
+        Expr::SelectedMatchArm(value) => {
+            return collect_minimum_with_calls(
+                value,
+                bindings.map(WidthLookup::selected_match_arm),
+                minimum,
+                calls,
+            );
+        }
         Expr::Literal { ty: None, text } => Minimum::from_literal(text)?,
         Expr::Call { name, .. }
         | Expr::MapBeforeUse { name, .. }
@@ -348,11 +558,11 @@ fn collect_minimum_with_calls(
             return match calls {
                 MinimumContext::Deferred { .. } => Ok(true),
                 MinimumContext::Siblings(needs_result) => {
-                    let count = match expr {
-                        Expr::ParametricCall { parametrics, .. } => parametrics.len(),
-                        _ => 0,
+                    let actuals = match expr {
+                        Expr::ParametricCall { parametrics, .. } => parametrics.as_slice(),
+                        _ => &[],
                     };
-                    needs_result(name, count)
+                    needs_result(name, actuals)
                 }
                 _ => Ok(false),
             };
@@ -374,19 +584,23 @@ fn collect_minimum_with_calls(
             return collect_fold_seed(&fold.seed, "for", minimum, calls);
         }
         Expr::Name(_) | Expr::Field { .. } | Expr::Index { .. } => {
-            let Some(bindings) = bindings else {
-                return Ok(false);
-            };
-            if let Some(dslx) = bindings.dslx_reference(expr) {
+            if let Some(dslx) = bindings.and_then(|lookup| lookup.dslx_reference(expr)) {
                 return collect_projected(expr, &[], Some(dslx), minimum);
             }
             let mut projected = None;
-            if !collect_projected(expr, &[], Some(bindings), &mut projected)? {
+            if !collect_projected(expr, &[], bindings, &mut projected)? {
                 return Ok(false);
             }
             let Some(mut projected) = projected else {
                 return Ok(false);
             };
+            // Inline ranges carry their own width evidence even in a block
+            // without inferred bindings. Other block projections stay concrete.
+            if matches!(bindings, None | Some(WidthLookup::SelectedArmOnly(_)))
+                && !projected.infer_at_use
+            {
+                return Ok(false);
+            }
             // Projections and names retain the width of their stored value.
             projected.has_prefix = false;
             projected.has_inline_literal = false;
@@ -448,14 +662,110 @@ pub(crate) fn minimum_type(expr: &Expr) -> Result<Option<Type>, String> {
         .transpose()
 }
 
+/// Retain the independent type witness lost when selecting a compile-time
+/// branch on a loop seed's or function argument's common-type edges.
+pub(crate) fn prepared_inference_operand(source: &Expr, rewritten: Expr) -> Result<Expr, String> {
+    if expression_minimum(&rewritten, None)?.is_some() && supplies_selected_minimum(source)? {
+        Ok(Expr::SelectedOperand(Box::new(rewritten)))
+    } else {
+        Ok(rewritten)
+    }
+}
+
+/// Called after preparation identified an implicit scalar. A source operand
+/// with no implicit minimum had an independent type before branch selection.
+pub(crate) fn supplies_selected_minimum(source: &Expr) -> Result<bool, String> {
+    Ok(expression_minimum(source, None)?.is_none())
+}
+
 /// Supply the literal constraints of a BX data operand to a native DSLX
 /// type probe. Its runtime value is elaborated separately at the selected
 /// width. Signedness and decimal versus bit-pattern spelling affect inference.
-pub(crate) fn import_literal_witness(expr: &Expr) -> Result<Option<String>, String> {
-    let Some(minimum) = expression_minimum(expr, None)? else {
-        return Ok(None);
-    };
-    literal_witness(minimum).map(Some)
+pub(crate) fn import_literal_witness(
+    expr: &Expr,
+    lookup: Option<WidthLookup<'_>>,
+    contextual: bool,
+    origins: &mut ImportLiteralOrigins,
+) -> Result<Option<NativeDataArg>, String> {
+    let inline = Some(WidthLookup::DslxLiterals(None));
+    let mut minimum = expression_minimum(expr, lookup.or(inline))?;
+    if let Some(m) = &minimum
+        && let Some(origin) = &m.origin
+    {
+        // Expressions such as `h ^ h` retain the same bit-pattern
+        // constraint as another occurrence of `h` in the call.
+        let literal = literal_witness(m.signed, m.width, m.has_prefix)?;
+        return Ok(Some(origins.bound(literal, Some(origin))));
+    }
+    // A projection from an inline aggregate can have a minimum without a
+    // lexical binding, such as the indexed element of a range.
+    if !contextual && lookup.is_some() {
+        minimum = expression_minimum(expr, inline)?;
+    }
+    minimum
+        .map(|m| literal_witness(m.signed, m.width, m.has_prefix).map(NativeDataArg::Inferred))
+        .transpose()
+}
+
+/// Number shared prefixed-literal constraints by first use in a native call.
+/// Retaining each origin keeps its address valid throughout probe construction.
+#[derive(Default)]
+pub(crate) struct ImportLiteralOrigins(BTreeMap<*const (), (Rc<()>, usize)>);
+
+impl ImportLiteralOrigins {
+    fn bound(&mut self, literal: String, origin: Option<&Rc<()>>) -> NativeDataArg {
+        let Some(origin) = origin else {
+            return NativeDataArg::BoundLiteral(literal);
+        };
+        let next = self.0.len();
+        let (_, id) = self
+            .0
+            .entry(Rc::as_ptr(origin))
+            .or_insert_with(|| (Rc::clone(origin), next));
+        NativeDataArg::SharedLiteral { id: *id, literal }
+    }
+}
+
+/// Preserve the checked array length and its unified element constraint in
+/// the native type probe. The probe only needs one representative element.
+pub(crate) fn import_array_witness(
+    expr: &Expr,
+    lookup: Option<WidthLookup<'_>>,
+    scope: usize,
+    size: usize,
+    scoped_element: Option<&Type>,
+    origins: &mut ImportLiteralOrigins,
+) -> Result<Option<NativeDataArg>, String> {
+    let mut minimum = None;
+    let (signed, width, has_prefix, origin) =
+        if collect_projected(expr, &[Member::ArrayElement], lookup, &mut minimum)?
+            && let Some(minimum) = minimum
+        {
+            // Captures keep their hardware width, but their radix can still
+            // supply signedness at that width during final argument checking.
+            if !minimum.can_widen_in(scope) && !minimum.has_prefix {
+                return Ok(None);
+            }
+            (
+                minimum.signed,
+                minimum.width,
+                minimum.has_prefix,
+                minimum.origin,
+            )
+        } else {
+            // A scoped endpoint's trailing name is no longer visible here. The
+            // bound checker retained its minimum while the lexical alias
+            // existed.
+            let Some((signed, width)) = scoped_element.and_then(bits) else {
+                return Ok(None);
+            };
+            (signed, width, false, None)
+        };
+    let literal = literal_witness(signed, width, has_prefix)?;
+    Ok(Some(NativeDataArg::Repeated {
+        element: Box::new(origins.bound(literal, origin.as_ref())),
+        size,
+    }))
 }
 
 /// A named literal supplies independent evidence if no parametric fixed its
@@ -465,30 +775,31 @@ pub(crate) fn import_bound_literal_witness(
     ty: &Type,
     lookup: WidthLookup<'_>,
     scope: usize,
-) -> Result<Option<String>, String> {
-    if !lookup.can_widen_reference(expr, scope)? {
-        return Ok(None);
-    }
+    origins: &mut ImportLiteralOrigins,
+) -> Result<Option<NativeDataArg>, String> {
     let Some(minimum) = expression_minimum(expr, Some(lookup))? else {
         return Ok(None);
     };
-    if bits(ty) != Some((minimum.signed, minimum.width)) {
+    if bits(ty) != Some((minimum.signed, minimum.width))
+        || (!minimum.can_widen_in(scope) && !minimum.has_prefix)
+    {
         return Ok(None);
     }
-    literal_witness(minimum).map(Some)
+    let literal = literal_witness(minimum.signed, minimum.width, minimum.has_prefix)?;
+    Ok(Some(origins.bound(literal, minimum.origin.as_ref())))
 }
 
-fn literal_witness(minimum: Minimum) -> Result<String, String> {
-    if minimum.width > crate::check::MAX_TYPE_SIZE {
+fn literal_witness(signed: bool, width: usize, has_prefix: bool) -> Result<String, String> {
+    if width > crate::check::MAX_TYPE_SIZE {
         return Err("integer literal exceeds maximum concrete type size".into());
     }
-    let magnitude = if minimum.width == 0 {
+    let magnitude = if width == 0 {
         BigUint::from(0u8)
     } else {
-        BigUint::from(1u8) << (minimum.width - 1)
+        BigUint::from(1u8) << (width - 1)
     };
-    let sign = if minimum.signed { "-" } else { "" };
-    Ok(if minimum.has_prefix {
+    let sign = if signed { "-" } else { "" };
+    Ok(if has_prefix {
         format!("{sign}{magnitude:#x}")
     } else {
         format!("{sign}{magnitude}")
@@ -547,10 +858,7 @@ fn collect_projected_with_calls(
 ) -> Result<bool, String> {
     match (expr, path.split_first()) {
         (Expr::Name(name), _) => {
-            let Some(bound) = bindings
-                .and_then(|widths| widths.get(name))
-                .and_then(|binding| binding.members.get(path))
-            else {
+            let Some(bound) = bindings.and_then(|widths| widths.member(name, path)) else {
                 return Ok(false);
             };
             let dslx = matches!(bindings, Some(WidthLookup::DslxLiterals(_)));
@@ -558,6 +866,7 @@ fn collect_projected_with_calls(
                 signed: bound.signed,
                 width: bound.width,
                 bound_scope: bound.bound_scope,
+                infer_at_use: bound.infer_at_use,
                 has_prefix: bound.has_prefix && dslx,
                 origin: if dslx { bound.origin.clone() } else { None },
                 has_inline_literal: false,
@@ -586,6 +895,14 @@ fn collect_projected_with_calls(
             Some(field) => collect_projected_with_calls(field, rest, bindings, minimum, calls),
             None => Ok(false),
         },
+        (Expr::Range { start, limit, .. }, Some((Member::ArrayElement, rest))) => {
+            let inferred = collect_projected_with_calls(start, rest, bindings, minimum, calls)?
+                && collect_projected_with_calls(limit, rest, bindings, minimum, calls)?;
+            if inferred && let Some(minimum) = minimum {
+                minimum.infer_at_use = true;
+            }
+            Ok(inferred)
+        }
         (_, Some((Member::ArrayElement, rest)))
             if let Some((items, _)) = expr.unannotated_array() =>
         {
@@ -622,6 +939,13 @@ fn collect_projected_with_calls(
             }
             Ok(!arms.is_empty())
         }
+        (Expr::SelectedMatchArm(value), _) => collect_projected_with_calls(
+            value,
+            path,
+            bindings.map(WidthLookup::selected_match_arm),
+            minimum,
+            calls,
+        ),
         (Expr::Scope { result, .. }, _) => collect_projected_with_calls(
             result,
             path,
@@ -665,6 +989,25 @@ fn visit_bit_members(
         }
     }
     Ok(())
+}
+
+/// An inline projection can obtain its final width from a range in its subject.
+pub(crate) fn inline_projection_infers_at_use(
+    expr: &Expr,
+    ty: &Type,
+    bindings: &InferredBindings,
+) -> Result<bool, String> {
+    let lookup = Some(WidthLookup::DslxLiterals(Some(bindings)));
+    let mut inferred = false;
+    visit_bit_members(ty, &mut Vec::new(), &mut |path, _| {
+        if !inferred {
+            let mut minimum = None;
+            inferred = collect_projected(expr, path, lookup, &mut minimum)?
+                && minimum.is_some_and(|m| m.infer_at_use);
+        }
+        Ok(())
+    })?;
+    Ok(inferred)
 }
 
 /// Apply the scalar literal unification rules to corresponding inferred leaves
@@ -938,6 +1281,9 @@ fn check_projected_argument(
     zero_is_call: Option<&dyn Fn() -> Result<bool, String>>,
 ) -> Result<(), String> {
     match (expr, path.split_first()) {
+        (Expr::SelectedOperand(value) | Expr::SelectedMatchArm(value), _) => {
+            return check_projected_argument(value, path, ty, width, bindings, zero_is_call);
+        }
         (Expr::Scope { result, .. }, _) => {
             return check_projected_argument(result, path, ty, width, None, zero_is_call);
         }
@@ -1074,7 +1420,8 @@ pub(crate) fn projected_type_compatible(
                 Ok(inferred
                     && minimum.is_some_and(|m| {
                         if a_width < b_width {
-                            widen_in_scope.is_some_and(|scope| m.can_widen_in(scope))
+                            m.infer_at_use
+                                && widen_in_scope.is_some_and(|scope| m.can_widen_in(scope))
                         } else {
                             !m.signed && m.has_prefix && m.width == a_width
                         }
@@ -1184,57 +1531,18 @@ pub(crate) fn check_argument_array_sizes(arg: &Expr) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this element's type is fully specified without any of its array
-/// siblings. In that case checking the elements in source order suffices.
-pub(crate) fn has_concrete_element_type(
+/// Whether a leaf expression can provide a concrete sibling type on its own.
+pub(crate) fn has_concrete_leaf_type(
     expr: &Expr,
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<bool, String> {
-    if let Some(seed) = expr.unannotated_loop_seed() {
-        return has_concrete_element_type(seed, None, needs_result);
-    }
-    match expr {
-        Expr::If {
-            then_value,
-            else_value,
-            ..
-        } => Ok(has_concrete_element_type(then_value, locals, needs_result)?
-            || has_concrete_element_type(else_value, locals, needs_result)?),
-        Expr::Match { arms, .. } => {
-            for arm in arms {
-                if has_concrete_element_type(&arm.value, locals, needs_result)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        Expr::Tuple(fields) => {
-            for field in fields {
-                if !has_concrete_element_type(field, locals, needs_result)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        Expr::Array(elements) => {
-            for element in elements {
-                if has_concrete_element_type(element, locals, needs_result)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        // An ellipsis without an annotation needs another operand or its
-        // enclosing declaration to supply the full array length.
-        Expr::ArrayLiteral { annotation, .. } => Ok(annotation.is_some()),
-        _ => Ok(!collect_minimum_with_calls(
-            expr,
-            locals,
-            &mut None,
-            MinimumContext::Siblings(needs_result),
-        )?),
-    }
+    Ok(!collect_minimum_with_calls(
+        expr,
+        locals,
+        &mut None,
+        MinimumContext::Siblings(needs_result),
+    )?)
 }
 
 /// A result-inferred expression with no literal width must wait for a typed
@@ -1242,7 +1550,7 @@ pub(crate) fn has_concrete_element_type(
 pub(crate) fn requires_sibling_type(
     expr: &Expr,
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<bool, String> {
     let mut minimum = None;
     Ok(collect_minimum_with_calls(
@@ -1259,7 +1567,7 @@ pub(crate) fn requires_sibling_type(
 pub(crate) fn common_type_hint(
     items: &[&Expr],
     locals: Option<WidthLookup<'_>>,
-    needs_result: &dyn Fn(&str, usize) -> Result<bool, String>,
+    needs_result: &NeedsResultType<'_>,
 ) -> Result<CommonTypeHint, String> {
     let mut minimum = None;
     let mut constructor = None;
@@ -1268,6 +1576,7 @@ pub(crate) fn common_type_hint(
             expr,
             Expr::Tuple(_)
                 | Expr::Array(_)
+                | Expr::UnrollMap(_)
                 | Expr::ArrayLiteral {
                     annotation: None,
                     ..

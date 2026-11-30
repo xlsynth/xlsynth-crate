@@ -18,10 +18,14 @@ use std::rc::Rc;
 use xlsynth::dslx::{self, ImportData, MatchableModuleMember};
 
 use crate::ast::{Param, StructDef, Type, UsePath};
-use crate::check::MAX_ELABORATION_DEPTH;
+use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::dslx_import::TypeWitness;
+use crate::parser::outline::ToBitsDerive;
 use crate::parser::parse_value_type;
-use crate::typed::CheckedEnum;
+use crate::typed::{BoundParametricValue, CheckedEnum};
+pub(crate) use binding_types::{
+    FunctionAnnotation, FunctionAnnotationCache, FunctionAnnotationPlan,
+};
 pub(crate) use effect_source::{EffectFunctionSource, EffectSources, is_token_builtin};
 pub(crate) use outline_graph::DslxSourceLoader;
 use outline_graph::{DeclId, ImportFeatures, NativeSourceFiles, OutlineGraph, ResolvedShape};
@@ -33,13 +37,13 @@ struct StructBinding {
     public_name: Option<String>,
     /// Ordered value bindings distinguish instances even when all fields
     /// coincide.
-    layouts: BTreeMap<Rc<[u32]>, usize>,
+    layouts: HashMap<Rc<[BoundParametricValue]>, usize>,
 }
 
 /// The template and concrete bindings of a reflected DSLX layout.
 struct ImportedStructInstance {
     template: DeclId,
-    values: Rc<[u32]>,
+    values: Rc<[BoundParametricValue]>,
 }
 
 /// A projection from a public DSLX aggregate to a type containing private
@@ -54,9 +58,11 @@ struct AggregateProjection {
 pub(crate) struct ImportedStructs {
     graph: Rc<OutlineGraph>,
     /// Native source locations for this import graph's frozen modules.
-    pub(crate) files: Option<NativeSourceFiles>,
+    pub(crate) files: Option<Rc<NativeSourceFiles>>,
     bindings: HashMap<dslx::StructDef, StructBinding>,
     declarations: BTreeMap<DeclId, dslx::StructDef>,
+    struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
+    struct_default_values: BTreeMap<(DeclId, usize), specialization::StructDefaultValues>,
     explicit_types: BTreeMap<String, dslx::Type>,
     /// Concrete non-record exports already reflected from the native snapshot.
     reflected_aliases: BTreeMap<String, Type>,
@@ -71,6 +77,9 @@ pub(crate) struct ImportedStructs {
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
     named_layouts: BTreeMap<String, usize>,
+    /// Concrete receivers whose trait lists require native validation on first
+    /// use.
+    pending_to_bits: BTreeMap<String, TypeWitness>,
     parametric_instances: BTreeMap<usize, ImportedStructInstance>,
     /// Reflected layouts that contain a concrete parametric struct, including
     /// through fields of another struct.
@@ -93,19 +102,24 @@ impl ImportedStructs {
         stdlib: &Path,
         paths: &[&Path],
     ) -> Result<(Self, Option<ImportData>), String> {
-        Self::from_sources(uses, DslxSourceLoader::new(stdlib, paths))
+        Self::from_sources(uses, DslxSourceLoader::new(stdlib, paths), |_, error| error)
     }
 
-    pub(crate) fn from_sources(
+    /// Attribute outline and native typecheck failures to the requesting BX
+    /// use.
+    pub(crate) fn from_sources<E: From<String>>(
         uses: &[UsePath],
         loader: DslxSourceLoader<'_>,
-    ) -> Result<(Self, Option<ImportData>), String> {
-        let graph = loader.finish(uses)?;
+        use_failure: impl Fn(usize, String) -> E,
+    ) -> Result<(Self, Option<ImportData>), E> {
+        let graph = loader
+            .finish(uses)
+            .map_err(|(index, error)| use_failure(index, error))?;
         let files = (!uses.is_empty())
             .then(|| graph.native_source_files())
             .transpose()?;
         let mut data = files.as_ref().map(NativeSourceFiles::import_data);
-        let registry = Self::for_snapshot(Rc::new(graph), files);
+        let registry = Self::for_snapshot(Rc::new(graph), files.map(Rc::new));
         if let Some(data) = data.as_mut() {
             for (index, path) in uses.iter().enumerate() {
                 let subject = path.components.join(".");
@@ -118,9 +132,12 @@ impl ImportedStructs {
                 registry
                     .check_probe(&source, &format!("0bx_use_{index}"), data)
                     .map_err(|e| {
-                        format!(
-                            "checking use '{use_path}': {}",
-                            registry.remap_diagnostic(e)
+                        use_failure(
+                            index,
+                            format!(
+                                "checking use '{use_path}': {}",
+                                registry.remap_diagnostic(e)
+                            ),
                         )
                     })?;
             }
@@ -130,12 +147,14 @@ impl ImportedStructs {
 
     /// Pair the frozen declaration graph with the native handles of one
     /// snapshot.
-    fn for_snapshot(graph: Rc<OutlineGraph>, files: Option<NativeSourceFiles>) -> Self {
+    fn for_snapshot(graph: Rc<OutlineGraph>, files: Option<Rc<NativeSourceFiles>>) -> Self {
         Self {
             graph,
             files,
             bindings: HashMap::new(),
             declarations: BTreeMap::new(),
+            struct_formal_types: BTreeMap::new(),
+            struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
             reflected_aliases: BTreeMap::new(),
             aggregate_spellings: HashMap::new(),
@@ -143,6 +162,7 @@ impl ImportedStructs {
             aggregate_projections: HashMap::new(),
             aggregate_candidates: HashMap::new(),
             named_layouts: BTreeMap::new(),
+            pending_to_bits: BTreeMap::new(),
             parametric_instances: BTreeMap::new(),
             instance_layouts: BTreeSet::new(),
             exports_bound: false,
@@ -153,6 +173,44 @@ impl ImportedStructs {
             constants: Default::default(),
             probe_index: 0,
         }
+    }
+
+    /// A fully written annotation may omit a trailing sequence of declared
+    /// defaults.
+    pub(crate) fn has_struct_argument_defaults(
+        &self,
+        subject: &str,
+        member: &str,
+        supplied: usize,
+    ) -> bool {
+        self.graph
+            .struct_template(subject, member)
+            .and_then(|template| template.formals.get(supplied..))
+            .is_some_and(|rest| rest.iter().all(|formal| formal.default_expr.is_some()))
+    }
+
+    /// Check formal argument annotations against the frozen graph without
+    /// touching live import state.
+    pub(crate) fn isolated_formal_types(&self) -> Self {
+        Self::for_snapshot(Rc::clone(&self.graph), None)
+    }
+
+    /// Start an independent native context over the existing frozen files.
+    pub(crate) fn isolated_native_types(&self) -> Self {
+        Self::for_snapshot(Rc::clone(&self.graph), self.files.clone())
+    }
+
+    /// Reuse a record specialization that ordinary checking has already
+    /// reflected.
+    pub(crate) fn cached_application(
+        &self,
+        subject: &str,
+        member: &str,
+        values: &[BoundParametricValue],
+    ) -> Option<Type> {
+        let spelling = instance_spelling(member, values).ok()?;
+        let index = self.named_layouts.get(&format!("{subject}::{spelling}"))?;
+        Some(Type::Named(self.definitions[*index].name.clone()))
     }
 
     /// Pair public, concrete structs and enums, including aliases, with their
@@ -304,6 +362,14 @@ impl ImportedStructs {
         }
     }
 
+    /// Allocate a unique index for a probe module in this native import
+    /// context.
+    pub(crate) fn next_probe_index(&mut self) -> usize {
+        let index = self.probe_index;
+        self.probe_index += 1;
+        index
+    }
+
     /// Check a generated signature or call using only snapshot-qualified
     /// imports.
     pub(crate) fn check_probe(
@@ -343,6 +409,12 @@ impl ImportedStructs {
 
     pub(crate) fn has_public_function(&self, subject: &str, member: &str) -> bool {
         self.graph.has_public_function(subject, member)
+    }
+
+    pub(crate) fn function_has_parametrics(&self, subject: &str, member: &str) -> bool {
+        self.graph
+            .module_reference(subject, &[])
+            .is_some_and(|module| module.outline.function_parametrics.contains_key(member))
     }
 
     pub(crate) fn has_public_type(&self, subject: &str, member: &str) -> bool {
@@ -401,6 +473,24 @@ impl ImportedStructs {
             .is_some_and(dslx::Type::is_struct)
     }
 
+    /// Field names from the imported declaration, including through aliases,
+    /// without instantiating a parametric layout.
+    pub(crate) fn struct_field_names(
+        &self,
+        subject: &str,
+        member: &str,
+    ) -> Option<impl Iterator<Item = &str>> {
+        let ResolvedShape::Struct(id) = self.graph.named(subject, member)? else {
+            return None;
+        };
+        Some(
+            self.graph
+                .fields(&id)?
+                .iter()
+                .map(|(name, _)| name.as_str()),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn type_witnesses(&self) -> usize {
         self.type_witnesses
@@ -408,6 +498,35 @@ impl ImportedStructs {
 
     pub(crate) fn definitions(&self) -> &[StructDef] {
         &self.definitions
+    }
+
+    /// Whether a concrete layout still needs its native trait resolution
+    /// checked.
+    pub(crate) fn needs_to_bits_probe(&self, name: &str) -> bool {
+        self.pending_to_bits.contains_key(name)
+    }
+
+    /// Typecheck the exact receiver and unsigned result width. A local ToBits
+    /// trait can give the generated conversion a specialization-dependent
+    /// signature.
+    pub(crate) fn check_to_bits_derive(
+        &mut self,
+        name: &str,
+        width: usize,
+        data: &mut ImportData,
+    ) -> Result<(), String> {
+        let witness = &self.pending_to_bits[name];
+        let source = format!(
+            r#"#![feature(generics)]
+{}
+fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
+            witness.imports, witness.params, witness.expr,
+        );
+        let probe = format!("0bx_to_bits_{}", self.named_layouts[name]);
+        self.check_probe(&source, &probe, data)
+            .map_err(|e| format!("checking ToBits on DSLX struct '{name}': {e}"))?;
+        self.pending_to_bits.remove(name);
+        Ok(())
     }
 
     pub(crate) fn definition(&self, name: &str) -> Option<&StructDef> {
@@ -509,17 +628,15 @@ impl ImportedStructs {
     /// Names of public layouts are valid directly in a generated parameter.
     pub(crate) fn public_spelling<'a>(&'a self, name: &'a str) -> Result<&'a str, String> {
         if let Some((subject, member)) = name.split_once("::") {
-            if let Some(index) = subject
-                .strip_prefix("0bx_private_")
-                .and_then(|s| s.parse::<usize>().ok())
-            {
+            if subject.starts_with("0bx_private_") {
                 // An explicitly requested generated/opaque type can expose a
                 // previously unnamed layout without changing its BX identity.
-                if let Some(path) = self
-                    .bindings
-                    .values()
-                    .find(|binding| binding.layouts.get(&[][..]) == Some(&index))
-                    .and_then(|binding| binding.public_name.as_deref())
+                if let Some(index) = self.named_layouts.get(name)
+                    && let Some(path) = self
+                        .bindings
+                        .values()
+                        .find(|binding| binding.layouts.get(&[][..]) == Some(index))
+                        .and_then(|binding| binding.public_name.as_deref())
                 {
                     return Ok(path);
                 }
@@ -542,12 +659,39 @@ impl ImportedStructs {
         ))
     }
 
+    /// Public declaration spelling for a reflected struct or enum, including
+    /// every concrete parametric binding selected by DSLX.
+    pub(crate) fn nominal_spelling<'a>(
+        &'a self,
+        ty: &'a Type,
+    ) -> Result<(&'a str, &'a str), String> {
+        let name = match ty {
+            Type::Named(name) => self.public_spelling(name)?,
+            Type::Enum { name, .. }
+                if self
+                    .enum_definitions()
+                    .iter()
+                    .any(|def| def.name == *name && def.public) =>
+            {
+                name
+            }
+            _ => {
+                return Err(format!(
+                    "unsupported nominal type '{ty}' in imported function signature"
+                ));
+            }
+        };
+        name.split_once("::")
+            .ok_or_else(|| format!("missing DSLX module for nominal type '{name}'"))
+    }
+
     pub(crate) fn resolve_exported_type(
         &mut self,
         subject: &str,
-        member: &str,
+        spelling: &str,
         data: &mut ImportData,
     ) -> Result<Type, String> {
+        let member = spelling.split_once('<').map_or(spelling, |(base, _)| base);
         if member.starts_with("BXConstexprType")
             && self
                 .graph
@@ -564,7 +708,7 @@ impl ImportedStructs {
                 "BX supports numeric enums and '{subject}::{member}' is a DSLX sum enum"
             ));
         }
-        self.reflect_spelling(subject, member, member, data)
+        self.reflect_spelling(subject, member, spelling, data)
     }
 
     #[cfg(test)]
@@ -577,27 +721,27 @@ impl ImportedStructs {
         self.resolve_spelling(subject, member, member, data)
     }
 
-    /// Supply typed literals so DSLX checks supplied bindings against u32 and
+    /// Supply typed literals so DSLX checks supplied bindings and
     /// evaluates defaults in the template's declaration context.
     pub(crate) fn resolve_applied(
         &mut self,
         subject: &str,
         member: &str,
-        args: &[u32],
+        args: &[BoundParametricValue],
         data: &mut ImportData,
     ) -> Result<String, String> {
-        let spelling = instance_spelling(member, args);
+        let spelling = instance_spelling(member, args)?;
         self.resolve_spelling(subject, member, &spelling, data)
             .map_err(|e| format!("{subject}::{spelling}: {}", self.remap_diagnostic(e)))
     }
 
-    /// Get the captured bindings when a layout belongs to the named template.
+    /// Get the concrete bindings when a layout belongs to the named template.
     pub(crate) fn struct_parametric_values(
         &self,
         canonical: &str,
         subject: &str,
         member: &str,
-    ) -> Option<&[u32]> {
+    ) -> Option<&[BoundParametricValue]> {
         let index = self.named_layouts.get(canonical)?;
         let instance = self.parametric_instances.get(index)?;
         (instance.template.subject == subject && instance.template.name == member)
@@ -671,7 +815,7 @@ impl ImportedStructs {
             ty
         };
         let written = self.graph.named(subject, member);
-        let reflected = self.reflect_at(&ty, data, &witness, written.as_ref(), false, 0)?;
+        let reflected = self.reflect_at(&ty, data, Some(&witness), written.as_ref(), false, 0)?;
         if let Type::Named(canonical) = &reflected {
             let index = self.named_layouts[canonical];
             self.named_layouts.insert(path, index);
@@ -702,7 +846,7 @@ impl ImportedStructs {
         witness: &TypeWitness,
     ) -> Result<Type, String> {
         let written = self.graph.return_type(subject, function);
-        self.reflect_at(ty, data, witness, written.as_ref(), false, 0)
+        self.reflect_at(ty, data, Some(witness), written.as_ref(), false, 0)
     }
 
     /// Walk the checked value type together with its written nominal leaves.
@@ -710,7 +854,7 @@ impl ImportedStructs {
         &mut self,
         ty: &dslx::Type,
         data: &mut ImportData,
-        witness: &TypeWitness,
+        witness: Option<&TypeWitness>,
         written: Option<&ResolvedShape>,
         constant: bool,
         depth: usize,
@@ -727,7 +871,7 @@ impl ImportedStructs {
                     Some(ResolvedShape::Enum(id)) => Some(id),
                     _ => None,
                 };
-                (self.reflect_enum(ty, data)?, id)
+                (self.reflect_enum(ty, data, id)?, id)
             } else {
                 let id = match written {
                     Some(ResolvedShape::Struct(id)) => Some(id),
@@ -770,7 +914,7 @@ impl ImportedStructs {
                 self.reflect_at(
                     &ty.get_array_element_type(),
                     data,
-                    &witness.project(index),
+                    witness.map(|w| w.project(index)).as_ref(),
                     element,
                     constant,
                     depth + 1,
@@ -784,19 +928,22 @@ impl ImportedStructs {
         match parse_value_type(&text) {
             Ok(ty) => Ok(ty),
             Err(_) if text.starts_with('(') => {
-                let index = self.probe_index;
-                self.probe_index += 1;
-                let items = witness.tuple_members(ty, index, data, self)?;
+                let items = ty.tuple_members().ok_or("expected native tuple")?;
+                if items.len() >= MAX_TYPE_SIZE {
+                    return Err(format!(
+                        "DSLX tuple exceeds maximum concrete type size {MAX_TYPE_SIZE}"
+                    ));
+                }
                 let mut members = Vec::with_capacity(items.len());
-                for (index, item) in items.iter().enumerate() {
+                for (index, item) in items.enumerate() {
                     let field = match written {
                         Some(ResolvedShape::Tuple(fields)) => fields.get(index),
                         _ => None,
                     };
                     members.push(self.reflect_at(
-                        item,
+                        &item,
                         data,
-                        &witness.project(&format!(".{index}")),
+                        witness.map(|w| w.project(&format!(".{index}"))).as_ref(),
                         field,
                         constant,
                         depth + 1,
@@ -844,7 +991,7 @@ impl ImportedStructs {
         &mut self,
         ty: &dslx::Type,
         data: &mut ImportData,
-        witness: &TypeWitness,
+        witness: Option<&TypeWitness>,
         written: Option<&DeclId>,
         constant: bool,
         depth: usize,
@@ -862,7 +1009,7 @@ impl ImportedStructs {
                 .cloned().ok_or_else(|| format!(
                     "cannot identify a public DSLX struct template for '{identifier}'; name the concrete struct or a public alias in the DSLX type annotation"
                 ))?;
-            let values = self.capture_struct_bindings(&id, &def, witness, data)?;
+            let values = self.read_struct_bindings(&id, &def, ty)?;
             self.bind_declaration(&def, &id)?;
             (Some(id), values)
         } else {
@@ -879,7 +1026,7 @@ impl ImportedStructs {
             Some(format!(
                 "{}::{}",
                 id.subject,
-                instance_spelling(&id.name, &actuals)
+                instance_spelling(&id.name, &actuals)?
             ))
         } else {
             binding.public_name.clone()
@@ -921,7 +1068,7 @@ impl ImportedStructs {
                 .reflect_at(
                     &ty.get_struct_member_type(index),
                     data,
-                    &witness.project(&format!(".{name}")),
+                    witness.map(|w| w.project(&format!(".{name}"))).as_ref(),
                     Some(&shape),
                     constant,
                     depth + 1,
@@ -931,8 +1078,21 @@ impl ImportedStructs {
         }
         let index = self.definitions.len();
         let public = path.is_some();
-        let name = path.unwrap_or_else(|| format!("0bx_private_{index}::{identifier}"));
-        let actuals: Rc<[u32]> = actuals.into();
+        let owner = def.get_owner_module().get_name();
+        let subject = self
+            .files
+            .as_ref()
+            .and_then(|files| files.original_subject(&owner));
+        // The live checker and an independent inference probe may encounter
+        // private records in different orders. Both need the declaration's
+        // identity when their layouts are available to the same expression.
+        let name = path.unwrap_or_else(|| {
+            format!(
+                "0bx_private_struct_{}::{identifier}",
+                subject.unwrap_or(&owner)
+            )
+        });
+        let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
             self.parametric_instances.insert(
                 index,
@@ -955,10 +1115,20 @@ impl ImportedStructs {
         {
             self.instance_layouts.insert(index);
         }
+        // The pinned struct API omits derive attributes from its display.
+        // Use the defining module's frozen outline for this exact declaration,
+        // including private structs returned through aliases or projections.
+        let derive = subject.and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
+        if derive == Some(ToBitsDerive::CheckNative)
+            && let Some(witness) = witness
+        {
+            self.pending_to_bits.insert(name.clone(), witness.clone());
+        }
         self.definitions.push(StructDef {
             type_params: Vec::new(),
             name: name.clone(),
             public,
+            derives_to_bits: derive.is_some(),
             value_parametrics: Vec::new(),
             fields,
         });
@@ -968,12 +1138,34 @@ impl ImportedStructs {
 
 /// Render value arguments in the type spelling used for native witnesses and
 /// canonical BX struct identities.
-fn instance_spelling(member: &str, values: &[u32]) -> String {
+fn instance_spelling(member: &str, values: &[BoundParametricValue]) -> Result<String, String> {
     let values = values
         .iter()
-        .map(|v| format!("u32:{v}"))
-        .collect::<Vec<_>>();
-    format!("{member}<{}>", values.join(", "))
+        .map(scalar_argument_spelling)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!("{member}<{}>", values.join(", ")))
+}
+
+/// Render a supported DSLX struct parameter as a typed constant expression.
+fn scalar_argument_spelling(bound: &BoundParametricValue) -> Result<String, String> {
+    match &bound.ty {
+        Type::Bool => bound
+            .value
+            .to_bool()
+            .map(|b| b.to_string())
+            .map_err(|e| e.to_string()),
+        Type::Bits {
+            signed: false,
+            width: 32,
+        } => bound
+            .value
+            .to_u32()
+            .map(|n| format!("u32:{n}"))
+            .map_err(|e| e.to_string()),
+        ty => Err(format!(
+            "unsupported DSLX struct value parametric type '{ty}'"
+        )),
+    }
 }
 
 /// The declaration/explicit-type witnesses each contain one function.
@@ -985,6 +1177,45 @@ pub(crate) fn probe_function(checked: &dslx::TypecheckedModule) -> Result<dslx::
             _ => None,
         })
         .ok_or_else(|| "missing DSLX type witness".to_owned())
+}
+
+/// Find the named callee and its concrete type information for an invocation
+/// in a single-function probe module.
+pub(crate) fn probe_callee(
+    checked: &dslx::TypecheckedModule,
+    function: &str,
+) -> Result<(dslx::Function, dslx::TypeInfo), String> {
+    let root = checked.get_type_info();
+    let probe = probe_function(checked)?;
+    let graph = root
+        .build_function_call_graph(&checked.get_module())
+        .map_err(|e| e.to_string())?;
+    let callee = (0..graph.callee_count(&probe))
+        .filter_map(|i| graph.get_callee(&probe, i))
+        .find(|f| f.get_identifier() == function)
+        .ok_or("missing native invocation target")?;
+    let info = if callee.is_parametric() {
+        let sites = root
+            .get_all_invocation_callee_data(&callee)
+            .ok_or("missing native call sites")?;
+        (0..sites.len())
+            .rev()
+            .filter_map(|i| sites.get(i))
+            .find_map(|site| {
+                let caller = root
+                    .get_root_invocation_data(&site.invocation()?)?
+                    .caller()?;
+                (caller == probe)
+                    .then(|| site.derived_type_info())
+                    .flatten()
+            })
+            .ok_or("missing type information for specialized native call")?
+    } else {
+        checked
+            .get_type_info_for_module(&callee.get_body().get_owner_module())
+            .ok_or("missing type information for native function")?
+    };
+    Ok((callee, info))
 }
 
 #[cfg(test)]

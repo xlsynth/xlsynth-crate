@@ -3,22 +3,24 @@
 //! Infer a template's type arguments across all of its data inputs.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
-use crate::ast::{Expr, Param, Type};
-use crate::typed::{BoundParametricValue, TypedExpr, TypedExprKind as K};
+use crate::ast::{
+    CallParametricKind, CallParametricRef, Expr, Param, Type, align_call_parametrics,
+};
+use crate::typed::{TypedExpr, TypedExprKind as K};
 
-use super::generic_blocks::{Bindings, BlockPortTypes};
+use super::generic_blocks::Bindings;
 use super::struct_parametrics::StructWitness;
+use super::value_parametrics::InferredBindings;
 use super::{
-    BlockParametricArguments, BlockTemplate, BodyChecker, BranchSelector, MAX_ELABORATION_DEPTH,
-    MAX_TYPE_SIZE, MatchSelector, has_aggregate_literal,
+    BlockSpecialization, BlockTemplate, BodyChecker, BranchSelector, MAX_ELABORATION_DEPTH,
+    MAX_TYPE_SIZE, MatchSelector, TypeResolver, has_aggregate_literal,
 };
 
-/// Parametric bindings, dimension-resolved ports, and checked inputs of one
-/// block call.
+/// A block's specialized interface and the data arguments checked against it.
 pub(super) struct BlockArguments<'m> {
-    pub(super) parametrics: BlockParametricArguments<'m>,
-    pub(super) concrete_ports: Option<BlockPortTypes>,
+    pub(super) specialization: Rc<BlockSpecialization<'m>>,
     pub(super) inputs: Vec<TypedExpr>,
 }
 
@@ -159,15 +161,131 @@ impl<'e> Input<'e> {
     }
 }
 
+impl BlockTemplate<'_> {
+    /// Match caller arguments to formals and retain the positions for both
+    /// type inference and value/callback specialization.
+    pub(super) fn actual_positions(
+        &self,
+        type_actuals: &[bool],
+    ) -> Result<Vec<Option<usize>>, String> {
+        let mut supplied = 0;
+        let mut positions = Vec::new();
+        for (kind, pos) in align_call_parametrics(
+            self.block
+                .all_parametric_bindings()
+                .map(|formal| formal.kind()),
+            type_actuals,
+        ) {
+            if let Some(i) = pos {
+                if kind != CallParametricKind::Type && type_actuals[i] {
+                    let expected = if kind == CallParametricKind::Callback {
+                        "a named function"
+                    } else {
+                        "a constexpr value"
+                    };
+                    return Err(format!(
+                        "argument {} of block '{}' expects {expected}, got a type",
+                        i + 1,
+                        self.block.name
+                    ));
+                }
+                supplied += 1;
+            }
+            positions.push(pos);
+        }
+        let n = type_actuals.iter().filter(|is_type| !**is_type).count();
+        let maximum = self.value_types.len() + self.callback_params.len();
+        if maximum == 0 && n != 0 {
+            let index = type_actuals
+                .iter()
+                .position(|ty| !ty)
+                .expect("a non-type actual");
+            return Err(format!(
+                "argument {} of block '{}' expects a type",
+                index + 1,
+                self.block.name
+            ));
+        }
+        if supplied != type_actuals.len() && type_actuals.contains(&true) {
+            return Err(format!(
+                "unexpected parametric argument {} for block '{}'",
+                supplied + 1,
+                self.block.name
+            ));
+        }
+        if !(self.required_arguments..=maximum).contains(&n) {
+            let expected = if self.required_arguments == maximum {
+                maximum.to_string()
+            } else {
+                format!("{} to {maximum}", self.required_arguments)
+            };
+            let kind = if self.value_types.is_empty() {
+                "callable"
+            } else {
+                "explicit parametric"
+            };
+            return Err(format!(
+                "block '{}' expects {expected} {kind} arguments, got {n}",
+                self.block.name
+            ));
+        }
+        Ok(positions)
+    }
+}
+
 impl<'m> BodyChecker<'_, 'm> {
+    /// Classify unresolved bare names in the caller namespace. Most type
+    /// arguments are unambiguous in the parser, including tuples and arrays.
+    pub(super) fn is_type_actual(&self, arg: &Expr) -> bool {
+        self.is_type_actual_in(arg, |_, _| None)
+    }
+
+    /// Resolve a positional type argument in the caller's lexical scope.
+    pub(super) fn resolve_type_actual(
+        &mut self,
+        name: &str,
+        arg: &Expr,
+    ) -> Result<(Type, super::TypeShape), String> {
+        match arg {
+            Expr::TypeArgument(ty) => self.source_type_with_shape(ty),
+            Expr::Name(name) => self.source_type_with_shape(&Type::Named(name.clone())),
+            _ => Err(format!("expected a type argument for '{name}'")),
+        }
+    }
+
+    /// Account for syntactic binders when visiting an unselected or unrolled
+    /// body.
+    pub(super) fn is_type_actual_in(
+        &self,
+        arg: &Expr,
+        lexical: impl FnOnce(&str, &str) -> Option<bool>,
+    ) -> bool {
+        self.decls.is_type_actual(
+            arg,
+            self.type_bindings(),
+            self.structs,
+            self.resolver,
+            |name, head| {
+                lexical(name, head).or_else(|| {
+                    if self.local_type_aliases.contains_key(name) {
+                        Some(true)
+                    } else {
+                        self.has_local_name(head).then_some(false)
+                    }
+                })
+            },
+        )
+    }
+
     /// Infer the template's type parameters before checking contextual
     /// literals.
     pub(super) fn generic_inputs(
         &mut self,
         template: &BlockTemplate<'m>,
         args: &[Expr],
-        callbacks: &[String],
-        supplied: Vec<BoundParametricValue>,
+        actuals: &[Expr],
+        positions: &[Option<usize>],
+        expected: Option<&Type>,
     ) -> Result<BlockArguments<'m>, String> {
         let target = &template.block.name;
         let formals = &template.ports.params;
@@ -179,22 +297,27 @@ impl<'m> BodyChecker<'_, 'm> {
             ));
         }
         let previous = self.checking_callback_inputs;
-        self.checking_callback_inputs |= !callbacks.is_empty();
+        self.checking_callback_inputs |= !template.callback_params.is_empty();
         let call = self.with_scope_aliases(|checker| {
             let prepared = formals
                 .iter()
                 .zip(args)
                 .map(|(p, arg)| {
-                    checker
-                        .prepare_value(arg)
+                    let prepared = if checker.dslx_value_context {
+                        checker.prepare_dslx_argument(arg)
+                    } else {
+                        checker.prepare_value(arg)
+                    };
+                    prepared
                         .map_err(|e| format!("input '{}', call to block '{target}': {e}", p.name))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             checker.infer_prepared_inputs(
                 template,
                 prepared.iter().map(|arg| arg.as_ref()),
-                callbacks,
-                supplied,
+                actuals,
+                positions,
+                expected,
             )
         });
         self.checking_callback_inputs = previous;
@@ -207,8 +330,9 @@ impl<'m> BodyChecker<'_, 'm> {
         &mut self,
         template: &BlockTemplate<'m>,
         args: impl Iterator<Item = &'e Expr>,
-        actuals: &[String],
-        supplied: Vec<BoundParametricValue>,
+        actuals: &[Expr],
+        positions: &[Option<usize>],
+        expected: Option<&Type>,
     ) -> Result<BlockArguments<'m>, String> {
         let target = template.block.name.as_str();
         // Source patterns retain the distinction between a type formal and
@@ -223,20 +347,57 @@ impl<'m> BodyChecker<'_, 'm> {
         let input_error =
             |p: &Param, e: String| format!("input '{}', call to block '{target}': {e}", p.name);
         let mut bindings = Bindings::new(type_params);
+        let mut explicit_type = false;
+        let mut non_type_count = 0;
+        for (formal, pos) in template.block.all_parametric_bindings().zip(positions) {
+            if let CallParametricRef::Type(name, decl) = formal {
+                if let Some(index) = *pos {
+                    explicit_type = true;
+                    let (actual, shape) = self.resolve_type_actual(name, &actuals[index])?;
+                    self.specializations
+                        .as_deref_mut()
+                        .expect("block elaboration")
+                        .charge_type_argument(shape)?;
+                    bindings.match_input(&Type::Named(name.into()), &actual, self.structs)?;
+                } else if decl.default.is_some() {
+                    bindings.pending_defaults.insert(name.into());
+                }
+            } else if pos.is_some() {
+                non_type_count += 1;
+            }
+        }
+        let fixed_types = explicit_type || !bindings.pending_defaults.is_empty();
+        let mut inferred = InferredBindings::new(&template.block.value_parametrics, non_type_count);
+        if let Some(result) = expected {
+            bindings.infer_source_type(&template.block.result, result, self.structs, false)?;
+            inferred.infer(&template.block.result, result, self.structs, self.resolver)?;
+            inferred.finish_argument();
+        }
         let mut inputs = Vec::with_capacity(formals.len());
-        self.charge_expansion("block port dimensions", template.port_binding_work)?;
+        self.charge_expansion("block input types", template.input_pattern_work)?;
         for (p, arg) in formals.iter().zip(args) {
             // An argument of type T[N] can supply T before a default computes N
             // from that type. The concrete port below checks the array length.
-            let pattern = if dependent {
-                InputPattern::Function(None)
+            let input = if inferred.needs_witness(&p.ty) {
+                let input = self.infer_parametric_input(
+                    &p.ty,
+                    arg,
+                    &mut bindings,
+                    &mut inferred,
+                    !type_params.is_empty(),
+                );
+                inferred.finish_argument();
+                input
             } else {
-                InputPattern::Block
-            };
-            inputs.push(
+                let pattern =
+                    if dependent || fixed_types || expected.is_some() && !type_params.is_empty() {
+                        InputPattern::Function(None)
+                    } else {
+                        InputPattern::Block
+                    };
                 self.infer_input(&p.ty, arg, &mut bindings, pattern)
-                    .map_err(|e| input_error(p, e))?,
-            );
+            };
+            inputs.push(input.map_err(|e| input_error(p, e))?);
         }
         self.infer_input_groups(
             &mut inputs,
@@ -244,52 +405,72 @@ impl<'m> BodyChecker<'_, 'm> {
             &mut bindings,
             &format!("block '{target}'"),
         )?;
-        let mut callbacks = Vec::with_capacity(actuals.len());
-        for (index, (formal, actual)) in template.callback_params.iter().zip(actuals).enumerate() {
-            let error = |e: String| {
-                format!(
-                    "callable parameter '{}' of block '{target}': {e}",
-                    formal.signature.name
-                )
-            };
-            let callback = self
-                .resolve_block_callback(actual, target, index, formal, &mut bindings)
-                .map_err(error)?;
-            callbacks.push(callback);
-        }
+        let arguments = template.bind_call_formals(
+            self,
+            actuals,
+            positions,
+            bindings,
+            inferred,
+            |caller, types, values| {
+                caller.infer_contextual_defaults(&mut inputs, formals, target, types, values)
+            },
+        )?;
+        let bindings = &arguments.bindings;
         for name in type_params {
             if bindings.get(name).is_none() {
+                let hint = if bindings
+                    .referenced_parameters(formals.iter().map(|port| &port.ty))
+                    .contains(name)
+                {
+                    "give a data argument an explicit type".to_owned()
+                } else if bindings
+                    .referenced_parameters([&template.block.result])
+                    .contains(name)
+                {
+                    "give the block result an explicit type".to_owned()
+                } else {
+                    format!("supply '{name}' explicitly")
+                };
                 return Err(format!(
-                    "cannot infer type parameter '{name}' in call to block '{target}'; give a data argument an explicit type"
+                    "cannot infer type parameter '{name}' in call to block '{target}'; {hint}"
                 ));
             }
         }
-        let values = template.apply_value_defaults(self, supplied, &bindings)?;
-        let concrete_ports = template.specialize_dependent_ports(self, &bindings, &values)?;
+        let path = self.specialization.map_or(&[][..], |s| s.path.as_slice());
+        let specialization = self
+            .specializations
+            .as_mut()
+            .expect("block elaboration")
+            .intern(
+                template,
+                arguments,
+                path,
+                self.decls.module_dimensions(target),
+                &mut TypeResolver {
+                    resolver: self.resolver,
+                    structs: self.structs,
+                    functions: self.function_registry.as_deref_mut(),
+                },
+            )
+            .map_err(|e| format!("call to block '{target}': {e}"))?;
         let inputs = inputs
             .into_iter()
-            .zip(
-                concrete_ports
-                    .as_ref()
-                    .map_or(formals, |ports| &ports.params),
-            )
+            .zip(&specialization.interface.params)
             .map(|(input, p)| {
-                let checked = if concrete_ports.is_some() {
-                    self.finish_input(input, &p.ty)
-                } else {
-                    self.bound_block_type(target, &p.ty, &bindings)
-                        .and_then(|ty| self.finish_input(input, &ty))
-                };
-                checked.map_err(|e| input_error(p, e))
+                // Once the port type is known, unsized let bindings can adopt
+                // its width. During inference their existing types can still
+                // supply a missing block binding.
+                self.with_parametric_context(|checker| {
+                    if let Some(expr) = input.source() {
+                        checker.check_dslx_argument_widths(expr, &p.ty)?;
+                    }
+                    checker.finish_input(input, &p.ty)
+                })
+                .map_err(|e| input_error(p, e))
             })
             .collect::<Result<_, _>>()?;
         Ok(BlockArguments {
-            parametrics: BlockParametricArguments {
-                bindings,
-                callbacks,
-                values,
-            },
-            concrete_ports,
+            specialization,
             inputs,
         })
     }
@@ -308,7 +489,7 @@ impl<'m> BodyChecker<'_, 'm> {
             input.visit_leaves(&p.ty, &mut |ty, input| {
                 if let (Type::Named(name), Input::Contextual { expr, .. }) = (ty, &*input)
                     && bindings.declares(name)
-                    && bindings.get(name).is_none()
+                    && bindings.needs_input_type(ty)
                     && (matches!(expr, Expr::Tuple(_)) || expr.unannotated_array().is_some())
                 {
                     groups
@@ -452,10 +633,14 @@ impl<'m> BodyChecker<'_, 'm> {
         bindings: &mut Bindings,
         mut pattern: InputPattern,
     ) -> Result<Input<'e>, String> {
-        if matches!(pattern, InputPattern::Function(None)) && !bindings.has_unbound_variable(formal)
-        {
+        if matches!(pattern, InputPattern::Function(None)) && !bindings.needs_input_type(formal) {
             // Bound formals give their arguments context for literal widths.
             return Ok(pattern.contextual(arg));
+        }
+        if let Expr::SelectedOperand(value) = arg
+            && super::has_aggregate_literal(value)
+        {
+            return self.infer_selected_members(formal, value, bindings, pattern);
         }
         let branches = matches!(arg, Expr::If { .. } | Expr::Match { .. });
         let partial_constructor = branches
@@ -587,7 +772,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 return Ok(pattern.contextual(arg));
             }
             (Type::TypeApplied { .. } | Type::MixedApplied { .. }, _)
-                if !bindings.has_unbound_variable(formal) =>
+                if !bindings.needs_input_type(formal) =>
             {
                 return Ok(pattern.contextual(arg));
             }
@@ -600,7 +785,10 @@ impl<'m> BodyChecker<'_, 'm> {
                     // from another argument or from the constructor group.
                     return Ok(pattern.contextual(arg));
                 }
-                if !self.has_concrete_element_type(arg)? {
+                if !matches!(arg, Expr::SelectedOperand(_))
+                    && !matches!(pattern, InputPattern::Function(Some(_)))
+                    && !self.has_concrete_element_type(arg)?
+                {
                     return Ok(pattern.contextual(arg));
                 }
                 let checked = match &mut pattern {
@@ -642,6 +830,53 @@ impl<'m> BodyChecker<'_, 'm> {
             expr: arg,
             members,
             charged_fill,
+        })
+    }
+
+    /// Infer variables from a selected constructor while leaving fields with
+    /// a bound type free to evaluate their arithmetic at the completed width.
+    fn infer_selected_members<'e>(
+        &mut self,
+        formal: &Type,
+        expr: &'e Expr,
+        bindings: &mut Bindings,
+        mut pattern: InputPattern,
+    ) -> Result<Input<'e>, String> {
+        if !bindings.needs_input_type(formal) {
+            return Ok(pattern.contextual(expr));
+        }
+        if let (Type::Tuple(types), Expr::Tuple(fields)) = (formal, expr)
+            && types.len() == fields.len()
+        {
+            let mut checked = pattern.take_members();
+            let members = types
+                .iter()
+                .zip(fields)
+                .map(|(ty, field)| {
+                    self.infer_selected_members(ty, field, bindings, pattern.child(checked.next()))
+                })
+                .collect::<Result<_, _>>()?;
+            return Ok(Input::Aggregate {
+                expr,
+                members,
+                charged_fill: 0,
+            });
+        }
+        // An array's element type reflects every row, even if the selected
+        // expression appears in just one of them.
+        let value = match pattern {
+            InputPattern::Function(Some(value)) => value,
+            _ => self.inferred_expr(expr)?,
+        };
+        bindings.infer_source_type(
+            formal,
+            &value.ty,
+            self.structs,
+            /* contextual_projection= */ true,
+        )?;
+        Ok(Input::Contextual {
+            expr,
+            prepared: Some(value),
         })
     }
 

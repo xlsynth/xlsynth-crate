@@ -1309,6 +1309,17 @@ impl Hash for StructDef {
 }
 
 impl StructDef {
+    /// Returns the DSLX module that declares this struct, including through
+    /// aliases.
+    pub fn get_owner_module(&self) -> Module {
+        let ptr = unsafe { sys::xls_dslx_struct_def_get_module(self.ptr) };
+        assert!(!ptr.is_null());
+        Module {
+            parent: self.parent.clone(),
+            ptr,
+        }
+    }
+
     pub fn to_text(&self) -> String {
         unsafe { crate::c_str_to_rust(sys::xls_dslx_struct_def_to_string(self.ptr)) }
     }
@@ -2754,6 +2765,23 @@ impl Type {
         })
     }
 
+    /// Iterate the concrete members of a DSLX tuple in declaration order.
+    pub fn tuple_members(&self) -> Option<impl ExactSizeIterator<Item = Type> + '_> {
+        if !unsafe { sys::xls_dslx_type_is_tuple(self.ptr) } {
+            return None;
+        }
+        let count = unsafe { sys::xls_dslx_type_tuple_get_member_count(self.ptr) };
+        let count = usize::try_from(count).expect("native tuple size fits in usize");
+        Some((0..count).map(|index| {
+            Type {
+                // The typechecked module owns the tuple and its member types.
+                parent: self.parent.clone(),
+                ptr: unsafe { sys::xls_dslx_type_tuple_get_member_type(self.ptr, index as i64) }
+                    .cast_mut(),
+            }
+        }))
+    }
+
     pub fn is_struct(&self) -> bool {
         unsafe { sys::xls_dslx_type_is_struct(self.ptr) }
     }
@@ -2775,6 +2803,18 @@ impl Type {
         let count = unsafe { sys::xls_dslx_type_struct_get_member_count(self.ptr) };
         assert!(count >= 0);
         count as usize
+    }
+
+    /// Returns the value bindings of this concrete struct, including defaults
+    /// and bindings that do not occur in its fields.
+    pub fn get_struct_parametric_env(&self) -> Result<ParametricEnv, XlsynthError> {
+        let mut error = std::ptr::null_mut();
+        let mut env = std::ptr::null_mut();
+        if unsafe { sys::xls_dslx_type_get_struct_parametric_env(self.ptr, &mut error, &mut env) } {
+            Ok(ParametricEnv { ptr: env })
+        } else {
+            Err(XlsynthError(unsafe { c_str_to_rust(error) }))
+        }
     }
 
     pub fn get_struct_member_type(&self, index: usize) -> Type {
@@ -2974,6 +3014,45 @@ mod tests {
                 .expect("u16 should be bits-like");
             assert_eq!(bits_like, (false, 16));
         }
+    }
+
+    #[test]
+    fn concrete_tuple_members_preserve_nominal_types_and_module_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fields = {
+            let mut data = ImportData::default();
+            let checked = parse_and_typecheck(
+                "struct Header { tag:u8 } pub type Payload = (Header, (), (s13,));",
+                "packet.x",
+                "packet",
+                &mut data,
+            )?;
+            let alias = checked.get_module().get_type_definition_as_type_alias(1)?;
+            let ty = checked
+                .get_type_info()
+                .get_type_for_type_annotation(&alias.get_type_annotation())
+                .ok_or("missing tuple type")?;
+            ty.tuple_members()
+                .ok_or("expected tuple")?
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].get_struct_def()?.get_identifier(), "Header");
+        assert!(fields[0].tuple_members().is_none());
+        assert_eq!(
+            fields[1]
+                .tuple_members()
+                .ok_or("expected empty tuple")?
+                .len(),
+            0
+        );
+        let elements = fields[2]
+            .tuple_members()
+            .ok_or("expected singleton tuple")?
+            .collect::<Vec<_>>();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].is_bits_like(), Some((true, 13)));
+        Ok(())
     }
 
     #[test]

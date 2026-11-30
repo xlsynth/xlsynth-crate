@@ -28,11 +28,34 @@ pub struct DslxOutline {
     pub functions: BTreeMap<String, OutlineType>,
 }
 
-/// A function parametric and its written annotation in the declaring module.
+/// A parametric formal and its written annotation in the declaring module.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OutlineFunctionParametric {
     pub name: String,
     pub ty: OutlineType,
+}
+
+/// A binding in a written DSLX signature, including its original type or
+/// value default. Native AST printing can replace lambdas with generated
+/// closure declarations that do not exist in the source module.
+pub(crate) struct WrittenParametric {
+    pub(crate) name: String,
+    pub(crate) ty: OutlineType,
+    pub(crate) default_expr: Option<String>,
+}
+
+/// A struct's ordered formals and the boundary immediately following its
+/// declaration, where witnesses have access to the same module bindings.
+pub(crate) struct WrittenStructTemplate {
+    pub(crate) formals: Vec<WrittenParametric>,
+    pub(crate) declaration_end: usize,
+}
+
+/// Data parameters and the source boundary for a public DSLX function template.
+pub(crate) struct WrittenFunctionSignature {
+    pub(crate) params: Option<Vec<(String, OutlineType)>>,
+    pub(crate) defaults: Vec<Option<String>>,
+    pub(crate) declaration_end: usize,
 }
 
 /// A module-level DSLX type declaration and its visibility.
@@ -104,7 +127,19 @@ pub fn parse_dslx_outline(source: &str) -> Result<DslxOutline, String> {
 #[derive(Default)]
 pub(crate) struct ImportedTypeDeclarations {
     pub(crate) sums: BTreeSet<String>,
-    pub(crate) struct_arities: BTreeMap<String, usize>,
+    pub(crate) struct_parametrics: BTreeMap<String, WrittenStructTemplate>,
+    pub(crate) function_signatures: BTreeMap<String, WrittenFunctionSignature>,
+    /// Structs whose derive list names ToBits and whose impl permits the
+    /// method.
+    pub(crate) derives_to_bits: BTreeMap<String, ToBitsDerive>,
+}
+
+/// Whether the builtin alone supplies a struct's conversion or DSLX must
+/// resolve the trait list for the concrete receiver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToBitsDerive {
+    Builtin,
+    CheckNative,
 }
 
 pub(crate) fn outline_import(
@@ -206,6 +241,8 @@ pub(crate) fn argument_identity(
 fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
     Ok(Parser {
         source,
+        last_error: Default::default(),
+        editor_spans: None,
         diagnostic_source: None,
         dialect: Dialect::Dslx,
         tokens: lex(source, Dialect::Dslx, None)?,
@@ -215,20 +252,25 @@ fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
         depth: 0,
         dslx_type_display: false,
         value_context: ValueContext::Block,
+        forward_callables: false,
         in_function_body: false,
         expression_grammar: ExpressionGrammar::Block,
         type_params: BTreeSet::new(),
+        forward_function_types: BTreeSet::new(),
         dependent_types: false,
         callable_templates: Default::default(),
         type_structs: Default::default(),
+        qualified_heads: Default::default(),
         literal_type_heads: Default::default(),
         overwritten_literal_types: Default::default(),
         hidden_templates: Vec::new(),
         visible_names: Default::default(),
         local_names: Vec::new(),
+        match_module_names: BTreeSet::new(),
         literal_type_context: super::LiteralTypeContext::Live,
         block_map_shadowed: false,
         forward_map_import: false,
+        native_map_import: false,
     })
 }
 
@@ -241,9 +283,12 @@ fn parse_outline_with_functions<'s>(
     let mut module = DslxOutline::default();
     let mut uses = Vec::new();
     let mut pending_domain = None;
+    let mut pending_to_bits = None;
+    let mut local_to_bits_trait = false;
     while !parser.peek(0).is_empty() {
         if parser.eat("#") {
             let inner = parser.eat("!");
+            let start = parser.pos;
             if !inner
                 && parser.peek(1) == "fuzz_domain"
                 && parser.peek(2) == "("
@@ -253,9 +298,27 @@ fn parse_outline_with_functions<'s>(
                 pending_domain = fuzz_domain_name(parser.peek(3));
             }
             parser.outline_group("[")?;
+            if !inner
+                && let [_, kind, open, args @ .., close, _] = &parser.tokens[start..parser.pos]
+                && kind.text == "derive"
+                && open.text == "("
+                && close.text == ")"
+            {
+                // DSLX validates every trait in a derive list when the method
+                // is used. Other traits may be valid module-local markers.
+                if args.iter().any(|t| t.text == "ToBits") {
+                    pending_to_bits =
+                        Some(if args.iter().all(|t| matches!(t.text, "," | "ToBits")) {
+                            ToBitsDerive::Builtin
+                        } else {
+                            ToBitsDerive::CheckNative
+                        });
+                }
+            }
             continue;
         }
         let domain = pending_domain.take();
+        let derives_to_bits = pending_to_bits.take();
         let public = parser.eat("pub");
         match parser.peek(0) {
             "import" => {
@@ -282,9 +345,10 @@ fn parse_outline_with_functions<'s>(
                 parser.pos += 1;
                 let name = parser.outline_identifier()?;
                 let bindings_start = parser.pos;
-                let mut function_parametrics = Vec::new();
+                let mut formals = Vec::new();
                 let bindings = parser.outline_bindings(
-                    (public && keyword == "fn").then_some(&mut function_parametrics),
+                    (public && (keyword == "fn" || (keyword == "struct" && imported.is_some())))
+                        .then_some(&mut formals),
                 )?;
                 let kind = match keyword {
                     "type" => {
@@ -294,6 +358,9 @@ fn parse_outline_with_functions<'s>(
                         OutlineKind::Alias(ty)
                     }
                     "struct" => {
+                        if let (Some(derive), Some(imported)) = (derives_to_bits, &mut imported) {
+                            imported.derives_to_bits.insert(name.clone(), derive);
+                        }
                         parser.expect("{")?;
                         let fields = parser.list("}", |p| {
                             let field = p.outline_identifier()?;
@@ -324,23 +391,47 @@ fn parse_outline_with_functions<'s>(
                         kind
                     }
                     "fn" => {
+                        let mut defaults = Vec::new();
                         if public {
                             module.public_values.insert(name.clone());
                             module.public_functions.insert(name.clone());
-                            if !function_parametrics.is_empty() {
+                            if !formals.is_empty() {
+                                let mut annotations = Vec::with_capacity(formals.len());
+                                for formal in formals {
+                                    annotations.push(OutlineFunctionParametric {
+                                        name: formal.name,
+                                        ty: formal.ty,
+                                    });
+                                    defaults.push(formal.default_expr);
+                                }
                                 module
                                     .function_parametrics
-                                    .insert(name.clone(), function_parametrics);
+                                    .insert(name.clone(), annotations);
                             }
                         }
                         let signature_start = parser.pos;
-                        parser.outline_group("(")?;
+                        let capture =
+                            imported.is_some() && module.function_parametrics.contains_key(&name);
+                        let params = parser.outline_function_parameters(&bindings, capture)?;
                         let result = parser
                             .eat("->")
                             .then(|| parser.outline_type(&bindings))
                             .transpose()?;
                         let body_start = parser.pos;
                         parser.outline_group("{")?;
+                        if let Some(imported) = &mut imported
+                            && capture
+                        {
+                            let close = parser.tokens[parser.pos - 1];
+                            imported.function_signatures.insert(
+                                name.clone(),
+                                WrittenFunctionSignature {
+                                    params,
+                                    defaults,
+                                    declaration_end: close.start + close.text.len(),
+                                },
+                            );
+                        }
                         visit(
                             &name,
                             &parser.tokens[bindings_start..signature_start],
@@ -366,11 +457,38 @@ fn parse_outline_with_functions<'s>(
                 if let Some(imported) = &mut imported
                     && declaration.is_public_struct_template(&name)
                 {
-                    imported.struct_arities.insert(name.clone(), bindings.len());
+                    let close = parser.tokens[parser.pos - 1];
+                    imported.struct_parametrics.insert(
+                        name.clone(),
+                        WrittenStructTemplate {
+                            formals,
+                            declaration_end: close.start + close.text.len(),
+                        },
+                    );
                 }
                 module.declarations.insert(name, declaration);
             }
-            "impl" | "trait" => parser.skip_outline_item(true)?,
+            "impl" => {
+                parser.pos += 1;
+                let owner = parser.outline_identifier()?;
+                if parser.peek(0) == "<" {
+                    parser.outline_group("<")?;
+                }
+                let start = parser.pos;
+                parser.skip_outline_item(true)?;
+                // Only direct impl members can conflict with the generated
+                // method. A nested function-local type or constant is harmless.
+                if let Some(imported) = &mut imported
+                    && imported.derives_to_bits.contains_key(&owner)
+                    && impl_declares_to_bits(&parser.tokens[start..parser.pos])
+                {
+                    imported.derives_to_bits.remove(&owner);
+                }
+            }
+            "trait" => {
+                local_to_bits_trait |= parser.peek(1) == "ToBits";
+                parser.skip_outline_item(true)?;
+            }
             "const" => {
                 parser.pos += 1;
                 let name = parser.outline_identifier()?;
@@ -383,8 +501,31 @@ fn parse_outline_with_functions<'s>(
             _ => return Err(parser.error("expected a DSLX module declaration")),
         }
     }
+    // Native trait lookup checks named traits of the declaring module before
+    // builtin stubs, independent of source order. A use or import alias does
+    // not declare a trait.
+    if local_to_bits_trait && let Some(imported) = imported {
+        imported
+            .derives_to_bits
+            .values_mut()
+            .for_each(|derive| *derive = ToBitsDerive::CheckNative);
+    }
     module.uses = uses.into_iter().map(|path| path.components).collect();
     Ok(module)
+}
+
+/// An impl's value and type members share the generated method's name.
+fn impl_declares_to_bits(tokens: &[Token<'_>]) -> bool {
+    let mut braces = 0;
+    tokens.windows(2).any(|pair| {
+        match pair[0].text {
+            "{" => braces += 1,
+            "}" => braces -= 1,
+            "fn" | "type" | "const" if braces == 1 => return pair[1].text == "to_bits",
+            _ => { /* Other tokens do not open a scope or declare a member. */ }
+        }
+        false
+    })
 }
 
 /// DSLX accepts arbitrary strings for derived fuzz-domain names. Keep the
@@ -470,7 +611,7 @@ impl Parser<'_> {
     /// Parametric bindings shadow module-level names in annotations.
     fn outline_bindings(
         &mut self,
-        mut formals: Option<&mut Vec<OutlineFunctionParametric>>,
+        mut formals: Option<&mut Vec<WrittenParametric>>,
     ) -> Result<BTreeSet<String>, String> {
         let mut names = BTreeSet::new();
         if self.eat("<") {
@@ -499,9 +640,22 @@ impl Parser<'_> {
                             }
                         }
                     };
-                    formals.push(OutlineFunctionParametric {
+                    let default_expr = if p.eat("=") {
+                        let start = p.pos;
+                        while !matches!(p.peek(0), "," | ">") {
+                            p.skip_binding_token()?;
+                        }
+                        if p.pos == start {
+                            return Err(p.error("expected a parametric binding default"));
+                        }
+                        Some(p.outline_syntax(start))
+                    } else {
+                        None
+                    };
+                    formals.push(WrittenParametric {
                         name: name.clone(),
                         ty,
+                        default_expr,
                     });
                 }
                 names.insert(name);
@@ -512,6 +666,28 @@ impl Parser<'_> {
             })?;
         }
         Ok(names)
+    }
+
+    /// Capture ordinary data annotations of imported templates. Other
+    /// parameter grammars are checked by DSLX when the function is invoked.
+    fn outline_function_parameters(
+        &mut self,
+        bindings: &BTreeSet<String>,
+        capture: bool,
+    ) -> Result<Option<Vec<(String, OutlineType)>>, String> {
+        let start = self.pos;
+        if capture && self.eat("(") {
+            if let Ok(params) = self.list(")", |p| {
+                let name = p.outline_identifier()?;
+                p.expect(":")?;
+                Ok((name, p.outline_type(bindings)?))
+            }) {
+                return Ok(Some(params));
+            }
+            self.pos = start;
+        }
+        self.outline_group("(")?;
+        Ok(None)
     }
 
     /// A grouped type or default may contain its own commas and comparisons.
@@ -777,6 +953,11 @@ const X = if true { u8:0 } else { u8:1 };
         assert_eq!(result[0].shape, OutlineShape::Other);
         assert_eq!(result[1].shape, OutlineShape::Name(vec!["Local".into()]));
         Ok(())
+    }
+
+    #[test]
+    fn missing_parametric_default_is_a_parse_error() {
+        assert!(parse_dslx_outline("pub fn f<T: type = >() {}").is_err());
     }
 
     #[test]

@@ -18,6 +18,8 @@ impl BodyChecker<'_, '_> {
         args: &[Expr],
     ) -> Result<(Type, K), String> {
         match (name, types, args) {
+            ("to_bits", [], [receiver]) => self.derived_to_bits(receiver),
+            ("to_bits", _, _) => Err("to_bits() takes no arguments after its receiver".into()),
             ("all_ones!" | "bit_count" | "element_count", [ty], []) => self.type_constant(name, ty),
             ("decode", [ty], [value]) => {
                 let ty = self.source_type(ty)?;
@@ -151,14 +153,21 @@ fn all_ones_value(layout: &ir::Type) -> Result<IrValue, String> {
     }
 }
 
-/// Materialize a byte string as a DSLX array of `u8`.
-pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
-    if bytes.is_empty() {
+/// Determine a byte string's checked array type without allocating its
+/// elements.
+pub(super) fn byte_string_type(length: usize) -> Result<Type, String> {
+    if length == 0 {
         return Err("zero-length DSLX strings are not supported".into());
     }
-    if bytes.len() > (MAX_TYPE_SIZE - 1) / 8 {
+    if length > (MAX_TYPE_SIZE - 1) / 8 {
         return Err("DSLX string exceeds the maximum concrete type size".into());
     }
+    Ok(Type::array(Type::unsigned(8), length))
+}
+
+/// Materialize a byte string as a DSLX array of `u8`.
+pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
+    let ty = byte_string_type(bytes.len())?;
     let elements = bytes
         .iter()
         .map(|&byte| IrValue::make_ubits(8, byte.into()))
@@ -166,7 +175,6 @@ pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
         .map_err(|e| e.to_string())?;
     let value =
         IrValue::make_array_typed(ir::Type::Bits(8), &elements).map_err(|e| e.to_string())?;
-    let ty = Type::array(Type::unsigned(8), bytes.len());
     Ok((ty, K::Literal(value)))
 }
 

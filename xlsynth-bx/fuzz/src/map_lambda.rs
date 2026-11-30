@@ -437,15 +437,35 @@ fn check_counted_captures(data: &[u8]) -> Result<(), String> {
     if mode < 2 {
         return compare_literal_program(data, String::new(), &params, result, body, true);
     }
+    let bx = bx_source(&params, &result, &body);
+    if mode == 2 {
+        // The callback's annotated result fixes the loop-local capture's type
+        // in BX. Supply that type before DSLX materializes the capture.
+        return compare_bx_program(
+            &bx,
+            FunctionProgram {
+                functions: String::new(),
+                params,
+                result,
+                body: body.replace("let local =", &format!("let local: {ty} =")),
+                valid: Some(true),
+                dslx_ir: true,
+                dynamic_index: None,
+            },
+            input_seed(data),
+            DslxExecution::ConcreteConstants,
+            Vec::new(),
+            &[],
+        );
+    }
     // Pinned DSLX accepts the wider callback result but its bytecode returns
     // the capture's materialized width. Converting this counted carry can
     // abort.
-    let bx = bx_source(&params, &result, &body);
     let reference = format!(
         "{}\nconst OBSERVED = sample([{ty}:0, {ty}:1]);",
         dslx_source(&params, &result, &body)
     );
-    let width = if mode == 2 { value_width } else { index_width };
+    let width = index_width;
     let inferred = Type::Bits {
         signed: false,
         width,

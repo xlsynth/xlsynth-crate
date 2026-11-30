@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Braces, Parser, ValueContext, diagnostic, is_identifier};
+use super::{Braces, Parser, PatternSite, ValueContext, is_identifier};
 use crate::ast::{Expr, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type};
 
 impl Parser<'_> {
@@ -14,6 +14,8 @@ impl Parser<'_> {
             self.value_context = ValueContext::DslxItem;
             TestKind::Function
         } else if self.eat("block") {
+            // A clocked test checks its input types and actions in block scope.
+            self.forward_callables = true;
             TestKind::Block
         } else if quickcheck {
             return Err(self.error("expected private block after #[quickcheck]"));
@@ -37,8 +39,7 @@ impl Parser<'_> {
             if crate::typed::bits(&result) != Some((false, 1))
                 && !matches!(result, Type::Named(_) | Type::ParametricBits { .. })
             {
-                return Err(diagnostic(
-                    self.source,
+                return Err(self.error_at(
                     result_offset,
                     &format!("BX quickcheck blocks must return bool, got {result}"),
                 ));
@@ -56,6 +57,7 @@ impl Parser<'_> {
         self.expect("{")?;
         let statements = self.test_body(kind, quickcheck)?;
         self.value_context = ValueContext::Block;
+        self.forward_callables = false;
         Ok(TestDecl {
             kind,
             name,
@@ -209,9 +211,13 @@ impl Parser<'_> {
         }
         if self.eat("for") {
             let mut names = BTreeSet::new();
-            let pattern = self.binding_pattern(&mut names, self.identifier_predicate())?;
+            let pattern = self.binding_pattern(
+                &mut names,
+                self.identifier_predicate(),
+                PatternSite::Binding,
+            )?;
             self.expect("in")?;
-            let iterable = self.for_iterable(Braces::Body)?.into_ast().0;
+            let iterable = self.for_iterable(Braces::Body)?.into_iterable().0;
             self.expect("{")?;
             let body = self.nested(|p| {
                 p.with_name_scope(|p| {
