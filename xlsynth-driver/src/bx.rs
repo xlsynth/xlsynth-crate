@@ -10,9 +10,9 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
 };
 use xlsynth_bx::{
-    BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, check_source_file_with_options,
-    empty_package, lower_module, prepare_invariant_proofs, prepare_quickcheck_proofs,
-    run_tests_with_options,
+    BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
+    check_source_file_with_options, empty_package, lower_module, prepare_invariant_proofs,
+    prepare_quickcheck_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -298,10 +298,10 @@ fn with_bx_input<T>(
 fn compile_input(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
-    sources: bool,
+    tracking: Option<SourceTracking>,
 ) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
-        let check = if sources {
+        let check = if tracking.is_some() {
             xlsynth_bx::check_source_file_with_provenance
         } else {
             check_source_file_with_options
@@ -312,10 +312,11 @@ fn compile_input(
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let (mut package, catalog) = if sources {
-            xlsynth_bx::lower::lower_module_with_sources(&checked, input.package, reset)
-        } else {
-            lower_module(&checked, input.package, reset).map(|p| (p, Vec::new()))
+        let (mut package, catalog) = match tracking {
+            Some(tracking) => {
+                xlsynth_bx::lower_module_with_sources(&checked, input.package, reset, tracking)
+            }
+            None => lower_module(&checked, input.package, reset).map(|p| (p, Vec::new())),
         }
         .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
@@ -334,11 +335,14 @@ fn compile_input(
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let dest = matches.get_one::<String>("source-map-out");
-    let (package, sources) = compile_input(
-        matches,
-        config,
-        dest.is_some() || matches.get_flag("source-positions"),
-    )?;
+    let tracking = if dest.is_some() {
+        Some(SourceTracking::Ranges)
+    } else if matches.get_flag("source-positions") {
+        Some(SourceTracking::Positions)
+    } else {
+        None
+    };
+    let (package, sources) = compile_input(matches, config, tracking)?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
@@ -642,7 +646,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let (package, _) = compile_input(matches, config, false)?;
+        let (package, _) = compile_input(matches, config, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
         optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
     })

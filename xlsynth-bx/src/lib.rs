@@ -31,7 +31,7 @@ pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
-pub use lower::{lower_module, lower_module_with_sources};
+pub use lower::{SourceTracking, lower_module, lower_module_with_sources};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
     parse_dslx_outline,

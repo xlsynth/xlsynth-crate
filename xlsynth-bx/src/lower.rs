@@ -96,16 +96,24 @@ pub fn lower_module(
         .map_err(|error| error.0)
 }
 
-/// Lower with standard XLS node positions and a catalog extending each position
-/// to the full originating BX expression. Check with
-/// [crate::check_source_file_with_provenance] first and keep the catalog with
-/// this package.
+/// Source information to preserve when lowering BX into XLS IR.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceTracking {
+    /// Standard XLS node positions and file numbers.
+    Positions,
+    /// Positions plus a catalog of complete BX expression ranges.
+    Ranges,
+}
+
+/// Lower with XLS source positions and, when requested, full BX expression
+/// ranges. Check with [crate::check_source_file_with_provenance] first.
 pub fn lower_module_with_sources(
     module: &CheckedModule,
     package: Package,
     reset: ResetBehavior,
+    tracking: SourceTracking,
 ) -> Result<(Package, Vec<SourceRange>), String> {
-    let mut catalog = sources::SourceCatalog::default();
+    let mut catalog = sources::SourceCatalog::new(tracking);
     let package = lower_checked_module(
         module,
         package,
