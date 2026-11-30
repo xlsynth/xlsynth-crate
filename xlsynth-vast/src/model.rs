@@ -2,7 +2,7 @@
 
 //! File-owned Verilog AST nodes and lightweight, copyable node handles.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Selects the spelling rules used when emitting a hardware description.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -317,6 +317,7 @@ pub(crate) struct ModuleData {
     pub(crate) ports: Vec<ModulePort>,
     pub(crate) members: Vec<MemberData>,
     pub(crate) defined_names: BTreeSet<String>,
+    pub(crate) nets: HashSet<Expr>,
 }
 
 /// A package import in a compilation unit or module scope.
@@ -585,8 +586,8 @@ pub(crate) enum MemberData {
     Tran {
         name: String,
         width: usize,
-        left: LogicRef,
-        right: LogicRef,
+        left: Expr,
+        right: Expr,
     },
     Instantiation(Instantiation),
     Import(PackageImport),

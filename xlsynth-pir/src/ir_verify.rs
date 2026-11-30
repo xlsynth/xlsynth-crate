@@ -12,7 +12,8 @@ mod package;
 
 pub(crate) use package::{
     CalleeLookup, ExternModelBindings, validate_block_with_targets, validate_fn_with,
-    validate_opaque_extern_ports, verify_package_inout_hierarchies, verify_package_structure,
+    validate_opaque_extern_ports, verify_cycles_in_hierarchies_with_inouts,
+    verify_package_structure,
 };
 pub use package::{InstantiationPortDirection, ValidationError as VerifyError};
 
