@@ -241,6 +241,8 @@ pub(crate) fn argument_identity(
 fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
     Ok(Parser {
         source,
+        last_error: Default::default(),
+        editor_spans: None,
         diagnostic_source: None,
         dialect: Dialect::Dslx,
         tokens: lex(source, Dialect::Dslx, None)?,

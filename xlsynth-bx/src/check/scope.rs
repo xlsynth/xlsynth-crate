@@ -557,7 +557,12 @@ impl BodyChecker<'_, '_> {
         }
         let mut saved = Vec::new();
         let mut operands = Vec::new();
-        let result = statements.iter().try_for_each(|statement| {
+        let body_spans = self.function_body_spans.take();
+        let mut indexed = statements.iter().enumerate();
+        let result = indexed.try_for_each(|(index, statement)| {
+            if let Some(spans) = body_spans {
+                self.statement_span = spans.statements.get(index).copied();
+            }
             let binding = match statement {
                 ScopeStatement::Let(binding) => binding,
                 ScopeStatement::Const(decl) => {
@@ -624,6 +629,9 @@ impl BodyChecker<'_, '_> {
         if let Err(error) = result {
             self.leave_scope(saved);
             return Err(error);
+        }
+        if let Some(spans) = body_spans {
+            self.statement_span = Some(spans.output);
         }
         Ok(EnteredScope { saved, operands })
     }

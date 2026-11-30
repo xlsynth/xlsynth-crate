@@ -129,15 +129,13 @@ impl XlsRunfiles {
         self.directory.as_ref().map(|dir| dir.join(key))
     }
 
-    pub(super) fn lookup(&self, suffix: &Path) -> Option<PathBuf> {
-        let path = if suffix.is_absolute() {
-            suffix.to_owned()
+    /// Physical candidate whose existence is checked by the module searcher.
+    pub(super) fn candidate(&self, suffix: &Path) -> Option<PathBuf> {
+        if suffix.is_absolute() {
+            Some(suffix.to_owned())
         } else {
-            self.resolve(&self.repository.join(suffix))?
-        };
-        // Native DSLX selects the first existing path. Reading it can then
-        // consume a FIFO or report an error for a directory.
-        path.exists().then_some(path)
+            self.resolve(&self.repository.join(suffix))
+        }
     }
 
     /// A private module prefix must be absent from the tree and all manifest
@@ -394,8 +392,11 @@ mod tests {
         let module = tree.join("types.x");
         fs::write(&module, "")?;
         let runfiles = XlsRunfiles::from_locations(None, None, Some(temp.path().join("driver")));
-        assert_eq!(runfiles.lookup(Path::new("types.x")), Some(module));
-        assert_eq!(runfiles.lookup(Path::new("missing.x")), None);
+        assert_eq!(runfiles.candidate(Path::new("types.x")), Some(module));
+        assert_eq!(
+            runfiles.candidate(Path::new("missing.x")),
+            Some(tree.join("missing.x"))
+        );
         Ok(())
     }
 
@@ -426,8 +427,8 @@ mod tests {
             ),
         )?;
         let runfiles = XlsRunfiles::from_locations(None, Some(tree), None);
-        assert_eq!(runfiles.lookup(Path::new("pkg/nested.x")), Some(nested));
-        assert_eq!(runfiles.lookup(Path::new("pkg/direct.x")), Some(exact));
+        assert_eq!(runfiles.candidate(Path::new("pkg/nested.x")), Some(nested));
+        assert_eq!(runfiles.candidate(Path::new("pkg/direct.x")), Some(exact));
         Ok(())
     }
 }

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Braces, Parser, PatternSite, ValueContext, diagnostic, is_identifier};
+use super::{Braces, Parser, PatternSite, ValueContext, is_identifier};
 use crate::ast::{Expr, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type};
 
 impl Parser<'_> {
@@ -39,8 +39,7 @@ impl Parser<'_> {
             if crate::typed::bits(&result) != Some((false, 1))
                 && !matches!(result, Type::Named(_) | Type::ParametricBits { .. })
             {
-                return Err(diagnostic(
-                    self.source,
+                return Err(self.error_at(
                     result_offset,
                     &format!("BX quickcheck blocks must return bool, got {result}"),
                 ));

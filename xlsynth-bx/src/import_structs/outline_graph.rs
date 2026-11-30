@@ -13,6 +13,7 @@ mod native_files;
 use super::runfiles::XlsRunfiles;
 use crate::ast::{StructParametricKind, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
+use crate::editor::EditorFiles;
 use crate::parser::outline::{
     ImportedTypeDeclarations, ToBitsDerive, WrittenStructTemplate, outline_import,
 };
@@ -143,6 +144,7 @@ struct ModuleSearch<'a> {
     stdlib: &'a Path,
     roots: &'a [&'a Path],
     runfiles: OnceCell<XlsRunfiles>,
+    editor: Option<&'a EditorFiles<'a>>,
 }
 
 /// File lookup decisions, including missing full-module use leaves, for one
@@ -153,37 +155,19 @@ struct SourceLocator<'a> {
     member_use_names: BTreeSet<String>,
 }
 
-/// Try the implicit roots that the native importer always searches first.
-fn implicit_source(
-    full: &Path,
-    stripped: Option<&Path>,
-    runfiles: &OnceCell<XlsRunfiles>,
-) -> Option<SourcePath> {
-    for suffix in std::iter::once(full).chain(stripped) {
-        if suffix.exists() {
-            return Some(SourcePath {
-                logical: suffix.to_owned(),
-                physical: suffix.to_owned(),
-            });
-        }
-        if let Some(path) = runfiles.get_or_init(XlsRunfiles::from_env).lookup(suffix) {
-            // XLS retains the full logical path for a stripped runfile.
-            return Some(SourcePath {
-                logical: full.to_owned(),
-                physical: path,
-            });
-        }
-    }
-    None
-}
-
 impl<'a> ModuleSearch<'a> {
     fn new(stdlib: &'a Path, roots: &'a [&'a Path]) -> Self {
         Self {
             stdlib,
             roots,
             runfiles: OnceCell::new(),
+            editor: None,
         }
+    }
+
+    fn exists(&self, path: &Path, is_bx: bool) -> bool {
+        self.editor
+            .map_or_else(|| path.exists(), |editor| editor.probe(path, is_bx))
     }
 
     /// Look up a dotted module subject using the native DSLX search order.
@@ -193,13 +177,31 @@ impl<'a> ModuleSearch<'a> {
         } else {
             module_suffixes(subject, extension)
         };
-        if let Some(path) = implicit_source(&full, stripped.as_deref(), &self.runfiles) {
-            return Some(path);
+        // Native implicit roots precede the explicitly configured search paths.
+        for suffix in std::iter::once(&full).chain(stripped.as_ref()) {
+            if self.exists(suffix, extension == "bx") {
+                return Some(SourcePath {
+                    logical: suffix.clone(),
+                    physical: suffix.clone(),
+                });
+            }
+            if let Some(path) = self
+                .runfiles
+                .get_or_init(XlsRunfiles::from_env)
+                .candidate(suffix)
+                && self.exists(&path, extension == "bx")
+            {
+                // XLS retains the full logical path for a stripped runfile.
+                return Some(SourcePath {
+                    logical: full.clone(),
+                    physical: path,
+                });
+            }
         }
         for root in self.roots {
             for suffix in std::iter::once(&full).chain(stripped.as_ref()) {
                 let physical = root.join(suffix);
-                if physical.exists() {
+                if self.exists(&physical, extension == "bx") {
                     return Some(SourcePath {
                         logical: physical.clone(),
                         physical,
@@ -280,6 +282,11 @@ impl<'a> DslxSourceLoader<'a> {
         self.locator.lookup(subject).is_some()
     }
 
+    /// Include unsaved BX files in lookup and record all dependencies probed.
+    pub(crate) fn set_editor_files(&mut self, editor: &'a EditorFiles<'a>) {
+        self.locator.search.editor = Some(editor);
+    }
+
     pub(crate) fn bx_file(&self, subject: &str) -> Option<PathBuf> {
         self.locator.search.file(subject, "bx").map(|p| p.physical)
     }
@@ -296,8 +303,7 @@ impl<'a> DslxSourceLoader<'a> {
             return Ok(());
         };
         let subject = binding.subject();
-        self.graph
-            .capture(vec![subject.to_owned()], &mut self.locator)?;
+        self.graph.capture(subject.to_owned(), &mut self.locator)?;
         let outline = &self.graph.modules[subject].outline;
         let templates = &outline.function_parametrics;
         match binding {
@@ -341,16 +347,22 @@ impl<'a> DslxSourceLoader<'a> {
 
     /// Capture remaining roots and resolve nominal identities after every
     /// module has been outlined.
-    pub(super) fn finish(mut self, uses: &[UsePath]) -> Result<OutlineGraph, String> {
+    pub(super) fn finish(mut self, uses: &[UsePath]) -> Result<OutlineGraph, (usize, String)> {
         let roots = uses
             .iter()
-            .map(|path| {
+            .enumerate()
+            .map(|(index, path)| {
                 self.locator
                     .use_binding(&path.components)
                     .map(|binding| binding.subject().to_owned())
+                    .map_err(|error| (index, error))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.graph.capture(roots, &mut self.locator)?;
+        for (index, root) in roots.into_iter().enumerate() {
+            self.graph
+                .capture(root, &mut self.locator)
+                .map_err(|error| (index, error))?;
+        }
         self.graph.member_use_names = self.locator.member_use_names;
         self.graph.index_declarations();
         Ok(self.graph)
@@ -364,21 +376,19 @@ impl OutlineGraph {
         stdlib: &Path,
         search_paths: &[&Path],
     ) -> Result<Self, String> {
-        DslxSourceLoader::new(stdlib, search_paths).finish(uses)
+        DslxSourceLoader::new(stdlib, search_paths)
+            .finish(uses)
+            .map_err(|(_, message)| message)
     }
 
     /// Freeze each module once. Finishing a DFS node after its dependencies
     /// gives the installation order for the native import graph.
-    fn capture(
-        &mut self,
-        roots: Vec<String>,
-        locator: &mut SourceLocator<'_>,
-    ) -> Result<(), String> {
+    fn capture(&mut self, root: String, locator: &mut SourceLocator<'_>) -> Result<(), String> {
         enum Visit {
             Enter(String),
             Finish(String, BTreeSet<String>),
         }
-        let mut pending: Vec<_> = roots.into_iter().rev().map(Visit::Enter).collect();
+        let mut pending = vec![Visit::Enter(root)];
         let mut active = BTreeSet::new();
         let modules = &mut self.modules;
         while let Some(visit) = pending.pop() {

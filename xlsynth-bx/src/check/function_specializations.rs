@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::callables::{CallbackBinding, CallbackSource};
 use super::generic_blocks::{Bindings, TypeArgument};
 use super::{
-    BodyChecker, BodyKind, CheckedFunction, ConstantBudgets, Declarations, Function,
+    BodyChecker, BodyKind, CheckFailure, CheckedFunction, ConstantBudgets, Declarations, Function,
     FunctionInterface, ImportResolver, MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE,
     StructTable, TypeResolver, TypeShape, dependency_order, source_type_nodes,
 };
@@ -348,7 +348,7 @@ impl<'m> FunctionSpecializations<'m> {
         decls: &mut Declarations<'m>,
         resolver: &mut ImportResolver,
         structs: &mut StructTable<'m>,
-    ) -> Result<Vec<FunctionBody>, String> {
+    ) -> Result<Vec<FunctionBody>, CheckFailure> {
         enum Definition<'m> {
             Struct(usize),
             Extern(&'m ExternFn),
@@ -416,10 +416,13 @@ impl<'m> FunctionSpecializations<'m> {
                     checker.warning_owner = Some(&alias.name);
                     checker.zero_binding = decls.zero_binding(&alias.name);
                     checker.enable_constant_functions();
-                    let ty = checker
-                        .source_type(&alias.ty)
-                        .map_err(|e| format!("type alias '{}': {e}", alias.name))?;
-                    let shape = structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
+                    let ty = checker.source_type(&alias.ty).map_err(|e| {
+                        checker
+                            .body_failure(&alias.name, format!("type alias '{}': {e}", alias.name))
+                    })?;
+                    let shape = structs
+                        .type_shape(&ty, MAX_ELABORATION_DEPTH)
+                        .map_err(|e| CheckFailure::declaration(&alias.name, e))?;
                     let copy_work = (shape.source_nodes - 1)
                         .saturating_add(shape.name_bytes.saturating_sub(alias.name.len()));
                     decls
@@ -432,9 +435,9 @@ impl<'m> FunctionSpecializations<'m> {
                     if def.is_parametric() {
                         let mut checker =
                             BodyChecker::new(decls, resolver, structs, BodyKind::Function);
-                        checker
-                            .check_struct_template_names(def)
-                            .map_err(|e| format!("struct '{}': {e}", def.name))?;
+                        checker.check_struct_template_names(def).map_err(|e| {
+                            checker.body_failure(&def.name, format!("struct '{}': {e}", def.name))
+                        })?;
                         continue;
                     }
                     let fields = super::resolve_fields(
@@ -446,10 +449,16 @@ impl<'m> FunctionSpecializations<'m> {
                             functions: Some(self),
                         },
                     )
-                    .map_err(|e| format!("struct '{}': {e}", def.name))?;
+                    .map_err(|e| {
+                        CheckFailure::declaration(&def.name, format!("struct '{}': {e}", def.name))
+                    })?;
                     structs.definitions[index].fields = fields;
-                    structs.update_imports(resolver)?;
-                    structs.index(index)?;
+                    structs
+                        .update_imports(resolver)
+                        .map_err(|e| CheckFailure::declaration(&def.name, e))?;
+                    structs
+                        .index(index)
+                        .map_err(|e| CheckFailure::declaration(&def.name, e))?;
                     continue;
                 }
                 Definition::Extern(f) => {
@@ -465,7 +474,9 @@ impl<'m> FunctionSpecializations<'m> {
                                 functions: Some(self),
                             },
                         )
-                        .map_err(|e| format!("extern '{}': {e}", f.name))?;
+                        .map_err(|e| {
+                            CheckFailure::declaration(&f.name, format!("extern '{}': {e}", f.name))
+                        })?;
                     continue;
                 }
                 Definition::Function(f) => {
@@ -474,7 +485,9 @@ impl<'m> FunctionSpecializations<'m> {
                     // body together below, with type formals in scope.
                     if !f.has_inferred_parametrics() {
                         for ty in f.params.iter().map(|p| &p.ty).chain([&f.result]) {
-                            decls.check_type_visibility(ty, at, |_| false)?;
+                            decls
+                                .check_type_visibility(ty, at, |_| false)
+                                .map_err(|e| CheckFailure::declaration(&f.name, e))?;
                         }
                     }
                     decls
@@ -489,16 +502,18 @@ impl<'m> FunctionSpecializations<'m> {
                                 functions: Some(self),
                             },
                         )
-                        .map_err(|e| format!("fn '{}': {e}", f.name))?;
+                        .map_err(|e| {
+                            CheckFailure::declaration(&f.name, format!("fn '{}': {e}", f.name))
+                        })?;
                     f
                 }
                 Definition::Constant(c) => {
                     let mut checker =
                         BodyChecker::new(decls, resolver, structs, BodyKind::Function);
                     checker.function_registry = Some(self);
-                    let value = checker
-                        .check_constant(c)
-                        .map_err(|e| format!("const '{}': {e}", c.name))?;
+                    let value = checker.check_constant(c).map_err(|e| {
+                        checker.body_failure(&c.name, format!("const '{}': {e}", c.name))
+                    })?;
                     decls.constants.insert(&c.name, value);
                     continue;
                 }
@@ -511,11 +526,10 @@ impl<'m> FunctionSpecializations<'m> {
                     checker.zero_binding = decls.zero_binding(label);
                     checker.enable_constant_functions();
                     checker.check_const_assert(assertion).map_err(|error| {
-                        if let Some((subject, _)) = crate::bx_import::library_item(label) {
-                            format!("BX import '{subject}': {error}")
-                        } else {
-                            error
-                        }
+                        let mut failure = checker.body_failure(label, error);
+                        failure.import_context = crate::bx_import::library_item(label)
+                            .map(|(subject, _)| format!("BX import '{subject}'"));
+                        failure
                     })?;
                     continue;
                 }
@@ -523,9 +537,9 @@ impl<'m> FunctionSpecializations<'m> {
                     let mut checker =
                         BodyChecker::new(decls, resolver, structs, BodyKind::Function);
                     checker.function_registry = Some(self);
-                    let checked = checker
-                        .check_enum(e)
-                        .map_err(|err| format!("enum '{}': {err}", e.name))?;
+                    let checked = checker.check_enum(e).map_err(|err| {
+                        checker.body_failure(&e.name, format!("enum '{}': {err}", e.name))
+                    })?;
                     structs.enums.insert(e.name.clone(), checked);
                     continue;
                 }
@@ -534,9 +548,9 @@ impl<'m> FunctionSpecializations<'m> {
                 // Dimensions and the function body are checked with the actual
                 // bindings of each instantiation, as in DSLX.
                 let mut checker = BodyChecker::new(decls, resolver, structs, BodyKind::Function);
-                checker
-                    .check_value_template_names(function)
-                    .map_err(|e| format!("fn '{}': {e}", function.name))?;
+                checker.check_value_template_names(function).map_err(|e| {
+                    checker.body_failure(&function.name, format!("fn '{}': {e}", function.name))
+                })?;
                 depths.insert(function.name.as_str(), 1);
                 continue;
             }
@@ -550,32 +564,42 @@ impl<'m> FunctionSpecializations<'m> {
                     // now and elaborate the body with its actual callback.
                     let mut lexical =
                         BodyChecker::new(decls, resolver, structs, BodyKind::Function);
-                    lexical
-                        .check_value_template_names(function)
-                        .map_err(|e| format!("fn '{}': {e}", function.name))?;
+                    lexical.check_value_template_names(function).map_err(|e| {
+                        lexical.body_failure(&function.name, format!("fn '{}': {e}", function.name))
+                    })?;
                     depths.insert(function.name.as_str(), 1);
                     continue;
                 }
-                Err(e) => return Err(format!("fn '{}': {e}", function.name)),
+                Err(e) => {
+                    return Err(checker
+                        .body_failure(&function.name, format!("fn '{}': {e}", function.name)));
+                }
             };
             let callees = checker.local_callees;
             let mut depth = 1;
             for symbol in &callees {
                 let callee = self.sources.get(symbol).copied().unwrap_or(symbol);
                 if callee == function.name {
-                    return Err(format!(
-                        "recursive function dependency involving '{callee}'"
+                    return Err(CheckFailure::declaration(
+                        &function.name,
+                        format!("recursive function dependency involving '{callee}'"),
                     ));
                 }
                 let prior = depths.get(callee).ok_or_else(|| {
-                    format!("function '{callee}' is declared later in the module")
+                    CheckFailure::declaration(
+                        &function.name,
+                        format!("function '{callee}' is declared later in the module"),
+                    )
                 })?;
                 depth = depth.max(prior + 1);
             }
             if depth > MAX_ELABORATION_DEPTH {
-                return Err(format!(
-                    "function dependency depth exceeds {MAX_ELABORATION_DEPTH} levels at '{}'",
-                    function.name
+                return Err(CheckFailure::declaration(
+                    &function.name,
+                    format!(
+                        "function dependency depth exceeds {MAX_ELABORATION_DEPTH} levels at '{}'",
+                        function.name
+                    ),
                 ));
             }
             depths.insert(function.name.as_str(), depth);
@@ -591,7 +615,7 @@ impl<'m> FunctionSpecializations<'m> {
     pub(super) fn finish(
         &mut self,
         mut bodies: Vec<FunctionBody>,
-    ) -> Result<Vec<CheckedFunction>, String> {
+    ) -> Result<Vec<CheckedFunction>, CheckFailure> {
         bodies.append(&mut self.generated);
         self.available.borrow_mut().clear();
         let graph = bodies
@@ -603,7 +627,10 @@ impl<'m> FunctionSpecializations<'m> {
                 )
             })
             .collect::<Vec<_>>();
-        let order = dependency_order("function", &graph)?;
+        let order = dependency_order("function", &graph).map_err(|(i, message)| {
+            let name = graph[i].0;
+            CheckFailure::declaration(self.sources.get(name).copied().unwrap_or(name), message)
+        })?;
         let mut functions: Vec<_> = bodies
             .into_iter()
             .map(|b| Some(Rc::unwrap_or_clone(b.function)))
@@ -718,11 +745,20 @@ impl<'m> BodyChecker<'_, 'm> {
                     checker.function_spec = Some(&spec);
                     checker
                         .check_function(template)
+                        .map_err(|e| {
+                            checker.body_failure(
+                                &template.name,
+                                format!("fn '{}' ({name}): {e}", template.name),
+                            )
+                        })
                         .map(|body| (body, checker.local_callees))
                 });
                 registry.leave();
-                let (body, callees) =
-                    body.map_err(|e| format!("fn '{}' ({name}): {e}", template.name))?;
+                let (body, callees) = body.map_err(|error| {
+                    let message = error.message.clone();
+                    self.specialization_error = Some(Box::new(error));
+                    message
+                })?;
                 let body = registry.record_body(body, callees);
                 registry.generated.push(body);
                 name

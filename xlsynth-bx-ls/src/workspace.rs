@@ -1,0 +1,338 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+
+use lsp_types::{
+    Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, InitializeParams, Position,
+    PublishDiagnosticsParams, Range, TextDocumentItem, Url,
+};
+use serde::Deserialize;
+use xlsynth_bx::{
+    EditorDiagnostic, EditorSeverity, ImportOptions, check_editor_source, editor_file_identity,
+};
+
+/// Search paths supplied by the editor at initialization.
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Settings {
+    import_paths: Vec<PathBuf>,
+    stdlib_path: Option<PathBuf>,
+}
+
+/// The editor's URI and version for a buffer, and the diagnostics it
+/// contributes.
+struct Document {
+    uri: Url,
+    version: i32,
+    dependencies: BTreeSet<PathBuf>,
+    diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
+}
+
+/// Current editor-owned BX text and the last reports sent to the client.
+pub(crate) struct Workspace {
+    settings: Settings,
+    folders: Vec<PathBuf>,
+    texts: BTreeMap<PathBuf, String>,
+    documents: BTreeMap<PathBuf, Document>,
+    published: BTreeMap<PathBuf, PublishDiagnosticsParams>,
+    /// Files whose previous contributions were removed on document close.
+    cleared: BTreeSet<PathBuf>,
+}
+
+impl Workspace {
+    pub(crate) fn new(params: InitializeParams) -> Result<Self, serde_json::Error> {
+        let settings = params
+            .initialization_options
+            .filter(|v| !v.is_null())
+            .map(serde_json::from_value)
+            .transpose()?
+            .unwrap_or_default();
+        let mut folders = params
+            .workspace_folders
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|f| file_path(&f.uri))
+            .collect::<Vec<_>>();
+        // Editors without workspace-folder support can still supply a root URI.
+        #[allow(deprecated)]
+        if folders.is_empty()
+            && let Some(path) = params.root_uri.as_ref().and_then(file_path)
+        {
+            folders.push(path);
+        }
+        Ok(Self {
+            settings,
+            folders,
+            texts: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            published: BTreeMap::new(),
+            cleared: BTreeSet::new(),
+        })
+    }
+
+    pub(crate) fn open(&mut self, item: TextDocumentItem) -> Vec<Url> {
+        if item.language_id != "bx" {
+            return Vec::new();
+        }
+        let Some(path) = file_path(&item.uri) else {
+            return Vec::new();
+        };
+        self.texts.insert(path.clone(), item.text);
+        if let Some(previous) = self.documents.insert(
+            path,
+            Document {
+                uri: item.uri.clone(),
+                version: item.version,
+                dependencies: BTreeSet::new(),
+                diagnostics: BTreeMap::new(),
+            },
+        ) {
+            self.cleared.extend(previous.diagnostics.into_keys());
+        }
+        vec![item.uri]
+    }
+
+    pub(crate) fn change(&mut self, params: DidChangeTextDocumentParams) -> Vec<Url> {
+        let uri = params.text_document.uri;
+        let Some(path) = file_path(&uri) else {
+            return Vec::new();
+        };
+        let Some(doc) = self.documents.get_mut(&path) else {
+            return Vec::new();
+        };
+        let Some(change) = params.content_changes.into_iter().last() else {
+            return Vec::new();
+        };
+        if params.text_document.version <= doc.version || change.range.is_some() {
+            return Vec::new();
+        }
+        doc.version = params.text_document.version;
+        self.texts.insert(path, change.text);
+        vec![uri]
+    }
+
+    pub(crate) fn close(&mut self, uri: &Url) -> Vec<Url> {
+        if let Some(path) = file_path(uri) {
+            if let Some(doc) = self.documents.remove(&path) {
+                self.cleared.extend(doc.diagnostics.into_keys());
+                self.cleared.insert(path.clone());
+            }
+            self.texts.remove(&path);
+        }
+        vec![uri.clone()]
+    }
+
+    /// Recheck the edited roots and every open root which imported a changed
+    /// file.
+    pub(crate) fn recheck(&mut self, uris: &[Url]) -> Vec<PublishDiagnosticsParams> {
+        let mut changed = BTreeSet::new();
+        for path in uris.iter().filter_map(file_path) {
+            changed.insert(editor_file_identity(&path));
+            changed.insert(path);
+        }
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let mut affected = std::mem::take(&mut self.cleared);
+        let mut rechecked = BTreeSet::new();
+        for (path, doc) in &mut self.documents {
+            if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
+                continue;
+            }
+            let base = self
+                .folders
+                .iter()
+                .filter(|folder| path.starts_with(folder))
+                .max_by_key(|folder| folder.components().count())
+                .map(PathBuf::as_path)
+                .or_else(|| path.parent())
+                .unwrap_or(path);
+            let paths = self
+                .settings
+                .import_paths
+                .iter()
+                .map(|p| base.join(p))
+                .collect::<Vec<_>>();
+            let stdlib = self.settings.stdlib_path.as_ref().map(|p| base.join(p));
+            let options = ImportOptions {
+                additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
+                dslx_stdlib_path: stdlib.as_deref(),
+            };
+            let checked = check_editor_source(&self.texts[path], path, &options, &self.texts);
+            affected.extend(doc.diagnostics.keys().cloned());
+            doc.diagnostics = render_diagnostics(checked.diagnostics, &self.texts);
+            doc.dependencies = checked.dependencies;
+            affected.extend(doc.diagnostics.keys().cloned());
+            affected.insert(path.clone());
+            rechecked.insert(path.clone());
+        }
+        self.publications(affected, &rechecked)
+    }
+
+    /// Publish changes to the affected files, retaining contributions from
+    /// other open importers of the same source.
+    fn publications(
+        &mut self,
+        affected: BTreeSet<PathBuf>,
+        rechecked: &BTreeSet<PathBuf>,
+    ) -> Vec<PublishDiagnosticsParams> {
+        let mut updates = Vec::new();
+        for path in affected {
+            let open = self.documents.get(&path);
+            let uri = open
+                .map(|doc| doc.uri.clone())
+                .or_else(|| self.published.get(&path).map(|report| report.uri.clone()))
+                .or_else(|| Url::from_file_path(&path).ok());
+            let Some(uri) = uri else {
+                continue;
+            };
+            // Import lookup can fail early on an unknown name. Checking the
+            // open document itself can point to the token that caused it.
+            let has_local_error =
+                open.and_then(|doc| doc.diagnostics.get(&path))
+                    .is_some_and(|local| {
+                        local
+                            .iter()
+                            .any(|d| d.severity == Some(DiagnosticSeverity::ERROR))
+                    });
+            let mut seen = BTreeSet::new();
+            let diagnostics = self
+                .documents
+                .iter()
+                .flat_map(|(root, doc)| {
+                    let prefer_local = has_local_error && root != &path;
+                    doc.diagnostics
+                        .get(&path)
+                        .into_iter()
+                        .flatten()
+                        .filter(move |d| {
+                            !(prefer_local
+                                && d.severity == Some(DiagnosticSeverity::ERROR)
+                                && d.range == Range::default())
+                        })
+                })
+                .filter(|d| {
+                    seen.insert((d.range.start, d.range.end, d.severity, d.message.as_str()))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let report = PublishDiagnosticsParams::new(uri, diagnostics, open.map(|d| d.version));
+            if open.is_none() && report.diagnostics.is_empty() {
+                if self.published.remove(&path).is_some() {
+                    updates.push(report);
+                }
+            } else if rechecked.contains(&path) || self.published.get(&path) != Some(&report) {
+                self.published.insert(path, report.clone());
+                updates.push(report);
+            }
+        }
+        updates
+    }
+}
+
+/// Convert each checked file's byte spans against the text used for this check.
+/// Open roots retain these LSP diagnostics across edits to unrelated documents.
+fn render_diagnostics(
+    diagnostics: Vec<EditorDiagnostic>,
+    texts: &BTreeMap<PathBuf, String>,
+) -> BTreeMap<PathBuf, Vec<Diagnostic>> {
+    let mut by_file = BTreeMap::<PathBuf, Vec<EditorDiagnostic>>::new();
+    for diagnostic in diagnostics {
+        by_file
+            .entry(diagnostic.file.clone())
+            .or_default()
+            .push(diagnostic);
+    }
+    by_file
+        .into_iter()
+        .map(|(file, diagnostics)| {
+            let offsets: BTreeSet<_> = diagnostics
+                .iter()
+                .filter_map(|d| d.span)
+                .flat_map(|span| [span.start, span.end])
+                .collect();
+            let positions = if offsets.is_empty() {
+                BTreeMap::new()
+            } else {
+                let disk_text;
+                let text = match texts.get(&file) {
+                    Some(text) => text,
+                    None => {
+                        disk_text = fs::read_to_string(&file).unwrap_or_default();
+                        &disk_text
+                    }
+                };
+                positions_at(text, offsets)
+            };
+            let rendered = diagnostics
+                .into_iter()
+                .map(|d| {
+                    let range = d
+                        .span
+                        .map(|span| Range::new(positions[&span.start], positions[&span.end]))
+                        .unwrap_or_default();
+                    Diagnostic {
+                        range,
+                        severity: Some(match d.severity {
+                            EditorSeverity::Error => DiagnosticSeverity::ERROR,
+                            EditorSeverity::Warning => DiagnosticSeverity::WARNING,
+                        }),
+                        source: Some("bx".into()),
+                        message: d.message,
+                        ..Diagnostic::default()
+                    }
+                })
+                .collect();
+            (file, rendered)
+        })
+        .collect()
+}
+
+/// Keep the editor's spelling so relative imports start at the opened file.
+fn file_path(uri: &Url) -> Option<PathBuf> {
+    if uri.scheme() == "file" {
+        uri.to_file_path().ok()
+    } else {
+        None
+    }
+}
+
+/// Convert sorted byte offsets to LSP UTF-16 positions in one pass over the
+/// text.
+fn positions_at(text: &str, offsets: BTreeSet<usize>) -> BTreeMap<usize, Position> {
+    let mut characters = text.char_indices().peekable();
+    let mut position = Position::default();
+    let mut after_cr = false;
+    offsets
+        .into_iter()
+        .map(|offset| {
+            while let Some((_, c)) = characters.next_if(|&(i, c)| i + c.len_utf8() <= offset) {
+                match c {
+                    '\n' if after_cr => { /* CRLF already advanced the line. */ }
+                    '\r' | '\n' => {
+                        position.line += 1;
+                        position.character = 0;
+                    }
+                    _ => position.character += c.len_utf16() as u32,
+                }
+                after_cr = c == '\r';
+            }
+            (offset, position)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use lsp_types::Url;
+
+    use super::file_path;
+
+    #[test]
+    fn virtual_revisions_do_not_own_disk_buffers() {
+        let revision = Url::parse("git:/workspace/lib.bx?ref=HEAD").unwrap();
+        assert_eq!(file_path(&revision), None);
+    }
+}

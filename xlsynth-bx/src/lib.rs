@@ -8,6 +8,8 @@ mod bx_import;
 pub mod check;
 mod cycle_diagnostic;
 mod dslx_import;
+mod editor;
+mod editor_diagnostic;
 mod effect_diagnostic;
 mod import_link;
 mod import_structs;
@@ -27,6 +29,8 @@ mod warnings;
 
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
+pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
+pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use lower::lower_module;
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,

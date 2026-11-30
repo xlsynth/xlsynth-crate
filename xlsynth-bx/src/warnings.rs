@@ -83,6 +83,28 @@ impl BxWarning {
             file: self.file.as_deref().unwrap_or(root),
         }
     }
+
+    /// Explain this warning without adding a path, position or category.
+    pub fn message(&self) -> String {
+        self.message_for_declaration(&self.declaration)
+    }
+
+    pub(crate) fn message_for_declaration(&self, declaration: &str) -> String {
+        match self.kind {
+            BxWarningKind::CombinationalBlock => format!(
+                "block '{}' has no registers or child instances. Consider defining it as a function.",
+                declaration
+            ),
+            BxWarningKind::MissingBlockTiming => format!(
+                "block '{}' requires an output timing annotation",
+                declaration
+            ),
+            BxWarningKind::UselessStructSplat => {
+                "all struct fields are supplied explicitly. Remove the trailing struct splat."
+                    .into()
+            }
+        }
+    }
 }
 
 impl fmt::Display for BxWarning {
@@ -104,22 +126,12 @@ impl fmt::Display for WarningDisplay<'_> {
         if let Some(pos) = warning.position {
             write!(f, ":{}:{}", pos.line, pos.column)?;
         }
-        write!(f, ": warning[{}]: ", warning.kind.name())?;
-        match warning.kind {
-            BxWarningKind::CombinationalBlock => write!(
-                f,
-                "block '{}' has no registers or child instances. Consider defining it as a function.",
-                warning.declaration
-            ),
-            BxWarningKind::MissingBlockTiming => write!(
-                f,
-                "block '{}' requires an output timing annotation",
-                warning.declaration
-            ),
-            BxWarningKind::UselessStructSplat => f.write_str(
-                "all struct fields are supplied explicitly. Remove the trailing struct splat.",
-            ),
-        }
+        write!(
+            f,
+            ": warning[{}]: {}",
+            warning.kind.name(),
+            warning.message()
+        )
     }
 }
 

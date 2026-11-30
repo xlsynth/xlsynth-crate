@@ -9,7 +9,8 @@ use petgraph::{algo::kosaraju_scc, graphmap::DiGraphMap};
 use xlsynth_pir::IrBits;
 
 use super::{
-    BodyChecker, CheckedEnum, Declarations, StructTable, bits, dependency_order, type_dependencies,
+    BodyChecker, CheckFailure, CheckedEnum, Declarations, StructTable, bits, dependency_order,
+    type_dependencies,
 };
 use crate::ast::{BitTypeAttribute, EnumDef, Expr, Module, ScopedSourceNodes, SourceNode, Type};
 
@@ -79,7 +80,7 @@ impl StructTable<'_> {
         module: &Module,
         position: impl Fn(&str) -> usize,
         zero_binding: impl Fn(&str) -> String,
-    ) -> Result<Vec<(usize, usize)>, String> {
+    ) -> Result<Vec<(usize, usize)>, CheckFailure> {
         let type_positions: BTreeMap<_, _> = module
             .enums
             .iter()
@@ -280,9 +281,12 @@ impl StructTable<'_> {
                 }
                 if let Some(&constant_at) = constant_positions.get(dimension) {
                     if constant_at > position(&def.name) {
-                        return Err(format!(
-                            "module constant '{dimension}' is declared after struct '{}'",
-                            def.name
+                        return Err(CheckFailure::declaration(
+                            &def.name,
+                            format!(
+                                "module constant '{dimension}' is declared after struct '{}'",
+                                def.name
+                            ),
                         ));
                     }
                     at = at.max(constant_at);
@@ -294,18 +298,21 @@ impl StructTable<'_> {
                     .is_some_and(|def| def.is_parametric())
                     && position(dep) > position(&def.name)
                 {
-                    return Err(format!(
-                        "struct template '{dep}' is declared after struct '{}'",
-                        def.name
+                    return Err(CheckFailure::declaration(
+                        &def.name,
+                        format!(
+                            "struct template '{dep}' is declared after struct '{}'",
+                            def.name
+                        ),
                     ));
                 }
                 if let Some(&(type_at, kind)) = type_positions.get(dep) {
                     // An AST without a cross-kind declaration order can index
                     // the struct as soon as its field types are available.
                     if !module.declaration_order.is_empty() && type_at > position(&def.name) {
-                        return Err(format!(
-                            "{kind} '{dep}' is declared after struct '{}'",
-                            def.name
+                        return Err(CheckFailure::declaration(
+                            &def.name,
+                            format!("{kind} '{dep}' is declared after struct '{}'", def.name),
                         ));
                     }
                     at = at.max(type_at);
@@ -338,8 +345,9 @@ impl StructTable<'_> {
 fn layout_order(
     graph: &[(&str, Vec<&str>)],
     preferences: &[Vec<&str>],
-) -> Result<Vec<usize>, String> {
-    let required = dependency_order("struct", graph)?;
+) -> Result<Vec<usize>, CheckFailure> {
+    let required = dependency_order("struct", graph)
+        .map_err(|(i, message)| CheckFailure::declaration(graph[i].0, message))?;
     if preferences.iter().all(Vec::is_empty) {
         return Ok(required);
     }
