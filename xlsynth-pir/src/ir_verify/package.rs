@@ -740,7 +740,7 @@ impl std::fmt::Display for InstantiationPortDirection {
     }
 }
 
-/// Verifies all package members, their references, and their inout hierarchies.
+/// Verifies package members, their references, and block hierarchy invariants.
 ///
 /// Member names must be unique within each kind, and a declared top must
 /// resolve to a member of that kind. Blocks may omit provenance. Among blocks
@@ -749,10 +749,10 @@ impl std::fmt::Display for InstantiationPortDirection {
 /// to the same model block.
 pub fn validate_package(p: &Package) -> Result<(), ValidationError> {
     verify_package_structure(p)?;
-    verify_package_inout_hierarchies(p)
+    verify_cycles_in_hierarchies_with_inouts(p)
 }
 
-/// Checks all package invariants except the inout hierarchy analysis, which
+/// Checks all package invariants except hierarchical cycle analysis, which
 /// can use more precise dependencies after function calls are inlined.
 pub(crate) fn verify_package_structure(p: &Package) -> Result<(), ValidationError> {
     let mut names = HashSet::<(String, MemberType)>::new();
@@ -831,6 +831,73 @@ pub(crate) fn verify_package_structure(p: &Package) -> Result<(), ValidationErro
     Ok(())
 }
 
+/// Tracks the behavioral model assigned to each external module and parameter
+/// binding.
+#[derive(Default)]
+pub(crate) struct ExternModelBindings {
+    bindings: HashMap<String, HashMap<BTreeMap<String, String>, (String, String)>>,
+}
+
+impl ExternModelBindings {
+    /// Indexes external model bindings from an already verified package.
+    pub(crate) fn from_package(package: &Package) -> Result<Self, ValidationError> {
+        let mut bindings = Self::default();
+        for member in &package.members {
+            if let PackageMember::Block(block) = member {
+                bindings.try_insert_block(block)?;
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// Checks an entire block before committing its new external model
+    /// bindings.
+    pub(crate) fn try_insert_block(&mut self, block: &Block) -> Result<(), ValidationError> {
+        let mut pending: HashMap<String, HashMap<BTreeMap<String, String>, (String, String)>> =
+            HashMap::new();
+        for inst in &block.instantiations {
+            let InstantiationKind::BehavioralExternBlock {
+                module_name,
+                parameters,
+                ..
+            } = &inst.kind
+            else {
+                continue;
+            };
+            let first = self
+                .bindings
+                .get(module_name)
+                .and_then(|models| models.get(parameters))
+                .or_else(|| {
+                    pending
+                        .get(module_name)
+                        .and_then(|models| models.get(parameters))
+                });
+            if let Some((first_model, first_instance)) = first {
+                if first_model != &inst.block {
+                    return Err(ValidationError::ExternBlockModelConflict {
+                        module_name: module_name.clone(),
+                        parameters: parameters.clone(),
+                        first_model: first_model.clone(),
+                        first_instance: first_instance.clone(),
+                        model: inst.block.clone(),
+                        instance: format!("{}.{}", block.name, inst.name),
+                    });
+                }
+            } else {
+                pending.entry(module_name.clone()).or_default().insert(
+                    parameters.clone(),
+                    (inst.block.clone(), format!("{}.{}", block.name, inst.name)),
+                );
+            }
+        }
+        for (module_name, models) in pending {
+            self.bindings.entry(module_name).or_default().extend(models);
+        }
+        Ok(())
+    }
+}
+
 /// Checks external module bindings in package order, with an optional block
 /// replacing a member or being appended by the block builder.
 fn verify_extern_block_models<'a>(
@@ -851,38 +918,16 @@ fn verify_extern_block_models<'a>(
     let appended = replacement
         .filter(|(index, _)| *index >= members.len())
         .map(|(_, block)| block);
-    let mut bindings = HashMap::new();
+    let mut bindings = ExternModelBindings::default();
     for block in blocks.chain(appended) {
-        for inst in &block.instantiations {
-            let InstantiationKind::BehavioralExternBlock {
-                module_name,
-                parameters,
-                ..
-            } = &inst.kind
-            else {
-                continue;
-            };
-            let (first_block, first_inst) = bindings
-                .entry((module_name.as_str(), parameters))
-                .or_insert((block, inst));
-            if first_inst.block != inst.block {
-                return Err(ValidationError::ExternBlockModelConflict {
-                    module_name: module_name.clone(),
-                    parameters: parameters.clone(),
-                    first_model: first_inst.block.clone(),
-                    first_instance: format!("{}.{}", first_block.name, first_inst.name),
-                    model: inst.block.clone(),
-                    instance: format!("{}.{}", block.name, inst.name),
-                });
-            }
-        }
+        bindings.try_insert_block(block)?;
     }
     Ok(())
 }
 
-/// Checks inout hierarchies on the same package snapshot that passed
-/// `verify_package_structure`, reusing each child's dependency summary.
-pub(crate) fn verify_package_inout_hierarchies(p: &Package) -> Result<(), ValidationError> {
+/// Checks ordinary dataflow in hierarchies containing inouts after structural
+/// verification, refining false whole-node feedback when necessary.
+pub(crate) fn verify_cycles_in_hierarchies_with_inouts(p: &Package) -> Result<(), ValidationError> {
     let mut hierarchy = InoutHierarchy::default();
     let mut with_inouts = HashSet::new();
     for member in &p.members {
@@ -1006,13 +1051,23 @@ fn validate_block_with(
     member_index: usize,
     lookup: CalleeLookup<'_, '_>,
 ) -> Result<(), ValidationError> {
+    let prior_blocks = collect_prior_blocks(parent, member_index);
+    validate_block_with_targets(f, &|name| prior_blocks.get(name).copied(), lookup)
+}
+
+/// Checks one new block against the blocks and functions visible at its
+/// insertion point.
+pub(crate) fn validate_block_with_targets<'p>(
+    f: &Block,
+    get_block: &dyn std::ops::Fn(&str) -> Option<&'p Block>,
+    lookup: CalleeLookup<'_, '_>,
+) -> Result<(), ValidationError> {
     validate_block_ports(f)?;
     validate_block_resources(f)?;
-    let prior_blocks = collect_prior_blocks(parent, member_index);
-    for inst in f.instantiations.iter() {
+    for inst in &f.instantiations {
         match &inst.kind {
             InstantiationKind::Block | InstantiationKind::BehavioralExternBlock { .. }
-                if !prior_blocks.contains_key(&inst.block) =>
+                if get_block(&inst.block).is_none() =>
             {
                 return Err(ValidationError::InstantiationBlockNotFound {
                     func: f.name.clone(),
@@ -1020,7 +1075,7 @@ fn validate_block_with(
                     block: inst.block.clone(),
                 });
             }
-            InstantiationKind::Extern if parent.get_fn(&inst.block).is_none() => {
+            InstantiationKind::Extern if lookup.get(&inst.block).is_none() => {
                 return Err(ValidationError::InstantiationForeignFunctionNotFound {
                     func: f.name.clone(),
                     instantiation: inst.name.clone(),
@@ -1028,12 +1083,12 @@ fn validate_block_with(
                 });
             }
             _ => {
-                // The declared target exists with the kind required by this
-                // instance.
+                // Opaque targets are inline, and other targets were resolved
+                // above.
             }
         }
     }
-    let instantiation_info = build_instantiation_info(f, &prior_blocks, parent)?;
+    let instantiation_info = build_instantiation_info(f, get_block, lookup)?;
     validate_graph_with(
         f,
         Some(lookup),
@@ -1046,7 +1101,7 @@ fn validate_block_with(
         Some(&instantiation_info),
         true,
     )?;
-    validate_inout_bindings(f, &prior_blocks)?;
+    validate_inout_bindings(f, get_block)?;
     validate_block_registers(f)
 }
 
@@ -1129,22 +1184,16 @@ pub(crate) fn validate_opaque_extern_ports(ports: &[OpaqueExternPort]) -> Result
 }
 
 /// Checks declared net types, local drivers, and bindings of all child inouts.
-fn validate_inout_bindings(
+fn validate_inout_bindings<'p>(
     block: &Block,
-    prior: &HashMap<String, &Block>,
+    get_block: &dyn std::ops::Fn(&str) -> Option<&'p Block>,
 ) -> Result<(), ValidationError> {
     let error = |reason: String| ValidationError::BlockInvariantViolation {
         block: block.name.clone(),
         reason,
     };
-    let mut net_indices = HashMap::new();
-    for (index, net) in block.inout_nets.iter().enumerate() {
-        if net.name.is_empty() || net_indices.insert(net.name.as_str(), index).is_some() {
-            return Err(error(format!(
-                "empty or duplicate inout net name '{}'",
-                net.name
-            )));
-        }
+    let nets = crate::inout::InoutNetMap::new(&block.inout_nets).map_err(error)?;
+    for net in &block.inout_nets {
         if !is_valid_inout_type(&net.ty) {
             return Err(error(format!(
                 "inout net '{}' requires a nonempty, token-free type",
@@ -1156,7 +1205,7 @@ fn validate_inout_bindings(
     let mut expected = BTreeMap::new();
     for inst in &block.instantiations {
         if let Some(child_name) = inst.referenced_block() {
-            let child = prior[child_name];
+            let child = get_block(child_name).expect("child block missing after target validation");
             for port in child.inout_ports() {
                 let Some(NodePayload::ExtInoutPort {
                     name, port_type, ..
@@ -1181,9 +1230,9 @@ fn validate_inout_bindings(
     // can be distinguished from binding an ordinary port or unknown instance.
     let mut bound = HashSet::new();
     let mut drivers = HashSet::new();
-    let mut connections = vec![false; block.inout_nets.len()];
+    let mut connections = vec![Vec::new(); block.inout_nets.len()];
     for node in &block.nodes {
-        let (name, actual_type) = match &node.payload {
+        let (binding, actual_type) = match &node.payload {
             NodePayload::ExtInoutPort {
                 name,
                 net,
@@ -1197,12 +1246,27 @@ fn validate_inout_bindings(
                 }
                 (net, port_type)
             }
-            NodePayload::ExtInoutRead { net } => (net, &node.ty),
-            NodePayload::ExtInoutDrive { net, drive, .. } => {
-                if !drivers.insert(net) {
-                    return Err(error(format!("duplicate driver for inout net '{net}'")));
+            NodePayload::ExtInoutRead { net } | NodePayload::ExtInoutDrive { net, .. } => {
+                let index = nets.index(net).map_err(error)?;
+                let def = &nets.nets[index];
+                let ty = if let NodePayload::ExtInoutDrive { drive, .. } = &node.payload {
+                    if !drivers.insert(net) {
+                        return Err(error(format!("duplicate driver for inout net '{net}'")));
+                    }
+                    block.get_node_ty(*drive)
+                } else {
+                    &node.ty
+                };
+                if ty != &def.ty {
+                    return Err(error(format!(
+                        "{} node {} references net '{net}' of type {}, got {ty}",
+                        node.payload.get_operator(),
+                        node.text_id,
+                        def.ty
+                    )));
                 }
-                (net, block.get_node_ty(*drive))
+                connections[index].push(0..def.ty.bit_count());
+                continue;
             }
             NodePayload::ExtInstantiationInout {
                 instantiation,
@@ -1224,27 +1288,42 @@ fn validate_inout_bindings(
             }
             _ => continue,
         };
-        let &index = net_indices
-            .get(name.as_str())
-            .ok_or_else(|| error(format!("undeclared inout net '{name}'")))?;
-        let ty = &block.inout_nets[index].ty;
-        if actual_type != ty {
-            return Err(error(format!(
-                "{} node {} references net '{name}' of type {ty}, got {actual_type}",
+        let spans = nets.resolve(binding, actual_type).map_err(|reason| {
+            error(format!(
+                "{} node {} {reason}",
                 node.payload.get_operator(),
                 node.text_id
-            )));
+            ))
+        })?;
+        for span in spans {
+            connections[span.net].push(span.net_start..span.net_start + span.width);
         }
-        connections[index] = true;
     }
     if let Some((inst, pin)) = expected.keys().find(|endpoint| !bound.contains(*endpoint)) {
         return Err(error(format!("missing inout binding {inst}.{pin}")));
     }
-    for (net, connected) in block.inout_nets.iter().zip(connections) {
-        if !connected {
+    for (net, mut ranges) in block.inout_nets.iter().zip(connections) {
+        if ranges.is_empty() {
             return Err(error(format!(
                 "inout net '{}' has no connections",
                 net.name
+            )));
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        let width = net.ty.bit_count();
+        let mut covered = 0;
+        let mut holes = Vec::new();
+        for r in ranges.into_iter().chain(std::iter::once(width..width)) {
+            if r.start > covered {
+                holes.push(format!("[{}:{}]", r.start - 1, covered));
+            }
+            covered = covered.max(r.end);
+        }
+        if !holes.is_empty() {
+            return Err(error(format!(
+                "inout net '{}' has uncovered bits {}",
+                net.name,
+                holes.join(", ")
             )));
         }
     }
@@ -2277,10 +2356,10 @@ fn collect_prior_blocks<'a>(
     prior
 }
 
-fn build_instantiation_info(
+fn build_instantiation_info<'p>(
     block: &Block,
-    prior_blocks: &std::collections::HashMap<String, &Block>,
-    parent: &Package,
+    get_block: &dyn std::ops::Fn(&str) -> Option<&'p Block>,
+    lookup: CalleeLookup<'_, '_>,
 ) -> Result<BTreeMap<String, InstantiationInfo>, ValidationError> {
     let mut info_map = BTreeMap::new();
     for inst in &block.instantiations {
@@ -2312,10 +2391,12 @@ fn build_instantiation_info(
             continue;
         }
         if inst.kind == InstantiationKind::Extern {
-            let foreign_function = parent
-                .get_fn(&inst.block)
+            let foreign_function = lookup
+                .get(&inst.block)
                 .expect("foreign function missing after target validation");
-            validate_fn_signature(foreign_function)?;
+            if matches!(lookup, CalleeLookup::Unverified(_)) {
+                validate_fn_signature(foreign_function)?;
+            }
             let mut input_types = BTreeMap::new();
             for param in foreign_function.param_nodes() {
                 collect_external_port_types(param.param_name(), &param.ty, &mut input_types);
@@ -2332,9 +2413,12 @@ fn build_instantiation_info(
             );
             continue;
         }
-        let callee = prior_blocks
-            .get(&inst.block)
-            .expect("prior block missing after check");
+        let callee =
+            get_block(&inst.block).ok_or_else(|| ValidationError::InstantiationBlockNotFound {
+                func: block.name.clone(),
+                instantiation: inst.name.clone(),
+                block: inst.block.clone(),
+            })?;
         let input_types = callee
             .input_ports()
             .map(|port| {

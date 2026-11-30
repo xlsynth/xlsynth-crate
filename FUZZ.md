@@ -180,6 +180,18 @@ Compares BX and DSLX array literal acceptance and element values, including a tr
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_array_literals`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_array_literals.rs
+
+Compares BX and pinned DSLX when an imported function takes an array of signed or unsigned bits. The caller repeats a single let-bound literal and passes the array inline, through lets and aliases, or after tuple destructuring. Decimal, binary, hexadecimal, explicitly typed, and independently written elements distinguish valid signed bit patterns from out-of-range integers. The DSLX reference gives the binding its inferred element type before building the array. Accepted calls compare every lane against native IR and DSLX constant evaluation.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_array_literals -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_array_ranges.rs
+
+Compares exclusive and inclusive array-valued ranges in BX with pinned DSLX. Endpoints vary from zero to 129 bits and include signed crossings through zero, both extrema and carries across bit 63. Direct returns also exercise contextually typed bounds. Signed calls compare shared and distinct hexadecimal bounds. Programs return, pass, index and nest the arrays, construct them from constants or constexpr calls, and instantiate the same function with different bounds. The target compares complete results against DSLX constexpr execution and compiled IR. Empty ranges use the pinned bytecode interpreter because the converter cannot emit an empty array literal. Rejected cases exercise descending ranges, runtime bounds, and incompatible endpoint or result types.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_array_ranges -- -max_len=14 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_bits_array_casts.rs
 
 The target compares BX bits-to-array and array-to-bits casts with pinned DSLX. It varies signed, unsigned and Boolean types, zero-width and wide elements, empty arrays, and asymmetric bit patterns to expose reversed elements or slices. It checks module constants and runtime values against DSLX IR and also checks unsigned casts against DSLX constexpr evaluation. Signed cases use compiled DSLX because the pinned bytecode interpreter cannot flatten signed elements and assigns unsigned tags to cast results. Unequal packed widths and casts involving nested arrays, tuples, structs or enums must fail typechecking.
@@ -191,6 +203,12 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 Generates calls to pure DSLX builtins in BX module constants, local functions, and combinational blocks. It compares source acceptance, constant values, and runtime results against pinned DSLX. The target varies signedness, zero-width and wide operands, aggregate shapes, selector masks, and indices near clipping boundaries. It also generates calls with extra arguments and incompatible operand types, and uses unary builtins as named `map` callbacks. It compares the sum of multiply partial products because the interpreters may split the product differently. It checks `ceillog2` in constants and uses DSLX constexpr execution for decode widths the pinned IR converter cannot lower.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_builtins`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_derive_to_bits.rs
+
+Compares `#[derive(ToBits)]` on BX structs with pinned DSLX. Generated records vary field declaration order, signedness, widths up to 129 bits, tuples, arrays, enums, nested derived structs, empty fields and value parameters. Local functions, blocks, named map callbacks and imported records exercise the method on runtime values. A module constant checks its packed unsigned type and value. The target compares BX block IR with concrete DSLX calls and compiled DSLX IR. Empty array fields use concrete DSLX calls because the pinned converter cannot lower the empty value. Rejected calls check missing derives, conflicting field names, incorrect receiver types, extra arguments and incorrect result widths.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_derive_to_bits -- -max_len=12 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_enums.rs
 
@@ -205,13 +223,18 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 Compares scalar `match` in BX blocks and local functions against pinned DSLX
 source checking, native bytecode execution and hardware IR. The generator
 varies signedness and widths up to 129 bits, literals, alternatives, wildcards,
-and exclusive and inclusive ranges. It generates exhaustive partitions,
-coverage gaps, partial overlaps, freely combined patterns and malformed
+whole-subject bindings, and exclusive and inclusive ranges. It generates
+exhaustive partitions, coverage gaps, partial overlaps, freely combined patterns and malformed
 arms. Match subjects include names, function calls and unsized literals, so
 both the subject and the patterns can supply the first concrete bit width.
 Signed patterns also vary the spelling of negative literals whose magnitude
-uses the full width. Result arms mix unsized literals with explicit signed
+uses the full width. Fresh whole-subject names supply scalar and aggregate
+results. Rejected cases cover a rest marker on a scalar and bindings in
+multi-pattern arms. Result arms mix unsized literals with explicit signed
 values and local calls, both directly and inside aggregate results.
+For a let-bound high-bit hexadecimal literal inside a result arm, BX infers
+the signed width from the match. The DSLX reference declares that width on
+the binding so both executions compare the same bit pattern.
 For runtime subjects, the target exercises every pattern endpoint and its
 immediate neighbors alongside random inputs. Distinct arm results expose priority inversions,
 and an array read confined to the zero arm exposes eager evaluation of
@@ -228,14 +251,43 @@ XLSYNTH_TOOLS=/path/to/pinned/tools cargo +nightly fuzz run fuzz_bx_dslx_scalar_
 Compares tuple `match` in BX blocks and local functions with pinned DSLX
 source checking, concrete execution, and compiled IR. The generator varies
 nested tuple shapes, singleton and unit patterns, alternatives, and leaves
-with booleans, wildcards, constants, and signed or unsigned ranges. Generated
+with booleans, wildcards, constants, fresh bindings, and signed or unsigned ranges. Generated
 coverage partitions, gaps, and overlaps detect exhaustiveness and first-match
 priority errors. Concrete inputs cross range endpoints with the Boolean
-combinations to exercise overlapping arms and nested field projections.
-Rejected programs exercise redundant patterns and incorrect tuple arity or
-leaf signedness.
+combinations to exercise overlapping arms. Some arms compute their result
+from a bound scalar or tuple, including in the final catch-all pattern. Reusing
+names for different fields in successive arms checks that projections are scoped
+to the selected arm. A whole-subject binding can return the complete nested tuple.
+Rest markers appear before and after projected fields, inside nested patterns
+and on unit tuples. The number of skipped fields varies down to zero.
+Repeated references to a declared constant check that both fields must match,
+including cases where only the first or last field matches. Replacing those
+references with a repeated fresh name checks BX's duplicate-binding diagnostic
+and pinned DSLX's acceptance of the same tuple pattern. Calls on constant
+tuples compare BX and DSLX compile-time results for the same bindings.
+Rejected programs exercise redundant patterns, incorrect tuple arity or leaf
+signedness, multiple rest markers at one level, bindings in alternatives, and a
+binding used outside its arm.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_tuple_match`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_unroll_arrays.rs
+
+Compares BX structural and counted array folds with the same `unroll_for!` in pinned DSLX IR and constexpr execution. Runtime seeds and arrays exercise signed and unsigned elements, nested tuple binders, tuple carries, and order-sensitive arithmetic. The BX `product<X, Y>()` example supplies coordinates for runtime array reads and value-parametric calls. A nested DSLX loop supplies the reference coordinates for empty, singleton, and nonsquare grids. The target detects element reordering, incorrect tuple projections, lost constexpr coordinates, and changes to the seed on empty folds.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_unroll_arrays -- -max_len=13 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_unroll_map.rs
+
+Compares a pure BX `unroll_map!` in a length-parametric function with an ordinary map in pinned DSLX. Four runtime input sets select between arrays of scalars or nested tuples. BX either binds the array elements directly or indexes the array from an inclusive or exclusive range with a compile-time start and length. DSLX maps directly over the selected array in both cases. The body captures a runtime bias and returns a scalar, tuple, or array. Comparing the complete results against both native IR and native constexpr execution detects differences in range bounds, lane order, tuple projections, captured values, and width conversion. Pinned DSLX rejects an ordinary map over an empty array, and its IR value API cannot construct empty arrays. The zero-length case therefore compares the size of a typed BX result with DSLX constexpr evaluation of the corresponding typed empty array.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_unroll_map -- -max_len=12 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_unroll_map_clocked.rs
+
+Compares a BX `unroll_map!` over row-major grid coordinates with an explicit `unroll_for!` over flat indices. Both instantiate a register per coordinate on rectangular grids up to 3 by 3. Each clock edge drives independent lane data, enables, and clears. A host model checks all output lanes across resets, held values, and enabled updates that depend on the previous register value. Comparing the complete arrays after every edge detects reordered outputs, crossed inputs, or shared state between child instances.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_unroll_map_clocked -- -max_len=128 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_unroll_types.rs
 
@@ -257,7 +309,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_counted_for --s
 
 Compares `map` in BX blocks and local functions with pinned DSLX typechecking, concrete calls, and compiled IR. Named callbacks exercise local functions, inferred width-parametric DSLX imports, and BX callback parameters. Both `map(xs, f)` and `map(xs, |x| f(x))` in BX must produce DSLX's named-map result for the same arrays or typed ranges, including aggregate elements and results. Invalid cases vary arity, element widths, shadowing, and non-array inputs. For untyped literal arrays and ranges, the target checks the actual DSLX element width when typechecking permits a wider named parameter.
 
-Anonymous callbacks vary bit widths, signedness, nested maps, helper calls, result shapes, and invalid annotations. Runtime inputs exercise captures of parameters, shadowed lets, outer map elements, and counted-loop indices, carries, and local bindings. Module constants exercise compile-time capture evaluation. The target detects lost or misresolved captures, incorrect types, and element reordering. It checks BX rejection against DSLX's executable element width when a wider annotation would change a literal input, a constant callback result, or a captured loop index or literal. In those cases DSLX can accept the annotation while returning narrower values, including through scalar and tuple-destructured aliases. Captured callbacks returning tuple or array literals use result annotations because the pinned typechecker cannot infer their result. Capture-free callbacks with inferred aggregate literals use concrete execution because the converter emits unparsable helper names.
+Anonymous callbacks vary bit widths, signedness, nested maps, helper calls, result shapes, and invalid annotations. Runtime inputs exercise captures of parameters, shadowed lets, outer map elements, and counted-loop indices, carries, and local bindings. Module constants exercise compile-time capture evaluation. The target detects lost or misresolved captures, incorrect types, and element reordering. It checks BX rejection against DSLX's executable element width when a wider annotation would change a literal input, a constant callback result, or a captured loop index. A named loop-local literal can acquire the annotated callback result type in BX. That case compares against a DSLX capture declared at the inferred width. In those cases DSLX can accept the annotation while returning narrower values, including through scalar and tuple-destructured aliases. Captured callbacks returning tuple or array literals use result annotations because the pinned typechecker cannot infer their result. Capture-free callbacks with inferred aggregate literals use concrete execution because the converter emits unparsable helper names.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_map_lambda --sanitizer none`.
 
@@ -269,13 +321,21 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_parame
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_type_parametrics.rs
 
-Generates calls to a pure BX zip function over arrays with independently chosen element and result types. Inferred lengths, explicit lengths, named generic identity maps, and callbacks returning records, tuples, arrays, or bits exercise type binding and specialization reuse. The generated callback compares an inferred zero with a typed operand in either order and can return an all-zero value through a result-inferred BX factory. The DSLX reference supplies the concrete types to `zero!`. The target checks acceptance against concrete DSLX signatures and compares BX IR with unrolled DSLX calls in compiled IR and concrete evaluation. It catches misbound nominal types, mismatched lengths, and incorrect callback results or element order.
+Generates calls to a pure BX zip function over arrays with independently chosen element and result types. Calls supply zero to three leading type arguments before the named callback. Inferred lengths, explicit lengths, named generic identity maps, and callbacks returning records, tuples, arrays, or bits exercise type binding and specialization reuse. The generated callback compares an inferred zero with a typed operand in either order and can return an all-zero value through a result-inferred BX factory. The DSLX reference supplies the concrete types to `zero!`. The target checks acceptance against concrete DSLX signatures and compares BX IR with unrolled DSLX calls in compiled IR and concrete evaluation. It catches misbound nominal types, mismatched lengths, and incorrect callback results or element order.
+
+Additional families compare explicit function type arguments with native DSLX functions under `#![feature(generics)]`. A phantom type changes a function's result through `bit_count<T>()` while its runtime signature stays fixed. Calls over arrays vary the declaration order of type and value parameters, positional prefixes, aliases, and explicit or inferred map callbacks. Repeated specializations cover scalar, tuple, array, and nominal element types. The oracle checks rejection of missing, conflicting, wrong-kind, nonconstant, or excess arguments and compares BX IR, native DSLX IR, and concrete DSLX results for accepted calls. For a BX call that skips a leading type parameter to bind a dimension, the DSLX call supplies the corresponding element type explicitly.
+
+Generated structural type arguments can also name a public DSLX alias imported by both programs.
+
+BX and native DSLX callers also import the same generic functions from a `.x` module. Direct calls and named maps bind a phantom type, infer an element type and array length, and override trailing value and type defaults. The target varies caller-local aliases, scalar, tuple, array and imported record types. An explicit element type supplies context for unsized data literals in direct calls and determines the type of a subsequent value argument in a second helper. The program returns that bound value alongside the runtime data. Two phantom types with different bit counts share a runtime signature, exposing accidental specialization reuse. Invalid prefixes exercise kind, type, length, constantness, name resolution and arity checks.
+
+Defaulted calls compare the inferred widths and values of literals, tuples, arrays, factories, and named maps. A type default can depend on an earlier width and element type. Conflicting data or result types must be rejected when the argument is omitted. In multi-module cases the default names a private library alias and the explicit override names a different type with the same spelling in the caller.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_type_parametrics --sanitizer none`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_value_parametrics.rs
 
-Generates direct calls and named maps over value-parametric BX functions and imported DSLX functions. It compares acceptance, BX block IR, native DSLX IR, and concrete DSLX evaluation. Calls vary positional prefixes, inferred widths and signedness, dependent defaults, and scalar or nominal values. Inputs include nested aggregates, inline literals, and let-bound values. Repeated calls with equal runtime signatures exercise specialization reuse, including bindings that differ above bit 63. Rejected cases check conflicting or missing dimensions, nonconstant actuals, and nominal values from the wrong declaration.
+Generates direct calls and named maps over value-parametric BX functions and imported DSLX functions. It compares acceptance, BX block IR, native DSLX IR, and concrete DSLX evaluation. Calls vary positional prefixes, inferred widths and signedness, dependent defaults, and scalar or nominal values. Inputs include nested aggregates, inline literals, and let-bound values. For a tuple binding whose fields share a callee dimension, the DSLX reference gives the binding that shape explicitly. Repeated calls with equal runtime signatures exercise specialization reuse, including bindings that differ above bit 63. Rejected cases check conflicting or missing dimensions, nonconstant actuals, and nominal values from the wrong declaration.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_value_parametrics --sanitizer none`.
 
@@ -285,17 +345,46 @@ Generates type-generic BX blocks with named callbacks, flattens their combinatio
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_block_callbacks --sanitizer none`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_block_port_dimensions.rs
+
+Compares BX block port signatures with value-parametric signatures on pinned DSLX functions. Generated bit widths and array lengths compose arithmetic, boolean conditionals, local function calls, and `ceillog2`, including zero-width results at one and width changes just above powers of two. Dimensions can also depend on `bit_count<T>()` of a tuple input. DSLX uses the concrete tuple type BX infers. Scalar, tuple, and nested array ports exercise both input and result checks. Concrete callers supply matching dimensions or change one width or length on either side of the call. Accepted programs compare flattened BX Block IR with DSLX IR and constexpr values. Empty arrays use their outer length as the observable result for comparison with DSLX constexpr evaluation.
+
+Signedness can come from a Boolean block parameter in `xN[S][N]`. Native and imported structs also forward block parameters into their port types, including inside tuples and arrays. Widening the returned payload exposes an incorrect signedness, while changing a phantom Boolean checks that callers reject different struct specializations with identical field layouts.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_block_port_dimensions -- -max_len=14 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_block_value_parametrics.rs
 
-Compares explicit `u32` value parametrics on BX blocks with DSLX functions.
-Calls vary literal, named and braced constant arguments, inferred payload
-types, and forwarding through a second template. A structural unroll uses
-the value as its bound. Repeated calls at equal and distinct bounds exercise
-specialization reuse with unchanged port types. Invalid samples cover missing,
-extra, mistyped, and runtime arguments. The target checks source acceptance
-and compares flattened BX Block IR with both compiled and constexpr DSLX.
+Compares value-parametric BX blocks with native DSLX functions. Generated
+unsigned, signed, aliased, and enum bindings include pairs that differ only
+above bit 63. Dependent formals exercise a width inferred from an input port,
+a default computed at that width, and a value whose type comes from an inferred
+type parameter. The DSLX reference spells out the concrete width of an explicitly
+supplied dependent value where the pinned typechecker requires it. Tuple and
+array bindings use either an alias or a type inferred from the input port.
+Inferred aggregates return the entire bound value, including when a BX caller
+supplies untyped elements. The generic DSLX reference passes the concrete type
+alongside explicit values. It binds untyped aggregate literals to a typed local
+because pinned DSLX can narrow inline tuple members or generate duplicate IR
+function names for inline signed arrays. Mutations
+change the arity, length, or element signedness. Other families
+use scalar bindings for structural unrolls and record fields for array lengths.
+Calls vary defaults, local and module constants, inline values,
+forwarding, and repeated specialization. Invalid samples cover missing, extra,
+mistyped, runtime, and wrong nominal arguments as well as mismatched ports.
+Accepted programs compare flattened BX Block IR with DSLX IR and constexpr
+execution.
 
-Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_block_value_parametrics --sanitizer none`.
+Type-parametric calls specialize a raw port from `bit_count<T>()`. BX and DSLX
+select the type explicitly or through a default referring to an earlier value
+or type. The generated caller changes, repeats, and overrides specializations
+with scalar, tuple, array, aliased, and nominal types. A mismatched raw port
+checks that the supplied type or declared default constrains the input width.
+Generated defaults also distinguish an earlier module alias from a later binder
+of the same name and check rejection when the later binder is its only declaration.
+A self-referential type default is exercised with and without an explicit argument.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_block_value_parametrics -- -max_len=14 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_clocked_test.rs
 
@@ -342,9 +431,22 @@ Run from `xlsynth-bx` with `XLSYNTH_TOOLS=/path/to/pinned/tools cargo +nightly f
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_block_let_patterns.rs
 
-Compares destructuring lets in BX blocks with the same patterns in DSLX functions. Generated programs vary nested tuple shapes, wildcards, rest spans, type annotations, inferred integer fields, lexical shadowing, and direct or child-block initializers. Invalid patterns exercise duplicate binders, extra rest markers, and shape or type mismatches. Accepted programs return selected fields or compare inferred operands, including decimal and radix-prefixed values of different widths and signs inside structural unrolls. The target compares BX block IR with compiled DSLX IR and native DSLX evaluation on shared inputs. For implicit conversions that can abort the pinned converter, it first checks the original source with both frontends, then uses explicit casts or native array-element unification to give the DSLX execution probe the common operand type.
+Compares destructuring lets in BX blocks with the same patterns in DSLX functions. Generated programs vary nested tuple shapes, wildcards, rest spans, type annotations, inferred integer fields, lexical shadowing, and direct or child-block initializers. Invalid patterns exercise duplicate binders, extra rest markers, and shape or type mismatches. Accepted programs return selected fields or compare inferred operands, including decimal and radix-prefixed values of different widths and signs inside structural unrolls. The target compares BX block IR with compiled DSLX IR and native DSLX evaluation on shared inputs. The DSLX reference annotates a destructured value when a function argument fixes its type in BX. Comparisons of inferred operands use native array-element inference to retain their common width during DSLX execution.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_block_let_patterns --sanitizer none`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_binding_inference.rs
+
+Compares a BX integer literal binding with the same declaration explicitly typed
+in BX and DSLX. Programs vary width, signedness, aliases, use order, and whether
+the constraint comes from a function argument or a generic block result.
+Equality with a second bare literal exercises inference of the smallest
+shared type, including when one tuple pattern binds both operands.
+Other samples infer the result of a `zero!()` initializer from later calls.
+Bitwise inversion and widening expose stale minimum-width values in lowered IR.
+Conflicting uses must fail for both widths and signedness.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_binding_inference --sanitizer none`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_const_assert.rs
 
@@ -357,6 +459,32 @@ Direct assertions exercise untyped integer literals. Let-bound literal predicate
 For let-bound `ceillog2` predicates the target compares BX IR with concrete DSLX execution. The v0.62.0 IR converter can report a missing invocation name for these otherwise valid calls.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_const_assert -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_const_if.rs
+
+Compares `const if` chains in parametric BX functions and blocks with pinned DSLX functions. Calls vary Boolean flags and widths through 129 bits and select between scalars, arrays, and tuples. Comparisons, indices, loop bounds, accumulator seeds, and inferred parametric arguments exercise contextual typing of the selected expression. The target checks acceptance and compares BX block outputs with both DSLX IR and DSLX constexpr results. Cases in skipped arms distinguish unknown names and malformed struct constructors from deferred lookup of members on a visible type.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_const_if -- -max_len=12 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_const_match.rs
+
+Compares expression-form `const match` in BX functions and combinational blocks with pinned DSLX. Repeated specializations select among runtime scalars, arrays, and tuples. Cases vary signed ranges, named alternatives, enum members, constants differing above bit 63, and nested tuple bindings used as values or type widths. Selected arms also exercise signed literals and inferred bit patterns. Negative cases cover missing arms, invalid patterns, runtime inputs read by a destructured or discarded subject-local let, and name, assertion, and type errors in skipped arms.
+
+The target compares lowered BX outputs with DSLX IR and concrete DSLX calls. For tuple binders read as arm values, both frontends check the original source and the DSLX value reference uses an ordinary `match` on the same constant tuple. The pinned v0.65.2 bytecode emitter and IR converter cannot read these binders in a `const match` arm.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_const_match -- -max_len=12 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_structural_const_match.rs
+
+Compares BX structural `const match` with an equivalent `const if` chain in a block let, an indexed fold, and structural maps. Overlapping ranges, alternatives, and tuple-bound indices select a capture register, an inverting register, or a combinational bypass. The target checks the number, names, and targets of the lowered child instances. A register model checks every output lane across two synchronous resets and changing inputs, exposing incorrect arm priority, stale pattern bindings, and shared or miswired state.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_structural_const_match -- -max_len=12 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_annotation_scope.rs
+
+Moves the same conditional width or signedness expression among function and block parameters and results, typed lets, and function-local type aliases. An alias uses the expression directly or through a preceding let. The DSLX reference uses the corresponding function signature for each block. It compares source acceptance with the template unused, specialized once, and specialized repeatedly in different orders. A data parameter shadows a module constant, a branch-local let shadows the data parameter, and skipped arms can refer to unknown or later declarations. For accepted programs it compares the inferred width, signedness, and widened value on shared inputs against compiled DSLX IR and native constexpr evaluation.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_annotation_scope -- -max_len=4 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_local_declarations.rs
 
@@ -382,6 +510,12 @@ Compares concrete module type aliases in BX and pinned DSLX. Generated chains re
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_type_aliases -- -max_len=13 -len_control=0`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_bit_type_attributes.rs
+
+Compares `MIN`, `MAX`, and `ZERO` on fixed-width bit types and aliases with pinned DSLX. It varies width (including zero, one, and above 64), signedness, local and imported aliases, match patterns, and repeated calls at different parametric types. The oracle checks inferred constant types and values, native execution, and lowered BX and DSLX results. It also checks enum members sharing attribute names and rejection of unknown attributes, shadowed types, non-bit receivers, and unsupported receiver spellings.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_bit_type_attributes -- -max_len=12 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_module_graph.rs
 
 Generates small DSLX module graphs with two distinct, same-shaped structs,
@@ -397,9 +531,9 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_module_graph --
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs
 
-Generates DSLX structs with two value parameters and two specializations that share a field layout. One parameter can be absent from the fields, or both can contribute to the same field width. BX blocks and local functions use concrete specializations in signatures, let annotations, and struct constructions alongside public aliases and inferred call results. The generator varies bare and typed `u32` arguments, omitted trailing defaults, and module-qualified and directly imported struct names. The DSLX reference qualifies imported constructors. Both frontends evaluate a consumer that observes both parameters on shared inputs and reject passing or assigning a result of the other specialization. This exposes lost bindings, incorrect specialization reuse, and field layout errors.
+Generates imported DSLX structs with two value parameters. For two `u32` parameters, one can be phantom or both can contribute to the same field width. For a `bool` and a `u32`, the Boolean can select field signedness with `xN[S][N]` or distinguish records with identical field types. The generator varies parameter order, Boolean and integer literal spellings, omitted trailing defaults, public aliases, and qualified or directly imported struct names. An imported function infers the returned record’s Boolean and width from a scalar argument. BX and pinned DSLX widen the inferred record’s field with its high bit set at widths from 1 through 129, making lost signedness observable. Both frontends also compare inferred parameter values, check the stamp inherited from a struct update in the two-`u32` cases, and reject passing or assigning an incompatible specialization.
 
-Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_imported_struct_parametrics --sanitizer none`.
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_struct_parametrics -- -max_len=13 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_mixed_struct_parametrics.rs
 

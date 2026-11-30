@@ -5,18 +5,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write};
 
-use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 
 use crate::ast::{
-    Expr, Param, ScopedSourceNodes, SourceNode, StructArgument, StructArgumentRef, StructDef,
-    StructLiteralArgs, StructParametricRef, Type,
+    Expr, Param, SourceNode, StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef,
+    Type,
 };
 use crate::builtin::BuiltinOp;
 use crate::typed::{BoundParametricValue, TypedExpr, bits};
 
 use super::counted_for::CarryContext;
-use super::generic_blocks::{Bindings, has_block_dimension};
+use super::generic_blocks::Bindings;
 use super::generic_inputs::Input;
 use super::value_parametrics::{
     ExplicitScope, InferredBindings, TypeArgumentCopies, dimension_type,
@@ -27,6 +26,7 @@ use super::{
 };
 
 /// The source identity and bindings of an interned nominal type.
+#[derive(Clone)]
 pub(super) struct StructInstance<'m> {
     pub(super) template: &'m StructDef,
     pub(super) args: Vec<BoundStructArgument>,
@@ -251,14 +251,6 @@ impl<'m> StructTable<'m> {
     }
 }
 
-/// Convert a checked u32 parametric to the canonical binding representation.
-fn binding_value(value: &IrValue) -> Result<u32, String> {
-    let bits = value.as_bits().map_err(|e| e.to_string())?;
-    ir_bits_to_usize(bits)
-        .and_then(|value| u32::try_from(value).ok())
-        .ok_or_else(|| "struct value parametric does not fit in u32".into())
-}
-
 impl<'m> BodyChecker<'_, 'm> {
     /// Find the value substituted for a bare formal in a struct declaration.
     pub(super) fn direct_struct_binding(&self, expr: &Expr) -> Option<(&Type, &IrValue)> {
@@ -293,6 +285,107 @@ impl<'m> BodyChecker<'_, 'm> {
             .ok_or_else(|| format!("forwarded {source} value does not fit {target}"));
         }
         self.parametric_value(expr, target)
+    }
+
+    /// Check a written value against the struct formal's declared type.
+    fn bind_struct_argument(
+        &mut self,
+        arg: StructArgumentRef<'_>,
+        ty: Type,
+    ) -> Result<BoundParametricValue, String> {
+        let value = match arg {
+            StructArgumentRef::Value(expr) => self.struct_argument_value(expr, &ty)?,
+            StructArgumentRef::Integer(value) => self.parametric_value(
+                &Expr::Literal {
+                    ty: None,
+                    text: value.to_string(),
+                },
+                &ty,
+            )?,
+            StructArgumentRef::Type(_) => return Err("expected a struct value argument".into()),
+        };
+        Ok(BoundParametricValue { ty, value })
+    }
+
+    /// Bind an independent argument now. A dependent argument gets its
+    /// concrete type and value when the block specializes.
+    fn bind_or_defer_struct_value(
+        &mut self,
+        expr: &Expr,
+        ty: Type,
+        dimensions: ModuleDimensions<'_, 'm>,
+    ) -> Result<Option<BoundParametricValue>, String> {
+        if dimensions.depends_on_port_binding(expr) {
+            return Ok(None);
+        }
+        self.bind_struct_argument(StructArgumentRef::Value(expr), ty)
+            .map(Some)
+    }
+
+    /// Evaluate the supplied prefix using the imported declaration's formal
+    /// types.
+    pub(super) fn imported_struct_prefix(
+        &mut self,
+        subject: &str,
+        member: &str,
+        args: StructLiteralArgs<'_>,
+    ) -> Result<Vec<BoundParametricValue>, String> {
+        let arity = self.resolver.check_struct_template_name(subject, member)?;
+        if args.len() > arity {
+            return Err(format!(
+                "struct '{subject}::{member}' takes at most {arity} arguments, got {}",
+                args.len()
+            ));
+        }
+        let mut bound = Vec::with_capacity(args.len());
+        for arg in args.iter() {
+            let ty = self
+                .resolver
+                .struct_parametric_type(subject, member, &bound)?;
+            bound.push(self.bind_struct_argument(arg, ty)?);
+        }
+        Ok(bound)
+    }
+
+    /// Check every resolvable DSLX formal type, including omitted defaults,
+    /// and bind supplied arguments that are already concrete.
+    pub(super) fn check_deferred_imported_struct(
+        &mut self,
+        subject: &str,
+        member: &str,
+        args: StructLiteralArgs<'_>,
+        dimensions: ModuleDimensions<'_, 'm>,
+    ) -> Result<(), String> {
+        let StructLiteralArgs::Expressions(args) = args else {
+            return Err(format!(
+                "expected value arguments for '{subject}::{member}'"
+            ));
+        };
+        let arity = self.resolver.check_struct_template_name(subject, member)?;
+        if args.len() > arity {
+            return Err(format!(
+                "struct '{subject}::{member}' takes at most {arity} arguments, got {}",
+                args.len()
+            ));
+        }
+        let formals = dimensions.block_formals.expect("dependent block port");
+        let mut previous = Vec::with_capacity(args.len());
+        for expr in args {
+            self.check_block_dimension_names(expr, formals.values)?;
+            let ty = self
+                .resolver
+                .partial_struct_parametric_type(subject, member, &previous)?;
+            let value = match ty {
+                Some(ty) => self.bind_or_defer_struct_value(expr, ty, dimensions)?,
+                None => None,
+            };
+            previous.push(value);
+        }
+        if args.len() < arity {
+            self.resolver
+                .check_struct_defaults(subject, member, previous)?;
+        }
+        Ok(())
     }
 
     /// Check an explicit prefix in order. Formal types are resolved in the
@@ -340,31 +433,21 @@ impl<'m> BodyChecker<'_, 'm> {
         mut resolve_type: impl FnMut(&mut Self, &Type) -> Result<Type, String>,
     ) -> Result<Vec<BoundStructArgument>, String> {
         let Some(template) = self.structs.template(name) else {
-            let ty = dimension_type();
-            return match args {
-                StructLiteralArgs::Omitted => Ok(Vec::new()),
-                StructLiteralArgs::Types(_) | StructLiteralArgs::Mixed(_) => {
-                    Err(format!("unknown type-parametric struct '{name}'"))
-                }
-                StructLiteralArgs::Expressions(args) => args
-                    .iter()
-                    .map(|arg| {
-                        Ok(BoundStructArgument::Value(BoundParametricValue {
-                            value: self.struct_argument_value(arg, &ty)?,
-                            ty: ty.clone(),
-                        }))
-                    })
-                    .collect(),
-                StructLiteralArgs::Integers(args) => Ok(args
-                    .iter()
-                    .map(|&value| {
-                        BoundStructArgument::Value(BoundParametricValue {
-                            ty: ty.clone(),
-                            value: IrValue::u32(value),
-                        })
-                    })
-                    .collect()),
-            };
+            if matches!(args, StructLiteralArgs::Omitted) {
+                return Ok(Vec::new());
+            }
+            if matches!(
+                args,
+                StructLiteralArgs::Types(_) | StructLiteralArgs::Mixed(_)
+            ) {
+                return Err(format!("unknown type-parametric struct '{name}'"));
+            }
+            let (subject, member) = self.imported_struct_template(name)?;
+            return Ok(self
+                .imported_struct_prefix(&subject, &member, args)?
+                .into_iter()
+                .map(BoundStructArgument::Value)
+                .collect());
         };
         let count = args.len();
         if matches!(args, StructLiteralArgs::Types(_)) {
@@ -403,24 +486,15 @@ impl<'m> BodyChecker<'_, 'm> {
                         scope.exchange(definition);
                         result
                     })?;
-                    let value = match arg {
-                        StructArgumentRef::Value(expr) => self.struct_argument_value(expr, &ty),
-                        StructArgumentRef::Integer(value) => self.parametric_value(
-                            &Expr::Literal {
-                                ty: None,
-                                text: value.to_string(),
-                            },
-                            &ty,
-                        ),
-                        StructArgumentRef::Type(_) => {
-                            return Err(format!(
-                                "struct '{name}' requires a value argument for '{}'",
-                                formal.name
-                            ));
-                        }
+                    if matches!(arg, StructArgumentRef::Type(_)) {
+                        return Err(format!(
+                            "struct '{name}' requires a value argument for '{}'",
+                            formal.name
+                        ));
                     }
-                    .map_err(|e| format!("struct '{name}' parametric '{}': {e}", formal.name))?;
-                    let bound = BoundParametricValue { ty, value };
+                    let bound = self.bind_struct_argument(arg, ty).map_err(|e| {
+                        format!("struct '{name}' parametric '{}': {e}", formal.name)
+                    })?;
                     previous_value = Some((formal.name.as_str(), index));
                     BoundStructArgument::Value(bound)
                 }
@@ -430,26 +504,35 @@ impl<'m> BodyChecker<'_, 'm> {
         Ok(result)
     }
 
-    /// Check concrete operands and omitted defaults of a mixed application
-    /// whose full layout depends on caller type or size arguments.
+    /// Check concrete operands and omitted defaults while other struct
+    /// arguments still depend on the caller's bindings.
     pub(super) fn check_deferred_struct_arguments(
         &mut self,
         template: &'m StructDef,
-        source_args: &[StructArgument],
-        args: &[StructArgument],
+        source_args: StructLiteralArgs<'_>,
+        args: StructLiteralArgs<'_>,
         caller_bindings: &Bindings,
+        dimensions: ModuleDimensions<'_, 'm>,
     ) -> Result<(), String> {
         let name = &template.name;
         let mut scope = ExplicitScope::default();
         let mut pending_value = None;
         let mut unresolved = BTreeSet::new();
-        for ((formal, arg), source) in template.parametric_bindings().zip(args).zip(source_args) {
+        for ((formal, arg), source) in template
+            .parametric_bindings()
+            .zip(args.iter())
+            .zip(source_args.iter())
+        {
             match (formal, arg) {
-                (StructParametricRef::Type(param), StructArgument::Type(ty)) => {
+                (StructParametricRef::Type(param), StructArgumentRef::Type(ty)) => {
                     // A module alias may resolve to a nominal type sharing a
                     // formal's name.
-                    let source_ty = source.as_type().expect("resolved type argument");
-                    if caller_bindings.has_unbound_variable(source_ty) || has_block_dimension(ty) {
+                    let StructArgumentRef::Type(source_ty) = source else {
+                        unreachable!("resolved type argument")
+                    };
+                    if caller_bindings.has_unbound_variable(source_ty)
+                        || dimensions.has_dependent_port_operand(ty)
+                    {
                         unresolved.insert(param);
                     } else {
                         let bindings = scope.types.get_or_insert_with(|| Bindings::new(&[]));
@@ -457,8 +540,12 @@ impl<'m> BodyChecker<'_, 'm> {
                         bindings.match_input(&Type::Named(param.to_owned()), ty, self.structs)?;
                     }
                 }
-                (StructParametricRef::Value(formal), StructArgument::Value(expr)) => {
-                    self.check_deferred_expr_names(expr)?;
+                (StructParametricRef::Value(formal), StructArgumentRef::Value(expr)) => {
+                    if let Some(formals) = dimensions.block_formals {
+                        self.check_block_dimension_names(expr, formals.values)?;
+                    } else {
+                        self.check_deferred_expr_names(expr)?;
+                    }
                     if references_formal(SourceNode::Annotation(&formal.ty), |n| {
                         unresolved.contains(n)
                     }) || references_formal(SourceNode::Expression(expr), |n| {
@@ -476,11 +563,16 @@ impl<'m> BodyChecker<'_, 'm> {
                         scope.exchange(definition);
                         ty
                     })?;
-                    let value = self.struct_argument_value(expr, &ty).map_err(|e| {
-                        format!("struct '{name}' parametric '{}': {e}", formal.name)
-                    })?;
-                    pending_value =
-                        Some((formal.name.as_str(), BoundParametricValue { ty, value }));
+                    let bound = self
+                        .bind_or_defer_struct_value(expr, ty, dimensions)
+                        .map_err(|e| {
+                            format!("struct '{name}' parametric '{}': {e}", formal.name)
+                        })?;
+                    if let Some(bound) = bound {
+                        pending_value = Some((formal.name.as_str(), bound));
+                    } else {
+                        unresolved.insert(formal.name.as_str());
+                    }
                 }
                 (StructParametricRef::Type(param), _) => {
                     return Err(format!(
@@ -549,25 +641,34 @@ impl<'m> BodyChecker<'_, 'm> {
                 remaining,
             )
         } else {
-            let args = args
+            let (subject, member) = self.imported_struct_template(name)?;
+            let values = args
                 .iter()
                 .map(|arg| match arg {
-                    BoundStructArgument::Value(arg) => binding_value(&arg.value),
+                    BoundStructArgument::Value(arg) => Ok(arg.clone()),
                     BoundStructArgument::Type(_) => {
                         Err(format!("struct '{name}' requires value arguments"))
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let ty = self.resolve_dimensions(
-                &Type::Applied {
-                    name: name.to_owned(),
-                    args,
-                },
-                remaining,
-            )?;
+            let ty = self.resolver.resolve_applied(&subject, &member, &values)?;
             self.structs.update_imports(self.resolver)?;
             Ok(ty)
         }
+    }
+
+    /// Look up an applied DSLX type while honoring aliases in the BX scope.
+    fn imported_struct_template(&self, name: &str) -> Result<(String, String), String> {
+        if self.decls.type_aliases.contains_key(name) || self.local_type_aliases.contains_key(name)
+        {
+            return Err(format!("type alias '{name}' takes no arguments"));
+        }
+        self.resolver
+            .lookup(name)?
+            .ok_or_else(|| match name.split_once("::") {
+                Some((qualifier, _)) => format!("unknown use binding '{qualifier}' in '{name}'"),
+                None => format!("'{name}' requires an imported DSLX struct template"),
+            })
     }
 
     /// Resolve a fully determined constructor in the surrounding type scope.
@@ -1063,8 +1164,8 @@ impl<'m> BodyChecker<'_, 'm> {
             instance.args.starts_with(prefix)
         } else if let Some(values) = self.resolver.struct_parametric_values(name, canonical)? {
             prefix.len() <= values.len()
-                && prefix.iter().zip(values).all(|(bound, &value)| {
-                    matches!(bound, BoundStructArgument::Value(bound) if bound.ty == dimension_type() && bound.value == IrValue::u32(value))
+                && prefix.iter().zip(values).all(|(bound, value)| {
+                    matches!(bound, BoundStructArgument::Value(bound) if bound == value)
                 })
         } else {
             return Ok(None);
@@ -1379,6 +1480,7 @@ impl<'m> BodyChecker<'_, 'm> {
             let def = StructDef {
                 name: name.clone(),
                 public: template.public,
+                derives_to_bits: template.derives_to_bits,
                 fields,
                 value_parametrics: Vec::new(),
                 type_params: Vec::new(),
@@ -1492,24 +1594,8 @@ pub(super) fn struct_field_map<'e>(
 
 /// Check whether a type annotation or constexpr expression refers to an
 /// enclosing formal, accounting for names rebound in local expressions.
-fn references_formal(node: SourceNode<'_>, is_formal: impl Fn(&str) -> bool) -> bool {
-    let mut nodes = ScopedSourceNodes::default();
-    nodes.push(node);
-    while let Some(node) = nodes.next() {
-        let name = match node {
-            SourceNode::Annotation(Type::Named(name))
-            | SourceNode::Expression(Expr::Name(name)) => Some(name.as_str()),
-            SourceNode::Expression(expr) => expr.struct_literal().map(|literal| literal.name),
-            _ => None,
-        };
-        if let Some(name) = name
-            && !nodes.is_local(name)
-            && is_formal(name.split_once("::").map_or(name, |(head, _)| head))
-        {
-            return true;
-        }
-    }
-    false
+pub(super) fn references_formal(node: SourceNode<'_>, is_formal: impl Fn(&str) -> bool) -> bool {
+    node.free_names().any(is_formal)
 }
 
 /// An application can supply at most one argument per formal in source order.
@@ -1550,6 +1636,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         functions: Option<&'a mut FunctionSpecializations<'m>>,
     ) -> Self {
         let mut checker = Self::new(dimensions.decls, resolver, structs, BodyKind::Function);
+        checker.signature_parameters = dimensions.data_parameters;
         checker.function_position = dimensions.position;
         checker.warning_owner = dimensions.warning_owner;
         checker.zero_binding = dimensions.zero_binding();

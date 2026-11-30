@@ -12,6 +12,24 @@ use xlsynth_pir::IrValue;
 /// declaration with the same name in its importer.
 pub(crate) const BUILTIN_PREFIX: &str = "$builtin$";
 
+/// Builtins whose unsigned result width is determined by their operand width.
+#[derive(Clone, Copy)]
+pub(super) enum BuiltinWidth {
+    Encode,
+    OneHot,
+}
+
+impl BuiltinWidth {
+    pub(super) fn result_width(self, input: usize) -> Result<usize, String> {
+        match self {
+            Self::Encode => Ok((usize::BITS - input.saturating_sub(1).leading_zeros()) as usize),
+            Self::OneHot => input
+                .checked_add(1)
+                .ok_or_else(|| "'one_hot' width overflow".into()),
+        }
+    }
+}
+
 /// Recognize a pure builtin that can be called without explicit type arguments.
 pub(crate) fn is_call_builtin(name: &str) -> bool {
     matches!(
@@ -169,19 +187,20 @@ impl BodyChecker<'_, '_> {
                     "or_reduce" => (Type::Bool, BuiltinOp::OrReduce),
                     "xor_reduce" => (Type::Bool, BuiltinOp::XorReduce),
                     "encode" => {
-                        let width = usize::BITS - width.saturating_sub(1).leading_zeros();
-                        (Type::unsigned(width as usize), BuiltinOp::Encode)
+                        let width = BuiltinWidth::Encode.result_width(width)?;
+                        (Type::unsigned(width), BuiltinOp::Encode)
                     }
                     "one_hot" => {
                         let (priority, operand) = self
-                            .parametric_value_and_operand(
+                            .constexpr_value_and_operand(
                                 &args[1],
                                 &Type::Bool,
                                 self.preserve_assert_inputs,
+                                "priority operand",
                             )
                             .map_err(|e| format!("'one_hot' priority: {e}"))?;
                         let lsb_priority = priority == IrValue::bool(true);
-                        let width = width.checked_add(1).ok_or("'one_hot' width overflow")?;
+                        let width = BuiltinWidth::OneHot.result_width(width)?;
                         let ty = Type::unsigned(width);
                         self.structs.validate_type(&ty)?;
                         let kind = K::Builtin {

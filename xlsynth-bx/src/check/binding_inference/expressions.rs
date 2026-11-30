@@ -1,0 +1,862 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::conditions::ScalarConstant;
+use super::{BindingInference, InferredLiteral, Member, Term};
+use crate::ast::{
+    BinaryOp, BindingPattern, Expr, ForIterable, LetBinding, MatchPattern, ScopeStatement, Stmt,
+    Type, UnaryOp, WidthSliceType,
+};
+use crate::infer_literal::has_common_bit_type;
+use crate::typed::{TypedExpr, TypedExprKind};
+use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
+
+/// One lexical value and the constexpr evidence available at its declaration.
+pub(super) struct Local {
+    pub(super) ty: Term,
+    pub(super) boolean: Option<bool>,
+    pub(super) dimension: Option<usize>,
+    pub(super) constant: Option<Box<ScalarConstant>>,
+}
+
+impl Local {
+    /// Preserve a compile-time projection at the type of its corresponding
+    /// binding.
+    fn from_constant(term: Term, ty: &Type, value: &IrValue) -> Self {
+        Self {
+            ty: term,
+            boolean: value.to_bool().ok(),
+            dimension: value.as_bits().ok().and_then(ir_bits_to_usize),
+            constant: Some(Box::new(ScalarConstant::Known(TypedExpr {
+                ty: ty.clone(),
+                kind: TypedExprKind::Literal(value.clone()),
+            }))),
+        }
+    }
+}
+
+/// Entries restored when leaving a lexical expression, loop or match arm.
+pub(super) enum Shadow {
+    Value(String, Option<Local>),
+    Alias(String, Option<Term>),
+}
+
+impl BindingInference<'_, '_> {
+    fn scoped<T>(&mut self, visit: impl FnOnce(&mut Self) -> T) -> T {
+        let start = self.shadows.len();
+        let value = visit(self);
+        while self.shadows.len() > start {
+            match self.shadows.pop().unwrap() {
+                Shadow::Value(name, prior) => {
+                    if let Some(prior) = prior {
+                        self.names.insert(name, prior);
+                    } else {
+                        self.names.remove(&name);
+                    }
+                }
+                Shadow::Alias(name, prior) => {
+                    self.aliases.remove(&name);
+                    if let Some(v) = prior {
+                        self.aliases.insert(name, v);
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    fn lexical_local(&mut self, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) -> Local {
+        let constant = if self.uses_scalar_context {
+            initializer
+                .and_then(|(expr, annotation)| self.scalar_initializer(expr, annotation))
+                .map(Box::new)
+        } else {
+            None
+        };
+        let source = initializer.map(|(expr, _)| expr);
+        Local {
+            ty,
+            constant,
+            boolean: source.and_then(|e| self.bool_value(e)),
+            dimension: source.and_then(|e| self.usize_value(e)),
+        }
+    }
+
+    fn bind(&mut self, name: &str, ty: Term, initializer: Option<(&Expr, Option<&Type>)>) {
+        let local = self.lexical_local(ty, initializer);
+        self.install_local(name, local);
+    }
+
+    fn install_local(&mut self, name: &str, local: Local) {
+        let previous = self.names.insert(name.to_owned(), local);
+        self.shadows.push(Shadow::Value(name.to_owned(), previous));
+    }
+
+    pub(super) fn usize_value(&self, expr: &Expr) -> Option<usize> {
+        match expr {
+            Expr::Literal { text, .. } => {
+                let (digits, radix) = crate::parser::radix_digits(text);
+                usize::from_str_radix(digits, radix).ok()
+            }
+            Expr::Name(name) => self.names.get(name).and_then(|v| v.dimension).or_else(|| {
+                if self.names.contains_key(name) {
+                    return None;
+                }
+                let IrValue::Bits(bits) = &self.decls.constants.get(name.as_str())?.value else {
+                    return None;
+                };
+                ir_bits_to_usize(bits)
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn bool_value(&self, expr: &Expr) -> Option<bool> {
+        match expr {
+            Expr::Bool(value) => Some(*value),
+            Expr::Literal { ty, .. }
+                if ty
+                    .as_ref()
+                    .is_none_or(|ty| crate::typed::bits(ty) == Some((false, 1))) =>
+            {
+                self.usize_value(expr).filter(|&v| v <= 1).map(|v| v == 1)
+            }
+            Expr::Name(name) => self.names.get(name).and_then(|v| v.boolean).or_else(|| {
+                if self.names.contains_key(name) {
+                    return None;
+                }
+                self.decls
+                    .constants
+                    .get(name.as_str())?
+                    .value
+                    .to_bool()
+                    .ok()
+            }),
+            Expr::Unary {
+                op: UnaryOp::Not,
+                value,
+            } => self.bool_value(value).map(|v| !v),
+            _ => None,
+        }
+    }
+
+    fn require(&mut self, value: Term, ty: &Type) {
+        let annotation = self.concrete(ty);
+        self.same(value, annotation);
+    }
+
+    /// Return the whole array type and whether its iteration count is known
+    /// to be nonzero when the body is visited.
+    fn iterable(&mut self, source: &ForIterable) -> (Term, Option<bool>) {
+        match source {
+            ForIterable::Array(value) => {
+                let arr = self.expr(value, None);
+                let root = self.root(arr);
+                let nonempty = self.nodes[root.0].array_size.map(|n| n != 0);
+                (arr, nonempty)
+            }
+            ForIterable::Range {
+                start,
+                limit,
+                inclusive,
+            } => {
+                let lo = self.expr(start, None);
+                let hi = self.expr(limit, None);
+                self.same(lo, hi);
+                let count = self
+                    .range_length(start, limit, *inclusive)
+                    .or_else(|| (start == limit).then_some(usize::from(*inclusive)));
+                let array = self.array(lo);
+                self.nodes[array.0].array_size = count;
+                (array, count.map(|n| n != 0))
+            }
+        }
+    }
+
+    /// Map produces one output element per input, even when a later use
+    /// supplies the array length.
+    pub(super) fn mapped_array(&mut self, input: Term, element: Term) -> Term {
+        let output = self.array(element);
+        self.same_width.push((input, output));
+        output
+    }
+
+    fn pattern(
+        &mut self,
+        pattern: &BindingPattern,
+        ty: Term,
+        source: Option<(&Expr, Option<&Type>)>,
+    ) {
+        if let BindingPattern::Name(name) = pattern {
+            if name != "_" {
+                self.bind(name, ty, source);
+            }
+            return;
+        }
+        // Resolve every initializer in the enclosing scope before any name in
+        // this pattern can shadow an operand of a sibling. A tuple constructor
+        // also preserves constant fields alongside runtime fields.
+        let constant = source.and_then(|(expr, annotation)| {
+            if self.uses_scalar_context
+                && (self.decls.needs_constexpr_operands || !matches!(expr, Expr::Tuple(_)))
+            {
+                self.scalar_initializer(expr, annotation)
+            } else {
+                None
+            }
+        });
+        let constant = match &constant {
+            Some(ScalarConstant::Known(TypedExpr {
+                ty,
+                kind: TypedExprKind::Literal(value),
+            })) => Some((ty, value)),
+            _ => None,
+        };
+        // When the ordinary checker retains constexpr prerequisites, each
+        // projection must preserve the entire tuple initializer's eligibility.
+        let source = source.filter(|_| !self.decls.needs_constexpr_operands);
+        let mut pending = vec![(pattern, ty, source, constant)];
+        let mut bindings = Vec::new();
+        while let Some((pattern, ty, source, constant)) = pending.pop() {
+            match pattern {
+                BindingPattern::Name(name) if name != "_" => {
+                    let local = match constant {
+                        Some((value_ty, value)) => Local::from_constant(ty, value_ty, value),
+                        None => self.lexical_local(ty, source),
+                    };
+                    bindings.push((name, local));
+                }
+                BindingPattern::Tuple(fields) => {
+                    let root = self.root(ty);
+                    if self.nodes[root.0].arity.is_none() && !fields.contains(&BindingPattern::Rest)
+                    {
+                        let members: Vec<_> = fields.iter().map(|_| self.fresh()).collect();
+                        let shape = self.tuple(&members);
+                        self.same(ty, shape);
+                    }
+                    let root = self.root(ty);
+                    let arity = self.nodes[root.0].arity;
+                    let mut rest = false;
+                    for (i, field) in fields.iter().enumerate() {
+                        if matches!(field, BindingPattern::Rest) {
+                            rest = true;
+                            continue;
+                        }
+                        let index = if rest {
+                            arity.and_then(|n| n.checked_sub(fields.len() - i))
+                        } else {
+                            Some(i)
+                        };
+                        if let Some(index) = index {
+                            let field_ty = self.member(ty, Member::Tuple(index));
+                            let source = source.and_then(|(expr, ty)| {
+                                let Expr::Tuple(values) = expr else {
+                                    return None;
+                                };
+                                let annotation = match ty {
+                                    Some(Type::Tuple(types)) => types.get(index),
+                                    _ => None,
+                                };
+                                Some((values.get(index)?, annotation))
+                            });
+                            let constant = Self::tuple_constant_field(constant, index);
+                            pending.push((field, field_ty, source, constant));
+                        } else {
+                            let field_ty = self.fresh();
+                            pending.push((field, field_ty, None, None));
+                        }
+                    }
+                }
+                _ => { /* Rest and discard patterns do not bind a name. */ }
+            }
+        }
+        for (name, local) in bindings {
+            self.install_local(name, local);
+        }
+    }
+
+    /// A literal whose type is already fixed by its initializer has no open
+    /// type variable for later uses to refine.
+    fn initializer(&mut self, expr: &Expr, name: Option<&str>) -> Term {
+        let outer = std::mem::take(&mut self.initializer_literals);
+        let outer_factory = std::mem::take(&mut self.initializer_needs_result);
+        let outer_origin = self.origin.replace(std::ptr::from_ref(expr));
+        let result = self.expr(expr, name);
+        self.origin = outer_origin;
+        if std::mem::replace(&mut self.initializer_needs_result, outer_factory) {
+            self.contextual_calls.push((expr, result));
+        }
+        for literal in std::mem::replace(&mut self.initializer_literals, outer) {
+            let root = self.root(literal.term);
+            if self.nodes[root.0].anchor.is_none() {
+                self.initial_classes.insert(literal.term.0, root);
+                if self.uses_scalar_context {
+                    self.probe_literals.insert(literal.site, literal.term);
+                }
+                self.literals.push(literal);
+            }
+        }
+        result
+    }
+
+    fn let_binding(&mut self, binding: &LetBinding) {
+        let label = match &binding.pattern {
+            BindingPattern::Name(name) => name.as_str(),
+            _ => "tuple pattern",
+        };
+        let value = self.initializer(&binding.value, binding.ty.is_none().then_some(label));
+        if let Some(ty) = &binding.ty {
+            self.require(value, ty);
+        }
+        self.pattern(
+            &binding.pattern,
+            value,
+            Some((&binding.value, binding.ty.as_ref())),
+        );
+    }
+
+    pub(super) fn statements(&mut self, statements: &[Stmt]) {
+        for stmt in statements {
+            match stmt {
+                Stmt::Let { name, ty, value } => {
+                    let term = self.initializer(value, ty.is_none().then_some(name));
+                    if let Some(ty) = ty {
+                        self.require(term, ty);
+                    }
+                    self.bind(name, term, Some((value, ty.as_ref())));
+                }
+                Stmt::LetPattern(binding) => self.let_binding(binding),
+                Stmt::Reg { name, ty, reset } => {
+                    let term = self.concrete(ty);
+                    if let Some(reset) = reset {
+                        let initial = self.expr(reset, None);
+                        self.same(term, initial);
+                    }
+                    self.bind(name, term, None);
+                }
+                Stmt::Wire { name, ty } => {
+                    let term = self.concrete(ty);
+                    self.bind(name, term, None);
+                }
+                Stmt::Write { name, value } | Stmt::DriveWire { name, value } => {
+                    let value = self.expr(value, None);
+                    if let Some(local) = self.names.get(name) {
+                        self.same(value, local.ty);
+                    }
+                }
+                Stmt::If { condition, body } => {
+                    let term = self.expr(condition, None);
+                    self.require(term, &Type::Bool);
+                    self.scoped(|this| this.statements(body));
+                }
+                Stmt::Assert { predicate, .. } => {
+                    let term = self.expr(predicate, None);
+                    self.require(term, &Type::Bool);
+                }
+                Stmt::ConstAssert(assertion) => {
+                    let term = self.expr(&assertion.predicate, None);
+                    self.require(term, &Type::Bool);
+                }
+            }
+        }
+    }
+
+    /// Resolve a qualified constant such as an enum variant or bit type
+    /// attribute.
+    fn type_member_term(&mut self, name: &str) -> Option<Term> {
+        let (prefix, _) = name.rsplit_once("::")?;
+        let head = prefix.split("::").next()?;
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        let alias = if let Some(&term) = self.aliases.get(prefix) {
+            Some(self.known_type(term, &mut remaining)?)
+        } else {
+            if self.names.contains_key(head)
+                || self.callbacks.contains_key(head)
+                || self.types.is_some_and(|types| types.declares(head))
+            {
+                return None;
+            }
+            None
+        };
+        let mut checker = super::BodyChecker::new(
+            self.decls,
+            self.resolver,
+            self.structs,
+            crate::check::BodyKind::Function,
+        );
+        checker.function_position = self.function_position;
+        checker.block_position = self.block_position;
+        if let Some(ty) = alias {
+            checker.local_type_aliases.insert(
+                prefix.to_owned(),
+                crate::check::scope::LocalTypeAlias {
+                    ty,
+                    can_construct: false,
+                    constructor: None,
+                },
+            );
+        }
+        let (ty, _) = checker.type_member(name).ok()??;
+        Some(self.canonical(&ty))
+    }
+
+    /// Record equality along common-type expression edges. Casts, indexes and
+    /// other independently typed operands start fresh edges.
+    pub(super) fn expr(&mut self, expr: &Expr, binding: Option<&str>) -> Term {
+        if let Some(literal) = expr.struct_literal() {
+            let result = self
+                .lexical_struct(literal.name, literal.args, /* is_annotation= */ false)
+                .unwrap_or_else(|| self.concrete(&Type::Named(literal.name.into())));
+            if let Some(base) = literal.base {
+                let base = self.expr(&base.value, binding);
+                self.same(base, result);
+            }
+            for (name, value) in literal.fields {
+                let field = self.member(result, Member::Field(name.clone()));
+                let term = self.expr(value, binding);
+                self.same(field, term);
+            }
+            return result;
+        }
+        match expr {
+            Expr::Literal { ty: Some(ty), .. } | Expr::Zero(ty) | Expr::TypeArgument(ty) => {
+                self.concrete(ty)
+            }
+            Expr::Literal { ty: None, text } => {
+                let term = self.fresh_bits();
+                self.bounds.push((term, text.clone(), self.origin));
+                if let Some(name) = binding {
+                    self.initializer_literals.push(InferredLiteral {
+                        site: expr,
+                        term,
+                        binding: name.into(),
+                        needs_exact_type: false,
+                    });
+                }
+                term
+            }
+            Expr::Bool(_) => self.concrete(&Type::Bool),
+            Expr::ByteString(bytes) => crate::check::builtin_types::byte_string_type(bytes.len())
+                .ok()
+                .map(|ty| self.canonical(&ty))
+                .unwrap_or_else(|| self.fresh()),
+            Expr::Name(name) => self.names.get(name).map(|v| v.ty).unwrap_or_else(|| {
+                if let Some(constant) = self.decls.constants.get(name.as_str()) {
+                    self.canonical(&constant.ty)
+                } else {
+                    self.type_member_term(name).unwrap_or_else(|| self.fresh())
+                }
+            }),
+            Expr::Scope { statements, result } => self.scoped(|this| {
+                for statement in statements {
+                    match statement {
+                        ScopeStatement::Let(binding) => this.let_binding(binding),
+                        ScopeStatement::Const(decl) => {
+                            let term = this.expr(&decl.value, None);
+                            if let Some(ty) = &decl.ty {
+                                this.require(term, ty);
+                            }
+                            this.bind(&decl.name, term, Some((&decl.value, decl.ty.as_ref())));
+                        }
+                        ScopeStatement::TypeAlias(alias) => {
+                            let ty = this.concrete(&alias.ty);
+                            let old = this.aliases.insert(alias.name.clone(), ty);
+                            this.shadows.push(Shadow::Alias(alias.name.clone(), old));
+                        }
+                        ScopeStatement::ConstAssert(assertion) => {
+                            let term = this.expr(&assertion.predicate, None);
+                            this.require(term, &Type::Bool);
+                        }
+                        ScopeStatement::Expression(expr) => {
+                            this.expr(expr, None);
+                        }
+                    }
+                }
+                this.expr(result, binding)
+            }),
+            Expr::Cast { value, ty } => {
+                self.expr(value, None);
+                self.concrete(ty)
+            }
+            Expr::Unary { value, .. }
+            | Expr::SelectedOperand(value)
+            | Expr::SelectedMatchArm(value) => self.expr(value, binding),
+            Expr::Binary { op, left, right } => {
+                let a = self.expr(
+                    left,
+                    binding.filter(|_| {
+                        has_common_bit_type(*op) || matches!(op, BinaryOp::Shl | BinaryOp::Shr)
+                    }),
+                );
+                let b = self.expr(right, binding.filter(|_| has_common_bit_type(*op)));
+                if has_common_bit_type(*op) {
+                    self.same(a, b);
+                    a
+                } else if op.is_comparison() {
+                    self.same(a, b);
+                    self.concrete(&Type::Bool)
+                } else if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
+                    a
+                } else if matches!(op, BinaryOp::LogicalAnd | BinaryOp::LogicalOr) {
+                    self.require(a, &Type::Bool);
+                    self.require(b, &Type::Bool);
+                    self.concrete(&Type::Bool)
+                } else {
+                    let mut remaining = crate::check::MAX_TYPE_SIZE;
+                    let left = self.known_type(a, &mut remaining);
+                    let right = self.known_type(b, &mut remaining);
+                    left.zip(right)
+                        .and_then(|(l, r)| crate::check::concat_type(&l, &r).ok())
+                        .map(|ty| self.canonical(&ty))
+                        .unwrap_or_else(|| self.fresh())
+                }
+            }
+            Expr::Tuple(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|e| self.expr(e, binding))
+                    .collect::<Vec<_>>();
+                self.tuple(&fields)
+            }
+            Expr::Array(fields)
+            | Expr::ArrayLiteral {
+                members: fields, ..
+            } => {
+                let element = self.fresh();
+                for field in fields {
+                    let value = self.expr(field, binding);
+                    self.same(element, value);
+                }
+                let result = self.array(element);
+                if !matches!(
+                    expr,
+                    Expr::ArrayLiteral {
+                        has_ellipsis: true,
+                        ..
+                    }
+                ) {
+                    self.nodes[result.0].array_size = Some(fields.len());
+                }
+                if let Expr::ArrayLiteral {
+                    annotation: Some(ty),
+                    ..
+                } = expr
+                {
+                    self.require(result, ty);
+                }
+                result
+            }
+            Expr::Index { value, index } => {
+                self.expr(index, None);
+                let arr = self.expr(value, binding);
+                self.member(arr, Member::Element)
+            }
+            Expr::Field { value, name } => {
+                let tuple = self.expr(value, binding);
+                let field = name
+                    .parse()
+                    .map(Member::Tuple)
+                    .unwrap_or_else(|_| Member::Field(name.clone()));
+                self.member(tuple, field)
+            }
+            Expr::Call { name, args } | Expr::MapBeforeUse { name, args, .. }
+                if self.visible_map(name) =>
+            {
+                let args = match expr {
+                    Expr::MapBeforeUse { builtin_args, .. } => {
+                        builtin_args.as_deref().unwrap_or(&[])
+                    }
+                    _ => args,
+                };
+                let [array, Expr::Name(callback)] = args else {
+                    return self.fresh();
+                };
+                let array = self.expr(array, None);
+                self.named_map(callback, &[], array)
+            }
+            Expr::Call { name, args }
+            | Expr::ParametricCall { name, args, .. }
+            | Expr::MapBeforeUse { name, args, .. } => {
+                self.initializer_needs_result |= binding.is_some()
+                    && (self.decls.contextual_binding_call(expr)
+                        || self
+                            .prior_probe_types
+                            .contains_key(&std::ptr::from_ref(expr)));
+                let params = if let Expr::ParametricCall { parametrics, .. } = expr {
+                    parametrics.as_slice()
+                } else {
+                    &[]
+                };
+                let generic_binding = binding.filter(|_| {
+                    self.decls.templates.contains_key(name.as_str())
+                        || self.decls.function_templates.contains_key(name.as_str())
+                });
+                let before = self.initializer_literals.len();
+                let terms = args
+                    .iter()
+                    .map(|e| self.expr(e, generic_binding))
+                    .collect::<Vec<_>>();
+                for literal in &mut self.initializer_literals[before..] {
+                    literal.needs_exact_type = true;
+                }
+                let result = self.fresh();
+                self.call(name, params, &terms, Some((expr, args)), result);
+                result
+            }
+            Expr::NamedMap {
+                target,
+                iterable,
+                callback,
+                parametrics,
+            } if self.visible_map(target) => {
+                let (array, _) = self.iterable(iterable);
+                self.named_map(callback, parametrics, array)
+            }
+            Expr::If {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                let condition = self.expr(condition, None);
+                self.require(condition, &Type::Bool);
+                let then_value = self.expr(then_value, binding);
+                let else_value = self.expr(else_value, binding);
+                self.same(then_value, else_value);
+                then_value
+            }
+            Expr::ConstIf {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                let condition_ty = self.expr(condition, None);
+                self.require(condition_ty, &Type::Bool);
+                match self.condition_value(condition) {
+                    Some(true) => self.expr(then_value, binding),
+                    Some(false) => self.expr(else_value, binding),
+                    None => self.fresh(), /* An unevaluated compile-time arm cannot constrain a
+                                           * definition. */
+                }
+            }
+            Expr::ConstMatch { subject, arms } => {
+                let subject_type = self.expr(subject, None);
+                // The ordinary selector checks every pattern against the
+                // subject, including alternatives whose result is never
+                // instantiated.
+                for pattern in arms.iter().flat_map(|arm| &arm.patterns) {
+                    self.scoped(|this| this.match_pattern(pattern, subject_type, None));
+                }
+                let Some((selected, constant)) = self.selected_arm(subject, arms) else {
+                    return self.fresh();
+                };
+                let arm = &arms[selected];
+                self.scoped(|this| {
+                    if arm.has_bindings()
+                        && let TypedExprKind::Literal(value) = &constant.kind
+                    {
+                        this.match_pattern(
+                            &arm.patterns[0],
+                            subject_type,
+                            Some((&constant.ty, value)),
+                        );
+                    }
+                    this.expr(&arm.value, binding)
+                })
+            }
+            Expr::Match { subject, arms } => {
+                let subject = self.expr(subject, None);
+                let result = self.fresh();
+                for arm in arms {
+                    self.scoped(|this| {
+                        for pat in &arm.patterns {
+                            this.match_pattern(pat, subject, None);
+                        }
+                        let val = this.expr(&arm.value, binding);
+                        this.same(val, result);
+                    });
+                }
+                result
+            }
+            Expr::Range {
+                start,
+                limit,
+                inclusive,
+            } => {
+                let lo = self.expr(start, binding);
+                let hi = self.expr(limit, binding);
+                self.same(lo, hi);
+                let array = self.array(lo);
+                self.nodes[array.0].array_size = self.range_length(start, limit, *inclusive);
+                array
+            }
+            Expr::Map(map) => {
+                let (array, _) = self.iterable(&map.iterable);
+                let element = self.member(array, Member::Element);
+                let result = self.scoped(|this| {
+                    if let Some(ty) = &map.parameter_type {
+                        this.require(element, ty);
+                    }
+                    this.bind(&map.parameter, element, None);
+                    let value = this.expr(&map.body, None);
+                    if let Some(ty) = &map.result_type {
+                        this.require(value, ty);
+                    }
+                    value
+                });
+                self.mapped_array(array, result)
+            }
+            Expr::For(fold) => {
+                let (array, _) = self.iterable(&fold.iterable);
+                let elem = self.member(array, Member::Element);
+                let acc = self.expr(&fold.seed, binding);
+                self.scoped(|this| {
+                    if let Some((elem_ty, acc_ty)) = &fold.annotation {
+                        this.require(elem, elem_ty);
+                        this.require(acc, acc_ty);
+                    }
+                    this.pattern(&fold.element, elem, None);
+                    this.pattern(&fold.accumulator, acc, None);
+                    let body = this.expr(&fold.body, binding);
+                    this.same(acc, body);
+                });
+                acc
+            }
+            Expr::UnrollFor(fold) => {
+                let (array, nonempty) = self.iterable(&fold.iterable);
+                let acc = self.expr(&fold.seed, binding);
+                if nonempty != Some(true) {
+                    // A structural iteration can constrain an outer binding
+                    // only when its body is instantiated.
+                    return acc;
+                }
+                let elem = self.member(array, Member::Element);
+                self.scoped(|this| {
+                    if let Some((elem_ty, acc_ty)) = &fold.annotation {
+                        this.require(elem, elem_ty);
+                        this.require(acc, acc_ty);
+                    }
+                    this.pattern(&fold.element, elem, None);
+                    this.pattern(&fold.accumulator, acc, None);
+                    this.statements(&fold.body);
+                    let body = this.expr(&fold.result, binding);
+                    this.same(acc, body);
+                });
+                acc
+            }
+            Expr::UnrollMap(map) => {
+                let (array, nonempty) = self.iterable(&map.iterable);
+                if nonempty != Some(true) {
+                    let result = self.fresh();
+                    return self.mapped_array(array, result);
+                }
+                let elem = self.member(array, Member::Element);
+                let value = self.scoped(|this| {
+                    this.pattern(&map.element, elem, None);
+                    this.statements(&map.body);
+                    this.expr(&map.result, binding)
+                });
+                self.mapped_array(array, value)
+            }
+            Expr::WidthSlice {
+                value,
+                start,
+                width,
+            } => {
+                self.expr(value, None);
+                self.expr(start, None);
+                match width {
+                    WidthSliceType::Concrete(ty) => self.concrete(ty),
+                    WidthSliceType::Bits { signed, bit_count } => {
+                        // Slice dimensions have their own operand-width rules.
+                        // Visit them for local declarations that need
+                        // refinement.
+                        for dimension in [signed, bit_count] {
+                            if super::rewrite::needs_binding_inference(&[], dimension, |expr| {
+                                self.decls.contextual_binding_call(expr)
+                            })
+                            .is_ok_and(|needs| needs.is_some())
+                            {
+                                self.expr(dimension, None);
+                            }
+                        }
+                        match self
+                            .with_scalar_checker([signed.as_ref(), bit_count.as_ref()], |checker| {
+                                checker.slice_result_type(width)
+                            }) {
+                            Some(ty) => self.canonical(&ty),
+                            None => self.fresh_bits(),
+                        }
+                    }
+                }
+            }
+            Expr::TypeBuiltin { name, types, args } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.expr(arg, None))
+                    .collect::<Vec<_>>();
+                self.type_builtin_signature(name, types, &args)
+            }
+            _ => self.fresh(), /* Operations with independently determined signatures remain with
+                                * the elaborator. */
+        }
+    }
+
+    /// The matching type and value of one constexpr tuple projection.
+    fn tuple_constant_field<'v>(
+        constant: Option<(&'v Type, &'v IrValue)>,
+        index: usize,
+    ) -> Option<(&'v Type, &'v IrValue)> {
+        let (Type::Tuple(types), IrValue::Tuple(values)) = constant? else {
+            return None;
+        };
+        Some((types.get(index)?, values.get(index)?))
+    }
+
+    fn match_pattern(
+        &mut self,
+        pattern: &MatchPattern,
+        subject: Term,
+        constant: Option<(&Type, &IrValue)>,
+    ) {
+        match pattern {
+            MatchPattern::Binding(name) => {
+                if let Some((ty, value)) = constant {
+                    self.install_local(name, Local::from_constant(subject, ty, value));
+                } else {
+                    self.bind(name, subject, None);
+                }
+            }
+            MatchPattern::Literal(expr) => {
+                let value = self.expr(expr, None);
+                self.same(subject, value);
+            }
+            MatchPattern::Range { start, end, .. } => {
+                for expr in [start, end] {
+                    let value = self.expr(expr, None);
+                    self.same(subject, value);
+                }
+            }
+            MatchPattern::Tuple(fields) => {
+                let root = self.root(subject);
+                let arity = self.nodes[root.0].arity;
+                let mut rest = false;
+                for (i, field) in fields.iter().enumerate() {
+                    if matches!(field, MatchPattern::Rest) {
+                        rest = true;
+                        continue;
+                    }
+                    let index = if rest {
+                        arity.and_then(|n| n.checked_sub(fields.len() - i))
+                    } else {
+                        Some(i)
+                    };
+                    if let Some(i) = index {
+                        let t = self.member(subject, Member::Tuple(i));
+                        let value = Self::tuple_constant_field(constant, i);
+                        self.match_pattern(field, t, value);
+                    }
+                }
+            }
+            _ => { /* Wildcards and rest markers impose no type constraint. */ }
+        }
+    }
+}

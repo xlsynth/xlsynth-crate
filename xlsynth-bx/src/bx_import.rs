@@ -10,12 +10,15 @@ mod reachable;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::ImportOptions;
-use crate::ast::{FunctionParametricRef, Module, StructParametricKind, TestKind, UsePath};
+use crate::ast::{
+    CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
+};
 use crate::check::MAX_ELABORATION_DEPTH;
+use crate::editor::EditorFiles;
 use crate::import_structs::DslxSourceLoader;
 use crate::parser;
 use declaration_order::DeclarationOrder;
@@ -43,27 +46,31 @@ pub(crate) const BUILTIN_MAP: &str = "$builtin$map";
 #[derive(Clone)]
 struct Export {
     name: String,
-    parametrics: Vec<ParametricKind>,
+    parametrics: Vec<CallParametricKind>,
     can_qualify_member: bool,
     is_struct: bool,
     overrides_zero_builtin: bool,
     struct_params: Vec<StructParametricKind>,
 }
 
-/// Callable arguments have the visibility of calls. Value arguments have
-/// the visibility of expressions at the same site.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ParametricKind {
-    Value,
-    Callback,
-}
-
 impl Export {
-    /// Enum members inherit the visibility of the enum or an alias naming it.
-    fn reference(&self, member: Option<&str>) -> Option<String> {
+    /// Determine how the parser reads type and value arguments to this export.
+    fn call_grammar(&self) -> parser::CallArgumentGrammar {
+        parser::CallArgumentGrammar::from_formals(
+            self.parametrics
+                .iter()
+                .map(|k| *k == CallParametricKind::Type),
+        )
+    }
+
+    /// Qualify members of enums and aliases, and defer struct member lookup in
+    /// compile-time branches.
+    fn reference(&self, member: Option<&str>, in_const_arm: bool) -> Option<String> {
         match member {
             None => Some(self.name.clone()),
-            Some(member) if self.can_qualify_member => Some(format!("{}::{member}", self.name)),
+            Some(member) if self.can_qualify_member || in_const_arm && self.is_struct => {
+                Some(format!("{}::{member}", self.name))
+            }
             Some(_) => None,
         }
     }
@@ -108,11 +115,15 @@ struct Names {
     verification_only: bool,
     zero_binding: ZeroBinding,
     definitions: BTreeSet<String>,
-    /// A type alias can qualify a member if the checker resolves it to an enum.
+    /// The checker resolves alias members against the underlying enum or bit
+    /// type.
     enums_or_aliases: BTreeSet<String>,
     structs: BTreeSet<String>,
+    /// Native type names needed to disambiguate calls in an AST parsed without
+    /// access to its import graph.
+    native_type_names: BTreeSet<String>,
     type_structs: BTreeMap<String, Vec<StructParametricKind>>,
-    templates: BTreeMap<String, Vec<ParametricKind>>,
+    templates: BTreeMap<String, Vec<CallParametricKind>>,
     uses: BTreeMap<String, Binding>,
     positions: BTreeMap<String, usize>,
 }
@@ -154,18 +165,27 @@ impl Names {
             }
         }
         let mut templates = BTreeMap::new();
-        let kind = |formal| match formal {
-            FunctionParametricRef::Value(_) => ParametricKind::Value,
-            FunctionParametricRef::Callback(_) => ParametricKind::Callback,
-        };
         for f in &module.functions {
-            if !f.value_parametrics.is_empty() || !f.callback_params.is_empty() {
-                templates.insert(f.name.clone(), f.parametric_bindings().map(kind).collect());
+            if f.has_inferred_parametrics() || !f.callback_params.is_empty() {
+                templates.insert(
+                    f.name.clone(),
+                    f.all_parametric_bindings()
+                        .map(CallParametricRef::kind)
+                        .collect(),
+                );
             }
         }
         for b in &module.blocks {
-            if !b.value_parametrics.is_empty() || !b.callback_params.is_empty() {
-                templates.insert(b.name.clone(), b.parametric_bindings().map(kind).collect());
+            if !b.type_params.is_empty()
+                || !b.value_parametrics.is_empty()
+                || !b.callback_params.is_empty()
+            {
+                templates.insert(
+                    b.name.clone(),
+                    b.all_parametric_bindings()
+                        .map(CallParametricRef::kind)
+                        .collect(),
+                );
             }
         }
         let positions: BTreeMap<_, _> = module
@@ -199,6 +219,7 @@ impl Names {
                 .chain(module.type_aliases.iter().map(|d| d.name.clone()))
                 .collect(),
             structs: module.structs.iter().map(|d| d.name.clone()).collect(),
+            native_type_names: BTreeSet::new(),
             type_structs: module
                 .structs
                 .iter()
@@ -235,7 +256,7 @@ impl Names {
     }
 
     /// Look up the formals under the spelling used in this source file.
-    fn parametrics(&self, name: &str) -> &[ParametricKind] {
+    fn parametrics(&self, name: &str) -> &[CallParametricKind] {
         if let Some((head, member)) = name.split_once("::")
             && let Some(Binding::Module(library)) = self.uses.get(head)
             && let Some(export) = library.exports.get(member)
@@ -285,6 +306,7 @@ impl Names {
         at: Option<usize>,
         owner: Option<&str>,
         kind: ReferenceKind<'_>,
+        in_const_arm: bool,
     ) -> Result<String, String> {
         if name.contains('$') {
             return self.unresolved(name, format!("invalid source reference '{name}'"));
@@ -320,7 +342,7 @@ impl Names {
                         .map_or((m, None), |(name, member)| (name, Some(member)));
                     lib.exports
                         .get(name)
-                        .and_then(|e| e.reference(member))
+                        .and_then(|e| e.reference(member, in_const_arm))
                         .ok_or_else(|| {
                             format!("unknown or private BX member '{}::{m}'", lib.subject)
                         })
@@ -328,9 +350,11 @@ impl Names {
                 (Binding::Module(_), None) => Err(format!(
                     "use binding '{head}' names a BX module and requires a member"
                 )),
-                (Binding::Member(e), member) => e.reference(member).ok_or_else(|| {
-                    format!("use binding '{head}' is a BX member and cannot qualify '{name}'")
-                }),
+                (Binding::Member(e), member) => {
+                    e.reference(member, in_const_arm).ok_or_else(|| {
+                        format!("use binding '{head}' is a BX member and cannot qualify '{name}'")
+                    })
+                }
                 (Binding::Dslx(alias), Some(m)) => Ok(format!("{alias}::{m}")),
                 (Binding::Dslx(alias), None) => Ok(alias.clone()),
             };
@@ -350,7 +374,7 @@ impl Names {
             return Ok(self.declared(name));
         }
         if let Some(member) = member
-            && self.enums_or_aliases.contains(head)
+            && (self.enums_or_aliases.contains(head) || in_const_arm && self.structs.contains(head))
         {
             self.record_reference(owner, head, name, None);
             return Ok(format!("{}::{member}", self.declared(head)));
@@ -465,15 +489,21 @@ impl BxUse {
 /// A source snapshot and traversal state for one check or compilation.
 struct Graph<'a> {
     lookup: UseLookup<'a>,
+    editor: Option<&'a EditorFiles<'a>>,
     loaded: BTreeMap<PathBuf, Rc<Library>>,
     linked: LinkedSources,
     declaration_orders: Vec<DeclarationOrder>,
 }
 
 impl<'a> Graph<'a> {
-    fn new(options: &'a ImportOptions<'a>) -> Self {
+    fn new(options: &'a ImportOptions<'a>, editor: Option<&'a EditorFiles<'a>>) -> Self {
+        let mut lookup = UseLookup::new(options);
+        if let Some(editor) = editor {
+            lookup.native.set_editor_files(editor);
+        }
         Self {
-            lookup: UseLookup::new(options),
+            lookup,
+            editor,
             loaded: BTreeMap::new(),
             linked: LinkedSources::default(),
             declaration_orders: Vec::new(),
@@ -484,6 +514,11 @@ impl<'a> Graph<'a> {
     fn bindings(&mut self, uses: Vec<UsePath>) -> Result<BTreeMap<String, Binding>, String> {
         let mut pending = vec![PendingModule::new(None, uses)];
         self.walk_imports(&mut pending).map_err(|error| {
+            if let Some(editor) = self.editor
+                && let Some(source) = pending.last().and_then(|m| m.source.as_ref())
+            {
+                editor.record_error(&source.target.path, &error);
+            }
             pending
                 .iter()
                 .rev()
@@ -507,7 +542,15 @@ impl<'a> Graph<'a> {
                 };
                 let library = self
                     .finish_library(&source, done.bindings, done.depth)
-                    .map_err(|e| source.target.context(e))?;
+                    .map_err(|e| {
+                        if let Some(editor) = self.editor {
+                            editor.record_error(&source.target.path, &e);
+                        }
+                        source.target.context(e)
+                    })?;
+                if let Some(editor) = self.editor {
+                    editor.remember_source(&source.target.path, source.text);
+                }
                 let library = Rc::new(library);
                 self.loaded
                     .insert(source.canonical_path, Rc::clone(&library));
@@ -523,14 +566,25 @@ impl<'a> Graph<'a> {
             if current.bindings.contains_key(&leaf) {
                 return Err(format!("duplicate use binding '{leaf}'"));
             }
-            let Some(target) = target else {
+            let Some(mut target) = target else {
                 let subject = current.source.as_ref().map(|s| s.target.subject.as_str());
                 let alias = qualified(subject, &leaf);
                 current.bindings.insert(leaf, Binding::Dslx(alias));
                 continue;
             };
-            let canonical_path = fs::canonicalize(&target.path)
-                .map_err(|e| format!("BX import '{}': {e}", target.path.display()))?;
+            let open_file = self
+                .editor
+                .and_then(|editor| editor.open_file(&target.path));
+            let canonical_path = if let Some(file) = &open_file {
+                target.path = file.path.to_owned();
+                file.identity.to_owned()
+            } else {
+                if self.editor.is_some() {
+                    target.path = std::path::absolute(&target.path).unwrap_or(target.path);
+                }
+                fs::canonicalize(&target.path)
+                    .map_err(|e| format!("BX import '{}': {e}", target.path.display()))?
+            };
             let cached = self.loaded.get(&canonical_path);
             if cached.is_none()
                 && let Some(start) = pending.iter().position(|m| {
@@ -562,9 +616,13 @@ impl<'a> Graph<'a> {
                 )?;
                 continue;
             }
-            let text =
-                fs::read_to_string(&canonical_path).map_err(|e| target.context(e.to_string()))?;
-            let uses = parser::module_uses(&text).map_err(|e| target.context(e))?;
+            let text = match open_file {
+                Some(file) => file.text.to_owned(),
+                None => fs::read_to_string(&canonical_path)
+                    .map_err(|e| target.context(e.to_string()))?,
+            };
+            let uses = parser::module_uses(&text)
+                .map_err(|e| target.context(self.syntax_error(e, Some(&target.path))))?;
             pending.push(PendingModule::new(
                 Some(LibrarySource {
                     target,
@@ -585,7 +643,8 @@ impl<'a> Graph<'a> {
         bindings: BTreeMap<String, Binding>,
         depth: usize,
     ) -> Result<Library, String> {
-        let mut module = self.parse_with_bindings(&source.text, &source.uses, &bindings)?;
+        let mut module =
+            self.parse_with_bindings(&source.text, Some(&source.target), &source.uses, &bindings)?;
         for block in &mut module.blocks {
             if let Some(block_source) = &mut block.source {
                 block_source.file.path = Some(source.target.path.clone());
@@ -745,29 +804,30 @@ impl<'a> Graph<'a> {
     fn parse_with_bindings(
         &mut self,
         source: &str,
+        target: Option<&BxUse>,
         uses: &[UsePath],
         bindings: &BTreeMap<String, Binding>,
     ) -> Result<Module, String> {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         let mut type_structs = BTreeMap::new();
-        if source.contains('<') {
+        if source.contains('<') || source.contains("to_bits") && source.contains("::") {
             for path in uses {
                 let head = path.binding().expect("validated use");
                 match &bindings[head] {
                     Binding::Member(e) => {
                         if !e.parametrics.is_empty() {
-                            names.insert(head.to_owned());
+                            names.insert(head.to_owned(), e.call_grammar());
                         }
-                        if !e.struct_params.is_empty() {
+                        if e.is_struct || e.can_qualify_member {
                             type_structs.insert(head.to_owned(), e.struct_params.clone());
                         }
                     }
                     Binding::Module(lib) => {
                         for (member, export) in &lib.exports {
                             if !export.parametrics.is_empty() {
-                                names.insert(format!("{head}::{member}"));
+                                names.insert(format!("{head}::{member}"), export.call_grammar());
                             }
-                            if !export.struct_params.is_empty() {
+                            if export.is_struct || export.can_qualify_member {
                                 type_structs.insert(
                                     format!("{head}::{member}"),
                                     export.struct_params.clone(),
@@ -775,11 +835,51 @@ impl<'a> Graph<'a> {
                             }
                         }
                     }
-                    Binding::Dslx(_) => self.lookup.native.template_names(path, &mut names)?,
+                    Binding::Dslx(_) => {
+                        self.lookup
+                            .native
+                            .parser_bindings(path, &mut names, &mut type_structs)?
+                    }
                 }
             }
         }
-        parser::parse_with_imports(source, &names, &type_structs)
+        let native_map_import = matches!(bindings.get("map"), Some(Binding::Dslx(_)));
+        let parsed = parser::parse_with_imports_diagnostic(
+            source,
+            &names,
+            &type_structs,
+            native_map_import,
+            self.editor.is_some(),
+        );
+        self.parsed_module(parsed, target)
+    }
+
+    /// Preserve statement ranges under the same qualified names used by
+    /// checking.
+    fn parsed_module(
+        &self,
+        parsed: Result<parser::ParsedModule, parser::SyntaxError>,
+        target: Option<&BxUse>,
+    ) -> Result<Module, String> {
+        let parsed =
+            parsed.map_err(|error| self.syntax_error(error, target.map(|t| t.path.as_path())))?;
+        if let Some(editor) = self.editor {
+            let subject = target.map(|t| t.subject.as_str());
+            editor.body_spans.borrow_mut().extend(
+                parsed
+                    .body_spans
+                    .into_iter()
+                    .map(|(owner, spans)| (qualified(subject, &owner), spans)),
+            );
+        }
+        Ok(parsed.module)
+    }
+
+    fn syntax_error(&self, error: parser::SyntaxError, file: Option<&Path>) -> String {
+        if let Some(editor) = self.editor {
+            editor.record_diagnostic(error.editor(file.unwrap_or(editor.root)));
+        }
+        error.into()
     }
 
     /// Collect source references before BX imports lose their local spellings.
@@ -788,10 +888,12 @@ impl<'a> Graph<'a> {
         root: &Module,
         bindings: BTreeMap<String, Binding>,
         include_tests: bool,
+        native_type_names: BTreeSet<String>,
     ) -> Result<SourceImports<'a>, String> {
         let linked = !self.loaded.is_empty();
         if linked || root.require_define_before_use {
             let mut names = Names::for_source(root, None, bindings)?;
+            names.native_type_names = native_type_names;
             if linked {
                 self.append(root, &names)?;
             } else {
@@ -825,9 +927,31 @@ pub(crate) fn link<'a>(
     module: &Module,
     options: &'a ImportOptions<'a>,
 ) -> Result<SourceImports<'a>, String> {
-    let mut graph = Graph::new(options);
+    let mut graph = Graph::new(options, None);
     let bindings = graph.bindings(module.uses.clone())?;
-    graph.finish(module, bindings, /* include_tests= */ false)
+    // parse_module has no import snapshot. A bare native type can still be
+    // an Expr::Name when this AST reaches the qualification pass.
+    let mut native_types = BTreeMap::new();
+    if !graph.loaded.is_empty() || module.require_define_before_use {
+        for path in &module.uses {
+            if matches!(
+                bindings.get(path.binding().expect("validated use")),
+                Some(Binding::Dslx(_))
+            ) {
+                graph.lookup.native.parser_bindings(
+                    path,
+                    &mut BTreeMap::new(),
+                    &mut native_types,
+                )?;
+            }
+        }
+    }
+    graph.finish(
+        module,
+        bindings,
+        /* include_tests= */ false,
+        native_types.into_keys().collect(),
+    )
 }
 
 impl Graph<'_> {
@@ -835,11 +959,16 @@ impl Graph<'_> {
     /// snapshot.
     fn parse_root(&mut self, source: &str) -> Result<(Module, BTreeMap<String, Binding>), String> {
         if !source.contains("use") {
-            return Ok((parser::parse_module(source)?, BTreeMap::new()));
+            let module = if self.editor.is_some() {
+                self.parsed_module(parser::parse_module_diagnostic(source), None)?
+            } else {
+                parser::parse_module(source)?
+            };
+            return Ok((module, BTreeMap::new()));
         }
-        let uses = parser::module_uses(source)?;
+        let uses = parser::module_uses(source).map_err(|e| self.syntax_error(e, None))?;
         let bindings = self.bindings(uses.clone())?;
-        let module = self.parse_with_bindings(source, &uses, &bindings)?;
+        let module = self.parse_with_bindings(source, None, &uses, &bindings)?;
         Ok((module, bindings))
     }
 }
@@ -847,7 +976,7 @@ impl Graph<'_> {
 /// Resolve imported template signatures before parsing the caller's
 /// expressions.
 pub(crate) fn parse_source(source: &str, options: &ImportOptions<'_>) -> Result<Module, String> {
-    Graph::new(options)
+    Graph::new(options, None)
         .parse_root(source)
         .map(|(module, _)| module)
 }
@@ -857,7 +986,17 @@ pub(crate) fn read<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, options, false)
+    read_root(source, Graph::new(options, None), false)
+}
+
+/// Read an editor snapshot while retaining diagnostic locations and probed
+/// paths.
+pub(crate) fn read_editor<'a>(
+    source: &str,
+    options: &'a ImportOptions<'a>,
+    editor: &'a EditorFiles<'a>,
+) -> Result<(Module, SourceImports<'a>), String> {
+    read_root(source, Graph::new(options, Some(editor)), false)
 }
 
 /// Resolve the root's test bodies in their original import and declaration
@@ -866,16 +1005,15 @@ pub(crate) fn read_for_tests<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, options, true)
+    read_root(source, Graph::new(options, None), true)
 }
 
 /// Parse and link one source snapshot for compilation or test execution.
 fn read_root<'a>(
     source: &str,
-    options: &'a ImportOptions<'a>,
+    mut graph: Graph<'a>,
     include_tests: bool,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    let mut graph = Graph::new(options);
     let (mut module, bindings) = graph.parse_root(source)?;
     if include_tests {
         for (name, types) in module
@@ -896,12 +1034,18 @@ fn read_root<'a>(
             }
         }
     }
-    let imports = graph.finish(&module, bindings, include_tests)?;
+    let imports = graph.finish(&module, bindings, include_tests, BTreeSet::new())?;
     Ok((module, imports))
 }
 
 /// Render internal module-qualified symbols using BX source spelling.
 pub(crate) fn diagnostic(message: String) -> String {
+    diagnostic_in_module(message, None)
+}
+
+/// A diagnostic shown on its own file uses local spellings for declarations
+/// from that module. Keep qualifications for declarations from other modules.
+pub(crate) fn diagnostic_in_module(message: String, current: Option<&str>) -> String {
     if !message.contains("$bx$") {
         return message;
     }
@@ -909,8 +1053,10 @@ pub(crate) fn diagnostic(message: String) -> String {
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         if let Some((subject, rest)) = part.split_once('$') {
-            out.push_str(&subject.replace('.', "::"));
-            out.push_str("::");
+            if current != Some(subject) {
+                out.push_str(&subject.replace('.', "::"));
+                out.push_str("::");
+            }
             out.push_str(rest);
         } else {
             out.push_str("$bx$");
@@ -1098,7 +1244,7 @@ pub struct Bus { lanes: uN[W][N] }
     }
 
     #[test]
-    fn library_function_type_formals_shadow_declarations_and_skip_explicit_slots()
+    fn library_function_type_formals_shadow_declarations_and_align_explicit_arguments()
     -> Result<(), Box<dyn Error>> {
         let dir = tempdir()?;
         fs::write(
@@ -1121,7 +1267,10 @@ pub fn identity<T>(x: T) -> T { x }
 use lib;
 use lib::apply;
 fn id(x:u8)->u8{x}
-fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::identity(x)) }
+fn root(x:u8)->(u8,u8,u8,u8,u8) {
+    (lib::apply<id,1>([x]), apply<id,1>([x]), lib::identity(x),
+     apply::<id,u8,1>([x]), lib::identity<u8>(x))
+}
 "#,
             &options,
         )?;
@@ -1129,6 +1278,7 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
         let apply = &linked.functions[0];
         let t = Type::Named("T".into());
         assert_eq!(apply.type_params, ["T"]);
+        assert_eq!(apply.type_parametric_declarations[0].index, 1);
         assert_eq!(apply.result, t);
         assert_eq!(
             apply.callback_params[0].params.as_slice(),
@@ -1151,6 +1301,48 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
             matches!(&calls[0], Expr::ParametricCall { name, parametrics, .. } if name == "$bx$lib$apply" && matches!(&parametrics[..], [Expr::Name(callback), Expr::Literal { .. }] if callback == "id"))
         );
         assert!(matches!(&calls[2], Expr::Call { name, .. } if name == "$bx$lib$identity"));
+        assert!(
+            matches!(&calls[3], Expr::ParametricCall { name, parametrics, .. }
+            if name == "$bx$lib$apply" && matches!(&parametrics[..], [
+                Expr::Name(callback), Expr::TypeArgument(Type::Bits { width: 8, .. }), Expr::Literal { .. }
+            ] if callback == "id"))
+        );
+        assert!(
+            matches!(&calls[4], Expr::ParametricCall { name, parametrics, .. }
+            if name == "$bx$lib$identity" && matches!(&parametrics[..], [
+                Expr::TypeArgument(Type::Bits { width: 8, .. })
+            ]))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn linking_syntax_only_zero_calls_recovers_the_imported_function_arguments()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("lib.bx"),
+            "pub fn zero!<T>() -> u32 { bit_count<T>() }",
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let source = r#"
+fn before() -> u8 { zero!<u8>() }
+use lib::zero!;
+fn size<T>() -> u32 { zero!<T>() }
+type Word = u16;
+fn word_size() -> u32 { zero!<Word>() }
+"#;
+        let (_, imports) = read(source, &options)?;
+        let parsed = crate::parse_module(source)?;
+        assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
+        let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
+        assert_eq!(
+            linked.functions,
+            imports.libraries.unwrap().module.functions
+        );
         Ok(())
     }
 
@@ -1161,6 +1353,7 @@ fn root(x:u8)->(u8,u8,u8) { (lib::apply<id,1>([x]), apply<id,1>([x]), lib::ident
             dir.path().join("math.x"),
             r#"
 pub fn resize<W: u32, N: u32>(x: uN[W]) -> uN[N] { x as uN[N] }
+pub fn first<A: (u8, bool)[2]>() -> u8 { A[u32:0].0 }
 pub const LIMIT = u8:7;
 "#,
         )?;
@@ -1174,6 +1367,7 @@ use math;
 use math::{resize, LIMIT};
 fn direct(x:u8)->u12 { resize<8,12>(x) }
 fn qualified(xs:u8[1])->u12[1] { map(xs, math::resize<8,12>) }
+fn array_actual()->u8 { math::first<(u8, bool)[2]:[(u8:7, true), ...]>() }
 fn compare(x:u8, y:u8)->(bool,bool) { (math::LIMIT<x, y>(x)) }
 fn compare_direct(x:u8, y:u8)->(bool,bool) { (LIMIT<x, y>(x)) }
 fn shadow(resize:u8, x:u8, y:u8)->(bool,bool) { (resize<x, y>(x)) }
@@ -1186,7 +1380,11 @@ fn shadow(resize:u8, x:u8, y:u8)->(bool,bool) { (resize<x, y>(x)) }
         assert!(
             matches!(&module.functions[1].body, Expr::NamedMap { callback, parametrics, .. } if callback == "math::resize" && parametrics.len() == 2)
         );
-        for function in &module.functions[2..] {
+        assert!(
+            matches!(&module.functions[2].body, Expr::ParametricCall { parametrics, .. }
+            if matches!(&parametrics[..], [Expr::ArrayLiteral { annotation: Some(Type::Array { size: 2, .. }), .. }]))
+        );
+        for function in &module.functions[3..] {
             assert!(
                 matches!(&function.body, Expr::Tuple(pair) if matches!(&pair[..], [
                     Expr::Binary { op: BinaryOp::Lt, .. },

@@ -10,10 +10,9 @@ use std::rc::Rc;
 use super::generic_blocks::TypeArgument;
 use super::{
     BUILTIN_PREFIX, Bindings, BlockSpecializations, BodyChecker, BodyKind, CallbackFormal,
-    CallbackTarget, K, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, Param, TypedExpr, compatible,
-    source_type_nodes,
+    CallbackTarget, K, MAX_ELABORATION_DEPTH, Param, TypedExpr, compatible, source_type_nodes,
 };
-use crate::ast::{CallbackParam, Expr, Function, Type};
+use crate::ast::{CallParametricKind, CallbackParam, Expr, Function, Type, align_call_parametrics};
 use crate::typed::UNBOUND_CALLBACK;
 
 /// A visible declaration before its DSLX specialization (if any) is known.
@@ -58,22 +57,29 @@ pub(super) struct CallbackBinding<'m> {
 /// input signature. Its return pattern may introduce further bindings.
 pub(super) struct BlockCallbackFormal {
     pub(super) signature: CallbackParam,
-    input_type_params: Vec<String>,
-    result_type_params: Vec<String>,
+    /// Specialization must evaluate dimensions or nominal arguments in the
+    /// declaration's constexpr environment.
+    pub(super) dependent_signature: bool,
+    pub(super) input_type_params: Vec<String>,
+    pub(super) result_type_params: Vec<String>,
 }
 
 impl BlockCallbackFormal {
-    pub(super) fn new(signature: CallbackParam, bindings: &Bindings) -> Self {
-        let mut input_type_params = bindings.referenced_parameters(&signature.params);
-        let result_type_params = bindings.referenced_parameters([&signature.result]);
-        for param in &signature.params {
+    pub(super) fn new(
+        source: &CallbackParam,
+        signature: CallbackParam,
+        bindings: &Bindings,
+    ) -> Self {
+        let mut input_type_params = bindings.referenced_parameters(&source.params);
+        let result_type_params = bindings.referenced_parameters([&source.result]);
+        for param in &source.params {
             input_type_params.extend(bindings.value_type_dependencies(param));
         }
         // A callback supplies its result type arguments. Other types used to
         // compute its result's value arguments must already come from data.
         input_type_params.extend(
             bindings
-                .value_type_dependencies(&signature.result)
+                .value_type_dependencies(&source.result)
                 .into_iter()
                 .filter(|name| !result_type_params.contains(name)),
         );
@@ -81,6 +87,7 @@ impl BlockCallbackFormal {
         input_type_params.dedup();
         Self {
             signature,
+            dependent_signature: false,
             input_type_params,
             result_type_params,
         }
@@ -95,6 +102,14 @@ pub(super) struct BoundCallback<'m> {
     result_bindings: Bindings,
 }
 
+/// Concrete parameter types and the result of looking up a callback in the
+/// caller, after the generic declaration has bound its earlier formals.
+pub(super) struct CheckedCallbackCall<'a, 'm> {
+    pub(super) params: Vec<Type>,
+    pub(super) target: CallbackTarget<'m>,
+    pub(super) result: Cow<'a, Type>,
+}
+
 /// A block formal can have different input types across specializations.
 /// Only the variables used by its input signature belong in this lookup.
 #[derive(Eq, Hash, PartialEq)]
@@ -106,13 +121,72 @@ pub(super) struct BlockCallbackBinding<'m> {
 impl BlockSpecializations<'_> {
     /// Reserve shared callback metadata or a newly emitted DSLX signature.
     fn charge_callback_storage(&mut self, nodes: usize) -> Result<(), String> {
-        self.expansion_work = self.expansion_work.saturating_add(nodes);
-        if self.expansion_work > MAX_TYPE_SIZE {
+        self.charge_binding_storage("callback bindings", nodes)
+    }
+}
+
+impl Function {
+    /// Align a caller's type, value and callable arguments with declaration
+    /// slots.
+    pub(super) fn actual_positions(
+        &self,
+        type_actuals: &[bool],
+    ) -> Result<Vec<Option<usize>>, String> {
+        let count = type_actuals.len();
+        let maximum =
+            self.type_params.len() + self.value_parametrics.len() + self.callback_params.len();
+        if !self.has_inferred_parametrics() && count != self.callback_params.len() {
             return Err(format!(
-                "callback bindings exceed the generic block specialization expansion limit of {MAX_TYPE_SIZE}"
+                "'{}' expects {} callable arguments, got {count}",
+                self.name,
+                self.callback_params.len()
             ));
         }
-        Ok(())
+        if count > maximum {
+            return Err(format!(
+                "'{}' expects at most {maximum} parametric arguments, got {count}",
+                self.name
+            ));
+        }
+        let mut positions = Vec::with_capacity(maximum);
+        let mut consumed = 0;
+        for (kind, pos) in align_call_parametrics(
+            self.all_parametric_bindings().map(|f| f.kind()),
+            type_actuals,
+        ) {
+            if let Some(i) = pos {
+                if !self.type_params.is_empty()
+                    && type_actuals[i]
+                    && kind != CallParametricKind::Type
+                {
+                    let expected = if kind == CallParametricKind::Callback {
+                        "a named function"
+                    } else {
+                        "a constexpr value"
+                    };
+                    return Err(format!(
+                        "argument {} of '{}' expects {expected}, got a type",
+                        i + 1,
+                        self.name
+                    ));
+                }
+                consumed += 1;
+            } else if kind == CallParametricKind::Callback {
+                return Err(format!(
+                    "'{}' requires an explicit callable argument",
+                    self.name
+                ));
+            }
+            positions.push(pos);
+        }
+        if consumed < count {
+            return Err(format!(
+                "unexpected parametric argument {} for '{}'",
+                consumed + 1,
+                self.name
+            ));
+        }
+        Ok(positions)
     }
 }
 
@@ -142,8 +216,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &self,
         name: &str,
         hidden: bool,
-        callback_count: usize,
-    ) -> Result<&'m Function, String> {
+        type_actuals: &[bool],
+    ) -> Result<(&'m Function, Vec<Option<usize>>), String> {
         if hidden {
             let name = super::scope::source_binding_name(name, &self.scope_alias_names);
             return Err(format!("'{name}' names a local value here"));
@@ -162,29 +236,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .function_templates
             .get(name)
             .ok_or_else(|| format!("'{name}' is not a function with callable parameters"))?;
-        if template.has_inferred_parametrics() {
-            let count = template.callback_params.len() + template.value_parametrics.len();
-            if callback_count > count {
-                return Err(format!(
-                    "'{name}' expects at most {count} parametric arguments, got {callback_count}"
-                ));
-            }
-            if template
-                .parametric_bindings()
-                .skip(callback_count)
-                .any(|p| matches!(p, crate::ast::FunctionParametricRef::Callback(_)))
-            {
-                return Err(format!("'{name}' requires an explicit callable argument"));
-            }
-            return Ok(template);
-        }
-        if callback_count != template.callback_params.len() {
-            return Err(format!(
-                "'{name}' expects {} callable arguments, got {callback_count}",
-                template.callback_params.len()
-            ));
-        }
-        Ok(template)
+        Ok((template, template.actual_positions(type_actuals)?))
     }
 
     /// Resolve a local or external declaration or a public DSLX function in
@@ -331,6 +383,80 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(target)
     }
 
+    /// Evaluate the written parameter types after earlier constexpr values and
+    /// type bindings are available, then specialize the named callback.
+    pub(super) fn check_dependent_callback_inputs(
+        &mut self,
+        callback: &CallbackParam,
+        source: &CallbackSource<'m>,
+    ) -> Result<CheckedCallbackCall<'a, 'm>, String> {
+        let mut params = Vec::with_capacity(callback.params.len());
+        let mut input_nodes = 0usize;
+        for ty in &callback.params {
+            let ty = self.source_type(ty)?;
+            self.charge_expansion("callback bindings", source_type_nodes(&ty))?;
+            if matches!(source, CallbackSource::Imported { .. }) {
+                input_nodes = input_nodes.saturating_add(
+                    self.structs
+                        .type_shape(&ty, MAX_ELABORATION_DEPTH)?
+                        .ir_nodes,
+                );
+            }
+            params.push(ty);
+        }
+        let (target, result) = self.callback_result(&params, source, Some(input_nodes))?;
+        self.charge_expansion("callback bindings", source_type_nodes(&result))?;
+        Ok(CheckedCallbackCall {
+            params,
+            result,
+            target,
+        })
+    }
+
+    /// Resolve a value-dependent callback in the block's declaration scope.
+    /// Only written type formals can acquire bindings from the actual result.
+    pub(super) fn bind_dependent_block_callback(
+        &mut self,
+        callback: &CallbackParam,
+        source: &CallbackSource<'m>,
+    ) -> Result<Rc<BoundCallback<'m>>, String> {
+        let CheckedCallbackCall {
+            params,
+            result,
+            target,
+        } = self.check_dependent_callback_inputs(callback, source)?;
+        let bindings = self
+            .function_type_bindings
+            .as_mut()
+            .expect("block type bindings");
+        let mut result_bindings =
+            Bindings::new(&bindings.referenced_parameters([&callback.result]));
+        result_bindings.infer_source_type(&callback.result, &result, self.structs, false)?;
+        bindings.merge_callback_results(&result_bindings, |nodes| {
+            self.function_registry
+                .as_deref_mut()
+                .expect("module function registry")
+                .charge_bindings(nodes)
+        })?;
+        let expected = self.source_type(&callback.result)?;
+        if !compatible(&expected, &result) {
+            return Err(format!(
+                "callback '{}' returns {result}, expected {expected}",
+                callback.name
+            ));
+        }
+        self.names.insert(callback.name.clone());
+        Ok(Rc::new(BoundCallback {
+            signature: CallbackParam {
+                name: callback.name.clone(),
+                params,
+                result: result.into_owned(),
+            },
+            target,
+            result_bindings,
+        }))
+    }
+
     /// Resolve a symbolic block callback and use its result to extend or
     /// check the caller's type bindings. Fixed signature components are
     /// checked once per concrete input signature and function.
@@ -465,18 +591,22 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             && let CallbackSource::Imported { module, member } =
                 self.callback_source(name, |head| self.has_local_name(head))?
         {
-            let value = self.explicit_import_call(&module, &member, parametrics, args)?;
+            let value = self.contextual_import_call(&module, &member, parametrics, args)?;
             return Ok((value.ty, value.kind));
         }
-        let template =
-            self.callable_template(name, self.has_local_name(name), parametrics.len())?;
+        let kinds = parametrics
+            .iter()
+            .map(|arg| self.is_type_actual(arg))
+            .collect::<Vec<_>>();
+        let (template, positions) =
+            self.callable_template(name, self.has_local_name(name), &kinds)?;
         if self.function_registry.is_none() {
             return Err(format!(
                 "cannot specialize function '{name}' in this type annotation"
             ));
         }
         if template.has_inferred_parametrics() {
-            return self.value_function_call(template, parametrics, args, expected);
+            return self.value_function_call(template, parametrics, &positions, args, expected);
         }
         let callbacks = parametrics
             .iter()
@@ -513,7 +643,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok((interface.result.clone(), K::Call { name: symbol, args }))
     }
 
-    fn bound_formal(&self, index: usize) -> (&'a CallbackParam, Option<CallbackTarget<'m>>) {
+    pub(super) fn bound_formal(
+        &self,
+        index: usize,
+    ) -> (&'a CallbackParam, Option<CallbackTarget<'m>>) {
         if let Some(template) = self.source_template {
             (
                 &template.callback_params[index].signature,
@@ -572,7 +705,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if let Some(&template) = self.decls.function_templates.get(name)
             && template.has_inferred_parametrics()
-            && template.callback_params.is_empty()
             && !is_local(head)
             && self.callback_index(head).is_none()
             && self.decls.visible(name, self.function_position)
@@ -648,12 +780,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             MapCallee::Declaration(CallbackSource::Imported { module, member })
                 if !parametrics.is_empty() =>
             {
-                let values = self.imported_value_parametrics(&module, &member, parametrics)?;
-                return self.apply_explicit_import(&module, &member, values, vec![element]);
+                let arguments = self.imported_parametrics(&module, &member, parametrics)?;
+                return self.apply_explicit_import(&module, &member, arguments, vec![element]);
             }
             _ if !parametrics.is_empty() => {
                 return Err(format!(
-                    "map callback '{name}' requires a value-parametric function for explicit arguments"
+                    "map callback '{name}' requires a parametric function for explicit arguments"
                 ));
             }
             MapCallee::Formal(index) => {
@@ -794,20 +926,18 @@ mod tests {
         checker.specializations = Some(&mut registry);
         let mut bindings = Bindings::new(&[]);
         let formal = |width| {
-            BlockCallbackFormal::new(
-                CallbackParam {
-                    name: "F".into(),
-                    params: vec![
-                        tree.clone(),
-                        Type::Bits {
-                            signed: false,
-                            width,
-                        },
-                    ],
-                    result: tree.clone(),
-                },
-                &Bindings::new(&[]),
-            )
+            let signature = CallbackParam {
+                name: "F".into(),
+                params: vec![
+                    tree.clone(),
+                    Type::Bits {
+                        signed: false,
+                        width,
+                    },
+                ],
+                result: tree.clone(),
+            };
+            BlockCallbackFormal::new(&signature, signature.clone(), &Bindings::new(&[]))
         };
         let first =
             checker.resolve_block_callback("tree::echo", "left", 0, &formal(1), &mut bindings)?;
@@ -874,6 +1004,26 @@ block sample(clk,x:u8)->u8 {
             let error = check_module(&parse_module(&source)?).unwrap_err();
             assert!(error.ends_with(expected), "{error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn block_callback_dimensions_follow_formal_declaration_order() -> Result<(), String> {
+        let source = r#"
+const W = u32:4;
+fn id4(x:u4)->u4 { x }
+fn id8(x:u8)->u8 { x }
+block stage<F:fn(uN[W])->u4, W:u32, G:fn(uN[W])->u8>(clk, x:u8)->u8 {
+    G(x as uN[W]) + (F(x as u4) as u8)
+}
+block top(clk,x:u8)->u8 { let y=stage<id4,8,id8>(x); y }
+"#;
+        check_module(&parse_module(source)?)?;
+        let mismatch = source.replace("stage<id4,8,id8>", "stage<id4,4,id8>");
+        assert_eq!(
+            check_module(&parse_module(&mismatch)?).unwrap_err(),
+            "block 'top': let 'y': callable parameter 'G' of block 'stage': callback 'id8' has parameter types (u8), expected (u4)"
+        );
         Ok(())
     }
 

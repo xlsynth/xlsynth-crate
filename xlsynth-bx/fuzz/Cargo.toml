@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx-fuzz"
-version = "0.87.0"
+version = "0.88.0"
 publish = false
 edition = "2024"
 
@@ -9,13 +9,20 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+num-bigint = "0.4.6"
 tempfile = "3.20"
-xlsynth = { path = "../../xlsynth", version = "0.87.0" }
-xlsynth-bx = { path = "..", version = "0.87.0" }
-xlsynth-pir = { path = "../../xlsynth-pir", version = "0.87.0" }
+xlsynth = { path = "../../xlsynth", version = "0.88.0" }
+xlsynth-bx = { path = "..", version = "0.88.0" }
+xlsynth-pir = { path = "../../xlsynth-pir", version = "0.88.0" }
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "fuzz_bx_dslx_annotation_scope"
+path = "fuzz_targets/fuzz_bx_dslx_annotation_scope.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "fuzz_bx_dslx_array_concat"
@@ -26,6 +33,24 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_array_literals"
 path = "fuzz_targets/fuzz_bx_dslx_array_literals.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_imported_array_literals"
+path = "fuzz_targets/fuzz_bx_dslx_imported_array_literals.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_array_ranges"
+path = "fuzz_targets/fuzz_bx_dslx_array_ranges.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_bit_type_attributes"
+path = "fuzz_targets/fuzz_bx_dslx_bit_type_attributes.rs"
 test = false
 doc = false
 
@@ -56,6 +81,12 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_pure_test"
 path = "fuzz_targets/fuzz_bx_dslx_pure_test.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_derive_to_bits"
+path = "fuzz_targets/fuzz_bx_dslx_derive_to_bits.rs"
 test = false
 doc = false
 
@@ -110,6 +141,18 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_block_let_patterns"
 path = "fuzz_targets/fuzz_bx_dslx_block_let_patterns.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_binding_inference"
+path = "fuzz_targets/fuzz_bx_dslx_binding_inference.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_block_port_dimensions"
+path = "fuzz_targets/fuzz_bx_dslx_block_port_dimensions.rs"
 test = false
 doc = false
 
@@ -174,6 +217,24 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_unroll_arrays"
+path = "fuzz_targets/fuzz_bx_dslx_unroll_arrays.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_unroll_map"
+path = "fuzz_targets/fuzz_bx_dslx_unroll_map.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_unroll_map_clocked"
+path = "fuzz_targets/fuzz_bx_unroll_map_clocked.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_unroll_types"
 path = "fuzz_targets/fuzz_bx_dslx_unroll_types.rs"
 test = false
@@ -182,6 +243,24 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_const_assert"
 path = "fuzz_targets/fuzz_bx_dslx_const_assert.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_const_if"
+path = "fuzz_targets/fuzz_bx_dslx_const_if.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_const_match"
+path = "fuzz_targets/fuzz_bx_dslx_const_match.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_structural_const_match"
+path = "fuzz_targets/fuzz_bx_structural_const_match.rs"
 test = false
 doc = false
 

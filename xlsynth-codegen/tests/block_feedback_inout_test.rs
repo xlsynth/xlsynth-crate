@@ -6,7 +6,7 @@ use xlsynth_codegen::emit_system_verilog;
 use xlsynth_pir::ir_parser::Parser;
 
 #[test]
-fn emits_false_resolved_net_feedback_without_changing_its_wiring() {
+fn emits_resolved_net_feedback_without_changing_its_wiring() {
     let source = r#"package inout_feedback
  top block root(seed: bits[1], pad: bits[4], result: bits[4]) {
   ext_inout_net bus(bits[4])

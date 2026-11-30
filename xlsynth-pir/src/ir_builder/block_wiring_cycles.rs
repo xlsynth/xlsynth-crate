@@ -3,9 +3,8 @@
 //! Structural feedback analysis for block emission. Unlike the ordinary PIR
 //! cycle checker, this checker can follow individual wires within a value.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::block_cycles::InoutTopology;
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{Block, NaryOp, NodePayload, NodeRef, Package, Type, Unop};
 use crate::ir_utils::operands;
@@ -61,20 +60,21 @@ struct Context<'a> {
     inputs: HashMap<(&'a str, &'a str), NodeRef>,
     children: HashMap<&'a str, usize>,
     externs: HashSet<&'a str>,
-    inouts: Option<InoutTopology<'a>>,
-    net_drives: Vec<Vec<NodeRef>>,
-    net_children: Vec<Vec<(&'a str, &'a str)>>,
-    net_witnesses: Vec<Option<NodeRef>>,
 }
 
 type SummaryKey = (usize, String, Part);
 type InputDependency = (String, Part);
 
+/// One selected demand before or after its child summary is computed.
+enum SummaryWork {
+    Visit(Demand),
+    Resume(Demand),
+}
+
 /// Pending work for one lazily computed selected child-output summary.
 struct SummaryFrame {
     key: SummaryKey,
-    root: Demand,
-    pending: Vec<(Demand, usize)>,
+    pending: Vec<SummaryWork>,
     visited: HashSet<Demand>,
     inputs: BTreeSet<InputDependency>,
 }
@@ -264,7 +264,6 @@ impl<'a> Hierarchy<'a> {
                     }
                     return Err(invalid(reason));
                 }
-                self.index_inouts(context)?;
                 self.check_graph(context)?;
                 state[context] = 2;
                 continue;
@@ -291,76 +290,7 @@ impl<'a> Hierarchy<'a> {
         Ok(())
     }
 
-    /// Indexes child aliases, directed local drivers, and modeled child drives.
-    fn index_inouts(&mut self, context: usize) -> Result<(), BuilderError> {
-        let scope = &self.contexts[context];
-        let block = scope.block;
-        let definitions = block
-            .instantiations
-            .iter()
-            .map(|instance| (instance.name.as_str(), instance))
-            .collect::<BTreeMap<_, _>>();
-        let topology = InoutTopology::new(block, &definitions, |instance, port| {
-            let child = *scope.children.get(instance.name.as_str())?;
-            self.contexts[child].inouts.as_ref()?.canonical_port(port)
-        })?;
-        let class_count = topology.classes.len();
-        let mut drives = vec![Vec::new(); class_count];
-        let mut children = vec![Vec::new(); class_count];
-        let mut witnesses = vec![None; class_count];
-        let mut inputs = Vec::new();
-        for (index, node) in block.nodes.iter().enumerate() {
-            let reference = NodeRef { index };
-            match &node.payload {
-                NodePayload::ExtInoutRead { net } | NodePayload::ExtInoutDrive { net, .. } => {
-                    let class = *topology
-                        .local_nets
-                        .get(net.as_str())
-                        .ok_or_else(|| invalid(format!("undeclared inout net '{net}'")))?;
-                    witnesses[class].get_or_insert(reference);
-                    if matches!(node.payload, NodePayload::ExtInoutDrive { .. }) {
-                        drives[class].push(reference);
-                    }
-                }
-                NodePayload::ExtInstantiationInout {
-                    instantiation,
-                    port_name,
-                    net,
-                } => {
-                    let class = *topology
-                        .local_nets
-                        .get(net.as_str())
-                        .ok_or_else(|| invalid(format!("undeclared inout net '{net}'")))?;
-                    witnesses[class].get_or_insert(reference);
-                    if let Some(&child) = scope.children.get(instantiation.as_str())
-                        && self.contexts[child]
-                            .inouts
-                            .as_ref()
-                            .and_then(|t| t.canonical_port(port_name))
-                            == Some(port_name.as_str())
-                    {
-                        children[class].push((instantiation.as_str(), port_name.as_str()));
-                        inputs.push((
-                            (instantiation.as_str(), port_name.as_str()),
-                            NodeRef {
-                                index: block.nodes.len() + class,
-                            },
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-        let scope = &mut self.contexts[context];
-        scope.inputs.extend(inputs);
-        scope.inouts = Some(topology);
-        scope.net_drives = drives;
-        scope.net_children = children;
-        scope.net_witnesses = witnesses;
-        Ok(())
-    }
-
-    /// Refines instance outputs and inout reads/nets in conservative feedback
+    /// Refines instance outputs in conservative ordinary-dataflow feedback
     /// components.
     fn check_graph(&mut self, context: usize) -> Result<(), BuilderError> {
         let block = self.contexts[context].block;
@@ -368,16 +298,7 @@ impl<'a> Hierarchy<'a> {
         let mut active = HashMap::new();
         let mut path = Vec::<Frame>::new();
         for index in self.feedback_outputs(context) {
-            let ty = if let Some(node) = block.nodes.get(index) {
-                &node.ty
-            } else {
-                self.contexts[context]
-                    .inouts
-                    .as_ref()
-                    .expect("inouts indexed")
-                    .classes[index - block.nodes.len()]
-                .ty
-            };
+            let ty = &block.nodes[index].ty;
             let root = Demand::value(context, NodeRef { index }, Part::whole(ty));
             if done.contains(&root) {
                 continue;
@@ -406,21 +327,19 @@ impl<'a> Hierarchy<'a> {
         Ok(())
     }
 
-    /// Finds conservative feedback components with linear-size instance hubs
-    /// and one vertex per passively resolved inout net.
+    /// Finds conservative feedback components with linear-size instance hubs.
     fn feedback_outputs(&self, context: usize) -> Vec<usize> {
         let scope = &self.contexts[context];
         let block = scope.block;
         let real_nodes = block.nodes.len();
-        let classes = scope.inouts.as_ref().expect("inouts indexed").classes.len();
         let mut hubs = HashMap::new();
         for instance in &block.instantiations {
             if instance.referenced_block().is_some() {
-                let index = real_nodes + classes + hubs.len();
+                let index = real_nodes + hubs.len();
                 hubs.insert(instance.name.as_str(), index);
             }
         }
-        let count = real_nodes + classes + hubs.len();
+        let count = real_nodes + hubs.len();
         let mut graph = vec![Vec::new(); count];
         let mut reverse = vec![Vec::new(); count];
         let mut edge = |from: usize, to: usize| {
@@ -442,25 +361,7 @@ impl<'a> Hierarchy<'a> {
                         edge(hub, index);
                     }
                 }
-                NodePayload::ExtInoutRead { net } => {
-                    let class =
-                        scope.inouts.as_ref().expect("inouts indexed").local_nets[net.as_str()];
-                    edge(index, real_nodes + class);
-                }
-                NodePayload::ExtInoutDrive { net, .. } => {
-                    let class =
-                        scope.inouts.as_ref().expect("inouts indexed").local_nets[net.as_str()];
-                    edge(real_nodes + class, index);
-                }
                 _ => {}
-            }
-        }
-        for (class, bindings) in scope.net_children.iter().enumerate() {
-            for &(instance, _) in bindings {
-                if let Some(&hub) = hubs.get(instance) {
-                    edge(real_nodes + class, hub);
-                    edge(hub, real_nodes + class);
-                }
             }
         }
         let mut visited = vec![false; count];
@@ -505,21 +406,17 @@ impl<'a> Hierarchy<'a> {
             }
             sizes.push(size);
         }
-        (0..real_nodes + classes)
+        (0..real_nodes)
             .filter(|&index| {
-                let candidate = index >= real_nodes
-                    || matches!(
-                        block.nodes[index].payload,
-                        NodePayload::InstantiationOutput { .. } | NodePayload::ExtInoutRead { .. }
-                    );
-                candidate && (sizes[component[index]] > 1 || graph[index].contains(&index))
+                matches!(
+                    block.nodes[index].payload,
+                    NodePayload::InstantiationOutput { .. }
+                ) && (sizes[component[index]] > 1 || graph[index].contains(&index))
             })
             .collect()
     }
 
-    /// Memoizes boundary input parts used by a selected ordinary output or
-    /// locally driven public inout. Only the initial zero-length path from an
-    /// inout to itself is excluded; selected paths through its drivers remain.
+    /// Memoizes boundary input parts used by a selected ordinary output.
     fn summary(
         &mut self,
         context: usize,
@@ -535,7 +432,7 @@ impl<'a> Hierarchy<'a> {
         let mut frames = vec![self.summary_frame(key)?];
         loop {
             let frame = frames.last_mut().expect("active summary frame");
-            let Some((demand, cursor)) = frame.pending.pop() else {
+            let Some(work) = frame.pending.pop() else {
                 let frame = frames.pop().expect("completed summary frame");
                 self.budget.preflight_edges(frame.inputs.len())?;
                 let result: Vec<_> = frame.inputs.into_iter().collect();
@@ -554,96 +451,56 @@ impl<'a> Hierarchy<'a> {
                 }
                 continue;
             };
-            if cursor == 0 {
-                if !frame.visited.insert(demand.clone()) {
-                    continue;
+            let demand = match work {
+                SummaryWork::Visit(demand) => {
+                    if !frame.visited.insert(demand.clone()) {
+                        continue;
+                    }
+                    // Charge before descending so the budget also bounds
+                    // pending frames.
+                    self.budget.state()?;
+                    demand
                 }
-                // Charge the selected demand before descending into a child's
-                // summary so the state budget also bounds pending frames.
-                self.budget.state()?;
-            }
-            // Child summaries must be ready before dependencies() visits the
-            // demand. Keep the binding cursor so wide inout nets are scanned
-            // once while their children are prepared.
-            if let Some((key, next)) = self.missing_summary(&demand, cursor) {
+                SummaryWork::Resume(demand) => demand,
+            };
+            // Recheck after resuming: a nested computation may have evicted the
+            // cache.
+            if let Some(key) = self.missing_summary(&demand) {
                 frames
                     .last_mut()
                     .expect("active summary frame")
                     .pending
-                    .push((demand, next));
-                frames.push(self.summary_frame(key)?);
-                continue;
-            }
-            // Computing a child can evict older cache entries. Recheck the
-            // completed prefix before calling dependencies(), which expects
-            // every child summary to be available without recursive work.
-            if cursor != 0
-                && let Some((key, next)) = self.missing_summary(&demand, 0)
-            {
-                frames
-                    .last_mut()
-                    .expect("active summary frame")
-                    .pending
-                    .push((demand, next));
+                    .push(SummaryWork::Resume(demand));
                 frames.push(self.summary_frame(key)?);
                 continue;
             }
             let frame = frames.last_mut().expect("active summary frame");
-            let scope = &self.contexts[demand.context];
-            let block = scope.block;
-            if let Some(node) = block.nodes.get(demand.node.index) {
-                if let NodePayload::InputPort { name, .. } = &node.payload {
-                    frame.inputs.insert((name.clone(), demand.part));
-                    continue;
-                }
-            } else {
-                let class = demand.node.index - block.nodes.len();
-                if demand != frame.root
-                    && let Some(name) =
-                        scope.inouts.as_ref().expect("inouts indexed").classes[class].public_name
-                {
-                    frame.inputs.insert((name.to_owned(), demand.part.clone()));
-                }
+            let block = self.contexts[demand.context].block;
+            if let NodePayload::InputPort { name, .. } = &block.get_node(demand.node).payload {
+                frame.inputs.insert((name.clone(), demand.part));
+                continue;
             }
             let dependencies = self.dependencies(&demand)?;
             frames
                 .last_mut()
                 .expect("active summary frame")
                 .pending
-                .extend(dependencies.into_iter().map(|demand| (demand, 0)));
+                .extend(dependencies.into_iter().map(SummaryWork::Visit));
         }
     }
 
-    /// Starts an explicit work frame for an ordinary output or public inout.
+    /// Starts an explicit work frame for an ordinary output.
     fn summary_frame(&self, key: SummaryKey) -> Result<SummaryFrame, BuilderError> {
         let (context, port, part) = &key;
         let scope = &self.contexts[*context];
         let block = scope.block;
-        let root_net = scope
-            .inouts
-            .as_ref()
-            .expect("inouts indexed")
-            .public_nets
-            .get(port.as_str())
-            .copied();
-        let root = if let Some(class) = root_net {
-            Demand::value(
-                *context,
-                NodeRef {
-                    index: block.nodes.len() + class,
-                },
-                part.clone(),
-            )
-        } else {
-            let sink = block.get_output_port(port).ok_or_else(|| {
-                invalid(format!("unknown output '{port}' on child '{}'", block.name))
-            })?;
-            Demand::driver(*context, sink, part.clone())
-        };
+        let sink = block
+            .get_output_port(port)
+            .ok_or_else(|| invalid(format!("unknown output '{port}' on child '{}'", block.name)))?;
+        let root = Demand::driver(*context, sink, part.clone());
         Ok(SummaryFrame {
             key,
-            pending: vec![(root.clone(), 0)],
-            root,
+            pending: vec![SummaryWork::Visit(root)],
             visited: HashSet::new(),
             inputs: BTreeSet::new(),
         })
@@ -652,21 +509,9 @@ impl<'a> Hierarchy<'a> {
     /// Finds the next uncached child boundary needed to evaluate one demand.
     /// Keep this preflight in sync with the child-summary calls in
     /// `dependencies_inner`; those calls must hit the cache during a summary.
-    fn missing_summary(&self, demand: &Demand, cursor: usize) -> Option<(SummaryKey, usize)> {
+    fn missing_summary(&self, demand: &Demand) -> Option<SummaryKey> {
         let scope = &self.contexts[demand.context];
-        if demand.node.index >= scope.block.nodes.len() {
-            let class = demand.node.index - scope.block.nodes.len();
-            for (index, &(instance, port)) in
-                scope.net_children[class].iter().enumerate().skip(cursor)
-            {
-                let child = scope.children[instance];
-                let key = (child, port.to_owned(), demand.part.clone());
-                if !self.summaries.contains_key(&key) {
-                    return Some((key, index + 1));
-                }
-            }
-        } else if cursor == 0
-            && !demand.driver
+        if !demand.driver
             && !is_empty(&scope.block.nodes[demand.node.index].ty, &demand.part)
             && let NodePayload::InstantiationOutput {
                 instantiation,
@@ -676,13 +521,13 @@ impl<'a> Hierarchy<'a> {
         {
             let key = (child, port_name.clone(), demand.part.clone());
             if !self.summaries.contains_key(&key) {
-                return Some((key, 1));
+                return Some(key);
             }
         }
         None
     }
 
-    /// Maps a child's ordinary input or inout boundary to its parent driver.
+    /// Maps a child's ordinary input boundary to its parent driver.
     fn connected_input(
         &self,
         context: usize,
@@ -696,11 +541,7 @@ impl<'a> Hierarchy<'a> {
                 "unconnected input '{port}' on instance '{instance}'"
             ))
         })?;
-        Ok(if reference.index < scope.block.nodes.len() {
-            Demand::driver(context, reference, part)
-        } else {
-            Demand::value(context, reference, part)
-        })
+        Ok(Demand::driver(context, reference, part))
     }
 
     /// Returns the structural drivers for a specific part of one value.
@@ -713,57 +554,12 @@ impl<'a> Hierarchy<'a> {
     /// Computes exact wiring dependencies while leaving gates whole.
     fn dependencies_inner(&mut self, demand: &Demand) -> Result<Vec<Demand>, BuilderError> {
         let block = self.contexts[demand.context].block;
-        if demand.node.index >= block.nodes.len() {
-            let class = demand.node.index - block.nodes.len();
-            let scope = &self.contexts[demand.context];
-            let driver_count = scope
-                .net_drives
-                .get(class)
-                .ok_or_else(|| invalid("invalid inout class"))?
-                .len();
-            let binding_count = scope.net_children[class].len();
-            self.budget
-                .edges(driver_count.saturating_add(binding_count))?;
-            let drives = scope.net_drives[class].clone();
-            let bindings = scope.net_children[class].clone();
-            let mut dependencies = drives
-                .into_iter()
-                .map(|node| Demand::driver(demand.context, node, demand.part.clone()))
-                .collect::<Vec<_>>();
-            for (instance, port) in bindings {
-                let child = self.contexts[demand.context].children[instance];
-                let child_inputs = self.summary(child, port, &demand.part)?;
-                self.budget
-                    .preflight_edges(dependencies.len().saturating_add(child_inputs.len()))?;
-                for (input, selected) in child_inputs {
-                    dependencies.push(self.connected_input(
-                        demand.context,
-                        instance,
-                        &input,
-                        selected,
-                    )?);
-                }
-            }
-            return Ok(dependencies);
-        }
         let node = &block.nodes[demand.node.index];
         if demand.driver {
             return match node.payload {
                 NodePayload::OutputPort { arg, .. }
                 | NodePayload::InstantiationInput { arg, .. } => Ok(vec![demand.at(arg)]),
-                NodePayload::ExtInoutDrive {
-                    drive,
-                    output_enable,
-                    ..
-                } => Ok(vec![
-                    demand.at(drive),
-                    Demand::value(
-                        demand.context,
-                        output_enable,
-                        Part::whole(block.get_node_ty(output_enable)),
-                    ),
-                ]),
-                _ => Err(invalid("expected an input/output sink or inout drive")),
+                _ => Err(invalid("expected an input/output sink")),
             };
         }
         if is_empty(&node.ty, &demand.part) {
@@ -777,19 +573,7 @@ impl<'a> Hierarchy<'a> {
         let make = |node, part| Demand::value(demand.context, node, part);
         let dependencies = match &node.payload {
             NodePayload::InputPort { .. } => Vec::new(),
-            NodePayload::ExtInoutRead { net } => {
-                let class = self.contexts[demand.context]
-                    .inouts
-                    .as_ref()
-                    .expect("inouts indexed")
-                    .local_nets[net.as_str()];
-                vec![make(
-                    NodeRef {
-                        index: block.nodes.len() + class,
-                    },
-                    part.clone(),
-                )]
-            }
+            NodePayload::ExtInoutRead { .. } => Vec::new(),
             NodePayload::InstantiationOutput {
                 instantiation,
                 port_name,
@@ -1051,8 +835,8 @@ impl<'a> Hierarchy<'a> {
             .zip(local.iter().cycle().skip(1))
             .map(|(first, second)| {
                 let scope = &self.contexts[first.demand.context];
-                let node = scope.witness(first.demand.node);
-                let next = scope.witness(second.demand.node);
+                let node = scope.block.get_node(first.demand.node);
+                let next = scope.block.get_node(second.demand.node);
                 let connection = match (&node.payload, &next.payload) {
                     (
                         NodePayload::InstantiationOutput {
@@ -1085,17 +869,6 @@ impl<'a> Hierarchy<'a> {
 }
 
 impl<'a> Context<'a> {
-    /// Reports a graph node witnessing a synthetic resolved-net dependency.
-    fn witness(&self, reference: NodeRef) -> &'a crate::ir::Node {
-        let reference = if reference.index < self.block.nodes.len() {
-            reference
-        } else {
-            self.net_witnesses[reference.index - self.block.nodes.len()]
-                .expect("a net in a directed cycle has a read, drive, or child binding")
-        };
-        self.block.get_node(reference)
-    }
-
     fn new(block: &'a Block) -> Self {
         let inputs = block
             .nodes
@@ -1118,10 +891,6 @@ impl<'a> Context<'a> {
             inputs,
             children: HashMap::new(),
             externs: HashSet::new(),
-            inouts: None,
-            net_drives: Vec::new(),
-            net_children: Vec::new(),
-            net_witnesses: Vec::new(),
         }
     }
 }
@@ -1478,11 +1247,27 @@ top block root(seed: bits[1], result: bits[2]) {
             .replace("  result: () = output_port", "  vq: bits[2] = instantiation_output(instantiation=v, port_name=q, id=34)\n  vd: () = instantiation_input(vq, instantiation=v, port_name=d, id=35)\n  result: () = output_port");
         refined(&disconnected, true);
     }
-    /// Builds a source hierarchy with valid resolved-net feedback in its leaf.
-    fn inout_chain(depth: usize) -> String {
-        let mut source = String::from("package chain\n");
-        source.push_str("block layer0(seed: bits[1], result: bits[2]) {\n  ext_inout_net bus(bits[2])\n  seed: bits[1] = input_port(name=seed, id=1)\n  one: bits[1] = literal(value=1, id=2)\n  sample: bits[2] = ext_inout_read(net=bus, id=3)\n  lower: bits[1] = bit_slice(sample, start=0, width=1, id=4)\n  data: bits[2] = concat(lower, seed, id=5)\n  drive: () = ext_inout_drive(data, one, net=bus, id=6)\n  result: () = output_port(sample, name=result, id=7)\n}\n");
-        let mut id = 8;
+    /// Builds a hierarchy whose leaf needs selected ordinary-dataflow
+    /// refinement.
+    fn feedback_chain(depth: usize) -> String {
+        let mut source = String::from(
+            r#"package chain
+block identity(d: bits[2], q: bits[2]) {
+  d: bits[2] = input_port(name=d, id=1)
+  q: () = output_port(d, name=q, id=2)
+}
+block layer0(seed: bits[1], result: bits[2]) {
+  instantiation u(block=identity, kind=block)
+  seed: bits[1] = input_port(name=seed, id=3)
+  q: bits[2] = instantiation_output(instantiation=u, port_name=q, id=4)
+  lower: bits[1] = bit_slice(q, start=0, width=1, id=5)
+  data: bits[2] = concat(lower, seed, id=6)
+  bind: () = instantiation_input(data, instantiation=u, port_name=d, id=7)
+  result: () = output_port(q, name=result, id=8)
+}
+"#,
+        );
+        let mut id = 9;
         for layer in 1..depth {
             let top = if layer + 1 == depth { "top " } else { "" };
             source.push_str(&format!("{top}block layer{layer}(seed: bits[1], result: bits[2]) {{\n  instantiation u(block=layer{}, kind=block)\n  seed: bits[1] = input_port(name=seed, id={id})\n  q: bits[2] = instantiation_output(instantiation=u, port_name=result, id={})\n  bind: () = instantiation_input(seed, instantiation=u, port_name=seed, id={})\n  result: () = output_port(q, name=result, id={})\n}}\n", layer - 1, id + 1, id + 2, id + 3));
@@ -1492,8 +1277,8 @@ top block root(seed: bits[1], result: bits[2]) {
     }
 
     #[test]
-    fn deep_inout_chain_reuses_each_refined_context_once() {
-        let source = inout_chain(64);
+    fn deep_feedback_chain_reuses_each_refined_context_once() {
+        let source = feedback_chain(64);
         let package = Parser::new(&source).parse_and_verify_package().unwrap();
         let leaf = package.get_block("layer0").unwrap();
         let original =
@@ -1504,52 +1289,50 @@ top block root(seed: bits[1], result: bits[2]) {
             let block = package.get_block(&format!("layer{layer}")).unwrap();
             cache.check(block, &package, &original).unwrap();
         }
-        assert_eq!(cache.hierarchy.contexts.len(), 64);
+        assert_eq!(cache.hierarchy.contexts.len(), 65);
         assert!(cache.state.iter().all(|&state| state == 2));
         assert!(cache.hierarchy.budget.states < 64);
     }
 
-    /// A selected public inout can immediately request its child's matching
-    /// summary, so budget accounting must stop descent before visiting leaves.
     #[test]
     fn summary_state_budget_bounds_pending_child_frames() {
         let depth = 8;
         let mut source = String::from(
             r#"package passive
-block layer0(bus: bits[1]) {
-  ext_inout_net net(bits[1])
-  bus: () = ext_inout_port(name=bus, net=net, id=1)
+block layer0(data: bits[1], result: bits[1]) {
+  data: bits[1] = input_port(name=data, id=1)
+  result: () = output_port(data, name=result, id=2)
 }
 "#,
         );
-        let mut id = 2;
+        let mut id = 3;
         for layer in 1..depth {
             let top = if layer + 1 == depth { "top " } else { "" };
-            let child = layer - 1;
-            let binding_id = id + 1;
             source.push_str(&format!(
-                r#"{top}block layer{layer}(bus: bits[1]) {{
-  ext_inout_net net(bits[1])
-  instantiation u(block=layer{child}, kind=block)
-  bus: () = ext_inout_port(name=bus, net=net, id={id})
-  bind: () = ext_instantiation_inout(instantiation=u, port_name=bus, net=net, id={binding_id})
+                r#"{top}block layer{layer}(data: bits[1], result: bits[1]) {{
+  instantiation u(block=layer{}, kind=block)
+  data: bits[1] = input_port(name=data, id={id})
+  q: bits[1] = instantiation_output(instantiation=u, port_name=result, id={})
+  bind: () = instantiation_input(data, instantiation=u, port_name=data, id={})
+  result: () = output_port(q, name=result, id={})
 }}
-"#
+"#,
+                layer - 1,
+                id + 1,
+                id + 2,
+                id + 3
             ));
-            id += 2;
+            id += 4;
         }
         let package = Parser::new(&source).parse_and_verify_package().unwrap();
         let mut cache = BlockWiringHierarchy::new(BlockWiringCycleOptions::default());
         let root = cache
             .index_root(package.get_top_block().unwrap(), &package)
             .unwrap();
-        for context in (0..cache.hierarchy.contexts.len()).rev() {
-            cache.hierarchy.index_inouts(context).unwrap();
-        }
         cache.hierarchy.budget.max_states = 2;
         let error = cache
             .hierarchy
-            .summary(root, "bus", &Part::bits(0, 1))
+            .summary(root, "result", &Part::bits(0, 1))
             .err()
             .expect("summary descent must exhaust its state budget");
         assert!(error.to_string().contains("selected-state budget"));

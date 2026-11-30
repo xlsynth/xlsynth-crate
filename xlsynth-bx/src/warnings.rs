@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::ast::{Block, Expr, Module, ScopeStatement, SourceNode, SourcePosition, Stmt};
+use crate::ast::{
+    BindingPattern, Block, Expr, Module, ScopeStatement, SourceNode, SourcePosition, Stmt,
+};
 use crate::bx_import::{LibraryModuleInfo, LinkedSources, UnlinkedBlockScope, library_item};
 
 /// A BX warning category, also used in source-level `#[allow(...)]` attributes.
@@ -81,6 +83,28 @@ impl BxWarning {
             file: self.file.as_deref().unwrap_or(root),
         }
     }
+
+    /// Explain this warning without adding a path, position or category.
+    pub fn message(&self) -> String {
+        self.message_for_declaration(&self.declaration)
+    }
+
+    pub(crate) fn message_for_declaration(&self, declaration: &str) -> String {
+        match self.kind {
+            BxWarningKind::CombinationalBlock => format!(
+                "block '{}' has no registers or child instances. Consider defining it as a function.",
+                declaration
+            ),
+            BxWarningKind::MissingBlockTiming => format!(
+                "block '{}' requires an output timing annotation",
+                declaration
+            ),
+            BxWarningKind::UselessStructSplat => {
+                "all struct fields are supplied explicitly. Remove the trailing struct splat."
+                    .into()
+            }
+        }
+    }
 }
 
 impl fmt::Display for BxWarning {
@@ -102,22 +126,12 @@ impl fmt::Display for WarningDisplay<'_> {
         if let Some(pos) = warning.position {
             write!(f, ":{}:{}", pos.line, pos.column)?;
         }
-        write!(f, ": warning[{}]: ", warning.kind.name())?;
-        match warning.kind {
-            BxWarningKind::CombinationalBlock => write!(
-                f,
-                "block '{}' has no registers or child instances. Consider defining it as a function.",
-                warning.declaration
-            ),
-            BxWarningKind::MissingBlockTiming => write!(
-                f,
-                "block '{}' requires an output timing annotation",
-                warning.declaration
-            ),
-            BxWarningKind::UselessStructSplat => f.write_str(
-                "all struct fields are supplied explicitly. Remove the trailing struct splat.",
-            ),
-        }
+        write!(
+            f,
+            ": warning[{}]: {}",
+            warning.kind.name(),
+            warning.message()
+        )
     }
 }
 
@@ -268,6 +282,11 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
     let mut pending = vec![SourceNode::Expression(&block.output)];
     pending.extend(block.statements.iter().map(SourceNode::Statement));
     while let Some(node) = pending.pop() {
+        let mut bind_pattern = |pattern: &BindingPattern| {
+            pattern.visit_names(&mut |name| {
+                binders.insert(name.to_owned());
+            });
+        };
         match node {
             SourceNode::Statement(Stmt::ConstAssert(_)) => {
                 // Compile-time predicates cannot instantiate hardware.
@@ -280,9 +299,7 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
                 binders.insert(name.clone());
             }
             SourceNode::Statement(Stmt::LetPattern(binding)) => {
-                binding.pattern.visit_names(&mut |name| {
-                    binders.insert(name.to_owned());
-                });
+                bind_pattern(&binding.pattern);
             }
             SourceNode::Expression(
                 Expr::Call { name, .. }
@@ -299,15 +316,13 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
                 }
             }
             SourceNode::Expression(Expr::UnrollFor(fold)) => {
-                binders.insert(fold.index.clone());
-                binders.insert(fold.accumulator.clone());
+                bind_pattern(&fold.element);
+                bind_pattern(&fold.accumulator);
             }
+            SourceNode::Expression(Expr::UnrollMap(map)) => bind_pattern(&map.element),
             SourceNode::Expression(Expr::For(fold)) => {
-                for pattern in [&fold.element, &fold.accumulator] {
-                    pattern.visit_names(&mut |name| {
-                        binders.insert(name.to_owned());
-                    });
-                }
+                bind_pattern(&fold.element);
+                bind_pattern(&fold.accumulator);
             }
             SourceNode::Expression(Expr::Map(map)) => {
                 binders.insert(map.parameter.clone());
@@ -315,9 +330,7 @@ fn template_hardware(block: &Block, is_block: &impl Fn(&str) -> bool) -> Templat
             SourceNode::Expression(Expr::Scope { statements, .. }) => {
                 for statement in statements {
                     if let ScopeStatement::Let(binding) = statement {
-                        binding.pattern.visit_names(&mut |name| {
-                            binders.insert(name.to_owned());
-                        });
+                        bind_pattern(&binding.pattern);
                     }
                 }
             }
@@ -381,6 +394,12 @@ block nested(clk, x: u8) -> u8 {
         let y = device(a);
         y
     }(x)
+}
+block skipped_map(clk, x: u8) -> u8[0] {
+    unroll_map! _ in u8:0..u8:0 {
+        let z = device(x);
+        z
+    }
 }
 "#;
         let checked = check_module(&parse_module(source)?)?;

@@ -8,12 +8,16 @@ mod alias_expressions;
 mod array_concat;
 #[path = "frontend/array_update.rs"]
 mod array_update;
+#[path = "frontend/bit_type_attributes.rs"]
+mod bit_type_attributes;
 #[path = "frontend/bits_array_casts.rs"]
 mod bits_array_casts;
 #[path = "frontend/builtins.rs"]
 mod builtins;
 #[path = "frontend/counted_for.rs"]
 mod counted_for;
+#[path = "frontend/derive_to_bits.rs"]
+mod derive_to_bits;
 #[path = "support/directed_expr_eval.rs"]
 mod directed_expr_eval;
 #[path = "support/expr_eval.rs"]
@@ -44,6 +48,8 @@ mod native_aggregate_aliases;
 mod native_structs;
 #[path = "frontend/numeric_enums.rs"]
 mod numeric_enums;
+#[path = "frontend/range_values.rs"]
+mod range_values;
 #[path = "frontend/scalar_match.rs"]
 mod scalar_match;
 #[path = "frontend/tuple_match.rs"]
@@ -1053,10 +1059,17 @@ fn packed_slice_dimensions_check_runtime_inputs_in_untaken_branches() {
 }
 
 #[test]
-fn packed_slice_rejects_inconsistent_widths_in_a_let_bound_start() {
-    // The DSLX converter aborts when lowering the inferred u3 and u8 operands
-    // of this addition. BX should diagnose the mismatch during type checking.
-    let source = "block invalid(clk, x: u8) -> u1 { let a = 7; x[a + 1+:u1] }";
-    let parsed = parse_module(source).unwrap();
-    assert!(check_module(&parsed).is_err());
+fn packed_slice_offset_uses_one_inferred_width() {
+    directed_expr_eval::assert_expr_matches_dslx_reference(
+        "x: u8",
+        "u1",
+        "let a = 7; x[a + 1+:u1]",
+        "let a = u3:7; x[a + u3:1+:u1]",
+        [(
+            vec![IrValue::make_ubits(8, 1).unwrap()],
+            IrValue::bool(true),
+        )],
+    );
+    let rigid = "block invalid(clk, x: u8) -> u1 { let a: u3 = 7; x[a + u8:1+:u1] }";
+    assert!(check_module(&parse_module(rigid).unwrap()).is_err());
 }

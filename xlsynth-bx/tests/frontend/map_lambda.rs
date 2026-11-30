@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::directed_expr_eval::{
-    assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx_module,
+    assert_expr_matches_dslx, assert_expr_matches_dslx_reference, assert_expr_rejected_by_both,
+    compile_dslx_module,
 };
 use super::expr_eval::{ExpressionEvaluator, bx_source, dslx_source};
 use std::error::Error;
@@ -349,22 +350,23 @@ fn map_callback_literal_bindings_infer_independently_of_enclosing_loops()
         "for (i, acc) in u32:0..u32:1 { map(acc, |x| -> u8 { BODY }) }(xs)",
         "unroll_for! (i, acc) in u32:0..u32:1 { map(acc, |x| -> u8 { BODY }) }(xs)",
     ] {
-        // The pinned converter gives the bare let a u1 ABI even though the
-        // lambda declares u8. Its counted-loop converter can abort on that ABI.
-        let narrow = wrapper.replace("BODY", "let tiny=1; tiny");
-        let bx = bx_source("xs:u8[2]", "u8[2]", &narrow);
-        assert!(
-            check_module(&parse_module(&bx)?).is_err(),
-            "BX accepted {bx}"
+        // Give the DSLX callback the width BX infers from its return
+        // annotation.
+        let body = wrapper.replace("BODY", "let tiny=1; tiny");
+        assert_expr_matches_dslx_reference(
+            "xs: u8[2]",
+            "u8[2]",
+            &body,
+            &body.replace("tiny=1", "tiny=u8:1"),
+            [(vec![xs.clone()], ones.clone())],
         );
-        for body in ["let tiny=u8:1; tiny", "let tiny=1; tiny as u8"] {
-            assert_expr_matches_dslx(
-                "xs: u8[2]",
-                "u8[2]",
-                &wrapper.replace("BODY", body),
-                [(vec![xs.clone()], ones.clone())],
-            );
-        }
+        assert_expr_rejected_by_both("xs:u8[2]", "u8[2]", &body.replace("tiny=1", "tiny=u1:1"));
+        assert_expr_matches_dslx(
+            "xs: u8[2]",
+            "u8[2]",
+            &wrapper.replace("BODY", "let tiny=1; tiny as u8"),
+            [(vec![xs.clone()], ones.clone())],
+        );
     }
     for loop_kind in ["for", "unroll_for!"] {
         let body = format!(
@@ -525,19 +527,29 @@ pub block sample(clk, en: bool, d: u8) -> (u8, u8) {
 }
 
 #[test]
-fn captures_keep_their_materialized_width_inside_counted_loops() -> Result<(), Box<dyn Error>> {
+fn counted_loop_captures_infer_named_literals_and_preserve_fixed_indices()
+-> Result<(), Box<dyn Error>> {
     let params = "xs: u8[2]";
     let source = |ty, body| format!("for (i, acc) in {ty} {{ {body} }}(xs)");
-    // v0.61 can accept these declarations yet pass narrower bits to the
-    // callback. Its converter can abort on the resulting ABI mismatch.
+    let xs = IrValue::parse_typed("[bits[8]:1, bits[8]:3]")?;
+    let body = source("u8:0..u8:1", "let a = 1; map(acc, |_| -> u8 { a })");
+    assert_expr_matches_dslx_reference(
+        params,
+        "u8[2]",
+        &body,
+        &body.replace("a = 1", "a = u8:1"),
+        [(
+            vec![xs.clone()],
+            IrValue::parse_typed("[bits[8]:1, bits[8]:1]")?,
+        )],
+    );
     for body in [
-        source("u8:0..u8:1", "let a = 1; map(acc, |_| -> u8 { a })"),
+        source("u8:0..u8:1", "let a = u1:1; map(acc, |_| -> u8 { a })"),
         source("0..2", "map(acc, |x| x + i)"),
     ] {
         let bx = bx_source(params, "u8[2]", &body);
         assert!(check_module(&parse_module(&bx)?).is_err(), "{bx}");
     }
-    let xs = IrValue::parse_typed("[bits[8]:1, bits[8]:3]")?;
     for (body, result) in [
         (
             source("u8:0..u8:1", "let a = 1; map(acc, |_| -> u8 { a as u8 })"),
@@ -559,18 +571,36 @@ fn captures_keep_their_materialized_width_inside_counted_loops() -> Result<(), B
 }
 
 #[test]
-fn aliases_preserve_the_materialized_width_of_a_capture() -> Result<(), Box<dyn Error>> {
-    for (result, callback) in [
-        ("u8", "let (b,) = (a,); b"),
+fn captured_aliases_share_the_type_inferred_for_the_outer_literal() -> Result<(), Box<dyn Error>> {
+    for (result, callback, expected) in [
+        ("u8", "let (b,) = (a,); b", "[bits[8]:1, bits[8]:1]"),
         (
             "u8",
             "let b = a; for (_, acc) in u8:0..u8:1 { let c = b; acc + c }(x)",
+            "[bits[8]:2, bits[8]:4]",
         ),
-        ("bool", "let (b,) = (a,); x == b"),
+        ("bool", "let (b,) = (a,); x == b", "[bits[1]:1, bits[1]:0]"),
     ] {
+        let body = format!("let a = 1; map(xs, |x| -> {result} {{ {callback} }})");
+        let result = format!("{result}[2]");
+        let params = "xs: u8[2]";
         let bx = format!(
-            "fn sample(xs: u8[2]) -> {result}[2] {{ let a = 1; map(xs, |x| -> {result} {{ {callback} }}) }}"
+            "fn local_fn({params}) -> {result} {{ {body} }}\n{}",
+            bx_source(params, &result, "local_fn(xs)")
         );
+        let evaluator = ExpressionEvaluator::compile_block(
+            &bx,
+            &ImportOptions::default(),
+            compile_dslx_module(
+                &dslx_source(params, &result, &body.replace("a = 1", "a = u8:1")),
+                &[],
+            ),
+        )?;
+        assert_eq!(
+            evaluator.compare(&[IrValue::parse_typed("[bits[8]:1, bits[8]:3]")?])?,
+            IrValue::parse_typed(expected)?
+        );
+        let bx = bx.replace("a = 1", "a = u1:1");
         let error = check_module(&parse_module(&bx)?).unwrap_err();
         assert!(error.contains("map lambda body"), "{error}\n{bx}");
     }

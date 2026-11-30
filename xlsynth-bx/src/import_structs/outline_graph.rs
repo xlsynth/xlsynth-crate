@@ -11,11 +11,14 @@ use std::path::{Path, PathBuf};
 mod native_files;
 
 use super::runfiles::XlsRunfiles;
-use crate::ast::UsePath;
+use crate::ast::{StructParametricKind, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
-use crate::parser::dslx_tokens;
-use crate::parser::outline::{ImportedTypeDeclarations, outline_import};
-use crate::parser::source_bytes::decode_dslx_source;
+use crate::editor::EditorFiles;
+use crate::parser::outline::{
+    ImportedTypeDeclarations, ToBitsDerive, WrittenStructTemplate, outline_import,
+};
+use crate::parser::source_bytes::decode_dslx_source_with_offsets;
+use crate::parser::{CallArgumentGrammar, dslx_tokens};
 use crate::{DslxOutline, OutlineKind, OutlineShape, OutlineType};
 pub(super) use native_files::NativeSourceFiles;
 
@@ -99,6 +102,15 @@ pub(crate) struct ImportFeatures {
 }
 
 impl SourceModule {
+    /// Data parameters and the original byte offset for inserting type
+    /// witnesses.
+    pub(super) fn function_signature(
+        &self,
+        name: &str,
+    ) -> Option<&crate::parser::outline::WrittenFunctionSignature> {
+        self.type_declarations.function_signatures.get(name)
+    }
+
     /// Resolve the qualifier or imported member in an ordinary function call.
     pub(super) fn call_subject(&self, qualifier: Option<&str>, name: &str) -> Option<&str> {
         match (qualifier, self.bindings.get(qualifier.unwrap_or(name))) {
@@ -132,6 +144,7 @@ struct ModuleSearch<'a> {
     stdlib: &'a Path,
     roots: &'a [&'a Path],
     runfiles: OnceCell<XlsRunfiles>,
+    editor: Option<&'a EditorFiles<'a>>,
 }
 
 /// File lookup decisions, including missing full-module use leaves, for one
@@ -142,37 +155,19 @@ struct SourceLocator<'a> {
     member_use_names: BTreeSet<String>,
 }
 
-/// Try the implicit roots that the native importer always searches first.
-fn implicit_source(
-    full: &Path,
-    stripped: Option<&Path>,
-    runfiles: &OnceCell<XlsRunfiles>,
-) -> Option<SourcePath> {
-    for suffix in std::iter::once(full).chain(stripped) {
-        if suffix.exists() {
-            return Some(SourcePath {
-                logical: suffix.to_owned(),
-                physical: suffix.to_owned(),
-            });
-        }
-        if let Some(path) = runfiles.get_or_init(XlsRunfiles::from_env).lookup(suffix) {
-            // XLS retains the full logical path for a stripped runfile.
-            return Some(SourcePath {
-                logical: full.to_owned(),
-                physical: path,
-            });
-        }
-    }
-    None
-}
-
 impl<'a> ModuleSearch<'a> {
     fn new(stdlib: &'a Path, roots: &'a [&'a Path]) -> Self {
         Self {
             stdlib,
             roots,
             runfiles: OnceCell::new(),
+            editor: None,
         }
+    }
+
+    fn exists(&self, path: &Path, is_bx: bool) -> bool {
+        self.editor
+            .map_or_else(|| path.exists(), |editor| editor.probe(path, is_bx))
     }
 
     /// Look up a dotted module subject using the native DSLX search order.
@@ -182,13 +177,31 @@ impl<'a> ModuleSearch<'a> {
         } else {
             module_suffixes(subject, extension)
         };
-        if let Some(path) = implicit_source(&full, stripped.as_deref(), &self.runfiles) {
-            return Some(path);
+        // Native implicit roots precede the explicitly configured search paths.
+        for suffix in std::iter::once(&full).chain(stripped.as_ref()) {
+            if self.exists(suffix, extension == "bx") {
+                return Some(SourcePath {
+                    logical: suffix.clone(),
+                    physical: suffix.clone(),
+                });
+            }
+            if let Some(path) = self
+                .runfiles
+                .get_or_init(XlsRunfiles::from_env)
+                .candidate(suffix)
+                && self.exists(&path, extension == "bx")
+            {
+                // XLS retains the full logical path for a stripped runfile.
+                return Some(SourcePath {
+                    logical: full.clone(),
+                    physical: path,
+                });
+            }
         }
         for root in self.roots {
             for suffix in std::iter::once(&full).chain(stripped.as_ref()) {
                 let physical = root.join(suffix);
-                if physical.exists() {
+                if self.exists(&physical, extension == "bx") {
                     return Some(SourcePath {
                         logical: physical.clone(),
                         physical,
@@ -269,49 +282,87 @@ impl<'a> DslxSourceLoader<'a> {
         self.locator.lookup(subject).is_some()
     }
 
+    /// Include unsaved BX files in lookup and record all dependencies probed.
+    pub(crate) fn set_editor_files(&mut self, editor: &'a EditorFiles<'a>) {
+        self.locator.search.editor = Some(editor);
+    }
+
     pub(crate) fn bx_file(&self, subject: &str) -> Option<PathBuf> {
         self.locator.search.file(subject, "bx").map(|p| p.physical)
     }
 
-    /// Identify angle lists belonging to public DSLX functions. Missing imports
-    /// receive their ordinary diagnostic when all uses are checked.
-    pub(crate) fn template_names(
+    /// Disambiguate public DSLX function templates and imported
+    /// types in BX expressions. Missing imports are diagnosed during checking.
+    pub(crate) fn parser_bindings(
         &mut self,
         path: &UsePath,
-        names: &mut BTreeSet<String>,
+        names: &mut BTreeMap<String, CallArgumentGrammar>,
+        type_structs: &mut BTreeMap<String, Vec<StructParametricKind>>,
     ) -> Result<(), String> {
         let Ok(binding) = self.locator.use_binding(&path.components) else {
             return Ok(());
         };
         let subject = binding.subject();
-        self.graph
-            .capture(vec![subject.to_owned()], &mut self.locator)?;
-        let templates = &self.graph.modules[subject].outline.function_parametrics;
+        self.graph.capture(subject.to_owned(), &mut self.locator)?;
+        let outline = &self.graph.modules[subject].outline;
+        let templates = &outline.function_parametrics;
         match binding {
             Binding::Module(_) => {
                 let head = path.binding().expect("validated use");
-                names.extend(templates.keys().map(|name| format!("{head}::{name}")));
+                names.extend(templates.iter().map(|(name, formals)| {
+                    (
+                        format!("{head}::{name}"),
+                        CallArgumentGrammar::from_formals(
+                            formals.iter().map(|f| f.ty.syntax == "type"),
+                        ),
+                    )
+                }));
+                for (name, decl) in &outline.declarations {
+                    if decl.has_public_spelling(name) {
+                        type_structs.insert(format!("{head}::{name}"), Vec::new());
+                    }
+                }
             }
-            Binding::Member(id) if templates.contains_key(&id.name) => {
-                names.insert(id.name);
+            Binding::Member(id) => {
+                if let Some(formals) = templates.get(&id.name) {
+                    names.insert(
+                        id.name,
+                        CallArgumentGrammar::from_formals(
+                            formals.iter().map(|f| f.ty.syntax == "type"),
+                        ),
+                    );
+                } else if outline
+                    .declarations
+                    .get(&id.name)
+                    .is_some_and(|decl| decl.has_public_spelling(&id.name))
+                {
+                    // Imported native struct applications use value argument
+                    // grammar.
+                    type_structs.insert(id.name, Vec::new());
+                }
             }
-            Binding::Member(_) => { /* Non-template members keep their expression grammar. */ }
         }
         Ok(())
     }
 
     /// Capture remaining roots and resolve nominal identities after every
     /// module has been outlined.
-    pub(super) fn finish(mut self, uses: &[UsePath]) -> Result<OutlineGraph, String> {
+    pub(super) fn finish(mut self, uses: &[UsePath]) -> Result<OutlineGraph, (usize, String)> {
         let roots = uses
             .iter()
-            .map(|path| {
+            .enumerate()
+            .map(|(index, path)| {
                 self.locator
                     .use_binding(&path.components)
                     .map(|binding| binding.subject().to_owned())
+                    .map_err(|error| (index, error))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        self.graph.capture(roots, &mut self.locator)?;
+        for (index, root) in roots.into_iter().enumerate() {
+            self.graph
+                .capture(root, &mut self.locator)
+                .map_err(|error| (index, error))?;
+        }
         self.graph.member_use_names = self.locator.member_use_names;
         self.graph.index_declarations();
         Ok(self.graph)
@@ -325,21 +376,19 @@ impl OutlineGraph {
         stdlib: &Path,
         search_paths: &[&Path],
     ) -> Result<Self, String> {
-        DslxSourceLoader::new(stdlib, search_paths).finish(uses)
+        DslxSourceLoader::new(stdlib, search_paths)
+            .finish(uses)
+            .map_err(|(_, message)| message)
     }
 
     /// Freeze each module once. Finishing a DFS node after its dependencies
     /// gives the installation order for the native import graph.
-    fn capture(
-        &mut self,
-        roots: Vec<String>,
-        locator: &mut SourceLocator<'_>,
-    ) -> Result<(), String> {
+    fn capture(&mut self, root: String, locator: &mut SourceLocator<'_>) -> Result<(), String> {
         enum Visit {
             Enter(String),
             Finish(String, BTreeSet<String>),
         }
-        let mut pending: Vec<_> = roots.into_iter().rev().map(Visit::Enter).collect();
+        let mut pending = vec![Visit::Enter(root)];
         let mut active = BTreeSet::new();
         let modules = &mut self.modules;
         while let Some(visit) = pending.pop() {
@@ -373,7 +422,11 @@ impl OutlineGraph {
                     path.physical.display()
                 )
             })?;
-            let decoded = decode_dslx_source(&source).map_err(|e| {
+            let mut expansions = BTreeMap::new();
+            let decoded = decode_dslx_source_with_offsets(&source, |decoded_end, original_end| {
+                expansions.insert(decoded_end, original_end);
+            })
+            .map_err(|e| {
                 format!(
                     "decoding DSLX module '{subject}' at {}: {e}",
                     source_path.display()
@@ -386,6 +439,21 @@ impl OutlineGraph {
                     source_path.display()
                 )
             })?;
+            for end in type_declarations
+                .struct_parametrics
+                .values_mut()
+                .map(|template| &mut template.declaration_end)
+                .chain(
+                    type_declarations
+                        .function_signatures
+                        .values_mut()
+                        .map(|sig| &mut sig.declaration_end),
+                )
+            {
+                if let Some((&decoded_end, &original_end)) = expansions.range(..=*end).next_back() {
+                    *end = original_end + (*end - decoded_end);
+                }
+            }
             // This private snapshot uses enum members for lookup. DSLX
             // evaluates discriminants from the original, source-ordered text.
             for declaration in outline.declarations.values_mut() {
@@ -711,12 +779,20 @@ impl OutlineGraph {
     /// A concrete alias can expose an instance of a private struct without
     /// exposing its template. Binding inference needs the template itself.
     pub(super) fn public_struct_template_arity(&self, subject: &str, name: &str) -> Option<usize> {
+        self.struct_template(subject, name)
+            .map(|template| template.formals.len())
+    }
+
+    pub(super) fn struct_template(
+        &self,
+        subject: &str,
+        name: &str,
+    ) -> Option<&WrittenStructTemplate> {
         self.modules
             .get(subject)?
             .type_declarations
-            .struct_arities
+            .struct_parametrics
             .get(name)
-            .copied()
     }
 
     pub(super) fn named(&self, subject: &str, name: &str) -> Option<ResolvedShape> {
@@ -734,6 +810,15 @@ impl OutlineGraph {
     pub(super) fn return_type(&self, subject: &str, function: &str) -> Option<ResolvedShape> {
         let ty = self.modules.get(subject)?.outline.functions.get(function)?;
         Some(self.resolve_type(subject, ty))
+    }
+
+    pub(super) fn to_bits_derive(&self, subject: &str, name: &str) -> Option<ToBitsDerive> {
+        self.modules
+            .get(subject)?
+            .type_declarations
+            .derives_to_bits
+            .get(name)
+            .copied()
     }
 
     pub(super) fn fields(&self, id: &DeclId) -> Option<&[(String, OutlineType)]> {

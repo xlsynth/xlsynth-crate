@@ -9,7 +9,8 @@ use tempfile::tempdir;
 use xlsynth_bx::ast::{Expr, Stmt};
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, check_module_with_options, check_source_with_options,
-    compile_with_options, empty_package, lower_module, parse_module, run_tests,
+    compile_with_options, empty_package, lower_module, parse_module, parse_module_with_options,
+    run_tests,
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
@@ -32,6 +33,257 @@ fn compile_design(source: &str, options: &ImportOptions<'_>) -> Result<Package, 
         ResetBehavior::default(),
         options,
     )
+}
+
+#[test]
+fn ordinary_maps_receive_enum_members_named_to_bits() -> Result<(), Box<dyn Error>> {
+    let declarations = r#"
+pub enum E: u1 { to_bits = 0 }
+pub fn map(x: u8, y: E) -> E { y }
+"#;
+    let local = format!(
+        r#"{declarations}
+type A = E;
+fn from_function() -> E {{ map(u8:0, A::to_bits) }}
+fn from_scope() -> E {{ type Local = E; map(u8:0, Local::to_bits) }}
+block from_block(clk) -> E {{ map(u8:0, A::to_bits) }}"#
+    );
+    check_source_with_options(&local, &ImportOptions::default())?;
+    let qualified_extern = r#"
+struct S { x: u8 }
+extern fn S::to_bits(x: u8) -> u8;
+block apply(clk, words: u8[2]) -> u8[2] { map(words, S::to_bits) }
+"#;
+    check_source_with_options(qualified_extern, &ImportOptions::default())?;
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    for (module, extension) in [("bxmap", "bx"), ("nativemap", "x")] {
+        write_module(dir.path(), &format!("{module}.{extension}"), declarations)?;
+        let head = format!("use {module}::E; type A = E;");
+        let import = format!("use {module}::map;");
+        let function = "fn f() -> E { map(u8:0, A::to_bits) }";
+        let block = "block b(clk) -> E { map(u8:0, A::to_bits) }";
+        check_source_with_options(&format!("{head}{import}{function}{block}"), &options)?;
+        check_source_with_options(&format!("{head}{block}{import}"), &options)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn qualified_to_bits_externs_follow_callback_visibility() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    let record = "#[derive(ToBits)] pub struct S { x: u8 }";
+    write_module(dir.path(), "records.bx", record)?;
+    write_module(dir.path(), "native.x", record)?;
+    let callers = r#"
+fn before(xs: S[1]) -> u8[1] { map(xs, S::to_bits) }
+block forward(clk, xs: u16[1]) -> u16[1] { map(xs, S::to_bits) }
+extern fn S::to_bits(x: u16) -> u16;
+fn after(xs: u16[1]) -> u16[1] { map(xs, S::to_bits) }
+"#;
+    for declaration in [
+        record,
+        "use records; type S = records::S;",
+        "use native; type S = native::S;",
+    ] {
+        check_source_with_options(&format!("{declaration}\n{callers}"), &options)?;
+    }
+    for subject in ["records", "native"] {
+        let source = format!("use {subject}::S;\n{callers}");
+        assert_eq!(
+            check_source_with_options(&source, &options).unwrap_err(),
+            "extern fn 'S::to_bits' conflicts with use binding 'S'"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn to_bits_map_in_declaration_types_and_defaults_uses_source_order() -> Result<(), String> {
+    let declarations = r#"
+#[derive(ToBits)] struct S { value: u32 }
+const XS = [S { value: u32:8 }];
+struct Field { x: uN[map(XS, S::to_bits)[u32:0]] }
+struct Defaulted<N:u32 = {map(XS, S::to_bits)[u32:0]}> { x: uN[N] }
+block port(clk, x: uN[map(XS, S::to_bits)[u32:0]]) -> u8 { x }
+block generic<N:u32 = {map(XS, S::to_bits)[u32:0]}>(clk, x: uN[N]) -> uN[N] { x }
+block caller(clk, x: Defaulted) -> u8 { let y = generic(x.x); y }
+extern fn external(x: uN[map(XS, S::to_bits)[u32:0]]) -> u8;
+extern block child(clk, x: uN[map(XS, S::to_bits)[u32:0]]) -> u8;
+"#;
+    for later in [
+        "extern fn S::to_bits(x: u16) -> u16;",
+        "extern fn S::to_bits(x: uN[map(XS, S::to_bits)[u32:0]]) -> u8;",
+        "fn map(x: u8, y: u16) -> u8 { x }",
+    ] {
+        check_source_with_options(&format!("{declarations}{later}"), &ImportOptions::default())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn to_bits_in_a_block_signature_respects_imported_map_bindings() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    let library = "pub enum E: u2 { to_bits = 1 } pub fn map(x: u8, e: E) -> u32 { u32:8 }";
+    write_module(dir.path(), "helpers.bx", library)?;
+    write_module(dir.path(), "native.x", library)?;
+    let linked = r#"
+use helpers::E;
+type A = E;
+#[derive(ToBits)] struct S { value: u32 }
+const XS = [S { value: u32:8 }];
+struct F<N:u32 = {map(XS, S::to_bits)[u32:0]}> { field: uN[map(u8:0, A::to_bits)], value: uN[N] }
+block main(clk, x: uN[map(u8:0, A::to_bits)]) -> u8 { x }
+block fields(clk, x: F) -> u8 { x.field + x.value }
+use helpers::map;
+"#;
+    check_source_with_options(linked, &options)?;
+    let native = r#"
+#[derive(ToBits)] struct S { value: u32 }
+const XS = [S { value: u32:8 }];
+block main(clk, x: uN[map(XS, S::to_bits)[u32:0]]) -> u8 { x }
+use native::map;
+"#;
+    check_source_with_options(native, &options)?;
+    Ok(())
+}
+
+#[test]
+fn block_body_type_annotations_can_see_forward_to_bits_externs() -> Result<(), String> {
+    for (statement, owner) in [
+        ("let y: uN[map(XS, S::to_bits)[u32:0]] = x;", "let 'y': "),
+        ("reg y: uN[map(XS, S::to_bits)[u32:0]]; y := x;", ""),
+    ] {
+        let source = format!(
+            r#"
+#[derive(ToBits)] struct S {{ value: u32 }}
+const XS = [S {{ value: u32:8 }}];
+block body(clk, x: u8) -> u8 {{ {statement} y }}
+extern fn S::to_bits(x: u16) -> u16;
+"#
+        );
+        assert_eq!(
+            check_source_with_options(&source, &ImportOptions::default()).unwrap_err(),
+            format!(
+                "block 'body': {owner}callback 'S::to_bits' has parameter types (u16), expected (S)"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn to_bits_map_uses_the_builtin_before_later_type_names() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    write_module(dir.path(), "enums.bx", "pub enum map : u1 { A = 0 }")?;
+    write_module(dir.path(), "native.x", "pub enum map : u1 { A = 0 }")?;
+    let before = r#"
+#[derive(ToBits)] struct S { b: u8 }
+block apply(clk, xs: S[1]) -> u8[1] { map(xs, S::to_bits) }
+"#;
+    for later in [
+        "struct map<N:u32> { data: uN[N] }",
+        "use enums::map;",
+        "use native::map;",
+    ] {
+        check_source_with_options(&format!("{before}{later}"), &options)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn to_bits_map_callbacks_follow_bx_struct_identity_across_imports() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "records.bx",
+        r#"
+#[derive(ToBits)] pub struct Byte { hi: u4, lo: u4 }
+#[derive(ToBits)] pub struct Other { hi: u4, lo: u4 }
+pub fn to_bits(x: Byte) -> u8 { x.lo ++ x.hi }
+"#,
+    )?;
+    let declarations = r#"
+use records;
+use records::Byte;
+type Alias = Byte;
+const receiver = [Byte { hi: u4:10, lo: u4:3 }];
+"#;
+    let source = format!(
+        r#"{declarations}
+const_assert!(map(receiver, Alias::to_bits) == [u8:0xa3]);
+const_assert!(map(receiver, Byte::to_bits) == [u8:0xa3]);
+const_assert!(map(receiver, records::Byte::to_bits) == [u8:0xa3]);
+const_assert!(map(receiver, records::to_bits) == [u8:0x3a]);
+"#,
+    );
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    check_module_with_options(&parse_module_with_options(&source, &options)?, &options)?;
+    let wrong = format!(
+        "{declarations} const_assert!(map(receiver, records::Other::to_bits) == [u8:0xa3]);"
+    );
+    let error = check_source_with_options(&wrong, &options).unwrap_err();
+    assert!(error.contains("map lambda parameter expects"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn imported_match_function_resolves_tuple_bindings_in_each_arm() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "flags.bx", "pub const SELECT = true;")?;
+    write_module(
+        dir.path(),
+        "select.bx",
+        r#"
+        #![require_define_before_use]
+        use flags::SELECT;
+        pub fn select(pair: (bool, (u8, u8))) -> u8 {
+            match pair {
+                (SELECT, (byte, _)) => byte,
+                (_, (_, byte)) => byte,
+            }
+        }
+        pub fn select_const(x: u8) -> u8 {
+            const match (true, (u8:17, u8:42)) {
+                (SELECT, (byte, _)) => x + byte,
+                (_, (_, byte)) => x + byte,
+            }
+        }
+        "#,
+    )?;
+    let source = r#"
+        use select;
+        const SELECT = false;
+        const byte = u8:99;
+        fn sample(flag: bool) -> u8 {
+            select::select((flag, (u8:17, u8:42)))
+        }
+        fn sample_const(x: u8) -> u8 { select::select_const(x) }
+    "#;
+    let package = compile_design(source, &search_paths(&[dir.path()]))?;
+    let sample = package.get_fn("sample").ok_or("missing sample")?;
+    for (flag, expected) in [(0, 42), (1, 17)] {
+        assert_eq!(
+            eval_fn_in_package_value(&package, sample, &[IrValue::make_ubits(1, flag)?]),
+            IrValue::make_ubits(8, expected)?
+        );
+    }
+    let sample_const = package
+        .get_fn("sample_const")
+        .ok_or("missing sample_const")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, sample_const, &[IrValue::make_ubits(8, 2)?]),
+        IrValue::make_ubits(8, 19)?
+    );
+    Ok(())
 }
 
 #[test]
@@ -518,6 +770,11 @@ fn library_define_before_use_checks_alias_references_and_their_dimensions()
             "Word",
             "WIDTH",
         ),
+        (
+            "type Word = uN[array_size(u32:0..WIDTH)]; const WIDTH = u32:8;",
+            "Word",
+            "WIDTH",
+        ),
     ] {
         fs::write(
             &path,
@@ -850,6 +1107,497 @@ pub block circuit(clk, x: u8) -> (u10, u12, u14, u5) {
 }
 
 #[test]
+fn range_bounds_resolve_in_imported_modules_and_captured_scopes() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "bounds.bx",
+        r#"
+const OFFSET = u32:5;
+pub type Word = uN[array_size(OFFSET..=u32:12)];
+pub fn sequence<N: u32>() -> u32[N] { OFFSET..(OFFSET + N) }
+pub fn captured() -> u32[2] {
+    array_rev({ let OFFSET = u32:1; OFFSET..=u32:2 })
+}
+#[allow(combinational_block)]
+pub block word<N: u32>(clk, x: uN[array_size(u32:0..N)]) -> uN[N] { x }
+"#,
+    )?;
+    let source = r#"
+use bounds;
+const OFFSET = u32:9;
+pub block circuit(clk, x: bounds::Word) -> (u8, u32[3], u32[2]) {
+    let y = bounds::word<8>(x);
+    (y, bounds::sequence<3>(), bounds::captured())
+}
+"#;
+    let options = search_paths(&[dir.path()]);
+    assert_eq!(
+        run(compile_design(source, &options)?, 47)?,
+        IrValue::parse_typed(
+            "(bits[8]:47, [bits[32]:5, bits[32]:6, bits[32]:7], [bits[32]:2, bits[32]:1])"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_blocks_resolve_explicit_types_and_type_defaults_in_their_own_scopes()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "native.x", "pub type Word = u12;")?;
+    write_module(
+        dir.path(),
+        "library.bx",
+        r#"
+const OFFSET = u32:4;
+pub type Word = u11;
+#[allow(combinational_block)]
+pub block width<N: u32, T: type = uN[N + OFFSET]>(clk) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block measure<T>(clk) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block measured_input<T>(clk, data: T) -> u32 { bit_count<T>() }
+#[allow(combinational_block)]
+pub block shadow<T: type = Word, Word: type = u16>(clk, data: T) -> u32 {
+    bit_count<T>() + bit_count<Word>()
+}
+#[allow(combinational_block)]
+pub block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub fn inc(x: u8) -> u8 { x + u8:1 }
+"#,
+    )?;
+    let source = r#"
+use library;
+use native;
+type Word = u8;
+const OFFSET = u32:1;
+pub block circuit(clk, x: u8) -> (u32, u32, u32, u32, u32, u8) {
+    let data = 3;
+    let bumped = library::apply<Word, inc>(data);
+    let default_width = library::width<3>();
+    let native_data = 3;
+    let native_width = library::measured_input<native::Word>(native_data);
+    let bx_width = library::measure<library::Word>();
+    let tuple_width = library::measure<(Word, bool)>();
+    let shadow_data = 4;
+    let shadow_width = library::shadow(shadow_data);
+    (default_width, native_width, bx_width, tuple_width, shadow_width, x + bumped)
+}
+use library::inc;
+"#;
+    let options = search_paths(&[dir.path()]);
+    assert_eq!(
+        run(compile_design(source, &options)?, 19)?,
+        IrValue::parse_typed(
+            "(bits[32]:7, bits[32]:12, bits[32]:11, bits[32]:9, bits[32]:27, bits[8]:23)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn block_parametric_annotations_resolve_before_a_later_type_formal() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "operations.bx",
+        r#"
+type Word = u11;
+#[allow(combinational_block)]
+pub block apply<F: fn(Word) -> Word, Word: type = u8>(clk, x: Word) -> Word {
+    F(x as u11) as Word
+}
+#[allow(combinational_block)]
+pub block constant<V: Word, Word: type = u8>(clk) -> Word { V as Word }
+#[allow(combinational_block)]
+pub block self_width<Word: type = Word>(clk) -> u32 { bit_count<Word>() }
+"#,
+    )?;
+    let source = r#"
+use operations;
+type Word = u16;
+fn increment(x: u11) -> u11 { x + u11:1 }
+pub block circuit(clk, x: u8) -> u8 {
+    let data = 7;
+    let bumped = operations::apply<increment>(data);
+    let value = 259;
+    let c = operations::constant<value>();
+    let width = operations::self_width<u8>();
+    x + bumped + c + (width as u8)
+}
+"#;
+    assert_eq!(
+        run(compile_design(source, &search_paths(&[dir.path()]))?, 19)?,
+        IrValue::make_ubits(8, 38)?
+    );
+    let no_actual = source.replace("self_width<u8>()", "self_width()");
+    assert!(check_source_with_options(&no_actual, &search_paths(&[dir.path()])).is_err());
+    for annotation in ["F: fn(Word) -> Word", "V: Word"] {
+        write_module(
+            dir.path(),
+            "operations.bx",
+            &format!("pub block hold<{annotation}, Word: type = u8>(clk, x: Word) -> Word {{ x }}"),
+        )?;
+        let error =
+            check_source_with_options("use operations;", &search_paths(&[dir.path()])).unwrap_err();
+        assert!(
+            error.contains("unknown name 'Word' in BX module 'operations'"),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn braced_parametric_names_keep_their_value_or_callback_meaning() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "native.x",
+        "pub type Word = u8; pub const OFFSET = u8:3;",
+    )?;
+    write_module(
+        dir.path(),
+        "ops.bx",
+        r#"
+pub fn inc(x: u8) -> u8 { x + u8:1 }
+#[allow(combinational_block)]
+block apply<T, V: T, F: fn(T) -> T>(clk, x: T) -> T { F(x + V) }
+#[allow(combinational_block)]
+pub block forward<T, V: T, F: fn(T) -> T>(clk, x: T) -> T {
+    let y = const if false { apply<{V}, {F}>(x) } else { apply<{V}, {inc}>(x) };
+    y
+}
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use native;
+use ops;
+pub block circuit(clk, x: u8) -> u8 {
+    let data = 2;
+    let y = ops::forward<{native::OFFSET}, {ops::inc}>(data);
+    x + y
+}
+"#;
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(run(package, 19)?, IrValue::make_ubits(8, 25)?);
+    }
+
+    let measure = r#"
+use native;
+#[allow(combinational_block)]
+block width<T>(clk) -> u32 { bit_count<T>() }
+pub block circuit(clk) -> u32 { let y = width<{ARG}>(); y }
+enum Mode: u2 { A = 1 }
+"#;
+    for imports in ["", "use ops;"] {
+        for arg in ["Mode", "native::Word"] {
+            let source = format!("{imports}{}", measure.replace("ARG", arg));
+            assert!(
+                check_source_with_options(&source, &options).is_err(),
+                "{source}"
+            );
+            let parsed = parse_module(&source)?;
+            assert!(
+                check_module_with_options(&parsed, &options).is_err(),
+                "{source}"
+            );
+        }
+    }
+    let wrong = r#"
+use native;
+use ops;
+#[allow(combinational_block)]
+block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub block circuit(clk, x: u8) -> u8 {
+    let y = apply<{native::Word}, ops::inc>(x);
+    y
+}
+"#;
+    assert!(check_module_with_options(&parse_module(wrong)?, &options).is_err());
+    Ok(())
+}
+
+#[test]
+fn explicit_function_types_resolve_at_the_caller_across_bx_imports() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "wire.x", "pub type Word = u8;")?;
+    write_module(
+        dir.path(),
+        "helpers.bx",
+        r#"
+type Word = u3;
+pub fn id<T>(x: T) -> T { x }
+pub fn width<T: type>() -> u32 { bit_count<T>() }
+pub fn word_width() -> u32 { width<Word>() }
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use wire;
+use helpers;
+fn sample(x: u8) -> (u32, u32, u32, u8) {
+    type Word = u12;
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = helpers::id<Word>(n);
+    let widths = (helpers::width<Word>(), helpers::word_width());
+    let xs = map([x, x], helpers::id<wire::Word>);
+    (observed, widths.0, widths.1, xs[u32:0])
+}
+#[allow(combinational_block)]
+pub block circuit(x: u8) -> (u32, u32, u32, u8) { sample(x) }
+"#;
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(
+            run(package, 19)?,
+            IrValue::make_tuple(&[
+                IrValue::make_ubits(32, 4094)?,
+                IrValue::make_ubits(32, 12)?,
+                IrValue::make_ubits(32, 3)?,
+                IrValue::make_ubits(8, 19)?,
+            ]),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn function_type_defaults_resolve_in_the_library_declaration_scope() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "library.bx",
+        r#"
+#![require_define_before_use]
+const WIDTH = u32:7;
+type Word = uN[WIDTH];
+pub fn widths<T: type = Word, Word: type = u16>() -> (u32, u32) {
+    (bit_count<T>(), bit_count<Word>())
+}
+pub fn identity<T: type = Word>(x:T) -> T { x }
+"#,
+    )?;
+    let package = compile_design(
+        r#"
+use library;
+type Word = u32;
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> ((u32,u32), (u32,u32), u7[2]) {
+    (library::widths(), library::widths<Word>(), map([x as u7, u7:1], library::identity))
+}
+"#,
+        &search_paths(&[dir.path()]),
+    )?;
+    let expected = IrValue::parse_typed(
+        "((bits[32]:7, bits[32]:16), (bits[32]:32, bits[32]:16), [bits[7]:5, bits[7]:1])",
+    )?;
+    assert_eq!(run(package, 5)?, expected);
+    Ok(())
+}
+
+#[test]
+fn imported_type_arguments_constrain_earlier_uses_of_a_local() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "wire.x", "pub type Word = u8;")?;
+    let options = search_paths(&[dir.path()]);
+    let program = r#"
+use wire;
+fn id<T>(x: T) -> T { x }
+fn observe() -> u32 {
+    type Word = wire::Word;
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = CALL;
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x: u8) -> u32 { observe() + (x as u32) }
+"#;
+    for call in [
+        "id<wire::Word>(n)",
+        "id<Word>(n)",
+        "map([n], id<wire::Word>)",
+        "id<(wire::Word, bool)>((n, false))",
+        "id<wire::Word[2]>([n, n])",
+    ] {
+        let package = compile_design(&program.replace("CALL", call), &options)
+            .map_err(|e| format!("{call}: {e}"))?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 254)?, "{call}");
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_imported_aggregate_preserves_its_private_record_projection()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"
+struct OtherCell { word: u16 }
+struct Cell { word: u8 }
+pub type Other = (OtherCell, bool);
+pub type Batch = (Cell[2], bool);
+pub type Tagged = (bool, Cell);
+"#,
+    )?;
+    let source = r#"
+use wire;
+fn cleared<T>() -> T { zero!() }
+fn id<T>(value:T) -> T { value }
+fn identical<T>(x:T, y:T) -> T { y }
+fn other() -> u16 { zero!<wire::Other>().0.word }
+fn sample() -> u32 {
+    let cell = cleared();
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = n == cell.word;
+    let batch = id<wire::Batch>(([cell, cell], false));
+    let again = id<wire::Batch>(batch);
+    let tagged = id<wire::Tagged>((true, cell));
+    let _ = identical(tagged.1, again.0[u32:0]);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (other() as u32) + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    let package = compile_design(source, &options)?;
+    assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 254)?);
+    Ok(())
+}
+
+#[test]
+fn explicit_imported_record_application_constrains_private_fields() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"
+struct Cell { word: u8 }
+pub struct Packet<N:u32> { lanes: (Cell[2], uN[N]) }
+"#,
+    )?;
+    let source = r#"
+use wire;
+CACHED_ALIAS
+fn cleared<T>() -> T { zero!() }
+fn id<T>(x:T) -> T { x }
+fn same<T>(x:T,y:T) -> T { y }
+fn sample() -> u32 {
+    let packet = cleared();
+    let cell = cleared();
+    let n = 1;
+    let m = 1;
+    let observed = ((!n) as u32) + ((!m) as u32);
+    let _ = n == cell.word;
+    let _ = m == packet.lanes.1;
+    let _ = same(cell, packet.lanes.0[u32:0]);
+    let _ = id<wire::Packet<8>>(packet);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let paths = [dir.path()];
+    let options = search_paths(&paths);
+    for alias in ["", "type BytePacket = wire::Packet<8>;"] {
+        let package = compile_design(&source.replace("CACHED_ALIAS", alias), &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 508)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_type_argument_determines_a_function_value_default() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        r#"struct Cell { word: u8 }
+enum Code : u1 { Z = 0 }
+enum Empty : u2 {}
+pub const EMPTY = Empty[0]:[];
+pub type Packet = (Cell[2], Code);"#,
+    )?;
+    write_module(
+        dir.path(),
+        "header.x",
+        r#"struct Cell { field: u3 }
+enum Code : u1 { Z = 0 }
+enum Empty : u2 {}
+pub type Fields = (Cell, Code);"#,
+    )?;
+    let source = r#"
+use wire;
+use header;
+type Header = header::Fields;
+fn keep<T, U, N:u32={bit_count<T>() + bit_count<U>()}>(x:uN[N]) -> uN[N] { x }
+fn shared_width<T>(left:T, right:T) -> u32 { bit_count<T>() }
+fn keep_shared<T, U, N:u32={shared_width(zero!<T>(), zero!<U>())}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let n = 1;
+    let m = 1;
+    let observed = (!n) as u32;
+    let shared = (!m) as u32;
+    let _ = keep<Header, wire::Packet>(n);
+    let _ = keep_shared<Header, header::Fields>(m);
+    let _ = shared_width(wire::EMPTY, wire::EMPTY);
+    observed + shared
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let package = compile_design(source, &search_paths(&[dir.path()]))?;
+    assert_eq!(run(package, 0)?, IrValue::make_ubits(32, 0x1ffffe + 14)?);
+    Ok(())
+}
+
+#[test]
+fn explicit_block_type_leaves_the_result_width_inferable() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(dir.path(), "native.x", "pub type Word = u8;")?;
+    write_module(dir.path(), "ops.bx", "pub fn inc(x: u8) -> u8 { x + u8:1 }")?;
+    let source = r#"
+use native;
+#[allow(combinational_block)]
+block resize<T, N: u32>(clk, x: T) -> uN[N] { x as uN[N] }
+#[allow(combinational_block)]
+block apply<T, F: fn(T) -> T>(clk, x: T) -> T { F(x) }
+pub block circuit(clk, x: u8) -> u16 {
+    let adjusted = apply<native::Word, inc>(x);
+    let y = resize<native::Word>(adjusted);
+    y
+}
+use ops::inc;
+"#;
+    let options = search_paths(&[dir.path()]);
+    for module in [
+        parse_module(source)?,
+        parse_module_with_options(source, &options)?,
+    ] {
+        let checked = check_module_with_options(&module, &options)?;
+        let package = lower_module(&checked, empty_package("test"), ResetBehavior::default())?;
+        assert_eq!(run(package, 19)?, IrValue::make_ubits(16, 20)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_templates_keep_callback_and_value_actuals_in_their_respective_scopes()
 -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
@@ -877,6 +1625,34 @@ use library::W;
     let later_value = source.replace("apply<8,", "apply<W,");
     let error = check_source_with_options(&later_value, &options).unwrap_err();
     assert!(error.contains("declared later"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn callback_signatures_see_module_names_before_the_callback_binds() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let caller = r#"
+fn increment(x: u8) -> u8 { x + u8:1 }
+pub block circuit(clk, x: u8) -> u8 {
+    let y = stage<4, increment>(x);
+    fixed<increment>(apply<4, increment>(y))
+}
+"#;
+    for (declaration, offset) in [("const F = u32:4;", "F"), ("type F = u32;", "F:4")] {
+        let templates = format!(
+            r#"{declaration}
+pub fn fixed<F: fn(uN[{offset} + u32:4]) -> u8>(x: u8) -> u8 {{ F(x) }}
+pub fn apply<N: u32, F: fn(uN[{offset} + N]) -> u8>(x: u8) -> u8 {{ F(x) }}
+#[allow(combinational_block)]
+pub block stage<N: u32, F: fn(uN[{offset} + N]) -> u8>(clk, x: u8) -> u8 {{ F(x) }}"#
+        );
+        write_module(dir.path(), "library.bx", &templates)?;
+        for header in [templates.as_str(), "use library::{fixed, apply, stage};"] {
+            let package = compile_design(&format!("{header}\n{caller}"), &options)?;
+            assert_eq!(run(package, 19)?, IrValue::make_ubits(8, 22)?);
+        }
+    }
     Ok(())
 }
 
@@ -1438,6 +2214,63 @@ fn __chip__invert(x: bits[8] id=1) -> bits[8] { ret v: bits[8] = not(x, id=2) }
 }
 
 #[test]
+fn imported_unroll_resolves_the_iterable_and_seed_before_tuple_binders()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "folds.bx",
+        r#"
+const pairs = [(u8:2, u8:3), (u8:4, u8:5)];
+fn seed(x: u8) -> (u8, u8) { (x, u8:0) }
+pub fn folded(x: u8) -> u8 {
+    let (sum, last) = unroll_for! ((pairs, item), (seed, _)) in pairs {
+        (seed + pairs, item)
+    }(seed(x));
+    sum + last
+}
+"#,
+    )?;
+    let root = r#"
+use folds::folded;
+#[allow(combinational_block)]
+pub block circuit(clk, x: u8) -> u8 { folded(x) }
+"#;
+    let package = compile_design(root, &search_paths(&[dir.path()]))?;
+    assert_eq!(run(package, 7)?, IrValue::make_ubits(8, 18)?);
+    Ok(())
+}
+
+#[test]
+fn imported_unroll_map_resolves_iterables_before_patterns_and_preserves_outer_scope()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "lanes.bx",
+        r#"
+const pairs = [(u8:2, u8:3), (u8:4, u8:5)];
+fn add(x: u8, y: u8) -> u8 { x + y }
+#[allow(combinational_block)]
+pub block mapped(clk, x: u8) -> u8 {
+    let sums = unroll_map! (pairs, item) in pairs {
+        let add = add(pairs, x);
+        add + item
+    };
+    add(sums[0], sums[1])
+}
+"#,
+    )?;
+    let root = r#"
+use lanes::mapped;
+pub block circuit(clk, x: u8) -> u8 { let result = mapped(x); result }
+"#;
+    let package = compile_design(root, &search_paths(&[dir.path()]))?;
+    assert_eq!(run(package, 7)?, IrValue::make_ubits(8, 28)?);
+    Ok(())
+}
+
+#[test]
 fn calls_on_local_values_are_checked_when_a_loop_iteration_elaborates() -> Result<(), Box<dyn Error>>
 {
     let dir = tempdir()?;
@@ -1638,5 +2471,70 @@ fn import_qualification_bounds_guard_nesting_independently_of_expression_height(
     }
     let error = check_module_with_options(&module, &options).unwrap_err();
     assert_eq!(error, "BX import guard exceeds 64 levels");
+    Ok(())
+}
+
+#[test]
+fn nested_bx_record_preserves_imported_type_arguments_for_factories_and_defaults()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        "struct Cell { word: u4 } pub type Packet = (Cell[3], bool);",
+    )?;
+    let source = r#"
+use wire;
+WARM_ALIAS
+struct Envelope<P: type> { payload: P }
+struct Batch<P: type, N: u32> { payload: P[N] }
+fn cleared<T>() -> T { zero!() }
+fn id<T>(x:T) -> T { x }
+fn keep<T, N:u32={bit_count<T>()}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let packet = cleared();
+    let n = 1;
+    let observed = (!n) as u32;
+    let _ = keep<Batch<Envelope<PACKET>, 2>>(n);
+    let _ = id<Batch<Envelope<PACKET>, 2>>(packet);
+    observed
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    for (alias, ty) in [("", "wire::Packet"), ("type Warm = wire::Packet;", "Warm")] {
+        let program = source.replace("WARM_ALIAS", alias).replace("PACKET", ty);
+        let package = compile_design(&program, &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, (1 << 26) - 2)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn value_default_uses_a_new_bx_record_and_a_cold_import_together() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "wire.x",
+        "struct Cell { word: u4 } pub type Packet = (Cell[3], bool);",
+    )?;
+    let source = r#"
+use wire;
+struct Envelope<T> { payload: T }
+fn keep<T, U, N:u32={bit_count<T>() + bit_count<U>()}>(x:uN[N]) -> uN[N] { x }
+fn sample() -> u32 {
+    let n = 1;
+    let _ = keep<TYPES>(n);
+    (!n) as u32
+}
+#[allow(combinational_block)]
+pub block circuit(x:u8) -> u32 { sample() + (x as u32) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    for types in ["Envelope<u4>, wire::Packet", "wire::Packet, Envelope<u4>"] {
+        let package = compile_design(&source.replace("TYPES", types), &options)?;
+        assert_eq!(run(package, 0)?, IrValue::make_ubits(32, (1 << 17) - 2)?);
+    }
     Ok(())
 }

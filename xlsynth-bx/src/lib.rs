@@ -8,11 +8,18 @@ mod bx_import;
 pub mod check;
 mod cycle_diagnostic;
 mod dslx_import;
+mod editor;
+mod editor_diagnostic;
 mod effect_diagnostic;
 mod import_link;
 mod import_structs;
 mod infer_literal;
 pub mod invariant_prover;
+// Keep the experimental IR checker out of compilation until it is ready.
+#[cfg(test)]
+mod ir_timing;
+#[cfg(test)]
+mod ir_timing_tests;
 mod layout;
 pub mod lower;
 pub mod parser;
@@ -22,6 +29,8 @@ mod warnings;
 
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
+pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
+pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use lower::lower_module;
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
@@ -37,7 +46,7 @@ pub use test_runner::{
     BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport, prepare_quickcheck_proofs,
     run_tests, run_tests_with_options, run_tests_with_quickcheck,
 };
-pub use typed::BoundParametricValue;
+pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
 pub use xlsynth_pir::ir_builder::ResetBehavior;
 
@@ -59,9 +68,8 @@ pub fn compile(source: &str, package: Package, reset: ResetBehavior) -> Result<P
     compile_with_options(source, package, reset, &ImportOptions::default())
 }
 
-/// Parse a BX source file with its imported template signatures available to
-/// distinguish calls with multiple parametrics from comma-separated
-/// comparisons.
+/// Parse BX source using imported declarations to distinguish parametric calls
+/// from comparisons and derived map callbacks from module functions.
 pub fn parse_module_with_options(
     source: &str,
     options: &ImportOptions<'_>,

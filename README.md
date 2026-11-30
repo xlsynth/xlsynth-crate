@@ -51,7 +51,7 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
   - DSLX parsing/typechecking, conversion to XLS IR
   - IR building
   - JIT compilation and IR interpretation
-  - Stateful proc execution with `IrProcRuntime`, including channel I/O and trace messages
+  - Stateful proc execution with channel I/O and trace messages. Use `IrProcRuntime::new` to interpret procs or `IrProcRuntime::new_jit` to compile them once and execute native code on each tick.
   - Configuration-driven register-generation templates for `xlsynth-vast`
   - Building Rust and SystemVerilog bridges for interacting with XLS/DSLX artifacts
 - `sample-usage`: demonstrates use of the APIs provided by the `xlsynth` crate
@@ -62,6 +62,7 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
   and synchronous blocks to native code using Cranelift.
 - [`xlsynth-bx`](xlsynth-bx/README.md): parser, type checker, and XLS block IR
   converter for clocked blocks that call separately compiled DSLX functions
+- [`xlsynth-bx-ls`](xlsynth-bx-ls/README.md) provides live BX diagnostics over the Language Server Protocol.
 - `xlsynth-g8r`: _experimental_ XLS IR to gate mapping library
 - [`xlsynth-aug-opt`](xlsynth-aug-opt/README.md): augmented IR optimization that
   combines XLS passes, PIR rewrites, and g8r cost estimates

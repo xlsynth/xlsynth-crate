@@ -82,6 +82,32 @@ impl BinaryOp {
     }
 }
 
+/// DSLX constants provided by a signed or unsigned bit type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BitTypeAttribute {
+    Min,
+    Max,
+    Zero,
+}
+
+impl BitTypeAttribute {
+    /// Split a qualified attribute without losing the module part of its type
+    /// name.
+    pub(crate) fn qualified(name: &str) -> Option<(&str, Self)> {
+        let (subject, member) = name.rsplit_once("::")?;
+        Some((subject, Self::parse(member)?))
+    }
+
+    pub(crate) fn parse(member: &str) -> Option<Self> {
+        match member {
+            "MIN" => Some(Self::Min),
+            "MAX" => Some(Self::Max),
+            "ZERO" => Some(Self::Zero),
+            _ => None,
+        }
+    }
+}
+
 /// Value types shared by block ports, registers, and function calls.
 /// A named type can refer to a declaration or an enclosing function or block
 /// type parameter.
@@ -156,6 +182,14 @@ impl StructArgument {
 }
 
 impl Type {
+    /// The source name that could supply fields for a struct constructor.
+    pub(crate) fn constructor_head(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name),
+            _ => self.struct_application().map(|(name, _)| name),
+        }
+    }
+
     /// Borrow the argument list from any spelling of a struct application.
     pub(crate) fn struct_application(&self) -> Option<(&str, StructLiteralArgs<'_>)> {
         match self {
@@ -198,6 +232,9 @@ pub struct Param {
 pub struct StructDef {
     pub name: String,
     pub public: bool,
+    /// The declaration requests a derived DSLX `to_bits` method. Its concrete
+    /// receiver and nested field types are validated on use.
+    pub derives_to_bits: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Compile-time values in declaration order.
@@ -368,11 +405,31 @@ pub struct MatchArm {
     pub value: Expr,
 }
 
-/// A tuple of patterns or a leaf matching a wildcard, literal, value
-/// parametric, module constant, enum member, or literal range.
+impl MatchArm {
+    /// Names introduced by this arm, in source order.
+    pub(crate) fn binding_names(&self) -> impl Iterator<Item = &str> {
+        self.patterns
+            .iter()
+            .flat_map(MatchPattern::nodes)
+            .filter_map(|(_, pattern)| match pattern {
+                MatchPattern::Binding(name) => Some(name.as_str()),
+                _ => None,
+            })
+    }
+
+    pub(crate) fn has_bindings(&self) -> bool {
+        self.binding_names().next().is_some()
+    }
+}
+
+/// A DSLX match pattern. Each alternative introduces its own lexical scope.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum MatchPattern {
     Wildcard,
+    /// Introduce the matched value as a lexical value in this arm.
+    Binding(String),
+    /// Skip zero or more fields of the immediately enclosing tuple.
+    Rest,
     Literal(Expr),
     Range {
         start: Expr,
@@ -408,7 +465,7 @@ impl MatchPattern {
     pub(crate) fn literals(&self) -> impl Iterator<Item = &Expr> {
         self.nodes()
             .flat_map(|(_, pattern)| match pattern {
-                Self::Wildcard | Self::Tuple(_) => [None, None],
+                Self::Wildcard | Self::Binding(_) | Self::Rest | Self::Tuple(_) => [None, None],
                 Self::Literal(value) => [Some(value), None],
                 Self::Range { start, end, .. } => [Some(start), Some(end)],
             })
@@ -423,7 +480,9 @@ impl MatchPattern {
             loop {
                 if let Some(pattern) = next.take() {
                     match pattern {
-                        Self::Wildcard => { /* No literal expressions to visit. */ }
+                        Self::Wildcard
+                        | Self::Binding(_)
+                        | Self::Rest => { /* No literal expressions to visit. */ }
                         Self::Literal(value) => return Some([Some(value), None]),
                         Self::Range { start, end, .. } => return Some([Some(start), Some(end)]),
                         Self::Tuple(fields) => pending.push(fields.iter_mut()),
@@ -445,9 +504,10 @@ impl MatchPattern {
 pub struct Function {
     pub name: String,
     pub public: bool,
-    /// Type parameters inferred from data inputs, callback results, or the
-    /// expected return type.
+    /// Type parameter names in declaration order.
     pub type_params: Vec<String>,
+    /// Positions among all formals in the same order as `type_params`.
+    pub type_parametric_declarations: Vec<TypeParametricDeclaration>,
     /// Named, compile-time function parameters in declaration order.
     pub callback_params: Vec<CallbackParam>,
     /// Compile-time values in declaration order.
@@ -469,6 +529,55 @@ pub struct ParametricBinding {
     pub index: usize,
 }
 
+/// Position and optional default of a type parameter. Its index counts every
+/// type, value and callback in the declaration.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeParametricDeclaration {
+    pub index: usize,
+    pub default: Option<Type>,
+}
+
+/// A block or function formal in source declaration order.
+#[derive(Clone, Copy)]
+pub(crate) enum CallParametricRef<'a> {
+    Type(&'a str, &'a TypeParametricDeclaration),
+    Value(&'a ParametricBinding),
+    Callback(&'a CallbackParam),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CallParametricKind {
+    Type,
+    Value,
+    Callback,
+}
+
+impl CallParametricRef<'_> {
+    pub(crate) fn kind(self) -> CallParametricKind {
+        match self {
+            Self::Type(..) => CallParametricKind::Type,
+            Self::Value(_) => CallParametricKind::Value,
+            Self::Callback(_) => CallParametricKind::Callback,
+        }
+    }
+}
+
+/// Consume positional arguments, skipping inferable type slots when the next
+/// argument is a value or a callback.
+pub(crate) fn align_call_parametrics<'a>(
+    kinds: impl Iterator<Item = CallParametricKind> + 'a,
+    type_actuals: &'a [bool],
+) -> impl Iterator<Item = (CallParametricKind, Option<usize>)> + 'a {
+    let mut next = 0;
+    kinds.map(move |kind| {
+        let actual = type_actuals
+            .get(next)
+            .and_then(|is_type| (kind != CallParametricKind::Type || *is_type).then_some(next));
+        next += usize::from(actual.is_some());
+        (kind, actual)
+    })
+}
+
 /// A value or callback formal that accepts an explicit call argument.
 #[derive(Clone, Copy, Debug)]
 pub enum FunctionParametricRef<'a> {
@@ -488,10 +597,43 @@ impl Function {
     pub fn parametric_bindings(&self) -> impl Iterator<Item = FunctionParametricRef<'_>> {
         explicit_parametric_bindings(&self.value_parametrics, &self.callback_params)
     }
+
+    /// Interleave type, value and callback formals in declaration order.
+    pub(crate) fn all_parametric_bindings(&self) -> impl Iterator<Item = CallParametricRef<'_>> {
+        all_parametric_bindings(
+            &self.type_params,
+            &self.type_parametric_declarations,
+            &self.value_parametrics,
+            &self.callback_params,
+        )
+    }
+}
+
+/// Visit type formals by absolute position, merging values and callbacks by
+/// their relative positions between them.
+pub(crate) fn all_parametric_bindings<'a>(
+    type_params: &'a [String],
+    type_declarations: &'a [TypeParametricDeclaration],
+    values: &'a [ParametricBinding],
+    callbacks: &'a [CallbackParam],
+) -> impl Iterator<Item = CallParametricRef<'a>> {
+    let mut types = type_params.iter().zip(type_declarations).peekable();
+    let mut others = explicit_parametric_bindings(values, callbacks);
+    let count = type_params.len() + values.len() + callbacks.len();
+    (0..count).filter_map(move |index| {
+        if let Some((name, decl)) = types.next_if(|(_, decl)| decl.index == index) {
+            Some(CallParametricRef::Type(name, decl))
+        } else {
+            others.next().map(|formal| match formal {
+                FunctionParametricRef::Value(v) => CallParametricRef::Value(v),
+                FunctionParametricRef::Callback(f) => CallParametricRef::Callback(f),
+            })
+        }
+    })
 }
 
 /// Merge the value and callback formals in explicit call argument order.
-fn explicit_parametric_bindings<'a>(
+pub(crate) fn explicit_parametric_bindings<'a>(
     values: &'a [ParametricBinding],
     callbacks: &'a [CallbackParam],
 ) -> impl Iterator<Item = FunctionParametricRef<'a>> {
@@ -557,6 +699,8 @@ pub enum Expr {
         result: Box<Expr>,
     },
     Name(String),
+    /// A type supplied in a call's angle-bracket argument list.
+    TypeArgument(Type),
     Bool(bool),
     /// A DSLX string literal, with its UTF-8 and escaped bytes decoded.
     ByteString(Vec<u8>),
@@ -568,7 +712,7 @@ pub enum Expr {
     },
     /// An all-zero value of the specified type, including aggregate types.
     Zero(Type),
-    /// A DSLX builtin invocation with explicit type arguments.
+    /// A DSLX builtin invocation or a derived `to_bits` method call.
     TypeBuiltin {
         name: String,
         types: Vec<Type>,
@@ -576,6 +720,12 @@ pub enum Expr {
     },
     Tuple(Vec<Expr>),
     Array(Vec<Expr>),
+    /// The ascending array of integers between two compile-time endpoints.
+    Range {
+        start: Box<Expr>,
+        limit: Box<Expr>,
+        inclusive: bool,
+    },
     /// An array with an explicit type or a trailing ellipsis that repeats
     /// its final member up to the declared size.
     ArrayLiteral {
@@ -681,11 +831,32 @@ pub enum Expr {
         then_value: Box<Expr>,
         else_value: Box<Expr>,
     },
+    /// A DSLX conditional whose predicate selects a branch during elaboration.
+    ConstIf {
+        condition: Box<Expr>,
+        then_value: Box<Expr>,
+        else_value: Box<Expr>,
+    },
+    /// A prepared operand whose compile-time branch supplies a default type
+    /// when neither an enclosing annotation nor an earlier argument binds it.
+    #[doc(hidden)]
+    SelectedOperand(Box<Expr>),
+    /// The selected value of a prepared const match in a BX block. Its
+    /// operands retain DSLX value semantics when the enclosing expression
+    /// supplies their concrete type.
+    #[doc(hidden)]
+    SelectedMatchArm(Box<Expr>),
     Match {
         subject: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    /// A match whose subject selects an arm during elaboration.
+    ConstMatch {
+        subject: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
     UnrollFor(Box<UnrollFor>),
+    UnrollMap(Box<UnrollMap>),
     For(Box<ForLoop>),
 }
 
@@ -742,11 +913,40 @@ pub(crate) struct StructLiteral<'a> {
 }
 
 impl Expr {
-    /// Prepared scopes have already replaced their discarded expressions with
-    /// lexical aliases. Only the trailing result still needs contextual typing.
+    /// Keep a braced value name distinguishable from a bare type actual.
+    pub(crate) fn in_parametric_braces(self) -> Self {
+        Self::Scope {
+            statements: Vec::new(),
+            result: Box::new(self),
+        }
+    }
+
+    /// Recover the operand of a braced name after selecting its value or
+    /// callback formal. Type classification must see the enclosing scope.
+    pub(crate) fn parametric_operand(&self) -> &Self {
+        match self {
+            Self::Scope { statements, result }
+                if statements.is_empty() && matches!(result.as_ref(), Self::Name(_)) =>
+            {
+                result
+            }
+            _ => self,
+        }
+    }
+
+    /// Select compile-time branches and prepare scopes whose expressions or
+    /// pattern bindings have yet to be replaced with lexical aliases.
     pub(crate) fn needs_scope_preparation(&self) -> bool {
-        matches!(self, Self::Scope { statements, .. } if statements.is_empty() || !statements.iter().all(|s|
-            matches!(s, ScopeStatement::Expression(Expr::Name(name)) if name.starts_with("$scope_"))))
+        match self {
+            Self::ConstIf { .. } | Self::ConstMatch { .. } => true,
+            Self::Match { arms, .. } => arms.iter().any(MatchArm::has_bindings),
+            Self::Scope { statements, .. } => {
+                statements.is_empty() || !statements.iter().all(|s| {
+                    matches!(s, ScopeStatement::Expression(Expr::Name(name)) if name.starts_with("$scope_"))
+                })
+            }
+            _ => false,
+        }
     }
 
     /// Borrow the common parts of a struct literal, preserving its argument
@@ -837,8 +1037,7 @@ pub struct ForLoop {
     pub seed: Expr,
 }
 
-/// A counted loop or map visits a statically bounded integer range or an array
-/// value.
+/// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ForIterable {
     Range {
@@ -849,18 +1048,27 @@ pub enum ForIterable {
     Array(Expr),
 }
 
-/// A fold over a compile-time half-open range. Each iteration's local lets
-/// and result expression can use the index and accumulator bindings.
+/// A fold expanded once per element. Its local lets and result expression
+/// can use the element and accumulator bindings.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnrollFor {
-    pub index: String,
-    pub accumulator: String,
+    pub element: BindingPattern,
+    pub accumulator: BindingPattern,
     pub annotation: Option<(Type, Type)>,
-    pub start: Expr,
-    pub limit: Expr,
+    pub iterable: ForIterable,
     pub body: Vec<Stmt>,
     pub result: Expr,
     pub seed: Expr,
+}
+
+/// An array built from the result of a separate body expansion for each
+/// element.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct UnrollMap {
+    pub element: BindingPattern,
+    pub iterable: ForIterable,
+    pub body: Vec<Stmt>,
+    pub result: Expr,
 }
 
 /// The result type in `value[start+:type]`, before resolving its constant
@@ -1043,6 +1251,13 @@ pub struct SourceSpan {
     pub end: usize,
 }
 
+/// Ranges of the top-level statements and trailing expression in a source body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BodySpans {
+    pub(crate) statements: Vec<SourceSpan>,
+    pub(crate) output: SourceSpan,
+}
+
 /// The source snapshot used to render BX diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceFile {
@@ -1109,6 +1324,8 @@ pub struct Block {
     pub public: bool,
     /// Type parameter names in declaration order.
     pub type_params: Vec<String>,
+    /// Declaration positions and defaults in the same order as `type_params`.
+    pub type_parametric_declarations: Vec<TypeParametricDeclaration>,
     /// Named callable parameters, in the order supplied at a block call site.
     pub callback_params: Vec<CallbackParam>,
     /// Compile-time values and optional defaults in declaration order.
@@ -1221,7 +1438,17 @@ impl Block {
             || !self.value_parametrics.is_empty()
     }
 
-    /// Visit explicitly supplied formals in call-site argument order.
+    /// Interleave type, value and callback formals in declaration order.
+    pub(crate) fn all_parametric_bindings(&self) -> impl Iterator<Item = CallParametricRef<'_>> {
+        all_parametric_bindings(
+            &self.type_params,
+            &self.type_parametric_declarations,
+            &self.value_parametrics,
+            &self.callback_params,
+        )
+    }
+
+    /// Visit value and callback formals in their relative declaration order.
     pub fn parametric_bindings(&self) -> impl Iterator<Item = FunctionParametricRef<'_>> {
         explicit_parametric_bindings(&self.value_parametrics, &self.callback_params)
     }

@@ -316,32 +316,19 @@ fn literal_pattern(data: &[u8], flags: u8, byte: u8) -> Result<(), String> {
     let width = 1 + usize::from(byte % 32);
     let sign = if flags & 1 == 0 { 'u' } else { 's' };
     let ty = format!("{sign}N[{width}]");
-    let (raw, other, minimum_width) = [
-        ("1", "0", 1),
-        ("0x7f", "0x41", 7),
-        ("0x80", "0x81", 8),
-        ("0xff", "0xf0", 8),
-        ("0x80 + 1", "0x82", 8),
-        ("-1", "-1", 1),
+    let (raw, other) = [
+        ("1", "0"),
+        ("0x7f", "0x41"),
+        ("0x80", "0x81"),
+        ("0xff", "0xf0"),
+        ("0x80 + 1", "0x82"),
+        ("-1", "-1"),
     ][usize::from(flags >> 2 & 7) % 6];
-    let cast_array = |name: &str| format!("[{name}[u32:0] as {ty}, {name}[u32:1] as {ty}]");
-    let (field_type, field_expr, normalized) = match flags >> 5 & 3 {
-        0 => (ty.clone(), raw.to_owned(), format!("raw as {ty}")),
-        1 => (
-            format!("({ty}, u8)"),
-            format!("({raw}, x)"),
-            format!("(raw.0 as {ty}, raw.1)"),
-        ),
-        2 => (
-            format!("{ty}[2]"),
-            format!("[{raw}, {other}]"),
-            cast_array("raw"),
-        ),
-        _ => (
-            format!("(u8, {ty}[2])"),
-            format!("(x, [{raw}, {other}])"),
-            format!("(raw.0, {})", cast_array("raw.1")),
-        ),
+    let (field_type, field_expr) = match flags >> 5 & 3 {
+        0 => (ty.clone(), raw.to_owned()),
+        1 => (format!("({ty}, u8)"), format!("({raw}, x)")),
+        2 => (format!("{ty}[2]"), format!("[{raw}, {other}]")),
+        _ => (format!("(u8, {ty}[2])"), format!("(x, [{raw}, {other}])")),
     };
     let annotation = if flags & 2 != 0 {
         format!(": (({field_type}, u8), u8)")
@@ -365,24 +352,12 @@ fn literal_pattern(data: &[u8], flags: u8, byte: u8) -> Result<(), String> {
         program.functions,
         bx_source(&program.params, &program.result, &program.body)
     );
-    if annotation.is_empty() && width != minimum_width {
-        let reference = format!(
-            "{}\n{}",
-            program.functions,
-            dslx_source(&program.params, &program.result, &program.body)
-        );
-        // Shared rejection completes this sample before execution.
-        if check_sources(&bx, &reference, None, &[])?.is_none() {
-            return Ok(());
-        }
-        // Pinned DSLX typechecks widening a destructured literal, but its
-        // converter can abort and bytecode can return the minimum-width value.
-        // The cast makes the already accepted width explicit. These literals
-        // and the sum fit their initial widths, so it preserves the value.
+    if annotation.is_empty() {
+        // The function argument constrains the BX initializer through its
+        // pattern. Give DSLX the same shape before it materializes the tuple.
         program.body = program
             .body
-            .replace("use_part(raw)", &format!("use_part({normalized})"));
-        program.valid = Some(true);
+            .replace("live) =", &format!("live): (({field_type}, u8), u8) ="));
     }
     compare_bx_program(
         &bx,

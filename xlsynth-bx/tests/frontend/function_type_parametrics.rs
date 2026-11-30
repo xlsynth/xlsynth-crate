@@ -26,6 +26,451 @@ pub fn zip_with<A, B, R, F: fn(A, B) -> R, N: u32>(xs: A[N], ys: B[N]) -> R[N] {
 "#;
 
 #[test]
+fn function_type_defaults_constrain_earlier_local_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+type Word = u7;
+fn pick<N:u32, T:type = uN[N]>(witness:uN[N], x:T) -> T { x }
+fn id<T:type = Word>(x:T) -> T { x }
+fn echo<A:type, B:type = A>(a:A, x:B) -> B { x }
+fn probe() -> (u32, u32, u32, u32) {
+    type Word = u16;
+    let x = 1;
+    let observed_x = (!x) as u32;
+    let _ = pick(u9:0, x);
+    let y = 1;
+    let observed_y = (!y) as u32;
+    let _ = id(y);
+    let z = 1;
+    let observed_z = (!z) as u32;
+    let _ = id<Word>(z);
+    let v = 1;
+    let observed_v = (!v) as u32;
+    let _ = echo(u13:0, v);
+    (observed_x, observed_y, observed_z, observed_v)
+}
+const ANSWER = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:510, bits[32]:126, bits[32]:65534, bits[32]:8190)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn transitive_type_and_value_defaults_constrain_earlier_local_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn keep<V:T, M:u32={u32:7}, N:u32={M+u32:1}, T:type=uN[N], U:type=uN[(V as u32)+u32:1]>(x:U)->U { x }
+fn probe() -> (u32,u32,u32,u32) {
+    let x = 1;
+    let a = (!x) as u32;
+    let _ = keep<7>(x);
+    const M = u32:3;
+    let y = 1;
+    let b = (!y) as u32;
+    let _ = keep<{!0},M>(y);
+    let z = 1;
+    let c = (!z) as u32;
+    let _ = keep<{!0},M,u32:3,u2>(z);
+    let w = 1;
+    let d = (!w) as u32;
+    let _ = keep<{!0},M,u32:3,u2,u6>(w);
+    (a,b,c,d)
+}
+const OBSERVED = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:254, bits[32]:65534, bits[32]:14, bits[32]:62)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_type_default_can_use_an_earlier_callback_result() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn extend(x:u8) -> u13 { x as u13 }
+fn pair() -> (u8,u8) { (0,1) }
+fn pair_width<A, F:fn()->(A,T), T:type=A>() -> u32 { bit_count<T>() }
+fn measure<A, F:fn(u8)->A, T:type = A>(x:u8) -> u32 { bit_count<T>() }
+const WIDTH = (measure<extend>(u8:0), pair_width<pair>());
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:13, bits[32]:8)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn imported_callback_results_constrain_locals_through_type_defaults() -> Result<(), Box<dyn Error>>
+{
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("oracle.x"),
+        r#"
+pub fn fixed() -> u13 { u13:0 }
+pub fn echo<N:u32>(x:uN[N]) -> uN[N] { x }
+struct Packet { payload:u11 }
+pub type Wire = Packet;
+pub fn packet<N:u32>(x:uN[N]) -> Wire { Packet { payload:x as u11 } }
+"#,
+    )?;
+    let source = r#"
+use oracle;
+fn keep<A, F:fn()->A, T:type=A>(x:T)->T { x }
+fn through<A, F:fn(B)->A, B:type=u9, T:type=A>(x:T)->T { x }
+fn zero_value<T>()->T { zero!() }
+fn probe()->(u32,u32,u32) {
+    let x=1;
+    let before_fixed=(!x) as u32;
+    let _=keep<oracle::fixed>(x);
+    let y=1;
+    let before_generic=(!y) as u32;
+    let _=through<oracle::echo>(y);
+    let z=zero_value();
+    let before_nominal=(!z.payload) as u32;
+    let _=through<oracle::packet>(z);
+    (before_fixed,before_generic,before_nominal)
+}
+const ANSWER=probe();
+"#;
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:8190, bits[32]:510, bits[32]:2047)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn native_callbacks_take_nominal_input_witnesses_from_the_calling_body()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("oracle.x"),
+        r#"#![feature(generics)]
+pub struct Word { payload:u7 }
+pub fn make() -> Word { Word { payload:u7:0 } }
+pub fn filled<N:u32>() -> Word { Word { payload:N as u7 } }
+pub fn measure<T:type>(value:T) -> u13 { u13:0 }
+"#,
+    )?;
+    let source = r#"
+use oracle;
+fn keep<B,A,F:fn(B)->A,T:type=A>(w:B,x:T)->T { x }
+fn keep_last<B,A,F:fn(B)->A,T:type=A>(x:T,w:B)->T { x }
+fn zero_value<T>()->T { zero!() }
+fn probe()->(u32,u32,u32,u32,u32) {
+    let x=1;
+    let first=(!x) as u32;
+    let _=keep<oracle::measure>(oracle::Word { payload:u7:1 }, x);
+    let y=1;
+    let last=(!y) as u32;
+    let _=keep_last<oracle::measure>(y, oracle::Word { payload:u7:1 });
+    let z=1;
+    let factory=(!z) as u32;
+    let _=keep<oracle::measure>(oracle::make(), z);
+    let w=zero_value();
+    let v=1;
+    let later=(!v) as u32;
+    let _=keep<oracle::measure>(w, v);
+    let _:oracle::Word=w;
+    let p=1;
+    let explicit=(!p) as u32;
+    let _=keep<oracle::measure>(oracle::filled<u32:7>(), p);
+    (first,last,factory,later,explicit)
+}
+const OBSERVED=probe();
+"#;
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[32]:8190, bits[32]:8190, bits[32]:8190, bits[32]:8190, bits[32]:8190)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn earlier_value_and_callback_annotations_can_use_a_later_type_default()
+-> Result<(), Box<dyn Error>> {
+    let forward = r#"
+fn witness<V:T,N:u32,T:type=uN[N]>(x:uN[N])->T { V }
+fn configured<V:T,N:u32={u32:8},T:type=uN[N]>() -> T { V }
+fn with_width<N:T,T:type=u8,U:type=uN[(N as u32) + u32:1]>(x:U)->U { x }
+fn computed() -> u32 {
+    let x = 1;
+    let observed = (!x) as u32;
+    let _ = with_width<7>(x);
+    observed
+}
+fn narrow<N:T, T:type = u8>() -> T { N }
+fn default_width<N:u32={bit_count<T>()}, T:type=u8, U:type=uN[N]>(x:U)->U { x }
+fn inc(x:u8) -> u8 { x + u8:1 }
+fn apply<F:fn(T)->T, T:type = u8>(x:T) -> T { F(x) }
+const CASES = (narrow<7>(), apply<inc>(u8:6), witness<1>(u8:0), witness<1>(u16:0), computed(), default_width(1), configured<1>(), configured<1,16>());
+"#;
+    let checked = check_module(&parse_module(forward)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[8]:7, bits[8]:7, bits[8]:1, bits[16]:1, bits[32]:254, bits[8]:1, bits[8]:1, bits[16]:1)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn forward_type_defaults_bind_transitive_value_and_type_prerequisites() -> Result<(), Box<dyn Error>>
+{
+    let source = r#"
+fn with_values<V:T, M:u32={u32:7}, N:u32={M+u32:1}, T:type=uN[N]>() -> T { V }
+fn with_type<V:T, Q:type=u32, N:Q={u32:8}, T:type=uN[N]>() -> T { V }
+const ANSWERS = (with_values<1>(), with_values<1,9>(), with_type<1>());
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[8]:1, bits[10]:1, bits[8]:1)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn forward_type_and_value_default_cycles_require_an_independent_binding()
+-> Result<(), Box<dyn Error>> {
+    let definition = "fn cyclic<N:T, T:type=uN[N as u32]>() -> T { N }";
+    let source = format!("{definition} const BAD = cyclic<7>();");
+    let err = check_module(&parse_module(&source)?).unwrap_err();
+    assert_eq!(
+        err,
+        "const 'BAD': cyclic dependency in default for type parameter 'T'"
+    );
+    let source = format!("{definition} const GOOD = cyclic<7,u8>();");
+    let checked = check_module(&parse_module(&source)?)?;
+    assert_eq!(checked.constants()[0].value, IrValue::make_ubits(8, 7)?);
+    Ok(())
+}
+
+#[test]
+fn an_imported_dslx_default_constrains_a_local_before_its_call() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(dir.path().join("wire.x"), "pub type Word = u11;")?;
+    let source = r#"
+use wire;
+fn keep<T:type = wire::Word>(x:T) -> T { x }
+fn probe() -> u32 {
+    let wire = true;
+    let n = 1;
+    let before_call = (!n) as u32;
+    let _ = keep(n);
+    if wire { before_call } else { u32:0 }
+}
+const ANSWER = probe();
+"#;
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    assert_eq!(checked.constants()[0].value, IrValue::make_ubits(32, 2046)?);
+    Ok(())
+}
+
+#[test]
+fn omitted_type_default_must_match_input_and_result_contexts() -> Result<(), Box<dyn Error>> {
+    let functions = "fn id<T:type=u8>(x:T)->T { x } fn clear<T:type=u8>()->T { zero!() }";
+    for body in ["id(u16:1)", "clear()", "map([u16:1], id)[u32:0]"] {
+        let source = format!("{functions} fn mismatched() -> u16 {{ {body} }}");
+        assert!(check_module(&parse_module(&source)?).is_err(), "{body}");
+    }
+    let source = format!(
+        "{functions} const VALUES = (id(3), clear(), clear<u16>(), map([u16:1], id<u16>));"
+    );
+    let checked = check_module(&parse_module(&source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[8]:3, bits[8]:0, bits[16]:0, [bits[16]:1])")?
+    );
+    Ok(())
+}
+
+#[test]
+fn factory_results_take_concrete_record_and_operand_types() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+enum Mode : u3 { Off = 0, On = 1 }
+struct Packet<N:u32> { payload:uN[N] }
+struct Pair<T:type, N:u32> { item:T, tag:uN[N] }
+fn cleared<T>() -> T { zero!<T>() }
+fn probe() -> (u8, u7, bool, bool, bool, bool) {
+    let p = zero!();
+    let annotated: Packet<8> = p;
+    let pair = cleared();
+    type Nested = Pair<Packet<7>, 3>;
+    let nested: Nested = pair;
+    let e = zero!();
+    type State = Mode;
+    let bytes = cleared();
+    let word = zero!();
+    let lanes = cleared();
+    (!annotated.payload, !nested.item.payload, e == State::Off, bytes == "abc",
+     word == u4:0 ++ u4:0, lanes == [u8:0] ++ [u8:1])
+}
+const ANSWER = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[8]:255, bits[7]:127, bits[1]:1, bits[1]:0, bits[1]:1, bits[1]:0)"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn an_imported_record_annotation_types_an_earlier_factory() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("records.x"),
+        "pub struct Word<N:u32, M:u32={N}> { value:uN[M] }",
+    )?;
+    let source = r#"
+use records;
+struct Local { valid:bool }
+fn probe() -> u9 {
+    let pair = zero!();
+    let n = u32:8;
+    let (w, local): (records::Word<{n+u32:1}>, Local) = pair;
+    if local.valid { w.value } else { !w.value }
+}
+"#;
+    for shadow in ["type Word = u32;", "type records = u32;"] {
+        let source = format!(
+            r#"
+use records;
+use records::Word;
+fn take<N:u32>(x:Word<N>) -> uN[N] {{ x.value }}
+fn take_qualified<N:u32>(x:records::Word<N>) -> uN[N] {{ x.value }}
+fn run() -> (u8,u9) {{
+    {shadow}
+    let a=zero!(); let b=zero!();
+    (take<8>(a), take_qualified<9>(b))
+}}
+const OK = run();
+"#
+        );
+        let module = check_source_with_options(&source, &search_paths(&[dir.path()]))?;
+        assert_eq!(
+            module.constants()[0].value,
+            IrValue::parse_typed("(bits[8]:0, bits[9]:0)")?
+        );
+    }
+    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let package = lower_module(&checked, empty_package("records"), ResetBehavior::default())?;
+    let probe = package.get_fn("probe").ok_or("missing probe")?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, probe, &[]),
+        IrValue::make_ubits(9, 511)?
+    );
+    Ok(())
+}
+
+#[test]
+fn later_uses_type_unannotated_factory_results() -> Result<(), Box<dyn Error>> {
+    let declarations = r#"
+struct Config { word: u8, valid: bool }
+fn cleared<T>() -> T { zero!() }
+fn use_config(x: Config) -> u8 { if x.valid { x.word } else { !x.word } }
+"#;
+    let body = r#"
+    let z = cleared();
+    let alias = z;
+    let xs = zero!();
+    let lane = xs[u32:0];
+    (use_config(alias), lane, xs)
+"#;
+    let result = "(u8, u4, u4[2])";
+    for program in [
+        format!("{declarations} fn run() -> {result} {{ {body} }}"),
+        format!(
+            "{declarations} #[allow(combinational_block)] pub block run() -> {result} {{ {body} }}"
+        ),
+    ] {
+        let module = check_module(&parse_module(&program)?)?;
+        let package = lower_module(
+            &module,
+            empty_package("factories"),
+            ResetBehavior::default(),
+        )?;
+        let actual = if let Some(block) = package.get_top_block() {
+            let func = combinational_block_to_fn(block)?;
+            eval_fn_in_package_value(&package, &func, &[])
+        } else {
+            let func = package.get_fn("run").ok_or("missing run")?;
+            eval_fn_in_package_value(&package, func, &[])
+        };
+        assert_eq!(
+            actual,
+            IrValue::parse_typed("(bits[8]:255, bits[4]:0, [bits[4]:0, bits[4]:0])")?
+        );
+    }
+    for body in [
+        "let z = cleared(); true",
+        "let z = cleared(); let a: u8 = z; let b: s8 = z; true",
+    ] {
+        let source = format!("{declarations} fn bad() -> bool {{ {body} }}");
+        assert!(check_module(&parse_module(&source)?).is_err(), "{source}");
+    }
+    for body in [
+        "let pair = (cleared(), zero!()); pair",
+        "let (x, y) = cleared(); (x, y)",
+    ] {
+        let source = format!("{declarations} fn build() -> (u8, u16) {{ {body} }}");
+        let module = check_module(&parse_module(&source)?)?;
+        let package = lower_module(
+            &module,
+            empty_package("tuple_factory"),
+            ResetBehavior::default(),
+        )?;
+        let function = package.get_fn("build").ok_or("missing build")?;
+        assert_eq!(
+            eval_fn_in_package_value(&package, function, &[]),
+            IrValue::parse_typed("(bits[8]:0,bits[16]:0)")?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn array_factory_result_can_infer_its_element_from_an_indexed_use() -> Result<(), Box<dyn Error>> {
+    for (declaration, call) in [
+        ("fn fill<T>() -> T[2] { zero!() }", "fill()"),
+        ("fn fill<T, N: u32>() -> T[N] { zero!() }", "fill<2>()"),
+        (
+            "fn fill<T, N: u32>(anchor: u8[N]) -> T[N] { zero!() }",
+            "fill([u8:0, u8:1])",
+        ),
+        (
+            "fn fill<T, N: u32>(anchor: uN[N]) -> T[N] { zero!() }",
+            "fill(u2:1)",
+        ),
+    ] {
+        let source = format!(
+            "{declaration}\n{}",
+            bx_source("", "u8", &format!("let xs = {call}; xs[u32:0]"))
+        );
+        let module = check_module(&parse_module(&source)?)?;
+        assert_eq!(
+            BlockEvaluator::lower(&module, &source)?.evaluate(&[])?,
+            IrValue::parse_typed("bits[8]:0")?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn expected_register_type_specializes_a_library_factory() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(
@@ -57,22 +502,23 @@ fn expected_result_reaches_nested_type_and_value_parametrics() -> Result<(), Box
 fn id<T>(x: T) -> T { x }
 fn pair<T>() -> (T, T) { (zero!<T>(), zero!<T>()) }
 fn width<N: u32>() -> uN[N] { N as uN[N] }
+fn narrow<N: u32>(x: u32, y: uN[if N == u32:4 { u32:5 } else { x }]) -> uN[N] { y as uN[N] }
 "#;
     let body = r#"
 let byte: u8 = id(0);
 let words: (u4[2], u4[2]) = id(pair());
-(byte, words, width())
+(byte, words, width(), narrow(u32:9, 31))
 "#;
     let source = format!(
         "{helpers}{}",
-        bx_source("", "(u8, (u4[2], u4[2]), u5)", body)
+        bx_source("", "(u8, (u4[2], u4[2]), u5, u4)", body)
     );
     let checked = check_module(&parse_module(&source)?)?;
     let evaluator = BlockEvaluator::lower(&checked, &source)?;
     assert_eq!(
         evaluator.evaluate(&[])?,
         IrValue::parse_typed(
-            "(bits[8]:0, ([bits[4]:0, bits[4]:0], [bits[4]:0, bits[4]:0]), bits[5]:5)"
+            "(bits[8]:0, ([bits[4]:0, bits[4]:0], [bits[4]:0, bits[4]:0]), bits[5]:5, bits[4]:15)"
         )?
     );
     Ok(())
@@ -280,14 +726,18 @@ fn inferred_identity_preserves_nominal_types_in_direct_calls_and_maps() -> Resul
     let records = "struct Left { v:u8 } struct Right { v:u8 }";
     let params = "x:Left, y:Right, z:s8";
     let result = "(Left, Right, Left, s8, u8, Right[2])";
-    let body = "(id(x), id(y), id(x), id(z), id(x.v), map([y,y],id))";
+    let body = "(id(x), id(y), id<Left>(x), id(z), id(x.v), map([y,y],id<Right>))";
     let bx = format!(
         "{records} fn id<T>(x:T)->T {{ x }} {}",
         bx_source(params, result, body)
     );
     let native = format!(
         "#![feature(generics)]\n{records} fn id<T:type>(x:T)->T {{ x }} {}",
-        dslx_source(params, result, body)
+        dslx_source(
+            params,
+            result,
+            "(id(x), id(y), id(x), id(z), id(x.v), map([y,y],id))"
+        )
     );
     let checked = check_module(&parse_module(&bx)?)?;
     let evaluator = BlockEvaluator::lower(&checked, &bx)?;
@@ -432,10 +882,71 @@ let parts = (ys,u16:5);
 }
 
 #[test]
-fn type_parameters_cannot_be_supplied_positionally() {
-    let source = "fn id<T:type>(x:T)->T { x } fn sample(x:u8)->u8 { id<u8>(x) }";
-    let result = parse_module(source).and_then(|module| check_module(&module));
-    assert!(result.is_err(), "{source}");
+fn explicit_types_bind_phantom_and_mixed_function_formals() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn width<T:type>() -> u32 { bit_count<T>() }
+fn plus_one(x:u8) -> u8 { x + u8:1 }
+fn apply<N:u32, T, F:fn(T)->T, U, V:U>(x:T) -> (T,U,u32) { (F(x),V,N) }
+fn probe() -> (u32,u32,(u8,u16,u32),(u8,u16,u32)) {
+    const W = u32:9;
+    type Words = uN[W][2];
+    (width<Words>(), width<(u8,bool)>(),
+     apply<3,u8,plus_one,u16,0xff>(0),
+     apply<3,plus_one,u16,0xff>(u8:0))
+}
+const OUT = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed(
+            "(bits[32]:18,bits[32]:9,(bits[8]:1,bits[16]:255,bits[32]:3),(bits[8]:1,bits[16]:255,bits[32]:3))"
+        )?
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_factory_result_supplies_a_sibling_type() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn cleared<T>() -> T { zero!() }
+fn width<T, N:u32>(xs:T[N]) -> u32 { N + bit_count<T>() }
+fn probe() -> u32 {
+    let rows = [cleared(), cleared<(u8,bool)>()];
+    width(rows)
+}
+const OUT = probe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(checked.constants()[0].value, IrValue::u32(11));
+    Ok(())
+}
+
+#[test]
+fn invalid_explicit_function_bindings_are_rejected() -> Result<(), Box<dyn Error>> {
+    let declarations = r#"
+struct A { value: u8 }
+struct B { value: u8 }
+fn id<T>(x:T) -> T { x }
+fn width<T>() -> u32 { bit_count<T>() }
+fn mix<T,N:u32>(x:T) -> T { x }
+fn use_fn<T,F:fn(T)->T>(x:T) -> T { F(x) }
+"#;
+    for body in [
+        "let _ = width();",
+        "let _ = id<u8,u8>(u8:0);",
+        "let _ = id<s8>(u8:0);",
+        "let _ = id<A>(B { value: u8:0 });",
+        "let y:u16 = id<u8>(1);",
+        "let _ = mix<u8,u16>(u8:0);",
+        "let _ = use_fn<u8>(0);",
+        "let _ = use_fn<u8,u8>(0);",
+        "let _ = map([u8:0], id<s8>);",
+    ] {
+        let source = format!("{declarations} fn probe() -> u8 {{ {body} u8:0 }}");
+        assert!(check_module(&parse_module(&source)?).is_err(), "{body}");
+    }
+    Ok(())
 }
 
 #[test]

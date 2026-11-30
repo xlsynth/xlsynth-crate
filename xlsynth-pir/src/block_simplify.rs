@@ -1627,7 +1627,7 @@ top block sample(y: bits[1]) {
     }
 
     #[test]
-    fn simplification_can_remove_inout_feedback_but_still_rejects_real_cycles() {
+    fn simplification_preserves_valid_resolved_inout_feedback() {
         let source = r#"package feedback
 top block top() {
   ext_inout_net bus(bits[1])
@@ -1639,7 +1639,7 @@ top block top() {
 }
 "#;
         let original = Parser::new(source).parse_package().unwrap();
-        assert!(verify_package(&original).is_err());
+        verify_package(&original).unwrap();
         let simplified = simplify_block_package(&original).unwrap();
         assert_eq!(
             named(&simplified, "top", "gated").payload,
@@ -1647,13 +1647,10 @@ top block top() {
         );
         verify_package(&simplified).unwrap();
 
-        let cyclic = source.replace("and(read, zero", "or(read, zero");
-        let original = Parser::new(&cyclic).parse_package().unwrap();
-        assert!(
-            simplify_block_package(&original)
-                .unwrap_err()
-                .contains("combinational cycle")
-        );
+        let feedback = source.replace("and(read, zero", "or(read, zero");
+        let original = Parser::new(&feedback).parse_and_verify_package().unwrap();
+        let simplified = simplify_block_package(&original).unwrap();
+        verify_package(&simplified).unwrap();
     }
 
     #[test]

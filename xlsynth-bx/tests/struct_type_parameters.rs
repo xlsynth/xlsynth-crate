@@ -33,6 +33,30 @@ block sample(clk, value: u8) -> u8 { (Wrap { value }).value }
 }
 
 #[test]
+fn nested_record_fields_constrain_prior_literal_uses() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Boxed<T> { item: T }
+struct Wrap<T> { inner: Boxed<T> }
+fn observe() -> (u16, u16) {
+    let x = 1;
+    let earlier = (!x) as u16;
+    let wrapped = Wrap<u8> { inner: Boxed { item: x } };
+    let y = 1;
+    let prior = (!y) as u16;
+    let _ = y == wrapped.inner.item;
+    (earlier, prior)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[16]:254, bits[16]:254)")?
+    );
+    Ok(())
+}
+
+#[test]
 fn contextual_struct_fields_can_use_later_type_witnesses() -> Result<(), Box<dyn Error>> {
     let source = r#"
 struct Wrap<T> { value: T }
@@ -497,7 +521,7 @@ pub block pipeline(data_in:Value[2], tags_in:u8[3]) -> frames::Frame<2,Value> {
 }
 
 #[test]
-fn mixed_struct_specializations_check_both_argument_kinds() {
+fn mixed_struct_specializations_check_both_argument_kinds() -> Result<(), String> {
     let template = "struct Tag<N:u32, T> { x:u8 }";
     for wrong in ["Tag<3,u8>", "Tag<2,s8>"] {
         let source = format!("{template} fn bad(v:Tag<2,u8>)->{wrong} {{ v }}");
@@ -513,7 +537,6 @@ fn mixed_struct_specializations_check_both_argument_kinds() {
         "struct Tag<T,N:u32> { x:u8 } block bad<T>(clk, p:Tag<T>) -> T { zero!() }",
         "struct Tag<T,N:u32> { x:u8 } block bad<T>(clk, p:Tag<T,MISSING>) -> T { zero!() }",
         "type A = u16; struct Tag<T,N:u32> { x:u8 } block bad<T>(clk, A:T, p:Tag<T,{bit_count<A>()}>) -> T { A }",
-        "const n = u32:2; struct Tag<T,N:u32> { x:u8 } block bad<T>(clk, n:u32, p:Tag<T,n>) -> T { zero!() }",
         "struct Bad<T, T:u32> { data:T }",
         "struct Tag<T,N:u32> { x:u8 } type Bad = Tag<u8>;",
         "struct Tag<T,N:u32> { x:u8 } fn bad(x:u8)->u8 { let v = Tag { x }; v.x }",
@@ -524,6 +547,16 @@ fn mixed_struct_specializations_check_both_argument_kinds() {
             "{source}"
         );
     }
+    let runtime = "const n = u32:2; struct Tag<T,N:u32> { x:u8 } block bad<T>(clk, n:u32, p:Tag<T,n>) -> T { zero!() }";
+    check_module(&parse_module(runtime)?)?;
+    let called =
+        format!("{runtime} block top(clk, p:Tag<u8,2>)->u8 {{ let q = bad(u32:2, p); q }}");
+    let error = check_module(&parse_module(&called)?).unwrap_err();
+    assert!(
+        error.contains("requires a compile-time constant"),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -627,6 +660,30 @@ const RESULT = compare(u8:9, u16:77, false);
         IrValue::parse_typed(
             "(bits[8]:2, bits[16]:1, bits[8]:4, bits[16]:77, bits[8]:6, bits[16]:77)"
         )?
+    );
+    Ok(())
+}
+
+#[test]
+fn applied_struct_fields_constrain_shared_literal_bindings() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Pair<T, N: u32> { a: uN[N], b: T }
+fn tag<N: u32>(p: Pair<u8, N>, witness: sN[N]) -> u8 { p.b }
+fn observe() -> (u32, u32, u8, u8) {
+    let a = 1;
+    let early = (!a) as u32;
+    let p = Pair<u8, 8> { a, b: u8:7 };
+    let b = 2;
+    let other = (!b) as u32;
+    let q = tag(Pair { a: b, b: u8:9 }, s12:0);
+    (early, other, p.b, q)
+}
+const OBSERVED = observe();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::parse_typed("(bits[32]:254, bits[32]:4093, bits[8]:7, bits[8]:9)")?
     );
     Ok(())
 }

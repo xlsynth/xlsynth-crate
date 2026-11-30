@@ -56,11 +56,23 @@ fn strict_modules_require_earlier_block_dependencies() -> Result<(), String> {
     let record = "struct Packet { data: u8 }";
     for (dependency, user, owner, name) in [
         (helper, call, "top", "step"),
+        (
+            helper,
+            "block top(clk, x: u8) -> u8 { const match true { true => x, false => step(x) } }",
+            "top",
+            "step",
+        ),
         (external, call, "top", "step"),
         (stage, child, "top", "step"),
         (external_stage, child, "top", "step"),
         (helper, map, "top", "step"),
         (stage, unused, "generic", "step"),
+        (
+            record,
+            "block measure<T>(clk) -> u32 { bit_count<T>() }\nblock top(clk) -> u32 { let n = measure<Packet>(); n }",
+            "top",
+            "Packet",
+        ),
         (
             "extern fn chip::step(x: u8) -> u8;",
             "block top(clk, chip: u8) -> u8 { chip::step(chip) }",
@@ -70,6 +82,24 @@ fn strict_modules_require_earlier_block_dependencies() -> Result<(), String> {
         (
             helper,
             "block top(clk, x: u8) -> u8 { unroll_for! (_, acc) in u32:0..u32:0 { step(acc) }(x) }",
+            "top",
+            "step",
+        ),
+        (
+            "fn pairs(x: u8) -> (u8, u8)[1] { [(x, x)] }",
+            "block top(clk, x: u8) -> u8 { unroll_for! ((pairs, _), acc) in pairs(x) { pairs + acc }(x) }",
+            "top",
+            "pairs",
+        ),
+        (
+            "fn pairs(x: u8) -> (u8, u8)[1] { [(x, x)] }",
+            "block top(clk, x: u8) -> u8[1] { unroll_map! (pairs, _) in pairs(x) { pairs } }",
+            "top",
+            "pairs",
+        ),
+        (
+            stage,
+            "block top(clk, x: u8) -> u8[1] { unroll_map! lane in [x] { let q = step(lane); q } }",
             "top",
             "step",
         ),
@@ -140,6 +170,18 @@ fn strict_functions_require_earlier_helpers_and_types() -> Result<(), String> {
             "BIAS",
         ),
         (
+            "const FLAG = true;",
+            "fn pick(p: (bool, u8)) -> u8 { match p { (FLAG, byte) => byte, _ => u8:0 } }",
+            "pick",
+            "FLAG",
+        ),
+        (
+            "const FLAG = true;",
+            "fn pick() -> u8 { const match (true, u8:2) { (FLAG, byte) => byte, _ => u8:0 } }",
+            "pick",
+            "FLAG",
+        ),
+        (
             "enum Tag: u1 { A = 0 }",
             "fn tag() -> Tag { Tag::A }",
             "tag",
@@ -170,7 +212,10 @@ fn strict_module_preserves_local_bindings_and_deferred_wires() -> Result<(), Str
 fn f(port: u8, xs: u8[2]) -> u8 {
     let (left, right) = (port, xs[0]);
     let row = map(xs, |lane| lane + left);
-    right + row[0]
+    let sums = unroll_for! ((left, .., right), (lane, wire)) in [(port, (), row[0])] {
+        (lane + left, wire + right)
+    }((right, u8:0));
+    sums.0 + sums.1
 }
 block delay<T>(clk, data: T) -> T {
     reg q: T;
