@@ -88,6 +88,7 @@ impl SourceCatalog {
                 .or_insert_with(|| {
                     let (end_line, end_column) = file.locate(span.end);
                     SourceRange {
+                        file_number: file.id,
                         file: path.to_string_lossy().into_owned(),
                         line: line + 1,
                         column: column + 1,

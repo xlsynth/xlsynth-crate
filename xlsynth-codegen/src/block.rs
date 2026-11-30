@@ -97,6 +97,12 @@ impl Value {
     }
 }
 
+/// Extra emitter bookkeeping used only when a source map was requested.
+pub(crate) struct SourceEmission {
+    pub(crate) materialized: Vec<bool>,
+    pub(crate) auxiliary: Vec<(NodeRef, LogicRef)>,
+}
+
 /// Builds one module while preserving the source block's interfaces and state.
 pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) package: &'a Package,
@@ -106,6 +112,7 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) file: &'file mut VastFile,
     pub(crate) module: VastModule,
     pub(crate) values: Vec<Option<Value>>,
+    pub(crate) sources: Option<SourceEmission>,
     pub(crate) ports: BTreeMap<String, LogicRef>,
     pub(crate) inout_nets: BTreeMap<&'a str, Value>,
     pub(crate) register_refs: BTreeMap<String, LogicRef>,
@@ -195,9 +202,17 @@ pub(crate) fn emit_package(
         validate_external_identifier(module_name, "module")?;
         let module = file.add_module(module_name);
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
+        if source_map.is_some() {
+            emitter.sources = Some(SourceEmission {
+                materialized: vec![false; block.nodes.len()],
+                auxiliary: Vec::new(),
+            });
+        }
         emitter.emit(stages.as_deref())?;
-        if let Some((index, signals)) = &mut source_map {
-            emitter.record_sources(module_name, index, signals);
+        if let Some((index, signals)) = &mut source_map
+            && let Some(sources) = &emitter.sources
+        {
+            emitter.record_sources(module_name, index, signals, sources);
         }
         if block.name == top
             && let Some(names) = top_register_names.take()
@@ -497,6 +512,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             file,
             module,
             values: vec![None; block.nodes.len()],
+            sources: None,
             ports: BTreeMap::new(),
             inout_nets: BTreeMap::new(),
             register_refs: BTreeMap::new(),
@@ -533,7 +549,48 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         module: &str,
         index: &SourceIndex<'_>,
         signals: &mut Vec<SignalSource>,
+        sources: &SourceEmission,
     ) {
+        // A cached inline value may never appear in RTL. Follow operands from
+        // actual declarations and enabled side effects to find emitted values.
+        let mut emitted = sources.materialized.clone();
+        let mut pending = Vec::new();
+        for (i, node) in self.block.nodes.iter().enumerate() {
+            let root = emitted[i]
+                || match &node.payload {
+                    NodePayload::InputPort { .. }
+                    | NodePayload::OutputPort { .. }
+                    | NodePayload::RegisterRead { .. }
+                    | NodePayload::RegisterWrite { .. }
+                    | NodePayload::InstantiationInput { .. }
+                    | NodePayload::InstantiationOutput { .. }
+                    | NodePayload::ExtInoutPort { .. }
+                    | NodePayload::ExtInoutRead { .. }
+                    | NodePayload::ExtInoutDrive { .. }
+                    | NodePayload::ExtInstantiationInout { .. }
+                    | NodePayload::Cover { .. }
+                    | NodePayload::Trace { .. } => true,
+                    NodePayload::Assert { .. } => self.options.emit_asserts,
+                    _ => false,
+                };
+            if root {
+                pending.push(NodeRef { index: i });
+            }
+        }
+        emitted.fill(false);
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut emitted[node.index], true) {
+                continue;
+            }
+            pending.extend(operands(&self.block.get_node(node).payload));
+        }
+        let record = |node: &xlsynth_pir::ir::Node, expression| SignalSource {
+            module: module.to_owned(),
+            node_id: node.text_id,
+            expression,
+            positions: node.pos.clone().unwrap_or_default(),
+            source_ids: index.resolve(&self.package.file_table, node),
+        };
         for (i, node) in self.block.nodes.iter().enumerate() {
             let expression = match &node.payload {
                 NodePayload::Nil => continue,
@@ -544,17 +601,16 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     .register_refs
                     .get(register)
                     .map(|r| self.file.logic_ref_name(*r)),
-                _ => self.values[i]
+                _ if emitted[i] => self.values[i]
                     .as_ref()
                     .map(|v| self.file.emit_expression(&v.expr)),
+                _ => None,
             };
-            signals.push(SignalSource {
-                module: module.to_owned(),
-                node_id: node.text_id,
-                expression,
-                positions: node.pos.clone().unwrap_or_default(),
-                source_ids: index.resolve(&self.package.file_table, node),
-            });
+            signals.push(record(node, expression));
+        }
+        for &(node_ref, signal) in &sources.auxiliary {
+            let node = self.block.get_node(node_ref);
+            signals.push(record(node, Some(self.file.logic_ref_name(signal))));
         }
     }
 
@@ -1321,7 +1377,11 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         let name = self.node_name(node_ref);
         let unique = self.unique_name(&name);
         let ty = self.value_type(self.block.get_node_ty(node_ref))?;
-        Ok(self.file.add_logic(self.module, &unique, &ty)?)
+        let signal = self.file.add_logic(self.module, &unique, &ty)?;
+        if let Some(sources) = &mut self.sources {
+            sources.materialized[node_ref.index] = true;
+        }
+        Ok(signal)
     }
 
     /// Builds the requested node name in the current source-layout scope.

@@ -748,6 +748,9 @@ impl BlockEmitter<'_, '_> {
                 let name = self.unique_name(&format!("{name}__dim{dimension}"));
                 let data_type = self.value_type(ty)?;
                 let signal = self.file.add_logic(self.module, &name, &data_type)?;
+                if let Some(sources) = &mut self.sources {
+                    sources.auxiliary.push((node_ref, signal));
+                }
                 let assignment = self
                     .file
                     .make_continuous_assignment(&signal.to_expr(), &value.expr);

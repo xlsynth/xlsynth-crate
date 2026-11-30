@@ -1309,7 +1309,9 @@ block latch(clk, en: bool, a: bool, b: bool) -> bool {
 }
 pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
     let q = latch(en, x, y);
-    q
+    let w: bool;
+    w = q;
+    w
 }
 "#;
     fs::write(root.join("logic.bx"), helper)?;
@@ -1453,6 +1455,32 @@ fn unused(x: bits[1] id=1) -> bits[1] {
                 vec!["en", "a", "logic::combine(a, b)"]
             ]
         );
+
+        let enable = signals
+            .iter()
+            .find(|s| {
+                s.module == "latch"
+                    && s.expression.is_some()
+                    && ranges(s)
+                        .iter()
+                        .map(|r| r.expression.as_str())
+                        .eq(["en", "a"])
+            })
+            .unwrap();
+        assert_eq!(
+            ranges(enable)
+                .iter()
+                .map(|r| r.expression.as_str())
+                .collect::<Vec<_>>(),
+            ["en", "a"]
+        );
+        let driven = signals
+            .iter()
+            .find(|s| {
+                s.module == "controller" && ranges(s).iter().any(|r| r.expression == "let w: bool")
+            })
+            .unwrap();
+        assert!(ranges(driven).iter().any(|r| r.expression == "q"));
 
         let wire = signals
             .iter()

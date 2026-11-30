@@ -2540,3 +2540,41 @@ top block pads(p: bits[{width}]) {{
         "{err}"
     );
 }
+
+#[test]
+fn source_map_includes_array_views_but_not_unused_inline_values() {
+    let ir = r#"package sources
+file_number 7 "design.bx"
+top block main(data: bits[8][3][2], row: bits[1], column: bits[2], result: bits[8]) {
+  data: bits[8][3][2] = input_port(name=data, id=1)
+  row: bits[1] = input_port(name=row, id=2)
+  column: bits[2] = input_port(name=column, id=3)
+  not.4: bits[1] = not(row, id=4, pos=[(7,0,0)])
+  selected: bits[8] = array_index(data, indices=[row, column], id=5, pos=[(7,0,0)])
+  result: () = output_port(selected, name=result, id=6)
+}
+"#;
+    let package = Parser::new(ir).parse_package().unwrap();
+    let (rtl, map) = xlsynth_codegen::emit_system_verilog_with_sources(
+        &package,
+        &BlockCodegenOptions::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert!(rtl.system_verilog.contains("selected__dim0"));
+    let dimension = map
+        .signals
+        .iter()
+        .find(|s| s.expression.as_deref() == Some("selected__dim0"))
+        .unwrap();
+    assert_eq!(dimension.node_id, 5);
+    assert_eq!(dimension.positions[0].fileno, 7);
+    assert!(
+        map.signals
+            .iter()
+            .find(|s| s.node_id == 4)
+            .unwrap()
+            .expression
+            .is_none()
+    );
+}

@@ -11,8 +11,8 @@ use super::{Join, Stage, TimedValue};
 use crate::ast::{BinaryOp, Type};
 use crate::check::{MAX_TYPE_SIZE, compatible};
 use crate::typed::{
-    AvailableFunctions, CheckedBlock, CheckedEnum, CheckedStmt, ConstantBinding, ConstantCallees,
-    ConstantFunctions, ConstantUse, TypedExpr, TypedExprKind as K, bits,
+    AvailableFunctions, CheckedBlock, CheckedEnum, CheckedStmtKind, ConstantBinding,
+    ConstantCallees, ConstantFunctions, ConstantUse, TypedExpr, TypedExprKind as K, bits,
 };
 
 const MAX_CASES: usize = 64;
@@ -150,8 +150,8 @@ pub(super) fn enumerate<'a>(
         block
             .statements
             .iter()
-            .filter_map(|stmt| match stmt {
-                CheckedStmt::Reg {
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Reg {
                     name,
                     reset: Some(_),
                     ..

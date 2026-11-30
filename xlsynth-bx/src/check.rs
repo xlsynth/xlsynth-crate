@@ -13,10 +13,10 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ImportOptions;
 use crate::ast::{
-    BinaryOp, Block, BlockStages, BodyOrigins, BodySpans, CallbackParam, Expr, ExternBlock,
-    ExternFn, ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm,
-    MatchPattern, Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt,
-    StructArgument, StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
+    ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
+    Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
+    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
 use crate::infer_literal::{
@@ -62,8 +62,8 @@ use crate::typed::{
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap, TypedMatchArm,
-    TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap,
+    TypedMatchArm, TypedMatchPattern,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -2861,8 +2861,8 @@ fn check_sources_impl(
         let children = block
             .statements
             .iter()
-            .filter_map(|stmt| match stmt {
-                CheckedStmt::Inst { block, .. } => Some(block.as_str()),
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst { block, .. } => Some(block.as_str()),
                 _ => None,
             })
             .collect();
@@ -3012,8 +3012,8 @@ fn check_block_names_and_infer_resets(
         }
         if block.reset.is_none() {
             for stmt in &block.statements {
-                match stmt {
-                    CheckedStmt::Reg {
+                match &stmt.kind {
+                    CheckedStmtKind::Reg {
                         name,
                         reset: Some(_),
                         ..
@@ -3025,7 +3025,7 @@ fn check_block_names_and_infer_resets(
                             )));
                         }
                     }
-                    CheckedStmt::Inst {
+                    CheckedStmtKind::Inst {
                         name,
                         block: target,
                     } => {
@@ -3064,8 +3064,8 @@ fn collect_assertion_labels<'a>(
     labels: &mut BTreeMap<&'a str, SourcePosition>,
 ) -> Result<(), String> {
     for stmt in statements {
-        match stmt {
-            CheckedStmt::Assert {
+        match &stmt.kind {
+            CheckedStmtKind::Assert {
                 label: Some(label),
                 position,
                 ..
@@ -3074,7 +3074,7 @@ fn collect_assertion_labels<'a>(
                 let duplicate = labels.insert(label, *position).is_some();
                 crate::parser::validate_block_assertion_label(label, duplicate)?;
             }
-            CheckedStmt::If { body, .. } => collect_assertion_labels(body, labels)?,
+            CheckedStmtKind::If { body, .. } => collect_assertion_labels(body, labels)?,
             _ => { /* Other statements introduce no assertion label. */ }
         }
     }
@@ -3099,9 +3099,9 @@ fn fixed_hardware_names(
                 .map(|p| p.name.as_str()),
         )
         .map(|name| (name, "port"))
-        .chain(block.statements.iter().filter_map(|s| match s {
-            CheckedStmt::Reg { name, .. } => Some((name.as_str(), "register")),
-            CheckedStmt::Inst { name, .. } => Some((name.as_str(), "block instance")),
+        .chain(block.statements.iter().filter_map(|s| match &s.kind {
+            CheckedStmtKind::Reg { name, .. } => Some((name.as_str(), "register")),
+            CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
 }
@@ -3272,8 +3272,8 @@ struct BodyChecker<'a, 'm> {
     writes: BTreeSet<String>,
     /// Deferred bindings in lexical scope and whether each has a driver.
     wires: BTreeMap<String, bool>,
-    /// Source ranges parallel to the checked statements accumulated so far.
-    origins: Vec<StatementOrigin>,
+    /// Source expression attributed to every statement emitted by elaboration.
+    origin: Option<SourceSpan>,
     function_origins: Option<&'m BodySpans>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
@@ -3504,7 +3504,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         loop {
             let definition = pending.last().copied();
             let (expr, name) = if let Some(index) = definition {
-                let CheckedStmt::Let { name, value } = &ctx.statements[index] else {
+                let CheckedStmtKind::Let { name, value } = &ctx.statements[index].kind else {
                     unreachable!("deferred constant refers to a checked let")
                 };
                 if ctx
@@ -3708,7 +3708,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             regs: BTreeMap::new(),
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
-            origins: Vec::new(),
+            origin: None,
             statement_span: None,
             function_body_spans: None,
             function_origins: None,
@@ -3819,24 +3819,25 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map(|(_, s)| s)
             .filter(|s| !s.statements.is_empty());
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
+        self.origin = function.source.as_ref().map(|(_, s)| s.output);
         let output = self
             .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
-        let origins = function
-            .source
-            .as_ref()
-            .map(|(_, spans)| self.finish_origins(vec![], spans.output));
         let bindings = self
             .statements
             .drain(..)
-            .map(|stmt| match stmt {
-                CheckedStmt::Let { name, value } => CheckedBinding { name, value },
+            .map(|stmt| match stmt.kind {
+                CheckedStmtKind::Let { name, value } => CheckedBinding {
+                    origin: stmt.origin,
+                    name,
+                    value,
+                },
                 _ => unreachable!("pure expressions can only elaborate let bindings"),
             })
             .collect();
         Ok(CheckedFunction {
             source: function.source.as_ref().map(|(f, _)| f.clone()),
-            origins,
+            output_origin: function.source.as_ref().map(|(_, s)| s.output),
             name: self
                 .function_spec
                 .map_or(&function.name, |s| &s.name)
@@ -3957,6 +3958,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .and_then(|all| all.get(&block.name))
             .map(|s| s.output)
             .or_else(|| block.source.as_ref().map(|source| source.output));
+        c.origin = origins.map(|o| o.output);
         let main = c
             .scoped_result(&body.output, Some(result), true)
             .map_err(|e| c.body_failure(&block.name, format!("result: {e}")))?;
@@ -3977,7 +3979,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         };
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
-            origins: origins.map(|o| c.finish_origins(o.params.clone(), o.output)),
+            param_origins: origins.map_or_else(Vec::new, |o| o.params.clone()),
+            output_origin: origins.map(|o| o.output),
             name: specialization.map_or(&block.name, |s| &s.name).clone(),
             source_name: block.name.clone(),
             source: block.source.as_ref().map(|source| source.file.clone()),
@@ -4138,7 +4141,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ));
         }
         let instance = self.call_instance_name(binding);
-        self.statements.push(CheckedStmt::Inst {
+        self.push_statement(CheckedStmtKind::Inst {
             name: instance.clone(),
             block: symbol.to_owned(),
         });
@@ -4156,7 +4159,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     })?
                 }
             };
-            self.statements.push(CheckedStmt::Connect {
+            self.push_statement(CheckedStmtKind::Connect {
                 instance: instance.clone(),
                 port: param.name.clone(),
                 value,
@@ -4242,23 +4245,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map_or(Ok(()), |bindings| bindings.reject_value(name))
     }
 
-    /// A single initializer can generate several checked statements, e.g.
-    /// a child call declares an instance and connects each input.
-    fn record_origin(&mut self, span: Option<SourceSpan>) {
-        if let Some(span) = span {
-            self.origins
-                .resize_with(self.statements.len(), || StatementOrigin::leaf(span));
-        }
-    }
-
-    fn finish_origins(&mut self, params: Vec<SourceSpan>, output: SourceSpan) -> BodyOrigins {
-        // The result expression can itself introduce bindings or instances.
-        self.record_origin(Some(output));
-        BodyOrigins {
-            params,
-            statements: std::mem::take(&mut self.origins),
-            output,
-        }
+    /// A child call may emit an instance, connections and a binding. Each
+    /// carries the current initializer's source span when it is emitted.
+    fn push_statement(&mut self, kind: CheckedStmtKind) {
+        self.statements.push(CheckedStmt {
+            origin: self.origin,
+            kind,
+        });
     }
 
     /// Check statements in lexical order, preserving a single expression per
@@ -4272,12 +4265,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();
-        let mut previous = None;
+        let enclosing_origin = self.origin;
         for (index, stmt) in statements.iter().enumerate() {
-            self.record_origin(previous);
             let origin = origins.get(index);
             let span = origin.map(|o| o.location);
-            previous = span;
+            self.origin = span;
             if !conditional {
                 self.statement_span = self
                     .decls
@@ -4306,7 +4298,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         )
                     })?;
                     self.has_block_only_behavior.set(true);
-                    CheckedStmt::Assert {
+                    CheckedStmtKind::Assert {
                         predicate,
                         position: *position,
                         label: label.clone(),
@@ -4361,7 +4353,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .outputs
                         .contains(name)
                         .then(|| self.suffixed_hardware_name(name, "__"));
-                    CheckedStmt::Reg {
+                    CheckedStmtKind::Reg {
                         name: name.clone(),
                         ir_name,
                         ty: ty.clone(),
@@ -4379,7 +4371,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     declare(&mut self.names, name)?;
                     self.values.insert(name.clone(), ty.clone());
                     self.wires.insert(name.clone(), false);
-                    CheckedStmt::Wire {
+                    CheckedStmtKind::Wire {
                         name: name.clone(),
                         ty,
                     }
@@ -4399,7 +4391,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     let value = self
                         .expr(value, Some(&ty))
                         .map_err(|e| format!("driver of wire '{name}': {e}"))?;
-                    CheckedStmt::DriveWire {
+                    CheckedStmtKind::DriveWire {
                         name: name.clone(),
                         value,
                         span: self.statement_span,
@@ -4470,7 +4462,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if !self.writes.insert(name.clone()) {
                         return Err(format!("multiple updates to register '{name}'"));
                     }
-                    CheckedStmt::Write {
+                    CheckedStmtKind::Write {
                         name: name.clone(),
                         value,
                     }
@@ -4480,21 +4472,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .expr(condition, Some(&Type::Bool))
                         .map_err(|e| format!("write guard: {e}"))?;
                     let start = self.statements.len();
-                    self.record_origin(span);
                     self.body(block, body, true, origin.map_or(&[], |o| o.body.as_slice()))?;
-                    if let Some(location) = span {
-                        let body = self.origins.split_off(start);
-                        self.origins.push(StatementOrigin { location, body });
-                    }
-                    CheckedStmt::If {
+                    CheckedStmtKind::If {
                         condition,
                         body: self.statements.split_off(start),
                     }
                 }
             };
-            self.statements.push(checked);
+            self.push_statement(checked);
         }
-        self.record_origin(previous);
+        self.origin = enclosing_origin;
         self.leave_scope(lexical_bindings);
         for name in locals {
             self.names.remove(name);
@@ -4523,7 +4510,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
-    ) -> Result<CheckedStmt, String> {
+    ) -> Result<CheckedStmtKind, String> {
         let scope::BindingInitializer { value, widths } = self
             .block_initializer(Some(name), annotation, initializer, structural)
             .map_err(|e| format!("let '{name}': {e}"))?;
@@ -4541,7 +4528,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             widths.bind_in_scope(self.width_scope());
             self.inferred_bindings.insert(name.to_owned(), widths);
         }
-        Ok(CheckedStmt::Let {
+        Ok(CheckedStmtKind::Let {
             name: name.to_owned(),
             value,
         })
@@ -5201,7 +5188,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Discard lets emitted while checking a compile-time or deferred value.
     fn discard_temporary_statements(&mut self, first: usize) {
         for stmt in self.statements.drain(first..) {
-            if let CheckedStmt::Let { name, .. } = stmt {
+            if let CheckedStmtKind::Let { name, .. } = stmt.kind {
                 self.constants.remove(&name);
                 self.constexpr_names.remove(&name);
             }
@@ -6952,9 +6939,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 mod tests {
     use super::{
         Bindings, BlockParametricArguments, BlockSpecializations, BlockTemplate, BodyChecker,
-        BodyKind, BoundParametricValue, CheckedModule, CheckedStmt, ConstantBinding, Declarations,
-        ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, StructTable,
-        TypeResolver, check_module,
+        BodyKind, BoundParametricValue, CheckedModule, CheckedStmtKind, ConstantBinding,
+        Declarations, ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE,
+        StructTable, TypeResolver, check_module,
     };
     use crate::ast::{BindingPattern, Expr, ScopeStatement, Type};
     use crate::parser::parse_module;
@@ -7116,11 +7103,9 @@ block top(clk, x: bool) -> bool {
         let checked = check_bx(source)?;
         let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
         assert_eq!(top.reset.as_deref(), Some("rst_1"));
-        assert!(
-            top.statements
-                .iter()
-                .any(|stmt| matches!(stmt, CheckedStmt::Inst { name, .. } if name == "out_inst_1"))
-        );
+        assert!(top.statements.iter().any(
+            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
+        ));
         Ok(())
     }
 
@@ -8068,7 +8053,7 @@ block seeded(clk) -> Payload {
     q
 }"#;
         let module = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &module.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &module.blocks()[0].statements[1].kind else {
             panic!("expected a register after seed");
         };
         assert_eq!(
@@ -8103,7 +8088,7 @@ block wrap(clk) -> u8 {
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
         assert_eq!(checked.extern_blocks()[0].name, "leaf");
-        let CheckedStmt::Inst { name, block } = &checked.blocks()[0].statements[0] else {
+        let CheckedStmtKind::Inst { name, block } = &checked.blocks()[0].statements[0].kind else {
             panic!("the call must declare an instance");
         };
         assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));
@@ -8317,7 +8302,7 @@ block constants(clk) -> (s8, u8) {
     q
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &checked.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &checked.blocks()[0].statements[1].kind else {
             panic!("expected a register after samples");
         };
         assert_eq!(

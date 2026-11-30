@@ -322,7 +322,7 @@ impl BodyChecker<'_, '_> {
         if let Some(v) = constant {
             self.constants.insert(name.clone(), v);
         }
-        self.statements.push(CheckedStmt::Let {
+        self.push_statement(CheckedStmtKind::Let {
             name: name.clone(),
             value,
         });

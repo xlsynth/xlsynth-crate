@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 
 use super::unroll::Shadowed;
 use super::{
-    BodyChecker, CheckedBinding, CheckedBlock, CheckedFunction, CheckedStmt, K, TypedExpr,
-    TypedIterable,
+    BodyChecker, CheckedBinding, CheckedBlock, CheckedFunction, CheckedStmt, CheckedStmtKind, K,
+    TypedExpr, TypedIterable,
 };
 use crate::ast::{
     BindingPattern, Param, QuickCheckSignature, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
@@ -61,7 +61,7 @@ impl TestPorts {
         let bindings: Vec<_> = bindings
             .iter()
             .filter_map(|binding| {
-                let CheckedStmt::Let { name, value } = binding else {
+                let CheckedStmtKind::Let { name, value } = &binding.kind else {
                     unreachable!("pure test expressions cannot elaborate hardware");
                 };
                 if is_constexpr_only_name(name)
@@ -147,13 +147,17 @@ impl<'m> BodyChecker<'_, 'm> {
             TestKind::Function => {
                 let bindings = statements
                     .into_iter()
-                    .map(|stmt| match stmt {
-                        CheckedStmt::Let { name, value } => CheckedBinding { name, value },
+                    .map(|stmt| match stmt.kind {
+                        CheckedStmtKind::Let { name, value } => CheckedBinding {
+                            origin: stmt.origin,
+                            name,
+                            value,
+                        },
                         _ => unreachable!("pure test expressions cannot elaborate hardware"),
                     })
                     .collect();
                 functions.push(CheckedFunction {
-                    origins: None,
+                    output_origin: None,
                     source: None,
                     name: harness.clone(),
                     public: false,
@@ -164,7 +168,8 @@ impl<'m> BodyChecker<'_, 'm> {
                 });
             }
             TestKind::Block => blocks.push(CheckedBlock {
-                origins: None,
+                param_origins: Vec::new(),
+                output_origin: None,
                 name: harness.clone(),
                 source_name: test.name.clone(),
                 source: None,

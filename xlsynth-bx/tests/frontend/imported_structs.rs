@@ -4,7 +4,7 @@ use super::support::search_paths;
 use std::{error::Error, fs, io, path::Path};
 
 use tempfile::{TempDir, tempdir};
-use xlsynth_bx::check::CheckedStmt;
+use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, check_module_with_options, empty_package, lower_module,
     parse_module,
@@ -1364,8 +1364,8 @@ pub block sample(clk, x: u8) -> u8 {
         .blocks()
         .iter()
         .flat_map(|b| &b.statements)
-        .find_map(|stmt| match stmt {
-            CheckedStmt::Reg { name, reset, .. } if name == "q" => reset.as_ref(),
+        .find_map(|stmt| match &stmt.kind {
+            CheckedStmtKind::Reg { name, reset, .. } if name == "q" => reset.as_ref(),
             _ => None,
         });
     assert_eq!(reset, Some(&IrValue::parse_typed("(bits[8]:0)")?));

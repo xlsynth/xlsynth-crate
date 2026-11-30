@@ -10,8 +10,8 @@ use xlsynth_pir::{
 };
 
 use crate::ast::{
-    BinaryOp, BodyOrigins, ExternBlock, ExternFn, OutputCycles, Param, SourceFile, SourcePosition,
-    SourceSpan, StructDef, Type, UnaryOp,
+    BinaryOp, ExternBlock, ExternFn, OutputCycles, Param, SourceFile, SourcePosition, SourceSpan,
+    StructDef, Type, UnaryOp,
 };
 use crate::builtin::BuiltinOp;
 use crate::bx_import::library_item;
@@ -253,7 +253,7 @@ pub struct CheckedConstant {
 #[derive(Clone, Debug)]
 pub struct CheckedFunction {
     pub source: Option<SourceFile>,
-    pub origins: Option<BodyOrigins>,
+    pub output_origin: Option<SourceSpan>,
     pub name: String,
     pub public: bool,
     pub params: Vec<Param>,
@@ -265,6 +265,7 @@ pub struct CheckedFunction {
 /// A checked function binding in evaluation order, including unrolled lets.
 #[derive(Clone, Debug)]
 pub struct CheckedBinding {
+    pub origin: Option<SourceSpan>,
     pub name: String,
     pub value: TypedExpr,
 }
@@ -286,8 +287,9 @@ impl CheckedBinding {
 /// block.
 #[derive(Clone, Debug)]
 pub struct CheckedBlock {
-    /// Locations for the elaborated body when source mapping is enabled.
-    pub origins: Option<BodyOrigins>,
+    /// Original data-port locations, in signature order.
+    pub param_origins: Vec<SourceSpan>,
+    pub output_origin: Option<SourceSpan>,
     pub name: String,
     /// Declared BX name before specialization and IR symbol assignment.
     pub source_name: String,
@@ -311,9 +313,16 @@ pub struct CheckedBlock {
     pub output: TypedExpr,
 }
 
-/// A checked statement in a block, including guarded hardware effects.
+/// An elaborated statement and the BX expression that produced it.
 #[derive(Clone, Debug)]
-pub enum CheckedStmt {
+pub struct CheckedStmt {
+    pub origin: Option<SourceSpan>,
+    pub kind: CheckedStmtKind,
+}
+
+/// The operation performed by a checked block statement.
+#[derive(Clone, Debug)]
+pub enum CheckedStmtKind {
     /// A runtime assertion, enabled by the enclosing block statement guards.
     Assert {
         predicate: TypedExpr,
@@ -2027,7 +2036,7 @@ mod tests {
     use xlsynth_pir::{IrBits, IrValue};
 
     use super::{
-        CONSTEXPR_PREFIX, CheckedBinding, CheckedStmt, ConstantBinding, ConstantCallees,
+        CONSTEXPR_PREFIX, CheckedBinding, CheckedStmtKind, ConstantBinding, ConstantCallees,
         ConstantFailure, ConstantFunctions, ConstantUse, TEST_DISCARD_PREFIX, Type, TypedExpr,
         TypedExprKind, body_inputs,
     };
@@ -2048,6 +2057,7 @@ mod tests {
             [TEST_DISCARD_PREFIX, CONSTEXPR_PREFIX],
         ] {
             let bindings = order.map(|prefix| CheckedBinding {
+                origin: None,
                 name: format!("{prefix}0"),
                 value: reference.clone(),
             });
@@ -2146,7 +2156,7 @@ block folded(clk, x: u8) -> u8 {{
         ))?)?;
         let expected = IrValue::make_ubits(8, 5).unwrap();
         assert!(valid.blocks()[0].statements.iter().any(|stmt| matches!(
-            stmt, CheckedStmt::Reg { reset: Some(value), .. } if value == &expected
+            &stmt.kind, CheckedStmtKind::Reg { reset: Some(value), .. } if value == &expected
         )));
         Ok(())
     }
@@ -2324,8 +2334,8 @@ block wrapper(clk, x: u8, y: u16) -> (u32, u32) {{
         for block in module.blocks().iter().filter(|b| b.name != "wrapper") {
             let runtime = block.statements.iter().any(|stmt| {
                 matches!(
-                    stmt,
-                    CheckedStmt::Let {
+                    &stmt.kind,
+                    CheckedStmtKind::Let {
                         value: TypedExpr {
                             kind: TypedExprKind::For(_),
                             ..
@@ -2339,8 +2349,8 @@ block wrapper(clk, x: u8, y: u16) -> (u32, u32) {{
             } else {
                 specialized_runtime.push(runtime);
             }
-            assert!(block.statements.iter().any(|stmt| matches!(stmt,
-                CheckedStmt::Reg { reset: Some(value), .. } if *value == IrValue::u32(4)
+            assert!(block.statements.iter().any(|stmt| matches!(&stmt.kind,
+                CheckedStmtKind::Reg { reset: Some(value), .. } if *value == IrValue::u32(4)
             )));
         }
         // Four wide folds fit in one body allowance. The second distinct
@@ -2370,7 +2380,7 @@ block stage(clk, input: u8) -> (u8, u8) {
             .statements
             .iter()
             .filter_map(|stmt| {
-                if let CheckedStmt::Reg { reset, .. } = stmt {
+                if let CheckedStmtKind::Reg { reset, .. } = &stmt.kind {
                     reset.clone()
                 } else {
                     None
@@ -2399,9 +2409,14 @@ block stage(clk, x: u32) -> u32 {
 }
 "#;
         let checked = check_module(&parse_module(source)?)?;
-        assert!(checked.blocks()[0].statements.iter().any(|s| matches!(s,
-            CheckedStmt::Reg { reset: Some(value), .. } if *value == IrValue::u32(2)
-        )));
+        assert!(
+            checked.blocks()[0]
+                .statements
+                .iter()
+                .any(|s| matches!(&s.kind,
+                    CheckedStmtKind::Reg { reset: Some(value), .. } if *value == IrValue::u32(2)
+                ))
+        );
         for (live, expected) in [
             ("runtime", "must be a compile-time constant"),
             ("costly", "constant evaluation exceeds the work limit"),

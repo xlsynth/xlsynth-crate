@@ -49,8 +49,8 @@ use xlsynth_pir::IrValue;
 use super::{CheckFailure, StructTable};
 use crate::ast::{BinaryOp, OutputCycles, Param, Type};
 use crate::typed::{
-    AvailableFunctions, CheckedBlock, CheckedStmt, TypedExpr, TypedExprKind as K, TypedMatchArm,
-    is_constexpr_only_name,
+    AvailableFunctions, CheckedBlock, CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind as K,
+    TypedMatchArm, is_constexpr_only_name,
 };
 
 mod cases;
@@ -121,9 +121,9 @@ fn report_timing_error(
     invariant: bool,
     children: &BTreeMap<&str, &CheckedBlock>,
 ) -> Result<(), String> {
-    let deferred = block.statements.iter().any(|stmt| match stmt {
-        CheckedStmt::Wire { .. } => true,
-        CheckedStmt::Inst { block, .. } => children
+    let deferred = block.statements.iter().any(|stmt| match &stmt.kind {
+        CheckedStmtKind::Wire { .. } => true,
+        CheckedStmtKind::Inst { block, .. } => children
             .get(block.as_str())
             .is_some_and(|child| child.timing_error.is_some()),
         _ => false,
@@ -329,8 +329,8 @@ impl<'a> Instance<'a> {
         let connections: BTreeMap<_, _> = block
             .statements
             .iter()
-            .filter_map(|stmt| match stmt {
-                CheckedStmt::Connect {
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Connect {
                     instance,
                     port,
                     value,
@@ -341,7 +341,7 @@ impl<'a> Instance<'a> {
             .collect();
         let mut instances = BTreeMap::new();
         for stmt in &block.statements {
-            if let CheckedStmt::Inst { name, block } = stmt
+            if let CheckedStmtKind::Inst { name, block } = &stmt.kind
                 && let Some(child) = children.get(block.as_str())
                 && child.timing_error.is_none()
                 && matches!(
@@ -470,15 +470,16 @@ impl<'a> StageChecker<'a> {
             reads: RefCell::default(),
         };
         for stmt in statements {
-            let (owner, name, source) = match stmt {
-                CheckedStmt::Let { name, .. } if is_constexpr_only_name(name) => continue,
-                CheckedStmt::Let { name, value } | CheckedStmt::DriveWire { name, value, .. } => {
+            let (owner, name, source) = match &stmt.kind {
+                CheckedStmtKind::Let { name, .. } if is_constexpr_only_name(name) => continue,
+                CheckedStmtKind::Let { name, value }
+                | CheckedStmtKind::DriveWire { name, value, .. } => {
                     (scope, name, ValueSource::Let(assignment(value)))
                 }
-                CheckedStmt::Write { name, value } => {
+                CheckedStmtKind::Write { name, value } => {
                     (BLOCK_SCOPE, name, ValueSource::Register(assignment(value)))
                 }
-                CheckedStmt::If { condition, body } => {
+                CheckedStmtKind::If { condition, body } => {
                     let child = self.scopes.len();
                     self.scopes.push(Scope {
                         enclosing_if: Some(EnclosingIf { scope, condition }),

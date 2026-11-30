@@ -823,14 +823,16 @@ BX `sources` and `signals`. Each signal records its emitted module, IR
 `node_id`, SV `expression`, standard XLS `positions` (zero-based), and
 zero-based `source_ids` into `sources`. An expression can be a wire name,
 inline logic, or the destination of a write. A null expression means the
-emitter has no SV value for that node. An empty list of IDs means none of its
+node has no emitted SV expression. Extra signals created for one IR operation,
+such as intermediate array-index wires, have separate rows with the same node ID. An empty list of IDs means none of its
 positions resolved. Child modules have one set of entries shared by their
 instances.
 
-Each source records the file, original text (`expression`), one-based lines
-and UTF-8 byte columns, and zero-based byte offsets. Ends are exclusive.
+Each source records the XLS file number, file, original text (`expression`),
+one-based lines and UTF-8 byte columns, and zero-based byte offsets. Ends are
+exclusive.
 An operator inside a larger initializer maps to the enclosing initializer.
-The lookup joins by file and start position, so use the catalog from the same
+The lookup joins by XLS file number, path and start position, so use the catalog from the same
 compilation. Transformations that discard positions lose that mapping.
 The SV side identifies expressions by module and IR node ID.
 

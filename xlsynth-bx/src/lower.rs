@@ -20,13 +20,11 @@ use xlsynth_pir::{
     RegisterWriteOptions, ResetBehavior,
 };
 
-use crate::ast::{
-    BinaryOp, BodyOrigins, Param, SourceFile, SourceSpan, StatementOrigin, Type, UnaryOp,
-};
+use crate::ast::{BinaryOp, Param, SourceFile, SourceSpan, Type, UnaryOp};
 use crate::bx_import::library_item;
 use crate::check::{
-    CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, TypedExpr, TypedExprKind,
-    TypedMatchArm, literal_copy_work, output_ports,
+    CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, CheckedStmtKind, TypedExpr,
+    TypedExprKind, TypedMatchArm, literal_copy_work, output_ports,
 };
 use crate::cycle_diagnostic::{CycleSources, WireDriver};
 use crate::import_link::link_imported_functions;
@@ -854,11 +852,7 @@ fn lower_function(
             .param(&param_symbol, body.layouts.lower(&param.ty)?)?;
         body.values.insert(param.name.clone(), value);
     }
-    let result = body.bound_expr(
-        &function.bindings,
-        &function.output,
-        function.origins.as_ref(),
-    )?;
+    let result = body.bound_expr(&function.bindings, &function.output, function.output_origin)?;
     body.destination.batch.append(body.builder, result)
 }
 
@@ -890,28 +884,26 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         } else {
             None
         };
-        let origins = block.origins.as_ref();
         for (i, param) in block.params.iter().enumerate() {
-            self.set_source(origins.and_then(|o| o.params.get(i)).copied())?;
+            self.set_source(block.param_origins.get(i).copied())?;
             let value = self
                 .builder
                 .input_port(&param.name, self.layouts.lower(&param.ty)?)?;
             self.values.insert(param.name.clone(), value);
         }
-        let statements = origins.map_or(&[][..], |o| &o.statements);
-        for (i, statement) in block.statements.iter().enumerate() {
-            if let CheckedStmt::Inst {
+        for statement in &block.statements {
+            if let CheckedStmtKind::Inst {
                 name,
                 block: target,
-            } = statement
+            } = &statement.kind
             {
-                self.set_source(statements.get(i).map(|o| o.location))?;
+                self.set_source(statement.origin)?;
                 let instance = self.add_instance(name, symbols.get(target), reset)?;
                 resources.instances.insert(name.clone(), instance);
             }
         }
-        self.wire_statements(&block.statements, &mut resources, reset, None, statements)?;
-        self.set_source(origins.map(|o| o.output))?;
+        self.wire_statements(&block.statements, &mut resources, reset, None)?;
+        self.set_source(block.output_origin)?;
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
             // Drive fields separately to preserve their feedback dependencies.
@@ -950,13 +942,11 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         resources: &mut BlockResources,
         reset: Option<BValue>,
         guard: Option<BValue>,
-        origins: &[StatementOrigin],
     ) -> Result<(), BuilderError> {
-        for (i, statement) in statements.iter().enumerate() {
-            let origin = origins.get(i);
-            let pos = self.set_source(origin.map(|o| o.location))?;
-            match statement {
-                CheckedStmt::Assert {
+        for statement in statements {
+            let pos = self.set_source(statement.origin)?;
+            match &statement.kind {
+                CheckedStmtKind::Assert {
                     predicate,
                     position,
                     label,
@@ -980,7 +970,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         label.as_deref().unwrap_or_default(),
                     )?);
                 }
-                CheckedStmt::Reg {
+                CheckedStmtKind::Reg {
                     name,
                     ir_name,
                     ty,
@@ -1030,21 +1020,24 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         },
                     );
                 }
-                CheckedStmt::Let { name, value } => {
+                CheckedStmtKind::Let { name, value } => {
                     if is_constexpr_only_name(name) {
                         continue;
                     }
                     let value = self.expr(value)?;
                     self.values.insert(name.clone(), value);
                 }
-                CheckedStmt::Wire { name, ty, .. } => {
+                CheckedStmtKind::Wire { name, ty, .. } => {
                     let wire = self.builder.declare_wire(self.layouts.lower(ty)?)?;
                     self.values.insert(name.clone(), wire);
                 }
-                CheckedStmt::DriveWire { name, value, span } => {
+                CheckedStmtKind::DriveWire { name, value, span } => {
                     let wire = self.values[name];
                     let value = self.expr(value)?;
                     self.builder.drive_wire(wire, value)?;
+                    if let Some(pos) = pos {
+                        self.builder.add_source_positions(wire, &[pos])?;
+                    }
                     if let Some(span) = span {
                         let id = self.builder.value_id(wire)?;
                         resources.cycle_sources.wires.insert(
@@ -1056,7 +1049,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         );
                     }
                 }
-                CheckedStmt::Write { name, value } => {
+                CheckedStmtKind::Write { name, value } => {
                     let reg = &resources.registers[name];
                     let data = self.expr(value)?;
                     let data = if let Some(ty) = &reg.storage_type {
@@ -1075,28 +1068,27 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     self.builder
                         .add_source_positions(write, &resources.guards)?;
                 }
-                CheckedStmt::If { condition, body } => {
+                CheckedStmtKind::If { condition, body } => {
                     let condition = self.expr(condition)?;
                     let active = match guard {
-                        Some(parent) => self.builder.and(parent, condition)?,
+                        Some(parent) => {
+                            let active = self.builder.and(parent, condition)?;
+                            self.builder
+                                .add_source_positions(active, &resources.guards)?;
+                            active
+                        }
                         None => condition,
                     };
                     let count = resources.guards.len();
                     resources.guards.extend(pos);
-                    self.wire_statements(
-                        body,
-                        resources,
-                        reset,
-                        Some(active),
-                        origin.map_or(&[], |o| o.body.as_slice()),
-                    )?;
+                    self.wire_statements(body, resources, reset, Some(active))?;
                     resources.guards.truncate(count);
                 }
-                CheckedStmt::Inst { .. } => {
+                CheckedStmtKind::Inst { .. } => {
                     // Instance outputs were made available before wiring any
                     // inputs.
                 }
-                CheckedStmt::Connect {
+                CheckedStmtKind::Connect {
                     instance,
                     port,
                     value,
@@ -1380,11 +1372,11 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         &mut self,
         bindings: &[CheckedBinding],
         output: &TypedExpr,
-        origins: Option<&BodyOrigins>,
+        output_origin: Option<SourceSpan>,
     ) -> Result<BValue, BuilderError> {
-        for (i, binding) in bindings.iter().enumerate() {
-            if let Some(origin) = origins.and_then(|o| o.statements.get(i)) {
-                self.set_source(Some(origin.location))?;
+        for binding in bindings {
+            if binding.origin.is_some() {
+                self.set_source(binding.origin)?;
             }
             if !binding
                 .usage()
@@ -1395,8 +1387,8 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             let value = self.expr(&binding.value)?;
             self.values.insert(binding.name.clone(), value);
         }
-        if let Some(origins) = origins {
-            self.set_source(Some(origins.output))?;
+        if output_origin.is_some() {
+            self.set_source(output_origin)?;
         }
         self.expr(output)
     }
