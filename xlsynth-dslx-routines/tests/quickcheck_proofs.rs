@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #[test]
+fn priority_encoder_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::priority_encoder_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn clz_variant_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::clz_variants_path(),
