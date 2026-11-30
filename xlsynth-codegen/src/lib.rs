@@ -12,14 +12,15 @@ mod ops;
 mod options;
 mod priority;
 mod slicing;
-mod source_map;
 mod stages;
 pub mod sv_bridge_builder;
 
 pub use block::inline_invokes_for_codegen;
 pub use error::BlockCodegenError;
-pub use options::{BlockCodegenOptions, BlockCodegenOutput, BlockCodegenWithRegisterNames, Layout};
-pub use source_map::{SignalSource, SourceMap};
+pub use options::{
+    BlockCodegenOptions, BlockCodegenOutput, BlockCodegenWithRegisterNames, Layout, SignalSource,
+    SourceMap,
+};
 
 use xlsynth_pir::ir::Package;
 

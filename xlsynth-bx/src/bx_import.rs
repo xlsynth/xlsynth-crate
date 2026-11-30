@@ -1169,7 +1169,7 @@ use lib::{Word, Pred, VALUE, double};
     VALUE + VALUE == expected
 }
 "#;
-        let (_, imports) = read(source, &options)?;
+        let (_, imports) = read(source, &options, false)?;
         assert!(imports.libraries.unwrap().module.tests.is_empty());
         let (_, imports) = read_for_tests(source, &options)?;
         let module = imports.libraries.unwrap().module;
@@ -1227,6 +1227,7 @@ pub struct Bus { lanes: uN[W][N] }
         let (_, imports) = read(
             "use lib; use sizes; block b(clk, x: lib::Bus) -> u8[sizes::N] { x.lanes }",
             &options,
+            false,
         )?;
         let linked = imports.libraries.expect("two BX library imports").module;
         let Type::ParametricArray { element, size } = &linked.structs[0].fields[0].ty else {
@@ -1244,9 +1245,13 @@ pub struct Bus { lanes: uN[W][N] }
             panic!("expected the root result dimension");
         };
         assert_eq!(root_size, size);
-        let error = read("struct Bus { lanes: u8[sizes::N] } use sizes;", &options)
-            .err()
-            .expect("the later import is out of scope");
+        let error = read(
+            "struct Bus { lanes: u8[sizes::N] } use sizes;",
+            &options,
+            false,
+        )
+        .err()
+        .expect("the later import is out of scope");
         assert!(
             error.contains("use binding 'sizes' is declared later"),
             "{error}"
@@ -1284,6 +1289,7 @@ fn root(x:u8)->(u8,u8,u8,u8,u8) {
 }
 "#,
             &options,
+            false,
         )?;
         let linked = imports.libraries.expect("BX library import").module;
         let apply = &linked.functions[0];
@@ -1346,7 +1352,7 @@ fn size<T>() -> u32 { zero!<T>() }
 type Word = u16;
 fn word_size() -> u32 { zero!<Word>() }
 "#;
-        let (_, imports) = read(source, &options)?;
+        let (_, imports) = read(source, &options, false)?;
         let parsed = crate::parse_module(source)?;
         assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
         let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
@@ -1433,6 +1439,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
         let (module, imports) = read(
             "use lib; fn f(x:u8)->(u12,u12[1]) { lib::apply(x) }",
             &options,
+            false,
         )?;
         fs::remove_file(math)?;
         let checked = crate::check::check_sources(&module, imports, &options)?;
@@ -1464,7 +1471,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
                     additional_search_paths: vec![dir.path()],
                     ..Default::default()
                 };
-                let (_, linked) = read("use lib1;", &options)?;
+                let (_, linked) = read("use lib1;", &options, false)?;
                 assert_eq!(
                     linked
                         .libraries
@@ -1478,7 +1485,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
                     ("use lib0;", format!("lib{MAX_ELABORATION_DEPTH}")),
                     ("use lib1; use lib0;", "lib1".to_owned()),
                 ] {
-                    let error = read(source, &options)
+                    let error = read(source, &options, false)
                         .err()
                         .expect("one extra import level");
                     assert!(

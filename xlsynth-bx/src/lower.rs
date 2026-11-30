@@ -657,6 +657,7 @@ impl Destination<'_> {
 /// Builds checked value expressions in a pure function or a block.
 struct LowerBody<'a, 'defs, 'p, S: BuilderState> {
     builder: Builder<S>,
+    source: Option<&'a SourceFile>,
     destination: &'a mut Destination<'p>,
     functions: &'a LinkedFunctions,
     layouts: &'a mut Layouts<'defs>,
@@ -833,6 +834,7 @@ fn lower_function(
         layouts,
         budget,
     );
+    body.source = function.source.as_ref();
     let param_symbols = local_ir_names(
         function.params.iter().map(|param| param.name.as_str()),
         std::iter::empty(),
@@ -844,10 +846,9 @@ fn lower_function(
             .param(&param_symbol, body.layouts.lower(&param.ty)?)?;
         body.values.insert(param.name.clone(), value);
     }
-    let result = body.bound_expr_with_sources(
+    let result = body.bound_expr(
         &function.bindings,
         &function.output,
-        function.source.as_ref(),
         function.origins.as_ref(),
     )?;
     body.destination.batch.append(body.builder, result)
@@ -858,10 +859,11 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
     /// drivers.
     fn build_block(
         mut self,
-        block: &CheckedBlock,
+        block: &'a CheckedBlock,
         symbols: &BlockSymbols,
         reset_behavior: ResetBehavior,
     ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
+        self.source = block.source.as_ref();
         let mut resources = BlockResources::default();
         if let Some(clock) = &block.clock {
             self.builder.clock_port(clock)?;
@@ -882,10 +884,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         };
         let origins = block.origins.as_ref();
         for (i, param) in block.params.iter().enumerate() {
-            self.set_source(
-                block.source.as_ref(),
-                origins.and_then(|o| o.params.get(i)).copied(),
-            )?;
+            self.set_source(origins.and_then(|o| o.params.get(i)).copied())?;
             let value = self
                 .builder
                 .input_port(&param.name, self.layouts.lower(&param.ty)?)?;
@@ -898,20 +897,13 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                 block: target,
             } = statement
             {
-                self.set_source(block.source.as_ref(), statements.get(i).map(|o| o.location))?;
+                self.set_source(statements.get(i).map(|o| o.location))?;
                 let instance = self.add_instance(name, symbols.get(target), reset)?;
                 resources.instances.insert(name.clone(), instance);
             }
         }
-        self.wire_statements(
-            &block.statements,
-            &mut resources,
-            reset,
-            None,
-            block.source.as_ref(),
-            statements,
-        )?;
-        self.set_source(block.source.as_ref(), origins.map(|o| o.output))?;
+        self.wire_statements(&block.statements, &mut resources, reset, None, statements)?;
+        self.set_source(origins.map(|o| o.output))?;
         let ports = &block.output_ports;
         if let TypedExprKind::Tuple(fields) = &block.output.kind {
             // Drive fields separately to preserve their feedback dependencies.
@@ -950,12 +942,11 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         resources: &mut BlockResources,
         reset: Option<BValue>,
         guard: Option<BValue>,
-        source: Option<&SourceFile>,
         origins: &[StatementOrigin],
     ) -> Result<(), BuilderError> {
         for (i, statement) in statements.iter().enumerate() {
             let origin = origins.get(i);
-            let pos = self.set_source(source, origin.map(|o| o.location))?;
+            let pos = self.set_source(origin.map(|o| o.location))?;
             match statement {
                 CheckedStmt::Assert {
                     predicate,
@@ -977,7 +968,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     resources.assertion_token = Some(self.builder.assert(
                         token,
                         condition,
-                        &format!("assertion failed at {}", position.location(source)),
+                        &format!("assertion failed at {}", position.location(self.source)),
                         label.as_deref().unwrap_or_default(),
                     )?);
                 }
@@ -1089,7 +1080,6 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         resources,
                         reset,
                         Some(active),
-                        source,
                         origin.map_or(&[], |o| o.body.as_slice()),
                     )?;
                     resources.guards.truncate(count);
@@ -1157,12 +1147,8 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
 impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
     /// Set the position for nodes built from one BX expression. A missing
     /// span clears any previous expression's position.
-    fn set_source(
-        &mut self,
-        file: Option<&SourceFile>,
-        span: Option<SourceSpan>,
-    ) -> Result<Option<ir::Pos>, BuilderError> {
-        let pos = match (self.destination.sources.as_deref_mut(), file, span) {
+    fn set_source(&mut self, span: Option<SourceSpan>) -> Result<Option<ir::Pos>, BuilderError> {
+        let pos = match (self.destination.sources.as_deref_mut(), self.source, span) {
             (Some(catalog), Some(file), Some(span)) => {
                 Some(catalog.position(self.destination.batch.file_table_mut(), file, span)?)
             }
@@ -1181,6 +1167,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
     ) -> Self {
         Self {
             builder,
+            source: None,
             destination,
             functions,
             layouts,
@@ -1385,20 +1372,11 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         &mut self,
         bindings: &[CheckedBinding],
         output: &TypedExpr,
-    ) -> Result<BValue, BuilderError> {
-        self.bound_expr_with_sources(bindings, output, None, None)
-    }
-
-    fn bound_expr_with_sources(
-        &mut self,
-        bindings: &[CheckedBinding],
-        output: &TypedExpr,
-        source: Option<&SourceFile>,
         origins: Option<&BodyOrigins>,
     ) -> Result<BValue, BuilderError> {
         for (i, binding) in bindings.iter().enumerate() {
             if let Some(origin) = origins.and_then(|o| o.statements.get(i)) {
-                self.set_source(source, Some(origin.location))?;
+                self.set_source(Some(origin.location))?;
             }
             if !binding
                 .usage()
@@ -1410,7 +1388,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
             self.values.insert(binding.name.clone(), value);
         }
         if let Some(origins) = origins {
-            self.set_source(source, Some(origins.output))?;
+            self.set_source(Some(origins.output))?;
         }
         self.expr(output)
     }
@@ -1439,7 +1417,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         );
         body.values = captures;
         body.values.insert(map.element.name.clone(), element);
-        let result = body.bound_expr(&map.bindings, &map.output)?;
+        let result = body.bound_expr(&map.bindings, &map.output, None)?;
         let member = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[member]
         else {
@@ -1587,7 +1565,7 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
                 .array_index(array.expect("array invariant"), index)?,
         };
         body.values.insert(fold.element.name.clone(), element);
-        let result = body.bound_expr(&fold.bindings, &fold.output)?;
+        let result = body.bound_expr(&fold.bindings, &fold.output, None)?;
         let index = body.destination.batch.append(body.builder, result)?;
         let PackageMember::Function(function) = &self.destination.batch.package().members[index]
         else {

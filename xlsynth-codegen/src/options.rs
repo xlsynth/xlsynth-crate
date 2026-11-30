@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use xlsynth::vast_helpers_options::CodegenOptions;
+use xlsynth_pir::source_map::SourceRange;
 
 /// Controls whether a block is presented in register-delimited stage sections.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
@@ -71,4 +72,22 @@ pub struct BlockCodegenWithRegisterNames {
     /// Top block register names in IR mapped to their emitted RTL signals.
     /// Zero-width registers have no signal and are omitted.
     pub top_register_names: BTreeMap<String, String>,
+}
+
+/// An SV expression (or write destination) and its originating BX ranges.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SignalSource {
+    pub module: String,
+    pub node_id: usize,
+    pub expression: Option<String>,
+    pub source_ids: Vec<usize>,
+}
+
+/// Machine-readable mapping from emitted SV expressions to BX source ranges.
+/// Empty source IDs mean the node's provenance could not be resolved.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SourceMap {
+    pub schema_version: u32,
+    pub sources: Vec<SourceRange>,
+    pub signals: Vec<SignalSource>,
 }

@@ -9,13 +9,14 @@ use xlsynth_pir::ir::{
 };
 use xlsynth_pir::ir_utils::{get_topological, operands};
 use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 use xlsynth_vast::{
     Expr, IndexableExpr, LiteralFormat, LogicRef, VastDataType, VastFile, VastFileType, VastModule,
 };
 
 use crate::stages::{ChildTimings, Stage, reconstruct_stages};
-use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout};
+use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout, SignalSource};
 
 /// Holds a packed SystemVerilog value and its expression-inlining information.
 #[derive(Clone, Copy, Debug)]
@@ -126,12 +127,7 @@ pub(crate) fn emit_package(
     mut top_register_names: Option<&mut BTreeMap<String, String>>,
     source_map: Option<&mut crate::SourceMap>,
 ) -> Result<BlockCodegenOutput, BlockCodegenError> {
-    let mut source_map = source_map.map(|map| {
-        (
-            xlsynth_pir::source_map::SourceIndex::new(&map.sources),
-            &mut map.signals,
-        )
-    });
+    let mut source_map = source_map.map(|map| (SourceIndex::new(&map.sources), &mut map.signals));
     let top = select_top(package, options.top.as_deref())?;
     let ordered = blocks_in_dependency_order(package, top)?;
     let blocks: BTreeMap<_, _> = ordered.iter().map(|&b| (b.name.as_str(), b)).collect();
@@ -201,7 +197,7 @@ pub(crate) fn emit_package(
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
         emitter.emit(stages.as_deref())?;
         if let Some((index, signals)) = &mut source_map {
-            crate::source_map::record_block(signals, index, module_name, &emitter);
+            emitter.record_sources(module_name, index, signals);
         }
         if block.name == top
             && let Some(names) = top_register_names.take()
@@ -529,6 +525,36 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         self.emit_outputs()?;
         self.emit_instantiations()?;
         Ok(())
+    }
+
+    /// Record the SV names chosen for this module and their BX sources.
+    fn record_sources(
+        &self,
+        module: &str,
+        index: &SourceIndex<'_>,
+        signals: &mut Vec<SignalSource>,
+    ) {
+        for (i, node) in self.block.nodes.iter().enumerate() {
+            let expression = match &node.payload {
+                NodePayload::Nil => continue,
+                NodePayload::OutputPort { name, .. } => {
+                    self.ports.get(name).map(|r| self.file.logic_ref_name(*r))
+                }
+                NodePayload::RegisterWrite { register, .. } => self
+                    .register_refs
+                    .get(register)
+                    .map(|r| self.file.logic_ref_name(*r)),
+                _ => self.values[i]
+                    .as_ref()
+                    .map(|v| self.file.emit_expression(&v.expr)),
+            };
+            signals.push(SignalSource {
+                module: module.to_owned(),
+                node_id: node.text_id,
+                expression,
+                source_ids: index.resolve(&self.package.file_table, node),
+            });
+        }
     }
 
     /// Rejects conflicting fixed identifiers and protects them from generated

@@ -4272,9 +4272,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();
+        let mut previous = None;
         for (index, stmt) in statements.iter().enumerate() {
+            self.record_origin(previous);
             let origin = origins.get(index);
             let span = origin.map(|o| o.location);
+            previous = span;
             if !conditional {
                 self.statement_span = self
                     .decls
@@ -4317,7 +4320,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         ));
                     }
                     self.check_const_assert(assertion)?;
-                    self.record_origin(span);
                     continue;
                 }
                 Stmt::Reg { name, ty, reset } => {
@@ -4422,7 +4424,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         if !conditional {
                             lexical_bindings.clear();
                         }
-                        self.record_origin(span);
                         continue;
                     }
                     if conditional {
@@ -4452,7 +4453,6 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         // result.
                         lexical_bindings.clear();
                     }
-                    self.record_origin(span);
                     continue;
                 }
                 Stmt::Write { name, value } => {
@@ -4493,8 +4493,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             };
             self.statements.push(checked);
-            self.record_origin(span);
         }
+        self.record_origin(previous);
         self.leave_scope(lexical_bindings);
         for name in locals {
             self.names.remove(name);
