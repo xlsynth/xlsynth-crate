@@ -1329,7 +1329,24 @@ The importer consults the additional directories in the supplied order. `dslx_st
 
 BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
 
-An imported DSLX function accepts an explicit prefix of value parametrics.
+An imported DSLX function accepts an explicit prefix of type and value
+parametrics in declaration order. This DSLX helper returns the supplied
+type's bit count.
+
+```text
+#![feature(generics)]
+pub fn width<T: type>() -> u32 { bit_count<T>() }
+```
+
+After `use helpers;`, BX can call `helpers::width<u8>()` and
+`helpers::width<u16>()` to get 8 and 16. Type arguments resolve in the
+BX caller's scope, so a local alias such as `type Word = u16;` works at
+`helpers::width<Word>()`. Named maps accept the same syntax, as in
+`map(xs, helpers::id<Word>)` for `pub fn id<T: type>(x: T) -> T { x }`.
+Bits, tuples, and arrays carry their concrete types across the import. For a
+nominal struct or enum, use a type declared in DSLX so both modules refer to
+the same declaration.
+
 For example, `std::lsbs<R, S, N>(x)` takes the result width first. In this
 BX function, DSLX infers signedness and input width from `x` and from each
 element of `xs`:
@@ -1343,8 +1360,9 @@ fn nibbles(x: u8, xs: u8[2]) -> (u4, u4[2]) {
 ```
 
 A member imported with `use std::lsbs;` also accepts `lsbs<4>(x)`. BX
-evaluates each supplied expression in caller scope with the declared DSLX
-binding type. Omitted bindings use native DSLX inference and defaults. The selected
+evaluates each value argument in caller scope with its declared DSLX
+binding type. For `<T: type, V: T>`, the supplied `T` determines the
+type of `V`. Omitted bindings use native DSLX inference and defaults. The selected
 signature supplies the context for unsized data literals.
 
 BX can name public, non-parametric DSLX structs in ports, registers, and expressions. For example, given `pub struct Header { tag: u8, valid: bool }` in `packet.x`:

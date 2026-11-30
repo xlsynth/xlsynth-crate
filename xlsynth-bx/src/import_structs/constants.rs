@@ -262,7 +262,7 @@ impl ImportedStructs {
             params: String::new(),
             expr: format!("bx_owner::{member}"),
         };
-        let ty = self.reflect_at(&native, data, &witness, None, true, 0)?;
+        let ty = self.reflect_at(&native, data, Some(&witness), None, true, 0)?;
         let interp = self.constants.owners[subject]
             .context
             .get_const_expr(&expr)

@@ -42,7 +42,7 @@ pub use test_runner::{
     BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport, prepare_quickcheck_proofs,
     run_tests, run_tests_with_options, run_tests_with_quickcheck,
 };
-pub use typed::BoundParametricValue;
+pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
 pub use xlsynth_pir::ir_builder::ResetBehavior;
 

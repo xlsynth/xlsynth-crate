@@ -2765,6 +2765,23 @@ impl Type {
         })
     }
 
+    /// Iterate the concrete members of a DSLX tuple in declaration order.
+    pub fn tuple_members(&self) -> Option<impl ExactSizeIterator<Item = Type> + '_> {
+        if !unsafe { sys::xls_dslx_type_is_tuple(self.ptr) } {
+            return None;
+        }
+        let count = unsafe { sys::xls_dslx_type_tuple_get_member_count(self.ptr) };
+        let count = usize::try_from(count).expect("native tuple size fits in usize");
+        Some((0..count).map(|index| {
+            Type {
+                // The typechecked module owns the tuple and its member types.
+                parent: self.parent.clone(),
+                ptr: unsafe { sys::xls_dslx_type_tuple_get_member_type(self.ptr, index as i64) }
+                    .cast_mut(),
+            }
+        }))
+    }
+
     pub fn is_struct(&self) -> bool {
         unsafe { sys::xls_dslx_type_is_struct(self.ptr) }
     }
@@ -2997,6 +3014,45 @@ mod tests {
                 .expect("u16 should be bits-like");
             assert_eq!(bits_like, (false, 16));
         }
+    }
+
+    #[test]
+    fn concrete_tuple_members_preserve_nominal_types_and_module_ownership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fields = {
+            let mut data = ImportData::default();
+            let checked = parse_and_typecheck(
+                "struct Header { tag:u8 } pub type Payload = (Header, (), (s13,));",
+                "packet.x",
+                "packet",
+                &mut data,
+            )?;
+            let alias = checked.get_module().get_type_definition_as_type_alias(1)?;
+            let ty = checked
+                .get_type_info()
+                .get_type_for_type_annotation(&alias.get_type_annotation())
+                .ok_or("missing tuple type")?;
+            ty.tuple_members()
+                .ok_or("expected tuple")?
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].get_struct_def()?.get_identifier(), "Header");
+        assert!(fields[0].tuple_members().is_none());
+        assert_eq!(
+            fields[1]
+                .tuple_members()
+                .ok_or("expected empty tuple")?
+                .len(),
+            0
+        );
+        let elements = fields[2]
+            .tuple_members()
+            .ok_or("expected singleton tuple")?
+            .collect::<Vec<_>>();
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].is_bits_like(), Some((true, 13)));
+        Ok(())
     }
 
     #[test]

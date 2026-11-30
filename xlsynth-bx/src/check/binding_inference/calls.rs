@@ -25,8 +25,8 @@ use crate::check::{
         InferredBindings, dimension_type,
     },
 };
-use crate::dslx_import::TypeWitness;
-use crate::typed::{BoundParametricValue, TypedExpr, TypedExprKind};
+use crate::dslx_import::{NativeParametricFormal, TypeWitness};
+use crate::typed::{BoundParametricArgument, BoundParametricValue, TypedExpr, TypedExprKind};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 
@@ -85,7 +85,8 @@ pub(super) struct NativeCallProbe {
     subject: String,
     member: String,
     inputs: Vec<Term>,
-    parametrics: Vec<BoundParametricValue>,
+    parametrics: Vec<BoundParametricArgument>,
+    private_parametrics: bool,
     callback: bool,
 }
 
@@ -233,7 +234,9 @@ impl ImportedTypeLookup {
         structs: &mut StructTable<'_>,
     ) -> Result<Type, String> {
         let ty = match &self.arguments {
-            ImportedTypeArguments::Named => resolver.resolve_named(&self.subject, &self.member)?,
+            ImportedTypeArguments::Named => {
+                resolver.resolve_checked_spelling(&self.subject, &self.member)?
+            }
             ImportedTypeArguments::Applied(values) => {
                 resolver.resolve_applied(&self.subject, &self.member, values)?
             }
@@ -735,20 +738,34 @@ impl<'m> BindingInference<'_, 'm> {
                 out,
             );
         } else if let Ok(Some((subject, member))) = self.resolver.lookup(name) {
-            let formals = if parametrics.is_empty() {
-                Some(Vec::new())
-            } else if self.resolver.function_has_parametrics(&subject, &member) {
-                self.resolver
-                    .explicit_parametric_types(&subject, &member, parametrics.len())
-                    .ok()
-            } else {
-                None
-            };
-            if let Some(formals) = &formals {
-                for (actual, formal) in parametrics.iter().zip(formals) {
-                    let value = self.expr(actual, None);
-                    let required = self.canonical(formal);
-                    self.same(value, required);
+            let arguments = self.native_parametric_arguments(&subject, &member, parametrics);
+            if let Some((arguments, _)) = &arguments
+                && arguments
+                    .iter()
+                    .flatten()
+                    .any(|arg| matches!(arg, BoundParametricArgument::Type(_)))
+                && let Some(signature) = self.private_type_probe().and_then(|probe| {
+                    probe
+                        .resolver
+                        .explicit_function_signature(&subject, &member, arguments.len(), |i| {
+                            arguments.get(i)?.as_ref()
+                        })
+                        .ok()
+                })
+            {
+                // Fixed portions can ground the data probe, including an
+                // operand whose declared array size determines another width.
+                self.constrain_native_signature(&signature, arguments, parametrics, args, out);
+                if (signature.params.iter().any(Option::is_none) || signature.result.is_none())
+                    && let Some(grounded) = self.native_signature_from_args(
+                        &subject,
+                        &member,
+                        arguments,
+                        args,
+                        sources.map(|(_, args)| args),
+                    )
+                {
+                    self.constrain_native_signature(&grounded, arguments, parametrics, args, out);
                 }
             }
             if let Ok(Some(signature)) = self.resolver.fixed_function_signature(&subject, &member) {
@@ -763,15 +780,8 @@ impl<'m> BindingInference<'_, 'm> {
                 }
             }
             if let Some((site, _)) = sources
-                && let Some(formals) = formals
-                && let Some(parametrics) = parametrics
-                    .iter()
-                    .zip(formals)
-                    .map(|(expr, ty)| {
-                        let value = self.scalar_operand(expr.parametric_operand(), &ty)?;
-                        Some(BoundParametricValue { ty, value })
-                    })
-                    .collect()
+                && let Some((arguments, private_parametrics)) = arguments
+                && let Some(arguments) = arguments.into_iter().collect::<Option<Vec<_>>>()
             {
                 self.constrain_native_result(
                     NativeCallProbe {
@@ -779,7 +789,8 @@ impl<'m> BindingInference<'_, 'm> {
                         subject,
                         member,
                         inputs: args.to_vec(),
-                        parametrics,
+                        parametrics: arguments,
+                        private_parametrics,
                         callback: false,
                     },
                     out,
@@ -787,6 +798,147 @@ impl<'m> BindingInference<'_, 'm> {
             }
         } else {
             self.builtin_signature(name.strip_prefix(BUILTIN_PREFIX).unwrap_or(name), args, out);
+        }
+    }
+
+    /// Unify the known parts of an imported signature with caller terms.
+    fn constrain_native_signature(
+        &mut self,
+        signature: &crate::dslx_import::FixedNativeSignature,
+        arguments: &[Option<BoundParametricArgument>],
+        actuals: &[Expr],
+        args: &[Term],
+        out: Term,
+    ) {
+        for (ty, term) in signature
+            .params
+            .iter()
+            .zip(args.iter().copied())
+            .chain([(&signature.result, out)])
+        {
+            if let Some(ty) = ty {
+                let known = self.native_signature_term(ty, arguments, actuals);
+                self.same(term, known);
+            }
+        }
+    }
+
+    /// Only concrete data types can supply additional bindings before the
+    /// body's unconstrained integer literals receive their minimum widths.
+    fn native_signature_from_args(
+        &mut self,
+        subject: &str,
+        function: &str,
+        arguments: &[Option<BoundParametricArgument>],
+        terms: &[Term],
+        sources: Option<&[Expr]>,
+    ) -> Option<crate::dslx_import::FixedNativeSignature> {
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        let mut private = false;
+        let data = terms
+            .iter()
+            .enumerate()
+            .map(|(i, &term)| {
+                self.scalar_probe_type(term, &mut remaining, &mut private)
+                    .or_else(|| {
+                        let site = std::ptr::from_ref(sources?.get(i)?);
+                        self.exact_witness_probes.push((site, term));
+                        self.prior_probe_types.get(&site).cloned()
+                    })
+            })
+            .collect::<Vec<_>>();
+        if data.iter().all(Option::is_none) {
+            return None;
+        }
+        self.private_type_probe()?
+            .resolver
+            .signature_from_known_data(subject, function, arguments.to_vec(), data)
+    }
+
+    /// Keep each available argument for independent signature constraints. A
+    /// native invocation witness needs every explicit argument.
+    fn native_parametric_arguments(
+        &mut self,
+        subject: &str,
+        member: &str,
+        actuals: &[Expr],
+    ) -> Option<(Vec<Option<BoundParametricArgument>>, bool)> {
+        let mut arguments = Vec::with_capacity(actuals.len());
+        let mut private = false;
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        for (i, actual) in actuals.iter().enumerate() {
+            let resolver = &mut self.private_type_probe()?.resolver;
+            let Ok(formal) = resolver.explicit_parametric_formal(subject, member, i, |j| {
+                arguments.get(j).and_then(Option::as_ref)
+            }) else {
+                // Independent later formals can still constrain other local
+                // literals.
+                arguments.push(None);
+                continue;
+            };
+            let bound = match formal {
+                NativeParametricFormal::Type => {
+                    let term = self.call_type_term(Some(actual), None);
+                    self.scalar_probe_type(term, &mut remaining, &mut private)
+                        .map(BoundParametricArgument::Type)
+                }
+                NativeParametricFormal::Value(ty) => {
+                    let term = self.expr(actual, None);
+                    let formal = self.native_signature_term(&ty, &arguments, actuals);
+                    self.same(term, formal);
+                    self.scalar_operand(actual.parametric_operand(), &ty)
+                        .map(|value| {
+                            BoundParametricArgument::Value(BoundParametricValue { ty, value })
+                        })
+                }
+            };
+            arguments.push(bound);
+        }
+        Some((arguments, private))
+    }
+
+    /// Preserve source identities for explicit types reflected in a private
+    /// resolver, including when a native formal wraps them in an aggregate.
+    fn native_signature_term(
+        &mut self,
+        ty: &Type,
+        arguments: &[Option<BoundParametricArgument>],
+        actuals: &[Expr],
+    ) -> Term {
+        if let Some(index) = arguments
+            .iter()
+            .position(|p| matches!(p, Some(BoundParametricArgument::Type(arg)) if arg == ty))
+        {
+            return self.call_type_term(Some(&actuals[index]), None);
+        }
+        match ty {
+            Type::Tuple(fields) => {
+                let fields = fields
+                    .iter()
+                    .map(|ty| self.native_signature_term(ty, arguments, actuals))
+                    .collect::<Vec<_>>();
+                self.tuple(&fields)
+            }
+            Type::Array { element, size } => {
+                let element = self.native_signature_term(element, arguments, actuals);
+                let term = self.array(element);
+                self.nodes[term.0].array_size = Some(*size);
+                term
+            }
+            Type::Named(_) | Type::Enum { .. } => {
+                let lookup = self.type_probe.as_ref().and_then(|probe| {
+                    let (subject, member) = probe.resolver.nominal_spelling(ty)?;
+                    Some(ImportedTypeLookup {
+                        subject: subject.to_owned(),
+                        member: member.to_owned(),
+                        arguments: ImportedTypeArguments::Named,
+                    })
+                });
+                lookup
+                    .and_then(|lookup| self.reflected_import(lookup))
+                    .unwrap_or_else(|| self.fresh())
+            }
+            _ => self.canonical(ty),
         }
     }
 
@@ -839,6 +991,7 @@ impl<'m> BindingInference<'_, 'm> {
                 member,
                 inputs,
                 parametrics: Vec::new(),
+                private_parametrics: false,
                 callback: true,
             },
             result,
@@ -873,18 +1026,14 @@ impl<'m> BindingInference<'_, 'm> {
     /// resolver that materialized its nominal inputs.
     fn native_witness(&mut self, probe: &NativeCallProbe) -> Option<TypeWitness> {
         let mut remaining = crate::check::MAX_TYPE_SIZE;
-        let mut private = false;
+        let mut private = probe.private_parametrics;
         let types = probe
             .inputs
             .iter()
             .map(|&term| self.scalar_probe_type(term, &mut remaining, &mut private))
             .collect::<Option<Vec<_>>>()?;
         let resolver = if private {
-            &self
-                .type_probe
-                .as_ref()
-                .expect("materialized callback input")
-                .resolver
+            &self.type_probe.as_ref()?.resolver
         } else {
             &*self.resolver
         };

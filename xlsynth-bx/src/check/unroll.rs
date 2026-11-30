@@ -2416,9 +2416,10 @@ impl BodyChecker<'_, '_> {
             align_call_parametrics(declared.map(CallParametricRef::kind), type_actuals)
                 .filter_map(|(kind, pos)| pos.map(|_| kind));
         let skipped_child = block && locals.in_const_arm;
+        let imported = !block && functions.is_none() && self.resolver.lookup(callee)?.is_some();
         for (actual, &is_type) in actuals.iter().zip(type_actuals) {
             let kind = formals.next();
-            if (kind == Some(CallParametricKind::Type) || skipped_child)
+            if (kind == Some(CallParametricKind::Type) || skipped_child || imported)
                 && is_type
                 && let Expr::Name(name) = actual
             {

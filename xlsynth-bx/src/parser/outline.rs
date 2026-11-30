@@ -35,7 +35,7 @@ pub struct OutlineFunctionParametric {
     pub ty: OutlineType,
 }
 
-/// A binding in a written DSLX signature, including its original braced
+/// A binding in a written DSLX signature, including its original type or
 /// value default. Native AST printing can replace lambdas with generated
 /// closure declarations that do not exist in the source module.
 pub(crate) struct WrittenParametric {
@@ -48,6 +48,13 @@ pub(crate) struct WrittenParametric {
 /// declaration, where witnesses have access to the same module bindings.
 pub(crate) struct WrittenStructTemplate {
     pub(crate) formals: Vec<WrittenParametric>,
+    pub(crate) declaration_end: usize,
+}
+
+/// Data parameters and the source boundary for a public DSLX function template.
+pub(crate) struct WrittenFunctionSignature {
+    pub(crate) params: Option<Vec<(String, OutlineType)>>,
+    pub(crate) defaults: Vec<Option<String>>,
     pub(crate) declaration_end: usize,
 }
 
@@ -121,6 +128,7 @@ pub fn parse_dslx_outline(source: &str) -> Result<DslxOutline, String> {
 pub(crate) struct ImportedTypeDeclarations {
     pub(crate) sums: BTreeSet<String>,
     pub(crate) struct_parametrics: BTreeMap<String, WrittenStructTemplate>,
+    pub(crate) function_signatures: BTreeMap<String, WrittenFunctionSignature>,
     /// Structs whose derive list names ToBits and whose impl permits the
     /// method.
     pub(crate) derives_to_bits: BTreeMap<String, ToBitsDerive>,
@@ -381,30 +389,47 @@ fn parse_outline_with_functions<'s>(
                         kind
                     }
                     "fn" => {
+                        let mut defaults = Vec::new();
                         if public {
                             module.public_values.insert(name.clone());
                             module.public_functions.insert(name.clone());
                             if !formals.is_empty() {
-                                module.function_parametrics.insert(
-                                    name.clone(),
-                                    formals
-                                        .into_iter()
-                                        .map(|formal| OutlineFunctionParametric {
-                                            name: formal.name,
-                                            ty: formal.ty,
-                                        })
-                                        .collect(),
-                                );
+                                let mut annotations = Vec::with_capacity(formals.len());
+                                for formal in formals {
+                                    annotations.push(OutlineFunctionParametric {
+                                        name: formal.name,
+                                        ty: formal.ty,
+                                    });
+                                    defaults.push(formal.default_expr);
+                                }
+                                module
+                                    .function_parametrics
+                                    .insert(name.clone(), annotations);
                             }
                         }
                         let signature_start = parser.pos;
-                        parser.outline_group("(")?;
+                        let capture =
+                            imported.is_some() && module.function_parametrics.contains_key(&name);
+                        let params = parser.outline_function_parameters(&bindings, capture)?;
                         let result = parser
                             .eat("->")
                             .then(|| parser.outline_type(&bindings))
                             .transpose()?;
                         let body_start = parser.pos;
                         parser.outline_group("{")?;
+                        if let Some(imported) = &mut imported
+                            && capture
+                        {
+                            let close = parser.tokens[parser.pos - 1];
+                            imported.function_signatures.insert(
+                                name.clone(),
+                                WrittenFunctionSignature {
+                                    params,
+                                    defaults,
+                                    declaration_end: close.start + close.text.len(),
+                                },
+                            );
+                        }
                         visit(
                             &name,
                             &parser.tokens[bindings_start..signature_start],
@@ -613,9 +638,14 @@ impl Parser<'_> {
                             }
                         }
                     };
-                    let default_expr = if p.eat("=") && p.peek(0) == "{" {
+                    let default_expr = if p.eat("=") {
                         let start = p.pos;
-                        p.outline_group("{")?;
+                        while !matches!(p.peek(0), "," | ">") {
+                            p.skip_binding_token()?;
+                        }
+                        if p.pos == start {
+                            return Err(p.error("expected a parametric binding default"));
+                        }
                         Some(p.outline_syntax(start))
                     } else {
                         None
@@ -634,6 +664,28 @@ impl Parser<'_> {
             })?;
         }
         Ok(names)
+    }
+
+    /// Capture ordinary data annotations of imported templates. Other
+    /// parameter grammars are checked by DSLX when the function is invoked.
+    fn outline_function_parameters(
+        &mut self,
+        bindings: &BTreeSet<String>,
+        capture: bool,
+    ) -> Result<Option<Vec<(String, OutlineType)>>, String> {
+        let start = self.pos;
+        if capture && self.eat("(") {
+            if let Ok(params) = self.list(")", |p| {
+                let name = p.outline_identifier()?;
+                p.expect(":")?;
+                Ok((name, p.outline_type(bindings)?))
+            }) {
+                return Ok(Some(params));
+            }
+            self.pos = start;
+        }
+        self.outline_group("(")?;
+        Ok(None)
     }
 
     /// A grouped type or default may contain its own commas and comparisons.
@@ -899,6 +951,11 @@ const X = if true { u8:0 } else { u8:1 };
         assert_eq!(result[0].shape, OutlineShape::Other);
         assert_eq!(result[1].shape, OutlineShape::Name(vec!["Local".into()]));
         Ok(())
+    }
+
+    #[test]
+    fn missing_parametric_default_is_a_parse_error() {
+        assert!(parse_dslx_outline("pub fn f<T: type = >() {}").is_err());
     }
 
     #[test]
