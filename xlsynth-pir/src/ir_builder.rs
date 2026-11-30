@@ -1210,6 +1210,11 @@ impl<'p> FunctionBatch<'p> {
         self.package
     }
 
+    /// Source file declarations can change without invalidating member indices.
+    pub fn file_table_mut(&mut self) -> &mut ir::FileTable {
+        &mut self.package.file_table
+    }
+
     /// Append a block that uses the batch's functions, preserving the name
     /// and ID indices for further generated functions and blocks.
     pub fn append_block(&mut self, builder: BlockBuilder) -> Result<(), BuilderError> {

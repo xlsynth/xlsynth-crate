@@ -993,17 +993,10 @@ pub(crate) fn parse_source(source: &str, options: &ImportOptions<'_>) -> Result<
 pub(crate) fn read<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
-) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, Graph::new(options, None), false)
-}
-
-/// Resolve every imported BX file with its expression ranges.
-pub(crate) fn read_traced<'a>(
-    source: &str,
-    options: &'a ImportOptions<'a>,
+    retain_sources: bool,
 ) -> Result<(Module, SourceImports<'a>), String> {
     let mut graph = Graph::new(options, None);
-    graph.retain_sources = true;
+    graph.retain_sources = retain_sources;
     read_root(source, graph, false)
 }
 

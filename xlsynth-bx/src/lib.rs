@@ -84,7 +84,7 @@ pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    let (module, imports) = bx_import::read(source, options)?;
+    let (module, imports) = bx_import::read(source, options, false)?;
     check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
 }
 
@@ -105,7 +105,7 @@ pub fn check_source_file_with_provenance(
     path: &Path,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    let (module, imports) = bx_import::read_traced(source, options)?;
+    let (module, imports) = bx_import::read(source, options, true)?;
     let mut checked =
         check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)?;
     set_root_path(&mut checked, path);

@@ -134,9 +134,6 @@ fn lower_checked_module(
     empty_array_limit: usize,
     mut catalog: Option<&mut sources::SourceCatalog>,
 ) -> Result<Package, LowerError> {
-    if let Some(catalog) = &mut catalog {
-        catalog.register_files(module, &mut package)?;
-    }
     verify_package(&package).map_err(|error| error.to_string())?;
     let mut layouts = Layouts::new(&module.structs);
     let named = link_externs(module, &package, &mut layouts)?;
@@ -201,6 +198,9 @@ fn lower_checked_module(
         .into_iter()
         .chain(package.members.iter().map(|m| m.graph().name.clone()))
         .collect();
+    if let Some(catalog) = &mut catalog {
+        catalog.reserve_linked_files(&package);
+    }
     let mut destination = Destination {
         batch: FunctionBatch::new(&mut package).map_err(|error| error.to_string())?,
         occupied,
@@ -1163,7 +1163,9 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         span: Option<SourceSpan>,
     ) -> Result<Option<ir::Pos>, BuilderError> {
         let pos = match (self.destination.sources.as_deref_mut(), file, span) {
-            (Some(catalog), Some(file), Some(span)) => Some(catalog.position(file, span)?),
+            (Some(catalog), Some(file), Some(span)) => {
+                Some(catalog.position(self.destination.batch.file_table_mut(), file, span)?)
+            }
             _ => None,
         };
         self.builder.set_source_position(pos.clone());

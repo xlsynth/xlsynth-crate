@@ -1314,31 +1314,46 @@ pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
 "#;
     fs::write(root.join("logic.bx"), helper)?;
     fs::write(root.join("design.bx"), design)?;
-    let plain_ir = stdout(root, &["bx2ir", "design.bx"])?;
+    // Linked IR can reference file numbers with no declaration. BX must
+    // allocate around them so those positions stay unresolved.
+    fs::write(
+        root.join("linked.ir"),
+        r#"package linked
+file_number 1 "linked.x"
+fn unused(x: bits[1] id=1) -> bits[1] {
+  ret n: bits[1] = not(x, id=2, pos=[(0,0,0)])
+}
+"#,
+    )?;
+    let plain_ir = stdout(root, &["bx2ir", "design.bx", "--link-ir", "linked.ir"])?;
     let traced_ir = stdout(
         root,
-        &["bx2ir", "design.bx", "--source-map-out", "ranges.json"],
+        &[
+            "bx2ir",
+            "design.bx",
+            "--link-ir",
+            "linked.ir",
+            "--source-map-out",
+            "ranges.json",
+        ],
     )?;
+    let package = Parser::new(&traced_ir)
+        .parse_package()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(!package.file_table.id_to_path.contains_key(&0));
+    assert_eq!(package.file_table.id_to_path[&1], "linked.x");
     fs::write(root.join("plain.ir"), plain_ir)?;
     fs::write(root.join("traced.ir"), traced_ir)?;
+    let sv = |ir, separate, catalog: Option<&str>| {
+        let mut args = vec!["block2sv", ir, "--separate-lines", separate];
+        if let Some(catalog) = catalog {
+            args.extend(["--source-map-in", catalog, "--source-map-out", "sv.json"]);
+        }
+        stdout(root, &args)
+    };
     for separate in ["true", "false"] {
-        let plain = stdout(
-            root,
-            &["block2sv", "plain.ir", "--separate-lines", separate],
-        )?;
-        let traced = stdout(
-            root,
-            &[
-                "block2sv",
-                "traced.ir",
-                "--separate-lines",
-                separate,
-                "--source-map-in",
-                "ranges.json",
-                "--source-map-out",
-                "sv.json",
-            ],
-        )?;
+        let plain = sv("plain.ir", separate, None)?;
+        let traced = sv("traced.ir", separate, Some("ranges.json"))?;
         assert_eq!(plain, traced);
 
         let map: xlsynth_codegen::SourceMap =
@@ -1413,17 +1428,7 @@ pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
     // The same design compiled without positions must report unavailable
     // provenance.
     fs::write(root.join("empty.json"), "[]")?;
-    stdout(
-        root,
-        &[
-            "block2sv",
-            "plain.ir",
-            "--source-map-in",
-            "empty.json",
-            "--source-map-out",
-            "sv.json",
-        ],
-    )?;
+    sv("plain.ir", "false", Some("empty.json"))?;
     let map: xlsynth_codegen::SourceMap = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
     assert!(!map.signals.is_empty());
     assert!(

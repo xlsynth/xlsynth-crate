@@ -288,11 +288,7 @@ fn with_bx_input<T>(
 }
 
 /// Compiles the input and its imports, then selects the requested top block.
-fn compile_input(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<Package> {
-    Ok(compile(matches, config, false)?.0)
-}
-
-fn compile(
+fn compile_input(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
     sources: bool,
@@ -331,7 +327,7 @@ fn compile(
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let dest = matches.get_one::<String>("source-map-out");
-    let (package, sources) = compile(matches, config, dest.is_some())?;
+    let (package, sources) = compile_input(matches, config, dest.is_some())?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
@@ -635,7 +631,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let package = compile_input(matches, config)?;
+        let (package, _) = compile_input(matches, config, false)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
         optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
     })
