@@ -1395,7 +1395,6 @@ fn unused(x: bits[1] id=1) -> bits[1] {
 
         let map: xlsynth_codegen::SourceMap =
             serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
-        assert_eq!(map.schema_version, 1);
         for range in &map.sources {
             let source = fs::read_to_string(root.join(&range.file))?;
             assert_eq!(&source[range.start_byte..range.end_byte], range.expression);

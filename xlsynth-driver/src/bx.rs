@@ -10,9 +10,9 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
 };
 use xlsynth_bx::{
-    BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    check_source_file_with_options, empty_package, lower_module, prepare_invariant_proofs,
-    prepare_quickcheck_proofs, run_tests_with_options,
+    BxTestOptions, CompiledModule, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
+    compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
+    run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -301,35 +301,34 @@ fn compile_input(
     tracking: Option<SourceTracking>,
 ) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
-        let check = if tracking.is_some() {
-            xlsynth_bx::check_source_file_with_provenance
-        } else {
-            check_source_file_with_options
-        };
-        let checked = check(&input.source, input.path, &input.imports)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         let reset = ResetBehavior {
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let (mut package, catalog) = match tracking {
-            Some(tracking) => {
-                xlsynth_bx::lower_module_with_sources(&checked, input.package, reset, tracking)
-            }
-            None => lower_module(&checked, input.package, reset).map(|p| (p, Vec::new())),
-        }
+        let CompiledModule {
+            mut package,
+            warnings,
+            source_ranges,
+        } = compile_source_file(
+            &input.source,
+            input.path,
+            &input.imports,
+            input.package,
+            reset,
+            tracking,
+        )
         .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
             &mut package,
             matches.get_one::<String>("top").map(String::as_str),
         )?;
-        for warning in checked.warnings() {
+        for warning in &warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        if input.warnings_as_errors && !checked.warnings().is_empty() {
+        if input.warnings_as_errors && !warnings.is_empty() {
             bail!("BX warnings treated as errors");
         }
-        Ok((package, catalog))
+        Ok((package, source_ranges))
     })
 }
 

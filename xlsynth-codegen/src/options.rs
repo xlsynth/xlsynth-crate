@@ -90,7 +90,6 @@ pub struct SignalSource {
 /// Empty source IDs mean the node's provenance could not be resolved.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SourceMap {
-    pub schema_version: u32,
     /// XLS file numbers referenced by the positions on each signal.
     pub file_numbers: BTreeMap<usize, String>,
     pub sources: Vec<SourceRange>,

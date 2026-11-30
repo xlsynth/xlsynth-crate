@@ -42,7 +42,6 @@ pub fn emit_system_verilog_with_sources(
     sources: Vec<xlsynth_pir::source_map::SourceRange>,
 ) -> Result<(BlockCodegenOutput, SourceMap), BlockCodegenError> {
     let mut map = SourceMap {
-        schema_version: 1,
         file_numbers: package
             .file_table
             .id_to_path

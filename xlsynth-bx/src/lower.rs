@@ -104,8 +104,8 @@ pub enum SourceTracking {
 }
 
 /// Lower with XLS source positions and, when requested, full BX expression
-/// ranges. Check with [crate::check_source_file_with_provenance] first.
-pub fn lower_module_with_sources(
+/// ranges.
+pub(crate) fn lower_module_with_sources(
     module: &CheckedModule,
     package: Package,
     reset: ResetBehavior,

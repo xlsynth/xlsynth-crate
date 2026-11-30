@@ -818,8 +818,7 @@ The read points to `reg result: u16` and the write points to
 `product + u16:1`. A guarded write also points to its conditions.
 Inlined BX helper operations can point to both the call and the definition.
 
-The map has `schema_version` (currently `1`), XLS `file_numbers`, optional
-BX `sources` and `signals`. Each signal records its emitted module, IR
+The map has XLS `file_numbers`, optional BX `sources`, and `signals`. Each signal records its emitted module, IR
 `node_id`, SV `expression`, standard XLS `positions` (zero-based), and
 zero-based `source_ids` into `sources`. An expression can be a wire name,
 inline logic, or the destination of a write. A null expression means the
