@@ -130,11 +130,18 @@ pub fn bx_test_command() -> Command {
 }
 
 pub fn bx2ir_command() -> Command {
-    add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package")).arg(
-        Arg::new("source-map-out")
-            .long("source-map-out")
-            .help("Write BX expression ranges as JSON and include source positions in IR"),
-    )
+    add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+        .arg(
+            Arg::new("source-positions")
+                .long("source-positions")
+                .action(ArgAction::SetTrue)
+                .help("Include standard XLS source positions in IR"),
+        )
+        .arg(
+            Arg::new("source-map-out").long("source-map-out").help(
+                "Write exact BX expression ranges as JSON and include source positions in IR",
+            ),
+        )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -327,7 +334,11 @@ fn compile_input(
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let dest = matches.get_one::<String>("source-map-out");
-    let (package, sources) = compile_input(matches, config, dest.is_some())?;
+    let (package, sources) = compile_input(
+        matches,
+        config,
+        dest.is_some() || matches.get_flag("source-positions"),
+    )?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)

@@ -552,6 +552,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 module: module.to_owned(),
                 node_id: node.text_id,
                 expression,
+                positions: node.pos.clone().unwrap_or_default(),
                 source_ids: index.resolve(&self.package.file_table, node),
             });
         }

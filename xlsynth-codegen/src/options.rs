@@ -80,6 +80,9 @@ pub struct SignalSource {
     pub module: String,
     pub node_id: usize,
     pub expression: Option<String>,
+    /// Standard XLS positions, even when no BX range catalog was supplied.
+    pub positions: Vec<xlsynth_pir::ir::Pos>,
+    /// Optional exact ranges in `SourceMap::sources`.
     pub source_ids: Vec<usize>,
 }
 
@@ -88,6 +91,8 @@ pub struct SignalSource {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SourceMap {
     pub schema_version: u32,
+    /// XLS file numbers referenced by the positions on each signal.
+    pub file_numbers: BTreeMap<usize, String>,
     pub sources: Vec<SourceRange>,
     pub signals: Vec<SignalSource>,
 }

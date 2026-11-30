@@ -58,16 +58,19 @@ pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
     }
 
     let package = inline_invokes_for_codegen(package, options.top.as_deref())?;
-    let output = if let Some(path) = matches.get_one::<String>("source-map-in") {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read source catalog '{path}'"))?;
-        let sources: Vec<xlsynth_pir::source_map::SourceRange> = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid source catalog '{path}'"))?;
+    let output = if let Some(dest) = matches.get_one::<String>("source-map-out") {
+        let sources = matches
+            .get_one::<String>("source-map-in")
+            .map(|path| {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("failed to read source catalog '{path}'"))?;
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("invalid source catalog '{path}'"))
+            })
+            .transpose()?
+            .unwrap_or_default();
         let (output, report) =
             xlsynth_codegen::emit_system_verilog_with_sources(&package, &options, sources)?;
-        let dest = matches
-            .get_one::<String>("source-map-out")
-            .expect("clap requires a map output");
         std::fs::write(dest, serde_json::to_vec_pretty(&report)?)
             .with_context(|| format!("failed to write SV source map '{dest}'"))?;
         output

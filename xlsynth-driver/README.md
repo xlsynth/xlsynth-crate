@@ -458,6 +458,7 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
+- `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
   IR for `block2sv`.
@@ -766,8 +767,8 @@ Flags:
 - `--module_name <NAME>` overrides the generated top module name.
 - `--array_index_bounds_checking <BOOL>` controls out-of-range array indexing
   (default: `true`).
-- `--source-map-in <CATALOG> --source-map-out <PATH>` writes a JSON map
-  from SV signals and expressions to BX ranges. Supply both flags together.
+- `--source-map-out <PATH>` maps emitted SV expressions to XLS node positions.
+  Add `--source-map-in <CATALOG>` for exact BX expression ranges.
 - `--separate_lines <BOOL>` emits combinational nodes as separate assignments
   (default: `false`).
 - `--max_inline_depth <DEPTH>` controls combinational expression inlining
@@ -795,8 +796,14 @@ xlsynth-driver block2sv input.block.ir \
 
 #### Trace an SV signal to BX
 
-For the `mul_inc.bx` example above, look up the BX expressions behind the
-register named `result`.
+Standard XLS positions are enough to locate a signal's source:
+
+```shell
+xlsynth-driver bx2ir mul_inc.bx --source-positions > mul_inc.ir
+xlsynth-driver block2sv mul_inc.ir --source-map-out sv-map.json > mul_inc.sv
+```
+
+To also recover the full expression behind register `result`:
 
 ```shell
 xlsynth-driver bx2ir mul_inc.bx --source-map-out ranges.json > mul_inc.ir
@@ -811,8 +818,9 @@ The read points to `reg result: u16` and the write points to
 `product + u16:1`. A guarded write also points to its conditions.
 Inlined BX helper operations can point to both the call and the definition.
 
-The map has `schema_version` (currently `1`), `sources` and `signals`.
-Each signal records its emitted module, IR `node_id`, SV `expression` and
+The map has `schema_version` (currently `1`), XLS `file_numbers`, optional
+BX `sources` and `signals`. Each signal records its emitted module, IR
+`node_id`, SV `expression`, standard XLS `positions` (zero-based), and
 zero-based `source_ids` into `sources`. An expression can be a wire name,
 inline logic, or the destination of a write. A null expression means the
 emitter has no SV value for that node. An empty list of IDs means none of its

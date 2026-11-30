@@ -34,7 +34,8 @@ pub fn emit_system_verilog(
     block::emit_package(package, options, None, None)
 }
 
-/// Emit RTL and a source map using the BX catalog from the same compilation.
+/// Emit RTL and map its expressions to standard XLS positions. An optional BX
+/// catalog supplies full expression ranges in addition to those positions.
 pub fn emit_system_verilog_with_sources(
     package: &Package,
     options: &BlockCodegenOptions,
@@ -42,6 +43,12 @@ pub fn emit_system_verilog_with_sources(
 ) -> Result<(BlockCodegenOutput, SourceMap), BlockCodegenError> {
     let mut map = SourceMap {
         schema_version: 1,
+        file_numbers: package
+            .file_table
+            .id_to_path
+            .iter()
+            .map(|(&id, path)| (id, path.clone()))
+            .collect(),
         sources,
         signals: Vec::new(),
     };

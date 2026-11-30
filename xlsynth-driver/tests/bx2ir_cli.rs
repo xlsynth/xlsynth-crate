@@ -1343,7 +1343,42 @@ fn unused(x: bits[1] id=1) -> bits[1] {
     assert!(!package.file_table.id_to_path.contains_key(&0));
     assert_eq!(package.file_table.id_to_path[&1], "linked.x");
     fs::write(root.join("plain.ir"), plain_ir)?;
+    // Standard XLS positions work without the optional BX expression catalog.
+    let positioned_ir = stdout(
+        root,
+        &[
+            "bx2ir",
+            "design.bx",
+            "--link-ir",
+            "linked.ir",
+            "--source-positions",
+        ],
+    )?;
+    assert_eq!(positioned_ir, traced_ir);
     fs::write(root.join("traced.ir"), traced_ir)?;
+    stdout(
+        root,
+        &[
+            "block2sv",
+            "traced.ir",
+            "--source-map-out",
+            "positions.json",
+        ],
+    )?;
+    let positioned: xlsynth_codegen::SourceMap =
+        serde_json::from_slice(&fs::read(root.join("positions.json"))?)?;
+    assert!(positioned.sources.is_empty());
+    assert!(
+        positioned
+            .signals
+            .iter()
+            .any(|s| s.positions.iter().any(|pos| {
+                positioned
+                    .file_numbers
+                    .get(&pos.fileno)
+                    .is_some_and(|path| path == "logic.bx")
+            }))
+    );
     let sv = |ir, separate, catalog: Option<&str>| {
         let mut args = vec!["block2sv", ir, "--separate-lines", separate];
         if let Some(catalog) = catalog {

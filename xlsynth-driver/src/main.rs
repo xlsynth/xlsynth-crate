@@ -2127,8 +2127,7 @@ fn main() {
                 .arg(
                     Arg::new("source-map-out")
                         .long("source-map-out")
-                        .requires("source-map-in")
-                        .help("JSON mapping emitted SV expressions to BX sources"),
+                        .help("JSON mapping emitted SV expressions to XLS positions and optional BX ranges"),
                 )
                 .arg(
                     Arg::new("input_file")
