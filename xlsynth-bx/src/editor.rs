@@ -1,0 +1,422 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Check one BX document against its editor buffers and disk imports.
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::ast::BodySpans;
+use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
+
+/// Diagnostics from a single check and paths whose creation or modification
+/// could change that result, including unsuccessful import candidates.
+#[derive(Debug)]
+pub struct EditorCheck {
+    pub diagnostics: Vec<EditorDiagnostic>,
+    pub dependencies: BTreeSet<PathBuf>,
+}
+
+/// One open BX buffer with its import identity and the client's filename.
+pub(crate) struct OpenFile<'a> {
+    pub(crate) identity: &'a Path,
+    pub(crate) path: &'a Path,
+    pub(crate) text: &'a str,
+}
+
+/// Unsaved BX buffers and import lookup observations for a single check.
+pub(crate) struct EditorFiles<'a> {
+    pub(crate) root: &'a Path,
+    open: BTreeMap<PathBuf, (&'a Path, &'a str)>,
+    dependencies: RefCell<BTreeSet<PathBuf>>,
+    imported_sources: RefCell<BTreeMap<PathBuf, String>>,
+    pub(crate) body_spans: RefCell<BTreeMap<String, BodySpans>>,
+    diagnostic: OnceCell<EditorDiagnostic>,
+}
+
+/// Resolve symlinks in the existing prefix of an unsaved document's path.
+pub fn editor_file_identity(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    for prefix in absolute.ancestors() {
+        if let Ok(mut identity) = fs::canonicalize(prefix) {
+            for component in absolute
+                .strip_prefix(prefix)
+                .expect("path ancestor")
+                .components()
+            {
+                match component {
+                    Component::ParentDir => {
+                        identity.pop();
+                    }
+                    Component::Normal(part) => identity.push(part),
+                    _ => { /* The relative suffix contains no root or drive prefix. */ }
+                }
+            }
+            return identity;
+        }
+    }
+    absolute
+}
+
+impl<'a> EditorFiles<'a> {
+    fn new(root: &'a Path, source: &'a str, open_bx: &'a BTreeMap<PathBuf, String>) -> Self {
+        let mut open: BTreeMap<_, _> = open_bx
+            .iter()
+            .map(|(p, text)| (editor_file_identity(p), (p.as_path(), text.as_str())))
+            .collect();
+        open.insert(editor_file_identity(root), (root, source));
+        Self {
+            root,
+            open,
+            dependencies: RefCell::new(BTreeSet::new()),
+            imported_sources: RefCell::new(BTreeMap::new()),
+            body_spans: RefCell::new(BTreeMap::new()),
+            diagnostic: OnceCell::new(),
+        }
+    }
+
+    /// Watch the lookup spelling as well as its physical file identity.
+    pub(crate) fn probe(&self, path: &Path, is_bx: bool) -> bool {
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        let identity = editor_file_identity(&absolute);
+        let mut dependencies = self.dependencies.borrow_mut();
+        dependencies.insert(absolute);
+        if is_bx && let Some(&(opened_path, _)) = self.open.get(&identity) {
+            dependencies.insert(opened_path.to_owned());
+            dependencies.insert(identity);
+            return true;
+        }
+        dependencies.insert(identity);
+        path.exists()
+    }
+
+    pub(crate) fn open_file(&self, path: &Path) -> Option<OpenFile<'_>> {
+        let (identity, &(path, text)) = self.open.get_key_value(&editor_file_identity(path))?;
+        Some(OpenFile {
+            identity,
+            path,
+            text,
+        })
+    }
+
+    pub(crate) fn record_diagnostic(&self, diagnostic: EditorDiagnostic) {
+        // Keep the deepest failure when an import stack unwinds.
+        let _ = self.diagnostic.set(diagnostic);
+    }
+
+    pub(crate) fn record_error(&self, path: &Path, error: &str) {
+        self.diagnostic
+            .get_or_init(|| EditorDiagnostic::error(path, bx_import::diagnostic(error.to_owned())));
+    }
+
+    pub(crate) fn remember_source(&self, path: &Path, source: String) {
+        self.imported_sources
+            .borrow_mut()
+            .insert(path.to_owned(), source);
+    }
+}
+
+/// Check a BX buffer with the same import precedence as the BX CLI. Import
+/// search includes the document's parent after the configured directories.
+/// Open BX files supply the current text even before their first save.
+pub fn check_editor_source(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    open_bx: &BTreeMap<PathBuf, String>,
+) -> EditorCheck {
+    let files = EditorFiles::new(path, source, open_bx);
+    let mut options = options.clone();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !options.additional_search_paths.contains(&parent)
+    {
+        options.additional_search_paths.push(parent);
+    }
+    let result = bx_import::read_editor(source, &options, &files)
+        .map_err(|error| {
+            files
+                .diagnostic
+                .get()
+                .cloned()
+                .unwrap_or_else(|| EditorDiagnostic::error(path, bx_import::diagnostic(error)))
+        })
+        .and_then(|(module, imports)| {
+            check::check_sources_for_editor(
+                &module,
+                imports,
+                &options,
+                path,
+                &files.body_spans.borrow(),
+            )
+        });
+    let diagnostics = match result {
+        Err(error) => vec![error],
+        Ok(checked) => {
+            let imported = files.imported_sources.borrow();
+            checked
+                .warnings()
+                .iter()
+                .map(|warning| {
+                    let text = warning.file.as_ref().map_or(source, |p| {
+                        imported.get(p).map(String::as_str).unwrap_or("")
+                    });
+                    EditorDiagnostic::from_warning(warning, path, text)
+                })
+                .collect()
+        }
+    };
+    EditorCheck {
+        diagnostics,
+        dependencies: files.dependencies.into_inner(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EditorSeverity;
+    use std::error::Error;
+    use tempfile::tempdir;
+
+    #[test]
+    fn open_bx_buffers_override_disk_in_transitive_imports() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let facade = directory.path().join("facade.bx");
+        let leaf = directory.path().join("leaf.bx");
+        fs::write(&leaf, "pub fn value() -> u16 { u16:3 }")?;
+        let source = "use facade; fn main() -> u8 { facade::get() }";
+        let open = BTreeMap::from([
+            (
+                facade.clone(),
+                "use leaf; pub fn get() -> u8 { leaf::value() }".to_owned(),
+            ),
+            (leaf.clone(), "pub fn value() -> u8 { u8:1 }".to_owned()),
+        ]);
+        let options = ImportOptions::default();
+        let result = check_editor_source(source, &root, &options, &open);
+        assert_eq!(result.diagnostics, []);
+        assert!(result.dependencies.contains(&facade));
+        assert!(result.dependencies.contains(&leaf));
+        // A higher-priority DSLX file appearing would change resolution.
+        assert!(result.dependencies.contains(&leaf.with_extension("x")));
+        assert!(!facade.exists());
+        assert_eq!(
+            fs::read_to_string(&leaf)?,
+            "pub fn value() -> u16 { u16:3 }"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn newly_opened_file_fixes_a_missing_import_then_reports_its_own_syntax_error()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let missing = directory.path().join("pending.bx");
+        let source = "use pending; fn main() -> u8 { pending::get() }";
+        let options = ImportOptions::default();
+        let mut open = BTreeMap::new();
+        let failed = check_editor_source(source, &root, &options, &open);
+        assert_eq!(failed.diagnostics.len(), 1);
+        assert!(failed.dependencies.contains(&missing));
+        open.insert(missing.clone(), "pub fn get() -> u8 { u8:0 }".into());
+        assert_eq!(
+            check_editor_source(source, &root, &options, &open).diagnostics,
+            []
+        );
+        let broken = "pub fn get() -> u8 { € }";
+        open.insert(missing.clone(), broken.into());
+        let failed = check_editor_source(source, &root, &options, &open);
+        let [diagnostic] = failed.diagnostics.as_slice() else {
+            panic!("{failed:?}")
+        };
+        assert_eq!(diagnostic.file, missing);
+        assert_eq!(diagnostic.severity, EditorSeverity::Error);
+        let span = diagnostic.span.expect("BX syntax error has a source range");
+        assert_eq!(&broken[span.start..span.end], "€");
+        Ok(())
+    }
+
+    #[test]
+    fn imported_use_and_declaration_errors_keep_their_source_file() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let facade = directory.path().join("facade.bx");
+        let lib = directory.path().join("lib.bx");
+        fs::write(directory.path().join("external.x"), "pub const N = u32:8;")?;
+        let mut open = BTreeMap::from([(facade, "use lib;".to_owned())]);
+        for (source, expected) in [
+            ("use missing;", "could not resolve DSLX use 'missing'"),
+            (
+                "pub struct Rec { a: Rec }",
+                "recursive struct dependency involving 'Rec'",
+            ),
+            (
+                "extern block foo(clk, x: u8, x: u8) -> u8;",
+                "extern block 'foo': duplicate name 'x'",
+            ),
+            (
+                "pub block stage(clk, x: u8) -> u8 @1 { x }",
+                "block 'stage': expected cycle 1, got cycle 0",
+            ),
+            (
+                "pub fn a(x: u8) -> u8 { a(x) }",
+                "recursive function dependency involving 'a'",
+            ),
+            (
+                "#![require_define_before_use]\npub fn sample() -> u8 { next() } fn next() -> u8 { u8:1 }",
+                "in 'sample': 'next' is declared later in the module",
+            ),
+            (
+                "use external::N; pub fn sample() -> u8 { u8:N:2 }",
+                "in 'sample': 'N' does not name a type in literal annotation",
+            ),
+            (
+                r#"pub block stage(clk, x: bool) -> bool { assert!(x, "x"); x }"#,
+                "block 'stage': assertion label 'x' collides with a port",
+            ),
+        ] {
+            open.insert(lib.clone(), source.to_owned());
+            let result =
+                check_editor_source("use facade;", &root, &ImportOptions::default(), &open);
+            let [error] = result.diagnostics.as_slice() else {
+                panic!("{source}: {result:?}")
+            };
+            assert_eq!(error.file, lib, "{source}");
+            assert_eq!(error.message, expected, "{source}");
+            assert_eq!(error.severity, EditorSeverity::Error);
+            let direct = check_editor_source(source, &lib, &ImportOptions::default(), &open);
+            assert_eq!(result.diagnostics, direct.diagnostics, "{source}");
+            if source.contains("assert!") {
+                let span = error.span.expect("assertion label collision has a span");
+                assert_eq!(&source[span.start..span.end], "assert!");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_typecheck_error_points_to_the_bx_file_containing_the_use()
+    -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let lib = directory.path().join("lib.bx");
+        fs::write(
+            directory.path().join("valid.x"),
+            "pub fn ok() -> u8 { u8:1 }",
+        )?;
+        fs::write(
+            directory.path().join("broken.x"),
+            "pub fn value() -> u8 { u16:0 }",
+        )?;
+        let open = BTreeMap::from([(lib.clone(), "use valid; use broken;".to_owned())]);
+        let result = check_editor_source("use lib;", &root, &ImportOptions::default(), &open);
+        let [error] = result.diagnostics.as_slice() else {
+            panic!("{result:?}")
+        };
+        assert_eq!(error.file, lib);
+        assert!(
+            error.message.starts_with("checking use 'broken':"),
+            "{error:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_scope_returned_directly_by_a_function_keeps_the_output_span() {
+        let output = "{ let x:u8 = true; x }";
+        let source = format!("fn f() -> u8 {{ {output} }}");
+        let result = check_editor_source(
+            &source,
+            Path::new("root.bx"),
+            &ImportOptions::default(),
+            &BTreeMap::new(),
+        );
+        let [error] = result.diagnostics.as_slice() else {
+            panic!("{result:?}")
+        };
+        let span = error.span.expect("outer output has a source range");
+        assert_eq!(&source[span.start..span.end], output);
+    }
+
+    #[test]
+    fn specialization_error_uses_the_imported_buffers_body_span() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let lib = directory.path().join("generic.bx");
+        fs::write(&lib, "pub fn id<W:u32>(x:uN[W]) -> uN[W] { x }")?;
+        let unsaved = "// unsaved λ\npub fn id<W:u32>(x:uN[W]) -> uN[W] {\n    u32:42\n}";
+        let open = BTreeMap::from([(lib.clone(), unsaved.to_owned())]);
+        let result = check_editor_source(
+            "use generic; fn main(x:u8) -> u8 { generic::id(x) }",
+            &root,
+            &ImportOptions::default(),
+            &open,
+        );
+        let [error] = result.diagnostics.as_slice() else {
+            panic!("{result:?}")
+        };
+        assert_eq!(error.file, lib);
+        assert_eq!(error.severity, EditorSeverity::Error);
+        let span = error
+            .span
+            .expect("specialization output has a source range");
+        assert_eq!(&unsaved[span.start..span.end], "u32:42");
+        Ok(())
+    }
+
+    #[test]
+    fn dslx_precedes_bx_and_tracks_transitive_disk_imports() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().join("root.bx");
+        let facade = directory.path().join("facade.x");
+        let width = directory.path().join("width.x");
+        fs::write(&width, "pub type Width = u8;")?;
+        fs::write(
+            &facade,
+            "import width; pub fn get() -> width::Width { u8:1 }",
+        )?;
+        let open = BTreeMap::from([(facade.with_extension("bx"), "malformed unsaved BX".into())]);
+        let result = check_editor_source(
+            "use facade; fn main() -> u8 { facade::get() }",
+            &root,
+            &ImportOptions::default(),
+            &open,
+        );
+        assert_eq!(result.diagnostics, []);
+        assert!(result.dependencies.contains(&facade));
+        assert!(result.dependencies.contains(&width));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unsaved_bx_under_a_symlink_retains_its_open_filename() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let real = directory.path().join("modules");
+        let alias = directory.path().join("alias");
+        fs::create_dir(&real)?;
+        std::os::unix::fs::symlink(&real, &alias)?;
+        let opened = alias.join("lib.bx");
+        let lib_source = "pub block passthrough(clk, x:u8) -> u8 { x }";
+        let open = BTreeMap::from([(opened.clone(), lib_source.into())]);
+        let result = check_editor_source(
+            "use lib;",
+            &real.join("root.bx"),
+            &ImportOptions::default(),
+            &open,
+        );
+        let [warning] = result.diagnostics.as_slice() else {
+            panic!("{result:?}")
+        };
+        assert_eq!(warning.file, opened);
+        assert_eq!(warning.severity, EditorSeverity::Warning);
+        let span = warning.span.expect("block name span");
+        assert_eq!(&lib_source[span.start..span.end], "passthrough");
+        assert!(result.dependencies.contains(&opened));
+        assert!(result.dependencies.contains(&real.join("lib.bx")));
+        Ok(())
+    }
+}

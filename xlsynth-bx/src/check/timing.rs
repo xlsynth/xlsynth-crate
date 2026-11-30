@@ -46,7 +46,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_pir::IrValue;
 
-use super::StructTable;
+use super::{CheckFailure, StructTable};
 use crate::ast::{BinaryOp, OutputCycles, Param, Type};
 use crate::typed::{
     AvailableFunctions, CheckedBlock, CheckedStmt, TypedExpr, TypedExprKind as K, TypedMatchArm,
@@ -64,7 +64,7 @@ pub(super) fn check_blocks(
     structs: &StructTable<'_>,
     invariant_harnesses: &BTreeSet<&str>,
     functions: &AvailableFunctions,
-) -> Result<(), String> {
+) -> Result<(), CheckFailure> {
     // In BX, `#[invariant] ... -> bool @0` promises stage 0 for the
     // returned Boolean. The harness exposes it as tuple field 0, followed
     // by the lemmas. Passing just "out" makes check_outputs visit field 0
@@ -103,7 +103,8 @@ pub(super) fn check_blocks(
             _ => check_outputs(block, expected, ports, structs, &children, None),
         };
         if let Err(error) = result {
-            report_timing_error(block, error, invariant, &children)?;
+            report_timing_error(block, error, invariant, &children)
+                .map_err(|message| CheckFailure::declaration(&block.source_name, message))?;
         }
         // Keep deferred errors visible so callers can defer in turn. Only
         // successful children supply stage information to an instance.

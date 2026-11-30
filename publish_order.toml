@@ -17,6 +17,7 @@ crates = [
     "xlsynth-aug-opt",
     "xlsynth-codegen",
     "xlsynth-bx",
+    "xlsynth-bx-ls",
     "xlsynth-estimator",
     "xlsynth-mcmc-pir",
     "xlsynth-autocov",

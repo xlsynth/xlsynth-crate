@@ -1251,6 +1251,13 @@ pub struct SourceSpan {
     pub end: usize,
 }
 
+/// Ranges of the top-level statements and trailing expression in a source body.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BodySpans {
+    pub(crate) statements: Vec<SourceSpan>,
+    pub(crate) output: SourceSpan,
+}
+
 /// The source snapshot used to render BX diagnostics.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceFile {

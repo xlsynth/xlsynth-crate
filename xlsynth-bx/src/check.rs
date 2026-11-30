@@ -5,6 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
+use std::path::Path;
 use std::rc::Rc;
 use xlsynth_pir::ir::Type as IrType;
 use xlsynth_pir::ir_value_utils::{ir_bits_to_usize, zero_ir_value_for_type};
@@ -12,10 +13,10 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ImportOptions;
 use crate::ast::{
-    BinaryOp, Block, BlockStages, CallbackParam, Expr, ExternBlock, ExternFn, ForIterable,
-    Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern, Module, Param,
-    SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef, StructLiteralArgs,
-    StructSplat, Type, UnaryOp, WidthSliceType,
+    BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
+    ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
+    Module, Param, SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef,
+    StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
 use crate::infer_literal::{
@@ -853,6 +854,7 @@ fn bits_copy_work(bits: &IrBits) -> usize {
 /// Source declaration indices for lookup during checking.
 #[derive(Default)]
 struct Declarations<'a> {
+    body_spans: Option<&'a BTreeMap<String, BodySpans>>,
     warnings: RefCell<WarningCollector<'a>>,
     /// Pure tests observe IR contracts in discarded tuple fields and array
     /// iterables erased during unrolling.
@@ -2183,7 +2185,7 @@ enum Visit {
 fn dependency_order<'a>(
     kind: &str,
     graph: &[(&'a str, Vec<&'a str>)],
-) -> Result<Vec<usize>, String> {
+) -> Result<Vec<usize>, (usize, String)> {
     fn visit(
         i: usize,
         kind: &str,
@@ -2192,11 +2194,14 @@ fn dependency_order<'a>(
         status: &mut [Visit],
         order: &mut Vec<usize>,
         remaining: usize,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, (usize, String)> {
         let too_deep = || {
-            format!(
-                "{kind} dependency depth exceeds {MAX_ELABORATION_DEPTH} levels at '{}'",
-                graph[i].0
+            (
+                i,
+                format!(
+                    "{kind} dependency depth exceeds {MAX_ELABORATION_DEPTH} levels at '{}'",
+                    graph[i].0
+                ),
             )
         };
         if remaining == 0 {
@@ -2206,18 +2211,21 @@ fn dependency_order<'a>(
             Visit::Complete(depth) if depth > remaining => return Err(too_deep()),
             Visit::Complete(depth) => return Ok(depth),
             Visit::Active => {
-                return Err(format!(
-                    "recursive {kind} dependency involving '{}'",
-                    graph[i].0
+                return Err((
+                    i,
+                    format!("recursive {kind} dependency involving '{}'", graph[i].0),
                 ));
             }
             Visit::Unseen => status[i] = Visit::Active,
         }
         let mut depth = 1;
         for dep in &graph[i].1 {
-            let next = *indices
-                .get(dep)
-                .ok_or_else(|| format!("{} in '{}'", unknown_declaration(kind, dep), graph[i].0))?;
+            let next = *indices.get(dep).ok_or_else(|| {
+                (
+                    i,
+                    format!("{} in '{}'", unknown_declaration(kind, dep), graph[i].0),
+                )
+            })?;
             let child_depth = visit(next, kind, graph, indices, status, order, remaining - 1)?;
             depth = depth.max(child_depth + 1);
         }
@@ -2271,14 +2279,112 @@ pub(crate) fn check_sources(
     check_sources_with_tests(root, imports, options, None)
 }
 
+/// A checking failure with its originating declaration and optional body span.
+pub(crate) struct CheckFailure {
+    owner: Option<String>,
+    span: Option<SourceSpan>,
+    pub(crate) message: String,
+    /// Import prefix needed by text-only CLI diagnostics.
+    pub(crate) import_context: Option<String>,
+}
+
+impl CheckFailure {
+    fn in_body(owner: &str, span: Option<SourceSpan>, message: String) -> Self {
+        Self {
+            owner: Some(owner.to_owned()),
+            span,
+            message,
+            import_context: None,
+        }
+    }
+
+    fn with_context(mut self, owner: &str, context: String) -> Self {
+        self.owner.get_or_insert_with(|| owner.to_owned());
+        self.message = format!("{context}: {}", self.message);
+        self
+    }
+
+    pub(crate) fn declaration(owner: &str, message: String) -> Self {
+        Self::in_body(owner, None, message)
+    }
+}
+
+impl From<String> for CheckFailure {
+    fn from(message: String) -> Self {
+        Self {
+            owner: None,
+            span: None,
+            message,
+            import_context: None,
+        }
+    }
+}
+
+impl From<&str> for CheckFailure {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+/// Check the editor snapshot and resolve the failing declaration's source file.
+pub(crate) fn check_sources_for_editor(
+    root: &Module,
+    imports: crate::bx_import::SourceImports<'_>,
+    options: &ImportOptions<'_>,
+    root_path: &Path,
+    body_spans: &BTreeMap<String, BodySpans>,
+) -> Result<CheckedModule, crate::EditorDiagnostic> {
+    let paths: BTreeMap<_, _> = imports
+        .libraries
+        .iter()
+        .flat_map(|linked| {
+            linked
+                .library_modules
+                .iter()
+                .map(|(name, info)| (name.clone(), info.path.clone()))
+        })
+        .collect();
+    check_sources_impl(root, imports, options, None, Some(body_spans)).map_err(|error| {
+        let subject = error
+            .owner
+            .as_deref()
+            .and_then(crate::bx_import::library_item)
+            .map(|(subject, _)| subject);
+        let file = subject
+            .and_then(|name| paths.get(name))
+            .map_or(root_path, |p| p.as_path());
+        crate::EditorDiagnostic {
+            file: file.to_owned(),
+            span: error.span,
+            message: crate::bx_import::diagnostic_in_module(error.message, subject),
+            severity: crate::EditorSeverity::Error,
+        }
+    })
+}
+
 /// Elaborate test-only harnesses before draining the shared specialization
 /// queues.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
-    mut tests: Option<&mut crate::test_runner::TestSuite>,
+    tests: Option<&mut crate::test_runner::TestSuite>,
 ) -> Result<CheckedModule, String> {
+    check_sources_impl(root, imports, options, tests, None).map_err(|error| {
+        match error.import_context {
+            Some(context) => format!("{context}: {}", error.message),
+            None => error.message,
+        }
+    })
+}
+
+fn check_sources_impl(
+    root: &Module,
+    imports: crate::bx_import::SourceImports<'_>,
+    options: &ImportOptions<'_>,
+    mut tests: Option<&mut crate::test_runner::TestSuite>,
+    body_spans: Option<&BTreeMap<String, BodySpans>>,
+) -> Result<CheckedModule, CheckFailure> {
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
     let mut names = BTreeSet::new();
@@ -2286,31 +2392,45 @@ pub(crate) fn check_sources_with_tests(
         let leaf = path.binding().ok_or("empty DSLX use path")?;
         let name = linked.map_or(leaf, |l| l.dslx_bindings[i].as_str());
         if !names.insert(name.to_owned()) {
-            return Err(format!("duplicate use binding '{name}'"));
+            return Err(CheckFailure::declaration(
+                name,
+                format!("duplicate use binding '{name}'"),
+            ));
         }
     }
     for f in &module.externs {
         if let Some((qualifier, _)) = f.name.split_once("::")
             && names.contains(qualifier)
         {
-            return Err(format!(
-                "extern fn '{}' conflicts with use binding '{qualifier}'",
-                f.name
+            return Err(CheckFailure::declaration(
+                &f.name,
+                format!(
+                    "extern fn '{}' conflicts with use binding '{qualifier}'",
+                    f.name
+                ),
             ));
         }
     }
+    let mut declare_item =
+        |name: &str| declare(&mut names, name).map_err(|e| CheckFailure::declaration(name, e));
     for constant in &module.constants {
         let source_name = constant.name.as_str();
         let name = linked
             .and_then(|_| crate::bx_import::library_item(source_name))
             .map_or(source_name, |(_, n)| n);
         if !(crate::parser::is_use_identifier(name) || name == "self") {
-            return Err(format!("invalid module constant name '{name}'"));
+            return Err(CheckFailure::declaration(
+                source_name,
+                format!("invalid module constant name '{name}'"),
+            ));
         }
         if is_dslx_builtin_value(name) || is_dslx_builtin_type(name) {
-            return Err(format!("constant '{name}' shadows a builtin"));
+            return Err(CheckFailure::declaration(
+                source_name,
+                format!("constant '{name}' shadows a builtin"),
+            ));
         }
-        declare(&mut names, source_name)?;
+        declare_item(source_name)?;
     }
     let mut resolver = ImportResolver::with_bindings(
         &module.uses,
@@ -2326,30 +2446,40 @@ pub(crate) fn check_sources_with_tests(
         let name =
             crate::bx_import::library_item(&alias.name).map_or(alias.name.as_str(), |(_, n)| n);
         if !(crate::parser::is_use_identifier(name) || name == "self") {
-            return Err(format!("invalid type alias name '{name}'"));
+            return Err(CheckFailure::declaration(
+                &alias.name,
+                format!("invalid type alias name '{name}'"),
+            ));
         }
-        declare(&mut names, &alias.name)?;
+        declare_item(&alias.name)?;
     }
     for def in &module.enums {
         let name = crate::bx_import::library_item(&def.name).map_or(def.name.as_str(), |(_, n)| n);
         if !(crate::parser::is_use_identifier(name) || name == "self") {
-            return Err(format!("invalid enum name '{name}'"));
+            return Err(CheckFailure::declaration(
+                &def.name,
+                format!("invalid enum name '{name}'"),
+            ));
         }
-        declare(&mut names, &def.name)?;
+        declare_item(&def.name)?;
     }
     for def in &module.structs {
-        declare(&mut names, &def.name)?;
+        declare_item(&def.name)?;
         if def.name.contains("::") {
-            return Err(format!(
-                "BX struct '{}' must have an unqualified name",
-                def.name
+            return Err(CheckFailure::declaration(
+                &def.name,
+                format!("BX struct '{}' must have an unqualified name", def.name),
             ));
         }
         let mut fields = BTreeSet::new();
         for field in &def.fields {
-            declare(&mut fields, &field.name).map_err(|e| format!("struct '{}': {e}", def.name))?;
+            declare(&mut fields, &field.name).map_err(|e| {
+                CheckFailure::declaration(&def.name, format!("struct '{}': {e}", def.name))
+            })?;
         }
-        structs.register_template(def)?;
+        structs
+            .register_template(def)
+            .map_err(|e| CheckFailure::declaration(&def.name, e))?;
         if !def.is_parametric() {
             structs.declared_records.insert(&def.name, def);
         }
@@ -2364,6 +2494,7 @@ pub(crate) fn check_sources_with_tests(
         });
     }
     let mut declarations = Declarations {
+        body_spans,
         needs_constexpr_operands: source_patterns::needs_constexpr_operands(
             module,
             tests.is_some(),
@@ -2412,14 +2543,14 @@ pub(crate) fn check_sources_with_tests(
         );
     }
     for f in &module.externs {
-        declare(&mut names, &f.name)?;
+        declare_item(&f.name)?;
     }
     for f in &module.functions {
-        declare(&mut names, &f.name)?;
+        declare_item(&f.name)?;
         if f.name.contains("::") {
-            return Err(format!(
-                "BX function '{}' must have an unqualified name",
-                f.name
+            return Err(CheckFailure::declaration(
+                &f.name,
+                format!("BX function '{}' must have an unqualified name", f.name),
             ));
         }
     }
@@ -2434,9 +2565,12 @@ pub(crate) fn check_sources_with_tests(
                 .map(|b| (&b.name, &b.clock, &b.reset)),
         )
     {
-        declare(&mut names, name)?;
+        declare_item(name)?;
         if clock.is_none() && reset.is_some() {
-            return Err(format!("block '{name}': a reset port requires a clock"));
+            return Err(CheckFailure::declaration(
+                name,
+                format!("block '{name}': a reset port requires a clock"),
+            ));
         }
     }
     let mut harness_names = Vec::new();
@@ -2463,11 +2597,17 @@ pub(crate) fn check_sources_with_tests(
                 // An unlinked module retains its qualified source spelling.
                 // Only the qualifier's scope matters after the outer type wins.
                 if !names.contains(head) {
-                    return Err(format!("unknown name '{head}' in literal annotation"));
+                    return Err(CheckFailure::declaration(
+                        owner,
+                        format!("unknown name '{head}' in literal annotation"),
+                    ));
                 }
                 continue;
             }
-            let is_type = match resolver.lookup(name)? {
+            let is_type = match resolver
+                .lookup(name)
+                .map_err(|e| CheckFailure::declaration(owner, e))?
+            {
                 Some((subject, member)) => resolver.has_public_type(&subject, &member),
                 None => {
                     declarations.type_aliases.contains_key(name.as_str())
@@ -2477,8 +2617,9 @@ pub(crate) fn check_sources_with_tests(
                 }
             };
             if !is_type {
-                return Err(format!(
-                    "in '{owner}': '{name}' does not name a type in literal annotation"
+                return Err(CheckFailure::declaration(
+                    owner,
+                    format!("in '{owner}': '{name}' does not name a type in literal annotation"),
                 ));
             }
         }
@@ -2503,9 +2644,12 @@ pub(crate) fn check_sources_with_tests(
             if !library.map_or(root.allow_block_reset_signal, |m| {
                 m.allow_block_reset_signal
             }) {
-                return Err(format!(
-                    "block '{}': declaring an explicit reset signal requires #![allow(block_reset_signal)] in the defining module; omit `rst` to infer reset",
-                    b.name
+                return Err(CheckFailure::declaration(
+                    &b.name,
+                    format!(
+                        "block '{}': declaring an explicit reset signal requires #![allow(block_reset_signal)] in the defining module; omit `rst` to infer reset",
+                        b.name
+                    ),
                 ));
             }
         }
@@ -2516,11 +2660,14 @@ pub(crate) fn check_sources_with_tests(
             functions: Some(&mut function_registry),
         };
         if b.is_parametric() {
-            generic_blocks::validate_declaration(b)
-                .map_err(|e| format!("block '{}': {e}", b.name))?;
+            generic_blocks::validate_declaration(b).map_err(|e| {
+                CheckFailure::declaration(&b.name, format!("block '{}': {e}", b.name))
+            })?;
             let bindings = Bindings::new(&b.type_params);
-            let template = BlockTemplate::new(b, &bindings, dimensions, &mut types)
-                .map_err(|e| format!("block '{}': {e}", b.name))?;
+            let template =
+                BlockTemplate::new(b, &bindings, dimensions, &mut types).map_err(|e| {
+                    CheckFailure::declaration(&b.name, format!("block '{}': {e}", b.name))
+                })?;
             declarations.has_block_value_parametrics |= !b.value_parametrics.is_empty();
             declarations.templates.insert(&b.name, template);
             continue;
@@ -2532,8 +2679,11 @@ pub(crate) fn check_sources_with_tests(
             None,
             dimensions,
             &mut types,
-        )?;
-        structs.update_imports(&resolver)?;
+        )
+        .map_err(|e| CheckFailure::declaration(&b.name, e))?;
+        structs
+            .update_imports(&resolver)
+            .map_err(|e| CheckFailure::declaration(&b.name, e))?;
         declarations
             .add_block(
                 &b.name,
@@ -2543,7 +2693,7 @@ pub(crate) fn check_sources_with_tests(
                 result,
                 &structs,
             )
-            .map_err(|e| format!("block '{}': {e}", b.name))?;
+            .map_err(|e| CheckFailure::declaration(&b.name, format!("block '{}': {e}", b.name)))?;
     }
     let mut extern_blocks = Vec::with_capacity(module.extern_blocks.len());
     for b in &module.extern_blocks {
@@ -2559,8 +2709,11 @@ pub(crate) fn check_sources_with_tests(
                 structs: &mut structs,
                 functions: Some(&mut function_registry),
             },
-        )?;
-        structs.update_imports(&resolver)?;
+        )
+        .map_err(|e| CheckFailure::declaration(&b.name, e))?;
+        structs
+            .update_imports(&resolver)
+            .map_err(|e| CheckFailure::declaration(&b.name, e))?;
         // The extern's reset is a role. Its physical name comes from linked
         // IR, so a data output can use the BX role's spelling.
         declarations
@@ -2572,7 +2725,9 @@ pub(crate) fn check_sources_with_tests(
                 result.clone(),
                 &structs,
             )
-            .map_err(|e| format!("extern block '{}': {e}", b.name))?;
+            .map_err(|e| {
+                CheckFailure::declaration(&b.name, format!("extern block '{}': {e}", b.name))
+            })?;
         extern_blocks.push(ExternBlock {
             name: b.name.clone(),
             clock: b.clock.clone(),
@@ -2594,7 +2749,7 @@ pub(crate) fn check_sources_with_tests(
             &mut specializations,
             &mut function_registry,
         )
-        .map_err(|e| format!("block '{}': {e}", block.name))?;
+        .map_err(|e| e.with_context(&block.name, format!("block '{}'", block.name)))?;
         declarations
             .warnings
             .borrow_mut()
@@ -2627,7 +2782,7 @@ pub(crate) fn check_sources_with_tests(
         for (property, harness) in module.invariants.iter().zip(invariant_harnesses) {
             let block = &property.block;
             if block.clock.is_none() {
-                return Err(format!("invariant '{}' requires a clock", block.name));
+                return Err(format!("invariant '{}' requires a clock", block.name).into());
             }
             let (params, result) = resolve_signature(
                 &block.params,
@@ -2642,10 +2797,9 @@ pub(crate) fn check_sources_with_tests(
                 },
             )?;
             if bits(&result) != Some((false, 1)) {
-                return Err(format!(
-                    "invariant '{}' must return bool, got {result}",
-                    block.name
-                ));
+                return Err(
+                    format!("invariant '{}' must return bool, got {result}", block.name).into(),
+                );
             }
             let mut fields = vec![result];
             fields.resize(property.lemmas.len() + 1, Type::Bool);
@@ -2666,7 +2820,7 @@ pub(crate) fn check_sources_with_tests(
                 &mut specializations,
                 &mut function_registry,
             )
-            .map_err(|e| format!("invariant '{}': {e}", block.name))?
+            .map_err(|e| e.with_context(&block.name, format!("invariant '{}'", block.name)))?
             .block;
             body.name.clone_from(&harness);
             suite.invariants.push(crate::test_runner::InvariantProgram {
@@ -2689,7 +2843,12 @@ pub(crate) fn check_sources_with_tests(
             &mut specializations,
             &mut function_registry,
         )
-        .map_err(|e| format!("block '{}' ({}): {e}", spec.block.name, spec.name))?;
+        .map_err(|e| {
+            e.with_context(
+                &spec.block.name,
+                format!("block '{}' ({})", spec.block.name, spec.name),
+            )
+        })?;
         declarations
             .warnings
             .borrow_mut()
@@ -2710,7 +2869,12 @@ pub(crate) fn check_sources_with_tests(
         graph.push((block.name.as_str(), children));
     }
     graph.extend(extern_blocks.iter().map(|b| (b.name.as_str(), Vec::new())));
-    let order = dependency_order("block", &graph)?;
+    let order = dependency_order("block", &graph).map_err(|(i, message)| {
+        let owner = checked
+            .get(i)
+            .map_or(graph[i].0, |b| b.source_name.as_str());
+        CheckFailure::declaration(owner, message)
+    })?;
     let mut checked: Vec<_> = checked.into_iter().map(Some).collect();
     let mut blocks: Vec<_> = order
         .into_iter()
@@ -2723,7 +2887,12 @@ pub(crate) fn check_sources_with_tests(
         .flat_map(|suite| &suite.invariants)
         .map(|invariant| invariant.harness.as_str())
         .collect();
-    check_block_names_and_infer_resets(&mut blocks, &extern_blocks, &invariant_harnesses)?;
+    check_block_names_and_infer_resets(
+        &mut blocks,
+        &extern_blocks,
+        &invariant_harnesses,
+        body_spans.is_some(),
+    )?;
     // A parent may call a generic child defined later in the file. At this
     // point its concrete specialization appears before the parent in `blocks`.
     timing::check_blocks(
@@ -2802,24 +2971,43 @@ fn check_block_names_and_infer_resets(
     blocks: &mut [CheckedBlock],
     externs: &[ExternBlock],
     invariant_harnesses: &BTreeSet<&str>,
-) -> Result<(), String> {
+    for_editor: bool,
+) -> Result<(), CheckFailure> {
     let mut resetful: BTreeMap<_, _> = externs
         .iter()
         .filter(|b| b.reset.is_some())
         .map(|b| (b.name.as_str(), b.name.as_str()))
         .collect();
     for block in blocks {
+        let failure = |message| CheckFailure::declaration(&block.source_name, message);
         let mut labels = BTreeMap::new();
         collect_assertion_labels(&block.statements, &mut labels)
-            .map_err(|e| format!("block '{}': {e}", block.source_name))?;
+            .map_err(|e| failure(format!("block '{}': {e}", block.source_name)))?;
         if !labels.is_empty()
             && let Some((name, kind, position)) = fixed_hardware_names(block)
                 .find_map(|(name, kind)| labels.get(name).map(|position| (name, kind, position)))
         {
-            return Err(format!(
-                "block '{}': {}: assertion label '{name}' collides with a {kind}",
-                block.source_name,
-                position.location(block.source.as_ref())
+            let location = if for_editor {
+                String::new()
+            } else {
+                format!("{}: ", position.location(block.source.as_ref()))
+            };
+            let span = block.source.as_ref().and_then(|source| {
+                let start = crate::editor_diagnostic::byte_offset(&source.text, *position)?;
+                source.text[start..]
+                    .starts_with("assert!")
+                    .then_some(SourceSpan {
+                        start,
+                        end: start + "assert!".len(),
+                    })
+            });
+            return Err(CheckFailure::in_body(
+                &block.source_name,
+                span,
+                format!(
+                    "block '{}': {location}assertion label '{name}' collides with a {kind}",
+                    block.source_name
+                ),
             ));
         }
         if block.reset.is_none() {
@@ -2831,10 +3019,10 @@ fn check_block_names_and_infer_resets(
                         ..
                     } => {
                         if invariant_harnesses.contains(block.name.as_str()) {
-                            return Err(format!(
+                            return Err(failure(format!(
                                 "invariant '{}': initializer on register '{name}' requires a reset",
                                 block.source_name
-                            ));
+                            )));
                         }
                     }
                     CheckedStmt::Inst {
@@ -2845,10 +3033,10 @@ fn check_block_names_and_infer_resets(
                             continue;
                         };
                         if invariant_harnesses.contains(block.name.as_str()) {
-                            return Err(format!(
+                            return Err(failure(format!(
                                 "invariant '{}': instance '{name}' of '{child}' requires a parent reset",
                                 block.source_name
-                            ));
+                            )));
                         }
                     }
                     // Register and instance declarations are unconditional.
@@ -3086,6 +3274,12 @@ struct BodyChecker<'a, 'm> {
     wires: BTreeMap<String, bool>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
+    /// The next lexical scope is the outer function body whose statement spans
+    /// were recorded. Nested scopes retain their enclosing statement's span.
+    function_body_spans: Option<&'m BodySpans>,
+    /// A failure from a nested function specialization, before the surrounding
+    /// expression checker adds its own diagnostic context.
+    specialization_error: Option<Box<CheckFailure>>,
     statements: Vec<CheckedStmt>,
     /// Source names bound by currently active loop iterations.
     loop_values: BTreeMap<String, TypedExpr>,
@@ -3512,6 +3706,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
             statement_span: None,
+            function_body_spans: None,
+            specialization_error: None,
             statements: Vec::new(),
             loop_values: BTreeMap::new(),
             function_values: BTreeMap::new(),
@@ -3528,6 +3724,18 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             constant_budgets: ConstantBudgets::default(),
             unroll_binding_count: 0,
         }
+    }
+
+    /// Retain the callee's location if its error propagated to this body.
+    /// Speculative inference may have discarded an earlier callee error.
+    fn body_failure(&mut self, owner: &str, message: String) -> CheckFailure {
+        if let Some(mut nested) = self.specialization_error.take()
+            && message.ends_with(&nested.message)
+        {
+            nested.message = message;
+            return *nested;
+        }
+        CheckFailure::in_body(owner, self.statement_span, message)
     }
 
     /// Make a formal's type available to later annotations and the body.
@@ -3593,6 +3801,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.bind_data_parameter(&p.name, &p.ty);
         }
         let body = self.infer_function_bindings(&function.body, &interface.result)?;
+        let spans = self
+            .decls
+            .body_spans
+            .and_then(|all| all.get(&function.name));
+        self.statement_span = spans.map(|s| s.output);
+        // With no outer statements, a scope here belongs to the output
+        // expression and its statements share the enclosing output span.
+        self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
         let output = self
             .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
@@ -3626,7 +3842,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         structs: &'a mut StructTable<'m>,
         specializations: &'a mut BlockSpecializations<'m>,
         function_registry: &'a mut FunctionSpecializations<'m>,
-    ) -> Result<BlockBody, String> {
+    ) -> Result<BlockBody, CheckFailure> {
         let (block, interface, specialization, invariant) = match definition {
             BlockDefinition::Concrete(block, interface) => (block, interface, None, None),
             BlockDefinition::Invariant(property, interface) => {
@@ -3687,22 +3903,38 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             &interface.result
         };
-        let body = c.infer_block_bindings(block, result)?;
-        c.body(block, &body.statements, false)?;
+        let body = c
+            .infer_block_bindings(block, result)
+            .map_err(|e| c.body_failure(&block.name, e))?;
+        c.body(block, &body.statements, false)
+            .map_err(|e| c.body_failure(&block.name, e))?;
+        let undriven = |name: &str, message: String| {
+            let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
+                block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
+                    matches!(stmt, Stmt::Wire {name: declared, ..} | Stmt::Reg {name: declared, ..} if declared == name)
+                        .then_some(*span)
+                })
+            });
+            CheckFailure::in_body(&block.name, span, message)
+        };
         for (name, driven) in &c.wires {
             if !driven {
-                return Err(format!("wire '{name}' has no driver"));
+                return Err(undriven(name, format!("wire '{name}' has no driver")));
             }
         }
         for reg in c.regs.keys() {
             if !c.writes.contains(reg) {
-                return Err(format!("register '{reg}' has no update"));
+                return Err(undriven(reg, format!("register '{reg}' has no update")));
             }
         }
-        c.statement_span = block.source.as_ref().map(|source| source.output);
+        c.statement_span = decls
+            .body_spans
+            .and_then(|all| all.get(&block.name))
+            .map(|s| s.output)
+            .or_else(|| block.source.as_ref().map(|source| source.output));
         let main = c
             .scoped_result(&body.output, Some(result), true)
-            .map_err(|e| format!("result: {e}"))?;
+            .map_err(|e| c.body_failure(&block.name, format!("result: {e}")))?;
         let output = if let Some(property) = invariant {
             // Field 0 is the returned predicate. Each #[lemma] gets the next
             // field in declaration order so the prover can sample it by index.
@@ -3996,11 +4228,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut lexical_bindings = Vec::new();
         for (index, stmt) in statements.iter().enumerate() {
             if !conditional {
-                self.statement_span = block
-                    .source
-                    .as_ref()
-                    .and_then(|source| source.statements.get(index))
-                    .copied();
+                self.statement_span = self
+                    .decls
+                    .body_spans
+                    .and_then(|all| all.get(&block.name))
+                    .and_then(|s| s.statements.get(index))
+                    .copied()
+                    .or_else(|| {
+                        block
+                            .source
+                            .as_ref()
+                            .and_then(|source| source.statements.get(index))
+                            .copied()
+                    });
             }
             let checked = match stmt {
                 Stmt::Assert {

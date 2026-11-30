@@ -331,6 +331,7 @@ fn test_crate_versions_are_equal() {
         workspace_root.join("xlsynth-vastly"),
         workspace_root.join("xlsynth-aug-opt"),
         workspace_root.join("xlsynth-bx"),
+        workspace_root.join("xlsynth-bx-ls"),
         workspace_root.join("xlsynth-driver"),
         workspace_root.join("xlsynth-mcmc"),
         workspace_root.join("xlsynth-mcmc-pir"),

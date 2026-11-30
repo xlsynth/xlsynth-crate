@@ -102,14 +102,19 @@ impl ImportedStructs {
         stdlib: &Path,
         paths: &[&Path],
     ) -> Result<(Self, Option<ImportData>), String> {
-        Self::from_sources(uses, DslxSourceLoader::new(stdlib, paths))
+        Self::from_sources(uses, DslxSourceLoader::new(stdlib, paths), |_, error| error)
     }
 
-    pub(crate) fn from_sources(
+    /// Attribute outline and native typecheck failures to the requesting BX
+    /// use.
+    pub(crate) fn from_sources<E: From<String>>(
         uses: &[UsePath],
         loader: DslxSourceLoader<'_>,
-    ) -> Result<(Self, Option<ImportData>), String> {
-        let graph = loader.finish(uses)?;
+        use_failure: impl Fn(usize, String) -> E,
+    ) -> Result<(Self, Option<ImportData>), E> {
+        let graph = loader
+            .finish(uses)
+            .map_err(|(index, error)| use_failure(index, error))?;
         let files = (!uses.is_empty())
             .then(|| graph.native_source_files())
             .transpose()?;
@@ -127,9 +132,12 @@ impl ImportedStructs {
                 registry
                     .check_probe(&source, &format!("0bx_use_{index}"), data)
                     .map_err(|e| {
-                        format!(
-                            "checking use '{use_path}': {}",
-                            registry.remap_diagnostic(e)
+                        use_failure(
+                            index,
+                            format!(
+                                "checking use '{use_path}': {}",
+                                registry.remap_diagnostic(e)
+                            ),
                         )
                     })?;
             }

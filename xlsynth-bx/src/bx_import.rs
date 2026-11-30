@@ -10,7 +10,7 @@ mod reachable;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::ImportOptions;
@@ -18,6 +18,7 @@ use crate::ast::{
     CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
+use crate::editor::EditorFiles;
 use crate::import_structs::DslxSourceLoader;
 use crate::parser;
 use declaration_order::DeclarationOrder;
@@ -488,15 +489,21 @@ impl BxUse {
 /// A source snapshot and traversal state for one check or compilation.
 struct Graph<'a> {
     lookup: UseLookup<'a>,
+    editor: Option<&'a EditorFiles<'a>>,
     loaded: BTreeMap<PathBuf, Rc<Library>>,
     linked: LinkedSources,
     declaration_orders: Vec<DeclarationOrder>,
 }
 
 impl<'a> Graph<'a> {
-    fn new(options: &'a ImportOptions<'a>) -> Self {
+    fn new(options: &'a ImportOptions<'a>, editor: Option<&'a EditorFiles<'a>>) -> Self {
+        let mut lookup = UseLookup::new(options);
+        if let Some(editor) = editor {
+            lookup.native.set_editor_files(editor);
+        }
         Self {
-            lookup: UseLookup::new(options),
+            lookup,
+            editor,
             loaded: BTreeMap::new(),
             linked: LinkedSources::default(),
             declaration_orders: Vec::new(),
@@ -507,6 +514,11 @@ impl<'a> Graph<'a> {
     fn bindings(&mut self, uses: Vec<UsePath>) -> Result<BTreeMap<String, Binding>, String> {
         let mut pending = vec![PendingModule::new(None, uses)];
         self.walk_imports(&mut pending).map_err(|error| {
+            if let Some(editor) = self.editor
+                && let Some(source) = pending.last().and_then(|m| m.source.as_ref())
+            {
+                editor.record_error(&source.target.path, &error);
+            }
             pending
                 .iter()
                 .rev()
@@ -530,7 +542,15 @@ impl<'a> Graph<'a> {
                 };
                 let library = self
                     .finish_library(&source, done.bindings, done.depth)
-                    .map_err(|e| source.target.context(e))?;
+                    .map_err(|e| {
+                        if let Some(editor) = self.editor {
+                            editor.record_error(&source.target.path, &e);
+                        }
+                        source.target.context(e)
+                    })?;
+                if let Some(editor) = self.editor {
+                    editor.remember_source(&source.target.path, source.text);
+                }
                 let library = Rc::new(library);
                 self.loaded
                     .insert(source.canonical_path, Rc::clone(&library));
@@ -546,14 +566,25 @@ impl<'a> Graph<'a> {
             if current.bindings.contains_key(&leaf) {
                 return Err(format!("duplicate use binding '{leaf}'"));
             }
-            let Some(target) = target else {
+            let Some(mut target) = target else {
                 let subject = current.source.as_ref().map(|s| s.target.subject.as_str());
                 let alias = qualified(subject, &leaf);
                 current.bindings.insert(leaf, Binding::Dslx(alias));
                 continue;
             };
-            let canonical_path = fs::canonicalize(&target.path)
-                .map_err(|e| format!("BX import '{}': {e}", target.path.display()))?;
+            let open_file = self
+                .editor
+                .and_then(|editor| editor.open_file(&target.path));
+            let canonical_path = if let Some(file) = &open_file {
+                target.path = file.path.to_owned();
+                file.identity.to_owned()
+            } else {
+                if self.editor.is_some() {
+                    target.path = std::path::absolute(&target.path).unwrap_or(target.path);
+                }
+                fs::canonicalize(&target.path)
+                    .map_err(|e| format!("BX import '{}': {e}", target.path.display()))?
+            };
             let cached = self.loaded.get(&canonical_path);
             if cached.is_none()
                 && let Some(start) = pending.iter().position(|m| {
@@ -585,9 +616,13 @@ impl<'a> Graph<'a> {
                 )?;
                 continue;
             }
-            let text =
-                fs::read_to_string(&canonical_path).map_err(|e| target.context(e.to_string()))?;
-            let uses = parser::module_uses(&text).map_err(|e| target.context(e))?;
+            let text = match open_file {
+                Some(file) => file.text.to_owned(),
+                None => fs::read_to_string(&canonical_path)
+                    .map_err(|e| target.context(e.to_string()))?,
+            };
+            let uses = parser::module_uses(&text)
+                .map_err(|e| target.context(self.syntax_error(e, Some(&target.path))))?;
             pending.push(PendingModule::new(
                 Some(LibrarySource {
                     target,
@@ -608,7 +643,8 @@ impl<'a> Graph<'a> {
         bindings: BTreeMap<String, Binding>,
         depth: usize,
     ) -> Result<Library, String> {
-        let mut module = self.parse_with_bindings(&source.text, &source.uses, &bindings)?;
+        let mut module =
+            self.parse_with_bindings(&source.text, Some(&source.target), &source.uses, &bindings)?;
         for block in &mut module.blocks {
             if let Some(block_source) = &mut block.source {
                 block_source.file.path = Some(source.target.path.clone());
@@ -768,6 +804,7 @@ impl<'a> Graph<'a> {
     fn parse_with_bindings(
         &mut self,
         source: &str,
+        target: Option<&BxUse>,
         uses: &[UsePath],
         bindings: &BTreeMap<String, Binding>,
     ) -> Result<Module, String> {
@@ -807,7 +844,42 @@ impl<'a> Graph<'a> {
             }
         }
         let native_map_import = matches!(bindings.get("map"), Some(Binding::Dslx(_)));
-        parser::parse_with_imports(source, &names, &type_structs, native_map_import)
+        let parsed = parser::parse_with_imports_diagnostic(
+            source,
+            &names,
+            &type_structs,
+            native_map_import,
+            self.editor.is_some(),
+        );
+        self.parsed_module(parsed, target)
+    }
+
+    /// Preserve statement ranges under the same qualified names used by
+    /// checking.
+    fn parsed_module(
+        &self,
+        parsed: Result<parser::ParsedModule, parser::SyntaxError>,
+        target: Option<&BxUse>,
+    ) -> Result<Module, String> {
+        let parsed =
+            parsed.map_err(|error| self.syntax_error(error, target.map(|t| t.path.as_path())))?;
+        if let Some(editor) = self.editor {
+            let subject = target.map(|t| t.subject.as_str());
+            editor.body_spans.borrow_mut().extend(
+                parsed
+                    .body_spans
+                    .into_iter()
+                    .map(|(owner, spans)| (qualified(subject, &owner), spans)),
+            );
+        }
+        Ok(parsed.module)
+    }
+
+    fn syntax_error(&self, error: parser::SyntaxError, file: Option<&Path>) -> String {
+        if let Some(editor) = self.editor {
+            editor.record_diagnostic(error.editor(file.unwrap_or(editor.root)));
+        }
+        error.into()
     }
 
     /// Collect source references before BX imports lose their local spellings.
@@ -855,7 +927,7 @@ pub(crate) fn link<'a>(
     module: &Module,
     options: &'a ImportOptions<'a>,
 ) -> Result<SourceImports<'a>, String> {
-    let mut graph = Graph::new(options);
+    let mut graph = Graph::new(options, None);
     let bindings = graph.bindings(module.uses.clone())?;
     // parse_module has no import snapshot. A bare native type can still be
     // an Expr::Name when this AST reaches the qualification pass.
@@ -887,11 +959,16 @@ impl Graph<'_> {
     /// snapshot.
     fn parse_root(&mut self, source: &str) -> Result<(Module, BTreeMap<String, Binding>), String> {
         if !source.contains("use") {
-            return Ok((parser::parse_module(source)?, BTreeMap::new()));
+            let module = if self.editor.is_some() {
+                self.parsed_module(parser::parse_module_diagnostic(source), None)?
+            } else {
+                parser::parse_module(source)?
+            };
+            return Ok((module, BTreeMap::new()));
         }
-        let uses = parser::module_uses(source)?;
+        let uses = parser::module_uses(source).map_err(|e| self.syntax_error(e, None))?;
         let bindings = self.bindings(uses.clone())?;
-        let module = self.parse_with_bindings(source, &uses, &bindings)?;
+        let module = self.parse_with_bindings(source, None, &uses, &bindings)?;
         Ok((module, bindings))
     }
 }
@@ -899,7 +976,7 @@ impl Graph<'_> {
 /// Resolve imported template signatures before parsing the caller's
 /// expressions.
 pub(crate) fn parse_source(source: &str, options: &ImportOptions<'_>) -> Result<Module, String> {
-    Graph::new(options)
+    Graph::new(options, None)
         .parse_root(source)
         .map(|(module, _)| module)
 }
@@ -909,7 +986,17 @@ pub(crate) fn read<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, options, false)
+    read_root(source, Graph::new(options, None), false)
+}
+
+/// Read an editor snapshot while retaining diagnostic locations and probed
+/// paths.
+pub(crate) fn read_editor<'a>(
+    source: &str,
+    options: &'a ImportOptions<'a>,
+    editor: &'a EditorFiles<'a>,
+) -> Result<(Module, SourceImports<'a>), String> {
+    read_root(source, Graph::new(options, Some(editor)), false)
 }
 
 /// Resolve the root's test bodies in their original import and declaration
@@ -918,16 +1005,15 @@ pub(crate) fn read_for_tests<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, options, true)
+    read_root(source, Graph::new(options, None), true)
 }
 
 /// Parse and link one source snapshot for compilation or test execution.
 fn read_root<'a>(
     source: &str,
-    options: &'a ImportOptions<'a>,
+    mut graph: Graph<'a>,
     include_tests: bool,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    let mut graph = Graph::new(options);
     let (mut module, bindings) = graph.parse_root(source)?;
     if include_tests {
         for (name, types) in module
@@ -954,6 +1040,12 @@ fn read_root<'a>(
 
 /// Render internal module-qualified symbols using BX source spelling.
 pub(crate) fn diagnostic(message: String) -> String {
+    diagnostic_in_module(message, None)
+}
+
+/// A diagnostic shown on its own file uses local spellings for declarations
+/// from that module. Keep qualifications for declarations from other modules.
+pub(crate) fn diagnostic_in_module(message: String, current: Option<&str>) -> String {
     if !message.contains("$bx$") {
         return message;
     }
@@ -961,8 +1053,10 @@ pub(crate) fn diagnostic(message: String) -> String {
     let mut out = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         if let Some((subject, rest)) = part.split_once('$') {
-            out.push_str(&subject.replace('.', "::"));
-            out.push_str("::");
+            if current != Some(subject) {
+                out.push_str(&subject.replace('.', "::"));
+                out.push_str("::");
+            }
             out.push_str(rest);
         } else {
             out.push_str("$bx$");

@@ -20,7 +20,7 @@ use xlsynth_pir::ir_parser;
 
 use crate::ImportOptions;
 use crate::ast::{StructDef, Type, UsePath};
-use crate::check::{MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
+use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
 use crate::import_structs::{
     DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportedStructs,
 };
@@ -152,7 +152,7 @@ impl ImportResolver {
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
         let native = DslxSourceLoader::new(stdlib, &options.additional_search_paths);
-        Self::with_bindings(declarations, options, None, native)
+        Self::with_bindings(declarations, options, None, native).map_err(|failure| failure.message)
     }
 
     /// Source paths remain intact for native typechecking. Each BX file can
@@ -162,7 +162,7 @@ impl ImportResolver {
         options: &ImportOptions<'_>,
         aliases: Option<&[String]>,
         native: DslxSourceLoader<'_>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CheckFailure> {
         let stdlib_path = options
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
@@ -173,19 +173,23 @@ impl ImportResolver {
                 .to_str()
                 .ok_or_else(|| format!("DSLX import path must be UTF-8: {path:?}"))?;
             if text.as_bytes().contains(&0) {
-                return Err(format!("DSLX import path contains a NUL byte: {path:?}"));
+                return Err(format!("DSLX import path contains a NUL byte: {path:?}").into());
             }
         }
+        let use_failure = |index: usize, message: String| match aliases {
+            Some(aliases) => CheckFailure::declaration(&aliases[index], message),
+            None => message.into(),
+        };
         let mut names = BTreeSet::new();
         for (i, declaration) in declarations.iter().enumerate() {
-            crate::bx_import::validate_use_path(declaration)?;
+            crate::bx_import::validate_use_path(declaration).map_err(|e| use_failure(i, e))?;
             let leaf = declaration.binding().expect("validated use");
             let binding = aliases.map_or(leaf, |a| a[i].as_str());
             if !names.insert(binding) {
-                return Err(format!("duplicate use binding '{binding}'"));
+                return Err(use_failure(i, format!("duplicate use binding '{binding}'")));
             }
         }
-        let (structs, imports) = ImportedStructs::from_sources(declarations, native)?;
+        let (structs, imports) = ImportedStructs::from_sources(declarations, native, use_failure)?;
         let mut bindings = BTreeMap::new();
         let mut subjects = BTreeSet::new();
         for (i, declaration) in declarations.iter().enumerate() {
