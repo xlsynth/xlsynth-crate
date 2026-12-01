@@ -2,7 +2,12 @@
 
 mod support;
 
-use std::{collections::BTreeSet, error::Error, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs, io,
+    path::Path,
+};
 use support::search_paths;
 
 use tempfile::tempdir;
@@ -1165,6 +1170,46 @@ pub fn width<K:u32,N:u32>(x:uN[N])->u32 { N + K }
     Ok(())
 }
 
+// Verifies: one import batch points to both the 4-bit and 8-bit versions of id.
+// Catches: Merging instances or losing the DSLX parameter name.
+#[test]
+fn imported_declarations_bind_to_their_linked_specializations() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "ops.x",
+        "pub fn id<N: u32>(operand: uN[N]) -> uN[N] { operand }",
+    )?;
+    let options = ImportOptions {
+        additional_search_paths: vec![root.path()],
+        ..Default::default()
+    };
+    let compiled = xlsynth_bx::compile_with_source(
+        "use ops; block widths(clk, a: u8, b: u4) -> (u8, u4) { (ops::id(a), ops::id(b)) }",
+        empty_package("top"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    let [batch] = &*compiled.imports else {
+        panic!("expected one DSLX compilation")
+    };
+    assert_eq!(batch.symbols.len(), 2);
+    let widths: std::collections::BTreeSet<_> = batch
+        .symbols
+        .values()
+        .map(|symbol| {
+            let function = compiled.package.get_fn(symbol).unwrap();
+            assert_eq!(function.get_param(0).param_name(), "operand");
+            let xlsynth_pir::ir::Type::Bits(width) = function.ret_ty else {
+                panic!("expected bits")
+            };
+            width
+        })
+        .collect();
+    assert_eq!(widths, [4, 8].into());
+    Ok(())
+}
+
 #[test]
 fn native_signed_range_arguments_preserve_a_shared_literal_bound() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
@@ -1448,6 +1493,192 @@ fn sample(x: u8) -> {ty} {{
     ] {
         assert_import_rejected("words", call, "u8", &options);
     }
+    Ok(())
+}
+
+/// Read the actual DSLX bindings from the retained annotation, even when
+/// the parameter does not affect the physical layout.
+fn word_bindings(link: &xlsynth_bx::LinkedStruct) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
+    let ty = link
+        .module
+        .get_type_info()
+        .get_type_for_type_annotation(&link.annotation)
+        .unwrap();
+    let def = ty.get_struct_def()?;
+    assert_eq!(def.get_identifier(), "Word");
+    assert_eq!(
+        link.module_names
+            .source_module_name(&def.get_owner_module().get_name()),
+        "words"
+    );
+    let mut bindings = BTreeMap::new();
+    for (name, value) in ty.get_struct_parametric_env()?.bindings() {
+        bindings.insert(name, value.convert_to_ir()?.to_u64()?);
+    }
+    Ok(bindings)
+}
+
+#[test]
+fn retained_struct_annotations_use_evaluated_arguments() -> Result<(), Box<dyn Error>> {
+    for (definition, application, expected) in [
+        (
+            "pub struct Word<S: bool, N: u32> { data: xN[S][N] }",
+            "words::Word<false, 8>",
+            BTreeMap::from([("S".into(), 0), ("N".into(), 8)]),
+        ),
+        (
+            "pub struct Word<N: u32> { data: uN[N] }",
+            "words::Word<{4 + 4}>",
+            BTreeMap::from([("N".into(), 8)]),
+        ),
+    ] {
+        let root = tempdir()?;
+        write_module(root.path(), "words.x", definition)?;
+        let compiled = xlsynth_bx::compile_with_source(
+            &format!(
+                "use words; block passthrough(clk, x: {application}) -> {application} {{ x }}"
+            ),
+            empty_package("top"),
+            ResetBehavior::default(),
+            &search_paths(&[root.path()]),
+        )?;
+        let written = &compiled.source.blocks[0].params[0].ty;
+        let checked = &compiled.checked.blocks()[0].params[0].ty;
+        let link = compiled.imported_structs.get(written, checked).unwrap();
+        assert_eq!(word_bindings(link)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_struct_annotations_distinguish_specializations_of_one_field()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "words.x",
+        "pub struct Word<N: u32> { data: u8 }",
+    )?;
+    for widths in [[4, 8], [8, 4]] {
+        let compiled = xlsynth_bx::compile_with_source(
+            &format!(
+                r#"
+use words;
+struct Envelope<N: u32> {{ item: words::Word<N> }}
+block pair(clk, a: Envelope<{0}>, b: Envelope<{1}>) -> (u8, u8) {{ (a.item.data, b.item.data) }}
+"#,
+                widths[0], widths[1]
+            ),
+            empty_package("top"),
+            ResetBehavior::default(),
+            &search_paths(&[root.path()]),
+        )?;
+        let written = &compiled.source.structs[0].fields[0].ty;
+        for (port, width) in compiled.checked.blocks()[0].params.iter().zip(widths) {
+            let Type::Named(name) = &port.ty else {
+                panic!("expected Envelope")
+            };
+            let envelope = compiled
+                .checked
+                .structs()
+                .iter()
+                .find(|s| s.name == *name)
+                .unwrap();
+            let checked = &envelope.fields[0].ty;
+            let link = compiled.imported_structs.get(written, checked).unwrap();
+            assert_eq!(word_bindings(link)?["N"], width);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_enum_bindings_identify_the_renamed_linked_functions() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(root.path(), "first.x", "pub enum Mode: u2 { A=0, B=1 }")?;
+    write_module(root.path(), "second.x", "pub enum Mode: u2 { A=1, B=0 }")?;
+    write_module(
+        root.path(),
+        "ops.x",
+        "#![feature(generics)]\npub fn classify<T: type>(x: T) -> bool { x == T::A }",
+    )?;
+    write_module(
+        root.path(),
+        "wrappers.x",
+        r#"
+import ops;
+import first;
+import second;
+pub fn classify_first(x: first::Mode) -> bool { ops::classify(x) }
+pub fn classify_again(x: first::Mode) -> bool { ops::classify(x) }
+pub fn classify_second(x: second::Mode) -> bool { ops::classify(x) }
+"#,
+    )?;
+    let compiled = xlsynth_bx::compile_with_source(
+        r#"
+use ops; use first; use second; use wrappers;
+block sample(clk, x: first::Mode, y: second::Mode) -> (bool, bool, bool, bool, bool) {
+    (ops::classify(x), ops::classify(y), wrappers::classify_first(x),
+     wrappers::classify_again(x), wrappers::classify_second(y))
+}
+"#,
+        empty_package("top"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    let [ops, wrappers] = &*compiled.imports else {
+        panic!("expected two batches")
+    };
+    let info = wrappers.module.get_type_info();
+    let graph = info.build_function_call_graph(&wrappers.module.get_module())?;
+    let probe = graph.get_function(0).unwrap();
+    let wrapper = graph.get_callee(&probe, 0).unwrap();
+    let classify = graph.get_callee(&wrapper, 0).unwrap();
+    assert_eq!(classify.get_identifier(), "classify");
+    let module = classify.get_body().get_owner_module().get_name();
+    let sites = info.get_all_invocation_callee_data(&classify).unwrap();
+    let mut targets = std::collections::BTreeMap::new();
+    for index in 0..sites.len() {
+        let site = sites.get(index).unwrap();
+        let caller = info
+            .get_root_invocation_data(&site.invocation().unwrap())
+            .unwrap()
+            .caller()
+            .unwrap();
+        let name = caller.get_identifier();
+        if !name.starts_with("classify_") {
+            continue;
+        }
+        let native = xlsynth::mangle_dslx_name_with_env(
+            &module,
+            "classify",
+            xlsynth::DslxCallingConvention::Typical,
+            &["T"],
+            Some(&site.callee_bindings().unwrap()),
+            None,
+        )?;
+        let key = wrappers.module_names.restore_ir_name(&native);
+        let linked = wrappers
+            .symbols
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert_ne!(linked, &key);
+        assert_ne!(linked, &ops.symbols[&key]);
+        let function = compiled
+            .package
+            .get_fn(&format!("__wrappers__{name}"))
+            .unwrap();
+        assert_eq!(
+            xlsynth_pir::ir_utils::direct_function_references(function),
+            [linked.as_str()].into()
+        );
+        let result =
+            eval_fn_in_package_value(&compiled.package, function, &[IrValue::make_ubits(2, 0)?]);
+        assert_eq!(result, IrValue::bool(name != "classify_second"));
+        targets.insert(name, linked);
+    }
+    assert_eq!(targets["classify_first"], targets["classify_again"]);
+    assert_ne!(targets["classify_first"], targets["classify_second"]);
     Ok(())
 }
 

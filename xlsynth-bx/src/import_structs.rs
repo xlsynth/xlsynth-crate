@@ -53,6 +53,57 @@ struct AggregateProjection {
     suffix: String,
 }
 
+/// Maps names from a frozen native DSLX import graph back to the source.
+///
+/// Clones share its source snapshot, including filename mappings for
+/// generated functions.
+#[derive(Clone)]
+pub struct ImportNames(Rc<NativeSourceFiles>);
+
+impl ImportNames {
+    /// Return the module's original dotted name, or `native` if it has no
+    /// mapping.
+    pub fn source_module_name<'a>(&'a self, native: &'a str) -> &'a str {
+        self.0.original_subject(native).unwrap_or(native)
+    }
+
+    /// The IR spelling before BX allocates symbols in the destination package.
+    ///
+    /// Look up this spelling in the corresponding [`crate::LinkedImport`]'s
+    /// `symbols` map to obtain a callable name in the linked package.
+    pub fn restore_ir_name(&self, native: &str) -> String {
+        self.0.restore_ir_names(native)
+    }
+}
+
+/// Source identities retained after checking BX against its DSLX imports.
+#[derive(Default)]
+pub(crate) struct CapturedSources {
+    pub(crate) types: LinkedStructs,
+    pub(crate) names: Option<ImportNames>,
+    pub(crate) modules: BTreeSet<String>,
+}
+
+/// Checked DSLX annotations grouped by concrete BX struct name and written
+/// type.
+///
+/// One spelling (such as `words::Word<N>`) can have several concrete instances.
+/// Conversely, distinct aliases can name the same concrete struct.
+#[derive(Default)]
+pub struct LinkedStructs {
+    by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+}
+
+impl LinkedStructs {
+    /// Look up a written BX annotation alongside the type it resolved to.
+    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
+        let Type::Named(name) = checked else {
+            return None;
+        };
+        self.by_instance.get(name)?.get(&written.to_string())
+    }
+}
+
 /// A frozen module graph and its concrete struct types. Ordinary DSLX imports
 /// check dependencies with the same rules as native DSLX callers.
 pub(crate) struct ImportedStructs {
@@ -76,6 +127,7 @@ pub(crate) struct ImportedStructs {
     /// The canonical BX type, including declaration identities, selects the
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
+    pub(crate) written_types: Option<LinkedStructs>,
     named_layouts: BTreeMap<String, usize>,
     /// Concrete receivers whose trait lists require native validation on first
     /// use.
@@ -116,10 +168,10 @@ impl ImportedStructs {
             .finish(uses)
             .map_err(|(index, error)| use_failure(index, error))?;
         let files = (!uses.is_empty())
-            .then(|| graph.native_source_files())
+            .then(|| graph.native_source_files().map(Rc::new))
             .transpose()?;
-        let mut data = files.as_ref().map(NativeSourceFiles::import_data);
-        let registry = Self::for_snapshot(Rc::new(graph), files.map(Rc::new));
+        let mut data = files.as_deref().map(NativeSourceFiles::import_data);
+        let registry = Self::for_snapshot(Rc::new(graph), files);
         if let Some(data) = data.as_mut() {
             for (index, path) in uses.iter().enumerate() {
                 let subject = path.components.join(".");
@@ -156,6 +208,7 @@ impl ImportedStructs {
             struct_formal_types: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
+            written_types: None,
             reflected_aliases: BTreeMap::new(),
             aggregate_spellings: HashMap::new(),
             value_spellings: HashMap::new(),
@@ -378,21 +431,20 @@ impl ImportedStructs {
         name: &str,
         data: &mut ImportData,
     ) -> Result<dslx::TypecheckedModule, String> {
-        let files = self
-            .files
-            .as_ref()
-            .expect("DSLX probe has a source snapshot");
-        let source = files.native_source(source);
+        let source = self.source_files().native_source(source);
         dslx::parse_and_typecheck(&source, &format!("{name}.x"), name, data)
             .map_err(|e| self.remap_diagnostic(e.to_string()))
     }
 
     /// Start an independent native type context over the same frozen sources.
     pub(crate) fn fresh_import_data(&self) -> ImportData {
+        self.source_files().import_data()
+    }
+
+    pub(crate) fn source_files(&self) -> &NativeSourceFiles {
         self.files
-            .as_ref()
-            .expect("DSLX batch has a source snapshot")
-            .import_data()
+            .as_deref()
+            .expect("DSLX imports have a source snapshot")
     }
 
     pub(crate) fn has_module(&self, subject: &str) -> bool {
@@ -683,6 +735,66 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         };
         name.split_once("::")
             .ok_or_else(|| format!("missing DSLX module for nominal type '{name}'"))
+    }
+
+    /// Move the written type annotations out and snapshot the logical subjects
+    /// of all imports.
+    pub(crate) fn take_sources(&mut self) -> CapturedSources {
+        CapturedSources {
+            types: self.written_types.take().unwrap_or_default(),
+            names: self.files.clone().map(ImportNames),
+            modules: self.graph.sources().map(|s| s.subject.clone()).collect(),
+        }
+    }
+
+    /// Capture the written annotation before BX erases transparent aliases.
+    /// The witness shares the same frozen files and native import context.
+    pub(crate) fn record_written_type(
+        &mut self,
+        written: &Type,
+        instance: &str,
+        subject: &str,
+        member: &str,
+        values: Option<&[BoundParametricValue]>,
+        data: &mut ImportData,
+    ) -> Result<(), String> {
+        let key = written.to_string();
+        if self
+            .written_types
+            .as_ref()
+            .and_then(|types| types.by_instance.get(instance))
+            .is_some_and(|types| types.contains_key(&key))
+        {
+            return Ok(());
+        }
+        let spelling = match values {
+            Some(args) => instance_spelling(member, args)?,
+            None => member.to_owned(),
+        };
+        let source = format!(
+            "import {subject} as bx_module;\nfn inspect(value: bx_module::{spelling}) {{}}"
+        );
+        let name = format!("0bx_written_{}", self.probe_index);
+        self.probe_index += 1;
+        let module = self.check_probe(&source, &name, data)?;
+        let annotation = probe_function(&module)?.get_param(0).get_type_annotation();
+        self.written_types
+            .as_mut()
+            .expect("capture enabled")
+            .by_instance
+            .entry(instance.to_owned())
+            .or_default()
+            .insert(
+                key,
+                crate::LinkedStruct {
+                    module,
+                    annotation,
+                    module_names: ImportNames(
+                        self.files.as_ref().expect("DSLX source snapshot").clone(),
+                    ),
+                },
+            );
+        Ok(())
     }
 
     pub(crate) fn resolve_exported_type(
