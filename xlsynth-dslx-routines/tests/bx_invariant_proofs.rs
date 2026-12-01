@@ -39,6 +39,15 @@ fn reverse_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn combined_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_reg_both_invariant",
+        &["one_bit_queue", "byte_queue", "registered_handshake"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",
