@@ -48,3 +48,8 @@ runs:
       with:
         path: .ci-protoc/protoc.zip
         key: ${{ steps.cache.outputs.cache-primary-key }}
+
+    - name: Remove the staging ZIP from the checkout
+      if: always()
+      shell: bash
+      run: rm -f .ci-protoc/protoc.zip
