@@ -3,6 +3,7 @@
 //! Package-context portions of PIR verification.
 
 use crate::ir_builder::block_cycles::BlockHierarchy;
+use crate::ir_builder::{BlockWiringCycleOptions, BlockWiringHierarchy, BuilderError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::{
@@ -925,16 +926,16 @@ fn verify_extern_block_models<'a>(
 }
 
 /// Checks ordinary dataflow in hierarchies containing inouts after structural
-/// verification, reusing each child's ordinary port dependencies.
+/// verification, refining false whole-node feedback when necessary.
 pub(crate) fn verify_cycles_in_hierarchies_with_inouts(p: &Package) -> Result<(), ValidationError> {
-    let mut hierarchy = BlockHierarchy::default();
+    let mut hierarchy = InoutHierarchy::default();
     let mut with_inouts = HashSet::new();
     for member in &p.members {
         if let PackageMember::Block(block) = member
             && hierarchy_contains_inouts(block, &with_inouts)
         {
             with_inouts.insert(block.name.as_str());
-            validate_hierarchical_dataflow(block, p, &mut hierarchy)?;
+            validate_block_inout_hierarchy(block, p, &mut hierarchy)?;
         }
     }
     Ok(())
@@ -1008,7 +1009,7 @@ pub fn validate_block(
         }
     }
     if hierarchy_contains_inouts(f, &with_inouts) {
-        validate_hierarchical_dataflow(f, parent, &mut BlockHierarchy::default())?;
+        validate_block_inout_hierarchy(f, parent, &mut InoutHierarchy::default())?;
     }
     Ok(())
 }
@@ -1104,18 +1105,39 @@ pub(crate) fn validate_block_with_targets<'p>(
     validate_block_registers(f)
 }
 
-/// Checks ordinary dataflow cycles in a hierarchy containing inout nets.
-fn validate_hierarchical_dataflow(
-    block: &Block,
-    parent: &Package,
-    hierarchy: &mut BlockHierarchy,
+/// Reuses whole-node summaries until structural feedback requires refinement.
+#[derive(Default)]
+struct InoutHierarchy<'a> {
+    strict: BlockHierarchy,
+    refined: Option<(BlockWiringHierarchy<'a>, BuilderError)>,
+}
+
+/// Checks shared pins and transitive instances with package-scoped caches.
+fn validate_block_inout_hierarchy<'a>(
+    block: &'a Block,
+    parent: &'a Package,
+    hierarchy: &mut InoutHierarchy<'a>,
 ) -> Result<(), ValidationError> {
-    hierarchy
-        .summarize(block, parent)
-        .map_err(|error| ValidationError::BlockInvariantViolation {
-            block: block.name.clone(),
-            reason: error.to_string(),
-        })
+    let invalid = |error: BuilderError| ValidationError::BlockInvariantViolation {
+        block: block.name.clone(),
+        reason: error.to_string(),
+    };
+    if let Some((refined, original)) = &mut hierarchy.refined {
+        return refined.check(block, parent, original).map_err(invalid);
+    }
+    match hierarchy.strict.summarize(block, parent) {
+        Ok(()) => Ok(()),
+        Err(original @ BuilderError::CombinationalCycle { .. }) => {
+            let mut refined = BlockWiringHierarchy::new(BlockWiringCycleOptions::default());
+            refined.check(block, parent, &original).map_err(invalid)?;
+            // The strict traversal retains active frames on failure and cannot
+            // summarize a structurally valid whole-node cycle.
+            hierarchy.strict = BlockHierarchy::default();
+            hierarchy.refined = Some((refined, original));
+            Ok(())
+        }
+        Err(error) => Err(invalid(error)),
+    }
 }
 
 fn is_valid_inout_type(ty: &Type) -> bool {

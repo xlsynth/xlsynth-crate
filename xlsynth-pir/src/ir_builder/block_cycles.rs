@@ -2,7 +2,7 @@
 
 //! Hierarchical combinational dependencies without cloning or expanding blocks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
@@ -28,8 +28,10 @@ pub(crate) struct BlockHierarchy {
 /// permitted. Inout reads are sources and drives are sinks. External blocks use
 /// their behavioral model's dependencies. Foreign-function implementations are
 /// opaque to this analysis.
-#[cfg(test)]
-fn verify_block_combinational_cycles(block: &Block, package: &Package) -> Result<(), BuilderError> {
+pub fn verify_block_combinational_cycles(
+    block: &Block,
+    package: &Package,
+) -> Result<(), BuilderError> {
     // Only children need interface summaries; nobody consumes the root's.
     BlockHierarchy::default().check(block, &|name| package.get_block(name))
 }
@@ -57,7 +59,7 @@ impl BlockHierarchy {
         }
     }
 
-    /// Memoizes a boundary summary for package-wide inout verification.
+    /// Memoizes ordinary boundary dependencies in an unchanged package.
     pub(crate) fn summarize(
         &mut self,
         block: &Block,
@@ -78,16 +80,15 @@ impl BlockHierarchy {
         }
         let graph = self.verify_graph(block, get_block, active)?;
         let summary = graph_output_dependencies(block, &graph)?;
-        let entries = 1 + summary.len() + summary.values().map(BTreeSet::len).sum::<usize>();
-        self.dependency_entries = self.dependency_entries.saturating_add(entries);
-        self.summaries.insert(block.name.clone(), summary);
+        self.insert_summary(block, summary);
         Ok(())
     }
 
-    /// Checks the hierarchy and returns cycle-free, instance-aware graph edges.
-    fn verify_graph<'p>(
+    /// Checks the hierarchy with explicit frames so deep nesting does not use
+    /// the process stack.
+    fn verify_graph<'a, 'p: 'a>(
         &mut self,
-        block: &Block,
+        block: &'a Block,
         get_block: &dyn Fn(&str) -> Option<&'p Block>,
         active: &mut BTreeSet<String>,
     ) -> Result<Vec<Vec<NodeRef>>, BuilderError> {
@@ -97,20 +98,56 @@ impl BlockHierarchy {
                 block.name
             )));
         }
-        for instance in &block.instantiations {
-            if let Some(child_name) = instance.referenced_block() {
+        let mut pending = vec![(block, 0usize)];
+        while let Some((parent, next)) = pending.last_mut() {
+            if let Some(instance) = parent.instantiations.get(*next) {
+                *next += 1;
+                let Some(child_name) = instance.referenced_block() else {
+                    continue;
+                };
                 let child = get_block(child_name)
                     .ok_or_else(|| invalid(format!("missing child block '{child_name}'")))?;
-                if child.clock_port_name().is_some() && block.clock_port_name().is_none() {
+                if child.clock_port_name().is_some() && parent.clock_port_name().is_none() {
                     return Err(invalid(format!(
                         "clocked child '{}' requires a clock on parent block '{}'",
-                        child.name, block.name
+                        child.name, parent.name
                     )));
                 }
-                // Check unobserved children as well as visible output cones.
-                self.summarize_with(child, get_block, active)?;
+                if self.summaries.contains_key(&child.name) {
+                    continue;
+                }
+                if !active.insert(child.name.clone()) {
+                    return Err(invalid(format!(
+                        "recursive block instantiation involving '{}'",
+                        child.name
+                    )));
+                }
+                pending.push((child, 0));
+            } else {
+                let (completed, _) = pending.pop().expect("active hierarchy frame");
+                if pending.is_empty() {
+                    break;
+                }
+                let graph = self.verify_graph_local(completed)?;
+                let summary = graph_output_dependencies(completed, &graph)?;
+                self.insert_summary(completed, summary);
+                active.remove(&completed.name);
             }
         }
+        let graph = self.verify_graph_local(block)?;
+        active.remove(&block.name);
+        Ok(graph)
+    }
+
+    /// Tracks retained summary size for the incremental-check cache budget.
+    fn insert_summary(&mut self, block: &Block, summary: OutputDependencies) {
+        let entries = 1 + summary.len() + summary.values().map(BTreeSet::len).sum::<usize>();
+        self.dependency_entries = self.dependency_entries.saturating_add(entries);
+        self.summaries.insert(block.name.clone(), summary);
+    }
+
+    /// Checks one block after all of its child summaries are available.
+    fn verify_graph_local(&self, block: &Block) -> Result<Vec<Vec<NodeRef>>, BuilderError> {
         let mut input_connections: BTreeMap<&str, BTreeMap<&str, NodeRef>> = BTreeMap::new();
         for (index, node) in block.nodes.iter().enumerate() {
             if let NodePayload::InstantiationInput {
@@ -178,7 +215,6 @@ impl BlockHierarchy {
             dependencies.push(edges);
         }
         verify_graph_acyclic(block, &dependencies)?;
-        active.remove(&block.name);
         Ok(dependencies)
     }
 }
@@ -265,47 +301,236 @@ fn cycle_error(block: &Block, path: &[(usize, usize)]) -> BuilderError {
     }
 }
 
-/// Traces each output cone in a checked graph, retaining only interface sets.
-///
-/// Each output visits a reachable node/edge at most once. The scratch storage
-/// is O(nodes), independent of transitive dependency sizes at interior nodes;
-/// only the output-to-input relation itself can require quadratic storage.
+/// One named ordinary input or output boundary vertex.
+struct Boundary<'a> {
+    name: &'a str,
+    node: NodeRef,
+}
+
+/// Collects ordinary interface dependencies without expanding data bits.
 fn graph_output_dependencies(
     block: &Block,
     dependencies: &[Vec<NodeRef>],
 ) -> Result<OutputDependencies, BuilderError> {
-    // Tag visits by output instead of clearing O(nodes) storage for each cone.
-    let mut visited = vec![None; block.nodes.len()];
-    let mut pending = Vec::new();
-    let mut summary = BTreeMap::new();
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
     for port in &block.ports {
-        let BlockPort::Output(reference) = port else {
-            continue;
-        };
-        let node = block
-            .nodes
-            .get(reference.index)
-            .ok_or_else(|| invalid("block output references a missing node"))?;
-        let NodePayload::OutputPort { name, .. } = &node.payload else {
-            return Err(invalid("block output does not reference an output_port"));
-        };
-        let mut inputs = BTreeSet::new();
-        visited[reference.index] = Some(*reference);
-        pending.push(*reference);
-        while let Some(node) = pending.pop() {
-            if let NodePayload::InputPort { name, .. } = &block.nodes[node.index].payload {
-                inputs.insert(name.clone());
+        match port {
+            BlockPort::Input(reference) => {
+                let Some(NodePayload::InputPort { name, .. }) =
+                    block.nodes.get(reference.index).map(|node| &node.payload)
+                else {
+                    return Err(invalid("block input references an invalid node"));
+                };
+                inputs.push(Boundary {
+                    name,
+                    node: *reference,
+                });
             }
-            for dependency in &dependencies[node.index] {
-                if visited[dependency.index] != Some(*reference) {
-                    visited[dependency.index] = Some(*reference);
-                    pending.push(*dependency);
-                }
+            BlockPort::Output(reference) => {
+                let Some(NodePayload::OutputPort { name, .. }) =
+                    block.nodes.get(reference.index).map(|node| &node.payload)
+                else {
+                    return Err(invalid("block output references an invalid node"));
+                };
+                outputs.push(Boundary {
+                    name,
+                    node: *reference,
+                });
+            }
+            BlockPort::Clock(_) | BlockPort::Inout(_) => {
+                // Clock and resolved inout connectivity do not add dataflow
+                // edges.
             }
         }
-        summary.insert(name.clone(), inputs);
     }
-    Ok(summary)
+    let input_nodes: Vec<_> = inputs.iter().map(|port| port.node).collect();
+    let output_nodes: Vec<_> = outputs.iter().map(|port| port.node).collect();
+    let mut cones = PortCones::new(dependencies.len());
+    let drivers = collect_port_dependencies(dependencies, &input_nodes, &output_nodes, &mut cones);
+    Ok(outputs
+        .into_iter()
+        .zip(drivers)
+        .map(|(output, sources)| {
+            (
+                output.name.to_string(),
+                sources
+                    .into_iter()
+                    .map(|index| inputs[index].name.to_string())
+                    .collect(),
+            )
+        })
+        .collect())
+}
+
+/// Finds boundary pairs by advancing whichever traversal has made less useful
+/// progress. A group of up to 64 ports shares each visited edge, and the
+/// opposite direction can take over at a group boundary.
+fn collect_port_dependencies(
+    dependencies: &[Vec<NodeRef>],
+    inputs: &[NodeRef],
+    outputs: &[NodeRef],
+    search: &mut PortCones,
+) -> Vec<Vec<usize>> {
+    let mut drivers = vec![Vec::new(); outputs.len()];
+    if inputs.is_empty() || outputs.is_empty() {
+        return drivers;
+    }
+    let mut input_index = vec![usize::MAX; dependencies.len()];
+    let mut output_index = vec![usize::MAX; dependencies.len()];
+    for (index, node) in inputs.iter().enumerate() {
+        input_index[node.index] = index;
+    }
+    for (index, node) in outputs.iter().enumerate() {
+        output_index[node.index] = index;
+    }
+    let mut input_groups = inputs.chunks(u64::BITS as usize);
+    let mut output_groups = outputs.chunks(u64::BITS as usize);
+    let mut completed_inputs = vec![false; inputs.len()];
+    let mut completed_outputs = vec![false; outputs.len()];
+    let mut users = None;
+    let edge_count = dependencies
+        .iter()
+        .fold(0usize, |n, edges| n.saturating_add(edges.len()));
+    let quantum = dependencies.len().saturating_add(edge_count);
+    let mut from_inputs = inputs.len() < outputs.len();
+    while input_groups.len() != 0 && output_groups.len() != 0 {
+        if from_inputs {
+            let edges = users.get_or_insert_with(|| {
+                let mut users = vec![Vec::new(); dependencies.len()];
+                for (index, args) in dependencies.iter().enumerate() {
+                    for arg in args {
+                        users[arg.index].push(NodeRef { index });
+                    }
+                }
+                users
+            });
+            search.advance(
+                &mut input_groups,
+                edges,
+                quantum,
+                &input_index,
+                &mut completed_inputs,
+                |dest, sources, ports| {
+                    let row = output_index[dest.index];
+                    if row != usize::MAX && !completed_outputs[row] {
+                        for source in reached_ports(sources, ports) {
+                            if source != dest {
+                                drivers[row].push(input_index[source.index]);
+                            }
+                        }
+                    }
+                },
+            );
+        } else {
+            search.advance(
+                &mut output_groups,
+                dependencies,
+                quantum,
+                &output_index,
+                &mut completed_outputs,
+                |dest, sources, ports| {
+                    let column = input_index[dest.index];
+                    if column != usize::MAX && !completed_inputs[column] {
+                        for output in reached_ports(sources, ports) {
+                            if output != dest {
+                                drivers[output_index[output.index]].push(column);
+                            }
+                        }
+                    }
+                },
+            );
+        }
+        from_inputs = !from_inputs;
+    }
+    drivers
+}
+
+/// Enumerates starting ports whose paths reached a common destination.
+fn reached_ports(mut mask: u64, ports: &[NodeRef]) -> impl Iterator<Item = NodeRef> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(ports[index])
+    })
+}
+
+/// Coalesces up to 64 boundary cones in reusable graph-sized scratch storage.
+struct PortCones {
+    masks: Vec<(u64, u64)>,
+    ready: VecDeque<NodeRef>,
+    touched: Vec<NodeRef>,
+    #[cfg(test)]
+    work: usize,
+}
+
+impl PortCones {
+    /// Allocates scratch storage once for both traversal directions.
+    fn new(nodes: usize) -> Self {
+        Self {
+            masks: vec![(0, 0); nodes],
+            ready: VecDeque::new(),
+            touched: Vec::new(),
+            #[cfg(test)]
+            work: 0,
+        }
+    }
+
+    /// Advances complete port groups until the work reaches one graph scan.
+    fn advance(
+        &mut self,
+        groups: &mut std::slice::Chunks<'_, NodeRef>,
+        edges: &[Vec<NodeRef>],
+        mut budget: usize,
+        source_index: &[usize],
+        completed: &mut [bool],
+        mut visit: impl FnMut(NodeRef, u64, &[NodeRef]),
+    ) {
+        while let Some(ports) = groups.next() {
+            for (bit, &node) in ports.iter().enumerate() {
+                self.masks[node.index] = (1 << bit, 1 << bit);
+                self.ready.push_back(node);
+                self.touched.push(node);
+            }
+            while let Some(node) = self.ready.pop_front() {
+                let delta = std::mem::take(&mut self.masks[node.index].1);
+                let work = 1 + edges[node.index].len();
+                budget = budget.saturating_sub(work);
+                #[cfg(test)]
+                {
+                    self.work += work;
+                }
+                for &next in &edges[node.index] {
+                    let (seen, pending) = &mut self.masks[next.index];
+                    let new = delta & !*seen;
+                    if new == 0 {
+                        continue;
+                    }
+                    if *seen == 0 {
+                        self.touched.push(next);
+                    }
+                    if *pending == 0 {
+                        self.ready.push_back(next);
+                    }
+                    *seen |= new;
+                    *pending |= new;
+                }
+            }
+            for dest in self.touched.drain(..) {
+                let (sources, _) = std::mem::take(&mut self.masks[dest.index]);
+                visit(dest, sources, ports);
+            }
+            for port in ports {
+                completed[source_index[port.index]] = true;
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+    }
 }
 
 fn invalid(reason: impl Into<String>) -> BuilderError {
@@ -322,6 +547,119 @@ mod tests {
     fn check(source: &str) -> Result<(), BuilderError> {
         let package = Parser::new(source).parse_and_verify_package().unwrap();
         verify_block_combinational_cycles(package.get_top_block().unwrap(), &package)
+    }
+
+    #[test]
+    fn shared_output_cone_is_traversed_once() {
+        let chain = 1_500;
+        let output_count = 1_024;
+        let mut edges = vec![Vec::new(); chain + output_count + 2];
+        for index in 2..chain + 2 {
+            edges[index].push(NodeRef { index: index - 1 });
+        }
+        let outputs: Vec<_> = (chain + 2..edges.len())
+            .map(|index| {
+                edges[index].push(NodeRef { index: chain + 1 });
+                NodeRef { index }
+            })
+            .collect();
+        let mut search = PortCones::new(edges.len());
+        let drivers =
+            collect_port_dependencies(&edges, &[NodeRef { index: 1 }], &outputs, &mut search);
+        assert!(drivers.iter().all(|row| row == &[0]));
+        let graph_work = edges.len() + edges.iter().map(Vec::len).sum::<usize>();
+        assert!(
+            search.work <= graph_work,
+            "shared cone work {} exceeds one graph scan {graph_work}",
+            search.work
+        );
+    }
+
+    #[test]
+    fn grouped_cones_preserve_boundary_pairs_after_switching_direction() {
+        for (input_count, output_count) in [(65, 66), (66, 65)] {
+            let mut child = BlockBuilder::new("child");
+            let mut expected = OutputDependencies::new();
+            let mut groups = Vec::new();
+            let mut all_inputs = BTreeSet::new();
+            for group in ["a", "b"] {
+                let mut ports = Vec::new();
+                let mut names = BTreeSet::new();
+                for i in 0..input_count {
+                    let name = format!("{group}_in_{i}");
+                    ports.push(child.input_port(&name, Type::Bits(1)).unwrap());
+                    names.insert(name);
+                }
+                let shared = child.concat(&ports).unwrap();
+                for i in 0..output_count {
+                    let name = format!("{group}_out_{i}");
+                    child.output_port(&name, shared).unwrap();
+                    expected.insert(name, names.clone());
+                }
+                groups.push(shared);
+                all_inputs.extend(names);
+            }
+            let both = child.concat(&groups).unwrap();
+            child.output_port("both", both).unwrap();
+            expected.insert("both".into(), all_inputs);
+            let tail = child.input_port("tail", Type::Bits(1)).unwrap();
+            child.output_port("last", tail).unwrap();
+            expected.insert("last".into(), BTreeSet::from(["tail".into()]));
+
+            let package = child.build_package("cones").unwrap();
+            let mut hierarchy = BlockHierarchy::default();
+            hierarchy
+                .summarize(package.get_top_block().unwrap(), &package)
+                .unwrap();
+            assert_eq!(hierarchy.summaries["child"], expected);
+        }
+    }
+
+    /// Compare grouped traversal against an independent per-output DFS on
+    /// reconvergent DAGs spanning multiple boundary groups.
+    #[test]
+    fn grouped_dependencies_match_a_scalar_graph_oracle() {
+        for (input_count, output_count) in [(65, 80), (80, 65)] {
+            for seed in 0..8u64 {
+                let count = 1 + input_count + 45 + output_count;
+                let mut edges = vec![Vec::new(); count];
+                let mut state = seed + 1;
+                for (index, args) in edges.iter_mut().enumerate().skip(input_count + 1) {
+                    for _ in 0..3 {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        args.push(NodeRef {
+                            index: 1 + state as usize % (index - 1),
+                        });
+                    }
+                }
+                let inputs: Vec<_> = (1..=input_count).map(|index| NodeRef { index }).collect();
+                let outputs: Vec<_> = (count - output_count..count)
+                    .map(|index| NodeRef { index })
+                    .collect();
+                let mut search = PortCones::new(count);
+                let actual = collect_port_dependencies(&edges, &inputs, &outputs, &mut search);
+                for (output, actual) in outputs.iter().zip(actual) {
+                    let mut pending = vec![*output];
+                    let mut visited = vec![false; count];
+                    let mut expected = BTreeSet::new();
+                    while let Some(current) = pending.pop() {
+                        if std::mem::replace(&mut visited[current.index], true) {
+                            continue;
+                        }
+                        if (1..=input_count).contains(&current.index) {
+                            expected.insert(current.index - 1);
+                        }
+                        pending.extend(&edges[current.index]);
+                    }
+                    assert_eq!(
+                        actual.into_iter().collect::<BTreeSet<_>>(),
+                        expected,
+                        "seed {seed}, output {}",
+                        output.index
+                    );
+                }
+            }
+        }
     }
 
     #[test]

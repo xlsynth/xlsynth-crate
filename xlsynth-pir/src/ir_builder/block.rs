@@ -990,7 +990,7 @@ impl Builder<BlockState> {
         self,
         get_block: &dyn Fn(&str) -> Option<&'p Block>,
         get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
-        hierarchy: &mut BlockHierarchy,
+        check_cycles: &mut impl FnMut(&Block) -> Result<(), BuilderError>,
     ) -> Result<Block, BuilderError> {
         for &index in &self.state.wires {
             if matches!(self.graph.nodes[index].payload, NodePayload::Param) {
@@ -1001,13 +1001,13 @@ impl Builder<BlockState> {
         let mut block = self.into_block();
         if has_wires {
             // Preserve a cycle witness before reordering explicit operands.
-            hierarchy.check(&block, get_block)?;
+            check_cycles(&block)?;
             block.compact_and_toposort().map_err(invalid)?;
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
-            hierarchy.check(&block, get_block)?;
+            check_cycles(&block)?;
         }
         Ok(block)
     }
@@ -1026,7 +1026,10 @@ impl Builder<BlockState> {
                 "blocks containing calls or instances require package-aware finalization",
             ));
         }
-        self.finish_block(&|_| None, &|_| None, &mut BlockHierarchy::default())
+        let mut hierarchy = BlockHierarchy::default();
+        self.finish_block(&|_| None, &|_| None, &mut |block| {
+            hierarchy.check(block, &|_| None)
+        })
     }
 
     /// Builds a one-block package with the block selected as top.
@@ -1045,6 +1048,31 @@ impl Builder<BlockState> {
     /// rebased above all existing nodes; package ownership and top are
     /// unchanged.
     pub fn build_in_package(self, package: &Package) -> Result<Block, BuilderError> {
+        self.finish_in_package(
+            package,
+            super::block_cycles::verify_block_combinational_cycles,
+        )
+    }
+
+    /// Builds a block for structural code generation, accepting acyclic wiring
+    /// that requires sub-node scheduling. Function conversion and native block
+    /// simulation legalize this wiring automatically as needed;
+    /// `block-legalize` is available for explicitly preparing other whole-node
+    /// consumers.
+    pub fn build_structural_in_package(self, package: &Package) -> Result<Block, BuilderError> {
+        self.finish_in_package(
+            package,
+            super::block_wiring_cycles::verify_block_wiring_cycles,
+        )
+    }
+
+    /// Runs common package checks and finalizes the block under the chosen
+    /// cycle model.
+    fn finish_in_package(
+        self,
+        package: &Package,
+        check_cycles: fn(&Block, &Package) -> Result<(), BuilderError>,
+    ) -> Result<Block, BuilderError> {
         check_name(&self.graph.name)?;
         check_package_name(&package.name)?;
         if package
@@ -1055,11 +1083,11 @@ impl Builder<BlockState> {
             return Err(BuilderError::DuplicateName(self.graph.name.clone()));
         }
         verify_package(package).map_err(|error| invalid(error.to_string()))?;
-        let block = self.finish_for_verified_package(
+        let block = self.finish_for_verified_targets(
             &|name| package.get_block(name),
             &|name| package.get_fn(name),
             package_max_emitted_node_id(package),
-            &mut BlockHierarchy::default(),
+            &mut |block| check_cycles(block, package),
         )?;
         if block.instantiations.iter().any(|instance| {
             matches!(
@@ -1083,9 +1111,22 @@ impl Builder<BlockState> {
         max_node_id: usize,
         hierarchy: &mut BlockHierarchy,
     ) -> Result<Block, BuilderError> {
+        self.finish_for_verified_targets(get_block, get_fn, max_node_id, &mut |block| {
+            hierarchy.check(block, get_block)
+        })
+    }
+
+    /// Finalizes verified targets with the caller's cycle policy.
+    fn finish_for_verified_targets<'p>(
+        self,
+        get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
+        max_node_id: usize,
+        check_cycles: &mut impl FnMut(&Block) -> Result<(), BuilderError>,
+    ) -> Result<Block, BuilderError> {
         self.check_callees(get_fn)?;
         self.check_instance_signatures(get_block, get_fn)?;
-        let mut block = self.finish_block(get_block, get_fn, hierarchy)?;
+        let mut block = self.finish_block(get_block, get_fn, check_cycles)?;
         rebase_block_ids_in_place(&mut block, max_node_id)
             .map_err(|error| invalid(error.to_string()))?;
         Ok(block)
@@ -1153,6 +1194,14 @@ impl Builder<BlockState> {
     /// Appends a verified block, leaving the package untouched on failure.
     pub fn build_into_package(self, package: &mut Package) -> Result<(), BuilderError> {
         let block = self.build_in_package(package)?;
+        package.members.push(PackageMember::Block(block));
+        Ok(())
+    }
+
+    /// Appends a structurally checked block without changing the package on
+    /// failure.
+    pub fn build_structural_into_package(self, package: &mut Package) -> Result<(), BuilderError> {
+        let block = self.build_structural_in_package(package)?;
         package.members.push(PackageMember::Block(block));
         Ok(())
     }
