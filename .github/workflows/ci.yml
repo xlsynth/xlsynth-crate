@@ -1204,13 +1204,24 @@ jobs:
       - name: Install pinned iverilog and vvp
         run: python3 scripts/install_ci_iverilog.py
 
+      - name: Cache xlsynth tools and DSO for fuzzing
+        id: cache-xlsynth-tools-smoke
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /tmp/xlsynth_tools_smoke
+          key: ${{ runner.os }}-${{ runner.arch }}-xls-tools-${{ steps.resolve-xls-tag-smoke.outputs.tag }}-rocky8-with-dso-${{ hashFiles('scripts/download_release.py') }}
+
       - name: Download xlsynth tools for fuzzing
+        if: steps.cache-xlsynth-tools-smoke.outputs.cache-hit != 'true'
         run: |
           pip3 install -r requirements.txt
           TAG='${{ steps.resolve-xls-tag-smoke.outputs.tag }}'
           echo "Resolved XLS release tag: ${TAG}"
-          python3 scripts/download_release.py -p rocky8 -v ${TAG} -d -o /tmp/xlsynth_tools_smoke
-          sudo mv /tmp/xlsynth_tools_smoke/libxls-rocky8.so /usr/lib/libxls-rocky8.so
+          python3 scripts/download_release.py -p rocky8 -v "${TAG}" -d -o /tmp/xlsynth_tools_smoke
+
+      - name: Install xlsynth DSO for fuzzing
+        run: |
+          sudo install -m 0644 /tmp/xlsynth_tools_smoke/libxls-rocky8.so /usr/lib/libxls-rocky8.so
           sudo ldconfig
 
       - name: Install cargo-fuzz
