@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
+pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
@@ -19,6 +21,17 @@ pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
 pub fn dslx_dir() -> &'static Path {
     Path::new(DSLX_DIR)
+}
+
+pub fn arb_rr_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/arb_rr.x"))
+}
+
+pub fn arb_rr_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_rr_block.bx"
+    ))
 }
 
 pub fn bit_scans_path() -> &'static Path {

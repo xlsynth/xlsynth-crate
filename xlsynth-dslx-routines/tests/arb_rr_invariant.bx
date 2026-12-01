@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_rr_block::br_arb_rr;
+
+#[invariant]
+block single_requester(clk, rst, enable_priority_update: bool, request: u1) -> bool {
+    let arbiter = br_arb_rr<1>(enable_priority_update, request);
+    arbiter.grant == request
+}
+
+// Check the circular search after reset or an enabled grant, including after
+// one intervening idle or disabled edge. Requests can change on every sample.
+// Reset starts at zero, and an enabled grant starts the next search at its
+// winner's successor. A disabled edge must also preserve a grant when its
+// request remains unchanged, however long priority has been frozen.
+#[invariant]
+block grant_order_and_hold(clk, rst, enable_priority_update: bool, request: u3) -> bool {
+    let arbiter = br_arb_rr<3>(enable_priority_update, request);
+    let grant = arbiter.grant;
+    reg first: u3 = 1;
+    let advance = enable_priority_update && grant != 0;
+    if advance { first := (grant << 1) | (grant >> 2); }
+    reg fresh_priority: bool = true;
+    reg was_fresh: bool = true;
+    fresh_priority := advance;
+    was_fresh := fresh_priority;
+
+    let second = (first << 1) | (first >> 2);
+    let third = (second << 1) | (second >> 2);
+    let expected = if (request & first) != 0 {
+        first
+    } else if (request & second) != 0 {
+        second
+    } else {
+        request & third
+    };
+
+    reg held: bool = false;
+    reg previous_request: u3 = 0;
+    reg previous_grant: u3 = 0;
+    held := !enable_priority_update;
+    previous_request := request;
+    previous_grant := grant;
+
+    (!(fresh_priority || was_fresh) || grant == expected) &&
+    (!held || previous_request != request || grant == previous_grant)
+}
+
+// If a requester waits through two consecutive grants that advance priority,
+// it must win in the third cycle if it still requests. Other requests may come
+// and go freely. Reset or a disabled update interrupts the two-grant history.
+#[invariant]
+block bounded_wait(clk, rst, enable_priority_update: bool, request: u3) -> bool {
+    let arbiter = br_arb_rr<3>(enable_priority_update, request);
+    let waiting = request & !arbiter.grant;
+    let advanced_waiters = if enable_priority_update && arbiter.grant != 0 { waiting } else { 0 };
+    reg waited_once: u3 = 0;
+    reg waited_twice: u3 = 0;
+    waited_once := advanced_waiters;
+    waited_twice := waited_once & advanced_waiters;
+    (waited_twice & waiting) == 0
+}
