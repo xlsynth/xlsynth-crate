@@ -90,3 +90,13 @@ fn delay_valid_quickchecks_prove() {
         &[xlsynth_dslx_routines::dslx_dir()],
     );
 }
+
+#[test]
+fn credit_counter_accounting_proves() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/credit_counter_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}

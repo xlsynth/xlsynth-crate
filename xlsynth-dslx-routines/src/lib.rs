@@ -18,6 +18,8 @@ pub const ADD_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/add_seq_variants.x");
 pub const MUL_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/mul_seq_variants.x");
 pub const DELAY_VALID_DSLX: &str = include_str!("dslx/delay_valid.x");
 pub const DELAY_VALID_BLOCK_BX: &str = include_str!("dslx/delay_valid_block.bx");
+pub const CREDIT_COUNTER_DSLX: &str = include_str!("dslx/credit_counter.x");
+pub const CREDIT_COUNTER_BLOCK_BX: &str = include_str!("dslx/credit_counter_block.bx");
 
 pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
@@ -128,5 +130,19 @@ pub fn delay_valid_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/delay_valid_block.bx"
+    ))
+}
+
+pub fn credit_counter_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_counter.x"
+    ))
+}
+
+pub fn credit_counter_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_counter_block.bx"
     ))
 }

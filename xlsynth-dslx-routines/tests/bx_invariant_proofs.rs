@@ -9,6 +9,22 @@ use xlsynth_bx::invariant_prover::prove_invariant_file;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "credit_counter_invariant",
+        &[
+            "default_counter",
+            "unit_withhold",
+            "unit_without_withhold",
+            "unit_nonzero_increment",
+            "multi_decrement",
+            "wide_counter",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn forward_flow_register_satisfies_handshake() -> Result<(), Box<dyn Error>> {
     prove_invariants("flow_reg_fwd_invariant", &["handshake"], NonZeroUsize::MIN)
 }

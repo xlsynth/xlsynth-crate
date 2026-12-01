@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_counter::Output;
+use credit_counter_block::br_credit_counter;
+
+// Track the credits retained from earlier cycles. A reset samples this edge's
+// initial_value, even while a deposit or a spend is requested. Otherwise
+// deposits always count, and a spend counts only when it is accepted.
+block expected_outputs<V: u32, C: u32, UNIT_DECREMENT: bool, WITHHOLD: bool, ZERO_INCREMENT: bool>
+    (clk, rst, incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C],
+     initial_value: bits[V], withhold: bits[V]) -> Output<V> {
+    reg balance: bits[V];
+    let deposit = if incr_valid { incr as bits[V] } else { 0 };
+    let spend = if decr_valid { decr as bits[V] } else { 0 };
+    // Bedrock truncates the replenished pool to the register width before
+    // applying withholding. This fixture also admits inputs that overflow it.
+    let pool = balance + deposit;
+    let reserved = if withhold < pool { withhold } else { pool };
+    let available = pool - reserved;
+    // A positive multi-credit spend must leave enough credits in reserve.
+    // The extra bit makes this affordability comparison exact at full scale.
+    let cost = (withhold as bits[V + 1]) + (spend as bits[V + 1]);
+    let ready = if !UNIT_DECREMENT {
+        spend == 0 || cost <= (pool as bits[V + 1])
+    } else if WITHHOLD {
+        pool > withhold
+    } else if ZERO_INCREMENT {
+        balance != 0 || deposit != 0
+    } else {
+        balance != 0 || incr_valid
+    };
+    let accepted = if ready { spend } else { 0 };
+    balance := if rst { initial_value } else { (balance - accepted) + deposit };
+    Output<V> { decr_ready: ready, value: balance, available }
+}
+
+#[invariant]
+block default_counter(clk, rst, incr_valid: bool, incr: u1, decr_valid: bool, decr: u1,
+                      initial_value: u1, withhold: u1) -> bool {
+    let counter = br_credit_counter(incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<1, 1, true, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
+
+#[invariant]
+block unit_withhold(clk, rst, incr_valid: bool, incr: u2, decr_valid: bool, decr: u2,
+                    initial_value: u4, withhold: u4) -> bool {
+    let counter = br_credit_counter<4, 2, true, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<4, 2, true, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
+
+#[invariant]
+block unit_without_withhold(clk, rst, incr_valid: bool, incr: u2, decr_valid: bool, decr: u2,
+                            initial_value: u4, withhold: u4) -> bool {
+    let counter = br_credit_counter<4, 2, true, false>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<4, 2, true, false, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
+
+#[invariant]
+block unit_nonzero_increment(clk, rst, incr_valid: bool, incr: u2, decr_valid: bool, decr: u2,
+                             initial_value: u4, withhold: u4) -> bool {
+    let counter = br_credit_counter<4, 2, true, false, false>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<4, 2, true, false, false>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
+
+#[invariant]
+block multi_decrement(clk, rst, incr_valid: bool, incr: u2, decr_valid: bool, decr: u2,
+                      initial_value: u4, withhold: u4) -> bool {
+    let counter = br_credit_counter<4, 2>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<4, 2, false, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
+
+#[invariant]
+block wide_counter(clk, rst, incr_valid: bool, incr: u33, decr_valid: bool, decr: u33,
+                   initial_value: u40, withhold: u40) -> bool {
+    let counter = br_credit_counter<40, 33, false, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    let expected = expected_outputs<40, 33, false, true, true>(
+        incr_valid, incr, decr_valid, decr, initial_value, withhold);
+    counter == expected
+}
