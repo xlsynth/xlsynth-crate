@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+
+// A zero-stage delay has no storage. The final outputs and the only tap
+// follow the current valid bit and payload, even during reset or a bubble.
+#[invariant]
+block zero_stage_bypass(clk, rst, in_valid: bool, in: u8) -> bool {
+    let line = br_delay_valid<0>(in_valid, in);
+    line.out_valid == in_valid && line.out == in &&
+    line.out_valid_stages == in_valid && line.out_stages == in
+}
+
+// Track a two-stage delay from its visible pins on arbitrary input sequences.
+// The current input appears at tap zero. After each edge, every valid bit
+// advances one tap or clears on reset. The final outputs equal the last tap.
+// A gated payload samples its predecessor when that predecessor was valid
+// before the edge and otherwise holds its own prior value. An ungated first
+// stage also samples invalid inputs. Both rules apply on reset edges, so the
+// comparison checks raw payloads while invalid, including before the first
+// valid input.
+block two_stage_contract<FIRST_STAGE_UNGATED: bool>
+    (clk, in_valid: bool, in: u8) -> bool {
+    let line = br_delay_valid<2, 8, FIRST_STAGE_UNGATED>(in_valid, in);
+    let first = line.out_stages[8+:u8];
+    let second = line.out_stages[16+:u8];
+    reg valid_history: u2 = 0;
+    reg expected_first: u8;
+    reg expected_second: u8;
+    valid_history := valid_history[0+:u1] ++ in_valid;
+    expected_first := if in_valid || FIRST_STAGE_UNGATED { in } else { first };
+    expected_second := if line.out_valid_stages[1+:u1] { first } else { second };
+    line.out_valid_stages == (valid_history ++ in_valid) &&
+    line.out_stages[0+:u8] == in && first == expected_first && second == expected_second &&
+    line.out_valid == valid_history[1+:u1] && line.out == second
+}
+
+#[invariant]
+block gated_first_stage(clk, rst, in_valid: bool, in: u8) -> bool {
+    let matches = two_stage_contract<false>(in_valid, in);
+    matches
+}
+
+#[invariant]
+block ungated_first_stage(clk, rst, in_valid: bool, in: u8) -> bool {
+    let matches = two_stage_contract<true>(in_valid, in);
+    matches
+}

@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid::{State, delay_valid_step};
+
+pub struct Output<W: u32, N: u32> {
+    out_valid: bool,
+    out: bits[W],
+    out_valid_stages: bits[N + 1],
+    out_stages: bits[W * (N + 1)],
+}
+
+// Valid words advance one tap per rising edge unless reset clears validity.
+// Tap zero is the live input in the low word. With N = 0, both registers
+// have zero bits and the input drives all outputs combinationally.
+pub block br_delay_valid<N: u32 = {0}, W: u32, FIRST_STAGE_UNGATED: bool = {false}>
+    (clk, in_valid: bool, in: bits[W]) -> Output<W, N> {
+    reg valid: bits[N] = 0;
+    reg data: bits[W * N];
+    // The valid register handles synchronous reset. Data follows the ordinary
+    // transition on every edge, including reset edges.
+    let (ports, next) = delay_valid_step<W, N, FIRST_STAGE_UNGATED>(
+        State<W, N> { valid, data }, false, in_valid, in);
+    valid := next.valid;
+    data := next.data;
+    Output<W, N> {
+        out_valid: ports.out_valid, out: ports.out_data,
+        out_valid_stages: ports.out_valid_stages, out_stages: ports.out_stages,
+    }
+}
