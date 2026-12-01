@@ -16,6 +16,7 @@ runs:
         version=29.1
         archive="protoc-$version-$platform.zip"
         sha256=$(cat "scripts/$archive.sha256")
+        echo "archive_path=$RUNNER_TEMP/$archive" >> "$GITHUB_OUTPUT"
         echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
         echo "url=https://github.com/protocolbuffers/protobuf/releases/download/v$version/$archive" >> "$GITHUB_OUTPUT"
 
@@ -23,18 +24,19 @@ runs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: cache
       with:
-        path: .ci-protoc/protoc.zip
+        path: ${{ steps.release.outputs.archive_path }}
         key: protoc-${{ steps.release.outputs.sha256 }}
 
     - name: Verify and install protoc
       shell: bash
       env:
+        PROTOC_ARCHIVE: ${{ steps.release.outputs.archive_path }}
         PROTOC_URL: ${{ steps.release.outputs.url }}
         PROTOC_SHA256: ${{ steps.release.outputs.sha256 }}
       run: |
-        python3 scripts/download_and_verify.py zip .ci-protoc/protoc.zip "$PROTOC_URL" \
+        python3 scripts/download_and_verify.py zip "$PROTOC_ARCHIVE" "$PROTOC_URL" \
           --sha256 "$PROTOC_SHA256" --reuse-valid-existing
-        unzip -qo .ci-protoc/protoc.zip -d "$RUNNER_TEMP/protoc"
+        unzip -qo "$PROTOC_ARCHIVE" -d "$RUNNER_TEMP/protoc"
         if [[ -w /usr/local/bin ]]; then
           install -m 0755 "$RUNNER_TEMP/protoc/bin/protoc" /usr/local/bin/protoc
         else
@@ -46,10 +48,5 @@ runs:
       if: steps.cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: .ci-protoc/protoc.zip
+        path: ${{ steps.release.outputs.archive_path }}
         key: ${{ steps.cache.outputs.cache-primary-key }}
-
-    - name: Remove the staging ZIP from the checkout
-      if: always()
-      shell: bash
-      run: rm -f .ci-protoc/protoc.zip
