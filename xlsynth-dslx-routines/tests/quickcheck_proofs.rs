@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #[test]
+fn mux_onehot_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::mux_onehot_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn priority_encoder_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::priority_encoder_path(),
