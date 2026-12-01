@@ -2,6 +2,17 @@
 
 use flow_reg_fwd_block::br_flow_reg_fwd;
 
+// For any input sequence after the initial reset edge, push_ready must be
+// high in the current cycle exactly when the stage is empty or pop_ready is high.
+//
+// On the next cycle, pop_valid means a push filled the stage or a stalled word
+// is still pending. A pop without a replacement empties the stage. A push and
+// pop on the same edge replace the word without a bubble. A rising edge with
+// reset asserted clears pop_valid even if a push was accepted.
+//
+// pop_data captures push_data on an accepted push and otherwise holds, even
+// on reset edges and while invalid. The expected registers sample the current
+// ports at the edge for comparison with the pop outputs on the next cycle.
 #[invariant]
 block handshake(clk, rst, push_valid: bool, push_data: u8, pop_ready: bool) -> bool {
     let stage = br_flow_reg_fwd(push_valid, push_data, pop_ready);
@@ -10,7 +21,7 @@ block handshake(clk, rst, push_valid: bool, push_data: u8, pop_ready: bool) -> b
     reg expected_valid: bool = false;
     reg expected_data: u8;
     expected_valid := push || (stage.pop_valid && !pop_ready);
-    // Sample the prior payload so this also checks holds before the first push.
+    // Before the first push the payload is arbitrary. Sample it to check the hold.
     expected_data := if push { push_data } else { stage.pop_data };
     stage.push_ready == ready && stage.pop_valid == expected_valid && stage.pop_data == expected_data
 }
