@@ -7,7 +7,7 @@ use anyhow::{Result, bail, ensure};
 use std::{collections::BTreeSet, fmt::Write};
 
 use super::{SourceType, identifier, lean, product_type};
-use crate::block::source_types::{StatefulInterface, StructField, TypeDecl};
+use crate::block::source_types::{StatefulInterface, StructField, TypeDecl, split_dslx_name};
 
 /// Resolve a BX library key or qualified DSLX name to its declaring module and
 /// local spelling.
@@ -15,7 +15,7 @@ use crate::block::source_types::{StatefulInterface, StructField, TypeDecl};
 /// An unqualified root declaration belongs to `bx_namespace`.
 pub(super) fn declaring_name<'a>(bx_namespace: &'a str, name: &'a str) -> (&'a str, &'a str) {
     xlsynth_bx::library_item(name)
-        .or_else(|| name.split_once("::"))
+        .or_else(|| split_dslx_name(name))
         .unwrap_or((bx_namespace, name))
 }
 

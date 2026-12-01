@@ -17,6 +17,7 @@ use xlsynth_pir::ir;
 
 use super::source_types::{
     SourceType, StatefulInterface, StructField, TypeDecl, resolve_aliases, source_shape,
+    split_dslx_name,
 };
 use super::{BlockContext, LeanBlockBundle, readable, select_block};
 
@@ -162,7 +163,7 @@ impl CompiledBx {
             .iter()
             .map(TypeDecl::name)
             .chain([interface.block_name.as_str()])
-            .filter(|name| !name.contains("::"))
+            .filter(|name| split_dslx_name(name).is_none())
             .map(|name| xlsynth_bx::library_item(name).unwrap_or((&self.module_name, name)))
         {
             ensure!(
@@ -173,7 +174,7 @@ impl CompiledBx {
         for (owner, local) in declarations
             .iter()
             .map(TypeDecl::name)
-            .filter_map(|name| name.split_once("::"))
+            .filter_map(split_dslx_name)
         {
             ensure!(
                 !bx_names.contains(&(owner, local)),
@@ -471,15 +472,23 @@ fn bx_type(
             }
         }
         Type::Named(key) => {
-            if !declarations.iter().any(|d| d.name() == key) {
+            let existing = declarations.iter().position(|d| d.name() == key);
+            let written_fields = module.written_fields(written);
+            // A shared specialization can be reached with several spellings
+            // of its type arguments. Visit each to collect all the DSLX
+            // aliases.
+            if existing.is_none()
+                || written_fields
+                    .as_ref()
+                    .is_some_and(|f| !f.definition.type_params.is_empty())
+            {
                 let def = module
                     .checked
                     .structs()
                     .iter()
                     .find(|s| s.name == *key)
                     .with_context(|| format!("unknown BX struct {key}"))?;
-                let written_fields = module.written_fields(written);
-                let fields = def
+                let mut fields: Vec<StructField> = def
                     .fields
                     .iter()
                     .enumerate()
@@ -498,14 +507,65 @@ fn bx_type(
                         })
                     })
                     .collect::<Result<_>>()?;
-                declarations.push(TypeDecl::Struct {
-                    name: key.clone(),
-                    fields,
-                });
+                if let Some(index) = existing {
+                    let TypeDecl::Struct {
+                        fields: previous, ..
+                    } = &declarations[index]
+                    else {
+                        bail!("expected BX struct {key}");
+                    };
+                    for (field, prior) in fields.iter_mut().zip(previous) {
+                        reconcile_spelling(
+                            &mut field.source_type,
+                            &prior.source_type,
+                            declarations,
+                        )?;
+                    }
+                    declarations[index] = TypeDecl::Struct {
+                        name: key.clone(),
+                        fields,
+                    };
+                } else {
+                    declarations.push(TypeDecl::Struct {
+                        name: key.clone(),
+                        fields,
+                    });
+                }
             }
             SourceType::Struct { name: key.clone() }
         }
     })
+}
+
+/// One checked BX struct has one Lean declaration. Keep aliases where its
+/// callers agree and use their common target wherever the spellings differ.
+fn reconcile_spelling(
+    ty: &mut SourceType,
+    prior: &SourceType,
+    declarations: &[TypeDecl],
+) -> Result<()> {
+    if ty == prior {
+        return Ok(());
+    }
+    match (ty, prior) {
+        (SourceType::Tuple { members }, SourceType::Tuple { members: previous }) => {
+            for (member, old) in members.iter_mut().zip(previous) {
+                reconcile_spelling(member, old, declarations)?;
+            }
+        }
+        (SourceType::Array { element, .. }, SourceType::Array { element: old, .. }) => {
+            reconcile_spelling(element, old, declarations)?
+        }
+        (current, old) => {
+            let target = resolve_aliases(current, declarations)?;
+            ensure!(
+                target == resolve_aliases(old, declarations)?,
+                "inconsistent types for a shared BX field: {current:?} and {old:?}"
+            );
+            *current = target;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -99,6 +99,60 @@ example (q : State) (x : Input) :
     Ok(())
 }
 
+// Verifies: A shared BX wrapper exposes both DSLX aliases in either port order.
+// Catches: the first port deciding which alias is declared and used by Wrap.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn shared_wrapper_retains_both_imported_aliases() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("ops.x"),
+        "pub struct Packet { data: u8 } pub type First = Packet; pub type Second = Packet;",
+    )?;
+    for params in [
+        "a: Wrap<ops::First>, b: Wrap<ops::Second>",
+        "b: Wrap<ops::Second>, a: Wrap<ops::First>",
+    ] {
+        let source = format!(
+            "use ops;
+             struct Wrap<T> {{ item: T }}
+             block demo(clk, {params}) -> (u8, u8) {{ (a.item.data, b.item.data) }}"
+        );
+        let mut bundle = compile_bx(
+            "design",
+            &source,
+            xlsynth_bx::empty_package("example"),
+            Default::default(),
+            &xlsynth_bx::ImportOptions {
+                additional_search_paths: vec![dir.path()],
+                ..Default::default()
+            },
+        )?
+        .emit_readable(None)?;
+        let generated = &bundle
+            .files
+            .iter()
+            .find(|(p, _)| p == "ReadableTypes.lean")
+            .unwrap()
+            .1;
+        assert!(
+            generated.contains("«item» : XLS.«ops».«Packet»"),
+            "{generated}"
+        );
+        bundle.files.push((
+            "Aliases.lean".into(),
+            r#"import ReadableCorrespondence
+open XlsReadable
+example (x : Input) : XLS.ops.First := x.a.item
+example (x : Input) : XLS.ops.Second := x.b.item
+"#
+            .into(),
+        ));
+        check_bundle(bundle, "aliases of the same wrapped DSLX struct");
+    }
+    Ok(())
+}
+
 // Verifies: BX state and ports retain both 4-bit and 8-bit Packet types.
 // Catches: assigning a nested field or register the wrong specialization.
 #[test]
@@ -142,6 +196,7 @@ block nested(clk, small: Envelope<4>, large: Envelope<8>) -> ops::Pair<{4 + 4}> 
         (
             "wrapped",
             r#"
+example (x : Input) : XLS.design.«Wrap<ops::Packet<u32:8>>» := x.x
 example (q : State) (x : Input) : XLS.ops.«Packet<8>» := observe q x
 example (q : State) (x : Input) : observe q x = x.x.item := rfl
 "#,

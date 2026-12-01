@@ -9,6 +9,13 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use xlsynth_pir::ir;
 
+/// Split a DSLX declaration at its module boundary. A local BX specialization
+/// such as `Wrap<ops::Packet>` only mentions a module inside its arguments.
+pub(super) fn split_dslx_name(name: &str) -> Option<(&str, &str)> {
+    name.split_once("::")
+        .filter(|(module, _)| !module.contains('<'))
+}
+
 /// A source type declaration used by the executable equations and codecs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TypeDecl {
