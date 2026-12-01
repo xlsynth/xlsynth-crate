@@ -60,6 +60,14 @@ fn mux_onehot_quickchecks_prove() {
 }
 
 #[test]
+fn onehot2bin_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::onehot2bin_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn priority_encoder_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::priority_encoder_path(),
