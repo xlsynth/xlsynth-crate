@@ -6,6 +6,7 @@ pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
 pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
+pub const MUX_BIN_DSLX: &str = include_str!("dslx/mux_bin.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
@@ -51,6 +52,10 @@ pub fn priority_encoder_path() -> &'static Path {
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/priority_encoder.x"
     ))
+}
+
+pub fn mux_bin_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/mux_bin.x"))
 }
 
 pub fn mux_onehot_path() -> &'static Path {
