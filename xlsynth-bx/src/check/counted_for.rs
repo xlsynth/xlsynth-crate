@@ -3,7 +3,7 @@
 //! Check a counted fold once with runtime bindings for the element and carry.
 
 use super::struct_parametrics::BoundStructArgument;
-use super::{BodyChecker, CheckedBinding, CheckedStmt, K, Param, Type, TypedExpr, compatible};
+use super::{BodyChecker, CheckedBinding, CheckedStmtKind, K, Param, Type, TypedExpr, compatible};
 use crate::ast::{BindingPattern, Expr, ForIterable, ForLoop};
 use crate::infer_literal::{BindingWidths, Member, binding_widths, minimum_type};
 use crate::typed::{TypedFor, TypedIterable};
@@ -337,12 +337,16 @@ impl BodyChecker<'_, '_> {
         self.statements
             .drain(start..)
             .map(|stmt| {
-                let CheckedStmt::Let { name, value } = stmt else {
+                let CheckedStmtKind::Let { name, value } = stmt.kind else {
                     unreachable!("pure bodies only emit lexical let bindings")
                 };
                 self.constants.remove(&name);
                 self.constexpr_names.remove(&name);
-                CheckedBinding { name, value }
+                CheckedBinding {
+                    origin: stmt.origin,
+                    name,
+                    value,
+                }
             })
             .collect()
     }

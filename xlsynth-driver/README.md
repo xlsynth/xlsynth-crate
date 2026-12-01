@@ -458,6 +458,10 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
+- `--source-positions` records standard XLS file numbers and node positions.
+- `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
+  their start positions to the IR nodes. Keep the catalog with the matching
+  IR for `block2sv`.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.
@@ -763,6 +767,8 @@ Flags:
 - `--module_name <NAME>` overrides the generated top module name.
 - `--array_index_bounds_checking <BOOL>` controls out-of-range array indexing
   (default: `true`).
+- `--source-map-out <PATH>` maps emitted SV expressions to XLS node positions.
+  Add `--source-map-in <CATALOG>` for exact BX expression ranges.
 - `--separate_lines <BOOL>` emits combinational nodes as separate assignments
   (default: `false`).
 - `--max_inline_depth <DEPTH>` controls combinational expression inlining
@@ -787,6 +793,47 @@ reg_template = "always_ff @(posedge {{clock}}) {{reg}} <= {{next}};"
 xlsynth-driver block2sv input.block.ir \
   --register_codegen_options=registers.toml > output.sv
 ```
+
+#### Trace an SV signal to BX
+
+Standard XLS positions are enough to locate a signal's source:
+
+```shell
+xlsynth-driver bx2ir mul_inc.bx --source-positions > mul_inc.ir
+xlsynth-driver block2sv mul_inc.ir --source-map-out sv-map.json > mul_inc.sv
+```
+
+To also recover the full expression behind register `result`:
+
+```shell
+xlsynth-driver bx2ir mul_inc.bx --source-map-out ranges.json > mul_inc.ir
+xlsynth-driver block2sv mul_inc.ir --source-map-in ranges.json \
+  --source-map-out sv-map.json > mul_inc.sv
+jq -r '.sources as $bx | .signals[] |
+  select(.module == "mul_inc" and .expression == "result") |
+  .source_ids[] | $bx[.].expression' sv-map.json
+```
+
+The read points to `reg result: u16` and the write points to
+`product + u16:1`. A guarded write also points to its conditions.
+Inlined BX helper operations can point to both the call and the definition.
+
+The map has XLS `file_numbers`, optional BX `sources`, and `signals`. Each signal records its emitted module, IR
+`node_id`, SV `expression`, standard XLS `positions` (zero-based), and
+zero-based `source_ids` into `sources`. An expression can be a wire name,
+inline logic, or the destination of a write. A null expression means the
+node has no emitted SV expression. Extra signals created for one IR operation,
+such as intermediate array-index wires, have separate rows with the same node ID. An empty list of IDs means none of its
+positions resolved. Child modules have one set of entries shared by their
+instances.
+
+Each source records the XLS file number, file, original text (`expression`),
+one-based lines and UTF-8 byte columns, and zero-based byte offsets. Ends are
+exclusive.
+An operator inside a larger initializer maps to the enclosing initializer.
+The lookup joins by XLS file number, path and start position, so use the catalog from the same
+compilation. Transformations that discard positions lose that mapping.
+The SV side identifies expressions by module and IR node ID.
 
 ### GV and UGV netlist formats
 

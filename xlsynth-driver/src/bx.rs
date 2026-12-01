@@ -8,8 +8,8 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use xlsynth_bx::invariant_prover::{InvariantMode, InvariantResult, check_invariant_suite};
 use xlsynth_bx::{
-    BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, check_source_file_with_options,
-    empty_package, lower_module, prepare_invariant_proofs, prepare_quickcheck_proofs,
+    BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
+    compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
     run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
@@ -18,6 +18,7 @@ use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
+use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
@@ -128,6 +129,17 @@ pub fn bx_test_command() -> Command {
 
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+        .arg(
+            Arg::new("source-positions")
+                .long("source-positions")
+                .action(ArgAction::SetTrue)
+                .help("Include standard XLS source positions in IR"),
+        )
+        .arg(
+            Arg::new("source-map-out").long("source-map-out").help(
+                "Write exact BX expression ranges as JSON and include source positions in IR",
+            ),
+        )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -281,33 +293,58 @@ fn with_bx_input<T>(
 }
 
 /// Compiles the input and its imports, then selects the requested top block.
-fn compile_input(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<Package> {
+fn compile_input(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    tracking: Option<SourceTracking>,
+) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
-        let checked = check_source_file_with_options(&input.source, input.path, &input.imports)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         let reset = ResetBehavior {
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let mut package = lower_module(&checked, input.package, reset)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
+        let CompiledFile {
+            mut package,
+            warnings,
+            source_ranges,
+        } = compile_source_file(
+            &input.source,
+            input.path,
+            &input.imports,
+            input.package,
+            reset,
+            tracking,
+        )
+        .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
             &mut package,
             matches.get_one::<String>("top").map(String::as_str),
         )?;
-        for warning in checked.warnings() {
+        for warning in &warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        if input.warnings_as_errors && !checked.warnings().is_empty() {
+        if input.warnings_as_errors && !warnings.is_empty() {
             bail!("BX warnings treated as errors");
         }
-        Ok(package)
+        Ok((package, source_ranges))
     })
 }
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let package = compile_input(matches, config)?;
+    let dest = matches.get_one::<String>("source-map-out");
+    let tracking = if dest.is_some() {
+        Some(SourceTracking::Ranges)
+    } else if matches.get_flag("source-positions") {
+        Some(SourceTracking::Positions)
+    } else {
+        None
+    };
+    let (package, sources) = compile_input(matches, config, tracking)?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    if let Some(path) = dest {
+        fs::write(path, serde_json::to_vec_pretty(&sources)?)
+            .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    }
     write_stdout(&package.to_string());
     Ok(())
 }
@@ -584,7 +621,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let package = compile_input(matches, config)?;
+        let (package, _) = compile_input(matches, config, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
         optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
     })

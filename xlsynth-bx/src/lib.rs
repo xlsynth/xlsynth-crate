@@ -33,7 +33,7 @@ pub use dslx_import::ImportedCall;
 pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use import_structs::{ImportNames, LinkedStructs};
-pub use lower::lower_module;
+pub use lower::{SourceTracking, lower_module};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
     parse_dslx_outline,
@@ -58,6 +58,7 @@ use std::{
 };
 use xlsynth::dslx;
 use xlsynth_pir::ir::{FileTable, Package};
+use xlsynth_pir::source_map::SourceRange;
 
 /// Search paths for BX and DSLX imports and their dependencies.
 #[derive(Clone, Debug, Default)]
@@ -90,7 +91,15 @@ pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    let (module, imports) = bx_import::read(source, options)?;
+    check_source(source, options, false)
+}
+
+fn check_source(
+    source: &str,
+    options: &ImportOptions<'_>,
+    retain_sources: bool,
+) -> Result<CheckedModule, String> {
+    let (module, imports) = bx_import::read(source, options, retain_sources)?;
     check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
 }
 
@@ -101,14 +110,52 @@ pub fn check_source_file_with_options(
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
     let mut checked = check_source_with_options(source, options)?;
-    for block in &mut checked.blocks {
-        if let Some(source) = &mut block.source
-            && source.path.is_none()
-        {
+    set_root_path(&mut checked, path);
+    Ok(checked)
+}
+
+/// A compiled BX file, its warnings, and any requested source ranges.
+pub struct CompiledFile {
+    pub package: Package,
+    pub warnings: Vec<BxWarning>,
+    pub source_ranges: Vec<SourceRange>,
+}
+
+/// Check and lower a BX file, retaining source information throughout both
+/// phases when tracking is enabled. The caller decides how to handle warnings.
+pub fn compile_source_file(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    package: Package,
+    reset: ResetBehavior,
+    tracking: Option<SourceTracking>,
+) -> Result<CompiledFile, String> {
+    let mut checked = check_source(source, options, tracking.is_some())?;
+    set_root_path(&mut checked, path);
+    let (package, source_ranges) = match tracking {
+        Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,
+        None => (lower_module(&checked, package, reset)?, Vec::new()),
+    };
+    Ok(CompiledFile {
+        package,
+        warnings: checked.warnings,
+        source_ranges,
+    })
+}
+
+fn set_root_path(checked: &mut CheckedModule, path: &Path) {
+    for source in checked
+        .functions
+        .iter_mut()
+        .map(|f| &mut f.source)
+        .chain(checked.blocks.iter_mut().map(|b| &mut b.source))
+        .flatten()
+    {
+        if source.path.is_none() {
             source.path = Some(path.to_owned());
         }
     }
-    Ok(checked)
 }
 
 /// Compile BX source with the specified module search paths and treat
@@ -205,7 +252,7 @@ pub fn compile_with_source(
 ) -> Result<CompiledModule, String> {
     let mut modules = Vec::new();
     let mut sources = import_structs::CapturedSources::default();
-    let (source, libraries) = bx_import::read(source, options)?;
+    let (source, libraries) = bx_import::read(source, options, false)?;
     let linked_source = libraries
         .libraries
         .as_ref()

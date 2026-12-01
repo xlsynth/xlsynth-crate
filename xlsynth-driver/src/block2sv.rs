@@ -58,7 +58,25 @@ pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
     }
 
     let package = inline_invokes_for_codegen(package, options.top.as_deref())?;
-    let output = emit_system_verilog(&package, &options)?;
+    let output = if let Some(dest) = matches.get_one::<String>("source-map-out") {
+        let sources = matches
+            .get_one::<String>("source-map-in")
+            .map(|path| {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("failed to read source catalog '{path}'"))?;
+                serde_json::from_slice(&bytes)
+                    .with_context(|| format!("invalid source catalog '{path}'"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let (output, report) =
+            xlsynth_codegen::emit_system_verilog_with_sources(&package, &options, sources)?;
+        std::fs::write(dest, serde_json::to_vec_pretty(&report)?)
+            .with_context(|| format!("failed to write SV source map '{dest}'"))?;
+        output
+    } else {
+        emit_system_verilog(&package, &options)?
+    };
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
     stdout.write_all(output.system_verilog.as_bytes())?;

@@ -502,6 +502,8 @@ impl MatchPattern {
 /// A combinational function defined in this source module.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Function {
+    /// Source snapshot and function-body ranges when source mapping is enabled.
+    pub source: Option<(SourceFile, BodySpans)>,
     pub name: String,
     pub public: bool,
     /// Type parameter names in declaration order.
@@ -1253,7 +1255,7 @@ pub struct SourceSpan {
 
 /// Ranges of the top-level statements and trailing expression in a source body.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BodySpans {
+pub struct BodySpans {
     pub(crate) statements: Vec<SourceSpan>,
     pub(crate) output: SourceSpan,
 }
@@ -1265,9 +1267,36 @@ pub struct SourceFile {
     pub path: Option<PathBuf>,
 }
 
+/// Source locations parallel to the parameter, statement and result lists.
+/// Checking expands statements; lowering converts byte spans to XLS positions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BodyOrigins {
+    pub(crate) params: Vec<SourceSpan>,
+    pub(crate) statements: Vec<StatementOrigin>,
+    pub(crate) output: SourceSpan,
+}
+
+/// A statement's initializer, update, or condition. For a guard, each
+/// statement inside its braces has its own location.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StatementOrigin {
+    pub(crate) location: SourceSpan,
+    pub(crate) body: Vec<StatementOrigin>,
+}
+
+impl StatementOrigin {
+    pub(crate) fn leaf(location: SourceSpan) -> Self {
+        Self {
+            location,
+            body: Vec::new(),
+        }
+    }
+}
+
 /// Diagnostic source ranges for the statements in a BX block body.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BlockSource {
+    pub(crate) origins: Option<BodyOrigins>,
     pub file: SourceFile,
     pub(crate) statements: Vec<SourceSpan>,
     pub(crate) output: SourceSpan,

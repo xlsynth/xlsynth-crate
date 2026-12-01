@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
-use xlsynth_pir::ir::{MemberType, NodePayload};
+use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::compare_golden_text;
 use xlsynth_vastly::{
@@ -1283,5 +1283,303 @@ block parent(clk, x: bool) -> bool {
     let clock_net = flop.nets[clock_pin];
     assert_eq!(module.nets[clock_net as usize].name, "clk");
     assert!(module.ports.iter().any(|port| port.net == clock_net));
+    Ok(())
+}
+
+/// Check the source projection against the original files and the IR that
+/// codegen actually emits. This checks all entries, including ambiguous starts.
+fn assert_complete_source_projection(
+    root: &Path,
+    package: &Package,
+    map: &xlsynth_codegen::SourceMap,
+) -> Result<()> {
+    assert_eq!(map.file_numbers.len(), package.file_table.id_to_path.len());
+    for (number, path) in &map.file_numbers {
+        assert_eq!(package.file_table.id_to_path.get(number), Some(path));
+    }
+    for range in &map.sources {
+        let source = fs::read_to_string(root.join(&range.file))?;
+        assert_eq!(
+            source.get(range.start_byte..range.end_byte),
+            Some(range.expression.as_str())
+        );
+        let position = |offset| {
+            let prefix = &source[..offset];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = offset - prefix.rfind('\n').map_or(0, |i| i + 1) + 1;
+            (line, column)
+        };
+        assert_eq!(position(range.start_byte), (range.line, range.column));
+        assert_eq!(position(range.end_byte), (range.end_line, range.end_column));
+    }
+
+    for signal in &map.signals {
+        let block = package
+            .get_block(&signal.module)
+            .expect("mapped module exists");
+        let node = block
+            .nodes
+            .iter()
+            .find(|n| n.text_id == signal.node_id)
+            .expect("mapped node exists");
+        assert_eq!(signal.positions, node.pos.as_deref().unwrap_or_default());
+        // A simple catalog scan is the oracle: include every matching range,
+        // once, and no range from a different location or file.
+        let expected: Vec<_> = map
+            .sources
+            .iter()
+            .enumerate()
+            .filter_map(|(id, range)| {
+                signal
+                    .positions
+                    .iter()
+                    .any(|pos| {
+                        range.file_number == pos.fileno
+                            && map.file_numbers.get(&pos.fileno) == Some(&range.file)
+                            && range.line.checked_sub(1) == Some(pos.lineno)
+                            && range.column.checked_sub(1) == Some(pos.colno)
+                    })
+                    .then_some(id)
+            })
+            .collect();
+        assert_eq!(
+            signal.source_ids, expected,
+            "{} node {}",
+            signal.module, signal.node_id
+        );
+    }
+
+    // No IR node in an emitted module may silently disappear from the map.
+    for member in &package.members {
+        if let xlsynth_pir::ir::PackageMember::Block(block) = member
+            && map.signals.iter().any(|s| s.module == block.name)
+        {
+            for node in &block.nodes {
+                if !matches!(node.payload, NodePayload::Nil) {
+                    assert!(
+                        map.signals
+                            .iter()
+                            .any(|s| s.module == block.name && s.node_id == node.text_id),
+                        "missing {} node {}",
+                        block.name,
+                        node.text_id
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bx_ranges_follow_a_guarded_helper_call_into_emitted_sv() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let helper = r#"pub fn combine(a: bool, b: bool) -> bool {
+    // One µop
+    let both = a &&
+        b;
+    both
+}
+"#;
+    let design = r#"use logic;
+block latch(clk, en: bool, a: bool, b: bool) -> bool {
+    reg pending: bool;
+    if en {
+        if a {
+            pending := logic::combine(a, b);
+        }
+    }
+    pending
+}
+pub block controller(clk, en: bool, x: bool, y: bool) -> bool {
+    let q = latch(en, x, y);
+    let w: bool;
+    w = q;
+    w
+}
+"#;
+    fs::write(root.join("logic.bx"), helper)?;
+    fs::write(root.join("design.bx"), design)?;
+    // Linked IR can reference file numbers with no declaration. BX must
+    // allocate around them so those positions stay unresolved.
+    fs::write(
+        root.join("linked.ir"),
+        r#"package linked
+file_number 1 "linked.x"
+fn unused(x: bits[1] id=1) -> bits[1] {
+  ret n: bits[1] = not(x, id=2, pos=[(0,0,0)])
+}
+"#,
+    )?;
+    let plain_ir = stdout(root, &["bx2ir", "design.bx", "--link-ir", "linked.ir"])?;
+    let traced_ir = stdout(
+        root,
+        &[
+            "bx2ir",
+            "design.bx",
+            "--link-ir",
+            "linked.ir",
+            "--source-map-out",
+            "ranges.json",
+        ],
+    )?;
+    let package = Parser::new(&traced_ir)
+        .parse_package()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(!package.file_table.id_to_path.contains_key(&0));
+    assert_eq!(package.file_table.id_to_path[&1], "linked.x");
+    let codegen_package = xlsynth_codegen::inline_invokes_for_codegen(package, None)?;
+    fs::write(root.join("plain.ir"), plain_ir)?;
+    // Standard XLS positions work without the optional BX expression catalog.
+    let positioned_ir = stdout(
+        root,
+        &[
+            "bx2ir",
+            "design.bx",
+            "--link-ir",
+            "linked.ir",
+            "--source-positions",
+        ],
+    )?;
+    assert_eq!(positioned_ir, traced_ir);
+    fs::write(root.join("traced.ir"), traced_ir)?;
+    stdout(
+        root,
+        &[
+            "block2sv",
+            "traced.ir",
+            "--source-map-out",
+            "positions.json",
+        ],
+    )?;
+    let positioned: xlsynth_codegen::SourceMap =
+        serde_json::from_slice(&fs::read(root.join("positions.json"))?)?;
+    assert!(positioned.sources.is_empty());
+    assert!(
+        positioned
+            .signals
+            .iter()
+            .any(|s| s.positions.iter().any(|pos| {
+                positioned
+                    .file_numbers
+                    .get(&pos.fileno)
+                    .is_some_and(|path| path == "logic.bx")
+            }))
+    );
+    let sv = |ir, separate, catalog: Option<&str>| {
+        let mut args = vec!["block2sv", ir, "--separate-lines", separate];
+        if let Some(catalog) = catalog {
+            args.extend(["--source-map-in", catalog, "--source-map-out", "sv.json"]);
+        }
+        stdout(root, &args)
+    };
+    for separate in ["true", "false"] {
+        let plain = sv("plain.ir", separate, None)?;
+        let traced = sv("traced.ir", separate, Some("ranges.json"))?;
+        assert_eq!(plain, traced);
+
+        let map: xlsynth_codegen::SourceMap =
+            serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+        assert_complete_source_projection(root, &codegen_package, &map)?;
+        let signals = &map.signals;
+        let ranges = |signal: &xlsynth_codegen::SignalSource| {
+            signal
+                .source_ids
+                .iter()
+                .map(|&id| &map.sources[id])
+                .collect::<Vec<_>>()
+        };
+        let helper_signal = signals
+            .iter()
+            .find(|s| ranges(s).iter().any(|r| r.file == "logic.bx"))
+            .unwrap();
+        assert_eq!(helper_signal.module, "latch");
+        let expr = helper_signal.expression.as_deref().unwrap();
+        if separate == "true" {
+            assert!(
+                traced
+                    .lines()
+                    .any(|line| line.trim() == format!("assign {expr} = a & b;"))
+            );
+        } else {
+            assert!(traced.contains(expr), "{expr}: {traced}");
+        }
+        let origins = ranges(helper_signal);
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0].expression, "logic::combine(a, b)");
+        assert_eq!(origins[1].expression, "a &&\n        b");
+        assert_eq!(
+            (
+                origins[1].line,
+                origins[1].column,
+                origins[1].end_line,
+                origins[1].end_column
+            ),
+            (3, 16, 4, 10)
+        );
+
+        // The write includes both guards; the read points at the declaration.
+        let pending: Vec<_> = signals
+            .iter()
+            .filter(|s| s.expression.as_deref() == Some("pending"))
+            .map(|s| {
+                ranges(s)
+                    .iter()
+                    .map(|r| r.expression.as_str())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            pending,
+            [
+                vec!["reg pending: bool"],
+                vec!["en", "a", "logic::combine(a, b)"]
+            ]
+        );
+
+        let enable = signals
+            .iter()
+            .find(|s| {
+                s.module == "latch"
+                    && s.expression.is_some()
+                    && ranges(s)
+                        .iter()
+                        .map(|r| r.expression.as_str())
+                        .eq(["en", "a"])
+            })
+            .unwrap();
+        assert_eq!(
+            ranges(enable)
+                .iter()
+                .map(|r| r.expression.as_str())
+                .collect::<Vec<_>>(),
+            ["en", "a"]
+        );
+        let driven = signals
+            .iter()
+            .find(|s| {
+                s.module == "controller" && ranges(s).iter().any(|r| r.expression == "let w: bool")
+            })
+            .unwrap();
+        assert!(ranges(driven).iter().any(|r| r.expression == "q"));
+
+        let wire = signals
+            .iter()
+            .find(|s| s.module == "controller" && s.expression.as_deref() == Some("q_out"))
+            .unwrap();
+        assert_eq!(ranges(wire)[0].expression, "latch(en, x, y)");
+    }
+    // The same design compiled without positions must report unavailable
+    // provenance.
+    fs::write(root.join("empty.json"), "[]")?;
+    sv("plain.ir", "false", Some("empty.json"))?;
+    let map: xlsynth_codegen::SourceMap = serde_json::from_slice(&fs::read(root.join("sv.json"))?)?;
+    assert!(!map.signals.is_empty());
+    assert!(
+        map.signals
+            .iter()
+            .all(|signal| signal.source_ids.is_empty())
+    );
     Ok(())
 }

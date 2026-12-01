@@ -491,6 +491,7 @@ impl BxUse {
 
 /// A source snapshot and traversal state for one check or compilation.
 struct Graph<'a> {
+    retain_sources: bool,
     lookup: UseLookup<'a>,
     editor: Option<&'a EditorFiles<'a>>,
     loaded: BTreeMap<PathBuf, Rc<Library>>,
@@ -507,6 +508,7 @@ impl<'a> Graph<'a> {
         Self {
             lookup,
             editor,
+            retain_sources: false,
             loaded: BTreeMap::new(),
             linked: LinkedSources::default(),
             declaration_orders: Vec::new(),
@@ -648,6 +650,11 @@ impl<'a> Graph<'a> {
     ) -> Result<Library, String> {
         let mut module =
             self.parse_with_bindings(&source.text, Some(&source.target), &source.uses, &bindings)?;
+        for function in &mut module.functions {
+            if let Some((file, _)) = &mut function.source {
+                file.path = Some(source.target.path.clone());
+            }
+        }
         for block in &mut module.blocks {
             if let Some(block_source) = &mut block.source {
                 block_source.file.path = Some(source.target.path.clone());
@@ -853,6 +860,7 @@ impl<'a> Graph<'a> {
             &type_structs,
             native_map_import,
             self.editor.is_some(),
+            self.retain_sources,
         );
         self.parsed_module(parsed, target)
     }
@@ -965,7 +973,7 @@ impl Graph<'_> {
             let module = if self.editor.is_some() {
                 self.parsed_module(parser::parse_module_diagnostic(source), None)?
             } else {
-                parser::parse_module(source)?
+                parser::parse_module_tracking(source, self.retain_sources)?
             };
             return Ok((module, BTreeMap::new()));
         }
@@ -988,8 +996,11 @@ pub(crate) fn parse_source(source: &str, options: &ImportOptions<'_>) -> Result<
 pub(crate) fn read<'a>(
     source: &str,
     options: &'a ImportOptions<'a>,
+    retain_sources: bool,
 ) -> Result<(Module, SourceImports<'a>), String> {
-    read_root(source, Graph::new(options, None), false)
+    let mut graph = Graph::new(options, None);
+    graph.retain_sources = retain_sources;
+    read_root(source, graph, false)
 }
 
 /// Read an editor snapshot while retaining diagnostic locations and probed
@@ -1161,7 +1172,7 @@ use lib::{Word, Pred, VALUE, double};
     VALUE + VALUE == expected
 }
 "#;
-        let (_, imports) = read(source, &options)?;
+        let (_, imports) = read(source, &options, false)?;
         assert!(imports.libraries.unwrap().module.tests.is_empty());
         let (_, imports) = read_for_tests(source, &options)?;
         let module = imports.libraries.unwrap().module;
@@ -1219,6 +1230,7 @@ pub struct Bus { lanes: uN[W][N] }
         let (_, imports) = read(
             "use lib; use sizes; block b(clk, x: lib::Bus) -> u8[sizes::N] { x.lanes }",
             &options,
+            false,
         )?;
         let linked = imports.libraries.expect("two BX library imports").module;
         let Type::ParametricArray { element, size } = &linked.structs[0].fields[0].ty else {
@@ -1236,9 +1248,13 @@ pub struct Bus { lanes: uN[W][N] }
             panic!("expected the root result dimension");
         };
         assert_eq!(root_size, size);
-        let error = read("struct Bus { lanes: u8[sizes::N] } use sizes;", &options)
-            .err()
-            .expect("the later import is out of scope");
+        let error = read(
+            "struct Bus { lanes: u8[sizes::N] } use sizes;",
+            &options,
+            false,
+        )
+        .err()
+        .expect("the later import is out of scope");
         assert!(
             error.contains("use binding 'sizes' is declared later"),
             "{error}"
@@ -1276,6 +1292,7 @@ fn root(x:u8)->(u8,u8,u8,u8,u8) {
 }
 "#,
             &options,
+            false,
         )?;
         let linked = imports.libraries.expect("BX library import").module;
         let apply = &linked.functions[0];
@@ -1338,7 +1355,7 @@ fn size<T>() -> u32 { zero!<T>() }
 type Word = u16;
 fn word_size() -> u32 { zero!<Word>() }
 "#;
-        let (_, imports) = read(source, &options)?;
+        let (_, imports) = read(source, &options, false)?;
         let parsed = crate::parse_module(source)?;
         assert!(matches!(parsed.functions[1].body, Expr::Zero(_)));
         let linked = super::link(&parsed, &options)?.libraries.unwrap().module;
@@ -1425,6 +1442,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
         let (module, imports) = read(
             "use lib; fn f(x:u8)->(u12,u12[1]) { lib::apply(x) }",
             &options,
+            false,
         )?;
         fs::remove_file(math)?;
         let checked = crate::check::check_sources(&module, imports, &options)?;
@@ -1456,7 +1474,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
                     additional_search_paths: vec![dir.path()],
                     ..Default::default()
                 };
-                let (_, linked) = read("use lib1;", &options)?;
+                let (_, linked) = read("use lib1;", &options, false)?;
                 assert_eq!(
                     linked
                         .libraries
@@ -1470,7 +1488,7 @@ pub fn apply(x:u8)->(u12,u12[1]) { (resize<W,N>(x), map([x], math::resize<W,N>))
                     ("use lib0;", format!("lib{MAX_ELABORATION_DEPTH}")),
                     ("use lib1; use lib0;", "lib1".to_owned()),
                 ] {
-                    let error = read(source, &options)
+                    let error = read(source, &options, false)
                         .err()
                         .expect("one extra import level");
                     assert!(

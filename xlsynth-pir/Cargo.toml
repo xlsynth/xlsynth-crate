@@ -12,6 +12,7 @@ documentation = "https://docs.rs/xlsynth"
 workspace = true
 
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
 xlsynth = { path = "../xlsynth", version = "0.88.0" }
 xlsynth-ir-value = { path = "../xlsynth-ir-value", version = "0.88.0" }
 xlsynth-vast = { path = "../xlsynth-vast", version = "0.88.0" }

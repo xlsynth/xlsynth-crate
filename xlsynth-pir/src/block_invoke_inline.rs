@@ -13,6 +13,10 @@ use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
 
+// Deep chains can copy an ever-growing call stack into every intermediate
+// invoke. Bound provenance separately from the ordinary node expansion budget.
+const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
+
 /// Inlines ordinary calls in every block, retaining the package's functions,
 /// block hierarchy, and register boundaries. Checks hierarchy dependencies
 /// after expansion so an ignored argument cannot introduce a spurious cycle.
@@ -124,6 +128,7 @@ impl<'a> BlockInvokeInliner<'a> {
         let mut expanded = block.clone();
         let mut names = block.occupied_names();
         let mut last_id = self.last_id;
+        let mut source_positions = 0;
         // Appended callees may contain further calls. Each node is visited
         // once; restore operand-before-user order only after the last
         // call is expanded.
@@ -177,10 +182,11 @@ impl<'a> BlockInvokeInliner<'a> {
                 let result = copy_callee(
                     function,
                     operands,
-                    call.text_id,
+                    &call,
                     &mut expanded.nodes,
                     &mut names,
                     &mut last_id,
+                    &mut source_positions,
                 )?;
                 NodePayload::Unop(Unop::Identity, result)
             } else {
@@ -302,16 +308,33 @@ pub fn expand_iterations(
     }
 }
 
+/// Merge the callee and call-site positions in stable order.
+fn merge_positions(
+    source: Option<&[crate::ir::Pos]>,
+    call: Option<&[crate::ir::Pos]>,
+) -> Vec<crate::ir::Pos> {
+    let mut seen = HashSet::new();
+    source
+        .into_iter()
+        .flatten()
+        .chain(call.into_iter().flatten())
+        .filter(|pos| seen.insert((*pos).clone()))
+        .cloned()
+        .collect()
+}
+
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
 fn copy_callee(
     function: &Fn,
     operands: &[NodeRef],
-    call_id: usize,
+    call: &Node,
     nodes: &mut Vec<Node>,
     names: &mut HashSet<String>,
     last_id: &mut usize,
+    source_positions: &mut usize,
 ) -> Result<NodeRef, String> {
+    let call_id = call.text_id;
     // Bind parameters first, including when the callee returns one directly.
     let mut mapping = vec![NodeRef { index: 0 }; function.nodes.len()];
     for (&parameter, &actual) in function.params.iter().zip(operands) {
@@ -334,6 +357,11 @@ fn copy_callee(
         {
             *label = call_scoped_name(names, call_id, label);
         }
+        let positions = merge_positions(source.pos.as_deref(), call.pos.as_deref());
+        *source_positions = source_positions
+            .checked_add(positions.len())
+            .filter(|&count| count <= MAX_INLINE_SOURCE_POSITIONS)
+            .ok_or("inlining calls exceeds the source-position budget")?;
         nodes.push(Node {
             text_id: *last_id,
             name: source
@@ -342,7 +370,7 @@ fn copy_callee(
                 .map(|name| call_scoped_name(names, call_id, name)),
             ty: source.ty.clone(),
             payload,
-            pos: source.pos.clone(),
+            pos: (!positions.is_empty()).then_some(positions),
         });
     }
     Ok(mapping[function
