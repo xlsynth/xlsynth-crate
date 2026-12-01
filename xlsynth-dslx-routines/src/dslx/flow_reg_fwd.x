@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// The registered pop outputs of a one-entry forward flow register.
+/// The pop-side validity and payload of a one-entry forward flow register.
 pub struct State<W: u32> { valid: bool, data: bits[W] }
 
-/// Returns the current push_ready and the state after the next rising edge.
+/// Transition function for a one-entry ready/valid stage. Given the state
+/// before the transition and the handshake and reset inputs, it returns
+/// (push_ready, state_after). The pop outputs are state.valid and state.data.
 ///
-/// The pop side observes state.valid and state.data before the edge. A full
-/// register can accept a replacement on the same edge as a pop. Synchronous
-/// active-high reset clears valid. Data samples push_data whenever push_valid
-/// and push_ready are both set, even on a reset edge. Otherwise it holds.
+/// push_ready is true when the stage is empty or pop_ready is true. An
+/// accepted push supplies the payload in state_after, even when rst is true.
+/// Otherwise the payload is preserved. Reset clears validity in state_after.
+/// Without reset, an accepted push or a stalled word leaves the stage valid.
 /// Use the BX block flow_reg_fwd_block::br_flow_reg_fwd for clocked RTL ports.
 pub fn flow_reg_fwd_step<W: u32>
     (state: State<W>, rst: bool, push_valid: bool, push_data: bits[W], pop_ready: bool)
