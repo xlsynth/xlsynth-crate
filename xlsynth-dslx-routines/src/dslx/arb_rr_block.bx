@@ -15,7 +15,9 @@ block registered_arbiter<N: u32>(clk, enable_priority_update: bool, request: bit
     grant
 }
 
-// The grant is combinational. Single-requester arbitration has no priority register.
+// For N == 1, grant follows request directly. Allow this register-free block
+// so callers can use the same ports for every N. For N > 1, the arbiter computes
+// grant combinationally from request and the registered last grant.
 #[allow(combinational_block)]
 pub block br_arb_rr<N: u32>(clk, rst, enable_priority_update: bool, request: bits[N]) -> Output<N> {
     let grant = const if N == 1 {
