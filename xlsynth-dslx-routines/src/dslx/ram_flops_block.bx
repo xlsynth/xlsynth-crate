@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The transition selects synchronous memory reset at elaboration time.
+#![allow(block_reset_signal)]
+
+use ram_flops::{Output, ram_flops_step};
+
+// Single-clock RAM with one full-word write port and one combinational read
+// port. BYPASS and RESET_MEM correspond to TileEnableBypass and EnableMemReset.
+pub block br_ram_flops<D: u32 = {2}, W: u32 = {1}, BYPASS: bool = {false}, RESET_MEM: bool = {false}>
+    (clk, rst, wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W],
+     rd_addr_valid: bool, rd_addr: bits[ceillog2(D)]) -> Output<W> {
+    reg mem: bits[W][D];
+    let (output, next) = ram_flops_step<D, W, BYPASS, RESET_MEM>(
+        mem, rst, wr_valid, wr_addr, wr_data, rd_addr_valid, rd_addr);
+    mem := next;
+    output
+}

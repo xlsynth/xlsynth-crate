@@ -9,6 +9,15 @@ use xlsynth_bx::invariant_prover::prove_invariant_file;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn ram_flops_preserves_the_last_write_to_each_row() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_flops_invariant",
+        &["depth2_width1", "depth3_width5"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "credit_counter_invariant",
