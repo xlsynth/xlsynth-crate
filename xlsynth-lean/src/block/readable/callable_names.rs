@@ -105,9 +105,8 @@ impl<'a> CallableNames<'a> {
                     aliases,
                     "\nnamespace {module}\nexport «xls:implementation» ({local})\nend {module}"
                 )?,
-                // Nontrivial proofs inside a body (e.g. a vector literal's
-                // length proof) can create _proof_N. Keep those in the backing
-                // definition, leaving a real transparent constant at the source name.
+                // Keep generated _proof_N names (e.g. for vector lengths) in
+                // the backing definition. The source name stays transparent.
                 Some(ChildName::AuxiliaryProof) if has_body => {
                     writeln!(aliases, "\nabbrev {module}.{local} := _root_.{backing}")?
                 }
