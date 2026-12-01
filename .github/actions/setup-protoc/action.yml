@@ -1,0 +1,50 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Set up protoc
+description: Install the pinned protobuf compiler from a verified release archive.
+runs:
+  using: composite
+  steps:
+    - name: Select protoc release archive
+      id: release
+      shell: bash
+      run: |
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) platform=linux-x86_64 ;;
+          macOS-ARM64) platform=osx-aarch_64 ;;
+          *) echo "Unsupported protoc platform: $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        version=29.1
+        archive="protoc-$version-$platform.zip"
+        sha256=$(cat "scripts/$archive.sha256")
+        echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+        echo "url=https://github.com/protocolbuffers/protobuf/releases/download/v$version/$archive" >> "$GITHUB_OUTPUT"
+
+    - name: Restore protoc archive
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      with:
+        path: .ci-protoc/protoc.zip
+        key: protoc-${{ steps.release.outputs.sha256 }}
+
+    - name: Verify and install protoc
+      shell: bash
+      env:
+        PROTOC_URL: ${{ steps.release.outputs.url }}
+        PROTOC_SHA256: ${{ steps.release.outputs.sha256 }}
+      run: |
+        python3 scripts/download_and_verify.py zip .ci-protoc/protoc.zip "$PROTOC_URL" \
+          --sha256 "$PROTOC_SHA256" --reuse-valid-existing
+        unzip -qo .ci-protoc/protoc.zip -d "$RUNNER_TEMP/protoc"
+        if [[ -w /usr/local/bin ]]; then
+          install -m 0755 "$RUNNER_TEMP/protoc/bin/protoc" /usr/local/bin/protoc
+        else
+          sudo install -m 0755 "$RUNNER_TEMP/protoc/bin/protoc" /usr/local/bin/protoc
+        fi
+        /usr/local/bin/protoc --version
+
+    - name: Save verified protoc archive
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .ci-protoc/protoc.zip
+        key: ${{ steps.cache.outputs.cache-primary-key }}
