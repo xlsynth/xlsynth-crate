@@ -2,7 +2,12 @@
 
 mod support;
 
-use std::{collections::BTreeSet, error::Error, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fs, io,
+    path::Path,
+};
 use support::search_paths;
 
 use tempfile::tempdir;
@@ -1487,6 +1492,102 @@ fn sample(x: u8) -> {ty} {{
         "words::from_array(1..3, x)",
     ] {
         assert_import_rejected("words", call, "u8", &options);
+    }
+    Ok(())
+}
+
+/// Read the actual DSLX bindings from the retained annotation, even when
+/// the parameter does not affect the physical layout.
+fn word_bindings(link: &xlsynth_bx::LinkedStruct) -> Result<BTreeMap<String, u64>, Box<dyn Error>> {
+    let ty = link
+        .module
+        .get_type_info()
+        .get_type_for_type_annotation(&link.annotation)
+        .unwrap();
+    let def = ty.get_struct_def()?;
+    assert_eq!(def.get_identifier(), "Word");
+    assert_eq!(
+        link.module_names
+            .source_module_name(&def.get_owner_module().get_name()),
+        "words"
+    );
+    let mut bindings = BTreeMap::new();
+    for (name, value) in ty.get_struct_parametric_env()?.bindings() {
+        bindings.insert(name, value.convert_to_ir()?.to_u64()?);
+    }
+    Ok(bindings)
+}
+
+#[test]
+fn retained_struct_annotations_use_evaluated_arguments() -> Result<(), Box<dyn Error>> {
+    for (definition, application, expected) in [
+        (
+            "pub struct Word<S: bool, N: u32> { data: xN[S][N] }",
+            "words::Word<false, 8>",
+            BTreeMap::from([("S".into(), 0), ("N".into(), 8)]),
+        ),
+        (
+            "pub struct Word<N: u32> { data: uN[N] }",
+            "words::Word<{4 + 4}>",
+            BTreeMap::from([("N".into(), 8)]),
+        ),
+    ] {
+        let root = tempdir()?;
+        write_module(root.path(), "words.x", definition)?;
+        let compiled = xlsynth_bx::compile_with_source(
+            &format!(
+                "use words; block passthrough(clk, x: {application}) -> {application} {{ x }}"
+            ),
+            empty_package("top"),
+            ResetBehavior::default(),
+            &search_paths(&[root.path()]),
+        )?;
+        let written = &compiled.source.blocks[0].params[0].ty;
+        let checked = &compiled.checked.blocks()[0].params[0].ty;
+        let link = compiled.imported_structs.get(written, checked).unwrap();
+        assert_eq!(word_bindings(link)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn retained_struct_annotations_distinguish_specializations_of_one_field()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "words.x",
+        "pub struct Word<N: u32> { data: u8 }",
+    )?;
+    for widths in [[4, 8], [8, 4]] {
+        let compiled = xlsynth_bx::compile_with_source(
+            &format!(
+                r#"
+use words;
+struct Envelope<N: u32> {{ item: words::Word<N> }}
+block pair(clk, a: Envelope<{0}>, b: Envelope<{1}>) -> (u8, u8) {{ (a.item.data, b.item.data) }}
+"#,
+                widths[0], widths[1]
+            ),
+            empty_package("top"),
+            ResetBehavior::default(),
+            &search_paths(&[root.path()]),
+        )?;
+        let written = &compiled.source.structs[0].fields[0].ty;
+        for (port, width) in compiled.checked.blocks()[0].params.iter().zip(widths) {
+            let Type::Named(name) = &port.ty else {
+                panic!("expected Envelope")
+            };
+            let envelope = compiled
+                .checked
+                .structs()
+                .iter()
+                .find(|s| s.name == *name)
+                .unwrap();
+            let checked = &envelope.fields[0].ty;
+            let link = compiled.imported_structs.get(written, checked).unwrap();
+            assert_eq!(word_bindings(link)?["N"], width);
+        }
     }
     Ok(())
 }

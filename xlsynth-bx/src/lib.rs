@@ -32,7 +32,7 @@ pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
-pub use import_structs::ImportNames;
+pub use import_structs::{ImportNames, LinkedStructs};
 pub use lower::lower_module;
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
@@ -55,7 +55,6 @@ pub use xlsynth_pir::ir_builder::ResetBehavior;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    rc::Rc,
 };
 use xlsynth::dslx;
 use xlsynth_pir::ir::{FileTable, Package};
@@ -190,8 +189,8 @@ pub struct CompiledModule {
     /// Original module subjects in the frozen DSLX import graph, including
     /// unused imports.
     pub imported_modules: BTreeSet<String>,
-    /// Indexed by the spelling used in BX, including unqualified use bindings.
-    pub imported_structs: BTreeMap<String, Rc<LinkedStruct>>,
+    /// DSLX annotations for the written BX types and their concrete instances.
+    pub imported_structs: LinkedStructs,
 }
 
 /// Compile BX while retaining the source graph for each linked DSLX import.

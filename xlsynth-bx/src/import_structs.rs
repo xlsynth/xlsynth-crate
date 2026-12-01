@@ -79,14 +79,30 @@ impl ImportNames {
 /// Source identities retained after checking BX against its DSLX imports.
 #[derive(Default)]
 pub(crate) struct CapturedSources {
-    pub(crate) types: WrittenTypes,
+    pub(crate) types: LinkedStructs,
     pub(crate) names: Option<ImportNames>,
     pub(crate) modules: BTreeSet<String>,
 }
 
-/// Checked DSLX struct annotations indexed by the type expression as written in
-/// BX.
-pub(crate) type WrittenTypes = BTreeMap<String, Rc<crate::LinkedStruct>>;
+/// Checked DSLX annotations grouped by concrete BX struct name and written
+/// type.
+///
+/// One spelling (such as `words::Word<N>`) can have several concrete instances.
+/// Conversely, distinct aliases can name the same concrete struct.
+#[derive(Default)]
+pub struct LinkedStructs {
+    by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+}
+
+impl LinkedStructs {
+    /// Look up a written BX annotation alongside the type it resolved to.
+    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
+        let Type::Named(name) = checked else {
+            return None;
+        };
+        self.by_instance.get(name)?.get(&written.to_string())
+    }
+}
 
 /// A frozen module graph and its concrete struct types. Ordinary DSLX imports
 /// check dependencies with the same rules as native DSLX callers.
@@ -111,7 +127,7 @@ pub(crate) struct ImportedStructs {
     /// The canonical BX type, including declaration identities, selects the
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
-    pub(crate) written_types: Option<WrittenTypes>,
+    pub(crate) written_types: Option<LinkedStructs>,
     named_layouts: BTreeMap<String, usize>,
     /// Concrete receivers whose trait lists require native validation on first
     /// use.
@@ -736,6 +752,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     pub(crate) fn record_written_type(
         &mut self,
         written: &Type,
+        instance: &str,
         subject: &str,
         member: &str,
         values: Option<&[BoundParametricValue]>,
@@ -745,6 +762,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         if self
             .written_types
             .as_ref()
+            .and_then(|types| types.by_instance.get(instance))
             .is_some_and(|types| types.contains_key(&key))
         {
             return Ok(());
@@ -763,15 +781,18 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         self.written_types
             .as_mut()
             .expect("capture enabled")
+            .by_instance
+            .entry(instance.to_owned())
+            .or_default()
             .insert(
                 key,
-                Rc::new(crate::LinkedStruct {
+                crate::LinkedStruct {
                     module,
                     annotation,
                     module_names: ImportNames(
                         self.files.as_ref().expect("DSLX source snapshot").clone(),
                     ),
-                }),
+                },
             );
         Ok(())
     }

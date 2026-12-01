@@ -1168,11 +1168,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 let args =
                     self.struct_prefix_at(name, StructLiteralArgs::Mixed(args), remaining, None)?;
-                self.struct_applied_type(name, &args, remaining)
+                self.struct_applied_type(name, &args, remaining, Some(ty))
             }
             Type::ParametricStruct { name, args } => {
                 let args = self.struct_prefix(name, StructLiteralArgs::Expressions(args))?;
-                self.struct_applied_type(name, &args, remaining)
+                self.struct_applied_type(name, &args, remaining, Some(ty))
             }
             Type::ParametricBits { signed, width } => {
                 let signed = match self.struct_dimension(signed)? {

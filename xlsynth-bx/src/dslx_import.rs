@@ -543,22 +543,27 @@ impl ImportResolver {
         self.structs.take_sources()
     }
 
-    /// Retain the written DSLX annotation when the resolved BX type names a
-    /// struct.
-    pub(crate) fn record_written_type(
+    /// Resolve a written import and retain its DSLX annotation once the
+    /// concrete struct and the explicit argument values are known.
+    pub(crate) fn resolve_written_type(
         &mut self,
         written: &Type,
         subject: &str,
         member: &str,
         values: Option<&[BoundParametricValue]>,
-        resolved: &Type,
-    ) -> Result<(), String> {
-        if self.structs.written_types.is_none() || !matches!(resolved, Type::Named(_)) {
-            return Ok(());
+    ) -> Result<Type, String> {
+        let resolved = match values {
+            Some(args) => self.resolve_applied(subject, member, args)?,
+            None => self.resolve_named(subject, member)?,
+        };
+        if self.structs.written_types.is_some()
+            && let Type::Named(instance) = &resolved
+        {
+            self.with_imports(|structs, data| {
+                structs.record_written_type(written, instance, subject, member, values, data)
+            })?;
         }
-        self.with_imports(|structs, data| {
-            structs.record_written_type(written, subject, member, values, data)
-        })
+        Ok(resolved)
     }
 
     /// Resolve a source-level type reference using the declared import graph.

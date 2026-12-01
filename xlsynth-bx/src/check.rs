@@ -1122,28 +1122,18 @@ fn resolve_type<'m>(
                 return Ok(alias.ty.clone());
             }
             if let Some((subject, member)) = lookup_use(name, types.resolver, is_local)? {
-                if let Type::Applied { args, .. } = ty {
-                    let values = types.struct_scope(dimensions).imported_struct_prefix(
+                let values = if let Type::Applied { args, .. } = ty {
+                    Some(types.struct_scope(dimensions).imported_struct_prefix(
                         &subject,
                         &member,
                         StructLiteralArgs::Integers(args),
-                    )?;
-                    let resolved = types.resolver.resolve_applied(&subject, &member, &values)?;
-                    types.resolver.record_written_type(
-                        ty,
-                        &subject,
-                        &member,
-                        Some(&values),
-                        &resolved,
-                    )?;
-                    Ok(resolved)
+                    )?)
                 } else {
-                    let resolved = types.resolver.resolve_named(&subject, &member)?;
-                    types
-                        .resolver
-                        .record_written_type(ty, &subject, &member, None, &resolved)?;
-                    Ok(resolved)
-                }
+                    None
+                };
+                types
+                    .resolver
+                    .resolve_written_type(ty, &subject, &member, values.as_deref())
             } else if let Some((qualifier, _)) = name.split_once("::") {
                 Err(format!("unknown use binding '{qualifier}' in '{name}'"))
             } else if let Some(template) = types.structs.template(name) {
@@ -1279,7 +1269,7 @@ fn resolve_struct_application<'m>(
     if matches!(args, StructLiteralArgs::Expressions(_)) && !dependent {
         let mut checker = types.annotation_scope(dimensions, is_local, bindings);
         let bound = checker.struct_prefix(name, args)?;
-        return checker.struct_applied_type(name, &bound, remaining);
+        return checker.struct_applied_type(name, &bound, remaining, Some(ty));
     }
     if is_local(name) {
         return Err(format!("'{name}' names a local value here"));
@@ -1335,7 +1325,7 @@ fn resolve_struct_application<'m>(
     }
     let mut checker = types.annotation_scope(dimensions, is_local, bindings);
     let args = checker.struct_prefix_at(name, args, remaining, None)?;
-    checker.struct_applied_type(name, &args, remaining)
+    checker.struct_applied_type(name, &args, remaining, Some(ty))
 }
 
 /// Shared module state used to resolve types and evaluate struct arguments.
@@ -1430,7 +1420,7 @@ impl<'m> TypeResolver<'_, 'm> {
                     StructLiteralArgs::Mixed(&args),
                     |_, ty| Ok(ty.clone()),
                 )?;
-                checker.struct_applied_type(&name, &args, remaining)
+                checker.struct_applied_type(&name, &args, remaining, None)
             }
             Type::Tuple(fields) => {
                 let budget = child_type_budget(remaining)?;
