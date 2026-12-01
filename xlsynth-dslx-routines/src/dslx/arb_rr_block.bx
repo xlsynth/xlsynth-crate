@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Bedrock exposes rst even in the stateless single-requester specialization.
+#![allow(block_reset_signal)]
+
+use arb_rr::{arb_rr_init, arb_rr_step};
+
+pub struct Output<N: u32> { grant: bits[N] }
+
+block registered_arbiter<N: u32>(clk, enable_priority_update: bool, request: bits[N]) -> bits[N] {
+    reg last_grant: bits[N] = arb_rr_init<N>();
+    // The register initializer implements synchronous reset.
+    let (grant, next) = arb_rr_step(last_grant, false, enable_priority_update, request);
+    last_grant := next;
+    grant
+}
+
+// The grant is combinational. Single-requester arbitration has no priority register.
+#[allow(combinational_block)]
+pub block br_arb_rr<N: u32>(clk, rst, enable_priority_update: bool, request: bits[N]) -> Output<N> {
+    let grant = const if N == 1 {
+        request
+    } else {
+        registered_arbiter<N>(enable_priority_update, request)
+    };
+    Output<N> { grant }
+}
