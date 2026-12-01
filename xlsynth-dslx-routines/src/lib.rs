@@ -7,6 +7,8 @@ pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
+pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
+pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
 pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
 pub const CLZ_VARIANTS_DSLX: &str = include_str!("dslx/clz_variants.x");
@@ -49,6 +51,20 @@ pub fn mux_onehot_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/mux_onehot.x"
+    ))
+}
+
+pub fn fifo_flops_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops.x"
+    ))
+}
+
+pub fn fifo_flops_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_block.bx"
     ))
 }
 

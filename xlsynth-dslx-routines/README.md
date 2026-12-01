@@ -30,7 +30,9 @@ In `br_flow_reg_fwd`, a stalled word remains observable. While `pop_valid = 1` a
 
 Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.
 
-Prove that reset establishes equal control state and equal payload wherever a state guard is high. Then prove that each transition preserves that relation and produces equal observable outputs. The after-state check is what catches an invalid input stored today and exposed as valid several cycles later. This is a proposed BX proof pattern. The existing port proofs establish their binary transition, handshake, and arbitration properties.
+Prove that reset establishes equal control state and equal payload wherever a state guard is high. Then prove that each transition preserves that relation and produces equal observable outputs. The after-state check is what catches an invalid input stored today and exposed as valid several cycles later.
+
+The untiled, zero-RAM-latency `br_fifo_flops` port uses this proof with both empty-bypass settings and unregistered pop outputs. Reset empties the queue. Payload words retain their contents unless written, including on a reset edge. The invariant relates every occupied slot in each ring to the same word in an independent ordered queue. That includes the tail words hidden behind a stalled head. It checks every handshake and status output on every cycle, and `pop_data` whenever `pop_valid` is high. [FIFO transition](src/dslx/fifo_flops.x) · [Clocked FIFO invariant](tests/fifo_flops_invariant.bx)
 
 ### When four-state behavior matters
 

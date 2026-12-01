@@ -35,6 +35,22 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
     )
 }
 
+#[test]
+fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_flops_invariant",
+        &[
+            "depth2_width1_bypass",
+            "depth2_width1_buffered",
+            "depth2_width5_bypass",
+            "depth2_width5_buffered",
+            "depth5_width5_bypass",
+            "depth5_width5_buffered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,
