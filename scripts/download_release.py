@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import gzip
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -11,6 +13,7 @@ from optparse import OptionParser
 from typing import Tuple
 
 import requests
+from urllib3.exceptions import HTTPError as Urllib3Error
 
 GITHUB_API_URL = "https://api.github.com/repos/xlsynth/xlsynth/releases"
 # TODO(cdleary): add releases that cover the intersections of architecture and OS
@@ -47,41 +50,43 @@ def get_headers():
     return {}
 
 
-def request_with_retry(url, stream, headers, max_attempts):
-    """
-    Attempts to send a GET request to a given URL with exponential backoff.
-    Retries up to max_attempts times.
-    """
-    attempt = 0
-    delay = 1  # initial delay in seconds
-    while attempt < max_attempts:
-        attempt += 1
+class InvalidChecksum(ValueError):
+    """The release checksum is malformed or does not match the downloaded bytes."""
+
+
+def fetch_with_retries(description, max_attempts, fetch):
+    """Retry the entire fetch, including streamed reads and integrity checks."""
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be positive")
+    delay = 1
+    for attempt in range(1, max_attempts + 1):
         try:
-            response = requests.get(url, stream=stream, headers=headers)
-            response.raise_for_status()
-            return response
-        except requests.exceptions.RequestException as e:
+            return fetch()
+        except (
+            requests.exceptions.RequestException,
+            Urllib3Error,
+            InvalidChecksum,
+        ) as e:
             if attempt == max_attempts:
-                print(f"All {max_attempts} attempts failed for {url}")
                 raise
-            else:
-                print(
-                    f"Attempt {attempt} failed for {url}. Error: {e}. Retrying in {delay} seconds..."
-                )
-                time.sleep(delay)
-                delay *= 2  # exponential backoff
+            print(
+                f"Attempt {attempt}/{max_attempts} failed for {description}: {e}. Retrying in {delay}s."
+            )
+            time.sleep(delay)
+            delay = min(2 * delay, 60)
 
 
 def get_latest_release(max_attempts):
     print("Discovering the latest release version...")
     print("PAT present? ", os.getenv("GH_PAT") is not None)
-    response = request_with_retry(
-        f"{GITHUB_API_URL}/latest",
-        stream=False,
-        headers=get_headers(),
-        max_attempts=max_attempts,
-    )
-    latest_version = response.json()["tag_name"]
+    url = f"{GITHUB_API_URL}/latest"
+
+    def fetch_tag():
+        with requests.get(url, headers=get_headers(), timeout=60) as response:
+            response.raise_for_status()
+            return response.json()["tag_name"]
+
+    latest_version = fetch_with_retries(url, max_attempts, fetch_tag)
     print(f"Latest version discovered: {latest_version}")
     return latest_version
 
@@ -101,23 +106,12 @@ def parse_xlsynth_release_tag(tag: str) -> Tuple[int, int, int, int]:
     return (int(major), int(minor), int(patch), patch2)
 
 
-def check_sha256sum(artifact_path: str, sha256_path: str) -> bool:
-    """
-    Checks if the artifact at `artifact_path` has the same sha256sum as the file at `sha256_path`.
-    """
-    if not os.path.exists(sha256_path) or not os.path.exists(artifact_path):
-        return False
-
-    with open(sha256_path, "r") as f:
-        expected_checksum = f.read().strip().split()[0]
-
+def file_sha256(artifact_path: str) -> str:
     hasher = hashlib.sha256()
     with open(artifact_path, "rb") as f:
-        for chunk in iter(lambda: f.read(4096), b""):
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
             hasher.update(chunk)
-    actual_checksum = hasher.hexdigest()
-
-    return expected_checksum == actual_checksum
+    return hasher.hexdigest()
 
 
 def high_integrity_download(
@@ -132,87 +126,83 @@ def high_integrity_download(
     print(f"Starting download of {filename}...")
     start_time = time.time()
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        sha256_url = f"{base_url}/{filename}.sha256"
-        artifact_url = f"{base_url}/{filename}"
+    artifact_url = f"{base_url}/{filename}"
+    sha256_url = artifact_url + ".sha256"
+    target_filename = output_filename or filename
+    if (
+        output_filename is None
+        and is_binary
+        and platform
+        and filename.endswith(f"-{platform}")
+    ):
+        target_filename = filename[: -(len(platform) + 1)]
+    # Install a DSO unpacked. Other gzip assets, such as the stdlib tarball,
+    # keep their release format.
+    is_gz_dso = target_filename.endswith((".dylib.gz", ".so.gz"))
+    if is_gz_dso:
+        target_filename = target_filename[:-3]
+    target_path = os.path.join(target_dir, target_filename)
 
-        sha256_path = os.path.join(temp_dir, f"{filename}.sha256")
-        artifact_path = os.path.join(temp_dir, filename)
+    headers = {"Accept-Encoding": "identity", **get_headers()}
 
-        # Determine target filename and associated path.
-        target_filename = output_filename or filename
-        if (
-            output_filename is None
-            and is_binary
-            and platform
-            and filename.endswith(f"-{platform}")
+    def fetch_and_install():
+        with requests.get(sha256_url, stream=True, headers=headers, timeout=60) as r:
+            r.raise_for_status()
+            # A sidecar contains one digest and a filename. Read the full
+            # response within a small bound, including on older urllib3.
+            payload = r.raw.read(4097)
+            if len(payload) > 4096 or r.raw.length_remaining:
+                raise InvalidChecksum(
+                    f"Incomplete or oversized SHA-256 response for {filename}"
+                )
+        fields = payload.split(None, 1)
+        if not fields or not re.fullmatch(rb"[0-9a-fA-F]{64}", fields[0]):
+            raise InvalidChecksum(f"Missing or malformed SHA-256 for {filename}")
+        expected = fields[0].decode("ascii").lower()
+
+        # A release DSO's published checksum covers the compressed file.
+        if os.path.exists(target_path) and (
+            is_gz_dso or file_sha256(target_path) == expected
         ):
-            target_filename = filename[: -(len(platform) + 1)]  # Remove '-platform'
+            print(f"Skipping download of {filename}; reusing {target_path}")
+            return
 
-        # Detect gzipped DSO assets (libxls-*.{so,dylib}.gz). For these we will
-        # decompress to a library without the trailing '.gz'. Other .gz files
-        # (e.g. tarballs) are left intact for the caller to unpack.
-        is_gz_dso = target_filename.endswith(".dylib.gz") or target_filename.endswith(
-            ".so.gz"
-        )
-        if is_gz_dso:
-            target_filename = target_filename[:-3]  # strip '.gz'
+        # Stage on the destination filesystem so installation is a single rename.
+        with tempfile.TemporaryDirectory(
+            dir=os.path.dirname(os.path.abspath(target_path))
+        ) as temp_dir:
+            artifact_path = os.path.join(temp_dir, "download")
+            with requests.get(
+                artifact_url, stream=True, headers=headers, timeout=60
+            ) as r:
+                r.raise_for_status()
+                with open(artifact_path, "wb") as f:
+                    shutil.copyfileobj(r.raw, f)
+            actual = file_sha256(artifact_path)
+            if actual != expected:
+                raise InvalidChecksum(
+                    f"SHA-256 mismatch for {filename}: expected {expected}, got {actual}"
+                )
 
-        target_path = os.path.join(target_dir, target_filename)
-
-        headers = get_headers()
-
-        # Download SHA256 file with retry support
-        with request_with_retry(
-            sha256_url, stream=True, headers=headers, max_attempts=max_attempts
-        ) as r:
-            with open(sha256_path, "wb") as f:
-                shutil.copyfileobj(r.raw, f)
-
-        # Skip policy:
-        # - For gzipped DSOs: skip if decompressed artifact already exists.
-        # - For other files: skip if checksum matches the sha256 file.
-        if os.path.exists(target_path):
             if is_gz_dso:
-                print(
-                    f"Skipping download of {filename} because decompressed artifact already exists at {target_path}"
-                )
-                return
-            if check_sha256sum(target_path, sha256_path):
-                print(
-                    f"Skipping download of {filename} because it already exists and has the correct sha256sum"
-                )
-                return
+                unpacked_path = os.path.join(temp_dir, "unpacked")
+                with gzip.open(artifact_path, "rb") as fin, open(
+                    unpacked_path, "wb"
+                ) as fout:
+                    shutil.copyfileobj(fin, fout)
+                artifact_path = unpacked_path
 
-        # Download the artifact with retry support
-        with request_with_retry(
-            artifact_url, stream=True, headers=headers, max_attempts=max_attempts
-        ) as r:
-            with open(artifact_path, "wb") as f:
-                shutil.copyfileobj(r.raw, f)
-
-        # Verify checksum
-        if not check_sha256sum(artifact_path, sha256_path):
-            raise ValueError(f"Checksum mismatch for {filename}")
-
-        if is_gz_dso:
-            import gzip
-
-            with gzip.open(artifact_path, "rb") as fin, open(target_path, "wb") as fout:
-                shutil.copyfileobj(fin, fout)
-            os.remove(artifact_path)
-        else:
-            shutil.move(artifact_path, target_path)
-
-        # Make binary artifacts executable
-        if is_binary:
-            os.chmod(target_path, 0o755)
+            if is_binary:
+                os.chmod(artifact_path, 0o755)
+            os.replace(artifact_path, target_path)
 
         elapsed_time = time.time() - start_time
         file_size = os.path.getsize(target_path) / (1024 * 1024)  # Size in MiB
         print(
             f"Downloaded {target_filename}: {file_size:.2f} MiB in {elapsed_time:.2f} seconds"
         )
+
+    fetch_with_retries(filename, max_attempts, fetch_and_install)
 
 
 def ensure_versioned_dso_alias(output_dir: str, version: str, platform: str) -> None:
