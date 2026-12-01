@@ -1,6 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #[test]
+fn flow_reg_fwd_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_reg_fwd_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn mux_onehot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::mux_onehot_path(),

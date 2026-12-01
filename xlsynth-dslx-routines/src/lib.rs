@@ -5,6 +5,8 @@ use std::path::Path;
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
+pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
+pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
 pub const CLZ_VARIANTS_DSLX: &str = include_str!("dslx/clz_variants.x");
 pub const ADD_VARIANTS_DSLX: &str = include_str!("dslx/add_variants.x");
 pub const MUL_VARIANTS_DSLX: &str = include_str!("dslx/mul_variants.x");
@@ -32,6 +34,20 @@ pub fn mux_onehot_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/mux_onehot.x"
+    ))
+}
+
+pub fn flow_reg_fwd_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_fwd.x"
+    ))
+}
+
+pub fn flow_reg_fwd_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_fwd_block.bx"
     ))
 }
 

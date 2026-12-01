@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_fwd_block::br_flow_reg_fwd;
+
+#[invariant]
+block handshake(clk, rst, push_valid: bool, push_data: u8, pop_ready: bool) -> bool {
+    let stage = br_flow_reg_fwd(push_valid, push_data, pop_ready);
+    let ready = !stage.pop_valid || pop_ready;
+    let push = ready && push_valid;
+    reg expected_valid: bool = false;
+    reg expected_data: u8;
+    expected_valid := push || (stage.pop_valid && !pop_ready);
+    // Sample the prior payload so this also checks holds before the first push.
+    expected_data := if push { push_data } else { stage.pop_data };
+    stage.push_ready == ready && stage.pop_valid == expected_valid && stage.pop_data == expected_data
+}
