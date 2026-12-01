@@ -381,6 +381,25 @@ pub(crate) struct FunctionLocalData {
     pub(crate) data_type: VastDataType,
 }
 
+/// Information needed to check constant widths and indices without narrowing
+/// arbitrary-width negative values to a host integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiteralValue {
+    Negative,
+    Nonnegative(i64),
+    Unknown,
+}
+
+impl From<i64> for LiteralValue {
+    fn from(value: i64) -> Self {
+        if value < 0 {
+            Self::Negative
+        } else {
+            Self::Nonnegative(value)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum ExprData {
     Name {
@@ -393,7 +412,7 @@ pub(crate) enum ExprData {
     },
     Literal {
         text: String,
-        value: Option<i64>,
+        value: LiteralValue,
     },
     StringLiteral {
         value: String,
@@ -441,6 +460,10 @@ pub(crate) enum ExprData {
     StructAssignmentPattern(Vec<(String, Expr)>),
     WidthCast {
         width: Expr,
+        value: Expr,
+    },
+    SigningCast {
+        signed: bool,
         value: Expr,
     },
     TypeCast {

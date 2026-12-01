@@ -43,7 +43,7 @@ fn all_seven_formats_preserve_sized_and_unsized_spellings_at_common_widths() {
     let expected = r#"module literal_formats;
   localparam OneBinary = 1'b1;
   localparam OneHex = 1'h1;
-  localparam OneSignedDecimal = -1'sd1;
+  localparam OneSignedDecimal = $signed(1'd1);
   localparam OneUnsignedDecimal = 1'd1;
   localparam OneUnsizedBinary = 'b1;
   localparam OneUnsizedDecimal = 1;
@@ -157,7 +157,7 @@ fn dedicated_unsized_decimal_constructor_preserves_the_full_signed_i32_range() {
     }
 
     let expected = r#"module signed_unsized_decimals;
-  localparam Minimum = -2147483648;
+  localparam Minimum = (-2147483647 - 1);
   localparam Negative = -1;
   localparam Zero = 0;
   localparam Positive = 1;
@@ -307,7 +307,12 @@ fn signed_decimal_interprets_the_declared_sign_bit_while_unsized_based_formats_d
     let mut file = VastFile::new(VastFileType::Verilog);
     let source = "bits[8]:255";
 
-    assert_literal(&mut file, source, LiteralFormat::SignedDecimal, "-8'sd1");
+    assert_literal(
+        &mut file,
+        source,
+        LiteralFormat::SignedDecimal,
+        "$signed(-8'd1)",
+    );
     assert_literal(&mut file, source, LiteralFormat::UnsignedDecimal, "8'd255");
     assert_literal(
         &mut file,

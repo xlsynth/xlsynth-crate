@@ -54,6 +54,38 @@ fn unary_operators_apply_to_cast_values_not_cast_widths() {
 }
 
 #[test]
+fn unary_operators_group_negative_unsized_operands() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let negative = file.make_unsized_decimal_literal(-1);
+    for (expr, expected) in [
+        (file.make_negate(&negative), "-(-1)"),
+        (file.make_bitwise_not(&negative), "~(-1)"),
+        (file.make_or_reduce(&negative), "|(-1)"),
+    ] {
+        assert_eq!(file.emit_expression(&expr), expected);
+    }
+}
+
+#[test]
+fn signing_casts_group_their_operand_in_both_dialects() {
+    for (dialect, expected) in [
+        (
+            VastFileType::SystemVerilog,
+            "unsigned'(signed'(a + b) >>> c)",
+        ),
+        (VastFileType::Verilog, "$unsigned($signed(a + b) >>> c)"),
+    ] {
+        let mut file = VastFile::new(dialect);
+        let Operands { a, b, c, .. } = named_operands(&mut file);
+        let sum = file.make_add(&a, &b);
+        let signed = file.make_signed_cast(&sum);
+        let shifted = file.make_shra(&signed, &c);
+        let unsigned = file.make_unsigned_cast(&shifted);
+        assert_eq!(file.emit_expression(&unsigned), expected);
+    }
+}
+
+#[test]
 fn exponentiation_is_left_associative_in_both_verilog_dialects() {
     for file_type in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(file_type);

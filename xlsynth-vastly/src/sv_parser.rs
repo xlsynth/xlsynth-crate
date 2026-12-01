@@ -1246,17 +1246,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 continue;
             }
-            let lhs = match self.toks[self.idx].kind.clone() {
-                TokKind::Ident(s) => {
-                    self.bump();
-                    s
-                }
-                _ => {
-                    return Err(Error::Parse(
-                        "expected assignment in function body".to_string(),
-                    ));
-                }
-            };
+            let lhs = self.parse_function_lhs()?;
             self.expect(TokKind::Eq)?;
             let (value, value_span) = self.parse_expr_with_span_until_semi()?;
             self.expect(TokKind::Semi)?;
@@ -1423,13 +1413,7 @@ impl<'a> Parser<'a> {
 
             // Each arm assigns the function result, optionally inside
             // begin/end.
-            let lhs = match self.toks[self.idx].kind.clone() {
-                TokKind::Ident(s) => {
-                    self.bump();
-                    s
-                }
-                _ => return Err(Error::Parse("expected assignment in case arm".to_string())),
-            };
+            let lhs = self.parse_function_lhs()?;
             if lhs != fn_name {
                 return Err(Error::Parse(format!(
                     "expected function result assignment to `{fn_name}`, got `{lhs}`"
@@ -1543,7 +1527,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Empty)
             }
             TokKind::Other('$') => self.parse_display(),
-            TokKind::Ident(_) => self.parse_nba_assign(),
+            TokKind::Ident(_) | TokKind::Other('{') => self.parse_nba_assign(),
             other => Err(Error::Parse(format!(
                 "unsupported statement token: {:?}",
                 other
@@ -1612,7 +1596,25 @@ impl<'a> Parser<'a> {
         Ok(Stmt::NbaAssign { lhs, rhs })
     }
 
+    /// Function bodies support assignments to whole named variables.
+    fn parse_function_lhs(&mut self) -> Result<String> {
+        match self.parse_lhs()? {
+            Lhs::Ident(name) => Ok(name),
+            _ => Err(Error::Parse(
+                "expected a named function assignment target".into(),
+            )),
+        }
+    }
+
     fn parse_lhs(&mut self) -> Result<Lhs> {
+        // A single-element concatenation writes the same bits as its member.
+        // VAST uses this spelling for selects of signed scalar signals.
+        if *self.cur() == TokKind::Other('{') {
+            self.bump();
+            let lhs = self.parse_lhs()?;
+            self.expect(TokKind::Other('}'))?;
+            return Ok(lhs);
+        }
         let base = match self.toks[self.idx].kind.clone() {
             TokKind::Ident(s) => {
                 self.bump();

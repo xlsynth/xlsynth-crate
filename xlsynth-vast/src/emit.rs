@@ -7,10 +7,10 @@ use std::fmt::Write;
 use crate::VastFile;
 use crate::model::{
     AlwaysKind, BinaryOp, CaseStatement, Conditional, DataKind, Expr, ExprData, FileItem,
-    FunctionData, GenerateLoop, Instantiation, IntegerTypeKind, LogicState, MemberData, ModuleData,
-    ModulePortDirection, PackageImport, ParameterKind, ParameterPortDeclaration, PortData,
-    StatementData, SvArgument, TypeData, UnaryOp, VastAlwaysBase, VastDataType, VastFileType,
-    VastFunction, VastStatementBlock,
+    FunctionData, GenerateLoop, Instantiation, IntegerTypeKind, LiteralValue, LogicState,
+    MemberData, ModuleData, ModulePortDirection, PackageImport, ParameterKind,
+    ParameterPortDeclaration, PortData, StatementData, SvArgument, TypeData, UnaryOp,
+    VastAlwaysBase, VastDataType, VastFileType, VastFunction, VastStatementBlock,
 };
 
 /// Emits all file members in insertion order, with one terminating newline
@@ -50,8 +50,9 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
         ExprData::TimeLiteral { magnitude, unit } => format!("{magnitude}{}", unit.suffix()),
         ExprData::Unary { op, arg } => {
             let operand = emit_expr(file, *arg);
-            // Keep unary operators out of a size cast's constant expression.
+            // Group negative decimal operands as unary expressions, e.g. -(-1).
             let needs_parentheses = precedence(file, *arg) < 12
+                || operand.starts_with('-')
                 || matches!(
                     file.ast.expressions[arg.0.index],
                     ExprData::Unary { .. } | ExprData::WidthCast { .. }
@@ -93,46 +94,11 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
                 render_operand(*alternate)
             )
         }
-        ExprData::Index { subject, index } => {
-            if is_scalar_logic_ref(file, *subject) {
-                assert!(
-                    literal_value(file, *index) == Some(0),
-                    "a scalar signal can only be indexed with zero"
-                );
-                emit_expr(file, *subject)
-            } else {
-                format!(
-                    "{}[{}]",
-                    parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-                    emit_expr(file, *index)
-                )
-            }
+        ExprData::Index { .. } | ExprData::Slice { .. } | ExprData::IndexedPartSelect { .. } => {
+            let mut text = String::new();
+            emit_select(file, expr, &mut text);
+            text
         }
-        ExprData::Slice { subject, hi, lo } => {
-            if is_scalar_logic_ref(file, *subject) {
-                assert!(
-                    literal_value(file, *hi) == Some(0) && literal_value(file, *lo) == Some(0),
-                    "a scalar signal can only be sliced at [0:0]"
-                );
-                emit_expr(file, *subject)
-            } else {
-                format!(
-                    "{}[{}:{}]",
-                    parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-                    emit_expr(file, *hi),
-                    emit_expr(file, *lo)
-                )
-            }
-        }
-        ExprData::IndexedPartSelect {
-            subject,
-            start,
-            width,
-        } => format!(
-            "{}[{} +: {width}]",
-            parenthesize_if(emit_expr(file, *subject), precedence(file, *subject) < 13),
-            emit_expr(file, *start)
-        ),
         ExprData::Concat {
             replication,
             elements,
@@ -155,6 +121,14 @@ pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
             format!("'{{{members}}}")
         }
         ExprData::WidthCast { width, value } => emit_width_cast(file, *width, *value),
+        ExprData::SigningCast { signed, value } => {
+            let sign = if *signed { "signed" } else { "unsigned" };
+            let value = emit_expr(file, *value);
+            match file.file_type {
+                VastFileType::SystemVerilog => format!("{sign}'({value})"),
+                VastFileType::Verilog => format!("${sign}({value})"),
+            }
+        }
         ExprData::TypeCast { data_type, value } => emit_data_type_cast(file, *data_type, *value),
         ExprData::PosEdge(value) => format!("posedge {}", emit_expr(file, *value)),
         ExprData::NegEdge(value) => format!("negedge {}", emit_expr(file, *value)),
@@ -965,24 +939,84 @@ fn join_expressions(file: &VastFile, expressions: &[Expr]) -> String {
         .join(", ")
 }
 
-/// Returns whether a named expression directly references a scalar signal.
-fn is_scalar_logic_ref(file: &VastFile, expression: Expr) -> bool {
-    match &file.ast.expressions[expression.0.index] {
+/// Emits a chain of selects and reports whether its base is a scalar.
+/// A select is unsigned even when its subject is signed. A one-element
+/// concatenation preserves this property and is valid on either side of an
+/// assignment. Collapse repeated scalar selects together to avoid indexing
+/// the concatenation itself.
+fn emit_select(file: &VastFile, expr: Expr, text: &mut String) -> bool {
+    match &file.ast.expressions[expr.0.index] {
+        ExprData::Index { subject, index } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *index) == Some(0),
+                    "a scalar signal can only be indexed with zero"
+                );
+            } else {
+                write!(text, "[{}]", emit_expr(file, *index))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
+        ExprData::Slice { subject, hi, lo } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *hi) == Some(0) && literal_value(file, *lo) == Some(0),
+                    "a scalar signal can only be sliced at [0:0]"
+                );
+            } else {
+                write!(text, "[{}:{}]", emit_expr(file, *hi), emit_expr(file, *lo))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
+        ExprData::IndexedPartSelect {
+            subject,
+            start,
+            width,
+        } => {
+            let scalar = emit_select(file, *subject, text);
+            if scalar {
+                assert!(
+                    literal_value(file, *start) == Some(0) && *width == 1,
+                    "a scalar signal can only be selected at [0 +: 1]"
+                );
+            } else {
+                write!(text, "[{} +: {width}]", emit_expr(file, *start))
+                    .expect("writing to String cannot fail");
+            }
+            scalar
+        }
         ExprData::Name {
-            data_type: Some(data_type),
-            ..
-        } => matches!(
-            file.ast.data_types[data_type.0.index],
-            TypeData::Scalar { .. }
-        ),
-        _ => false,
+            name,
+            data_type: Some(ty),
+        } if matches!(file.ast.data_types[ty.0.index], TypeData::Scalar { .. }) => {
+            if file.type_is_signed(*ty) {
+                write!(text, "{{{name}}}").expect("writing to String cannot fail");
+            } else {
+                text.push_str(name);
+            }
+            true
+        }
+        _ => {
+            text.push_str(&parenthesize_if(
+                emit_expr(file, expr),
+                precedence(file, expr) < 13,
+            ));
+            false
+        }
     }
 }
 
 /// Returns the small integer value of a literal when it is available.
 fn literal_value(file: &VastFile, expression: Expr) -> Option<i64> {
     match &file.ast.expressions[expression.0.index] {
-        ExprData::Literal { value, .. } => *value,
+        ExprData::Literal {
+            value: LiteralValue::Nonnegative(n),
+            ..
+        } => Some(*n),
         _ => None,
     }
 }

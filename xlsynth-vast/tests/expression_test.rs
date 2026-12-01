@@ -299,15 +299,17 @@ fn unsized_and_sized_radix_formats_preserve_width_and_separator_rules() {
 fn signed_decimal_literals_cover_positive_negative_and_minimum_values() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let cases = [
+        ("bits[1]:0", "$signed(1'd0)"),
+        ("bits[1]:1", "$signed(1'd1)"),
         ("bits[8]:0", "8'sd0"),
         ("bits[8]:127", "8'sd127"),
-        ("bits[8]:128", "-8'sd128"),
-        ("bits[8]:255", "-8'sd1"),
-        ("bits[8]:-1", "-8'sd1"),
-        ("bits[8]:-128", "-8'sd128"),
+        ("bits[8]:128", "$signed(-8'd128)"),
+        ("bits[8]:255", "$signed(-8'd1)"),
+        ("bits[8]:-1", "$signed(-8'd1)"),
+        ("bits[8]:-128", "$signed(-8'd128)"),
         (
             "bits[128]:0x80000000000000000000000000000000",
-            "-128'sd170141183460469231731687303715884105728",
+            "$signed(-128'd170141183460469231731687303715884105728)",
         ),
     ];
 
@@ -675,6 +677,67 @@ fn scalar_zero_selects_disappear_while_vectors_retain_their_selects() {
     assert_eq!(file.emit_expression(&scalar_slice.to_expr()), "bit");
     assert_eq!(file.emit_expression(&vector_index.to_expr()), "bits[0]");
     assert_eq!(file.emit_expression(&vector_slice.to_expr()), "bits[0:0]");
+}
+
+#[test]
+fn signed_scalar_selects_are_unsigned_and_assignable() {
+    for file_type in [VastFileType::Verilog, VastFileType::SystemVerilog] {
+        let mut file = VastFile::new(file_type);
+        let module = file.add_module("selects");
+        let signed = file.make_bit_vector_type(1, true).unwrap();
+        let byte = file.make_bit_vector_type(8, false).unwrap();
+        let a = file.add_input(module, "a", &signed).unwrap();
+        let b = file.add_output(module, "b", &signed).unwrap();
+        let wide = file.add_output(module, "wide", &byte).unwrap();
+        let c = file.add_wire(module, "c", &signed).unwrap();
+
+        let a_bit = file.make_index(&a.to_indexable_expr(), 0);
+        let b_slice = file.make_slice(&b.to_indexable_expr(), 0, 0);
+        assign(&mut file, module, &b_slice.to_expr(), &a_bit.to_expr());
+        let c_bit = file.make_index(&c.to_indexable_expr(), 0);
+        file.add_tran_selects(module, "link", 1, b_slice.to_expr(), c_bit.to_expr())
+            .unwrap();
+        let zero = file.make_unsized_decimal_literal(0);
+        let nested = file.make_indexed_part_select(&c_bit.to_indexable_expr(), &zero, 1);
+        assign(&mut file, module, &wide.to_expr(), &nested);
+
+        assert_eq!(
+            file.emit(),
+            r#"module selects(
+  input wire signed a,
+  output wire signed b,
+  output wire [7:0] wide
+);
+  wire signed c;
+  assign {b} = {a};
+  tran link({b}, {c});
+  assign wide = {c};
+endmodule
+"#
+        );
+    }
+}
+
+#[test]
+fn signed_two_state_scalar_selects_are_unsigned() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let module = file.add_module("selects");
+    let signed = file.make_two_state_bit_vector_type(1, true).unwrap();
+    let a = file.add_input(module, "a", &signed).unwrap();
+    let selected = file.make_index(&a.to_indexable_expr(), 0);
+    assert_eq!(file.emit_expression(&selected.to_expr()), "{a}");
+}
+
+#[test]
+#[should_panic(expected = "a scalar signal can only be indexed with zero")]
+fn nested_scalar_selects_still_validate_each_index() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let module = file.add_module("selects");
+    let signed = file.make_bit_vector_type(1, true).unwrap();
+    let a = file.add_input(module, "a", &signed).unwrap();
+    let bit = file.make_index(&a.to_indexable_expr(), 0);
+    let invalid = file.make_index(&bit.to_indexable_expr(), 1);
+    file.emit_expression(&invalid.to_expr());
 }
 
 #[test]

@@ -219,6 +219,9 @@ fn packed_array_dimensions(file: &VastFile, expression: Expr) -> Option<Vec<i64>
             }
             Some(dimensions)
         }
+        // A signing cast produces a flat integral value, even for a packed
+        // array.
+        ExprData::SigningCast { .. } => Some(Vec::new()),
         ExprData::Index { subject, .. } => {
             let mut dimensions = packed_array_dimensions(file, *subject)?;
             if !dimensions.is_empty() {

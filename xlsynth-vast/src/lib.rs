@@ -20,8 +20,9 @@ use literal::Literal;
 use model::{
     AlwaysData, Artifact, AssignmentData, Ast, BinaryOp, BlockData, CaseData, ConditionalData,
     DefData, ExprData, FileItem, FunctionData, FunctionInputData, FunctionLocalData, GenerateData,
-    Id, InstantiationData, IntegerTypeKind, LogicState, MemberData, ModuleData, PackageImport,
-    ParameterPortData, ParameterPortDeclaration, PortData, StatementData, TypeData, UnaryOp,
+    Id, InstantiationData, IntegerTypeKind, LiteralValue, LogicState, MemberData, ModuleData,
+    PackageImport, ParameterPortData, ParameterPortDeclaration, PortData, StatementData, TypeData,
+    UnaryOp,
 };
 
 pub use model::{
@@ -323,7 +324,8 @@ pub enum LiteralFormat {
     Binary,
     /// A sized, zero-padded unsigned hexadecimal literal, such as `8'h03`.
     Hex,
-    /// A sized, signed two's-complement decimal literal, such as `-8'sd1`.
+    /// A sized, signed two's-complement decimal value. Negative values use
+    /// `$signed(-8'd1)` or similar to keep negation at the declared width.
     SignedDecimal,
     /// A sized unsigned decimal literal, such as `8'd255`.
     UnsignedDecimal,
@@ -1258,7 +1260,10 @@ impl VastFile {
             _ => None,
         };
         let constant = |expr: Expr| match self.ast.expressions[self.check(expr.0)] {
-            ExprData::Literal { value: Some(n), .. } => usize::try_from(n).ok(),
+            ExprData::Literal {
+                value: LiteralValue::Nonnegative(n),
+                ..
+            } => usize::try_from(n).ok(),
             _ => None,
         };
         for terminal in [left, right] {
@@ -1336,10 +1341,9 @@ impl VastFile {
     pub fn make_literal(&mut self, text: &str, format: &LiteralFormat) -> Result<Expr, VastError> {
         let literal = Literal::parse(text)?;
         literal.validate_format(*format)?;
-        let value = literal.value.to_str_radix(10).parse::<i64>().ok();
         Ok(self.add_expression(ExprData::Literal {
             text: literal.format(*format),
-            value,
+            value: literal.literal_value(*format),
         }))
     }
 
@@ -1383,18 +1387,22 @@ impl VastFile {
         });
         Ok(self.add_expression(ExprData::Literal {
             text: format!("{}'b{bits_msb}", bits_msb.len()),
-            value,
+            value: value.map_or(LiteralValue::Unknown, LiteralValue::Nonnegative),
         }))
     }
 
     /// Creates an unsized decimal literal from any signed 32-bit value.
     ///
-    /// Negative values, including [`i32::MIN`], are emitted with their leading
-    /// minus sign; nonnegative values are emitted without a size or radix.
+    /// [`i32::MIN`] is written as `(-2147483647 - 1)` so its positive
+    /// magnitude never overflows a signed 32-bit decimal token.
     pub fn make_unsized_decimal_literal(&mut self, value: i32) -> Expr {
         self.add_expression(ExprData::Literal {
-            text: value.to_string(),
-            value: Some(i64::from(value)),
+            text: if value == i32::MIN {
+                "(-2147483647 - 1)".into()
+            } else {
+                value.to_string()
+            },
+            value: i64::from(value).into(),
         })
     }
 
@@ -1569,7 +1577,7 @@ impl VastFile {
         }
         let width = self.add_expression(ExprData::Literal {
             text: bit_count.to_string(),
-            value: Some(bit_count),
+            value: LiteralValue::Nonnegative(bit_count),
         });
         Ok(self.add_data_type(TypeData::BitVector {
             width,
@@ -1589,14 +1597,20 @@ impl VastFile {
     ) -> Result<VastDataType, VastError> {
         let expression_index = self.check(width.0);
         let width_value = match &self.ast.expressions[expression_index] {
-            ExprData::Literal { value, .. } => *value,
+            ExprData::Literal {
+                value: LiteralValue::Negative | LiteralValue::Nonnegative(0),
+                ..
+            } => {
+                return Err(VastError(
+                    "bit-vector width must be greater than zero".into(),
+                ));
+            }
+            ExprData::Literal {
+                value: LiteralValue::Nonnegative(n),
+                ..
+            } => Some(*n),
             _ => None,
         };
-        if width_value.is_some_and(|width| width <= 0) {
-            return Err(VastError(
-                "bit-vector width must be greater than zero".into(),
-            ));
-        }
         Ok(self.add_data_type(TypeData::BitVector {
             width: *width,
             width_value,
@@ -1743,22 +1757,27 @@ impl VastFile {
         }))
     }
 
-    /// Builds a nonnegative index, matching XLS's sized spelling above i32.
+    /// Builds a nonnegative index.
     fn make_index_literal(&mut self, index: i64) -> Expr {
         assert!(
             index >= 0,
             "bit and part-select indices must be nonnegative"
         );
-        let text = if index <= i64::from(i32::MAX) {
-            index.to_string()
+        self.make_nonnegative_literal(index)
+    }
+
+    /// Keeps constants above the signed decimal range explicitly sized.
+    fn make_nonnegative_literal(&mut self, value: i64) -> Expr {
+        let text = if value <= i64::from(i32::MAX) {
+            value.to_string()
         } else {
-            Literal::parse(&format!("bits[64]:{index}"))
+            Literal::parse(&format!("bits[64]:{value}"))
                 .expect("a nonnegative i64 always fits in 64 bits")
                 .format(LiteralFormat::Hex)
         };
         self.add_expression(ExprData::Literal {
             text,
-            value: Some(index),
+            value: LiteralValue::Nonnegative(value),
         })
     }
 
@@ -1945,7 +1964,7 @@ impl VastFile {
     pub fn make_replicated_concat_i64(&mut self, replication: i64, elements: &[&Expr]) -> Expr {
         let count = self.add_expression(ExprData::Literal {
             text: replication.to_string(),
-            value: Some(replication),
+            value: replication.into(),
         });
         self.make_replicated_concat(&count, elements)
     }
@@ -2176,12 +2195,64 @@ impl VastFile {
         })
     }
 
-    /// Creates a SystemVerilog expression-width cast.
+    /// Casts to a SystemVerilog constant width expression, such as a parameter.
+    /// The result keeps the signedness of `value`. For a width known in Rust,
+    /// see [`Self::make_width_cast_i64`].
     pub fn make_width_cast(&mut self, width: &Expr, value: &Expr) -> Expr {
         self.check(width.0);
         self.check(value.0);
         self.add_expression(ExprData::WidthCast {
             width: *width,
+            value: *value,
+        })
+    }
+
+    /// Casts to a width known in Rust, preserving the signedness of `value`.
+    /// Use [`Self::make_width_cast`] for a parameterized width.
+    ///
+    /// Panics if `width` is not positive.
+    pub fn make_width_cast_i64(&mut self, width: i64, value: &Expr) -> Expr {
+        self.check(value.0);
+        assert!(width > 0, "cast width must be positive");
+        let size = self.make_nonnegative_literal(width);
+        self.make_width_cast(&size, value)
+    }
+
+    /// Interprets `value` as signed, preserving its self-determined width and
+    /// bits.
+    ///
+    /// Emits `signed'(value)` in SystemVerilog and `$signed(value)` in Verilog.
+    /// To sign-extend, apply this cast before [`Self::make_width_cast`].
+    ///
+    /// ```
+    /// use xlsynth_vast::{VastFile, VastFileType};
+    ///
+    /// let mut file = VastFile::new(VastFileType::SystemVerilog);
+    /// let module = file.add_module("example");
+    /// let byte = file.make_bit_vector_type(8, false).unwrap();
+    /// let x = file.add_input(module, "x", &byte).unwrap().to_expr();
+    /// let signed = file.make_signed_cast(&x);
+    /// let wide = file.make_width_cast_i64(16, &signed);
+    /// assert_eq!(file.emit_expression(&wide), "16'(signed'(x))");
+    /// ```
+    pub fn make_signed_cast(&mut self, value: &Expr) -> Expr {
+        self.make_signing_cast(true, value)
+    }
+
+    /// Interprets `value` as unsigned, preserving its self-determined width and
+    /// bits.
+    ///
+    /// Emits `unsigned'(value)` in SystemVerilog and `$unsigned(value)` in
+    /// Verilog.
+    pub fn make_unsigned_cast(&mut self, value: &Expr) -> Expr {
+        self.make_signing_cast(false, value)
+    }
+
+    /// Builds a signing cast after checking the operand belongs to this file.
+    fn make_signing_cast(&mut self, signed: bool, value: &Expr) -> Expr {
+        self.check(value.0);
+        self.add_expression(ExprData::SigningCast {
+            signed,
             value: *value,
         })
     }
@@ -2232,7 +2303,7 @@ impl VastFile {
     pub fn make_unsized_one_literal(&mut self) -> Expr {
         self.add_expression(ExprData::Literal {
             text: "'1".into(),
-            value: Some(1),
+            value: LiteralValue::Nonnegative(1),
         })
     }
 
@@ -2240,7 +2311,7 @@ impl VastFile {
     pub fn make_unsized_zero_literal(&mut self) -> Expr {
         self.add_expression(ExprData::Literal {
             text: "'0".into(),
-            value: Some(0),
+            value: LiteralValue::Nonnegative(0),
         })
     }
 
@@ -2248,7 +2319,7 @@ impl VastFile {
     pub fn make_unsized_x_literal(&mut self) -> Expr {
         self.add_expression(ExprData::Literal {
             text: "'X".into(),
-            value: None,
+            value: LiteralValue::Unknown,
         })
     }
 
@@ -2256,7 +2327,7 @@ impl VastFile {
     pub fn make_unsized_z_literal(&mut self) -> Expr {
         self.add_expression(ExprData::Literal {
             text: "'z".into(),
-            value: None,
+            value: LiteralValue::Unknown,
         })
     }
 

@@ -26,6 +26,28 @@ fn packed_array_input(file: &mut VastFile) -> IndexableExpr {
 }
 
 #[test]
+#[should_panic(expected = "VAST handle belongs to a different file")]
+fn signing_cast_rejects_a_foreign_operand() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let mut other = VastFile::new(VastFileType::SystemVerilog);
+    let foreign = named_scalar(&mut other, "value");
+    file.make_signed_cast(&foreign);
+}
+
+#[test]
+fn signing_cast_flattens_packed_array_dimensions() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let array = packed_array_input(&mut file);
+    let cast = file.make_unsigned_cast(&array.to_expr());
+    let flat = file.make_indexable_expression(&cast);
+    let error = bitwise_or_reduce_array_elements(&flat, &[2, 3], &mut file).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "packed-array dimensions do not match expression type: expected [], got [2, 3]"
+    );
+}
+
+#[test]
 fn zero_width_literals_are_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
 
@@ -88,6 +110,66 @@ fn expression_based_vector_types_reject_negative_literal_widths() {
         error.to_string(),
         "bit-vector width must be greater than zero"
     );
+}
+
+#[test]
+fn literal_width_validation_uses_the_emitted_signedness() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    for text in [
+        "bits[1]:1",
+        "bits[8]:255",
+        "bits[64]:-9223372036854775808",
+        "bits[130]:-1",
+        "bits[130]:-9223372036854775809",
+    ] {
+        let negative = file
+            .make_literal(text, &LiteralFormat::SignedDecimal)
+            .unwrap();
+        let error = file
+            .make_bit_vector_type_expr(&negative, false)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "bit-vector width must be greater than zero"
+        );
+    }
+    let unsigned = file
+        .make_literal("bits[8]:255", &LiteralFormat::UnsignedDecimal)
+        .unwrap();
+    let ty = file.make_bit_vector_type_expr(&unsigned, false).unwrap();
+    assert_eq!(file.type_width_as_int64(ty).unwrap(), 255);
+}
+
+#[test]
+fn constant_width_casts_keep_the_full_rust_width_argument() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let x = named_scalar(&mut file, "x");
+    for (width, expected) in [
+        (1, "1'(x)"),
+        (16, "16'(x)"),
+        (i64::from(i32::MAX), "2147483647'(x)"),
+        (i64::from(i32::MAX) + 1, "(64'h0000_0000_8000_0000)'(x)"),
+        (i64::MAX, "(64'h7fff_ffff_ffff_ffff)'(x)"),
+    ] {
+        let cast = file.make_width_cast_i64(width, &x);
+        assert_eq!(file.emit_expression(&cast), expected);
+    }
+}
+
+#[test]
+#[should_panic(expected = "cast width must be positive")]
+fn constant_width_cast_rejects_zero() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let x = named_scalar(&mut file, "x");
+    file.make_width_cast_i64(0, &x);
+}
+
+#[test]
+#[should_panic(expected = "cast width must be positive")]
+fn constant_width_cast_rejects_negative_widths() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let x = named_scalar(&mut file, "x");
+    file.make_width_cast_i64(-1, &x);
 }
 
 #[test]

@@ -426,8 +426,8 @@ impl BlockEmitter<'_, '_> {
 
     /// Casts an expression to its precisely required packed width.
     fn width_cast(&mut self, width: usize, expression: Expr) -> Expr {
-        let size = self.file.make_unsized_decimal_literal(width as i32);
-        self.file.make_width_cast(&size, &expression)
+        let width = i64::try_from(width).expect("packed width must fit in i64");
+        self.file.make_width_cast_i64(width, &expression)
     }
 
     /// Extracts one statically located packed slice from a value expression.
