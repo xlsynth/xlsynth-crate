@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use xlsynth_bx::invariant_prover::{InvariantMode, InvariantResult, check_invariant_suite};
 use xlsynth_bx::{
-    BxTestOptions, CompiledModule, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
+    BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
     compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
     run_tests_with_options,
 };
@@ -303,7 +303,7 @@ fn compile_input(
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let CompiledModule {
+        let CompiledFile {
             mut package,
             warnings,
             source_ranges,

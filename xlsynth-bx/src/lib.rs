@@ -115,7 +115,7 @@ pub fn check_source_file_with_options(
 }
 
 /// A compiled BX file, its warnings, and any requested source ranges.
-pub struct CompiledModule {
+pub struct CompiledFile {
     pub package: Package,
     pub warnings: Vec<BxWarning>,
     pub source_ranges: Vec<SourceRange>,
@@ -130,14 +130,14 @@ pub fn compile_source_file(
     package: Package,
     reset: ResetBehavior,
     tracking: Option<SourceTracking>,
-) -> Result<CompiledModule, String> {
+) -> Result<CompiledFile, String> {
     let mut checked = check_source(source, options, tracking.is_some())?;
     set_root_path(&mut checked, path);
     let (package, source_ranges) = match tracking {
         Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,
         None => (lower_module(&checked, package, reset)?, Vec::new()),
     };
-    Ok(CompiledModule {
+    Ok(CompiledFile {
         package,
         warnings: checked.warnings,
         source_ranges,
