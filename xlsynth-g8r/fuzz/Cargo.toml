@@ -97,6 +97,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_source_location_projection"
+path = "fuzz_targets/fuzz_source_location_projection.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_range_analysis_block_soundness"
 path = "fuzz_targets/fuzz_range_analysis_block_soundness.rs"
 test = false

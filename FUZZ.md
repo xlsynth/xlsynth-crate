@@ -678,6 +678,13 @@ combinational block. Unexpected generation, analysis, or evaluation failures,
 missing callbacks, unsound intervals, and function/block disagreements fail
 the sample. This target invokes neither XLS nor a solver.
 
+### xlsynth-g8r/fuzz/fuzz_targets/fuzz_source_location_projection.rs
+
+Generates file tables, source catalogs, and XLS node positions and checks that
+source-location projection returns exactly the catalog ranges found by a direct
+scan. This catches missing or spurious matches, confusion between file numbers
+and paths, off-by-one coordinates, ambiguous starts, and duplicate results.
+
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_range_analysis_block_soundness.rs
 
 Generates general sequential blocks with registers, optional resets/enables,
