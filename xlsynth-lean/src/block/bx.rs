@@ -7,12 +7,9 @@
 //! for both Lean models.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    rc::Rc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_bx::{
-    CheckedModule, ImportOptions, LinkedStruct, ResetBehavior,
+    CheckedModule, ImportOptions, LinkedStructs, ResetBehavior,
     ast::{Module, Param, Stmt, Type},
     check::CheckedStmtKind,
 };
@@ -29,7 +26,7 @@ pub struct CompiledBx {
     checked: CheckedModule,
     block_symbols: xlsynth_bx::BlockSymbols,
     module_name: String,
-    imported_structs: BTreeMap<String, Rc<LinkedStruct>>,
+    imported_structs: LinkedStructs,
     source: Module,
     pub(super) package: ir::Package,
 }
@@ -79,16 +76,6 @@ impl CompiledBx {
         ty
     }
 
-    /// BX records each imported struct under its written type, including all
-    /// arguments of a parametric application.
-    fn imported_struct(&self, ty: &Type) -> Option<&LinkedStruct> {
-        match ty {
-            Type::Named(name) => self.imported_structs.get(name),
-            Type::Applied { .. } => self.imported_structs.get(&ty.to_string()),
-            _ => None,
-        }
-        .map(Rc::as_ref)
-    }
     /// Borrow the warnings from checking the BX source that produced this
     /// package.
     ///
@@ -256,7 +243,9 @@ impl CompiledBx {
         .collect();
         let written_result = self.written_type(&source.result);
         ensure!(
-            self.imported_struct(written_result).is_none(),
+            self.imported_structs
+                .get(written_result, &checked.result)
+                .is_none(),
             "imported DSLX result type {written_result} is unsupported by readable Lean"
         );
         let outputs = {
@@ -327,7 +316,7 @@ fn bx_type(
 ) -> Result<SourceType> {
     let written = module.written_type(written);
     ensure!(
-        module.imported_struct(written).is_none(),
+        module.imported_structs.get(written, ty).is_none(),
         "imported DSLX type {written} is unsupported by readable Lean"
     );
     Ok(match ty {
