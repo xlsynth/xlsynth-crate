@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+pub const ARB_GRANT_HOLD_DSLX: &str = include_str!("dslx/arb_grant_hold.x");
+pub const ARB_GRANT_HOLD_BLOCK_BX: &str = include_str!("dslx/arb_grant_hold_block.bx");
 pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
 pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
@@ -29,6 +31,20 @@ pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
 pub fn dslx_dir() -> &'static Path {
     Path::new(DSLX_DIR)
+}
+
+pub fn arb_grant_hold_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_grant_hold.x"
+    ))
+}
+
+pub fn arb_grant_hold_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_grant_hold_block.bx"
+    ))
 }
 
 pub fn arb_rr_path() -> &'static Path {
