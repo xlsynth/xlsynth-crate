@@ -107,18 +107,24 @@ fn imported_parametric_structs_preserve_bx_interface_types() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("ops.x"),
-        "pub struct Packet<N: u32> { zebra: uN[N], apple: uN[N] }",
+        "pub struct Packet<N: u32> { zebra: uN[N], apple: uN[N] }
+         pub struct Pair<N: u32> { wide: Packet<N>, narrow: Packet<4> }",
     )?;
     let compiled = compile_bx(
         "design",
         r#"
 use ops;
-struct Envelope { narrow: ops::Packet<4> }
+struct Envelope<N: u32> { item: ops::Packet<N> }
+struct Wrap<T> { item: T }
+block wrapped(clk, x: Wrap<ops::Packet<{4 + 4}>>) -> Wrap<ops::Packet<{4 + 4}>> { x }
 block direct(clk, p: ops::Packet<8>) -> ops::Packet<8> { p }
-block pair(clk, p: ops::Packet<8>, src: Envelope) -> (ops::Packet<8>, ops::Packet<4>) {
-    reg stored: ops::Packet<8>;
+block pair(clk, p: ops::Packet<{4 + 4}>, src: Envelope<4>) -> (ops::Packet<8>, ops::Packet<4>) {
+    reg stored: ops::Packet<{4 + 4}>;
     stored := p;
-    (stored, src.narrow)
+    (stored, src.item)
+}
+block nested(clk, small: Envelope<4>, large: Envelope<8>) -> ops::Pair<{4 + 4}> {
+    ops::Pair<8> { wide: large.item, narrow: small.item }
 }
 "#,
         xlsynth_bx::empty_package("example"),
@@ -134,11 +140,25 @@ block pair(clk, p: ops::Packet<8>, src: Envelope) -> (ops::Packet<8>, ops::Packe
             "example (q : State) (x : Input) : observe q x = (x.p.zebra, x.p.apple) := rfl",
         ),
         (
+            "wrapped",
+            r#"
+example (q : State) (x : Input) : XLS.ops.«Packet<8>» := observe q x
+example (q : State) (x : Input) : observe q x = x.x.item := rfl
+"#,
+        ),
+        (
             "pair",
             r#"
 example (q : State) (x : Input) : (step q x).stored = x.p := rfl
 example (q : State) (x : Input) : (XLS.ops.«Packet<8>» × XLS.ops.«Packet<4>») := observe q x
-example (q : State) (x : Input) : observe q x = (q.stored, x.src.narrow) := rfl
+example (q : State) (x : Input) : observe q x = (q.stored, x.src.item) := rfl
+"#,
+        ),
+        (
+            "nested",
+            r#"
+example (q : State) (x : Input) : (XLS.ops.«Packet<8>» × XLS.ops.«Packet<4>») := observe q x
+example (q : State) (x : Input) : observe q x = (x.large.item, x.small.item) := rfl
 "#,
         ),
     ] {

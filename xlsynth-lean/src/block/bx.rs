@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_bx::{
     CheckedModule, ImportOptions, LinkedStructs, ResetBehavior,
-    ast::{Module, Param, Stmt, Type},
+    ast::{Module, Stmt, StructArgument, StructDef, Type},
     check::CheckedStmtKind,
 };
 use xlsynth_pir::ir;
@@ -67,16 +67,68 @@ pub fn compile_bx(
     })
 }
 
+/// A written annotation and the struct application that binds its type
+/// parameters.
+#[derive(Clone, Copy)]
+struct WrittenType<'a> {
+    ty: &'a Type,
+    scope: Option<&'a WrittenFields<'a>>,
+}
+
+impl<'a> WrittenType<'a> {
+    fn new(ty: &'a Type) -> Self {
+        Self { ty, scope: None }
+    }
+}
+
+struct WrittenFields<'a> {
+    definition: &'a StructDef,
+    application: WrittenType<'a>,
+}
+
+impl<'a> WrittenFields<'a> {
+    fn field(&self, index: usize) -> WrittenType<'_> {
+        WrittenType {
+            ty: &self.definition.fields[index].ty,
+            scope: Some(self),
+        }
+    }
+
+    /// A field's T refers to the argument as written in the caller's scope.
+    fn argument(&self, name: &str) -> Option<WrittenType<'a>> {
+        let i = self.definition.type_params.iter().position(|p| p == name)?;
+        let ty = match self.application.ty {
+            Type::TypeApplied { args, .. } => args.get(i)?,
+            Type::MixedApplied { args, .. } => args
+                .iter()
+                .filter_map(|a| match a {
+                    StructArgument::Type(ty) => Some(ty),
+                    StructArgument::Value(_) => None,
+                })
+                .nth(i)?,
+            _ => return None,
+        };
+        Some(WrittenType {
+            ty,
+            ..self.application
+        })
+    }
+}
+
 impl CompiledBx {
     /// Follow transparent BX aliases back to the spelling used at their
     /// declaration. Distinct DSLX aliases can share one checked BX layout.
-    fn written_type<'a>(&'a self, mut ty: &'a Type) -> &'a Type {
-        while let Type::Named(name) = ty
-            && let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name)
-        {
-            ty = &alias.ty;
+    fn written_type<'a>(&'a self, mut written: WrittenType<'a>) -> WrittenType<'a> {
+        while let Type::Named(name) = written.ty {
+            if let Some(argument) = written.scope.and_then(|scope| scope.argument(name)) {
+                written = argument;
+            } else if let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name) {
+                written = WrittenType::new(&alias.ty);
+            } else {
+                break;
+            }
         }
-        ty
+        written
     }
 
     /// Borrow the warnings from checking the BX source that produced this
@@ -193,14 +245,16 @@ impl CompiledBx {
                 .collect()
         };
         let ports = |port| (graph.port_name(port), graph.port_type(port));
-        let read_type =
-            |kind: &str, name: &str, ty: &Type, written: &Type, decls: &mut Vec<TypeDecl>| {
-                Ok((
-                    name.to_owned(),
-                    bx_type(ty, written, self, decls)
-                        .with_context(|| format!("BX {kind} {name}"))?,
-                ))
-            };
+        let read_type = |kind: &str,
+                         name: &str,
+                         ty: &Type,
+                         written: WrittenType<'_>,
+                         decls: &mut Vec<TypeDecl>| {
+            Ok((
+                name.to_owned(),
+                bx_type(ty, written, self, decls).with_context(|| format!("BX {kind} {name}"))?,
+            ))
+        };
         let inputs = check(
             "input",
             reset
@@ -213,7 +267,15 @@ impl CompiledBx {
                         .zip(&source.params)
                         .map(|(p, w)| (p.name.as_str(), &p.ty, &w.ty)),
                 )
-                .map(|(name, ty, written)| read_type("input", name, ty, written, &mut declarations))
+                .map(|(name, ty, written)| {
+                    read_type(
+                        "input",
+                        name,
+                        ty,
+                        WrittenType::new(written),
+                        &mut declarations,
+                    )
+                })
                 .collect::<Result<_>>()?,
             graph.input_ports().map(ports).collect(),
             &declarations,
@@ -242,7 +304,7 @@ impl CompiledBx {
                         "register",
                         name,
                         ty,
-                        written_registers.get(name).copied().unwrap_or(ty),
+                        WrittenType::new(written_registers.get(name).copied().unwrap_or(ty)),
                         &mut declarations,
                     )
                 })
@@ -256,8 +318,11 @@ impl CompiledBx {
         )?
         .into_iter()
         .collect();
-        let written_result = self.written_type(&source.result);
-        let outputs = if let Some(import) = self.imported_structs.get(written_result, &checked.result) {
+        let written_result = self.written_type(WrittenType::new(&source.result));
+        let outputs = if let Some(import) = self
+            .imported_structs
+            .get(written_result.ty, &checked.result)
+        {
             let ty = super::helper_types::imported_struct(import, &mut declarations)?;
             let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
                 bail!("expected imported BX result struct {}", source.result);
@@ -280,9 +345,9 @@ impl CompiledBx {
                 .iter()
                 .enumerate()
                 .map(|(i, p)| {
-                    let written = match (written_result, fields) {
-                        (Type::Tuple(items), _) => &items[i],
-                        (_, Some(fields)) => &fields[i].ty,
+                    let written = match (written_result.ty, &fields) {
+                        (Type::Tuple(items), _) => WrittenType::new(&items[i]),
+                        (_, Some(fields)) => fields.field(i),
                         _ => written_result,
                     };
                     read_type("output", &p.name, &p.ty, written, &mut declarations)
@@ -312,8 +377,8 @@ impl CompiledBx {
 
     /// Find a BX struct's written fields in declaration order, including for
     /// templates.
-    fn written_fields(&self, ty: &Type) -> Option<&[Param]> {
-        let name = match ty {
+    fn written_fields<'a>(&'a self, application: WrittenType<'a>) -> Option<WrittenFields<'a>> {
+        let name = match application.ty {
             Type::Named(name)
             | Type::Applied { name, .. }
             | Type::ParametricStruct { name, .. }
@@ -325,7 +390,10 @@ impl CompiledBx {
             .structs
             .iter()
             .find(|s| s.name == *name)
-            .map(|s| s.fields.as_slice())
+            .map(|definition| WrittenFields {
+                definition,
+                application,
+            })
     }
 }
 
@@ -335,12 +403,12 @@ impl CompiledBx {
 /// at each imported field, tuple member, or array element.
 fn bx_type(
     ty: &Type,
-    written: &Type,
+    written: WrittenType<'_>,
     module: &CompiledBx,
     declarations: &mut Vec<TypeDecl>,
 ) -> Result<SourceType> {
     let written = module.written_type(written);
-    if let Some(import) = module.imported_structs.get(written, ty) {
+    if let Some(import) = module.imported_structs.get(written.ty, ty) {
         return super::helper_types::imported_struct(import, declarations);
     }
     Ok(match ty {
@@ -363,11 +431,19 @@ fn bx_type(
                 .iter()
                 .enumerate()
                 .map(|(i, item)| {
-                    let written_item = match written {
+                    let written_item = match written.ty {
                         Type::Tuple(items) => &items[i],
                         _ => item,
                     };
-                    bx_type(item, written_item, module, declarations)
+                    bx_type(
+                        item,
+                        WrittenType {
+                            ty: written_item,
+                            ..written
+                        },
+                        module,
+                        declarations,
+                    )
                 })
                 .collect::<Result<_>>()?,
         },
@@ -377,12 +453,20 @@ fn bx_type(
         | Type::MixedApplied { .. }
         | Type::TypeApplied { .. } => bail!("BX type {ty} is unsupported by readable Lean"),
         Type::Array { element, size } => {
-            let written_element = match written {
+            let written_element = match written.ty {
                 Type::Array { element, .. } | Type::ParametricArray { element, .. } => element,
                 _ => element,
             };
             SourceType::Array {
-                element: Box::new(bx_type(element, written_element, module, declarations)?),
+                element: Box::new(bx_type(
+                    element,
+                    WrittenType {
+                        ty: written_element,
+                        ..written
+                    },
+                    module,
+                    declarations,
+                )?),
                 size: *size,
             }
         }
@@ -404,7 +488,9 @@ fn bx_type(
                             name: field.name.clone(),
                             source_type: bx_type(
                                 &field.ty,
-                                written_fields.map_or(&field.ty, |fields| &fields[i].ty),
+                                written_fields
+                                    .as_ref()
+                                    .map_or(WrittenType::new(&field.ty), |fields| fields.field(i)),
                                 module,
                                 declarations,
                             )
@@ -506,6 +592,37 @@ block demo(clk, p: Envelope) -> Pair { p.items[u32:0] }
             }
         );
         compiled.emit_readable(Some("demo"))?;
+        Ok(())
+    }
+
+    // Verifies: The T in Wrap<T> refers back to Batch's written type argument.
+    // Catches: losing the DSLX name across nested scopes or mixed arguments.
+    #[test]
+    fn nested_type_arguments_retain_the_written_import() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("ops.x"),
+            "pub struct Packet<N: u32> { data: uN[N] }",
+        )?;
+        let compiled = compile_bx(
+            "example",
+            r#"
+use ops;
+struct Wrap<T> { item: T }
+struct Batch<N: u32, T: type> { entries: Wrap<T>[N] }
+block demo(clk, x: Batch<2, ops::Packet<{4 + 4}>>) -> u8 { x.entries[u32:0].item.data }
+"#,
+            xlsynth_bx::empty_package("example"),
+            Default::default(),
+            &ImportOptions {
+                additional_search_paths: vec![dir.path()],
+                ..Default::default()
+            },
+        )?;
+        let graph = select_block(compiled.package(), Some("demo"))?;
+        let (declarations, _) =
+            compiled.readable_interface(&BlockContext::new(compiled.package(), graph)?)?;
+        assert!(declarations.iter().any(|d| d.name() == "ops::Packet<8>"));
         Ok(())
     }
 
