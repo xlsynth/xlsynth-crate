@@ -252,7 +252,7 @@ pub fn compile_with_source(
 ) -> Result<CompiledModule, String> {
     let mut modules = Vec::new();
     let mut sources = import_structs::CapturedSources::default();
-    let (source, libraries) = bx_import::read(source, options)?;
+    let (source, libraries) = bx_import::read(source, options, false)?;
     let linked_source = libraries
         .libraries
         .as_ref()
