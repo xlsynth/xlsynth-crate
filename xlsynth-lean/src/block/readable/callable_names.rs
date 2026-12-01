@@ -106,8 +106,9 @@ impl<'a> CallableNames<'a> {
                         aliases,
                         "\nnamespace {module}\nexport «xls:implementation» ({local})\nend {module}"
                     )?,
-                    // Keep generated _proof_N names (e.g. for vector lengths) in
-                    // the backing definition. The source name stays transparent.
+                    // Keep generated _proof_N names (e.g. for vector lengths)
+                    // in the backing definition. The source name stays
+                    // transparent.
                     Some(ChildName::AuxiliaryProof) if has_body => {
                         writeln!(aliases, "\nabbrev {module}.{local} := _root_.{backing}")?
                     }
