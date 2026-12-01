@@ -28,6 +28,8 @@ In `br_flow_reg_fwd`, a stalled word remains observable. While `pop_valid = 1` a
 
 In `br_flow_reg_rev`, registered `push_ready` means the buffer is empty. While empty, `pop_data` follows `push_data` even when `push_valid = 0`. An accepted word that stalls is captured and remains observable until it pops or reset empties the buffer. The payload register can capture on a reset edge. Reset restores `push_ready`, so the captured bits stay hidden until a later stalled push overwrites them. [Reverse flow transition](src/dslx/flow_reg_rev.x) · [Clocked handshake invariant](tests/flow_reg_rev_invariant.bx)
 
+In `br_flow_reg_both`, a reverse stage feeds a forward stage. All three public outputs come from registers. When a valid head stalls, the reverse stage can accept and hold a second word. The proof relates the head to `pop_data` under `pop_valid` and the tail to the skid register when `push_ready` is low. Between reset edges, popping a full buffer makes that previously hidden tail observable on the next cycle. [Combined flow transition](src/dslx/flow_reg_both.x) · [Clocked two-entry queue invariant](tests/flow_reg_both_invariant.bx)
+
 In `br_credit_counter`, the stored balance, available credits, and decrement-ready signal are observable every cycle. A reset edge samples `initial_value`, so that input must be known on the edge that establishes the balance. With known controls and `withhold`, the accounting invariant shows that varying `incr` while `incr_valid = 0`, or `decr` while `decr_valid = 0`, leaves both the observations and the next balance unchanged in the binary model. [Credit counter transition](src/dslx/credit_counter.x) · [Clocked accounting invariant](tests/credit_counter_invariant.bx)
 
 ### How to prove the valid-guarded property

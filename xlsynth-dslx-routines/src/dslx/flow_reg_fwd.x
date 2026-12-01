@@ -3,6 +3,9 @@
 /// The pop-side validity and payload of a one-entry forward flow register.
 pub struct State<W: u32> { valid: bool, data: bits[W] }
 
+/// The forward stage can accept a word when empty or when its head can pop.
+pub fn push_ready(valid: bool, pop_ready: bool) -> bool { !valid || pop_ready }
+
 /// Transition function for a one-entry ready/valid stage. Given the state
 /// before the transition and the handshake and reset inputs, it returns
 /// (push_ready, state_after). The pop outputs are state.valid and state.data.
@@ -16,7 +19,7 @@ pub fn flow_reg_fwd_step<W: u32>
     (state: State<W>, rst: bool, push_valid: bool, push_data: bits[W], pop_ready: bool)
     -> (bool, State<W>) {
     const_assert!(W >= 1);
-    let push_ready = !state.valid || pop_ready;
+    let push_ready = push_ready(state.valid, pop_ready);
     let valid = !rst && (!push_ready || push_valid);
     let data = if push_valid && push_ready { push_data } else { state.data };
     (push_ready, State { valid, data })

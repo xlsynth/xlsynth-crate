@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_both::{Output, State, flow_reg_both_step};
+
+// The core exposes the before-state so an invariant can check a second word
+// waiting in the skid slot while the head is stalled.
+pub block flow_reg_both_core<W: u32 = {1}>(clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> (State<W>, Output<W>) {
+    reg push_ready: bool = true;
+    reg skid_data: bits[W];
+    reg pop_valid: bool = false;
+    reg pop_data: bits[W];
+    let state = State<W> { push_ready, skid_data, pop_valid, pop_data };
+    // The control registers handle synchronous reset. Each payload still captures when enabled.
+    let (output, next) = flow_reg_both_step(state, false, push_valid, push_data, pop_ready);
+    push_ready := next.push_ready;
+    skid_data := next.skid_data;
+    pop_valid := next.pop_valid;
+    pop_data := next.pop_data;
+    (state, output)
+}
+
+// Two-entry ready/valid stage with registered push_ready, pop_valid, and pop_data.
+pub block br_flow_reg_both<W: u32 = {1}>(clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> Output<W> {
+    let (_, output) = flow_reg_both_core<W>(push_valid, push_data, pop_ready);
+    output
+}
