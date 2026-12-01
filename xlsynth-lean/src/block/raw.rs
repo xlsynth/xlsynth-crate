@@ -497,9 +497,8 @@ fn node_name(graph: &ir::NodeGraph, reference: NodeRef) -> String {
 
 /// Choose the same Lean name for a physical helper's definition and uses.
 ///
-/// Lean reserves `_root_`. Its replacement contains spaces, which
-/// [`identifier`] rejects in IR names, so another helper cannot collide with
-/// it.
+/// Lean reserves `_root_`. The replacement has spaces between words, which
+/// [`identifier`] rejects, so another helper cannot collide with it.
 pub(super) fn helper_identifier(physical: &str) -> Result<String> {
     if physical == "_root_" {
         Ok("«xls helper _root_»".into())
@@ -960,10 +959,14 @@ fn register_update(
     }
 }
 
-/// Quote a nonempty ASCII graphic name without merging distinct source names.
+/// Quote a graphic ASCII name, preserving the comma-space separators in
+/// checked BX type names such as `Tagged<u8, 2>`.
 pub(crate) fn identifier(source: &str) -> Result<String> {
     ensure!(
-        !source.is_empty() && source.chars().all(|c| c.is_ascii_graphic()),
+        !source.is_empty()
+            && source
+                .split(", ")
+                .all(|part| part.chars().all(|c| c.is_ascii_graphic())),
         "unsupported Lean source identifier {source:?}"
     );
     // Quoting keeps source dots and keywords distinct instead of normalizing

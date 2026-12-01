@@ -303,6 +303,7 @@ impl CompiledBx {
             Type::Named(name)
             | Type::Applied { name, .. }
             | Type::ParametricStruct { name, .. }
+            | Type::MixedApplied { name, .. }
             | Type::TypeApplied { name, .. } => name,
             _ => return None,
         };
@@ -360,6 +361,7 @@ fn bx_type(
         Type::ParametricBits { .. }
         | Type::ParametricArray { .. }
         | Type::ParametricStruct { .. }
+        | Type::MixedApplied { .. }
         | Type::TypeApplied { .. } => bail!("BX type {ty} is unsupported by readable Lean"),
         Type::Array { element, size } => {
             let written_element = match written {
@@ -422,9 +424,11 @@ type Byte = u8;
 const WIDTH = u32:8;
 struct Packet<N: u32> { data: uN[N] }
 struct Wrap<T> { item: T }
+struct Tagged<T, N: u32> { items: T[N] }
 block scalar(clk, x: Byte) -> Byte { x }
 block sized(clk, x: uN[WIDTH]) -> uN[WIDTH] { x }
 block packet(clk, x: Packet<8>) -> Packet<8> { x }
+block tagged(clk, x: Tagged<Byte, 2>) -> Tagged<Byte, 2> { x }
 block nested(clk, x: Wrap<Byte>) -> (Byte, Wrap<Byte>) {
     reg stored: Wrap<Byte>;
     stored := x;
@@ -435,7 +439,7 @@ block nested(clk, x: Wrap<Byte>) -> (Byte, Wrap<Byte>) {
             Default::default(),
             &Default::default(),
         )?;
-        for block in ["scalar", "sized", "packet", "nested"] {
+        for block in ["scalar", "sized", "packet", "tagged", "nested"] {
             compiled.emit_readable(Some(block)).with_context(|| block)?;
         }
         Ok(())

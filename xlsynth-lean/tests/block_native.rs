@@ -70,6 +70,18 @@ run_cmd do
     );
 }
 
+// Verifies: Lean accepts the checked name of a mixed BX struct application.
+// Catches: Losing the space between the concrete type and value arguments.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn mixed_struct_arguments_elaborate() {
+    let bundle = bx_bundle(
+        "struct Tagged<T, N: u32> { items: T[N] }
+         block tagged(clk, x: Tagged<u8, 2>) -> Tagged<u8, 2> { x }",
+    );
+    check_bundle(bundle, "mixed struct arguments");
+}
+
 // Verifies: An inlined DSLX projection reads the intended BX-built field.
 // Catches: Swapping equal-width fields in construction or projection.
 #[test]
