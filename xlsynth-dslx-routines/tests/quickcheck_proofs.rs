@@ -1,5 +1,64 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::path::Path;
+
+#[test]
+fn fifo_flops_queue_transitions_prove() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fifo_flops_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn arb_rr_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::arb_rr_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn flow_reg_fwd_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_reg_fwd_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn flow_reg_rev_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_reg_rev_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn flow_reg_both_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_reg_both_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn mux_bin_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::mux_bin_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn mux_onehot_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::mux_onehot_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
 #[test]
 fn priority_encoder_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
@@ -44,6 +103,24 @@ fn add_seq_variant_quickchecks_prove() {
 fn mul_seq_variant_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::mul_seq_variants_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn delay_valid_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::delay_valid_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn credit_counter_accounting_proves() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/credit_counter_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
         &[xlsynth_dslx_routines::dslx_dir()],
     );
 }

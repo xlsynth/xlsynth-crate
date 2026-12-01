@@ -1121,6 +1121,37 @@ xlsynth-driver bx-prove-invariant parity.bx --mode=bmc --max-depth 16
 xlsynth-driver bx-prove-invariant parity.bx --engine=bitwuzla --max-depth 8
 ```
 
+A Rust integration test can prove all invariants in a BX fixture and require
+the expected names in declaration order. An empty suite, a changed property
+list, or any outcome short of an unbounded proof fails the test. Enable
+`with-bitwuzla-system` or `with-bitwuzla-built` on the test's
+`xlsynth-prover` dependency for the in-process Bitwuzla backend shown here.
+
+```rust
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+use xlsynth_bx::ImportOptions;
+use xlsynth_bx::invariant_prover::prove_invariant_file;
+use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
+
+#[test]
+fn parity_equivalence() -> Result<(), String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/parity.bx");
+    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
+    let depth = NonZeroUsize::new(8).unwrap();
+    prove_invariant_file(&path, &ImportOptions::default(), prover.as_ref(), depth)?
+        .require_all_proved(&["parity_equivalent"])
+}
+```
+
+`prove_invariant_file` uses active-high synchronous reset, treats warnings as
+errors, and searches for imports alongside the fixture and in the supplied
+search paths. For prelinked IR, other reset settings, or bounded checking,
+pass a suite from `prepare_invariant_proofs` to `check_invariant_suite`. Each
+iteration returns the named result, including the replayed trace for a
+reachable failure.
+
 Concrete trials and bounded proofs check the helpers and the trailing Boolean
 on every sampled cycle. They also check marked array accesses in each sampled
 expression and register update, including updates on the initial reset edge

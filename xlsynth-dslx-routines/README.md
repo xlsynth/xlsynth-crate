@@ -1,0 +1,47 @@
+# xlsynth-dslx-routines
+
+## Comparing DSLX routines with four-state RTL
+
+**The guarantee we want for a valid-guarded block is that, after reset, every valid observation is independent of uninitialized storage and invalid input payloads.** A register may hold an unknown word. What matters is whether that word can affect control or become visible as valid data, on this cycle or a later one.
+
+- **Define what the consumer observes.** Ready and valid are observable every cycle. Payload is observable whenever its valid bit is high, including during a stall. A debug tap that reads raw payload every cycle has a stronger contract.
+- **State what the caller guarantees.** Reset and handshake controls are known, and input payload is known whenever its valid bit is high. Payload may become unknown again on any cycle with valid low, however long the block has been running.
+- **Use the proof that matches the claim.** A two-copy binary proof can establish that arbitrary choices for hidden bits give identical observations. Predicting exactly where `X` appears in simulation requires the four-state semantics of the particular RTL or netlist. Two Boolean-equivalent implementations can propagate `X` differently.
+
+### Candidate contracts
+
+For a transition from inputs and before-state to outputs and after-state, these names describe different guarantees.
+
+| Contract | Assumption | Guarantee |
+|---|---|---|
+| X-immune | Inputs and before-state may contain unknowns. | Every output and after-state bit is known. |
+| X-input-immune | Before-state is known. Inputs may contain unknowns. | Every output and after-state bit is known. |
+| Valid-guarded | Reset establishes known control state and known payload under each asserted state guard. Input controls and valid input payloads are known. | Output controls stay known, valid output payloads are known, and the after-state preserves the same guard and payload guarantee. |
+
+A contract can also specify when it begins, such as “all outputs are known starting three cycles after reset.” That claim needs input assumptions both during those three cycles and afterward.
+
+### What the Bedrock ports illustrate
+
+In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](src/dslx/delay_valid.x)
+
+In `br_flow_reg_fwd`, a stalled word remains observable. While `pop_valid = 1` and `pop_ready = 0`, the consumer can still see `pop_data` and expects it to stay known and stable. In `br_arb_rr`, `enable_priority_update` guards only the priority update. The grant still responds to requests while the enable is low. [Forward flow register](src/dslx/flow_reg_fwd_block.bx) · [Arbiter block](src/dslx/arb_rr_block.bx)
+
+In `br_flow_reg_rev`, registered `push_ready` means the buffer is empty. While empty, `pop_data` follows `push_data` even when `push_valid = 0`. An accepted word that stalls is captured and remains observable until it pops or reset empties the buffer. The payload register can capture on a reset edge. Reset restores `push_ready`, so the captured bits stay hidden until a later stalled push overwrites them. [Reverse flow transition](src/dslx/flow_reg_rev.x) · [Clocked handshake invariant](tests/flow_reg_rev_invariant.bx)
+
+In `br_flow_reg_both`, a reverse stage feeds a forward stage. All three public outputs come from registers. When a valid head stalls, the reverse stage can accept and hold a second word. The proof relates the head to `pop_data` under `pop_valid` and the tail to the skid register when `push_ready` is low. Between reset edges, popping a full buffer makes that previously hidden tail observable on the next cycle. [Combined flow transition](src/dslx/flow_reg_both.x) · [Clocked two-entry queue invariant](tests/flow_reg_both_invariant.bx)
+
+In `br_credit_counter`, the stored balance, available credits, and decrement-ready signal are observable every cycle. A reset edge samples `initial_value`, so that input must be known on the edge that establishes the balance. With known controls and `withhold`, the accounting invariant shows that varying `incr` while `incr_valid = 0`, or `decr` while `decr_valid = 0`, leaves both the observations and the next balance unchanged in the binary model. [Credit counter transition](src/dslx/credit_counter.x) · [Clocked accounting invariant](tests/credit_counter_invariant.bx)
+
+### How to prove the valid-guarded property
+
+Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.
+
+Prove that reset establishes equal control state and equal payload wherever a state guard is high. Then prove that each transition preserves that relation and produces equal observable outputs. The after-state check is what catches an invalid input stored today and exposed as valid several cycles later.
+
+The untiled, zero-RAM-latency `br_fifo_flops` port uses this proof with both empty-bypass settings and unregistered pop outputs. Reset empties the queue. Payload words retain their contents unless written, including on a reset edge. The invariant relates every occupied slot in each ring to the same word in an independent ordered queue. That includes the tail words hidden behind a stalled head. It checks every handshake and status output on every cycle, and `pop_data` whenever `pop_valid` is high. [FIFO transition](src/dslx/fifo_flops.x) · [Clocked FIFO invariant](tests/fifo_flops_invariant.bx)
+
+### When four-state behavior matters
+
+With a one-bit `c = X`, SystemVerilog evaluates `c ? 1'b1 : 1'b1` to `1`. The Boolean-equivalent expression `(c & 1'b1) | (~c & 1'b1)` evaluates to `X`. A two-state optimizer is free to choose either form.
+
+The gated, one-stage `br_delay_valid` gives a concrete example at the protocol boundary. First load `8'h00` with `in_valid = 1`. Then, with reset low, present `8'hFF` and `in_valid = X` on a rising edge. Both implementations produce `out_valid = X`. Bedrock’s procedural enable holds `out = 8'h00`, while the emitted BX RTL produces `out = 8'hXX`. Use case equality (`===`) to check raw outputs when that distinction matters. Other reasons to check the RTL directly include a shared bus released to `Z` or an explicit diagnostic `X`, such as Bedrock’s one-hot mux on an illegal multi-hot selection. [Clocked delay wrapper](src/dslx/delay_valid_block.bx) · [One-hot mux simulation conditions](src/dslx/mux_onehot.x)

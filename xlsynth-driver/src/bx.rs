@@ -6,9 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
-use xlsynth_bx::invariant_prover::{
-    InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
-};
+use xlsynth_bx::invariant_prover::{InvariantMode, InvariantResult, check_invariant_suite};
 use xlsynth_bx::{
     BxTestOptions, CompiledModule, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
     compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
@@ -574,37 +572,15 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             input.warnings_as_errors,
         )
         .map_err(anyhow::Error::msg)?;
-        for warning in suite.warnings {
+        for warning in &suite.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        if suite.properties.is_empty() {
-            bail!("no #[invariant] blocks in {}", input.path.display());
-        }
+        let results = check_invariant_suite(suite, prover.as_ref(), mode, depth)
+            .map_err(|reason| anyhow!("{reason} in {}", input.path.display()))?;
         let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) =
             (0, 0, 0, 0, 0);
-        for case in suite.properties {
-            let result = match case.proof {
-                Err(reason) => Ok(InvariantResult::Inconclusive { reason }),
-                Ok(property) => check_invariant(&property, mode, depth, |package| {
-                    let top = package
-                        .get_top_fn()
-                        .ok_or("invariant query has no top function")?;
-                    match prover.prove_ir_fn_quickcheck(&ProverFn::new(top, Some(package))) {
-                        BoolPropertyResult::Proved => Ok(InvariantQueryResult::Proved),
-                        BoolPropertyResult::Disproved { inputs, .. } => {
-                            Ok(InvariantQueryResult::Counterexample(
-                                inputs.into_iter().map(|input| input.value).collect(),
-                            ))
-                        }
-                        BoolPropertyResult::Inconclusive(reason) => {
-                            Ok(InvariantQueryResult::Inconclusive(reason))
-                        }
-                        BoolPropertyResult::Error(error)
-                        | BoolPropertyResult::ToolchainDisproved(error) => Err(error),
-                    }
-                }),
-            };
-            let (status, diagnostic) = match result {
+        for case in results {
+            let (status, diagnostic) = match case.result {
                 Ok(InvariantResult::Proved { depth }) => {
                     proved += 1;
                     (format!("proved at k={depth}"), None)

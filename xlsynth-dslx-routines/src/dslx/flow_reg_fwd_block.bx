@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_fwd::{State, flow_reg_fwd_step};
+
+pub struct Output<W: u32> { push_ready: bool, pop_valid: bool, pop_data: uN[W] }
+
+// A one-entry ready/valid stage with registered pop outputs and combinational push_ready.
+pub block br_flow_reg_fwd<W: u32>(clk, push_valid: bool, push_data: uN[W], pop_ready: bool) -> Output<W> {
+    reg valid: bool = false;
+    reg data: uN[W];
+    let state = State<W> { valid, data };
+    // The valid register handles synchronous reset. Data can capture even on a reset edge.
+    let (push_ready, next) = flow_reg_fwd_step(state, false, push_valid, push_data, pop_ready);
+    valid := next.valid;
+    data := next.data;
+    Output<W> { push_ready, pop_valid: valid, pop_data: data }
+}

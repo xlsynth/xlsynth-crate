@@ -391,6 +391,32 @@ pub struct InvocationRewriteRule<'a> {
 }
 
 impl TypecheckedModule {
+    /// Visit the logical subjects of explicit DSLX `import` statements,
+    /// including transitive imports, in the original checked graph.
+    ///
+    /// Use an empty set to collect the full import closure. An existing entry
+    /// marks that subject as already visited and skips traversal of its
+    /// imports. The caller adds the starting module's own name if it needs
+    /// that too.
+    pub fn collect_import_subjects(&self, subjects: &mut std::collections::BTreeSet<String>) {
+        let mut pending = vec![(self.get_module(), self.get_type_info())];
+        while let Some((module, info)) = pending.pop() {
+            for import in
+                (0..module.get_member_count()).filter_map(|i| module.get_member(i).to_import())
+            {
+                if subjects.insert(import.get_subject().join(".")) {
+                    let imported = info
+                        .get_imported_module(&import)
+                        .expect("checked DSLX import");
+                    let context = info
+                        .get_imported_type_info(&imported)
+                        .expect("checked imported module");
+                    pending.push((imported, context));
+                }
+            }
+        }
+    }
+
     /// Converts this module using its original in-memory import graph.
     pub fn to_ir_text(&self) -> Result<String, XlsynthError> {
         let mut error = std::ptr::null_mut();
@@ -836,6 +862,10 @@ impl TryFrom<&Quickcheck> for ModuleMember {
     }
 }
 
+/// A handle to a DSLX module in a typechecked compilation.
+///
+/// Clones refer to the same native module and keep the compilation alive.
+#[derive(Clone)]
 pub struct Module {
     parent: Rc<TypecheckedModulePtr>,
     ptr: *mut sys::CDslxModule,
@@ -2679,6 +2709,15 @@ impl std::fmt::Display for Type {
 }
 
 impl Type {
+    /// Returns the checked element types in declaration order for a tuple.
+    ///
+    /// Returns `Some` with an empty vector for `()` and `None` for other
+    /// kinds of type. This also works when a type parameter resolves to a
+    /// tuple without an explicit tuple annotation.
+    pub fn get_tuple_members(&self) -> Option<Vec<Type>> {
+        self.tuple_members().map(Iterator::collect)
+    }
+
     pub fn to_string(&self) -> Result<String, XlsynthError> {
         let mut error_out = std::ptr::null_mut();
         let mut result_out = std::ptr::null_mut();

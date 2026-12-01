@@ -2,18 +2,45 @@
 
 use std::path::Path;
 
+pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
+pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
+pub const MUX_BIN_DSLX: &str = include_str!("dslx/mux_bin.x");
+pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
+pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
+pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
+pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
+pub const FLOW_REG_REV_DSLX: &str = include_str!("dslx/flow_reg_rev.x");
+pub const FLOW_REG_REV_BLOCK_BX: &str = include_str!("dslx/flow_reg_rev_block.bx");
+pub const FLOW_REG_BOTH_DSLX: &str = include_str!("dslx/flow_reg_both.x");
+pub const FLOW_REG_BOTH_BLOCK_BX: &str = include_str!("dslx/flow_reg_both_block.bx");
 pub const CLZ_VARIANTS_DSLX: &str = include_str!("dslx/clz_variants.x");
 pub const ADD_VARIANTS_DSLX: &str = include_str!("dslx/add_variants.x");
 pub const MUL_VARIANTS_DSLX: &str = include_str!("dslx/mul_variants.x");
 pub const ADD_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/add_seq_variants.x");
 pub const MUL_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/mul_seq_variants.x");
+pub const DELAY_VALID_DSLX: &str = include_str!("dslx/delay_valid.x");
+pub const DELAY_VALID_BLOCK_BX: &str = include_str!("dslx/delay_valid_block.bx");
+pub const CREDIT_COUNTER_DSLX: &str = include_str!("dslx/credit_counter.x");
+pub const CREDIT_COUNTER_BLOCK_BX: &str = include_str!("dslx/credit_counter_block.bx");
 
 pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
 pub fn dslx_dir() -> &'static Path {
     Path::new(DSLX_DIR)
+}
+
+pub fn arb_rr_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/arb_rr.x"))
+}
+
+pub fn arb_rr_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_rr_block.bx"
+    ))
 }
 
 pub fn bit_scans_path() -> &'static Path {
@@ -24,6 +51,73 @@ pub fn priority_encoder_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/priority_encoder.x"
+    ))
+}
+
+pub fn mux_bin_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/mux_bin.x"))
+}
+
+pub fn mux_onehot_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/mux_onehot.x"
+    ))
+}
+
+pub fn fifo_flops_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops.x"
+    ))
+}
+
+pub fn fifo_flops_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_block.bx"
+    ))
+}
+
+pub fn flow_reg_fwd_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_fwd.x"
+    ))
+}
+
+pub fn flow_reg_fwd_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_fwd_block.bx"
+    ))
+}
+
+pub fn flow_reg_rev_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_rev.x"
+    ))
+}
+
+pub fn flow_reg_rev_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_rev_block.bx"
+    ))
+}
+
+pub fn flow_reg_both_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_both.x"
+    ))
+}
+
+pub fn flow_reg_both_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_reg_both_block.bx"
     ))
 }
 
@@ -59,5 +153,33 @@ pub fn mul_seq_variants_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/mul_seq_variants.x"
+    ))
+}
+
+pub fn delay_valid_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/delay_valid.x"
+    ))
+}
+
+pub fn delay_valid_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/delay_valid_block.bx"
+    ))
+}
+
+pub fn credit_counter_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_counter.x"
+    ))
+}
+
+pub fn credit_counter_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_counter_block.bx"
     ))
 }
