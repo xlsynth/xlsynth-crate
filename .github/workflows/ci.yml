@@ -377,15 +377,7 @@ jobs:
           key: ${{ matrix.os }}-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Download and set up Boolector
-        run: |
-          mkdir -p boolector_libs
-          python3 scripts/download_and_verify.py elf boolector_libs/libboolector.so https://github.com/xlsynth/boolector-build/releases/download/boolector-binaries-3.2.2/libboolector-rocky8.so
-          sudo install -m 0644 boolector_libs/libboolector.so /usr/lib/libboolector.so
-          sudo ldconfig
-          echo "Listing /usr/lib for libboolector.so:"
-          ls -l /usr/lib/libboolector.so || echo "libboolector.so not found in /usr/lib!"
-          echo "ldconfig -p | grep boolector:"
-          ldconfig -p | grep boolector || echo "libboolector.so not found in ldconfig!"
+        uses: ./.github/actions/setup-boolector-linux
 
       - name: Check build-script DSO runtime discovery
         run: bash scripts/check_build_script_dso_runtime.sh
@@ -427,12 +419,10 @@ jobs:
 
       - name: Test crate
         env:
-          BOOLECTOR_LIB_DIR: ${{ github.workspace }}/boolector_libs
-          LD_LIBRARY_PATH: ${{ github.workspace }}/boolector_libs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}
+          BOOLECTOR_LIB_DIR: /usr/lib
         run: |
           export SLANG_PATH=`realpath slang`
           export XLSYNTH_TOOLS=`realpath xlsynth_tools`
-          export LD_LIBRARY_PATH="${{ github.workspace }}/boolector_libs${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
           echo "LD_LIBRARY_PATH for test execution: $LD_LIBRARY_PATH"
           if [ ! -f "/usr/lib/libboolector.so" ]; then
             echo "ERROR: libboolector.so not found in /usr/lib" >&2
@@ -1128,16 +1118,7 @@ jobs:
         uses: ./.github/actions/setup-protoc
 
       - name: Download and set up Boolector
-        run: |
-          mkdir -p boolector_libs
-          python3 scripts/download_and_verify.py elf boolector_libs/libboolector.so https://github.com/xlsynth/boolector-build/releases/download/boolector-binaries-3.2.2/libboolector-rocky8.so
-          sudo install -m 0644 boolector_libs/libboolector.so /usr/lib/libboolector.so
-          sudo ldconfig
-
-      - name: Verify Boolector library presence
-        run: |
-          ls -l /usr/lib/libboolector.so
-          ldconfig -p | grep boolector
+        uses: ./.github/actions/setup-boolector-linux
 
       - name: Download Bitwuzla shared library (rocky8)
         run: |
