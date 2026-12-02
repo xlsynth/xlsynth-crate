@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// A synchronous reset samples the initial_value input.
+#![allow(block_reset_signal)]
+
+use counter::{Output, counter_step};
+
+// Bidirectional counter with combinational value_next and one stored count.
+// MAX_VALUE and MAX_CHANGE default to all ones at their respective widths.
+pub block br_counter<V: u32 = {1}, C: u32 = {1}, MAX_VALUE: bits[V] = {!(0 as bits[V])},
+                     MAX_CHANGE: bits[C] = {!(0 as bits[C])}, WRAP: bool = {true},
+                     REINIT_AND_CHANGE: bool = {true}, SATURATE: bool = {false}>
+    (clk, rst, reinit: bool, initial_value: bits[V], incr_valid: bool, incr: bits[C],
+     decr_valid: bool, decr: bits[C]) -> Output<V> {
+    const_assert!(C >= 1 && V >= C);
+    const_assert!((MAX_VALUE >> (V - 1)) == 1 && (MAX_CHANGE >> (C - 1)) == 1);
+    const_assert!((MAX_CHANGE as bits[V]) <= MAX_VALUE && !(WRAP && SATURATE));
+    reg value: bits[V];
+    let (output, next) = counter_step<V, C, WRAP, REINIT_AND_CHANGE, SATURATE>(
+        MAX_VALUE, MAX_CHANGE, value, rst, reinit, initial_value, incr_valid, incr, decr_valid, decr);
+    value := next;
+    output
+}
