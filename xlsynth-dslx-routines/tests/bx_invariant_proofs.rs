@@ -9,6 +9,15 @@ use xlsynth_bx::invariant_prover::prove_invariant_file;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn counter_incr_tracks_qualified_increments_and_loads() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "counter_incr_invariant",
+        &["default_increment", "saturating_load_only"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "counter_invariant",
