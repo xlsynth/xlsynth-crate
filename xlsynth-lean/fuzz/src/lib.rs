@@ -256,14 +256,40 @@ mod tests {
     }
 
     #[test]
-    fn helper_block_can_still_output_the_previous_register() {
-        let package = replay_package(49);
+    fn aggregate_state_contributes_one_only_when_nonzero() {
+        // Seed 21 computes (q != [0]) - data^2 modulo 256.
+        let package = replay_package(21);
         let block = package.get_top_block().unwrap();
-        let output = block.output_value(block.get_output_port("out").unwrap());
-        assert!(matches!(
-            block.get_node(output).payload,
-            NodePayload::RegisterRead { .. }
-        ));
+        let evaluator = BlockEvaluator::prepare(&package, &block.name).unwrap();
+        let inputs = [IrValue::bool(false), IrValue::make_ubits(8, 2).unwrap()];
+        for (bit, expected) in [(false, 252), (true, 253)] {
+            let register = IrValue::make_array(&[IrValue::bool(bit)]).unwrap();
+            let state = evaluator
+                .initial_state(RegisterInit::Supplied(vec![register]))
+                .unwrap();
+            let cycle = evaluator.step(&state, &inputs).unwrap();
+            assert_eq!(cycle.outputs, [IrValue::make_ubits(8, expected).unwrap()]);
+        }
+    }
+
+    #[test]
+    fn previous_register_output_tracks_unconditional_helper_writes() {
+        // This helper shifts p0 right by bits 1 and 2 of p0. Even inputs
+        // still write the helper result in previous-register mode.
+        let package = replay_package(2465);
+        let block = package.get_top_block().unwrap();
+        let evaluator = BlockEvaluator::prepare(&package, &block.name).unwrap();
+        let mut state = evaluator.initial_state(RegisterInit::AllZeros).unwrap();
+        for (p0, output, next) in [(10, 0, 5), (12, 5, 3)] {
+            let inputs = [IrValue::bool(false), IrValue::make_ubits(5, p0).unwrap()];
+            let cycle = evaluator.step(&state, &inputs).unwrap();
+            assert_eq!(cycle.outputs, [IrValue::make_ubits(31, output).unwrap()]);
+            assert_eq!(
+                cycle.next_state.values(),
+                [IrValue::make_ubits(31, next).unwrap()]
+            );
+            state = cycle.next_state;
+        }
     }
 
     #[test]
