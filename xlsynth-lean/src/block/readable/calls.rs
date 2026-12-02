@@ -34,16 +34,27 @@ impl Presentation<'_> {
                 format!("«xls argument {name}»")
             };
         }
-        let reserved = function
+        let preferred: Vec<_> = function
             .nodes
             .iter()
-            .filter_map(|n| n.name.as_deref())
-            .collect::<BTreeSet<_>>();
-        for (index, node) in function.nodes.iter().enumerate() {
+            .map(|node| {
+                signature
+                    .node_bindings
+                    .get(&node.text_id)
+                    .map(|(name, _)| name)
+                    .or(node.name.as_ref())
+            })
+            .collect();
+        let reserved: BTreeSet<_> = preferred
+            .iter()
+            .flatten()
+            .map(|name| name.as_str())
+            .collect();
+        for (index, preferred) in preferred.into_iter().enumerate() {
             if !names[index].is_empty() {
                 continue;
             }
-            let name = if let Some(name) = &node.name
+            let name = if let Some(name) = preferred
                 && !used.contains(name)
             {
                 name.clone()

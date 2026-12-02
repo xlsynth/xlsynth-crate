@@ -2493,11 +2493,33 @@ fn checked_nonzero_range() -> xlsynth::dslx::TypecheckedModule {
     .unwrap()
 }
 
+// Verifies: An imported loop keeps its source index after BX renames its body.
+// Catches: Looking up bindings with pre-link function names or node IDs.
+#[cfg(feature = "dslx-loop-bindings")]
+#[test]
+#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn bx_import_loop_names_follow_rebased_nodes_and_function_symbols() -> Result<()> {
+    check_rebased_import_loop(xlsynth_lean::block::compile_bx_with_loop_bindings, true)
+}
+
 // Verifies: A nonzero-range loop still calls its rebased body after BX linking.
 // Catches: Calling the function that occupied the original body symbol.
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn bx_imported_loop_executes_the_renamed_body() -> Result<()> {
+    check_rebased_import_loop(compile_bx, false)
+}
+
+fn check_rebased_import_loop(
+    compile: impl Fn(
+        &str,
+        &str,
+        xlsynth_pir::ir::Package,
+        xlsynth_bx::ResetBehavior,
+        &xlsynth_bx::ImportOptions<'_>,
+    ) -> Result<xlsynth_lean::block::CompiledBx>,
+    expect_bindings: bool,
+) -> Result<()> {
     let root = tempfile::tempdir()?;
     fs::write(
         root.path().join("sum.x"),
@@ -2539,7 +2561,7 @@ pub fn lanes(xs: u8[3]) -> u8 {
     let reserved = format!(
         "package occupied\nfn {body}(a: bits[8] id=500) -> bits[8] {{ ret n: bits[8] = not(a, id=501) }}"
     );
-    let compiled = compile_bx(
+    let compiled = compile(
         "rows",
         source,
         Parser::new(&reserved).parse_and_validate_package()?,
@@ -2557,6 +2579,23 @@ pub fn lanes(xs: u8[3]) -> u8 {
             .all(|p| p.text_id > 501)
     );
     let mut bundle = compiled.emit_readable(None)?;
+    if expect_bindings {
+        let model = bundle_file(&bundle, "Generated.lean");
+        let (_, body) = model
+            .split_once(&format!("def _root_.XlsBlock.Helpers.«{linked}»"))
+            .unwrap();
+        let body = body.split("\n\n").next().unwrap();
+        assert!(
+            body.lines()
+                .any(|l| l.trim_start().starts_with("let «lane» :")
+                    && l.contains("L.BitVec.add («xls_iteration»)")),
+            "{body}"
+        );
+        bundle.files.push((
+            "CheckSourceRow.lean".into(),
+            "import ReadableGenerated\n#check XLS.sum.Row.value\n".into(),
+        ));
+    }
     bundle.files.push((
         "CheckImport.lean".into(),
         r#"
@@ -2593,6 +2632,120 @@ fn nonzero_range_without_loop_records() {
         include_str!("fixtures/bx_loop_bindings/CheckLoop.lean").into(),
     ));
     check_bundle(bundle, "nonzero range without loop records");
+}
+
+// Verifies: The adjusted index keeps its DSLX name and captures retain fields.
+// Catches: Naming the zero-based counter or erasing a captured record type.
+#[cfg(feature = "dslx-loop-bindings")]
+#[test]
+#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn loop_keeps_the_source_index_and_captured_record_fields() {
+    let mut bundle = xlsynth_lean::block::compile_bx_with_dslx_loop_bindings(
+        "counter",
+        include_str!("fixtures/bx_loop_bindings/counter.bx"),
+        checked_nonzero_range(),
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap()
+    .emit_readable(None)
+    .unwrap();
+    let model = bundle_file(&bundle, "Generated.lean");
+    // The helper still computes the same result if the wrong local is named
+    // bank.
+    let (_, body) = model
+        .split_once("def _root_.XlsBlock.Helpers.«____machine__fold_counted_for_0_body»")
+        .unwrap();
+    let body = body.split("\n\n").next().unwrap();
+    let offset = body
+        .lines()
+        .find_map(|line| {
+            let (binding, _) = line.trim().strip_prefix("let ")?.split_once(" : ")?;
+            line.ends_with(" := L.BitVec.ofNat 32 0x1")
+                .then_some(binding)
+        })
+        .expect("the loop offset should be the literal one");
+    let offset_iteration = format!(" := L.BitVec.add («xls_iteration») ({offset})");
+    assert!(
+        body.lines()
+            .any(|line| line.trim().starts_with("let «bank» : ")
+                && line.ends_with(&offset_iteration)),
+        "bank should name the offset iteration"
+    );
+    assert!(body.lines().any(|line| {
+        line.split_once("L.Vector.getD ")
+            .is_some_and(|(_, args)| args.contains(" (L.BitVec.toNat («bank»)) "))
+    }));
+    assert!(body.contains(".«valid»"));
+    let checks = r#"import ReadableCorrespondence
+open XlsReadable
+private def pool : XLS.packets.«Pool<5>» := { status := (3, 4), slots := #v[
+  {write := {valid := true, data := 11}},
+  {write := {valid := false, data := 19}},
+  {write := {valid := true, data := 23}}] }
+#guard XlsBlock.Helpers.«____machine__fold_counted_for_0_body»
+  (xls_iteration := 1) (acc := 7) (pool := pool) (mode := XLS.packets.Mode.Run) == 30
+"#;
+    bundle
+        .files
+        .push(("CheckLoopNames.lean".into(), checks.into()));
+    bundle.files.push((
+        "CheckLoop.lean".into(),
+        include_str!("fixtures/bx_loop_bindings/CheckLoop.lean").into(),
+    ));
+    check_bundle(bundle, "nonzero range with loop records");
+}
+
+// Verifies: Captures keep distinct instantiations of the same DSLX struct.
+// Catches: Accepting swapped named captures because their IR layouts match.
+#[test]
+#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg(feature = "dslx-loop-bindings")]
+fn loop_captures_keep_their_declared_struct_arguments() {
+    let source = r#"
+struct Tagged<N: u32> { value: u8 }
+fn fold(first: Tagged<1>, other: Tagged<2>, q: u8) -> u8 {
+    let second = first;
+    for (_, acc) in u32:0..u32:2 {
+        acc + second.value + other.value
+    }(q)
+}
+fn machine(first: u8, other: u8, q: u8) -> u8 {
+    fold(Tagged<1> {value: first}, Tagged<2> {value: other}, q)
+}
+"#;
+    let bx = r#"
+extern fn machine::machine(first: u8, other: u8, q: u8) -> u8;
+block sum(clk, first: u8, other: u8) -> u8 {
+    reg q: u8 = 0;
+    q := machine::machine(first, other, q);
+    q
+}
+"#;
+    let mut imports = xlsynth::dslx::ImportData::new(None, &[]);
+    let module =
+        xlsynth::dslx::parse_and_typecheck(source, "machine.x", "machine", &mut imports).unwrap();
+    let mut bundle = xlsynth_lean::block::compile_bx_with_dslx_loop_bindings(
+        "sum",
+        bx,
+        module,
+        Default::default(),
+        &Default::default(),
+    )
+    .unwrap()
+    .emit_readable(None)
+    .unwrap();
+    bundle.files.push((
+        "Captures.lean".into(),
+        r#"import ReadableCorrespondence
+open XlsReadable
+variable (first : XLS.machine.«Tagged<1>») (other : XLS.machine.«Tagged<2>»)
+#check XlsBlock.Helpers.«____machine__fold_counted_for_0_body» 0 0 (second := first) (other := other)
+#check_failure XlsBlock.Helpers.«____machine__fold_counted_for_0_body» 0 0 (second := other) (other := first)
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "distinct equal-layout captures");
 }
 
 // Verifies: The block and its loop body index arrays in opposite orders.

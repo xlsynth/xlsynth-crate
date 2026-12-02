@@ -90,7 +90,7 @@ pub fn lower_module(
     package: Package,
     reset: ResetBehavior,
 ) -> Result<Package, String> {
-    lower_with_imports(module, package, reset, |_| {}).map(|(package, _)| package)
+    lower_with_imports(module, package, reset, |_, _| Ok(())).map(|(package, _)| package)
 }
 
 /// Source information to preserve when lowering BX into XLS IR.
@@ -117,7 +117,7 @@ pub(crate) fn lower_module_with_sources(
         reset,
         crate::check::MAX_TYPE_SIZE,
         Some(&mut catalog),
-        |_| {},
+        |_, _| Ok(()),
     )
     .map_err(|e| e.0)?;
     Ok((package, catalog.into_ranges()))
@@ -133,13 +133,15 @@ impl From<String> for LowerError {
     }
 }
 
-/// Lower BX and report each import batch's original-to-destination symbol map
-/// in check order.
+/// Report linked import symbols and node ID offsets in conversion order.
+///
+/// A consumer that cannot translate its source metadata can return an error
+/// from `on_import` to abort lowering.
 pub(crate) fn lower_with_imports(
     module: &CheckedModule,
     package: Package,
     reset: ResetBehavior,
-    on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+    on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>, usize) -> Result<(), String>,
 ) -> Result<(Package, BlockSymbols), String> {
     lower_checked_module(
         module,
@@ -164,7 +166,7 @@ fn lower_checked_module(
     reset: ResetBehavior,
     empty_array_limit: usize,
     mut catalog: Option<&mut sources::SourceCatalog>,
-    mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
+    mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>, usize) -> Result<(), String>,
 ) -> Result<(Package, BlockSymbols), LowerError> {
     verify_package(&package).map_err(|error| error.to_string())?;
     let mut layouts = Layouts::new(&module.structs);
@@ -191,14 +193,14 @@ fn lower_checked_module(
         .collect::<Vec<_>>();
     let mut imported = BTreeMap::new();
     for batch in &module.imports.batches {
-        let (indices, symbols) = link_imported_functions(
+        let link = link_imported_functions(
             &mut package,
             batch.package.clone(),
             &batch.roots,
             &reserved_names,
         )?;
-        on_import(symbols);
-        for (&id, index) in batch.call_ids.iter().zip(indices) {
+        on_import(link.symbols, link.node_id_base)?;
+        for (&id, index) in batch.call_ids.iter().zip(link.roots) {
             let call = &module.imports.calls[id];
             let PackageMember::Function(function) = &package.members[index] else {
                 unreachable!("imported roots are function members")
@@ -1904,7 +1906,7 @@ block both(clk, x: u1) -> u1 {
                 ResetBehavior::default(),
                 limit,
                 None,
-                |_| {},
+                |_, _| Ok(()),
             )
             .map_err(|error| error.0);
             if let Some(scope) = exhausted_scope {

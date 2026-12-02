@@ -166,6 +166,11 @@ impl<'a> Presentation<'a> {
             for (param, (_, ty)) in function.params.iter().zip(&signature.params) {
                 result.node_types[param.index] = Some(ty.clone());
             }
+            for (index, node) in graph.nodes.iter().enumerate() {
+                if let Some((_, ty)) = signature.node_bindings.get(&node.text_id) {
+                    result.node_types[index] = Some(ty.clone());
+                }
+            }
         }
         let order = ir_utils::get_topological_nodes(&graph.nodes);
         for reference in &order {

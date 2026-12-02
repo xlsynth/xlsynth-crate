@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Emit Lean from XLS block IR or a checked BX block with a named interface.
+//!
+//! With the `dslx-loop-bindings` feature, BX compilation can also retain
+//! checked DSLX names and types for the generated loop-body definitions.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
@@ -17,6 +20,8 @@ mod readable;
 mod segments;
 mod source_types;
 pub use bx::{CompiledBx, compile_bx, compile_bx_with_dslx};
+#[cfg(feature = "dslx-loop-bindings")]
+pub use bx::{compile_bx_with_dslx_loop_bindings, compile_bx_with_loop_bindings};
 
 pub use raw::{LeanBlockBundle, emit, write_to};
 pub(crate) use raw::{identifier, source_record_value};

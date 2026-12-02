@@ -80,7 +80,6 @@ impl ImportNames {
 #[derive(Default)]
 pub(crate) struct CapturedSources {
     pub(crate) types: LinkedStructs,
-    pub(crate) names: Option<ImportNames>,
     pub(crate) modules: BTreeSet<String>,
 }
 
@@ -737,12 +736,24 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             .ok_or_else(|| format!("missing DSLX module for nominal type '{name}'"))
     }
 
+    /// Share the frozen filename mappings with a batch checked against these
+    /// files.
+    ///
+    /// The batch's source snapshot must already exist.
+    pub(crate) fn import_names(&self) -> ImportNames {
+        ImportNames(
+            self.files
+                .as_ref()
+                .expect("DSLX batch has a source snapshot")
+                .clone(),
+        )
+    }
+
     /// Move the written type annotations out and snapshot the logical subjects
     /// of all imports.
     pub(crate) fn take_sources(&mut self) -> CapturedSources {
         CapturedSources {
             types: self.written_types.take().unwrap_or_default(),
-            names: self.files.clone().map(ImportNames),
             modules: self.graph.sources().map(|s| s.subject.clone()).collect(),
         }
     }

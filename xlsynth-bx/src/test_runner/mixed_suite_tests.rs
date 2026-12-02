@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise suites that use the same BX helpers in pure and clocked tests.
+
 use std::num::NonZeroUsize;
 use std::path::Path;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
@@ -65,7 +67,7 @@ fn clocked_lowering_depends_on_reachable_functions_with_discards() -> Result<(),
             imports,
             &options,
             Some(&mut suite),
-            |_| {},
+            |batch| batch.plain_ir(),
             None,
         )?;
         assert!(checked.functions_with_test_discards.contains("keep"));
