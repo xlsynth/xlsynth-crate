@@ -15,7 +15,7 @@ use super::struct_parametrics::StructWitness;
 use super::value_parametrics::InferredBindings;
 use super::{
     BlockSpecialization, BlockTemplate, BodyChecker, BranchSelector, MAX_ELABORATION_DEPTH,
-    MAX_TYPE_SIZE, MatchSelector, TypeResolver, has_aggregate_literal,
+    MatchSelector, TypeResolver, has_aggregate_literal, validate_ir_type_nodes,
 };
 
 /// A block's specialized interface and the data arguments checked against it.
@@ -587,7 +587,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 .collect::<Option<Vec<_>>>()
         {
             let mut values = vec![Vec::new(); tuples.len()];
-            let mut size = 1usize;
+            let mut ir_nodes = 1usize;
             for index in 0..first.len() {
                 let fields: Vec<_> = tuples.iter().map(|tuple| &tuple[index]).collect();
                 let Some(checked) = self.infer_constructors(&fields, infer_literal_widths)? else {
@@ -598,12 +598,8 @@ impl<'m> BodyChecker<'_, 'm> {
                 let shape = self
                     .structs
                     .type_shape(&checked[0].ty, MAX_ELABORATION_DEPTH - 1)?;
-                size = size.saturating_add(shape.size);
-                if size > MAX_TYPE_SIZE {
-                    return Err(format!(
-                        "aggregate exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-                    ));
-                }
+                ir_nodes = ir_nodes.saturating_add(shape.ir_nodes);
+                validate_ir_type_nodes(ir_nodes)?;
                 for (tuple, member) in values.iter_mut().zip(checked) {
                     tuple.push(member);
                 }

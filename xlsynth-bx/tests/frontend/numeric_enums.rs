@@ -150,14 +150,14 @@ fn enum_layouts_respect_declaration_order_and_storage_bounds() -> Result<(), Box
     let error = check_module(&parse_module(later)?).unwrap_err();
     assert!(error.contains("declared after struct 'Packet'"), "{error}");
 
-    // Each uN[1048576] member owns 16,384 limbs. Reject the full enum before
+    // Each uN[1000000] member owns 15,625 limbs. Reject the full enum before
     // materializing its discriminants.
-    let members = (0..65)
+    let members = (0..68)
         .map(|i| format!("V{i}={i}"))
         .collect::<Vec<_>>()
         .join(",");
     let error = check_module(&parse_module(&format!(
-        "enum Wide:uN[1048576] {{ {members} }}"
+        "enum Wide:uN[1000000] {{ {members} }}"
     ))?)
     .unwrap_err();
     assert!(

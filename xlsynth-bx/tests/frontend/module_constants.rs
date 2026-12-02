@@ -68,6 +68,21 @@ fn sample_word(DELTA: s8) -> s8 { DELTA + WORDS[u32:0] }
 }
 
 #[test]
+fn bit_count_wraps_at_the_u32_boundary_for_large_aggregates() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+type Bank = uN[65536][65536];
+fn widths() -> (u32, u32) { (bit_count<Bank>(), bit_count<(Bank, u7)>()) }
+const WIDTHS = widths();
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    assert_eq!(
+        checked.constants()[0].value,
+        IrValue::make_tuple(&[IrValue::u32(0), IrValue::u32(7)])
+    );
+    Ok(())
+}
+
+#[test]
 fn constant_drives_register_reset_and_block_datapath() -> xlsynth_vastly::Result<()> {
     let source = r#"
 const BIAS = u8:7;

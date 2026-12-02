@@ -496,15 +496,13 @@ fn scan_byte_escape(bytes: &[u8]) -> Option<(u8, usize)> {
 }
 
 /// Decode the UTF-8 bytes and escape sequences inside a DSLX string literal.
-fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
+fn decode_byte_string(text: &str) -> Result<Vec<u8>, String> {
     let mut remaining = &text.as_bytes()[1..text.len() - 1];
     let mut value = Vec::new();
-    // The concrete layout charges eight bits per byte plus the array node.
-    let max_bytes = (crate::check::MAX_TYPE_SIZE - 1) / 8;
     while let [first, tail @ ..] = remaining {
-        remaining = if *first != b'\\' {
-            value.push(*first);
-            tail
+        let mut buffer = [0; 4];
+        let (decoded, next): (&[u8], &[u8]) = if *first != b'\\' {
+            (std::slice::from_ref(first), tail)
         } else if let Some(unicode) = tail.strip_prefix(b"u{") {
             let close = unicode
                 .iter()
@@ -517,16 +515,18 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, &'static str> {
                 .and_then(|digits| u32::from_str_radix(digits, 16).ok())
                 .and_then(char::from_u32)
                 .ok_or("invalid Unicode escape in DSLX string")?;
-            value.extend_from_slice(codepoint.encode_utf8(&mut [0; 4]).as_bytes());
-            &unicode[close + 1..]
+            (
+                codepoint.encode_utf8(&mut buffer).as_bytes(),
+                &unicode[close + 1..],
+            )
         } else {
             let (byte, len) = scan_byte_escape(tail).ok_or("invalid escape in DSLX string")?;
-            value.push(byte);
-            &tail[len..]
+            buffer[0] = byte;
+            (&buffer[..1], &tail[len..])
         };
-        if value.len() > max_bytes {
-            return Err("DSLX string exceeds the maximum concrete type size");
-        }
+        crate::check::validate_array_length(value.len().saturating_add(decoded.len()))?;
+        value.extend_from_slice(decoded);
+        remaining = next;
     }
     Ok(value)
 }
@@ -2397,7 +2397,7 @@ impl<'s> Parser<'s> {
             if !literal.starts_with('"') {
                 return Err(self.error("expected a string literal for the assertion label"));
             }
-            let bytes = decode_byte_string(literal).map_err(|e| self.error(e))?;
+            let bytes = decode_byte_string(literal).map_err(|e| self.error(&e))?;
             // An escaped byte outside UTF-8 retains its written spelling in
             // diagnostics.
             let label = String::from_utf8(bytes)
@@ -4312,7 +4312,7 @@ impl<'s> Parser<'s> {
         }
         if text.starts_with('"') {
             let bytes = decode_byte_string(text)
-                .map_err(|error| self.error_at(self.tokens[self.pos].start, error))?;
+                .map_err(|error| self.error_at(self.tokens[self.pos].start, &error))?;
             if bytes.is_empty() {
                 return Err(self.error_at(
                     self.tokens[self.pos].start,
@@ -8258,12 +8258,16 @@ block i(clk, x: u8) -> u8 { inst(x) }
                 width: 8
             }
         );
+        assert_eq!(
+            parse_value_type("uN[8][2147483647]").unwrap(),
+            Type::array(Type::unsigned(8), 2_147_483_647),
+        );
         for invalid in [
             "(uN[8], Ordering)[3]",
             "(u84, uN[8])",
             "uN[8] extra",
             "uN[10000000]",
-            "uN[8][10000000]",
+            "uN[8][2147483648]",
             "uN[WIDTH]",
             "uN[8][WORDS]",
         ] {
