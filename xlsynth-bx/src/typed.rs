@@ -157,8 +157,9 @@ impl CheckedEnum {
     /// Bound storage before materializing the discriminants and their lookup
     /// index.
     pub(crate) fn validate_size(width: usize, count: usize) -> Result<(), String> {
+        crate::check::validate_bit_width(width)?;
         let limit = crate::check::MAX_TYPE_SIZE;
-        if width > limit || width.div_ceil(64).max(1).saturating_mul(count) > limit {
+        if width.div_ceil(64).max(1).saturating_mul(count) > limit {
             return Err(format!(
                 "enum representation exceeds the size limit of {limit}"
             ));
@@ -2237,6 +2238,45 @@ mod tests {
     }
 
     #[test]
+    fn speculative_aggregate_folding_bounds_members_before_visiting_the_rest() -> Result<(), String>
+    {
+        let module = parse_module(
+            r#"
+type Lane = u1[1024][512];
+fn tupled(x: Lane, pending: Lane) -> (Lane, Lane, Lane) { (x, x, pending) }
+fn arrayed(x: Lane, pending: Lane) -> Lane[3] { [x, pending, x] }
+"#,
+        )?;
+        let checked = check_module(&module)?;
+        // Sharing the row keeps the fixture small. Its logical cost is still
+        // 512 copies, so two lanes exceed the concrete value budget.
+        let row =
+            IrValue::make_array(&vec![IrValue::bool(false); 1024]).map_err(|e| e.to_string())?;
+        let lane = IrValue::make_array(&vec![row; 512]).map_err(|e| e.to_string())?;
+        let inputs = BTreeMap::from([("x".to_owned(), ConstantBinding::Known(lane))]);
+        // Reading 'pending' would return an unknown result. The tuple's first
+        // two members or the array's first member and length establish the
+        // limit before the evaluator reaches that input.
+        for function in &checked.functions {
+            let mut budget = crate::check::MAX_TYPE_SIZE;
+            assert_eq!(
+                function.output.fold(
+                    &inputs,
+                    &mut budget,
+                    false,
+                    ConstantUse::Bx,
+                    ConstantCallees::default(),
+                    &BTreeMap::new(),
+                ),
+                Err(ConstantFailure::WorkLimit),
+                "{}",
+                function.name,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn constexpr_array_builtins_charge_wide_results_before_expansion() -> Result<(), String> {
         let module = parse_module(
             r#"
@@ -2532,7 +2572,7 @@ block wrapper(clk, x: u8, y: u16) -> (u32, u32) {{
     {
         let source = r#"
 block stage(clk, input: u8) -> (u8, u8) {
-    let spent = for (i, a) in uN[1048576]:0..uN[1048576]:128 { a + (i as u8) }(u8:0);
+    let spent = for (i, a) in uN[1000000]:0..uN[1000000]:128 { a + (i as u8) }(u8:0);
     let small = for (_, a) in u32:0..u32:3 { a + u8:2 }(u8:0);
     let alias = if true { small + u8:1 } else { spent };
     let selected = if false { input } else { alias };
@@ -2565,7 +2605,7 @@ block stage(clk, input: u8) -> (u8, u8) {
     {
         let source = r#"
 block stage(clk, x: u32) -> u32 {
-    let spent = for (i, b) in uN[1048576]:0..uN[1048576]:128 { b + (i as u32) }(u32:0);
+    let spent = for (i, b) in uN[1000000]:0..uN[1000000]:128 { b + (i as u32) }(u32:0);
     reg q: u32 = for (_, a) in u32:0..u32:2 {
         let runtime = x + u32:1;
         let costly = spent + u32:1;
@@ -2602,7 +2642,7 @@ block stage(clk, x: u32) -> u32 {
     fn required_constant_reports_a_work_limited_let_through_its_alias() -> Result<(), String> {
         let source = r#"
 block wrapper(clk) -> u8 {
-    let deferred = for (i, acc) in uN[1048576]:0..uN[1048576]:128 { acc + (i as u8) }(u8:0);
+    let deferred = for (i, acc) in uN[1000000]:0..uN[1000000]:128 { acc + (i as u8) }(u8:0);
     let alias = deferred + u8:1;
     reg q: u8 = alias;
     q := u8:0;
@@ -2625,7 +2665,7 @@ block wrapper(clk) -> u8 {
 struct Payload { word: uN[65536] }
 
 block wide_index(clk) -> u8 {
-    for (i, acc) in uN[1048576]:0..uN[1048576]:128 { acc + (i as u8) }(u8:0)
+    for (i, acc) in uN[1000000]:0..uN[1000000]:128 { acc + (i as u8) }(u8:0)
 }
 
 block wide_capture(clk, data: Payload) -> bool {

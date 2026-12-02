@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use super::{BodyChecker, K, MAX_ELABORATION_DEPTH, StructTable, unknown_declaration};
+use super::{
+    BodyChecker, K, MAX_ELABORATION_DEPTH, StructTable, unknown_declaration, validate_bit_width,
+};
 use crate::ast::{Expr, Type};
 use crate::builtin::BuiltinOp;
 
@@ -126,6 +128,7 @@ impl BodyChecker<'_, '_> {
         self.charge_expansion("to_bits()", nodes)?;
         let mut records = BTreeMap::new();
         let layout = PackedLayout::for_type(&value.ty, self.structs, &mut records)?;
+        validate_bit_width(layout.width)?;
         self.charge_expansion("to_bits()", layout.work.saturating_add(1))?;
         for (index, record) in records {
             self.resolver

@@ -434,6 +434,7 @@ impl<'m> FunctionSpecializations<'m> {
                     if def.is_parametric() {
                         let mut checker =
                             BodyChecker::new(decls, resolver, structs, BodyKind::Function);
+                        checker.function_registry = Some(self);
                         checker.check_struct_template_names(def).map_err(|e| {
                             checker.body_failure(&def.name, format!("struct '{}': {e}", def.name))
                         })?;
@@ -547,6 +548,7 @@ impl<'m> FunctionSpecializations<'m> {
                 // Dimensions and the function body are checked with the actual
                 // bindings of each instantiation, as in DSLX.
                 let mut checker = BodyChecker::new(decls, resolver, structs, BodyKind::Function);
+                checker.function_registry = Some(self);
                 checker.check_value_template_names(function).map_err(|e| {
                     checker.body_failure(&function.name, format!("fn '{}': {e}", function.name))
                 })?;
@@ -563,6 +565,7 @@ impl<'m> FunctionSpecializations<'m> {
                     // now and elaborate the body with its actual callback.
                     let mut lexical =
                         BodyChecker::new(decls, resolver, structs, BodyKind::Function);
+                    lexical.function_registry = Some(self);
                     lexical.check_value_template_names(function).map_err(|e| {
                         lexical.body_failure(&function.name, format!("fn '{}': {e}", function.name))
                     })?;

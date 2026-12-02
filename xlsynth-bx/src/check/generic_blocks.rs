@@ -119,20 +119,20 @@ pub(super) struct BlockPortTypes {
 /// a name with a block type formal.
 fn minimum_type(source: &Type, ty: &Type, formals: &Bindings) -> Type {
     match (source, ty) {
-        (Type::Named(name), _) if formals.declares(name) => Type::unsigned(1),
+        (Type::Named(name), _) if formals.declares(name) => Type::unsigned(0),
         (_, Type::ParametricBits { width, .. }) => {
             // A symbolic sign does not change the cost of a known
             // width.
             let width = match width.as_ref() {
                 Expr::Literal { ty: None, text } => text.parse().expect("resolved decimal width"),
-                _ => 1,
+                _ => 0,
             };
             Type::unsigned(width)
         }
         (
             Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
             Type::ParametricArray { element, .. },
-        ) => Type::array(minimum_type(src, element, formals), 1),
+        ) => Type::array(minimum_type(src, element, formals), 0),
         (
             Type::Array { element: src, .. } | Type::ParametricArray { element: src, .. },
             Type::Array { element, size },
@@ -1480,7 +1480,7 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
         let repeated = Type::Tuple(vec![formal.clone(); 1024]);
         assert_eq!(
             bindings.concrete_type(&repeated).unwrap_err(),
-            format!("aggregate exceeds maximum concrete type size {MAX_TYPE_SIZE}"),
+            format!("expanded IR type exceeds the limit of {MAX_TYPE_SIZE} nodes"),
         );
 
         let nested = (0..MAX_ELABORATION_DEPTH).fold(formal, |element, _| Type::Array {

@@ -1545,8 +1545,7 @@ fn resolve_signature<'a, 'm>(
     Ok((resolved, result))
 }
 
-/// Apply BX's concrete layout budget to a value type with no named
-/// declarations.
+/// Check dimensions and IR layout size for a type with no named declarations.
 pub(crate) fn validate_structural_type(ty: &Type) -> Result<(), String> {
     StructTable::default().validate_type(ty)
 }
@@ -1558,7 +1557,7 @@ pub(crate) struct ImportedValueShapes {
 }
 
 impl ImportedValueShapes {
-    /// Bound materialization of an imported constexpr before copying its value.
+    /// Validate the compact layout used to represent an imported constexpr.
     pub(crate) fn validate(&mut self, ty: &Type, definitions: &[StructDef]) -> Result<(), String> {
         for def in &definitions[self.named.len()..] {
             let shape = TypeShape::aggregate(
@@ -1720,11 +1719,43 @@ fn type_dependencies<'a>(
     }
 }
 
-/// Bound concrete value materialization, including expanded zero-width members.
-/// A bit type costs its width (at least one), and an aggregate costs one plus
-/// the sum of its members' costs. This accounts for aggregate storage even
-/// when its packed width is zero. An empty array still stores its element type.
+/// Bound work when BX expands IR types, values, or specialized bodies.
 pub(crate) const MAX_TYPE_SIZE: usize = 1 << 20;
+
+/// DSLX limits the width of an individual bits-like scalar when concretizing
+/// it.
+pub(crate) const MAX_BIT_WIDTH: usize = 1_000_000;
+
+/// Apply DSLX's array-unification high-bit check to every concrete dimension.
+pub(crate) const MAX_ARRAY_LENGTH: usize = i32::MAX as usize;
+
+pub(crate) fn validate_bit_width(width: usize) -> Result<(), String> {
+    if width > MAX_BIT_WIDTH {
+        return Err(format!(
+            "bit width {width} exceeds DSLX maximum of {MAX_BIT_WIDTH}"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_array_length(size: usize) -> Result<(), String> {
+    if size > MAX_ARRAY_LENGTH {
+        return Err(format!(
+            "array length {size} exceeds BX maximum of {MAX_ARRAY_LENGTH}"
+        ));
+    }
+    Ok(())
+}
+
+/// Named struct fields expand inline in IR. An array stores one element type.
+pub(crate) fn validate_ir_type_nodes(nodes: usize) -> Result<(), String> {
+    if nodes > MAX_TYPE_SIZE {
+        return Err(format!(
+            "expanded IR type exceeds the limit of {MAX_TYPE_SIZE} nodes"
+        ));
+    }
+    Ok(())
+}
 
 /// Bound the number of distinct instances in each BX or native function
 /// registry.
@@ -1736,16 +1767,17 @@ pub(crate) const MAX_ELABORATION_DEPTH: usize = 64;
 /// Storage cost and maximum aggregate nesting of a fully expanded source type.
 #[derive(Clone, Copy)]
 struct TypeShape {
-    /// Work to materialize the concrete value, in scalar words and aggregate
-    /// storage.
+    /// Materialization units, counting scalar words and aggregate storage.
     value_work: usize,
-    /// IR type nodes copied when recursively projecting tuple fields.
-    projected_type_nodes: usize,
-    size: usize,
+    /// Exact packed width for IR consumers that compute it in a usize.
+    flat_bits: usize,
     depth: usize,
     /// Nodes in the lowered IR type. Arrays store their element type once,
     /// and nominal structs expand to tuples.
     ir_nodes: usize,
+    /// Sum of the IR type sizes of fields projected by a recursive tuple
+    /// select. Array leaves are selected as single wires.
+    projected_type_nodes: usize,
     /// Nodes in the source type copied during substitution.
     source_nodes: usize,
     /// Bytes in nominal names retained when this type is copied.
@@ -2059,13 +2091,24 @@ impl StructTable<'_> {
 impl TypeShape {
     const LEAF: Self = Self {
         value_work: 1,
-        projected_type_nodes: 0,
-        size: 1,
+        // An unbound type argument can be zero bits wide.
+        flat_bits: 0,
         depth: 0,
         ir_nodes: 1,
+        projected_type_nodes: 0,
         source_nodes: 1,
         name_bytes: 0,
     };
+
+    /// Construct the shape shared by primitive bits and enum representations.
+    fn bits(width: usize) -> Result<Self, String> {
+        validate_bit_width(width)?;
+        Ok(Self {
+            value_work: scalar_value_work(width),
+            flat_bits: width,
+            ..Self::LEAF
+        })
+    }
 
     /// Compute the expanded layout without allocating its substituted type.
     /// Named leaves supply a previously checked struct or type argument shape.
@@ -2075,27 +2118,28 @@ impl TypeShape {
         named_shape: &impl Fn(&str) -> Result<Self, String>,
     ) -> Result<Self, String> {
         let shape = match ty {
-            Type::Bool => Self::LEAF,
-            Type::Bits { width, .. } => TypeShape {
-                size: (*width).max(1),
-                value_work: scalar_value_work(*width),
+            Type::Bool => Self {
+                flat_bits: 1,
                 ..Self::LEAF
             },
-            Type::Enum { name, width, .. } => TypeShape {
-                size: (*width).max(1),
-                value_work: scalar_value_work(*width),
+            Type::Bits { width, .. } => Self::bits(*width)?,
+            Type::Enum { name, width, .. } => Self {
                 name_bytes: name.len(),
-                ..Self::LEAF
+                ..Self::bits(*width)?
             },
             Type::Tuple(items) => Self::aggregate(items, remaining, named_shape)?,
             Type::Array { element, size } => {
+                validate_array_length(*size)?;
                 let child = Self::for_type(element, child_type_budget(remaining)?, named_shape)?;
                 TypeShape {
-                    size: child.size.saturating_mul((*size).max(1)).saturating_add(1),
+                    flat_bits: child
+                        .flat_bits
+                        .checked_mul(*size)
+                        .ok_or("packed type width overflow")?,
                     value_work: array_storage_work(*size, || child.value_work, || child.ir_nodes),
-                    projected_type_nodes: 0,
                     depth: child.depth + 1,
                     ir_nodes: child.ir_nodes.saturating_add(1),
+                    projected_type_nodes: 0,
                     source_nodes: child.source_nodes.saturating_add(1),
                     name_bytes: child.name_bytes,
                 }
@@ -2125,11 +2169,7 @@ impl TypeShape {
                 "expanded type nesting exceeds {MAX_ELABORATION_DEPTH} levels"
             ));
         }
-        if shape.size > MAX_TYPE_SIZE {
-            return Err(format!(
-                "type {ty} exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-            ));
-        }
+        validate_ir_type_nodes(shape.ir_nodes)?;
         Self::check_source_budget(shape.source_nodes, shape.name_bytes)?;
         Ok(shape)
     }
@@ -2167,30 +2207,37 @@ impl TypeShape {
         let child_budget = child_type_budget(remaining)?;
         let mut shape = TypeShape {
             depth: 1,
+            flat_bits: 0,
             ..Self::LEAF
         };
         let mut value_work = TupleWork::EMPTY;
         for field in fields {
             let child = Self::for_type(field, child_budget, named_shape)?;
-            shape.size = shape.size.saturating_add(child.size);
             value_work = value_work.with_field(child.value_work);
+            shape.flat_bits = shape
+                .flat_bits
+                .checked_add(child.flat_bits)
+                .ok_or("packed type width overflow")?;
+            shape.ir_nodes = shape.ir_nodes.saturating_add(child.ir_nodes);
             shape.projected_type_nodes = shape
                 .projected_type_nodes
                 .saturating_add(child.ir_nodes)
                 .saturating_add(child.projected_type_nodes);
-            shape.ir_nodes = shape.ir_nodes.saturating_add(child.ir_nodes);
             shape.source_nodes = shape.source_nodes.saturating_add(child.source_nodes);
             shape.depth = shape.depth.max(child.depth + 1);
             shape.name_bytes = shape.name_bytes.saturating_add(child.name_bytes);
-            if shape.size > MAX_TYPE_SIZE {
-                return Err(format!(
-                    "aggregate exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-                ));
-            }
+            validate_ir_type_nodes(shape.ir_nodes)?;
             Self::check_source_budget(shape.source_nodes, shape.name_bytes)?;
         }
         shape.value_work = value_work.0;
         Ok(shape)
+    }
+
+    /// Budget a scalar-array traversal by its element visits and packed words.
+    fn scalar_array_expansion_work(&self, length: usize) -> usize {
+        length
+            .saturating_add(self.flat_bits.max(length) / 64)
+            .saturating_add(1)
     }
 
     fn check_source_budget(source_nodes: usize, name_bytes: usize) -> Result<(), String> {
@@ -5525,8 +5572,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         v.ty
                     ));
                 };
-                // Both layouts have already passed the concrete type size
-                // check.
+                // The type checker verifies that packed widths fit in usize.
                 let array_width = element_width * size;
                 if array_width != scalar_width {
                     return Err(format!(
@@ -5541,7 +5587,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 } else {
                     *size
                 };
-                self.charge_expansion("array cast", element_work + 1)?;
+                self.charge_expansion("array cast", element_work.saturating_add(1))?;
             }
             (Type::Enum { .. }, Type::Enum { .. }) if v.ty != ty => {
                 return Err(format!(
@@ -5689,6 +5735,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         kind: K,
         witness: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        if let Some((_, width)) = repr_bits(&ty) {
+            validate_bit_width(width)?;
+        }
         let callback_block = self
             .specialization
             .is_some_and(|spec| !spec.callbacks.is_empty());
@@ -8282,6 +8331,47 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
     }
 
     #[test]
+    fn reset_materialization_counts_repeated_aggregate_constants() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+type Lane = uN[500000][68];
+block b(clk) -> bool {
+    let initial = zero!<Lane>();
+    reg q: (Lane, Lane) = (initial, initial);
+    q := q;
+    true
+}"#,
+        )?;
+        assert_eq!(
+            check_module(&module).err().as_deref(),
+            Some(
+                "block 'b': value of type (uN[500000][68], uN[500000][68]) exceeds the materialization limit of 1048576"
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_outer_array_costs_only_its_descriptor_in_unrolls_and_struct_bindings()
+    -> Result<(), String> {
+        let source = r#"
+type Empty = u8[16777216][0];
+const EMPTY: Empty = [];
+struct Flag<Initial: Empty> { enabled: bool }
+fn sample(flag: Flag<EMPTY>) -> bool {
+    unroll_for! (_, acc) in u32:0..u32:2 {
+        let empty = zero!<Empty>();
+        acc && empty == EMPTY
+    }(flag.enabled)
+}
+const RESULT = sample(Flag<EMPTY> { enabled: true });
+"#;
+        let checked = check_bx(source)?;
+        assert_eq!(checked.constants()[1].value, IrValue::bool(true));
+        Ok(())
+    }
+
+    #[test]
     fn constant_aggregate_resets_preserve_field_order_and_wide_signed_values() {
         let source = r#"
 struct Payload { words: u8[2], wide: sN[130] }
@@ -8426,16 +8516,86 @@ block stage(clk, rst, x: u8) -> u8 {
     }
 
     #[test]
-    fn type_sizes_include_zero_width_members_and_are_checked_before_materialization() {
-        for ty in ["uN[18446744073709551615]", "uN[0][1048576]", "u16[65536]"] {
+    fn ports_accept_large_aggregates_and_enforce_each_dslx_dimension_limit() -> Result<(), String> {
+        for ty in ["uN[1000000]", "uN[0][2147483647]", "u16[65536]"] {
             let source = format!("block sized(clk, x: {ty}) -> bool {{ false }}");
-            assert!(
-                parse_module(&source)
-                    .and_then(|module| check_module(&module))
-                    .is_err(),
-                "{ty}"
-            );
+            check_module(&parse_module(&source)?)?;
         }
+        for (ty, diagnostic) in [
+            (
+                "uN[1000001]",
+                "bit width 1000001 exceeds DSLX maximum of 1000000",
+            ),
+            (
+                "uN[0][2147483648]",
+                "array length 2147483648 exceeds BX maximum of 2147483647",
+            ),
+        ] {
+            let source = format!("block sized(clk, x: {ty}) -> bool {{ false }}");
+            let error = parse_module(&source)
+                .and_then(|module| check_module(&module))
+                .unwrap_err();
+            assert!(error.contains(diagnostic), "{ty}: {error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn array_alias_identity_obeys_the_high_bit_limit() -> Result<(), String> {
+        let source = r#"
+type A = u8[0x7fff_ffff];
+fn id(x: A) -> A { x }
+"#;
+        check_bx(source)?;
+        let error = check_bx(&source.replace("0x7fff_ffff", "0x8000_0000")).unwrap_err();
+        assert!(
+            error.contains("array length 2147483648 exceeds BX maximum of 2147483647"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unused_parametric_declarations_check_independent_dimensions() -> Result<(), String> {
+        let prefix = "const MAX = u32:2147483647; fn too_wide() -> u32 { 1000001 }";
+        for (declaration, diagnostic) in [
+            (
+                "struct S<T> { rows: T[2147483648] }",
+                "array length 2147483648",
+            ),
+            (
+                "struct S<N:u32> { rows: uN[1000001][N] }",
+                "bit width 1000001",
+            ),
+            (
+                "fn f<N:u32>(a: u8[MAX + u32:1][N]) -> bool { true }",
+                "array length 2147483648",
+            ),
+            (
+                "fn f<S:bool>() -> xN[S][too_wide()] { 0 }",
+                "bit width 1000001",
+            ),
+            (
+                "fn f<T, U:type=T[2147483648]>() -> bool { true }",
+                "array length 2147483648",
+            ),
+            (
+                "block b<T, U:type=T[2147483648]>(clk) -> bool { true }",
+                "array length 2147483648",
+            ),
+        ] {
+            let error = check_bx(&format!("{prefix}\n{declaration}")).unwrap_err();
+            assert!(error.contains(diagnostic), "{declaration}: {error}");
+        }
+        check_bx(
+            r#"
+const N = u32:2147483648;
+struct Rows<N:u32> { items: u8[N] }
+fn stage<N:u32>(x: uN[N]) -> uN[N] { x }
+fn skipped<N:u32>() -> bool { let unused: u8[2147483648] = []; true }
+"#,
+        )?;
+        Ok(())
     }
 
     #[test]
@@ -8513,7 +8673,7 @@ block stage(clk, rst, x: u8) -> u8 {
         assert!(
             check_module(&module)
                 .unwrap_err()
-                .contains("maximum concrete type size")
+                .contains("expanded IR type exceeds the limit of 1048576 nodes")
         );
     }
 

@@ -456,7 +456,7 @@ const C = {{
             format!("fn f() -> bool {{ let v = BIG; {body} }}"),
             format!("block b(clk) -> bool {{ {} }}", body.replace('v', "BIG")),
         ] {
-            for width in [64, 1048576] {
+            for width in [64, 1000000] {
                 let source = format!("const BIG = zero!<uN[{width}]>(); {definition}");
                 let checked = check_module(&parse_module(&source)?);
                 if width == 64 {
@@ -503,7 +503,7 @@ const C = {{
 
     #[test]
     fn shared_tuple_reads_charge_only_the_wide_members_copied_by_patterns() -> Result<(), String> {
-        let prefix = "const PAIR = (zero!<uN[1048575]>(),);";
+        let prefix = "const PAIR = (zero!<uN[1000000]>(),);";
         let comparisons = std::iter::repeat_n("PAIR == PAIR", 80)
             .collect::<Vec<_>>()
             .join(", ");
