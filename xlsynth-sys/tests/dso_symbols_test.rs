@@ -231,6 +231,12 @@ fn all_required_dso_xls_symbols_are_bound_in_sys() {
     // `-Clink-dead-code`).
     let bound_but_missing_in_dso: Vec<&String> = binding_names
         .iter()
+        // syn reads the declaration even when cfg removes it from this build.
+        // Only a compiler paired with the loop bindings feature must export it.
+        .filter(|name| {
+            cfg!(feature = "dslx-loop-bindings")
+                || name.as_str() != "xls_dslx_typechecked_module_convert_to_ir_with_loop_bindings"
+        })
         .filter(|name| !dso_symbols.contains(*name))
         .collect();
 
