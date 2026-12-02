@@ -38,7 +38,7 @@ pub(super) fn check_type_namespaces(
             interface
                 .helpers
                 .values()
-                .map(|helper| helper.source_name.0.as_str()),
+                .filter_map(|helper| Some(helper.source_name.as_ref()?.module.as_str())),
         )
         .collect();
     for owner in owners {

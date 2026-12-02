@@ -17,7 +17,7 @@ use super::*;
 /// along with the public aliases that expose their source names when needed.
 pub(super) struct CallableNames<'a> {
     /// Rooted paths keyed by declaring module and specialized source name.
-    pub(super) helpers: BTreeMap<&'a (String, String), String>,
+    pub(super) helpers: BTreeMap<&'a HelperName, String>,
     /// Rooted path for the selected block's abbreviation of the evaluator.
     pub(super) block: String,
     /// Lean commands exposing helper names in the module defining them.
@@ -69,8 +69,8 @@ impl<'a> CallableNames<'a> {
         bx_namespace: &str,
     ) -> Result<Self> {
         let names = block.helpers.iter().filter_map(|f| {
-            let (module, local) = &interface.helpers.get(&f.name)?.source_name;
-            Some((module.as_str(), local.as_str()))
+            let name = interface.helpers.get(&f.name)?.source_name.as_ref()?;
+            Some((name.module.as_str(), name.local.as_str()))
         });
         let (block_module, block_name) = declaring_name(bx_namespace, &interface.block_name);
         let mut children = BTreeMap::new();
@@ -119,10 +119,13 @@ impl<'a> CallableNames<'a> {
         let mut helpers = BTreeMap::new();
         let mut helper_aliases = String::new();
         for f in &block.helpers {
-            if let Some(signature) = interface.helpers.get(&f.name) {
-                let (module, local) = &signature.source_name;
-                let name = path(module, local, true, &mut helper_aliases)?;
-                helpers.insert(&signature.source_name, name);
+            if let Some(name) = interface
+                .helpers
+                .get(&f.name)
+                .and_then(|sig| sig.source_name.as_ref())
+            {
+                let target = path(&name.module, &name.local, true, &mut helper_aliases)?;
+                helpers.insert(name, target);
             }
         }
         let mut block_alias = String::new();

@@ -8,8 +8,8 @@
 use super::{
     BlockContext,
     source_types::{
-        EnumMember, HelperSignature, SourceType, StatefulInterface, StructField, TypeDecl,
-        resolve_aliases, source_shape,
+        EnumMember, HelperName, HelperSignature, SourceType, StatefulInterface, StructField,
+        TypeDecl, resolve_aliases, source_shape,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -109,7 +109,7 @@ impl DslxLink {
                 catalogue
                     .helpers
                     .values()
-                    .map(|sig| sig.source_name.0.as_str()),
+                    .filter_map(|sig| Some(sig.source_name.as_ref()?.module.as_str())),
             )
         {
             observe_owner(owner)?;
@@ -119,7 +119,20 @@ impl DslxLink {
             .into_iter()
             .map(|(original, sig)| (self.symbols[&original].clone(), sig))
             .collect();
-        merge_declarations(declarations, catalogue.declarations, interface)?;
+        // From this point all call edges (including generated loop bodies)
+        // come from the destination package.
+        catalogue.reachable = self
+            .symbols
+            .values()
+            .map(String::as_str)
+            .filter(|destination| linked.contains(destination))
+            .collect();
+        merge_declarations(
+            declarations,
+            std::mem::take(&mut catalogue.declarations),
+            interface,
+        )?;
+        catalogue.add_loop_bodies(block, interface);
         for function in &block.helpers {
             if let Some(sig) = catalogue.helpers.get(&function.name) {
                 ensure!(
@@ -151,10 +164,12 @@ impl DslxLink {
 pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSignature>) {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for signature in helpers.values_mut() {
-        groups
-            .entry(signature.source_name.clone())
-            .or_default()
-            .push((&mut signature.source_name.1, &signature.qualified_local));
+        if let Some(name) = &mut signature.source_name {
+            groups
+                .entry((&name.module, name.local.clone()))
+                .or_default()
+                .push((&mut name.local, &name.qualified_local));
+        }
     }
     for group in groups.into_values() {
         if group.iter().any(|(_, qualified)| *qualified != group[0].1) {
@@ -795,6 +810,7 @@ impl BridgeBuilder for Catalogue<'_> {
     ) -> Result<(), XlsynthError> {
         if let Ok(signature) = self.helper_signature(
             name,
+            name.to_owned(),
             params.iter().map(|p| (p.name.as_str(), &p.type_annotation)),
             return_annotation,
         ) {
@@ -1009,17 +1025,115 @@ impl Catalogue<'_> {
             let name = display(&arguments);
             // As with ordinary helpers, an unrepresentable source type can
             // still execute through the raw IR signature.
-            if let Ok(mut signature) = self.helper_signature(
+            if let Ok(signature) = self.helper_signature(
                 &name,
+                display(&qualified),
                 params.iter().map(|(name, ty)| (name.as_str(), ty)),
                 returns.as_ref(),
             ) {
-                signature.qualified_local = display(&qualified);
                 self.helpers.insert(symbol, signature);
             }
         }
         Ok(())
     }
+
+    /// Collect the declared type shared by all calls at each loop-body
+    /// parameter.
+    ///
+    /// Only input ports, register reads and parameters of known helpers carry
+    /// declarations here. A computed operand or a disagreement between callers
+    /// leaves that parameter without a declared type.
+    fn declared_loop_operands<'a>(
+        &self,
+        block: &'a BlockContext<'_>,
+        inputs: &BTreeMap<String, SourceType>,
+        registers: &BTreeMap<String, SourceType>,
+    ) -> BTreeMap<(&'a str, usize), Option<SourceType>> {
+        let mut operands = BTreeMap::new();
+        let callers = std::iter::once((&block.graph.graph, None))
+            .chain(block.helpers.iter().map(|&f| (&f.graph, Some(f))));
+        for (graph, caller) in callers {
+            for node in &graph.nodes {
+                let ir::NodePayload::CountedFor {
+                    body,
+                    init,
+                    invariant_args,
+                    ..
+                } = &node.payload
+                else {
+                    continue;
+                };
+                // Position zero is the iteration counter. The remaining
+                // parameters receive the initial accumulator and the captures.
+                for (index, arg) in std::iter::once(init).chain(invariant_args).enumerate() {
+                    let ty = match &graph.get_node(*arg).payload {
+                        ir::NodePayload::InputPort { name, .. } => inputs.get(name),
+                        ir::NodePayload::RegisterRead { register } => registers.get(register),
+                        ir::NodePayload::Param => caller.and_then(|f| {
+                            let signature = self.helpers.get(&f.name)?;
+                            Some(&signature.params.get(f.param_index(*arg)?)?.1)
+                        }),
+                        _ => None,
+                    };
+                    operands
+                        .entry((body.as_str(), index + 1))
+                        .and_modify(|prior: &mut Option<SourceType>| {
+                            if prior.as_ref() != ty {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert_with(|| ty.cloned());
+                }
+            }
+        }
+        operands
+    }
+
+    /// Build readable signatures for reachable loop bodies from their callers
+    /// and IR.
+    ///
+    /// The iteration counter keeps its bit width. The accumulator sets the
+    /// return type because one iteration's result feeds the next iteration.
+    /// Parameters without an agreed declaration use their structural IR type.
+    fn add_loop_bodies(&mut self, block: &BlockContext<'_>, interface: &StatefulInterface) {
+        let operands = self.declared_loop_operands(block, &interface.inputs, &interface.registers);
+        for function in &block.helpers {
+            if !self.reachable.contains(function.name.as_str())
+                || !operands.contains_key(&(function.name.as_str(), 1))
+            {
+                continue;
+            }
+            let params = function
+                .param_nodes()
+                .enumerate()
+                .map(|(index, node)| {
+                    let ty = if index == 0 {
+                        let ir::Type::Bits(width) = node.ty else {
+                            return None;
+                        };
+                        SourceType::Bits { width }
+                    } else {
+                        operands
+                            .get(&(function.name.as_str(), index))
+                            .and_then(Clone::clone)
+                            .or_else(|| structural_type(&node.ty))?
+                    };
+                    Some((node.param_name().to_owned(), ty))
+                })
+                .collect::<Option<Vec<_>>>();
+            if let Some(params) = params {
+                self.helpers.insert(
+                    function.name.clone(),
+                    HelperSignature {
+                        source_name: None,
+                        result: params[1].1.clone(),
+                        params,
+                    },
+                );
+            }
+        }
+    }
+
     /// Resolve a declaration in its module and restore the caller's context on
     /// success or error.
     ///
@@ -1067,6 +1181,7 @@ impl Catalogue<'_> {
     fn helper_signature<'a>(
         &mut self,
         name: &str,
+        qualified_local: String,
         params: impl Iterator<Item = (&'a str, &'a dslx::TypeAnnotation)>,
         return_annotation: Option<&dslx::TypeAnnotation>,
     ) -> Result<HelperSignature> {
@@ -1080,10 +1195,36 @@ impl Catalogue<'_> {
             },
         };
         Ok(HelperSignature {
-            source_name: (self.source_qualifier().to_owned(), name.to_owned()),
+            source_name: Some(HelperName {
+                module: self.source_qualifier().to_owned(),
+                local: name.to_owned(),
+                qualified_local,
+            }),
             params,
             result,
-            qualified_local: name.to_owned(),
         })
+    }
+}
+
+/// Recover a readable type from the IR shape when no caller supplies a
+/// declaration.
+///
+/// A single bit becomes a boolean, including inside tuples and arrays. A
+/// token anywhere in the shape prevents constructing a readable value type.
+fn structural_type(ty: &ir::Type) -> Option<SourceType> {
+    match ty {
+        ir::Type::Bits(1) => Some(SourceType::Bool),
+        ir::Type::Bits(width) => Some(SourceType::Bits { width: *width }),
+        ir::Type::Tuple(items) => Some(SourceType::Tuple {
+            members: items
+                .iter()
+                .map(|item| structural_type(item))
+                .collect::<Option<_>>()?,
+        }),
+        ir::Type::Array(array) => Some(SourceType::Array {
+            element: Box::new(structural_type(&array.element_type)?),
+            size: array.element_count,
+        }),
+        ir::Type::Token => None,
     }
 }

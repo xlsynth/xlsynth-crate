@@ -1717,7 +1717,7 @@ def expected : Tag → Bool → Bool → Bool → BitVec 2 × Bool
 example : Tag := _root_.XLS.machine.Tag.recOn
 example : (match Tag.recOn with | .recOn => true | .Tag | .ofNat | .encoding1 => false) = true := rfl
 example (t : Tag) (a b c : Bool) : XLS.machine.route t a b c = expected t a b c := by
-  cases t <;> exact Prod.ext rfl (XlsCodec.decode_encodeBool _)
+  cases t <;> rfl
 "#
         .into(),
     ));
@@ -1783,6 +1783,11 @@ block router(clk, {control}, incoming: u2, a: bool, b: bool, c: bool) -> bool {{
 "#
         );
         let mut bundle = checked_helper_bundle(&bx, &source, &[]).unwrap();
+        let generated = bundle_file(&bundle, "Generated.lean");
+        assert!(
+            generated.contains("| .«A» =>") && generated.contains("| .«B» =>"),
+            "{generated}"
+        );
         let (use_incoming, use_register) = if control_name == "mode" {
             ("0", "1")
         } else {
@@ -2618,6 +2623,12 @@ block indexed(clk, index: u8, a: Slot, b: Slot) -> u8 {
 }
 "#;
     let mut bundle = checked_helper_bundle(bx, source, &[]).unwrap();
+    let generated = bundle_file(&bundle, "Generated.lean");
+    let (helpers, block) = generated.split_once("def eval ").unwrap();
+    for projection in [").«write»", ").«data»"] {
+        assert!(helpers.contains(projection), "{helpers}");
+        assert!(block.contains(projection), "{block}");
+    }
     bundle.files.push((
         "LoopIndex.lean".into(),
         r#"import ReadableCorrespondence

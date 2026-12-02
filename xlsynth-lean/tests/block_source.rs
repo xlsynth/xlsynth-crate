@@ -296,11 +296,11 @@ block accumulate(clk, value: u8) -> u6 {
     compiled.emit_readable(None).unwrap();
 }
 
-// Verifies: The source-typed helper itself computes the physical array read.
+// Verifies: The source-typed helper itself reads and projects the indexed slot.
 // Catches: A wrapper around a raw helper, a duplicated array read, or an
 // indexed slot annotated with the wrong type.
 #[test]
-fn checked_array_helper_uses_physical_locals() {
+fn checked_array_helper_uses_source_typed_locals() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("slots.x"),
@@ -334,18 +334,130 @@ fn checked_array_helper_uses_physical_locals() {
     assert!(signature.contains("XLS.«slots».«Slot»"), "{signature}");
     let indexed = body
         .lines()
-        .find(|line| line.trim_start().starts_with("let ") && line.contains("_slot :"))
+        .find(|line| line.trim_start().starts_with("let ") && line.contains("«slot» :"))
         .unwrap();
+    assert!(indexed.contains("XLS.«slots».«Slot»"), "{indexed}");
+    assert!(indexed.contains("L.Vector.getD"), "{indexed}");
     assert!(
-        indexed.contains("((L.BitVec 8 × L.Unit) × L.Unit)"),
-        "{indexed}"
+        body.contains(").«write»") && body.contains(").«data»"),
+        "{body}"
     );
-    assert!(indexed.contains("arrayIndex"), "{indexed}");
     let indexed_reads = bundle
         .files
         .iter()
         .flat_map(|(_, module)| module.lines())
-        .filter(|line| line.trim_start().starts_with("let ") && line.contains("arrayIndex"))
+        .filter(|line| {
+            line.trim_start().starts_with("let ")
+                && (line.contains("arrayIndex") || line.contains("L.Vector.getD"))
+        })
         .count();
     assert_eq!(indexed_reads, 1, "expected one executable array read");
+}
+
+// Verifies: Indexing with a known record type preserves field projections.
+// Catches: Guessing a record's field names from its tuple shape alone.
+#[test]
+fn indexed_arrays_use_record_fields_when_the_element_type_is_known() {
+    let constructed = "[Slot { write: Write { data: a } }, Slot { write: Write { data: b } }]";
+    for (inputs, array, next, named) in [
+        ("a: Slot, b: Slot", "[a, b]", "last", true),
+        ("a: Alias, b: Slot", "[a, b]", "last", true),
+        (
+            "c: bool, a: Slot[2], b: Slot[2]",
+            "if c { a } else { b }",
+            "last",
+            true,
+        ),
+        (
+            "c: bool, a: Alias[2], b: Slot[2]",
+            "if c { a } else { b }",
+            "last",
+            true,
+        ),
+        // The indexed value's destination supplies the type of both
+        // constructors.
+        ("a: u8, b: u8", constructed, "slot", true),
+        // The block retains only the tuple shapes of these struct literals.
+        ("a: u8, b: u8", constructed, "last", false),
+        // One known operand does not establish the source type of the other.
+        (
+            "a: Slot, b: u8",
+            "[a, Slot { write: Write { data: b } }]",
+            "last",
+            false,
+        ),
+    ] {
+        let source = format!(
+            r#"
+struct Write {{ data: u8 }}
+struct Slot {{ write: Write }}
+type Alias = Slot;
+fn machine({inputs}, index: u8, last: Slot) -> (u8, Slot) {{
+    let slots = {array};
+    let slot = slots[index];
+    (slot.write.data, {next})
+}}
+"#
+        );
+        // Aliases and nominal record projections belong to the pure DSLX
+        // helper. BX supplies its concrete port representation and
+        // register feedback.
+        let bx_inputs = inputs.replace("Alias", "Slot");
+        let arguments = inputs
+            .split(", ")
+            .map(|param| param.split_once(':').unwrap().0)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bx = format!(
+            r#"
+struct Write {{ data: u8 }}
+struct Slot {{ write: Write }}
+extern fn machine::machine({bx_inputs}, index: u8, last: Slot) -> (u8, Slot);
+block storage(clk, {bx_inputs}, index: u8) -> u8 {{
+    reg last: Slot;
+    let result = machine::machine({arguments}, index, last);
+    last := result.1;
+    result.0
+}}
+"#
+        );
+        let mut imports = xlsynth::dslx::ImportData::new(None, &[]);
+        let module =
+            xlsynth::dslx::parse_and_typecheck(&source, "machine.x", "machine", &mut imports)
+                .unwrap();
+        let model = xlsynth_lean::block::compile_bx_with_dslx(
+            "design",
+            &bx,
+            module,
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .emit_readable(None)
+        .unwrap();
+        let readable = bundle_file(&model, "Generated.lean");
+        let projections: Vec<_> = readable
+            .lines()
+            .map(str::trim)
+            .filter(|line| {
+                line.starts_with("let «slot» :")
+                    || line.starts_with("let «slot_write» :")
+                    || line.starts_with("let «slot_write_data» :")
+            })
+            .collect();
+        let expected = if named {
+            [
+                "let «slot» : XLS.«machine».«Slot» := (let «indexed array» := «slots»; (L.Vector.getD «indexed array» (L.BitVec.toNat («index»)) (L.Vector.back «indexed array»)))",
+                "let «slot_write» : XLS.«machine».«Write» := («slot»).«write»",
+                "let «slot_write_data» : L.BitVec 8 := («slot_write»).«data»",
+            ]
+        } else {
+            [
+                "let «slot» : ((L.BitVec 8 × L.Unit) × L.Unit) := (_root_.XlsynthLean.IR.arrayIndex («slots») (L.BitVec.toNat («index»)))",
+                "let «slot_write» : (L.BitVec 8 × L.Unit) := («slot»).1",
+                "let «slot_write_data» : L.BitVec 8 := («slot_write»).1",
+            ]
+        };
+        assert_eq!(projections, expected, "{source}\n{readable}");
+    }
 }
