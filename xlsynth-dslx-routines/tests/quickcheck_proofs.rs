@@ -21,6 +21,15 @@ fn counter_update_modes_prove() {
 }
 
 #[test]
+fn ram_addr_decoder_routes_each_tile() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_addr_decoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn ram_flops_reads_and_writes_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_flops_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

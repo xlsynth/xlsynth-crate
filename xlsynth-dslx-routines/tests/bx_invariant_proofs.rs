@@ -27,6 +27,15 @@ fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn ram_addr_decoder_pipelines_qualified_transactions() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_addr_decoder_invariant",
+        &["one_stage_address_only", "three_stage_address_and_data"],
+        NonZeroUsize::new(3).unwrap(),
+    )
+}
+
+#[test]
 fn ram_flops_preserves_the_last_write_to_each_row() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "ram_flops_invariant",

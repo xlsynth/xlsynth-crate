@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+use ram_addr_decoder::{Output, addr_width, ram_addr_decode};
+
+// Each tile captures its payload only when its own valid bit advances.
+block delay_tiles<T: u32, STAGES: u32, W: u32>
+    (clk, valid: bits[T], payload: bits[W][T]) -> (bits[T], bits[W][T]) {
+    unroll_for! (tile, (valids, payloads)): (u32, (bits[T], bits[W][T])) in 0..T {
+        let delayed = br_delay_valid<STAGES, W>(valid[tile+:u1], payload[tile]);
+        (bit_slice_update(valids, tile, delayed.out_valid), update(payloads, tile, delayed.out))
+    }((valid, payload))
+}
+
+// Decode first, then delay each tile's address and optional data independently.
+// STAGES = 0 drives the live decode. Synchronous reset flushes pipeline valids.
+#[allow(combinational_block)]
+pub block br_ram_addr_decoder<D: u32 = {1}, T: u32 = {1}, W: u32 = {1}, STAGES: u32 = {0},
+                              ENABLE_DATAPATH: bool = {false}>
+    (clk, in_valid: bool, in_addr: bits[addr_width(D)], in_data_valid: bool, in_data: bits[W])
+    -> Output<T, {addr_width(D / T)}, W> {
+    let decoded = ram_addr_decode<D, T, W, ENABLE_DATAPATH>(in_valid, in_addr, in_data_valid, in_data);
+    let (out_valid, out_addr) = const if STAGES > 0 {
+        delay_tiles<T, STAGES>(decoded.out_valid, decoded.out_addr)
+    } else { (decoded.out_valid, decoded.out_addr) };
+    let (out_data_valid, out_data) = const if STAGES > 0 && ENABLE_DATAPATH {
+        delay_tiles<T, STAGES>(decoded.out_data_valid, decoded.out_data)
+    } else { (decoded.out_data_valid, decoded.out_data) };
+    Output<T, {addr_width(D / T)}, W> { out_valid, out_addr, out_data_valid, out_data }
+}
