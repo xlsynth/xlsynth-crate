@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Parse BX command-line options and drive checking, lowering, and export.
+
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use xlsynth::dslx;
 use xlsynth_bx::invariant_prover::{InvariantMode, InvariantResult, check_invariant_suite};
 use xlsynth_bx::{
-    BxTestOptions, ImportOptions, QuickCheckOptions, ResetBehavior, check_source_file_with_options,
-    empty_package, lower_module, prepare_invariant_proofs, prepare_quickcheck_proofs,
+    BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
+    compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
     run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
+use xlsynth_lean::block;
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
+use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
@@ -128,6 +133,17 @@ pub fn bx_test_command() -> Command {
 
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+        .arg(
+            Arg::new("source-positions")
+                .long("source-positions")
+                .action(ArgAction::SetTrue)
+                .help("Include standard XLS source positions in IR"),
+        )
+        .arg(
+            Arg::new("source-map-out").long("source-map-out").help(
+                "Write exact BX expression ranges as JSON and include source positions in IR",
+            ),
+        )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -177,6 +193,27 @@ pub fn bx_prove_invariant_command() -> Command {
             .help("Maximum induction depth or number of sampled cycles in BMC mode"),
     )
     .arg(time_limit_arg())
+}
+
+/// Define the Lean exporter CLI, with mutually exclusive DSLX and IR link
+/// inputs.
+pub fn bx_to_lean_command() -> Command {
+    add_bx_args(Command::new("bx-to-lean").about("Generates raw and readable Lean for a BX block"))
+        .arg(
+            Arg::new("link-dslx")
+                .long("link-dslx")
+                .value_name("MODULE.x")
+                .conflicts_with("link-ir")
+                .help("Compile a DSLX module to implement BX extern functions and retain their declared types"),
+        )
+        .arg(
+            Arg::new("output-dir")
+                .long("output-dir")
+                .value_name("NEW_DIR")
+                .value_parser(value_parser!(PathBuf))
+                .required(true)
+                .help("Create a new directory for the five Lean modules"),
+        )
 }
 
 pub fn bx2gv_command() -> Command {
@@ -281,33 +318,69 @@ fn with_bx_input<T>(
 }
 
 /// Compiles the input and its imports, then selects the requested top block.
-fn compile_input(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<Package> {
+fn compile_input(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    tracking: Option<SourceTracking>,
+) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
-        let checked = check_source_file_with_options(&input.source, input.path, &input.imports)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         let reset = ResetBehavior {
             active_low: input.active_low,
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let mut package = lower_module(&checked, input.package, reset)
-            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
+        let CompiledFile {
+            mut package,
+            warnings,
+            source_ranges,
+        } = compile_source_file(
+            &input.source,
+            input.path,
+            &input.imports,
+            input.package,
+            reset,
+            tracking,
+        )
+        .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
             &mut package,
             matches.get_one::<String>("top").map(String::as_str),
         )?;
-        for warning in checked.warnings() {
-            eprintln!("{}", warning.display_with_root(input.path));
-        }
-        if input.warnings_as_errors && !checked.warnings().is_empty() {
-            bail!("BX warnings treated as errors");
-        }
-        Ok(package)
+        report_warnings(input.path, input.warnings_as_errors, &warnings)?;
+        Ok((package, source_ranges))
     })
 }
 
+/// Report every warning with the input path before applying the caller's
+/// warning policy.
+fn report_warnings(
+    path: &Path,
+    warnings_as_errors: bool,
+    warnings: &[xlsynth_bx::BxWarning],
+) -> Result<()> {
+    for warning in warnings {
+        eprintln!("{}", warning.display_with_root(path));
+    }
+    if warnings_as_errors && !warnings.is_empty() {
+        bail!("BX warnings treated as errors");
+    }
+    Ok(())
+}
+
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let package = compile_input(matches, config)?;
+    let dest = matches.get_one::<String>("source-map-out");
+    let tracking = if dest.is_some() {
+        Some(SourceTracking::Ranges)
+    } else if matches.get_flag("source-positions") {
+        Some(SourceTracking::Positions)
+    } else {
+        None
+    };
+    let (package, sources) = compile_input(matches, config, tracking)?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    if let Some(path) = dest {
+        fs::write(path, serde_json::to_vec_pretty(&sources)?)
+            .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    }
     write_stdout(&package.to_string());
     Ok(())
 }
@@ -580,11 +653,62 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     })
 }
 
+/// Emit the selected BX block's raw model, readable model, and correspondence
+/// proof source.
+///
+/// The UTF-8 stem of the BX input path supplies its public module name.
+/// For example, a block `stepper` in `chip.bx` is callable as
+/// `XLS.chip.stepper`. Emission must succeed before the command creates the
+/// output directory.
+pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let compiled = with_bx_input(matches, config, |input| {
+        let bx_name = input
+            .path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .context("BX input requires a UTF-8 module name")?;
+        let reset = ResetBehavior {
+            active_low: input.active_low,
+            asynchronous: matches.get_flag("reset-asynchronous"),
+        };
+        let compiled = if let Some(path) = matches.get_one::<String>("link-dslx") {
+            let dslx_source = fs::read_to_string(path)
+                .with_context(|| format!("reading linked DSLX module '{path}'"))?;
+            let name = xlsynth::dslx_path_to_module_name(Path::new(path))?;
+            let mut import_data = dslx::ImportData::new(
+                input.imports.dslx_stdlib_path,
+                &input.imports.additional_search_paths,
+            );
+            let module = dslx::parse_and_typecheck(&dslx_source, path, name, &mut import_data)
+                .with_context(|| format!("checking linked DSLX module '{path}'"))?;
+            block::compile_bx_with_dslx(bx_name, &input.source, module, reset, &input.imports)
+        } else {
+            block::compile_bx(bx_name, &input.source, input.package, reset, &input.imports)
+        }
+        .with_context(|| input.path.display().to_string())?;
+        report_warnings(input.path, input.warnings_as_errors, compiled.warnings())?;
+        Ok(compiled)
+    })?;
+    let top = matches.get_one::<String>("top").map(String::as_str);
+    let bundle = compiled.emit_readable(top)?;
+    let directory = matches
+        .get_one::<PathBuf>("output-dir")
+        .expect("clap requires NEW_DIR");
+    fs::create_dir(directory)
+        .with_context(|| format!("creating new output directory '{}'", directory.display()))?;
+    for (name, text) in bundle.files {
+        let path = directory.join(name);
+        fs::write(&path, text)
+            .with_context(|| format!("writing generated Lean module '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
 /// Optimizes the selected BX block and maps its sequential design to the
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let package = compile_input(matches, config)?;
+        let (package, _) = compile_input(matches, config, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
         optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
     })

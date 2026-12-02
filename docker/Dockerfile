@@ -18,6 +18,7 @@ WORKDIR /workspace/xlsynth-crate
 # Cache tool installation separately from source changes.
 COPY docker/install_tools.sh docker/
 COPY scripts/ci_apt_retry.sh scripts/ci_install_rustup.py scripts/download_and_verify.py scripts/slang_rocky8.sha256 scripts/
+COPY scripts/protoc-29.1-linux-x86_64.zip.sha256 scripts/
 RUN bash docker/install_tools.sh
 
 FROM tools AS validation

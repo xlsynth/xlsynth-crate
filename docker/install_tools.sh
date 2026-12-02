@@ -53,8 +53,10 @@ downloads_dir="$(mktemp -d)"
 trap 'rm -rf "${downloads_dir}"' EXIT
 
 echo "==> Installing protoc 29.1"
-curl --fail --location --retry 5 -o "${downloads_dir}/protoc.zip" \
-  https://github.com/protocolbuffers/protobuf/releases/download/v29.1/protoc-29.1-linux-x86_64.zip
+protoc_archive=protoc-29.1-linux-x86_64.zip
+python3 scripts/download_and_verify.py zip "${downloads_dir}/protoc.zip" \
+  "https://github.com/protocolbuffers/protobuf/releases/download/v29.1/${protoc_archive}" \
+  --sha256 "$(cat "scripts/${protoc_archive}.sha256")"
 unzip -q "${downloads_dir}/protoc.zip" -d "${downloads_dir}/protoc"
 as_root install -m 0755 "${downloads_dir}/protoc/bin/protoc" /usr/local/bin/protoc
 protoc --version

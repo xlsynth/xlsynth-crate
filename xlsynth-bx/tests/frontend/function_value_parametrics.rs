@@ -527,7 +527,7 @@ fn parametric_matches_require_constant_inputs_in_every_arm() -> Result<(), Box<d
     let checked = check_module(&parse_module(&bx)?)?;
     let expected = IrValue::make_ubits(32, 2)?;
     assert!(checked.blocks()[0].statements.iter().any(|stmt| {
-        matches!(stmt, xlsynth_bx::check::CheckedStmt::Reg { reset: Some(value), .. } if value == &expected)
+        matches!(&stmt.kind, xlsynth_bx::check::CheckedStmtKind::Reg { reset: Some(value), .. } if value == &expected)
     }));
     Ok(())
 }

@@ -678,6 +678,13 @@ combinational block. Unexpected generation, analysis, or evaluation failures,
 missing callbacks, unsound intervals, and function/block disagreements fail
 the sample. This target invokes neither XLS nor a solver.
 
+### xlsynth-g8r/fuzz/fuzz_targets/fuzz_source_location_projection.rs
+
+Generates file tables, source catalogs, and XLS node positions and checks that
+source-location projection returns exactly the catalog ranges found by a direct
+scan. This catches missing or spurious matches, confusion between file numbers
+and paths, off-by-one coordinates, ambiguous starts, and duplicate results.
+
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_range_analysis_block_soundness.rs
 
 Generates general sequential blocks with registers, optional resets/enables,
@@ -882,6 +889,49 @@ smoke suite unless explicitly requested.
 XLSYNTH_LEAN=/path/to/lean cargo fuzz run \
   --fuzz-dir xlsynth-lean/fuzz --features external-lean --sanitizer none \
   fuzz_gate_fn_lean_eval -- -timeout=30 -max_len=2048
+```
+
+### xlsynth-lean/fuzz/fuzz_targets/fuzz_dslx_parametric_calls.rs
+
+Generates nested DSLX calls from `g` through `outer<A, B>` to `inner<Z>` and
+compares the emitted readable Lean caller with native DSLX constant evaluation.
+The focused templates concatenate nibbles or square a parametric value and
+subtract a runtime argument. They vary formal-parameter order, body bindings,
+one to three ordinary arguments, and value parameters. Every result includes
+the inner result, and every program repeats its first call after intervening
+calls. Concat cases exercise all six permutations of three
+sampled nibbles, including collisions. Arithmetic operands can span the full
+16-bit range and use unsigned, wrapping arithmetic. This surfaces incorrect forwarding,
+specialization reuse, argument order, and emitted caller wiring.
+
+Set `XLSYNTH_LEAN` to the Lean 4.34.1 executable and use an XLS DSO matching the
+checked-source APIs. Generated programs are valid by construction, so checking,
+emission, elaboration, and result mismatches all fail the sample. Each sample
+elaborates the executable model and checks two runtime input sets. Correspondence
+proofs are exercised separately by the native Lean tests.
+
+```sh
+cd xlsynth-lean/fuzz
+cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_calls -- -timeout=60 -max_len=11
+```
+
+### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
+
+Generates a sequential PIR block with synchronous reset and optional load
+enables. The target shares the function fuzzer's pure operations and value
+types, including extension operations, arrays, tuples, and bit vectors from
+0 to 129 bits wide. The target also generates blocks that call a random
+function on their inputs, register the result, and output the previous result.
+These functions can invoke other generated helpers. The fuzz bytes
+determine the block, initial registers, and eight clocks of inputs. The first
+and fifth clocks assert reset using the generated polarity. On every clock the
+target compares every Lean output and next register against the independent
+PIR cycle evaluator, including outputs computed from the state before reset.
+
+```bash
+XLSYNTH_LEAN=/path/to/lean cargo fuzz run \
+  --fuzz-dir xlsynth-lean/fuzz --features external-lean --sanitizer none \
+  fuzz_block_lean_eval -- -timeout=30 -max_len=2048
 ```
 
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_g8r_formal.rs

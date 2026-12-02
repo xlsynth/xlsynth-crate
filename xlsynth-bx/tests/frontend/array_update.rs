@@ -4,7 +4,7 @@ use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx, compile_dslx_module,
 };
 use super::expr_eval::{BlockEvaluator, ExpressionEvaluator, bx_source, dslx_source};
-use xlsynth_bx::check::CheckedStmt;
+use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{ImportOptions, check_module, parse_module};
 use xlsynth_pir::IrValue;
 
@@ -151,7 +151,7 @@ fn array_update_in_constant_contexts_requires_an_in_bounds_index() {
         q
     }"#;
     let checked = check_module(&parse_module(source).unwrap()).unwrap();
-    let CheckedStmt::Reg { reset, .. } = &checked.blocks()[0].statements[0] else {
+    let CheckedStmtKind::Reg { reset, .. } = &checked.blocks()[0].statements[0].kind else {
         panic!("expected q register");
     };
     assert_eq!(

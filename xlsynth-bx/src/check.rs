@@ -15,8 +15,8 @@ use crate::ImportOptions;
 use crate::ast::{
     BinaryOp, Block, BlockStages, BodySpans, CallbackParam, Expr, ExternBlock, ExternFn,
     ForIterable, Function, InvariantDecl, InvariantLemma, LetBinding, MatchArm, MatchPattern,
-    Module, Param, SourceNode, SourcePosition, SourceSpan, Stmt, StructArgument, StructDef,
-    StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
+    Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
+    StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
 use crate::infer_literal::{
@@ -62,8 +62,8 @@ use crate::typed::{
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap, TypedMatchArm,
-    TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap,
+    TypedMatchArm, TypedMatchPattern,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -182,7 +182,14 @@ fn unknown_declaration(kind: &str, name: &str) -> String {
 }
 
 /// Choose the physical output ports from the source result's outermost type.
-pub(crate) fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
+///
+/// A named struct contributes its fields in declaration order. A tuple
+/// contributes `out_0`, `out_1`, and so on, with no ports for the empty tuple.
+/// Every other type contributes one `out` port. Nested aggregates stay intact.
+/// Use the declarations from the module that owns the result type. An unknown
+/// struct name returns an error, and sorting the fields would change the port
+/// positions even when their types are identical.
+pub fn output_ports(result: &Type, structs: &[StructDef]) -> Result<Vec<Param>, String> {
     match result {
         Type::Named(name) => structs
             .iter()
@@ -1043,7 +1050,11 @@ fn lookup_use(
 }
 
 /// Copy a source type into the checked module, resolving qualified names as
-/// we go. Bound the walk before cloning any recursive types from AST callers.
+/// we go.
+///
+/// Bound the walk before cloning recursive types from AST callers. When
+/// capture is enabled, save imported struct annotations under their written
+/// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
     is_local: &dyn Fn(&str) -> bool,
@@ -1111,16 +1122,18 @@ fn resolve_type<'m>(
                 return Ok(alias.ty.clone());
             }
             if let Some((subject, member)) = lookup_use(name, types.resolver, is_local)? {
-                if let Type::Applied { args, .. } = ty {
-                    let values = types.struct_scope(dimensions).imported_struct_prefix(
+                let values = if let Type::Applied { args, .. } = ty {
+                    Some(types.struct_scope(dimensions).imported_struct_prefix(
                         &subject,
                         &member,
                         StructLiteralArgs::Integers(args),
-                    )?;
-                    types.resolver.resolve_applied(&subject, &member, &values)
+                    )?)
                 } else {
-                    types.resolver.resolve_named(&subject, &member)
-                }
+                    None
+                };
+                types
+                    .resolver
+                    .resolve_written_type(ty, &subject, &member, values.as_deref())
             } else if let Some((qualifier, _)) = name.split_once("::") {
                 Err(format!("unknown use binding '{qualifier}' in '{name}'"))
             } else if let Some(template) = types.structs.template(name) {
@@ -1256,7 +1269,7 @@ fn resolve_struct_application<'m>(
     if matches!(args, StructLiteralArgs::Expressions(_)) && !dependent {
         let mut checker = types.annotation_scope(dimensions, is_local, bindings);
         let bound = checker.struct_prefix(name, args)?;
-        return checker.struct_applied_type(name, &bound, remaining);
+        return checker.struct_applied_type(name, &bound, remaining, Some(ty));
     }
     if is_local(name) {
         return Err(format!("'{name}' names a local value here"));
@@ -1312,7 +1325,7 @@ fn resolve_struct_application<'m>(
     }
     let mut checker = types.annotation_scope(dimensions, is_local, bindings);
     let args = checker.struct_prefix_at(name, args, remaining, None)?;
-    checker.struct_applied_type(name, &args, remaining)
+    checker.struct_applied_type(name, &args, remaining, Some(ty))
 }
 
 /// Shared module state used to resolve types and evaluate struct arguments.
@@ -1407,7 +1420,7 @@ impl<'m> TypeResolver<'_, 'm> {
                     StructLiteralArgs::Mixed(&args),
                     |_, ty| Ok(ty.clone()),
                 )?;
-                checker.struct_applied_type(&name, &args, remaining)
+                checker.struct_applied_type(&name, &args, remaining, None)
             }
             Type::Tuple(fields) => {
                 let budget = child_type_budget(remaining)?;
@@ -2276,7 +2289,7 @@ pub(crate) fn check_sources(
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_sources_with_tests(root, imports, options, None)
+    check_sources_with_tests(root, imports, options, None, |_| {}, None)
 }
 
 /// A checking failure with its originating declaration and optional body span.
@@ -2344,37 +2357,52 @@ pub(crate) fn check_sources_for_editor(
                 .map(|(name, info)| (name.clone(), info.path.clone()))
         })
         .collect();
-    check_sources_impl(root, imports, options, None, Some(body_spans)).map_err(|error| {
-        let subject = error
-            .owner
-            .as_deref()
-            .and_then(crate::bx_import::library_item)
-            .map(|(subject, _)| subject);
-        let file = subject
-            .and_then(|name| paths.get(name))
-            .map_or(root_path, |p| p.as_path());
-        crate::EditorDiagnostic {
-            file: file.to_owned(),
-            span: error.span,
-            message: crate::bx_import::diagnostic_in_module(error.message, subject),
-            severity: crate::EditorSeverity::Error,
-        }
-    })
+    check_sources_impl(root, imports, options, None, Some(body_spans), |_| {}, None).map_err(
+        |error| {
+            let subject = error
+                .owner
+                .as_deref()
+                .and_then(crate::bx_import::library_item)
+                .map(|(subject, _)| subject);
+            let file = subject
+                .and_then(|name| paths.get(name))
+                .map_or(root_path, |p| p.as_path());
+            crate::EditorDiagnostic {
+                file: file.to_owned(),
+                span: error.span,
+                message: crate::bx_import::diagnostic_in_module(error.message, subject),
+                severity: crate::EditorSeverity::Error,
+            }
+        },
+    )
 }
 
 /// Elaborate test-only harnesses before draining the shared specialization
 /// queues.
+///
+/// The import callback receives one checked DSLX module per retained batch, in
+/// the order stored on the checked module. Supplying `captured_sources` also
+/// retains written struct annotations, even for imports used only as types.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
+    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, String> {
-    check_sources_impl(root, imports, options, tests, None).map_err(|error| {
-        match error.import_context {
-            Some(context) => format!("{context}: {}", error.message),
-            None => error.message,
-        }
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        tests,
+        None,
+        on_import,
+        captured_sources,
+    )
+    .map_err(|error| match error.import_context {
+        Some(context) => format!("{context}: {}", error.message),
+        None => error.message,
     })
 }
 
@@ -2384,6 +2412,8 @@ fn check_sources_impl(
     options: &ImportOptions<'_>,
     mut tests: Option<&mut crate::test_runner::TestSuite>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
+    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
+    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
 ) -> Result<CheckedModule, CheckFailure> {
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
@@ -2441,6 +2471,7 @@ fn check_sources_impl(
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
+    resolver.capture_written_types(captured_sources.is_some());
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -2861,8 +2892,8 @@ fn check_sources_impl(
         let children = block
             .statements
             .iter()
-            .filter_map(|stmt| match stmt {
-                CheckedStmt::Inst { block, .. } => Some(block.as_str()),
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst { block, .. } => Some(block.as_str()),
                 _ => None,
             })
             .collect();
@@ -2950,7 +2981,7 @@ fn check_sources_impl(
             .collect();
         checked.resolve_pure_test_dependencies(harnesses);
     }
-    checked.imports = if linked.is_some()
+    let used = if linked.is_some()
         || declarations.constexpr_instantiated_callee.get()
         || resolver.call_count() != 0
     {
@@ -2958,10 +2989,14 @@ fn check_sources_impl(
         if linked.is_some() {
             checked.restore_extern_names();
         }
-        resolver.finish_with_calls(Some(&calls))?
+        Some(calls)
     } else {
-        resolver.finish()?
+        None
     };
+    if let Some(sources) = captured_sources {
+        *sources = resolver.take_sources();
+    }
+    checked.imports = resolver.finish_with_calls(used.as_ref(), on_import)?;
     Ok(checked)
 }
 
@@ -3012,8 +3047,8 @@ fn check_block_names_and_infer_resets(
         }
         if block.reset.is_none() {
             for stmt in &block.statements {
-                match stmt {
-                    CheckedStmt::Reg {
+                match &stmt.kind {
+                    CheckedStmtKind::Reg {
                         name,
                         reset: Some(_),
                         ..
@@ -3025,7 +3060,7 @@ fn check_block_names_and_infer_resets(
                             )));
                         }
                     }
-                    CheckedStmt::Inst {
+                    CheckedStmtKind::Inst {
                         name,
                         block: target,
                     } => {
@@ -3064,8 +3099,8 @@ fn collect_assertion_labels<'a>(
     labels: &mut BTreeMap<&'a str, SourcePosition>,
 ) -> Result<(), String> {
     for stmt in statements {
-        match stmt {
-            CheckedStmt::Assert {
+        match &stmt.kind {
+            CheckedStmtKind::Assert {
                 label: Some(label),
                 position,
                 ..
@@ -3074,7 +3109,7 @@ fn collect_assertion_labels<'a>(
                 let duplicate = labels.insert(label, *position).is_some();
                 crate::parser::validate_block_assertion_label(label, duplicate)?;
             }
-            CheckedStmt::If { body, .. } => collect_assertion_labels(body, labels)?,
+            CheckedStmtKind::If { body, .. } => collect_assertion_labels(body, labels)?,
             _ => { /* Other statements introduce no assertion label. */ }
         }
     }
@@ -3099,9 +3134,9 @@ fn fixed_hardware_names(
                 .map(|p| p.name.as_str()),
         )
         .map(|name| (name, "port"))
-        .chain(block.statements.iter().filter_map(|s| match s {
-            CheckedStmt::Reg { name, .. } => Some((name.as_str(), "register")),
-            CheckedStmt::Inst { name, .. } => Some((name.as_str(), "block instance")),
+        .chain(block.statements.iter().filter_map(|s| match &s.kind {
+            CheckedStmtKind::Reg { name, .. } => Some((name.as_str(), "register")),
+            CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
 }
@@ -3272,6 +3307,9 @@ struct BodyChecker<'a, 'm> {
     writes: BTreeSet<String>,
     /// Deferred bindings in lexical scope and whether each has a driver.
     wires: BTreeMap<String, bool>,
+    /// Source expression attributed to every statement emitted by elaboration.
+    origin: Option<SourceSpan>,
+    function_origins: Option<&'m BodySpans>,
     /// Location of the enclosing block statement during elaboration.
     statement_span: Option<SourceSpan>,
     /// The next lexical scope is the outer function body whose statement spans
@@ -3501,7 +3539,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         loop {
             let definition = pending.last().copied();
             let (expr, name) = if let Some(index) = definition {
-                let CheckedStmt::Let { name, value } = &ctx.statements[index] else {
+                let CheckedStmtKind::Let { name, value } = &ctx.statements[index].kind else {
                     unreachable!("deferred constant refers to a checked let")
                 };
                 if ctx
@@ -3705,8 +3743,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             regs: BTreeMap::new(),
             writes: BTreeSet::new(),
             wires: BTreeMap::new(),
+            origin: None,
             statement_span: None,
             function_body_spans: None,
+            function_origins: None,
             specialization_error: None,
             statements: Vec::new(),
             loop_values: BTreeMap::new(),
@@ -3808,19 +3848,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.statement_span = spans.map(|s| s.output);
         // With no outer statements, a scope here belongs to the output
         // expression and its statements share the enclosing output span.
+        self.function_origins = function
+            .source
+            .as_ref()
+            .map(|(_, s)| s)
+            .filter(|s| !s.statements.is_empty());
         self.function_body_spans = spans.filter(|s| !s.statements.is_empty());
+        self.origin = function.source.as_ref().map(|(_, s)| s.output);
         let output = self
             .scoped_result(&body, Some(&interface.result), false)
             .map_err(|e| format!("result: {e}"))?;
         let bindings = self
             .statements
             .drain(..)
-            .map(|stmt| match stmt {
-                CheckedStmt::Let { name, value } => CheckedBinding { name, value },
+            .map(|stmt| match stmt.kind {
+                CheckedStmtKind::Let { name, value } => CheckedBinding {
+                    origin: stmt.origin,
+                    name,
+                    value,
+                },
                 _ => unreachable!("pure expressions can only elaborate let bindings"),
             })
             .collect();
         Ok(CheckedFunction {
+            source: function.source.as_ref().map(|(f, _)| f.clone()),
+            output_origin: function.source.as_ref().map(|(_, s)| s.output),
             name: self
                 .function_spec
                 .map_or(&function.name, |s| &s.name)
@@ -3906,8 +3958,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let body = c
             .infer_block_bindings(block, result)
             .map_err(|e| c.body_failure(&block.name, e))?;
-        c.body(block, &body.statements, false)
-            .map_err(|e| c.body_failure(&block.name, e))?;
+        let origins = block
+            .source
+            .as_ref()
+            .and_then(|source| source.origins.as_ref());
+        c.body(
+            block,
+            &body.statements,
+            false,
+            origins.map_or(&[], |o| o.statements.as_slice()),
+        )
+        .map_err(|e| c.body_failure(&block.name, e))?;
         let undriven = |name: &str, message: String| {
             let span = decls.body_spans.and_then(|all| all.get(&block.name)).and_then(|spans| {
                 block.statements.iter().zip(&spans.statements).find_map(|(stmt, span)| {
@@ -3932,6 +3993,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .and_then(|all| all.get(&block.name))
             .map(|s| s.output)
             .or_else(|| block.source.as_ref().map(|source| source.output));
+        c.origin = origins.map(|o| o.output);
         let main = c
             .scoped_result(&body.output, Some(result), true)
             .map_err(|e| c.body_failure(&block.name, format!("result: {e}")))?;
@@ -3952,6 +4014,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         };
         let has_block_only_behavior = c.has_block_only_behavior.get();
         let block = CheckedBlock {
+            param_origins: origins.map_or_else(Vec::new, |o| o.params.clone()),
+            output_origin: origins.map(|o| o.output),
             name: specialization.map_or(&block.name, |s| &s.name).clone(),
             source_name: block.name.clone(),
             source: block.source.as_ref().map(|source| source.file.clone()),
@@ -4112,7 +4176,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ));
         }
         let instance = self.call_instance_name(binding);
-        self.statements.push(CheckedStmt::Inst {
+        self.push_statement(CheckedStmtKind::Inst {
             name: instance.clone(),
             block: symbol.to_owned(),
         });
@@ -4130,7 +4194,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     })?
                 }
             };
-            self.statements.push(CheckedStmt::Connect {
+            self.push_statement(CheckedStmtKind::Connect {
                 instance: instance.clone(),
                 port: param.name.clone(),
                 value,
@@ -4216,6 +4280,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .map_or(Ok(()), |bindings| bindings.reject_value(name))
     }
 
+    /// A child call may emit an instance, connections and a binding. Each
+    /// carries the current initializer's source span when it is emitted.
+    fn push_statement(&mut self, kind: CheckedStmtKind) {
+        self.statements.push(CheckedStmt {
+            origin: self.origin,
+            kind,
+        });
+    }
+
     /// Check statements in lexical order, preserving a single expression per
     /// guard.
     fn body(
@@ -4223,10 +4296,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         block: &Block,
         statements: &[Stmt],
         conditional: bool,
+        origins: &[StatementOrigin],
     ) -> Result<(), String> {
         let mut locals = Vec::new();
         let mut lexical_bindings = Vec::new();
+        let enclosing_origin = self.origin;
         for (index, stmt) in statements.iter().enumerate() {
+            let origin = origins.get(index);
+            let span = origin.map(|o| o.location);
+            self.origin = span;
             if !conditional {
                 self.statement_span = self
                     .decls
@@ -4255,7 +4333,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         )
                     })?;
                     self.has_block_only_behavior.set(true);
-                    CheckedStmt::Assert {
+                    CheckedStmtKind::Assert {
                         predicate,
                         position: *position,
                         label: label.clone(),
@@ -4310,7 +4388,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .outputs
                         .contains(name)
                         .then(|| self.suffixed_hardware_name(name, "__"));
-                    CheckedStmt::Reg {
+                    CheckedStmtKind::Reg {
                         name: name.clone(),
                         ir_name,
                         ty: ty.clone(),
@@ -4328,7 +4406,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     declare(&mut self.names, name)?;
                     self.values.insert(name.clone(), ty.clone());
                     self.wires.insert(name.clone(), false);
-                    CheckedStmt::Wire {
+                    CheckedStmtKind::Wire {
                         name: name.clone(),
                         ty,
                     }
@@ -4348,7 +4426,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     let value = self
                         .expr(value, Some(&ty))
                         .map_err(|e| format!("driver of wire '{name}': {e}"))?;
-                    CheckedStmt::DriveWire {
+                    CheckedStmtKind::DriveWire {
                         name: name.clone(),
                         value,
                         span: self.statement_span,
@@ -4419,7 +4497,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if !self.writes.insert(name.clone()) {
                         return Err(format!("multiple updates to register '{name}'"));
                     }
-                    CheckedStmt::Write {
+                    CheckedStmtKind::Write {
                         name: name.clone(),
                         value,
                     }
@@ -4429,15 +4507,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         .expr(condition, Some(&Type::Bool))
                         .map_err(|e| format!("write guard: {e}"))?;
                     let start = self.statements.len();
-                    self.body(block, body, true)?;
-                    CheckedStmt::If {
+                    self.body(block, body, true, origin.map_or(&[], |o| o.body.as_slice()))?;
+                    CheckedStmtKind::If {
                         condition,
                         body: self.statements.split_off(start),
                     }
                 }
             };
-            self.statements.push(checked);
+            self.push_statement(checked);
         }
+        self.origin = enclosing_origin;
         self.leave_scope(lexical_bindings);
         for name in locals {
             self.names.remove(name);
@@ -4466,7 +4545,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
-    ) -> Result<CheckedStmt, String> {
+    ) -> Result<CheckedStmtKind, String> {
         let scope::BindingInitializer { value, widths } = self
             .block_initializer(Some(name), annotation, initializer, structural)
             .map_err(|e| format!("let '{name}': {e}"))?;
@@ -4484,7 +4563,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             widths.bind_in_scope(self.width_scope());
             self.inferred_bindings.insert(name.to_owned(), widths);
         }
-        Ok(CheckedStmt::Let {
+        Ok(CheckedStmtKind::Let {
             name: name.to_owned(),
             value,
         })
@@ -5144,7 +5223,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Discard lets emitted while checking a compile-time or deferred value.
     fn discard_temporary_statements(&mut self, first: usize) {
         for stmt in self.statements.drain(first..) {
-            if let CheckedStmt::Let { name, .. } = stmt {
+            if let CheckedStmtKind::Let { name, .. } = stmt.kind {
                 self.constants.remove(&name);
                 self.constexpr_names.remove(&name);
             }
@@ -6895,9 +6974,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
 mod tests {
     use super::{
         Bindings, BlockParametricArguments, BlockSpecializations, BlockTemplate, BodyChecker,
-        BodyKind, BoundParametricValue, CheckedModule, CheckedStmt, ConstantBinding, Declarations,
-        ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE, StructTable,
-        TypeResolver, check_module,
+        BodyKind, BoundParametricValue, CheckedModule, CheckedStmtKind, ConstantBinding,
+        Declarations, ImportOptions, ImportResolver, MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE,
+        StructTable, TypeResolver, check_module,
     };
     use crate::ast::{BindingPattern, Expr, ScopeStatement, Type};
     use crate::parser::parse_module;
@@ -7059,11 +7138,9 @@ block top(clk, x: bool) -> bool {
         let checked = check_bx(source)?;
         let top = checked.blocks().iter().find(|b| b.name == "top").unwrap();
         assert_eq!(top.reset.as_deref(), Some("rst_1"));
-        assert!(
-            top.statements
-                .iter()
-                .any(|stmt| matches!(stmt, CheckedStmt::Inst { name, .. } if name == "out_inst_1"))
-        );
+        assert!(top.statements.iter().any(
+            |stmt| matches!(&stmt.kind, CheckedStmtKind::Inst { name, .. } if name == "out_inst_1")
+        ));
         Ok(())
     }
 
@@ -8011,7 +8088,7 @@ block seeded(clk) -> Payload {
     q
 }"#;
         let module = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &module.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &module.blocks()[0].statements[1].kind else {
             panic!("expected a register after seed");
         };
         assert_eq!(
@@ -8046,7 +8123,7 @@ block wrap(clk) -> u8 {
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
         assert_eq!(checked.extern_blocks()[0].name, "leaf");
-        let CheckedStmt::Inst { name, block } = &checked.blocks()[0].statements[0] else {
+        let CheckedStmtKind::Inst { name, block } = &checked.blocks()[0].statements[0].kind else {
             panic!("the call must declare an instance");
         };
         assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));
@@ -8260,7 +8337,7 @@ block constants(clk) -> (s8, u8) {
     q
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
-        let CheckedStmt::Reg { reset, .. } = &checked.blocks()[0].statements[1] else {
+        let CheckedStmtKind::Reg { reset, .. } = &checked.blocks()[0].statements[1].kind else {
             panic!("expected a register after samples");
         };
         assert_eq!(

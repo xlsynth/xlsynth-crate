@@ -407,7 +407,7 @@ block b(clk) -> uN[65] {{
         let checked = check_module(&parse_module(&source)?)?;
         let expected = IrValue::make_ubits(65, 1).map_err(|e| e.to_string())?;
         assert!(checked.blocks()[0].statements.iter().any(|stmt|
-            matches!(stmt, crate::check::CheckedStmt::Reg { reset: Some(value), .. } if value == &expected)
+            matches!(&stmt.kind, crate::check::CheckedStmtKind::Reg { reset: Some(value), .. } if value == &expected)
         ));
         Ok(())
     }

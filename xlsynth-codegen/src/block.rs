@@ -9,13 +9,14 @@ use xlsynth_pir::ir::{
 };
 use xlsynth_pir::ir_utils::{get_topological, operands};
 use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 use xlsynth_vast::{
     Expr, IndexableExpr, LiteralFormat, LogicRef, VastDataType, VastFile, VastFileType, VastModule,
 };
 
 use crate::stages::{ChildTimings, Stage, reconstruct_stages};
-use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout};
+use crate::{BlockCodegenError, BlockCodegenOptions, BlockCodegenOutput, Layout, SignalSource};
 
 /// Holds a packed SystemVerilog value and its expression-inlining information.
 #[derive(Clone, Copy, Debug)]
@@ -107,6 +108,12 @@ impl Value {
     }
 }
 
+/// Extra emitter bookkeeping used only when a source map was requested.
+pub(crate) struct SourceEmission {
+    pub(crate) emitted: Vec<bool>,
+    pub(crate) auxiliary: Vec<(NodeRef, LogicRef)>,
+}
+
 /// Builds one module while preserving the source block's interfaces and state.
 pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) package: &'a Package,
@@ -116,6 +123,7 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) file: &'file mut VastFile,
     pub(crate) module: VastModule,
     pub(crate) values: Vec<Option<Value>>,
+    pub(crate) sources: Option<SourceEmission>,
     pub(crate) ports: BTreeMap<String, LogicRef>,
     pub(crate) inout_nets: BTreeMap<&'a str, Value>,
     pub(crate) register_refs: BTreeMap<String, LogicRef>,
@@ -135,7 +143,9 @@ pub(crate) fn emit_package(
     package: &Package,
     options: &BlockCodegenOptions,
     mut top_register_names: Option<&mut BTreeMap<String, String>>,
+    source_map: Option<&mut crate::SourceMap>,
 ) -> Result<BlockCodegenOutput, BlockCodegenError> {
+    let mut source_map = source_map.map(|map| (SourceIndex::new(&map.sources), &mut map.signals));
     let top = select_top(package, options.top.as_deref())?;
     let ordered = blocks_in_dependency_order(package, top)?;
     let blocks: BTreeMap<_, _> = ordered.iter().map(|&b| (b.name.as_str(), b)).collect();
@@ -203,7 +213,18 @@ pub(crate) fn emit_package(
         validate_external_identifier(module_name, "module")?;
         let module = file.add_module(module_name);
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
+        if source_map.is_some() {
+            emitter.sources = Some(SourceEmission {
+                emitted: vec![false; block.nodes.len()],
+                auxiliary: Vec::new(),
+            });
+        }
         emitter.emit(stages.as_deref())?;
+        if let Some((index, signals)) = &mut source_map
+            && let Some(sources) = &emitter.sources
+        {
+            emitter.record_sources(module_name, index, signals, sources);
+        }
         if block.name == top
             && let Some(names) = top_register_names.take()
         {
@@ -502,6 +523,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             file,
             module,
             values: vec![None; block.nodes.len()],
+            sources: None,
             ports: BTreeMap::new(),
             inout_nets: BTreeMap::new(),
             register_refs: BTreeMap::new(),
@@ -530,6 +552,59 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         self.emit_outputs()?;
         self.emit_instantiations()?;
         Ok(())
+    }
+
+    /// Record a declaration or side effect when it is actually emitted. Inline
+    /// operands count only once some emitted RTL consumes them.
+    pub(crate) fn mark_emitted(&mut self, node: NodeRef) {
+        let Some(sources) = &mut self.sources else {
+            return;
+        };
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if std::mem::replace(&mut sources.emitted[node.index], true) {
+                continue;
+            }
+            pending.extend(operands(&self.block.get_node(node).payload));
+        }
+    }
+
+    /// Record the SV names chosen for this module and their BX sources.
+    fn record_sources(
+        &self,
+        module: &str,
+        index: &SourceIndex<'_>,
+        signals: &mut Vec<SignalSource>,
+        sources: &SourceEmission,
+    ) {
+        let record = |node: &xlsynth_pir::ir::Node, expression| SignalSource {
+            module: module.to_owned(),
+            node_id: node.text_id,
+            expression,
+            positions: node.pos.clone().unwrap_or_default(),
+            source_ids: index.resolve(&self.package.file_table, node),
+        };
+        for (i, node) in self.block.nodes.iter().enumerate() {
+            let expression = match &node.payload {
+                NodePayload::Nil => continue,
+                NodePayload::OutputPort { name, .. } => {
+                    self.ports.get(name).map(|r| self.file.logic_ref_name(*r))
+                }
+                NodePayload::RegisterWrite { register, .. } => self
+                    .register_refs
+                    .get(register)
+                    .map(|r| self.file.logic_ref_name(*r)),
+                _ if sources.emitted[i] => self.values[i]
+                    .as_ref()
+                    .map(|v| self.file.emit_expression(&v.expr)),
+                _ => None,
+            };
+            signals.push(record(node, expression));
+        }
+        for &(node_ref, signal) in &sources.auxiliary {
+            let node = self.block.get_node(node_ref);
+            signals.push(record(node, Some(self.file.logic_ref_name(signal))));
+        }
     }
 
     /// Rejects conflicting fixed identifiers and protects them from generated
@@ -655,6 +730,12 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
             };
             self.ports.insert(name.to_owned(), signal);
+            match port {
+                BlockPort::Input(node) | BlockPort::Output(node) | BlockPort::Inout(node) => {
+                    self.mark_emitted(*node)
+                }
+                BlockPort::Clock(_) => { /* The clock has no IR value node. */ }
+            }
         }
 
         self.emit_inout_nets()?;
@@ -673,6 +754,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 }
                 NodePayload::ExtInoutRead { net } => {
                     self.values[index] = Some(self.inout_nets[net.as_str()]);
+                    self.mark_emitted(NodeRef { index });
                 }
                 _ => {
                     // Other values are computed in topological order.
@@ -756,6 +838,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     if let Some(signal) = self.register_refs.get(register).copied() {
                         self.values[node_ref.index] =
                             Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                        self.mark_emitted(node_ref);
                     }
                 }
                 NodePayload::RegisterWrite { .. } => writes.push(node_ref),
@@ -798,6 +881,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 if let Some(signal) = self.register_refs.get(register).copied() {
                     self.values[node_ref.index] =
                         Some(Value::signal(signal).with_type(self.block.get_node_ty(node_ref)));
+                    self.mark_emitted(node_ref);
                 }
             }
         }
@@ -868,6 +952,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             let Some(&signal) = self.register_refs.get(register) else {
                 continue;
             };
+            self.mark_emitted(node_ref);
             let definition = self
                 .block
                 .registers
@@ -1411,7 +1496,9 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         let name = self.node_name(node_ref);
         let unique = self.unique_name(&name);
         let ty = self.value_type(self.block.get_node_ty(node_ref))?;
-        Ok(self.file.add_logic(self.module, &unique, &ty)?)
+        let signal = self.file.add_logic(self.module, &unique, &ty)?;
+        self.mark_emitted(node_ref);
+        Ok(signal)
     }
 
     /// Builds the requested node name in the current source-layout scope.

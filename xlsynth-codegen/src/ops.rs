@@ -45,6 +45,7 @@ impl BlockEmitter<'_, '_> {
                 output_enable,
             } => {
                 self.emit_pin_drive(self.inout_nets[net.as_str()].expr, *drive, *output_enable)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::ExtInstantiationInout {
@@ -54,6 +55,7 @@ impl BlockEmitter<'_, '_> {
             } => {
                 let value = self.instance_inout(net);
                 self.connect_instance_port(instantiation, port_name, value);
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::InstantiationInput {
@@ -63,6 +65,7 @@ impl BlockEmitter<'_, '_> {
             } => {
                 if let Some(value) = self.values[arg.index] {
                     self.connect_instance_port(instantiation, port_name, value);
+                    self.mark_emitted(node_ref);
                 }
                 None
             }
@@ -80,6 +83,7 @@ impl BlockEmitter<'_, '_> {
                 let value = Value::signal(signal).with_type(&node.ty);
                 self.connect_instance_port(instantiation, port_name, value);
                 self.values[node_ref.index] = Some(value);
+                self.mark_emitted(node_ref);
                 return Ok(());
             }
             NodePayload::Assert {
@@ -90,11 +94,13 @@ impl BlockEmitter<'_, '_> {
             } => {
                 if self.options.emit_asserts {
                     self.emit_assertion(*activate, message, label)?;
+                    self.mark_emitted(node_ref);
                 }
                 None
             }
             NodePayload::Cover { predicate, label } => {
                 self.emit_cover(*predicate, label)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::Trace {
@@ -104,6 +110,7 @@ impl BlockEmitter<'_, '_> {
                 ..
             } => {
                 self.emit_trace(*activated, format, operands)?;
+                self.mark_emitted(node_ref);
                 None
             }
             NodePayload::Nil
@@ -748,6 +755,9 @@ impl BlockEmitter<'_, '_> {
                 let name = self.unique_name(&format!("{name}__dim{dimension}"));
                 let data_type = self.value_type(ty)?;
                 let signal = self.file.add_logic(self.module, &name, &data_type)?;
+                if let Some(sources) = &mut self.sources {
+                    sources.auxiliary.push((node_ref, signal));
+                }
                 let assignment = self
                     .file
                     .make_continuous_assignment(&signal.to_expr(), &value.expr);

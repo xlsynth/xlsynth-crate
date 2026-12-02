@@ -626,6 +626,7 @@ impl<'m> BodyChecker<'_, 'm> {
         name: &str,
         args: &[BoundStructArgument],
         remaining: usize,
+        written: Option<&Type>,
     ) -> Result<Type, String> {
         self.check_constructor_name(name)?;
         self.reject_type_parameter_value(name)?;
@@ -651,7 +652,13 @@ impl<'m> BodyChecker<'_, 'm> {
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let ty = self.resolver.resolve_applied(&subject, &member, &values)?;
+            let ty = match written {
+                Some(ty) => {
+                    self.resolver
+                        .resolve_written_type(ty, &subject, &member, Some(&values))?
+                }
+                None => self.resolver.resolve_applied(&subject, &member, &values)?,
+            };
             self.structs.update_imports(self.resolver)?;
             Ok(ty)
         }
@@ -676,7 +683,7 @@ impl<'m> BodyChecker<'_, 'm> {
         match source {
             StructApplication::Named(name) => self.source_type(&Type::Named(name.to_owned())),
             StructApplication::Applied(name, args) => {
-                self.struct_applied_type(name, args, MAX_ELABORATION_DEPTH)
+                self.struct_applied_type(name, args, MAX_ELABORATION_DEPTH, None)
             }
         }
     }

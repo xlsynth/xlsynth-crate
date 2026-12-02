@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::unroll::Shadowed;
-use super::{BodyChecker, CheckedStmt, K, TemporaryConstantBindings, Type, TypedExpr};
+use super::{BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr};
 use crate::ast::{
     BinaryOp, BindingPattern, ConstAssert, ConstDef, Expr, ForIterable, LetBinding, MatchArm,
     MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument, UnrollMap, WidthSliceType,
@@ -283,7 +283,7 @@ impl BodyChecker<'_, '_> {
     pub(super) fn observe_pure_test_discard(&mut self, value: TypedExpr) {
         if !matches!(value.kind, K::Literal(_) | K::Name(_)) {
             self.decls.has_test_discards.set(true);
-            self.statements.push(CheckedStmt::Let {
+            self.push_statement(CheckedStmtKind::Let {
                 name: format!("{TEST_DISCARD_PREFIX}{}", self.statements.len()),
                 value,
             });
@@ -557,9 +557,13 @@ impl BodyChecker<'_, '_> {
         }
         let mut saved = Vec::new();
         let mut operands = Vec::new();
+        let sources = self.function_origins.take();
         let body_spans = self.function_body_spans.take();
         let mut indexed = statements.iter().enumerate();
         let result = indexed.try_for_each(|(index, statement)| {
+            if let Some(spans) = sources {
+                self.origin = spans.statements.get(index).copied();
+            }
             if let Some(spans) = body_spans {
                 self.statement_span = spans.statements.get(index).copied();
             }
@@ -629,6 +633,9 @@ impl BodyChecker<'_, '_> {
         if let Err(error) = result {
             self.leave_scope(saved);
             return Err(error);
+        }
+        if let Some(spans) = sources {
+            self.origin = Some(spans.output);
         }
         if let Some(spans) = body_spans {
             self.statement_span = Some(spans.output);
@@ -1493,7 +1500,7 @@ impl BodyChecker<'_, '_> {
             self.constants.remove(&name);
         }
         let ty = value.ty.clone();
-        self.statements.push(CheckedStmt::Let {
+        self.push_statement(CheckedStmtKind::Let {
             name: name.clone(),
             value,
         });
@@ -1515,7 +1522,7 @@ impl BodyChecker<'_, '_> {
         let name = format!("{CONSTEXPR_PREFIX}{index}");
         self.constants
             .insert(name.clone(), ConstantBinding::Deferred(index));
-        self.statements.push(CheckedStmt::Let {
+        self.push_statement(CheckedStmtKind::Let {
             name: name.clone(),
             value: sequence(vec![value], unit()),
         });
