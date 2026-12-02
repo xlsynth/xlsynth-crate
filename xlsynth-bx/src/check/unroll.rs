@@ -117,32 +117,29 @@ impl BodyChecker<'_, '_> {
             .then(|| WidthLookup::scoped_locals(&self.inferred_bindings, &self.loop_values))
     }
 
-    /// Charge expanded folds and range operands to their source body.
-    /// Specializations of a generic block share the module's expansion budget.
-    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
-        let (total, kind) = match (
-            &mut self.specializations,
-            self.specialization,
-            &mut self.function_registry,
-            self.function_spec,
-            self.source_kind,
-        ) {
-            (Some(registry), Some(_), _, _, _) => {
-                (&mut registry.expansion_work, "generic block specialization")
-            }
-            (_, _, Some(registry), spec, _) if spec.is_some() || registry.checking_definition() => {
-                (&mut registry.expansion_work, "function specialization")
-            }
-            (_, _, _, _, BodyKind::Block) => (&mut self.expansion_work, "block"),
-            (_, _, _, _, BodyKind::Function) => (&mut self.expansion_work, "function"),
-        };
-        *total = total.saturating_add(work);
-        if *total > MAX_TYPE_SIZE {
-            return Err(format!(
-                "{expression} exceeds the {kind} expansion limit of {MAX_TYPE_SIZE}"
-            ));
+    /// A specialized body shares its budget with its registry. Other bodies
+    /// own their expansion budget, including work inside their map lambdas.
+    pub(super) fn expansion_budget(&mut self) -> &mut ExpansionBudget {
+        if let Some(registry) = &mut self.specializations
+            && self.specialization.is_some()
+        {
+            return &mut registry.expansion_budget;
         }
-        Ok(())
+        if let Some(registry) = &mut self.function_registry
+            && (self.function_spec.is_some() || registry.checking_definition())
+        {
+            return &mut registry.expansion_budget;
+        }
+        &mut self.expansion_budget
+    }
+
+    /// Charge expanded folds and range operands to their source body.
+    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
+        self.expansion_budget().charge(
+            ExpansionCost::Elaboration,
+            work,
+            format_args!("{expression} exceeds"),
+        )
     }
 
     /// Child-producing loops occupy an unconditional binding or block result.
@@ -558,7 +555,7 @@ impl BodyChecker<'_, '_> {
     ) -> Result<TypedExpr, String> {
         let ty = Type::array(range.ty, range.count);
         let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
-        self.charge_expansion(budget, range.count.saturating_add(shape.size.div_ceil(64)))?;
+        self.charge_expansion(budget, shape.scalar_array_expansion_work(range.count))?;
         let mut index = range.first;
         let width = index.get_bit_count();
         let one = IrBits::from_lsb_fn(width, |i| i == 0);
@@ -880,13 +877,11 @@ impl BodyChecker<'_, '_> {
             values.push(value);
         }
         let ty = Type::array(values[0].ty.clone(), input.count);
-        Ok(scope::sequence(
-            input.operands,
-            TypedExpr {
-                ty,
-                kind: K::Array(values),
-            },
-        ))
+        let value = self.generated_expr(TypedExpr {
+            ty,
+            kind: K::Array(values),
+        })?;
+        Ok(scope::sequence(input.operands, value))
     }
 
     /// Inspect the actual first result of a pure map. Later iterations use its
@@ -1184,13 +1179,14 @@ impl BodyChecker<'_, '_> {
         }))
     }
 
-    /// Resolve template names in source order without evaluating any bindings.
+    /// Check template names and independent dimensions in declaration order.
     pub(super) fn check_struct_template_names(&mut self, def: &StructDef) -> Result<(), String> {
         self.function_position = self.decls.positions.get(def.name.as_str()).copied();
         self.zero_binding = self.decls.zero_binding(&def.name);
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut locals = LexicalScope::root(&self.names, &visited);
+        let names = self.names.clone();
+        let mut locals = LexicalScope::root(&names, &visited);
         for formal in def.parametric_bindings() {
             match formal {
                 StructParametricRef::Type(name) => {
@@ -1202,7 +1198,7 @@ impl BodyChecker<'_, '_> {
                     // The formal hides an outer type even in its own
                     // annotation.
                     locals.bind(&binding.name, LexicalKind::Constant);
-                    self.check_type_names(&binding.ty, &locals)?;
+                    self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
                     self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
@@ -1211,7 +1207,7 @@ impl BodyChecker<'_, '_> {
             }
         }
         for field in &def.fields {
-            self.check_annotation_names(&field.ty, &locals, NominalUse::StructField)?;
+            self.check_template_annotation(&field.ty, &locals, NominalUse::StructField)?;
         }
         Ok(())
     }
@@ -1237,25 +1233,17 @@ impl BodyChecker<'_, '_> {
                         .expect("block type formals")
                         .declare_type_parameter(name);
                     if let Some(default) = &decl.default {
-                        self.check_type_names(default, &locals)
-                            .and_then(|()| {
-                                // Validate a fixed default even in an unused
-                                // template. A dependent default needs a
-                                // concrete specialization.
-                                if SourceNode::Annotation(default)
-                                    .free_lookup_names()
-                                    .all(|n| {
-                                        !locals.contains(n)
-                                            && !self
-                                                .type_bindings()
-                                                .is_some_and(|types| types.declares(n))
-                                    })
-                                {
-                                    fixed.insert(name, self.source_type_with_shape(default)?);
-                                }
+                        if self
+                            .template_depends_on_binding(SourceNode::Annotation(default), &locals)
+                        {
+                            self.check_template_annotation(default, &locals, NominalUse::Annotation)
+                        } else {
+                            self.check_type_names(default, &locals).and_then(|()| {
+                                fixed.insert(name, self.source_type_with_shape(default)?);
                                 Ok(())
                             })
-                            .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
+                        }
+                        .map_err(|e| format!("default for type parameter '{name}': {e}"))?;
                     }
                 }
                 CallParametricRef::Value(binding) => {
@@ -1271,8 +1259,8 @@ impl BodyChecker<'_, '_> {
         Ok(fixed)
     }
 
-    /// Resolve names at a template's declaration while leaving concrete types
-    /// and evaluation to the call that supplies its parametric values.
+    /// Check names and fixed dimensions in the signature, then resolve the
+    /// body's lexical names until a call supplies its parametric values.
     pub(super) fn check_value_template_names(&mut self, f: &Function) -> Result<(), String> {
         let position = self.decls.positions.get(f.name.as_str()).copied();
         // The signature precedes the binding of the function name.
@@ -1283,7 +1271,8 @@ impl BodyChecker<'_, '_> {
         }
         self.template_name_depth = Some(Cell::new(0));
         let visited = Cell::new(0);
-        let mut locals = LexicalScope::root(&self.names, &visited);
+        let names = self.names.clone();
+        let mut locals = LexicalScope::root(&names, &visited);
         let mut prefix = Bindings::new(&[]);
         for formal in f.all_parametric_bindings() {
             match formal {
@@ -1294,7 +1283,11 @@ impl BodyChecker<'_, '_> {
                         // type default sees only its lexical declaration
                         // prefix.
                         let all = self.function_type_bindings.replace(prefix);
-                        let checked = self.check_type_names(default, &locals);
+                        let checked = self.check_template_annotation(
+                            default,
+                            &locals,
+                            NominalUse::Annotation,
+                        );
                         prefix = std::mem::replace(&mut self.function_type_bindings, all)
                             .expect("function type default scope");
                         checked.map_err(|e| format!("default for type parameter '{name}': {e}"))?;
@@ -1304,7 +1297,7 @@ impl BodyChecker<'_, '_> {
                     // DSLX introduces the formal before its annotation and
                     // default.
                     locals.bind(&binding.name, LexicalKind::Constant);
-                    self.check_type_names(&binding.ty, &locals)?;
+                    self.check_template_annotation(&binding.ty, &locals, NominalUse::Annotation)?;
                     self.constant_pattern_names.insert(binding.name.clone());
                     if let Some(default) = &binding.default {
                         self.check_expr_names(default, &locals)?;
@@ -1312,7 +1305,7 @@ impl BodyChecker<'_, '_> {
                 }
                 CallParametricRef::Callback(callback) => {
                     for ty in callback.params.iter().chain([&callback.result]) {
-                        self.check_type_names(ty, &locals)?;
+                        self.check_template_annotation(ty, &locals, NominalUse::Annotation)?;
                     }
                     locals.bind_pattern_name(&callback.name);
                 }
@@ -1335,9 +1328,9 @@ impl BodyChecker<'_, '_> {
             });
         for param in &f.params {
             locals.bind_pattern_name(&param.name);
-            self.check_type_names(&param.ty, &locals)?;
+            self.check_template_annotation(&param.ty, &locals, NominalUse::Annotation)?;
         }
-        self.check_type_names(&f.result, &locals)?;
+        self.check_template_annotation(&f.result, &locals, NominalUse::Annotation)?;
         self.function_position = position;
         self.check_expr_names(&f.body, &locals)
     }
@@ -1708,6 +1701,71 @@ impl BodyChecker<'_, '_> {
 
     fn check_type_names(&self, ty: &Type, locals: &LexicalScope<'_>) -> Result<(), String> {
         self.check_annotation_names(ty, locals, NominalUse::Annotation)
+    }
+
+    /// Check dimensions already known in a template signature. Only traverse
+    /// type operands here; skipped expressions retain their lexical checks.
+    fn check_template_annotation(
+        &mut self,
+        ty: &Type,
+        locals: &LexicalScope<'_>,
+        usage: NominalUse,
+    ) -> Result<(), String> {
+        self.check_annotation_names(ty, locals, usage)?;
+        let mut pending = vec![SourceNode::Annotation(ty)];
+        while let Some(node) = pending.pop() {
+            let SourceNode::Annotation(ty) = node else {
+                continue;
+            };
+            node.push_children(&mut pending);
+            match ty {
+                Type::Array { size, .. } => validate_array_length(*size)?,
+                Type::Bits { width, .. } | Type::Enum { width, .. } => validate_bit_width(*width)?,
+                Type::ParametricArray { size, .. } => {
+                    if let Some(size) =
+                        self.fixed_template_dimension(size, locals, "array length")?
+                    {
+                        validate_array_length(size)?;
+                    }
+                }
+                Type::ParametricBits { width, .. } => {
+                    if let Some(width) =
+                        self.fixed_template_dimension(width, locals, "bit width")?
+                    {
+                        validate_bit_width(width)?;
+                    }
+                }
+                _ => { /* Other type nodes have no dimension of their own. */ }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate an independent dimension in the template's declaration scope.
+    fn fixed_template_dimension(
+        &mut self,
+        expr: &Expr,
+        locals: &LexicalScope<'_>,
+        purpose: &str,
+    ) -> Result<Option<usize>, String> {
+        if self.template_depends_on_binding(SourceNode::Expression(expr), locals) {
+            return Ok(None);
+        }
+        let value = self.constexpr_operand_value(expr, &Type::unsigned(32), purpose)?;
+        ir_bits_to_usize(value.as_bits().map_err(|e| e.to_string())?)
+            .map(Some)
+            .ok_or_else(|| "type dimension does not fit usize".into())
+    }
+
+    /// A signature operand can depend on a visible value, type, or callback.
+    fn template_depends_on_binding(&self, node: SourceNode<'_>, locals: &LexicalScope<'_>) -> bool {
+        node.free_lookup_names().any(|name| {
+            locals.contains(name)
+                || self
+                    .type_bindings()
+                    .is_some_and(|types| types.declares(name))
+                || self.callback_index(name).is_some()
+        })
     }
 
     fn check_annotation_names(

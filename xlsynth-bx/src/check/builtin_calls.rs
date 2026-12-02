@@ -229,6 +229,7 @@ impl BodyChecker<'_, '_> {
             ));
         };
         require_bits(name, element, None)?;
+        super::validate_bit_width(*size)?;
         let selector_type = Type::unsigned(*size);
         let selector = self
             .dslx_argument(&args[0], &selector_type)
@@ -271,7 +272,7 @@ impl BodyChecker<'_, '_> {
     ) -> Result<(Type, K), String> {
         let width = require_bits("ceillog2", element, Some(false))?;
         let shape = self.structs.type_shape(&array.ty, MAX_ELABORATION_DEPTH)?;
-        self.charge_expansion("map ceillog2", size.saturating_add(shape.size.div_ceil(64)))?;
+        self.charge_expansion("map ceillog2", shape.scalar_array_expansion_work(size))?;
         self.enable_constant_functions();
         let array_value = self
             .checked_constant_for(&array, self.dslx_constant_use)?

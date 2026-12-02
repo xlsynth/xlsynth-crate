@@ -113,21 +113,19 @@ impl BodyChecker<'_, '_> {
         };
         let (bindings, output) =
             self.counted_body(fold, &element, iteration.widths, &accumulator)?;
-        Ok(super::scope::sequence(
-            iteration.operands,
-            TypedExpr {
-                ty: seed.ty.clone(),
-                kind: K::For(Box::new(TypedFor::new(
-                    element,
-                    accumulator,
-                    iteration.iterable,
-                    iteration.count,
-                    seed,
-                    bindings,
-                    output,
-                ))),
-            },
-        ))
+        let value = self.generated_expr(TypedExpr {
+            ty: seed.ty.clone(),
+            kind: K::For(Box::new(TypedFor::new(
+                element,
+                accumulator,
+                iteration.iterable,
+                iteration.count,
+                seed,
+                bindings,
+                output,
+            ))),
+        })?;
+        Ok(super::scope::sequence(iteration.operands, value))
     }
 
     /// Check an iterable once, including when a scoped seed has already made

@@ -1863,9 +1863,9 @@ declaration scope can supply the type of a later parameter. For example,
 parameter. When an imported default refers to an unbound block value through
 an earlier struct parameter, BX waits for a call to evaluate that default.
 The same applies when DSLX cannot resolve the binding in the generic declaration.
-BX checks the size of the expanded struct and any enclosing array when a
-call binds its parameters. An unused block can therefore pass declaration
-checking even if the expanded port would exceed the concrete type size limit.
+BX checks the concrete bit widths and array lengths when a call binds the
+struct parameters. For example, an unused block with a value-parametric bit
+width can pass declaration checking and then fail for a particular width.
 
 Group named settings in a struct to pass them as a single compile-time
 argument. Its fields can determine port dimensions and select block behavior.
@@ -2050,11 +2050,32 @@ Pure bodies follow the same element order as DSLX `map`. When the body
 instantiates hardware, place the map at an unconditional block binding,
 the block result, or inside another structural unroll.
 
-BX bounds total unrolling work per function or block, accounting for nested iterations
-and materialized constant aggregates.
+BX bounds total unrolling work per function or block, including nested
+iterations, materialized constants, and captured call results. Unrolled
+operations also have a budget of 1,048,576 IR type nodes for the runtime
+result layouts they produce, including projections for tuple selections.
+Repeated references to the same wire reuse its layout.
 
 The [pipeline fixture](tests/fixtures/mul_add.bx) exercises two stages, a separately compiled DSLX multiplier, and load enables.
 
 Hierarchy checks use the dependencies in the emitted IR. An `invoke` depends on its arguments, for example, so feedback that relies on a callee ignoring one of its arguments can be rejected. Put the register boundary on the feedback path explicitly.
 
-To bound the size of IR types and register reset values, the checker limits each concrete type to 1,048,576 units. A bit type costs its width, with a minimum of one unit. An aggregate costs one unit plus the costs of its members. An empty array still counts one element because IR retains its element type. Expanded aggregate nesting, local function call chains, and block hierarchies are limited to 64 levels. A module can elaborate up to 4,096 distinct generic block specializations. Their bodies share an expansion budget of 1,048,576 work units. Each distinct body is checked once. Calls to blocks with callbacks also charge the calling body's budget for materializing data arguments and wiring each instance's ports.
+BX limits each scalar to 1,000,000 bits and each array dimension to
+2,147,483,647 elements. DSLX enforces the array limit when unifying separate
+annotations and can accept a larger dimension through a shared type alias.
+BX applies the high-bit check to every concrete array dimension, including
+those in aliases and unused declarations.
+
+For example, a port of type `uN[256][8192]` carries 2,097,152 bits. Packing
+that array into one scalar would exceed the scalar width limit. The packed
+width of an IR type must fit in a host `usize`.
+BX also bounds expanded IR layouts at 1,048,576 type nodes. A struct lowers
+to a tuple of its fields, and an array stores its element type once.
+
+Operations that materialize an entire value, such as building a register reset
+constant, have a separate 1,048,576-unit work limit. Each aggregate value costs
+one unit plus its elements' costs. A scalar costs the number of 64-bit words
+needed to store it, with a minimum of one word. An empty array also counts
+the IR type nodes in its stored element type.
+
+Expanded aggregate nesting, local function call chains, and block hierarchies are limited to 64 levels. A module can elaborate up to 4,096 distinct generic block specializations. Their bodies share an expansion budget of 1,048,576 work units. Each distinct body is checked once. Calls to blocks with callbacks also charge the calling body's budget for materializing data arguments and wiring each instance's ports.

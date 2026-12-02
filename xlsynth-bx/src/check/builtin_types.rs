@@ -4,7 +4,7 @@
 
 use xlsynth_pir::{IrValue, ir};
 
-use super::{BodyChecker, K, MAX_TYPE_SIZE, bits};
+use super::{BodyChecker, K, bits};
 use crate::ast::{Expr, Type};
 use crate::builtin::BuiltinOp;
 use crate::layout::Layouts;
@@ -64,6 +64,7 @@ impl BodyChecker<'_, '_> {
             .lower(&ty)
             .map_err(|e| e.to_string())?;
         if name == "all_ones!" {
+            crate::typed::check_value_materialization(&layout)?;
             self.structs.check_fill_members(&ty, /* ones= */ true)?;
             return Ok((ty, K::Literal(all_ones_value(&layout)?)));
         }
@@ -72,7 +73,8 @@ impl BodyChecker<'_, '_> {
             (ir::Type::Tuple(fields), "element_count") => fields.len(),
             _ => layout.bit_count(),
         };
-        let value = IrValue::make_ubits(32, count as u64).map_err(|e| e.to_string())?;
+        // DSLX computes aggregate counts in u32 arithmetic.
+        let value = IrValue::u32(count as u32);
         Ok((Type::unsigned(32), K::Literal(value)))
     }
 
@@ -159,22 +161,24 @@ pub(super) fn byte_string_type(length: usize) -> Result<Type, String> {
     if length == 0 {
         return Err("zero-length DSLX strings are not supported".into());
     }
-    if length > (MAX_TYPE_SIZE - 1) / 8 {
-        return Err("DSLX string exceeds the maximum concrete type size".into());
-    }
+    super::validate_array_length(length)?;
     Ok(Type::array(Type::unsigned(8), length))
 }
 
 /// Materialize a byte string as a DSLX array of `u8`.
 pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
     let ty = byte_string_type(bytes.len())?;
+    let element_type = ir::Type::Bits(8);
+    crate::typed::check_value_materialization(&ir::Type::new_array(
+        element_type.clone(),
+        bytes.len(),
+    ))?;
     let elements = bytes
         .iter()
         .map(|&byte| IrValue::make_ubits(8, byte.into()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let value =
-        IrValue::make_array_typed(ir::Type::Bits(8), &elements).map_err(|e| e.to_string())?;
+    let value = IrValue::make_array_typed(element_type, &elements).map_err(|e| e.to_string())?;
     Ok((ty, K::Literal(value)))
 }
 
@@ -182,6 +186,19 @@ pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
 mod tests {
     use crate::{check_module, parse_module};
     use xlsynth_pir::IrValue;
+
+    #[test]
+    fn byte_string_limit_applies_when_materializing_the_value() -> Result<(), String> {
+        let source = format!(r#"const TEXT = "{}";"#, "A".repeat(1_048_576));
+        let module = parse_module(&source)?;
+        assert_eq!(
+            check_module(&module).err().as_deref(),
+            Some(
+                "const 'TEXT': value of type bits[8][1048576] exceeds the materialization limit of 1048576"
+            ),
+        );
+        Ok(())
+    }
 
     #[test]
     fn typed_constants_use_nominal_and_nested_array_layouts() -> Result<(), String> {
@@ -212,6 +229,41 @@ const EMPTY = all_ones!<Mode[0]>();
             constants[5].value.type_(),
             xlsynth_pir::ir::Type::new_array(xlsynth_pir::ir::Type::Bits(3), 0),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fill_intrinsics_bound_generated_values_and_preserve_empty_arrays() -> Result<(), String> {
+        for fill in ["zero!", "all_ones!"] {
+            let source = format!("const BAD = {fill}<uN[128][524288]>();");
+            let checked = check_module(&parse_module(&source)?);
+            assert_eq!(
+                checked.err().as_deref(),
+                Some(
+                    "const 'BAD': value of type bits[128][524288] exceeds the materialization limit of 1048576"
+                ),
+            );
+
+            // Every array element retains the type of its absent u1 member.
+            let source = format!("const BAD = {fill}<u1[0][524288]>();");
+            let checked = check_module(&parse_module(&source)?);
+            assert_eq!(
+                checked.err().as_deref(),
+                Some(
+                    "const 'BAD': value of type bits[1][0][524288] exceeds the materialization limit of 1048576"
+                ),
+            );
+
+            let source = format!("const EMPTY = {fill}<uN[128][524288][0]>();");
+            let checked = check_module(&parse_module(&source)?)?;
+            assert_eq!(
+                checked.constants()[0].value.type_(),
+                xlsynth_pir::ir::Type::new_array(
+                    xlsynth_pir::ir::Type::new_array(xlsynth_pir::ir::Type::Bits(128), 524288),
+                    0,
+                )
+            );
+        }
         Ok(())
     }
 

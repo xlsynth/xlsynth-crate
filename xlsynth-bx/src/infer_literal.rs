@@ -316,6 +316,7 @@ impl Minimum {
                 "{fold} with an implicit seed needs a concrete accumulator type"
             ));
         }
+        crate::check::validate_bit_width(self.width)?;
         Ok(self.into_type())
     }
 
@@ -790,9 +791,7 @@ pub(crate) fn import_bound_literal_witness(
 }
 
 fn literal_witness(signed: bool, width: usize, has_prefix: bool) -> Result<String, String> {
-    if width > crate::check::MAX_TYPE_SIZE {
-        return Err("integer literal exceeds maximum concrete type size".into());
-    }
+    crate::check::validate_bit_width(width)?;
     let magnitude = if width == 0 {
         BigUint::from(0u8)
     } else {

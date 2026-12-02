@@ -95,7 +95,7 @@ fn array_range_requires_static_compatible_bounds_and_bounded_expansion() -> Resu
         (
             "array_size(u32:0..=u32:0xffffffff)",
             "u32",
-            "maximum concrete type size",
+            "array length 4294967296 exceeds BX maximum of 2147483647",
         ),
         (
             "array_size(uN[129]:0..uN[129]:0x10000000000000000)",

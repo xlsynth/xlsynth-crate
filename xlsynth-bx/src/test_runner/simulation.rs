@@ -121,6 +121,11 @@ impl Simulation {
         {
             return Err("BX test simulation does not support asynchronous reset".to_owned());
         }
+        // RTL simulation allocates storage for internal signals as well as
+        // the inputs the test drives and the outputs it samples.
+        for node in &block.nodes {
+            crate::typed::check_value_materialization(&node.ty)?;
+        }
         let rtl = emit_system_verilog_with_register_names(
             &package,
             &BlockCodegenOptions {

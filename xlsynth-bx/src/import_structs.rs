@@ -18,7 +18,7 @@ use std::rc::Rc;
 use xlsynth::dslx::{self, ImportData, MatchableModuleMember};
 
 use crate::ast::{Param, StructDef, Type, UsePath};
-use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
+use crate::check::MAX_ELABORATION_DEPTH;
 use crate::dslx_import::TypeWitness;
 use crate::parser::outline::ToBitsDerive;
 use crate::parser::parse_value_type;
@@ -1041,11 +1041,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             Ok(ty) => Ok(ty),
             Err(_) if text.starts_with('(') => {
                 let items = ty.tuple_members().ok_or("expected native tuple")?;
-                if items.len() >= MAX_TYPE_SIZE {
-                    return Err(format!(
-                        "DSLX tuple exceeds maximum concrete type size {MAX_TYPE_SIZE}"
-                    ));
-                }
+                crate::check::validate_ir_type_nodes(items.len().saturating_add(1))?;
                 let mut members = Vec::with_capacity(items.len());
                 for (index, item) in items.enumerate() {
                     let field = match written {

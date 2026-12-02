@@ -110,6 +110,23 @@ fn derived_array_packing_charges_each_projection_to_the_function() -> Result<(),
 }
 
 #[test]
+fn packing_charges_projected_descriptors_containing_empty_arrays() -> Result<(), String> {
+    let declarations = r#"
+struct Shape { a: (bool, bool, bool, bool), b: (bool, bool, bool, bool) }
+#[derive(ToBits)] struct Row { payload: (bool, Shape[0]) }
+#[derive(ToBits)] struct Bank { rows: Row[26000] }
+fn identity(x: Bank) -> Bank { x }
+"#;
+    check_module(&parse_module(declarations)?)?;
+    let source = format!("{declarations} fn pack(x: Bank) -> uN[26000] {{ x.to_bits() }}");
+    assert_eq!(
+        check_module(&parse_module(&source)?).unwrap_err(),
+        "fn 'pack': result: to_bits() exceeds the function expansion limit of 1048576"
+    );
+    Ok(())
+}
+
+#[test]
 fn packing_empty_nested_records_counts_the_expanded_tuple_layout() -> Result<(), String> {
     let mut declarations = String::from("#[derive(ToBits)] struct Z0 {}\n");
     for i in 0..17 {

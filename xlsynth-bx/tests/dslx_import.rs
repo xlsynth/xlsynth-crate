@@ -19,7 +19,7 @@ use xlsynth_bx::{
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{Package, Type as IrType};
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
 
@@ -847,6 +847,57 @@ fn native_constant_imports_obey_visibility_and_source_order() -> Result<(), Box<
             "{source}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn large_imported_table_array_survives_identity_and_register_lowering() -> Result<(), Box<dyn Error>>
+{
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "records.x",
+        r#"
+pub struct Entry { payload: uN[256], valid: bool }
+pub struct Table { entries: Entry[4096] }
+pub fn identity(x: Table) -> Table { x }
+"#,
+    )?;
+    let source = r#"
+use records;
+pub block capture(clk, table: records::Table) -> records::Table {
+    reg saved: records::Table = zero!<records::Table>();
+    saved := records::identity(table);
+    saved
+}
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    let block = package.get_top_block().ok_or("missing capture block")?;
+    let entries = IrType::new_array(
+        IrType::Tuple(vec![Box::new(IrType::Bits(256)), Box::new(IrType::Bits(1))]),
+        4096,
+    );
+    let table = IrType::Tuple(vec![Box::new(entries.clone())]);
+    let input = block.get_input_port("table").ok_or("missing table port")?;
+    let output = block
+        .get_output_port("entries")
+        .ok_or("missing entries port")?;
+    assert_eq!(block.port_type(input), &table);
+    assert_eq!(block.port_type(output), &entries);
+    let [saved] = block.registers.as_slice() else {
+        panic!("expected one table register");
+    };
+    assert_eq!(saved.ty, table);
+    assert_eq!(
+        saved.reset_value,
+        Some(xlsynth_pir::ir_value_utils::zero_ir_value_for_type(&table))
+    );
+    xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
     Ok(())
 }
 
