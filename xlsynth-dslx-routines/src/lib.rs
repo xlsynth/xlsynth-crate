@@ -13,6 +13,8 @@ pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
 pub const ONEHOT2BIN_DSLX: &str = include_str!("dslx/onehot2bin.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const RAM_ADDR_DECODER_DSLX: &str = include_str!("dslx/ram_addr_decoder.x");
+pub const RAM_ADDR_DECODER_BLOCK_BX: &str = include_str!("dslx/ram_addr_decoder_block.bx");
 pub const RAM_FLOPS_DSLX: &str = include_str!("dslx/ram_flops.x");
 pub const RAM_FLOPS_BLOCK_BX: &str = include_str!("dslx/ram_flops_block.bx");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
@@ -106,6 +108,20 @@ pub fn fifo_flops_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/fifo_flops_block.bx"
+    ))
+}
+
+pub fn ram_addr_decoder_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_addr_decoder.x"
+    ))
+}
+
+pub fn ram_addr_decoder_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_addr_decoder_block.bx"
     ))
 }
 
