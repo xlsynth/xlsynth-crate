@@ -21,7 +21,7 @@ use super::simulation::{Observed, Simulation};
 use super::{
     AssertionTiming, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckOptions, QuickCheckReport, TestExpression, TestProgram,
-    check_ir_assertions, input_name,
+    check_evaluation_layouts, check_ir_assertions, input_name,
 };
 use crate::ast::{Param, Type};
 use crate::typed::CheckedModule;
@@ -157,10 +157,16 @@ pub(super) struct PirCircuit<'a> {
 impl<'a> PirCircuit<'a> {
     fn new(package: &'a Package, top: &str) -> Result<Self, String> {
         let transition = lower_block_transition(package, top)?;
-        Ok(Self::from_transition(package, transition))
+        Self::from_transition(package, transition)
     }
 
-    pub(super) fn from_transition(package: &'a Package, transition: BlockTransition) -> Self {
+    pub(super) fn from_transition(
+        package: &'a Package,
+        transition: BlockTransition,
+    ) -> Result<Self, String> {
+        // The transition parameters include the initial drives and register
+        // state. Validate once before constructing values for any trial.
+        check_evaluation_layouts(package, &transition.function)?;
         let inputs = transition
             .inputs
             .iter()
@@ -172,7 +178,7 @@ impl<'a> PirCircuit<'a> {
             .iter()
             .map(|p| zero_ir_value_for_type(&p.ty))
             .collect();
-        Self {
+        Ok(Self {
             package,
             transition,
             inputs,
@@ -180,7 +186,7 @@ impl<'a> PirCircuit<'a> {
             settled: None,
             expressions: HashMap::new(),
             assertion_bounds: None,
-        }
+        })
     }
 
     pub(super) fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) {
@@ -341,6 +347,7 @@ fn assertion_bounds_expression(
             .map(|&r| Box::new(function.get_node_ty(r).clone()))
             .collect(),
     );
+    crate::typed::check_value_materialization(&ty)?;
     function.ret_ty = ty.clone();
     let result = function.get_node_mut(ret);
     result.ty = ty;

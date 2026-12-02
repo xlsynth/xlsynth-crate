@@ -117,32 +117,29 @@ impl BodyChecker<'_, '_> {
             .then(|| WidthLookup::scoped_locals(&self.inferred_bindings, &self.loop_values))
     }
 
-    /// Charge expanded folds and range operands to their source body.
-    /// Specializations of a generic block share the module's expansion budget.
-    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
-        let (total, kind) = match (
-            &mut self.specializations,
-            self.specialization,
-            &mut self.function_registry,
-            self.function_spec,
-            self.source_kind,
-        ) {
-            (Some(registry), Some(_), _, _, _) => {
-                (&mut registry.expansion_work, "generic block specialization")
-            }
-            (_, _, Some(registry), spec, _) if spec.is_some() || registry.checking_definition() => {
-                (&mut registry.expansion_work, "function specialization")
-            }
-            (_, _, _, _, BodyKind::Block) => (&mut self.expansion_work, "block"),
-            (_, _, _, _, BodyKind::Function) => (&mut self.expansion_work, "function"),
-        };
-        *total = total.saturating_add(work);
-        if *total > MAX_TYPE_SIZE {
-            return Err(format!(
-                "{expression} exceeds the {kind} expansion limit of {MAX_TYPE_SIZE}"
-            ));
+    /// A specialized body shares its budget with its registry. Other bodies
+    /// own their expansion budget, including work inside their map lambdas.
+    pub(super) fn expansion_budget(&mut self) -> &mut ExpansionBudget {
+        if let Some(registry) = &mut self.specializations
+            && self.specialization.is_some()
+        {
+            return &mut registry.expansion_budget;
         }
-        Ok(())
+        if let Some(registry) = &mut self.function_registry
+            && (self.function_spec.is_some() || registry.checking_definition())
+        {
+            return &mut registry.expansion_budget;
+        }
+        &mut self.expansion_budget
+    }
+
+    /// Charge expanded folds and range operands to their source body.
+    pub(super) fn charge_expansion(&mut self, expression: &str, work: usize) -> Result<(), String> {
+        self.expansion_budget().charge(
+            ExpansionCost::Elaboration,
+            work,
+            format_args!("{expression} exceeds"),
+        )
     }
 
     /// Child-producing loops occupy an unconditional binding or block result.
@@ -880,13 +877,11 @@ impl BodyChecker<'_, '_> {
             values.push(value);
         }
         let ty = Type::array(values[0].ty.clone(), input.count);
-        Ok(scope::sequence(
-            input.operands,
-            TypedExpr {
-                ty,
-                kind: K::Array(values),
-            },
-        ))
+        let value = self.generated_expr(TypedExpr {
+            ty,
+            kind: K::Array(values),
+        })?;
+        Ok(scope::sequence(input.operands, value))
     }
 
     /// Inspect the actual first result of a pure map. Later iterations use its

@@ -213,6 +213,31 @@ fn tuple_indices_update_nested_arrays_without_wrapping_wide_indices()
 }
 
 #[test]
+fn array_builtin_expansion_accounts_for_every_projected_type() -> Result<(), String> {
+    for (builtin, count, result, body) in [
+        ("array_rev", 220000, "Rows", "array_rev(x)"),
+        ("zip", 65536, "(Row, Row)[65536]", "zip(x, x)"),
+    ] {
+        let declarations = format!(
+            r#"
+struct Row {{ a: bool, b: bool, c: bool }}
+type Rows = Row[{count}];
+fn identity(x: Rows) -> Rows {{ x }}
+"#
+        );
+        check_module(&parse_module(&declarations)?)?;
+        let source = format!("{declarations} fn expanded(x: Rows) -> {result} {{ {body} }}");
+        assert_eq!(
+            check_module(&parse_module(&source)?).unwrap_err(),
+            format!(
+                "fn 'expanded': result: {builtin} exceeds the function expansion limit of 1048576"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn array_rev_zip_and_array_size_preserve_element_types() -> Result<(), Box<dyn std::error::Error>> {
     assert_expr_matches_dslx(
         "x: u8[3], y: s4[3]",

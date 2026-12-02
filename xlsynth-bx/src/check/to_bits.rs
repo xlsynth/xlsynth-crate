@@ -12,34 +12,47 @@ use crate::builtin::BuiltinOp;
 struct PackedLayout {
     width: usize,
     work: usize,
+    /// Nodes in the projected IR type, including zero-width members.
+    ir_nodes: usize,
 }
 
 impl PackedLayout {
-    /// Check nominal eligibility at each nested struct. Concrete type checking
-    /// already bounds the expanded shape, including array repetitions and bit
-    /// widths, by MAX_TYPE_SIZE. Each member adds at most two projections.
+    /// Check nominal eligibility and count projections before emitting them.
+    /// Concrete type checking has verified that packed widths fit in usize.
     fn for_type(
         ty: &Type,
         structs: &StructTable<'_>,
         records: &mut BTreeMap<usize, Self>,
     ) -> Result<Self, String> {
         match ty {
-            Type::Bool => Ok(Self { width: 1, work: 0 }),
+            Type::Bool => Ok(Self {
+                width: 1,
+                work: 0,
+                ir_nodes: 1,
+            }),
             Type::Bits { width, .. } | Type::Enum { width, .. } => Ok(Self {
                 width: *width,
                 work: 0,
+                ir_nodes: 1,
             }),
-            Type::Array { size: 0, .. } => Ok(Self::default()),
+            // The empty array contributes no bits, but projecting a parent
+            // still copies its element descriptor. Eligibility of that absent
+            // element is irrelevant to the derived method.
+            Type::Array { size: 0, .. } => Ok(Self {
+                ir_nodes: structs.type_shape(ty, MAX_ELABORATION_DEPTH)?.ir_nodes,
+                ..Self::default()
+            }),
             Type::Array { element, size } => {
                 let element = Self::for_type(element, structs, records)?;
                 Ok(Self {
                     width: size * element.width,
+                    ir_nodes: 1 + element.ir_nodes,
                     // Empty elements need no projections. Otherwise every
                     // element needs an index literal and an array_index.
                     work: if element.width == 0 {
                         0
                     } else {
-                        size * (element.work + 2)
+                        size.saturating_mul(element.work.saturating_add(1 + element.ir_nodes))
                     },
                 })
             }
@@ -74,12 +87,20 @@ impl PackedLayout {
         structs: &StructTable<'_>,
         records: &mut BTreeMap<usize, Self>,
     ) -> Result<Self, String> {
-        let mut layout = Self::default();
+        let mut layout = Self {
+            ir_nodes: 1,
+            ..Self::default()
+        };
         for field in fields {
             let field = Self::for_type(field, structs, records)?;
             layout.width += field.width;
-            // Lowering inspects every field, including fields with no bits.
-            layout.work += field.work + 1;
+            layout.ir_nodes += field.ir_nodes;
+            // Lowering inspects the type of every field and projects only
+            // fields with bits. Each projected value owns its field type.
+            layout.work = layout.work.saturating_add(field.ir_nodes);
+            if field.width != 0 {
+                layout.work = layout.work.saturating_add(field.work);
+            }
         }
         Ok(layout)
     }
@@ -105,7 +126,7 @@ impl BodyChecker<'_, '_> {
         self.charge_expansion("to_bits()", nodes)?;
         let mut records = BTreeMap::new();
         let layout = PackedLayout::for_type(&value.ty, self.structs, &mut records)?;
-        self.charge_expansion("to_bits()", layout.work + 1)?;
+        self.charge_expansion("to_bits()", layout.work.saturating_add(1))?;
         for (index, record) in records {
             self.resolver
                 .check_to_bits_derive(&self.structs.definitions[index].name, record.width)?;

@@ -152,7 +152,11 @@ pub(super) fn lower_property(
         .zip(&transition.inputs)
         .map(|(value, input)| match value {
             Some(value) => Ok(value),
-            None => builder.literal(zero_ir_value_for_type(&input.ty)),
+            None => {
+                crate::typed::check_value_materialization(&input.ty)
+                    .map_err(BuilderError::InvalidOperation)?;
+                builder.literal(zero_ir_value_for_type(&input.ty))
+            }
         })
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;

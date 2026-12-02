@@ -115,3 +115,48 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
     assert_eq!(quickcheck.four_valued.as_ref().unwrap().passed, 1);
     Ok(())
 }
+
+#[test]
+fn concrete_tests_check_intermediates_only_in_executed_callees() -> Result<(), String> {
+    let source = r#"
+extern fn select_first(x: u8) -> u8;
+#[test] fn skipped() { if false { assert_eq(select_first(u8:3), u8:3); } }
+#[test] fn sampled() { assert_eq(select_first(u8:3), u8:3); }
+#[quickcheck] block clocked(x: u8) -> bool { select_first(x) == x }
+"#;
+    let package = parse_xls_ir_package(
+        r#"package example
+fn select_first(x: bits[8] id=1) -> bits[8] {
+    arr: bits[8][1] = array(x, id=2)
+    i: bits[1] = literal(value=0, id=3)
+    expanded: bits[8][1048576] = array_slice(arr, i, width=1048576, id=4)
+    ret first: bits[8] = array_index(expanded, indices=[i], id=5)
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let report = run_tests_with_quickcheck(
+        source,
+        Path::new("example.bx"),
+        package,
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        QuickCheckOptions {
+            trials: NonZeroUsize::MIN,
+            ..Default::default()
+        },
+    )?;
+    let [skipped, sampled, clocked] = report.tests.as_slice() else {
+        panic!("expected three tests");
+    };
+    assert_eq!(skipped.failure, None);
+    let expected = "value of type bits[8][1048576] exceeds the materialization limit of 1048576";
+    for test in [sampled, clocked] {
+        assert!(
+            test.failure.as_deref().unwrap().contains(expected),
+            "{test:?}"
+        );
+    }
+    assert_eq!(clocked.quickcheck.as_ref().unwrap().trials, 0);
+    Ok(())
+}

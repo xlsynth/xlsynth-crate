@@ -263,11 +263,12 @@ impl ImportedStructs {
             expr: format!("bx_owner::{member}"),
         };
         let ty = self.reflect_at(&native, data, Some(&witness), None, true, 0)?;
+        let layout = self.constant_layout(&ty)?;
         let interp = self.constants.owners[subject]
             .context
             .get_const_expr(&expr)
             .map_err(|e| e.to_string())?;
-        let value = self.copy_constant(&ty, &interp, &witness, data)?;
+        let value = self.copy_constant(&ty, &layout, &interp, &witness, data)?;
         let constant = Rc::new(CheckedConstant {
             name: name.clone(),
             public: true,
@@ -286,6 +287,7 @@ impl ImportedStructs {
         witness: &TypeWitness,
         data: &mut ImportData,
     ) -> Result<IrValue, String> {
+        let layout = self.constant_layout(ty)?;
         let probe = format!("0bx_const_call_{}", self.probe_index);
         self.probe_index += 1;
         let source = format!("{}\nconst RESULT = {};", witness.imports, witness.expr);
@@ -301,18 +303,11 @@ impl ImportedStructs {
             .get_type_info()
             .get_const_expr(&result.get_value())
             .map_err(|e| e.to_string())?;
-        self.copy_constant(ty, &interp, witness, data)
+        self.copy_constant(ty, &layout, &interp, witness, data)
     }
 
-    /// Decode a native constant using its reflected layout, including typed
-    /// empty arrays.
-    fn copy_constant(
-        &mut self,
-        ty: &Type,
-        interp: &dslx::InterpValue,
-        witness: &TypeWitness,
-        data: &mut ImportData,
-    ) -> Result<IrValue, String> {
+    /// Check the constant's layout before requesting the value from DSLX.
+    fn constant_layout(&mut self, ty: &Type) -> Result<ir::Type, String> {
         self.constants.shapes.validate(ty, &self.definitions)?;
         let layout = Layouts::lower_with(
             ty,
@@ -320,13 +315,27 @@ impl ImportedStructs {
             &mut self.constants.layouts,
         )
         .map_err(|e| e.to_string())?;
+        crate::typed::check_value_materialization(&layout)?;
+        Ok(layout)
+    }
+
+    /// Decode a native constant using its reflected layout, including typed
+    /// empty arrays.
+    fn copy_constant(
+        &mut self,
+        ty: &Type,
+        layout: &ir::Type,
+        interp: &dslx::InterpValue,
+        witness: &TypeWitness,
+        data: &mut ImportData,
+    ) -> Result<IrValue, String> {
         if layout.bit_count() == 0 {
-            Ok(zero_ir_value_for_type(&layout))
-        } else if contains_empty_array(&layout) {
-            self.copy_with_empty_arrays(ty, &layout, witness, data)
+            Ok(zero_ir_value_for_type(layout))
+        } else if contains_empty_array(layout) {
+            self.copy_with_empty_arrays(ty, layout, witness, data)
         } else {
             let native = interp.convert_to_ir().map_err(|e| e.to_string())?;
-            value_from_libxls(&native, &layout).map_err(|e| e.to_string())
+            value_from_libxls(&native, layout).map_err(|e| e.to_string())
         }
     }
 
