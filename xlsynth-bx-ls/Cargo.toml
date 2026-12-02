@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx-ls"
-version = "0.88.0"
+version = "0.89.0"
 edition = "2024"
 authors = ["Christopher D. Leary <cdleary@gmail.com>"]
 description = "Language server for BX hardware designs"
@@ -15,7 +15,7 @@ lsp-server = "0.7.9"
 lsp-types = "0.95.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-xlsynth-bx = { path = "../xlsynth-bx", version = "0.88.0" }
+xlsynth-bx = { path = "../xlsynth-bx", version = "0.89.0" }
 
 [dev-dependencies]
 tempfile = "3.20"
