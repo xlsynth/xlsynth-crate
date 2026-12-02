@@ -61,6 +61,19 @@ fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_dslx_routines::arb_grant_hold_block_path(),
+        &[
+            "held_grant_is_stable",
+            "held_grant_masks_priority_update",
+            "disabled_update_preserves_hold",
+        ],
+        NonZeroUsize::new(3).unwrap(),
+    )
+}
+
+#[test]
 fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_rr_invariant",
@@ -92,12 +105,20 @@ fn prove_invariants(
     max_depth: NonZeroUsize,
 ) -> Result<(), Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
+    prove_invariants_at_path(&path, expected, max_depth)
+}
+
+fn prove_invariants_at_path(
+    path: &Path,
+    expected: &[&str],
+    max_depth: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
-    prove_invariant_file(&path, &imports, prover.as_ref(), max_depth)?
+    prove_invariant_file(path, &imports, prover.as_ref(), max_depth)?
         .require_all_proved(expected)?;
     Ok(())
 }

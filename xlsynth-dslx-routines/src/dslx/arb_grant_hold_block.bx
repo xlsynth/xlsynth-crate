@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The transition handles synchronous reset explicitly.
+#![allow(block_reset_signal)]
+
+use arb_grant_hold::{Output, arb_grant_hold_step};
+
+struct GrantHolder<N: u32> {
+    enable_priority_update_to_arb: bool,
+    grant: bits[N],
+    hold: bits[N],
+}
+
+// Observe the state in the invariant harnesses while keeping the RTL ports
+// identical to Bedrock's at the public entry point.
+block grant_holder<N: u32>
+    (clk, rst, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
+    -> GrantHolder<N> {
+    reg hold: bits[N];
+    let (output, next) = arb_grant_hold_step(
+        hold, rst, grant_hold, enable_grant_hold_update, grant_from_arb);
+    hold := next;
+    GrantHolder<N> {
+        enable_priority_update_to_arb: output.enable_priority_update_to_arb,
+        grant: output.grant,
+        hold,
+    }
+}
+
+pub block br_arb_grant_hold<N: u32 = {2}>
+    (clk, rst, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
+    -> Output<N> {
+    let state = grant_holder<N>(grant_hold, enable_grant_hold_update, grant_from_arb);
+    Output<N> {
+        enable_priority_update_to_arb: state.enable_priority_update_to_arb,
+        grant: state.grant,
+    }
+}
+
+// Drive an arbitrary one-hot-or-zero upstream grant. The hold mask is unrestricted.
+#[invariant]
+block held_grant_is_stable(clk, rst, mask: u3, enable: bool, lane: u2) -> bool {
+    let arb = u3:1 << lane;
+    let state = grant_holder<3>(mask, enable, arb);
+    reg previous_grant: u3 = 0;
+    previous_grant := state.grant;
+
+    #[lemma]
+    let grant_is_one_hot_or_zero =
+        (state.grant & (state.grant - u3:1)) == 0;
+    state.hold == 0 || state.grant == previous_grant
+}
+
+#[invariant]
+block held_grant_masks_priority_update(clk, rst, mask: u3, enable: bool, arb: u3) -> bool {
+    let state = grant_holder<3>(mask, enable, arb);
+    state.hold == 0 || !state.enable_priority_update_to_arb
+}
+
+#[invariant]
+block disabled_update_preserves_hold(clk, rst, mask: u3, enable: bool, arb: u3) -> bool {
+    let state = grant_holder<3>(mask, enable, arb);
+    reg check_frozen: bool = false;
+    reg previous_hold: u3 = 0;
+    check_frozen := !enable;
+    previous_hold := state.hold;
+    // The monitor's synchronous reset cancels the check for a reset edge.
+    !check_frozen || state.hold == previous_hold
+}
