@@ -11,7 +11,7 @@ use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 #[test]
 fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/credit_counter_invariant.bx",
+        "credit_counter_invariant",
         &[
             "default_counter",
             "unit_withhold",
@@ -26,17 +26,13 @@ fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn forward_flow_register_satisfies_handshake() -> Result<(), Box<dyn Error>> {
-    prove_invariants(
-        "tests/flow_reg_fwd_invariant.bx",
-        &["handshake"],
-        NonZeroUsize::MIN,
-    )
+    prove_invariants("flow_reg_fwd_invariant", &["handshake"], NonZeroUsize::MIN)
 }
 
 #[test]
 fn reverse_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/flow_reg_rev_invariant.bx",
+        "flow_reg_rev_invariant",
         &["default_width", "byte_width"],
         NonZeroUsize::MIN,
     )
@@ -45,7 +41,7 @@ fn reverse_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 #[test]
 fn combined_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/flow_reg_both_invariant.bx",
+        "flow_reg_both_invariant",
         &["one_bit_queue", "byte_queue", "registered_handshake"],
         NonZeroUsize::MIN,
     )
@@ -54,7 +50,7 @@ fn combined_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 #[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/delay_valid_invariant.bx",
+        "delay_valid_invariant",
         &[
             "zero_stage_bypass",
             "gated_first_stage",
@@ -66,8 +62,8 @@ fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error>> {
-    prove_invariants(
-        "src/dslx/arb_grant_hold_block.bx",
+    prove_invariants_at_path(
+        xlsynth_dslx_routines::arb_grant_hold_block_path(),
         &[
             "held_grant_is_stable",
             "held_grant_masks_priority_update",
@@ -80,7 +76,7 @@ fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error
 #[test]
 fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/arb_rr_invariant.bx",
+        "arb_rr_invariant",
         &["single_requester", "grant_order_and_hold", "bounded_wait"],
         NonZeroUsize::new(3).unwrap(),
     )
@@ -89,7 +85,7 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
 #[test]
 fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn Error>> {
     prove_invariants(
-        "tests/fifo_flops_invariant.bx",
+        "fifo_flops_invariant",
         &[
             "depth2_width1_bypass",
             "depth2_width1_buffered",
@@ -104,17 +100,25 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
 
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
-    relative_path: &str,
+    module: &str,
     expected: &[&str],
     max_depth: NonZeroUsize,
 ) -> Result<(), Box<dyn Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative_path);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
+    prove_invariants_at_path(&path, expected, max_depth)
+}
+
+fn prove_invariants_at_path(
+    path: &Path,
+    expected: &[&str],
+    max_depth: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
-    prove_invariant_file(&path, &imports, prover.as_ref(), max_depth)?
+    prove_invariant_file(path, &imports, prover.as_ref(), max_depth)?
         .require_all_proved(expected)?;
     Ok(())
 }
