@@ -73,13 +73,13 @@ fn wide_sized_decimal_literals_preserve_their_declared_bit_width() {
 }
 
 #[test]
-fn signed_decimal_literals_place_negative_signs_before_the_sized_number() {
+fn negative_signed_decimal_literals_have_a_self_determined_operand() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let literal = file
         .make_literal("bits[8]:-1", &LiteralFormat::SignedDecimal)
         .expect("a negative value has a valid two's-complement representation");
 
-    assert_eq!(file.emit_expression(&literal), "-8'sd1");
+    assert_eq!(file.emit_expression(&literal), "$signed(-8'd1)");
 }
 
 #[test]
