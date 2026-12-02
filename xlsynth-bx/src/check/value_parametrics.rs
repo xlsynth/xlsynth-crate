@@ -1573,6 +1573,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 expr,
                 members,
                 charged_fill: 0,
+                checked_type: None,
             });
         }
         let witness = self.dimension_witness(formal, expr, inferred, tuple_member)?;
@@ -1619,6 +1620,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         expr,
                         selector: Some(selector),
                         results: inputs.by_ref().take(count).collect(),
+                        checked_type: None,
                     }
                 })
                 .collect());
@@ -1652,6 +1654,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     expr,
                     members,
                     charged_fill: 0,
+                    checked_type: None,
                 })
                 .collect());
         }
@@ -1693,6 +1696,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                             expr,
                             members: inputs.by_ref().take(row.len()).collect(),
                             charged_fill: 0,
+                            checked_type: None,
                         }
                     }
                 })
@@ -2739,7 +2743,7 @@ mod tests {
         let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
         let mut registry = FunctionSpecializations::new(Default::default());
         let name = &module.structs[0].name;
-        registry.expansion_work = MAX_TYPE_SIZE - name.len();
+        registry.expansion_budget.elaboration = MAX_TYPE_SIZE - name.len();
         let actual = Expr::TypeArgument(Type::Named(name.clone()));
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
@@ -2752,7 +2756,7 @@ mod tests {
                 "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
             ))
         );
-        assert_eq!(registry.expansion_work, MAX_TYPE_SIZE + 1);
+        assert_eq!(registry.expansion_budget.elaboration, MAX_TYPE_SIZE + 1);
         Ok(())
     }
 
@@ -2770,7 +2774,7 @@ mod tests {
         let mut resolver = ImportResolver::new(&[], &ImportOptions::default())?;
         let mut registry = FunctionSpecializations::new(Default::default());
         // The first tuple fits. Resolving the second must stop construction.
-        registry.expansion_work = MAX_TYPE_SIZE - 3;
+        registry.expansion_budget.elaboration = MAX_TYPE_SIZE - 3;
         let mut checker = BodyChecker::new(&decls, &mut resolver, &mut structs, BodyKind::Function);
         checker.function_registry = Some(&mut registry);
         checker.function_type_bindings = Some(types);
@@ -2845,7 +2849,12 @@ mod tests {
         // A cache hit needs two source type nodes, one slot, and two IR value
         // nodes. The defaulted value's nominal element name also belongs to the
         // key.
-        checker.function_registry.as_mut().unwrap().expansion_work = MAX_TYPE_SIZE - 5;
+        checker
+            .function_registry
+            .as_mut()
+            .unwrap()
+            .expansion_budget
+            .elaboration = MAX_TYPE_SIZE - 5;
         assert_eq!(
             checker.intern_function(f, Vec::new(), Some(defaulted)),
             Err(format!(

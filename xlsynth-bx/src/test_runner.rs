@@ -16,7 +16,7 @@ mod simulation;
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -503,6 +503,43 @@ struct TestExpression {
     last: Option<(Vec<IrValue>, IrValue)>,
 }
 
+/// Check the values PIR constructs in an evaluation, including intermediates
+/// in invoked functions and bodies of nonempty maps and loops.
+fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
+    fn check_nodes<'a>(function: &'a Fn, callees: &mut Vec<&'a str>) -> Result<(), String> {
+        for node in &function.nodes {
+            crate::typed::check_value_materialization(&node.ty)?;
+            if let Some(name) = proof_bounds::executed_callee(node) {
+                callees.push(name);
+            }
+        }
+        Ok(())
+    }
+    let mut callees = Vec::new();
+    check_nodes(function, &mut callees)?;
+    if callees.is_empty() {
+        return Ok(());
+    }
+    let functions: HashMap<_, _> = package
+        .members
+        .iter()
+        .filter_map(|m| match m {
+            PackageMember::Function(f) => Some((f.name.as_str(), f)),
+            _ => None,
+        })
+        .collect();
+    let mut checked = HashSet::new();
+    while let Some(name) = callees.pop() {
+        if checked.insert(name) {
+            let callee = functions
+                .get(name)
+                .ok_or_else(|| format!("missing test callee '{name}'"))?;
+            check_nodes(callee, &mut callees)?;
+        }
+    }
+    Ok(())
+}
+
 impl TestExpression {
     /// Extract the selected output once. The original package supplies its
     /// callees.
@@ -622,11 +659,12 @@ impl Harness<'_> {
                 }
                 let expression = match expressions.entry(node) {
                     Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(TestExpression::extract(
-                        function,
-                        node,
-                        AssertionTiming::Expression,
-                    )?),
+                    Entry::Vacant(entry) => {
+                        let expression =
+                            TestExpression::extract(function, node, AssertionTiming::Expression)?;
+                        check_evaluation_layouts(package, &expression.function)?;
+                        entry.insert(expression)
+                    }
                 };
                 expression.evaluate(package, inputs)
             }
@@ -719,8 +757,12 @@ fn run_program(program: &TestProgram, package: &Package, active_low: bool) -> Re
                 function,
                 inputs: function
                     .param_nodes()
-                    .map(|p| zero_ir_value_for_type(&p.ty))
-                    .collect(),
+                    .map(|p| {
+                        crate::typed::check_value_materialization(&p.ty)?;
+                        Ok(zero_ir_value_for_type(&p.ty))
+                    })
+                    .collect::<Result<_, String>>()
+                    .map_err(at_declaration)?,
                 outputs,
                 expressions: HashMap::new(),
             }

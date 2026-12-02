@@ -2,7 +2,9 @@
 
 //! Check DSLX array builtins.
 
-use super::{BodyChecker, K, Type, TypedExpr, bits, compatible, minimum_type};
+use super::{
+    BodyChecker, K, MAX_ELABORATION_DEPTH, Type, TypedExpr, bits, compatible, minimum_type,
+};
 use crate::ast::Expr;
 use crate::builtin::BuiltinOp;
 use xlsynth_pir::IrValue;
@@ -22,11 +24,18 @@ impl BodyChecker<'_, '_> {
             ("array_rev", [array]) => {
                 let array = self.expr(array, None)?;
                 let (_, size) = array_type(&array.ty, name)?;
-                self.charge_expansion(name, size.saturating_mul(2).saturating_add(1))?;
+                let array_nodes = self
+                    .structs
+                    .type_shape(&array.ty, MAX_ELABORATION_DEPTH)?
+                    .ir_nodes;
+                // Each lane owns a scalar index and the projected element type.
+                // Together they cost as many type nodes as the final array.
+                let work = size.saturating_add(1).saturating_mul(array_nodes);
+                self.charge_expansion(name, work)?;
                 Ok((
                     array.ty.clone(),
                     K::Builtin {
-                        op: BuiltinOp::ArrayRev,
+                        op: BuiltinOp::ArrayRev { work },
                         args: vec![array],
                     },
                 ))
@@ -81,14 +90,19 @@ impl BodyChecker<'_, '_> {
             return Err("'array_slice' cannot fill a nonempty result from an empty array".into());
         }
         let ty = Type::array(element.clone(), width);
-        self.structs.validate_type(&ty)?;
-        Ok(self.builtin_with_assert_operand(
+        let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
+        // The witness participates in constexpr evaluation. Attach it after
+        // finish_expr has accounted for the freshly constructed slice.
+        self.record_assert_operand(witness);
+        Ok((
             ty,
             K::Builtin {
-                op: BuiltinOp::ArraySlice { width },
+                op: BuiltinOp::ArraySlice {
+                    width,
+                    value_work: shape.value_work,
+                },
                 args: vec![array, start],
             },
-            witness,
         ))
     }
 
@@ -154,12 +168,21 @@ impl BodyChecker<'_, '_> {
             Type::Tuple(vec![left_element.clone(), right_element.clone()]),
             size,
         );
-        self.structs.validate_type(&ty)?;
-        self.charge_expansion("zip", size.saturating_mul(4).saturating_add(1))?;
+        let shape = self.structs.type_shape(&ty, MAX_ELABORATION_DEPTH)?;
+        let pair_nodes = shape.ir_nodes - 1;
+        // Each lane owns an index and both projected types, then a tuple that
+        // owns both types again. Each group costs one pair descriptor.
+        let work = size
+            .saturating_mul(2 * pair_nodes)
+            .saturating_add(shape.ir_nodes);
+        self.charge_expansion("zip", work)?;
         Ok((
             ty,
             K::Builtin {
-                op: BuiltinOp::Zip,
+                op: BuiltinOp::Zip {
+                    work,
+                    value_work: shape.value_work,
+                },
                 args: vec![left, right],
             },
         ))

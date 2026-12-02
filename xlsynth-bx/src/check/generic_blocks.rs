@@ -1379,7 +1379,12 @@ pub block circuit(clk, x: bool, xs: u8[3]) -> (bool, u32) {
         // The two tuple members cost two nodes in each of the explicit
         // argument, its overridden default, and the subsequent default U.
         let mut call = |ty: &Expr, allowance| {
-            caller.specializations.as_mut().unwrap().expansion_work = MAX_TYPE_SIZE - allowance;
+            caller
+                .specializations
+                .as_mut()
+                .unwrap()
+                .expansion_budget
+                .elaboration = MAX_TYPE_SIZE - allowance;
             caller
                 .generic_inputs(
                     &template,

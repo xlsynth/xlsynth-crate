@@ -64,6 +64,7 @@ impl BodyChecker<'_, '_> {
             .lower(&ty)
             .map_err(|e| e.to_string())?;
         if name == "all_ones!" {
+            crate::typed::check_value_materialization(&layout)?;
             self.structs.check_fill_members(&ty, /* ones= */ true)?;
             return Ok((ty, K::Literal(all_ones_value(&layout)?)));
         }
@@ -168,13 +169,17 @@ pub(super) fn byte_string_type(length: usize) -> Result<Type, String> {
 /// Materialize a byte string as a DSLX array of `u8`.
 pub(super) fn byte_string(bytes: &[u8]) -> Result<(Type, K), String> {
     let ty = byte_string_type(bytes.len())?;
+    let element_type = ir::Type::Bits(8);
+    crate::typed::check_value_materialization(&ir::Type::new_array(
+        element_type.clone(),
+        bytes.len(),
+    ))?;
     let elements = bytes
         .iter()
         .map(|&byte| IrValue::make_ubits(8, byte.into()))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
-    let value =
-        IrValue::make_array_typed(ir::Type::Bits(8), &elements).map_err(|e| e.to_string())?;
+    let value = IrValue::make_array_typed(element_type, &elements).map_err(|e| e.to_string())?;
     Ok((ty, K::Literal(value)))
 }
 

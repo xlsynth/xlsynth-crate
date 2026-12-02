@@ -1029,6 +1029,16 @@ impl CountedWork<'_> {
         }
     }
 
+    /// Bound a straight-line aggregate even when its components share storage.
+    /// A subsequent equality or literal emission visits every logical member.
+    fn check_aggregate_work(&mut self, work: usize) -> Option<()> {
+        if work > crate::check::MAX_TYPE_SIZE {
+            self.failure = Some(ConstantFailure::WorkLimit);
+            return None;
+        }
+        Some(())
+    }
+
     /// Convert a checked constant, charging the array elements before
     /// allocating or scanning their payload.
     fn cast(&mut self, value: &IrValue, from: &Type, to: &Type) -> Option<IrValue> {
@@ -1431,31 +1441,111 @@ fn constant_iteration<'a>(
     }
 }
 
+/// Scalar storage includes at least one word, even for zero-width bits.
+pub(crate) fn scalar_value_work(width: usize) -> usize {
+    width.div_ceil(64).max(1)
+}
+
+/// Value storage accumulated while visiting tuple fields in either BX or IR.
+#[derive(Clone, Copy)]
+pub(crate) struct TupleWork(pub(crate) usize);
+
+impl TupleWork {
+    pub(crate) const EMPTY: Self = Self(1);
+
+    pub(crate) fn with_field(self, field_work: usize) -> Self {
+        Self(self.0.saturating_add(field_work))
+    }
+}
+
+/// An empty array owns the compact element descriptor. A nonempty array
+/// stores one value per element. Compute only the cost needed for this length.
+pub(crate) fn array_storage_work(
+    length: usize,
+    element_value_work: impl FnOnce() -> usize,
+    element_type_nodes: impl FnOnce() -> usize,
+) -> usize {
+    let contents = if length == 0 {
+        element_type_nodes()
+    } else {
+        element_value_work().saturating_mul(length)
+    };
+    contents.saturating_add(1)
+}
+
+/// Estimate aggregate storage from the compact IR layout before allocating
+/// elements.
+pub(crate) fn value_layout_work(ty: &IrType) -> usize {
+    match ty {
+        IrType::Token => 1,
+        IrType::Bits(width) => scalar_value_work(*width),
+        IrType::Tuple(fields) => {
+            fields
+                .iter()
+                .fold(TupleWork::EMPTY, |work, field| {
+                    work.with_field(value_layout_work(field))
+                })
+                .0
+        }
+        IrType::Array(array) => array_value_work(&array.element_type, array.element_count),
+    }
+}
+
+/// An empty IR array retains a compact element type even when no elements
+/// are allocated. Each nested empty array has its own descriptor.
+fn array_value_work(element: &IrType, length: usize) -> usize {
+    array_storage_work(
+        length,
+        || value_layout_work(element),
+        || ir_type_nodes(element),
+    )
+}
+
+/// Count owned IR type nodes. An array stores its element descriptor once.
+pub(crate) fn ir_type_nodes(ty: &IrType) -> usize {
+    match ty {
+        IrType::Token | IrType::Bits(_) => 1,
+        IrType::Tuple(fields) => fields.iter().fold(1usize, |nodes, field| {
+            nodes.saturating_add(ir_type_nodes(field))
+        }),
+        IrType::Array(array) => ir_type_nodes(&array.element_type).saturating_add(1),
+    }
+}
+
+/// Bound concrete value construction at the operation that expands the layout.
+pub(crate) fn check_value_materialization(ty: &IrType) -> Result<(), String> {
+    check_materialization_work(ty, value_layout_work(ty))
+}
+
+/// Apply the same storage limit to a checked BX shape or a lowered IR layout.
+pub(crate) fn check_materialization_work(
+    ty: &impl std::fmt::Display,
+    work: usize,
+) -> Result<(), String> {
+    let limit = crate::check::MAX_TYPE_SIZE;
+    if work > limit {
+        return Err(format!(
+            "value of type {ty} exceeds the materialization limit of {limit}"
+        ));
+    }
+    Ok(())
+}
+
 /// Storage and arithmetic work of a concrete value produced inside a loop.
 /// Charge array elements through their cached type, including nominal
 /// payloads whose lowered representation is a tuple.
 pub(crate) fn constant_work(value: &IrValue) -> usize {
-    fn layout(ty: &IrType) -> usize {
-        match ty {
-            IrType::Token => 1,
-            IrType::Bits(width) => width.div_ceil(64).max(1),
-            IrType::Tuple(fields) => fields
-                .iter()
-                .fold(1usize, |work, field| work.saturating_add(layout(field))),
-            IrType::Array(array) => layout(&array.element_type)
-                .saturating_mul(array.element_count.max(1))
-                .saturating_add(1),
-        }
-    }
     match value {
         IrValue::Token => 1,
-        IrValue::Bits(bits) => bits.get_bit_count().div_ceil(64).max(1),
-        IrValue::Tuple(fields) => fields.iter().fold(1usize, |work, field| {
-            work.saturating_add(constant_work(field))
-        }),
-        IrValue::Array(array) => layout(array.element_type())
-            .saturating_mul(array.elements().len().max(1))
-            .saturating_add(1),
+        IrValue::Bits(bits) => scalar_value_work(bits.get_bit_count()),
+        IrValue::Tuple(fields) => {
+            fields
+                .iter()
+                .map(constant_work)
+                .fold(TupleWork::EMPTY, TupleWork::with_field)
+                .0
+        }
+        IrValue::Array(array) => array_value_work(array.element_type(), array.elements().len()),
     }
 }
 
@@ -1824,21 +1914,39 @@ impl TypedExpr {
             }
             K::Literal(v) => Some(v.clone()),
             K::Name(name) => Some(names.read(name, remaining)?.clone()),
-            K::Tuple(fields) => Some(IrValue::Tuple(
-                remaining.eager_values(fields, names)?.into(),
-            )),
+            K::Tuple(fields) => {
+                let mut values = Vec::new();
+                let mut work = TupleWork::EMPTY;
+                for (i, field) in fields.iter().enumerate() {
+                    let value = remaining.eager_operand(field, &fields[i + 1..], names)?;
+                    work = work.with_field(constant_work(&value));
+                    remaining.check_aggregate_work(work.0)?;
+                    values.push(value);
+                }
+                Some(IrValue::Tuple(values.into()))
+            }
             K::Array(elements) => {
                 let Type::Array { size, .. } = &self.ty else {
                     return None;
                 };
-                let mut elements = remaining.eager_values(elements, names)?;
                 let fill = size.checked_sub(elements.len())?;
-                if fill > 0 {
-                    let last = elements.last()?;
-                    remaining.charge(fill.saturating_mul(constant_work(last)))?;
-                    elements.resize(*size, last.clone());
+                let (first, rest) = elements.split_first()?;
+                let first = remaining.eager_operand(first, rest, names)?;
+                // All elements have the same layout. Preflight the written
+                // members and the ellipsis before copying a second value.
+                let element_work = constant_work(&first);
+                remaining
+                    .check_aggregate_work(element_work.saturating_mul(*size).saturating_add(1))?;
+                let mut values = Vec::with_capacity(elements.len());
+                values.push(first);
+                for (i, item) in rest.iter().enumerate() {
+                    values.push(remaining.eager_operand(item, &rest[i + 1..], names)?);
                 }
-                IrValue::make_array(&elements).ok()
+                if fill > 0 {
+                    remaining.charge(fill.saturating_mul(element_work))?;
+                    values.resize(*size, values.last()?.clone());
+                }
+                IrValue::make_array(&values).ok()
             }
             K::Index {
                 value,
@@ -1884,13 +1992,27 @@ impl TypedExpr {
                     array.elements().len(),
                 )?;
                 let replacement = replacement.constant_with_budget(names, remaining)?;
+                // Straight-line updates preserve the bounded input's layout.
+                // Counted evaluation must reserve its copy before allocation.
+                if remaining.inside_loop {
+                    remaining.charge(array_value_work(
+                        array.element_type(),
+                        array.elements().len(),
+                    ))?;
+                }
                 let mut elements = array.elements().to_vec();
                 elements[i] = replacement;
-                IrValue::make_array_typed(array.element_type().clone(), &elements).ok()
+                return IrValue::make_array_typed(array.element_type().clone(), &elements).ok();
             }
             K::Builtin { op, args } => {
                 let args = remaining.eager_values(args, names)?;
                 remaining.charge(op.evaluation_work(&args))?;
+                if let Some(work) = op.aggregate_result_work(&args, remaining.inside_loop) {
+                    remaining.charge(work)?;
+                    // The aggregate was charged before expansion, including
+                    // in loops where scalar results are charged below.
+                    return op.evaluate(&args);
+                }
                 op.evaluate(&args)
             }
             K::WidthSlice { value, start } => {
@@ -2111,6 +2233,52 @@ mod tests {
             .map_err(|e| e.to_string())?
             .join()
             .expect("constant evaluator thread completed");
+        Ok(())
+    }
+
+    #[test]
+    fn constexpr_array_builtins_charge_wide_results_before_expansion() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn sliced(x: uN[256][2], witness: uN[256][8]) -> uN[256][8] {
+    array_slice(x, u32:0, witness)
+}
+fn paired(x: uN[256][2]) -> (uN[256], uN[256])[2] { zip(x, x) }
+"#,
+        )?;
+        let checked = check_module(&module)?;
+        let word = IrValue::Bits(IrBits::zero(256));
+        let x = IrValue::make_array(&[word.clone(), word.clone()]).map_err(|e| e.to_string())?;
+        let inputs = BTreeMap::from([("x".to_owned(), ConstantBinding::Known(x))]);
+        let pair = IrValue::make_tuple(&[word.clone(), word.clone()]);
+        let pairs = IrValue::make_array(&[pair.clone(), pair]).map_err(|e| e.to_string())?;
+        let slice = IrValue::make_array(&vec![word; 8]).map_err(|e| e.to_string())?;
+
+        // Slice emits one IR operation and returns 33 value units. Zip's IR
+        // types cost six nodes per lane plus four for the result array. Its
+        // concrete result costs another 19 units including the pair tuples.
+        for (name, required, expected) in [("sliced", 34, slice), ("paired", 35, pairs)] {
+            let function = checked.functions.iter().find(|f| f.name == name).unwrap();
+            let fold = |mut budget| {
+                function
+                    .output
+                    .fold(
+                        &inputs,
+                        &mut budget,
+                        false,
+                        ConstantUse::Bx,
+                        ConstantCallees::default(),
+                        &BTreeMap::new(),
+                    )
+                    .map(|result| result.map(|folded| folded.value))
+            };
+            assert_eq!(
+                fold(required - 1),
+                Err(ConstantFailure::WorkLimit),
+                "{name}"
+            );
+            assert_eq!(fold(required), Ok(Some(expected)), "{name}");
+        }
         Ok(())
     }
 

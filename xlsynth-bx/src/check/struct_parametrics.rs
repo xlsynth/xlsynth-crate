@@ -1503,7 +1503,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 match bound {
                     BoundStructArgument::Value(bound) => {
                         let layout = self.structs.type_shape(&bound.ty, MAX_ELABORATION_DEPTH)?;
-                        nodes = nodes.saturating_add(layout.ir_nodes.max(layout.size.div_ceil(64)));
+                        nodes = nodes.saturating_add(layout.ir_nodes.max(layout.value_work));
                     }
                     BoundStructArgument::Type(ty) => {
                         nodes = nodes.saturating_add(super::source_type_nodes(ty));

@@ -8,6 +8,8 @@ use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize_in_range;
 use xlsynth_pir::{IrBits, IrValue};
 
+use crate::typed::constant_work;
+
 /// An operation with all type arguments and constexpr controls resolved.
 #[derive(Clone, Copy, Debug)]
 pub enum BuiltinOp {
@@ -47,15 +49,24 @@ pub enum BuiltinOp {
         target_signed: bool,
         width: usize,
     },
-    ArrayRev,
+    ArrayRev {
+        work: usize,
+    },
     ArraySlice {
         width: usize,
+        /// Materialization units for the checked result type.
+        value_work: usize,
     },
     /// Update at the tuple of indices in the second operand.
     ArrayUpdate {
         index_count: usize,
     },
-    Zip,
+    Zip {
+        /// Type nodes owned by the IR operations that construct the pairs.
+        work: usize,
+        /// Materialization units for the checked array of pairs.
+        value_work: usize,
+    },
 }
 
 impl BuiltinOp {
@@ -124,17 +135,17 @@ impl BuiltinOp {
                 width,
                 ..
             } => resize(builder, args[0], source_signed, width),
-            Self::ArrayRev => {
+            Self::ArrayRev { .. } => {
                 let element = *array_type(builder, args[0])?.element_type;
                 let mut values = array_elements(builder, args[0])?;
                 values.reverse();
                 builder.array(element, &values)
             }
-            Self::ArraySlice { width: 0 } => {
+            Self::ArraySlice { width: 0, .. } => {
                 let element = *array_type(builder, args[0])?.element_type;
                 builder.array(element, &[])
             }
-            Self::ArraySlice { width } => builder.array_slice(args[0], args[1], width),
+            Self::ArraySlice { width, .. } => builder.array_slice(args[0], args[1], width),
             Self::ArrayUpdate { index_count: 0 } => Ok(args[2]),
             Self::ArrayUpdate { index_count } => {
                 let indices = (0..index_count)
@@ -142,7 +153,7 @@ impl BuiltinOp {
                     .collect::<Result<Vec<_>, _>>()?;
                 builder.array_update(args[0], args[2], &indices)
             }
-            Self::Zip => {
+            Self::Zip { .. } => {
                 let lhs = array_type(builder, args[0])?;
                 let rhs = array_type(builder, args[1])?;
                 let element = Type::Tuple(vec![lhs.element_type, rhs.element_type]);
@@ -160,18 +171,41 @@ impl BuiltinOp {
 
     /// Account for temporary IR used to evaluate builtins that expand arrays.
     pub(crate) fn evaluation_work(self, args: &[IrValue]) -> usize {
-        let (array, nodes_per_element) = match self {
-            Self::ToBits { work } => return work,
-            Self::ArrayRev => (&args[0], 2),
-            Self::Zip => (&args[0], 4),
-            Self::OneHotSel | Self::PrioritySel => (&args[1], 2),
-            _ => return 1,
-        };
-        array
-            .get_element_count()
-            .unwrap_or_default()
-            .saturating_mul(nodes_per_element)
-            .saturating_add(1)
+        match self {
+            Self::ToBits { work } | Self::ArrayRev { work } | Self::Zip { work, .. } => work,
+            // Selector cases are scalar. Each lane emits an index and a
+            // projection, followed by a single scalar selection result.
+            Self::OneHotSel | Self::PrioritySel => args[1]
+                .get_element_count()
+                .unwrap_or_default()
+                .saturating_mul(2)
+                .saturating_add(1),
+            _ => 1,
+        }
+    }
+
+    /// Measure concrete aggregate results before constructing temporary IR
+    /// or copying any values. Array dimensions remain compact during costing.
+    pub(crate) fn aggregate_result_work(self, args: &[IrValue], charge_all: bool) -> Option<usize> {
+        match (self, args) {
+            (Self::ArraySlice { value_work, .. } | Self::Zip { value_work, .. }, _) => {
+                Some(value_work)
+            }
+            // Only slice and zip can grow beyond the already-bounded input
+            // values. Ordinary straight-line folding keeps its existing
+            // allowance for copying bounded operands.
+            _ if !charge_all => None,
+            (Self::ArrayRev { .. } | Self::ArrayUpdate { .. }, [array, ..]) => {
+                Some(constant_work(array))
+            }
+            (Self::Gate, [_, value @ (IrValue::Tuple(_) | IrValue::Array(_))]) => {
+                Some(constant_work(value))
+            }
+            (Self::Umulp { width } | Self::Smulp { width }, _) => {
+                Some(1 + 2 * width.div_ceil(64).max(1))
+            }
+            _ => None,
+        }
     }
 
     /// Evaluate the same checked operations at compile time. DSLX constexpr

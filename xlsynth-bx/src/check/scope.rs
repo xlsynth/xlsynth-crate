@@ -1006,7 +1006,13 @@ impl BodyChecker<'_, '_> {
             before_scope(self)?;
             let mut init = self.binding_initializer(expr, None, |checker, expr| {
                 let value = checker.expr(expr, None)?;
-                if checker.replaying_body() {
+                let charged_invoke = !checker.iteration_path.is_empty()
+                    && super::repr_bits(&value.ty).is_none()
+                    && matches!(
+                        value.runtime_result().kind,
+                        K::Call { .. } | K::ImportedCall { .. }
+                    );
+                if checker.replaying_body() && !charged_invoke {
                     let work = checker
                         .structs
                         .type_shape(&value.ty, super::MAX_ELABORATION_DEPTH)?
@@ -1628,13 +1634,11 @@ impl BodyChecker<'_, '_> {
             ),
             _ => unreachable!("projection compatibility checked"),
         };
-        Ok(sequence(
-            operands,
-            TypedExpr {
-                ty: target.clone(),
-                kind,
-            },
-        ))
+        let result = self.generated_expr(TypedExpr {
+            ty: target.clone(),
+            kind,
+        })?;
+        Ok(sequence(operands, result))
     }
 
     /// Project the members selected by a tuple pattern from its initializer.

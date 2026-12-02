@@ -2050,11 +2050,22 @@ Pure bodies follow the same element order as DSLX `map`. When the body
 instantiates hardware, place the map at an unconditional block binding,
 the block result, or inside another structural unroll.
 
-BX bounds total unrolling work per function or block, accounting for nested iterations
-and materialized constant aggregates.
+BX bounds total unrolling work per function or block, including nested
+iterations, materialized constants, and captured call results. Unrolled
+operations also have a budget of 1,048,576 IR type nodes for the runtime
+result layouts they produce, including projections for tuple selections.
+Repeated references to the same wire reuse its layout.
 
 The [pipeline fixture](tests/fixtures/mul_add.bx) exercises two stages, a separately compiled DSLX multiplier, and load enables.
 
 Hierarchy checks use the dependencies in the emitted IR. An `invoke` depends on its arguments, for example, so feedback that relies on a callee ignoring one of its arguments can be rejected. Put the register boundary on the feedback path explicitly.
 
-To bound the size of IR types and register reset values, the checker limits each concrete type to 1,048,576 units. A bit type costs its width, with a minimum of one unit. An aggregate costs one unit plus the costs of its members. An empty array still counts one element because IR retains its element type. Expanded aggregate nesting, local function call chains, and block hierarchies are limited to 64 levels. A module can elaborate up to 4,096 distinct generic block specializations. Their bodies share an expansion budget of 1,048,576 work units. Each distinct body is checked once. Calls to blocks with callbacks also charge the calling body's budget for materializing data arguments and wiring each instance's ports.
+To bound the size of IR types and register reset values, the checker limits each concrete type to 1,048,576 units. A bit type costs its width, with a minimum of one unit. An aggregate costs one unit plus the costs of its members. An empty array still counts one element because IR retains its element type.
+
+Operations that materialize an entire value, such as building a register reset
+constant, have a separate 1,048,576-unit work limit. Each aggregate value costs
+one unit plus its elements' costs. A scalar costs the number of 64-bit words
+needed to store it, with a minimum of one word. An empty array also counts
+the IR type nodes in its stored element type.
+
+Expanded aggregate nesting, local function call chains, and block hierarchies are limited to 64 levels. A module can elaborate up to 4,096 distinct generic block specializations. Their bodies share an expansion budget of 1,048,576 work units. Each distinct body is checked once. Calls to blocks with callbacks also charge the calling body's budget for materializing data arguments and wiring each instance's ports.

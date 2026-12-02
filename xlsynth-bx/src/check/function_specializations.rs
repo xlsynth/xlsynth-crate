@@ -10,9 +10,10 @@ use std::rc::Rc;
 use super::callables::{CallbackBinding, CallbackSource};
 use super::generic_blocks::{Bindings, TypeArgument};
 use super::{
-    BodyChecker, BodyKind, CheckFailure, CheckedFunction, ConstantBudgets, Declarations, Function,
-    FunctionInterface, ImportResolver, MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE,
-    StructTable, TypeResolver, TypeShape, dependency_order, source_type_nodes,
+    BodyChecker, BodyKind, CheckFailure, CheckedFunction, ConstantBudgets, Declarations,
+    ExpansionBudget, ExpansionCost, Function, FunctionInterface, ImportResolver,
+    MAX_ELABORATION_DEPTH, MAX_SPECIALIZATIONS, StructTable, TypeResolver, TypeShape,
+    dependency_order, source_type_nodes,
 };
 use crate::ast::{ConstAssert, ConstDef, EnumDef, ExternFn, Module, Type, TypeAlias};
 use crate::typed::BoundParametricValue;
@@ -133,7 +134,7 @@ pub(super) struct FunctionSpecializations<'m> {
     sources: BTreeMap<String, &'m str>,
     reserved: BTreeSet<String>,
     next_id: usize,
-    pub(super) expansion_work: usize,
+    pub(super) expansion_budget: ExpansionBudget,
     pub(super) reference_copy_work: Cell<usize>,
     pub(super) constant_budgets: ConstantBudgets,
 }
@@ -166,7 +167,7 @@ impl<'m> FunctionSpecializations<'m> {
             sources: BTreeMap::new(),
             reserved,
             next_id: 0,
-            expansion_work: 0,
+            expansion_budget: ExpansionBudget::new("function specialization"),
             reference_copy_work: Cell::new(0),
             constant_budgets: ConstantBudgets::default(),
         }
@@ -189,13 +190,11 @@ impl<'m> FunctionSpecializations<'m> {
     }
 
     pub(super) fn charge_bindings(&mut self, count: usize) -> Result<(), String> {
-        self.expansion_work = self.expansion_work.saturating_add(count);
-        if self.expansion_work > MAX_TYPE_SIZE {
-            return Err(format!(
-                "parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
-            ));
-        }
-        Ok(())
+        self.expansion_budget.charge(
+            ExpansionCost::Elaboration,
+            count,
+            "parametric bindings exceed",
+        )
     }
 
     /// Charge hashing, comparison and retained key storage before looking up

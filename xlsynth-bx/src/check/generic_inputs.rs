@@ -39,11 +39,15 @@ pub(super) enum Input<'e> {
         members: Vec<Input<'e>>,
         /// Implicit operands already budgeted while preparing this array.
         charged_fill: usize,
+        /// A whole-argument witness has already budgeted this constructor.
+        checked_type: Option<Type>,
     },
     Branches {
         expr: &'e Expr,
         selector: Option<BranchSelector>,
         results: Vec<Input<'e>>,
+        /// A whole-argument witness has already budgeted this selection.
+        checked_type: Option<Type>,
     },
 }
 
@@ -52,6 +56,15 @@ pub(super) enum Input<'e> {
 pub(super) enum InputPattern {
     Block,
     Function(Option<TypedExpr>),
+}
+
+/// The selector, its checked result type, and arm witnesses from one
+/// previously elaborated conditional argument.
+#[derive(Default)]
+struct CheckedBranches {
+    selector: Option<BranchSelector>,
+    ty: Option<Type>,
+    values: std::vec::IntoIter<TypedExpr>,
 }
 
 impl InputPattern {
@@ -71,49 +84,60 @@ impl InputPattern {
         }
     }
 
+    fn take_witness(&mut self) -> Option<TypedExpr> {
+        match self {
+            Self::Block => None,
+            Self::Function(value) => value.take(),
+        }
+    }
+
     /// Preserve the checked members when a dimension witness is a constructor.
-    fn take_members(&mut self) -> std::vec::IntoIter<TypedExpr> {
-        let members = match self {
-            Self::Function(value) => match value.take().map(|v| v.kind) {
-                Some(K::Tuple(members) | K::Array(members)) => members,
-                _ => Vec::new(),
-            },
-            Self::Block => Vec::new(),
-        };
-        members.into_iter()
+    fn take_members(&mut self) -> (Option<Type>, std::vec::IntoIter<TypedExpr>) {
+        if let Some(TypedExpr {
+            ty,
+            kind: K::Tuple(members) | K::Array(members),
+        }) = self.take_witness()
+        {
+            return (Some(ty), members.into_iter());
+        }
+        (None, Vec::new().into_iter())
     }
 
     /// Reuse the selector and results when a conditional has already
     /// supplied a whole-argument dimension witness.
-    fn take_branches(&mut self) -> (Option<BranchSelector>, std::vec::IntoIter<TypedExpr>) {
-        let Self::Function(value) = self else {
-            return (None, Vec::new().into_iter());
+    fn take_branches(&mut self) -> CheckedBranches {
+        let Some(value) = self.take_witness() else {
+            return CheckedBranches::default();
         };
-        let (selector, results) = match value.take().map(|v| v.kind) {
-            Some(K::If {
+        let (selector, results) = match value.kind {
+            K::If {
                 condition,
                 then_value,
                 else_value,
-            }) => (
-                Some(BranchSelector::If(*condition)),
+            } => (
+                BranchSelector::If(*condition),
                 vec![*then_value, *else_value],
             ),
-            Some(K::Match { subject, arms }) => {
+            K::Match { subject, arms } => {
                 let (patterns, results) = arms
                     .into_iter()
                     .map(|arm| (arm.patterns, arm.value))
                     .unzip();
                 (
-                    Some(BranchSelector::Match(MatchSelector {
+                    BranchSelector::Match(MatchSelector {
                         subject: *subject,
                         patterns,
-                    })),
+                    }),
                     results,
                 )
             }
-            _ => (None, Vec::new()),
+            _ => return CheckedBranches::default(),
         };
-        (selector, results.into_iter())
+        CheckedBranches {
+            selector: Some(selector),
+            ty: Some(value.ty),
+            values: results.into_iter(),
+        }
     }
 }
 
@@ -548,9 +572,10 @@ impl<'m> BodyChecker<'_, 'm> {
                 .any(|expr| self.contains_type_struct_constructor(expr))
         {
             let (selectors, branches) = self.result_branches(items)?;
-            return Ok(self
+            return self
                 .infer_constructors(&branches, infer_literal_widths)?
-                .map(|values| Self::rebuild_branch_results(selectors, values)));
+                .map(|values| self.rebuild_branch_results(selectors, values))
+                .transpose();
         }
         if let Some(Expr::Tuple(first)) = items.first()
             && let Some(tuples) = items
@@ -657,7 +682,11 @@ impl<'m> BodyChecker<'_, 'm> {
             pattern = InputPattern::Function(Some(self.expr(arg, None)?));
         }
         if branches && (matches!(pattern, InputPattern::Function(Some(_))) || partial_constructor) {
-            let (selector, mut checked) = pattern.take_branches();
+            let CheckedBranches {
+                selector,
+                ty: checked_type,
+                values: mut checked,
+            } = pattern.take_branches();
             match arg {
                 Expr::If {
                     then_value,
@@ -682,6 +711,7 @@ impl<'m> BodyChecker<'_, 'm> {
                         expr: arg,
                         selector,
                         results,
+                        checked_type,
                     });
                 }
                 Expr::Match { arms, .. } => {
@@ -701,13 +731,14 @@ impl<'m> BodyChecker<'_, 'm> {
                         expr: arg,
                         selector,
                         results,
+                        checked_type,
                     });
                 }
                 _ => { /* An ordinary aggregate has a single result constructor below. */ }
             }
         }
         let mut charged_fill = 0;
-        let members = match (formal, arg) {
+        let (checked_type, members) = match (formal, arg) {
             (Type::Tuple(types), Expr::Tuple(items)) => {
                 if types.len() != items.len() {
                     return Err(format!(
@@ -716,14 +747,19 @@ impl<'m> BodyChecker<'_, 'm> {
                         items.len()
                     ));
                 }
-                let mut checked = pattern.take_members();
-                types
-                    .iter()
-                    .zip(items)
-                    .map(|(ty, item)| {
-                        self.infer_input(ty, item, bindings, pattern.child(checked.next()))
-                    })
-                    .collect::<Result<_, _>>()?
+                let (checked_type, mut checked) = pattern.take_members();
+                // Descend directly so nested constructors keep one inference
+                // frame per level on the caller's stack.
+                let mut members = Vec::with_capacity(items.len());
+                for (ty, item) in types.iter().zip(items) {
+                    members.push(self.infer_input(
+                        ty,
+                        item,
+                        bindings,
+                        pattern.child(checked.next()),
+                    )?);
+                }
+                (checked_type, members)
             }
             (
                 Type::Array { element, .. } | Type::ParametricArray { element, .. },
@@ -752,13 +788,17 @@ impl<'m> BodyChecker<'_, 'm> {
                 {
                     charged_fill = size - written.len();
                 }
-                let mut checked = pattern.take_members();
-                items
-                    .iter()
-                    .map(|item| {
-                        self.infer_input(element, item, bindings, pattern.child(checked.next()))
-                    })
-                    .collect::<Result<_, _>>()?
+                let (checked_type, mut checked) = pattern.take_members();
+                let mut members = Vec::with_capacity(items.len());
+                for item in items {
+                    members.push(self.infer_input(
+                        element,
+                        item,
+                        bindings,
+                        pattern.child(checked.next()),
+                    )?);
+                }
+                (checked_type, members)
             }
             (Type::Bits { .. } | Type::Bool, _)
                 if !matches!(pattern, InputPattern::Function(Some(_))) =>
@@ -791,10 +831,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 {
                     return Ok(pattern.contextual(arg));
                 }
-                let checked = match &mut pattern {
-                    InputPattern::Block => None,
-                    InputPattern::Function(value) => value.take(),
-                };
+                let checked = pattern.take_witness();
                 let value = if let Some(checked) = checked {
                     checked
                 } else {
@@ -830,6 +867,7 @@ impl<'m> BodyChecker<'_, 'm> {
             expr: arg,
             members,
             charged_fill,
+            checked_type,
         })
     }
 
@@ -848,7 +886,7 @@ impl<'m> BodyChecker<'_, 'm> {
         if let (Type::Tuple(types), Expr::Tuple(fields)) = (formal, expr)
             && types.len() == fields.len()
         {
-            let mut checked = pattern.take_members();
+            let (checked_type, mut checked) = pattern.take_members();
             let members = types
                 .iter()
                 .zip(fields)
@@ -860,6 +898,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 expr,
                 members,
                 charged_fill: 0,
+                checked_type,
             });
         }
         // An array's element type reflects every row, even if the selected
@@ -883,7 +922,7 @@ impl<'m> BodyChecker<'_, 'm> {
     /// Assemble constructors and check previously unsized operands once the
     /// full interface is known, reusing the values that supplied its types.
     pub(super) fn finish_input(&mut self, input: Input, ty: &Type) -> Result<TypedExpr, String> {
-        let (expr, members, charged_fill) = match input {
+        let (expr, members, charged_fill, checked_type) = match input {
             Input::Checked { value, .. } if super::compatible(ty, &value.ty) => return Ok(value),
             Input::Checked {
                 expr: Some(expr),
@@ -905,13 +944,15 @@ impl<'m> BodyChecker<'_, 'm> {
                 expr,
                 members,
                 charged_fill,
-            } => (expr, members, charged_fill),
+                checked_type,
+            } => (expr, members, charged_fill, checked_type),
             Input::Branches {
                 expr,
                 selector,
                 results,
+                checked_type,
             } => {
-                return match expr {
+                let value = match expr {
                     Expr::If { condition, .. } => {
                         let condition = match selector {
                             Some(BranchSelector::If(value)) => value,
@@ -923,14 +964,14 @@ impl<'m> BodyChecker<'_, 'm> {
                             self.finish_input(results.next().expect("then branch"), ty)?;
                         let else_value =
                             self.finish_input(results.next().expect("else branch"), ty)?;
-                        Ok(TypedExpr {
+                        TypedExpr {
                             ty: ty.clone(),
                             kind: K::If {
                                 condition: Box::new(condition),
                                 then_value: Box::new(then_value),
                                 else_value: Box::new(else_value),
                             },
-                        })
+                        }
                     }
                     Expr::Match { subject, arms } => self.with_dslx_value_context(|checker| {
                         let selector = match selector {
@@ -943,9 +984,16 @@ impl<'m> BodyChecker<'_, 'm> {
                             .map(|v| checker.finish_input(v, ty))
                             .collect::<Result<Vec<_>, _>>()?;
                         Ok(selector.with_values(&mut values.into_iter()))
-                    }),
+                    })?,
                     _ => unreachable!("branches are collected from conditionals and matches"),
                 };
+                if checked_type
+                    .as_ref()
+                    .is_some_and(|prior| super::compatible(prior, ty))
+                {
+                    return Ok(value);
+                }
+                return self.generated_expr(value);
             }
         };
         if let Type::Array { size, .. } = ty {
@@ -974,6 +1022,6 @@ impl<'m> BodyChecker<'_, 'm> {
             ),
             _ => unreachable!("an aggregate formal retains its constructor after substitution"),
         };
-        self.finish_expr(expr, Some(ty), ty.clone(), kind)
+        self.finish_expr_with_witness(expr, Some(ty), ty.clone(), kind, checked_type.as_ref())
     }
 }
