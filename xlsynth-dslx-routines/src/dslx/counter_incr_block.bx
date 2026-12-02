@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use counter::Output;
+use counter_block::br_counter;
+
+// Bedrock's increment-only interface uses the same count register and
+// projection as br_counter with the decrement port disabled. MAX_VALUE and
+// MAX_INCREMENT default to all ones at their respective port widths.
+pub block br_counter_incr<V: u32 = {1}, I: u32 = {1}, MAX_VALUE: bits[V] = {!(0 as bits[V])},
+                          MAX_INCREMENT: bits[I] = {!(0 as bits[I])}, REINIT_AND_INCR: bool = {true},
+                          SATURATE: bool = {false}, WRAP: bool = {!SATURATE}>
+    (clk, reinit: bool, initial_value: bits[V], incr_valid: bool, incr: bits[I]) -> Output<V> {
+    let out = br_counter<V, I, MAX_VALUE, MAX_INCREMENT, WRAP, REINIT_AND_INCR, SATURATE>(
+        reinit, initial_value, incr_valid, incr, false, 0);
+    out
+}

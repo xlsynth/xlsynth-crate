@@ -3,6 +3,15 @@
 use std::path::Path;
 
 #[test]
+fn counter_incr_modes_prove() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter_incr_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn counter_update_modes_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/counter_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
