@@ -27,6 +27,18 @@ use crate::block::segments::{Segments, Stage, bundle_value, is_interface_project
 use crate::local_expr::{LeanOperand, LocalRenderer, RenderError, write_body_elaboration_limits};
 use crate::support::write_file;
 
+/// Five Lean source files relating readable execution to the raw block model.
+///
+/// Emission does not run Lean; callers must elaborate the generated proofs.
+pub struct LeanBlockBundle {
+    /// File names and UTF-8 source in dependency order.
+    ///
+    /// The order is `Generated.lean`, `ReadableTypes.lean`,
+    /// `ReadableGenerated.lean`, `ReadableRepresentation.lean`, then
+    /// `ReadableCorrespondence.lean`.
+    pub files: Vec<(String, String)>,
+}
+
 /// Emit a verified XLS block in the `XlsBlock` namespace.
 ///
 /// The returned source imports `XlsynthLean.IR`. Use [`write_to`] to
@@ -485,9 +497,8 @@ fn node_name(graph: &ir::NodeGraph, reference: NodeRef) -> String {
 
 /// Choose the same Lean name for a physical helper's definition and uses.
 ///
-/// Lean reserves `_root_`. Its replacement contains spaces, which
-/// [`identifier`] rejects in IR names, so another helper cannot collide with
-/// it.
+/// Lean reserves `_root_`. The replacement has spaces between words, which
+/// [`identifier`] rejects, so another helper cannot collide with it.
 pub(super) fn helper_identifier(physical: &str) -> Result<String> {
     if physical == "_root_" {
         Ok("«xls helper _root_»".into())
@@ -665,6 +676,13 @@ pub(super) fn generated_member(field: &str) -> bool {
 /// name `mk`.
 pub(super) fn structure_header(name: &str) -> String {
     format!("structure {name} where\n  Constructors.mk ::\n")
+}
+
+/// Declare a record in `XlsReadable` with source-named fields and
+/// root-qualified `Repr` deriving.
+pub(super) fn source_record(name: &str, fields: &[(String, String)]) -> Result<String> {
+    // Source modules may declare their own type named Repr.
+    record_declaration("XlsReadable", name, fields, Some("L.Repr"), &[])
 }
 
 /// Return the structure that owns the actual fields and constructor for this
@@ -941,10 +959,14 @@ fn register_update(
     }
 }
 
-/// Quote a nonempty ASCII graphic name without merging distinct source names.
+/// Quote a graphic ASCII name, preserving the comma-space separators in
+/// checked BX type names such as `Tagged<u8, 2>`.
 pub(crate) fn identifier(source: &str) -> Result<String> {
     ensure!(
-        !source.is_empty() && source.chars().all(|c| c.is_ascii_graphic()),
+        !source.is_empty()
+            && source
+                .split(", ")
+                .all(|part| part.chars().all(|c| c.is_ascii_graphic())),
         "unsupported Lean source identifier {source:?}"
     );
     // Quoting keeps source dots and keywords distinct instead of normalizing
