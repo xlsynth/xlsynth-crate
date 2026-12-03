@@ -1,0 +1,615 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Prove a forward simulation from an initialized parent trace to a child
+//! trace, then transport the child's proved observation to a parent sample.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use xlsynth_pir::IrValue;
+use xlsynth_pir::ir::{Fn, Package, Type};
+use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
+use xlsynth_pir::ir_inline::package_with_reachable_callees;
+
+use super::super::proof::MAX_PROOF_WORK;
+use super::composition::{Sample, query_name, sample};
+use super::terms::{Bindings, ProofExpr, parse_type, predicate};
+use super::{BxInvariantProof, conjunction};
+
+/// One simulation and the parent fact justified by the child's observation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Transfer {
+    pub child: String,
+    pub state: BTreeMap<String, ProofExpr>,
+    pub inputs: BTreeMap<String, ProofExpr>,
+    #[serde(default)]
+    pub history: BTreeMap<String, History>,
+    #[serde(default)]
+    pub indices: BTreeMap<String, FixedIndex>,
+    #[serde(default, rename = "match")]
+    pub matching: Option<ProofExpr>,
+    pub fact: ProofExpr,
+}
+
+/// A deterministic history variable initialized at power-up and updated from
+/// the current frame on every edge, including the first asserted reset edge.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    pub initial: ProofExpr,
+    pub next: ProofExpr,
+}
+
+/// A universally quantified trace parameter and its sample-local substitution.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FixedIndex {
+    #[serde(rename = "type")]
+    pub ty: String,
+    pub actual: ProofExpr,
+}
+
+fn build_error(error: BuilderError) -> String {
+    error.to_string()
+}
+
+/// Compile an expression in the indicated scope and check its exact IR type.
+fn typed_value(
+    expr: &ProofExpr,
+    ty: &Type,
+    builder: &mut FnBuilder,
+    package: &Package,
+    bindings: &Bindings,
+    name: &str,
+) -> Result<BValue, String> {
+    let value = expr
+        .build(builder, package, bindings)
+        .map_err(|e| format!("{name}: {e}"))?;
+    let actual = builder.get_type(value).map_err(build_error)?;
+    if actual != ty {
+        return Err(format!("{name}: expected {ty}, got {actual}"));
+    }
+    Ok(value)
+}
+
+/// Substitute the consumer's current index expressions into the universally
+/// certified fact. Neither an actual nor the resulting fact sees ghost state.
+pub(crate) fn consumer_fact(
+    builder: &mut FnBuilder,
+    package: &Package,
+    bindings: &Bindings,
+    transfer: &Transfer,
+) -> Result<BValue, String> {
+    let mut instantiated = bindings.clone();
+    for (name, index) in &transfer.indices {
+        let key = format!("index.{name}");
+        let ty = parse_type(&index.ty)?;
+        let actual = typed_value(&index.actual, &ty, builder, package, bindings, &key)?;
+        instantiated.insert(key, actual);
+    }
+    predicate(&transfer.fact, builder, package, &instantiated)
+}
+
+/// Shared transition definitions and the exact child mapping to certify.
+struct Simulation<'a> {
+    parent: &'a BxInvariantProof,
+    child: &'a BxInvariantProof,
+    package: &'a Package,
+    parent_entry: &'a Fn,
+    child_entry: &'a Fn,
+    plan: &'a Transfer,
+}
+
+/// Parent inputs sampled together at one clock edge.
+struct Drives {
+    data: Vec<BValue>,
+    reset: Option<BValue>,
+}
+
+/// All formal parameters are allocated before building any IR operations.
+struct Symbols {
+    state: Vec<BValue>,
+    current: Drives,
+    next: Option<Drives>,
+    indices: Bindings,
+    history: Bindings,
+}
+
+/// Initialization supplies the inferred types of the history carried between
+/// frames in the remaining proof obligations.
+struct Initialization {
+    query: Package,
+    history_types: BTreeMap<String, Type>,
+}
+
+/// Obligations at an arbitrary frame after establishing the initial match.
+#[derive(Clone, Copy)]
+enum StepCheck {
+    InputAdmissibility,
+    EdgeCorrespondence,
+    ObservationImplication,
+}
+
+impl StepCheck {
+    fn label(self) -> &'static str {
+        match self {
+            Self::InputAdmissibility => "input admissibility",
+            Self::EdgeCorrespondence => "edge correspondence",
+            Self::ObservationImplication => "observation implication",
+        }
+    }
+}
+
+/// Generate independent universal queries. A child observation is licensed
+/// only at a frame whose initialization or preceding edges already match.
+pub(crate) fn transfer_queries(
+    parent: &BxInvariantProof,
+    child: &BxInvariantProof,
+    package: &Package,
+    parent_entry: &str,
+    child_entry: &str,
+    transfer: &Transfer,
+) -> Result<Vec<(String, Package)>, String> {
+    let sim = Simulation {
+        parent,
+        child,
+        package,
+        parent_entry: package
+            .get_fn(parent_entry)
+            .ok_or("missing parent transition")?,
+        child_entry: package
+            .get_fn(child_entry)
+            .ok_or("missing child transition")?,
+        plan: transfer,
+    };
+    let init = sim
+        .initialization()
+        .map_err(|e| format!("initialization: {e}"))?;
+    let mut queries = vec![("initialization".to_owned(), init.query)];
+    for check in [
+        StepCheck::InputAdmissibility,
+        StepCheck::EdgeCorrespondence,
+        StepCheck::ObservationImplication,
+    ] {
+        let label = check.label();
+        let query = sim
+            .step_query(check, &init.history_types)
+            .map_err(|e| format!("{label}: {e}"))?;
+        queries.push((label.to_owned(), query));
+    }
+    Ok(queries)
+}
+
+impl Simulation<'_> {
+    fn current_drives(&self, builder: &mut FnBuilder, t: usize) -> Result<Drives, String> {
+        let h = &self.parent.harness;
+        let data = h
+            .input_indices
+            .iter()
+            .enumerate()
+            .map(|(j, &port)| {
+                builder.param(
+                    &format!("drive_{t}_{j}"),
+                    h.transition.inputs[port].ty.clone(),
+                )
+            })
+            .collect::<Result<_, _>>()
+            .map_err(build_error)?;
+        let reset = h
+            .reset_index
+            .map(|_| builder.param(&format!("reset_{t}"), Type::Bits(1)))
+            .transpose()
+            .map_err(build_error)?;
+        Ok(Drives { data, reset })
+    }
+
+    /// A single symbolic index assignment is shared by both frames. Data
+    /// and physical reset levels vary independently on consecutive edges.
+    fn symbols(
+        &self,
+        builder: &mut FnBuilder,
+        needs_next: bool,
+        history_types: &BTreeMap<String, Type>,
+    ) -> Result<Symbols, String> {
+        let state = self
+            .parent
+            .harness
+            .transition
+            .registers
+            .iter()
+            .enumerate()
+            .map(|(i, reg)| builder.param(&format!("state_{i}"), reg.ty.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(build_error)?;
+        let current = self.current_drives(builder, 0)?;
+        let next = needs_next
+            .then(|| self.current_drives(builder, 1))
+            .transpose()?;
+        let mut indices = Bindings::new();
+        for (i, (name, spec)) in self.plan.indices.iter().enumerate() {
+            let ty = parse_type(&spec.ty).map_err(|e| format!("index '{name}': {e}"))?;
+            indices.insert(
+                format!("index.{name}"),
+                builder
+                    .param(&format!("index_{i}"), ty)
+                    .map_err(build_error)?,
+            );
+        }
+        let mut history = Bindings::new();
+        for (i, (name, ty)) in history_types.iter().enumerate() {
+            history.insert(
+                format!("history.{name}"),
+                builder
+                    .param(&format!("history_{i}"), ty.clone())
+                    .map_err(build_error)?,
+            );
+        }
+        Ok(Symbols {
+            state,
+            current,
+            next,
+            indices,
+            history,
+        })
+    }
+
+    fn parent_sample(
+        &self,
+        builder: &mut FnBuilder,
+        state: &[BValue],
+        drives: &Drives,
+        indices: &Bindings,
+        budget: &mut usize,
+    ) -> Result<Sample, String> {
+        let mut result = sample(
+            self.parent,
+            self.parent_entry,
+            builder,
+            state,
+            &drives.data,
+            drives.reset,
+            budget,
+        )?;
+        result.bindings.extend(indices.clone());
+        Ok(result)
+    }
+
+    fn matches(&self, builder: &mut FnBuilder, bindings: &Bindings) -> Result<BValue, String> {
+        match &self.plan.matching {
+            Some(expr) => predicate(expr, builder, self.package, bindings),
+            None => builder.literal(IrValue::bool(true)).map_err(build_error),
+        }
+    }
+
+    /// Advance all ghost registers simultaneously using the current sample.
+    fn next_history(
+        &self,
+        builder: &mut FnBuilder,
+        current: &Bindings,
+        types: &BTreeMap<String, Type>,
+    ) -> Result<Bindings, String> {
+        self.plan
+            .history
+            .iter()
+            .map(|(name, history)| {
+                let key = format!("history.{name}");
+                let value = typed_value(
+                    &history.next,
+                    &types[name],
+                    builder,
+                    self.package,
+                    current,
+                    &key,
+                )?;
+                Ok((key, value))
+            })
+            .collect()
+    }
+
+    /// Bind child interface fields by exact name and preserve hardware order.
+    fn map_fields<'a>(
+        &self,
+        builder: &mut FnBuilder,
+        bindings: &Bindings,
+        mapping: &BTreeMap<String, ProofExpr>,
+        fields: impl ExactSizeIterator<Item = (&'a str, &'a Type)>,
+        kind: &str,
+    ) -> Result<Vec<BValue>, String> {
+        if mapping.len() != fields.len() {
+            let expected: Vec<_> = fields.map(|(name, _)| name).collect();
+            let supplied: Vec<_> = mapping.keys().collect();
+            return Err(format!(
+                "expected child {kind} mappings for {expected:?}, got {supplied:?}"
+            ));
+        }
+        fields
+            .map(|(name, ty)| {
+                let expr = mapping
+                    .get(name)
+                    .ok_or_else(|| format!("missing child {kind} mapping for '{name}'"))?;
+                typed_value(
+                    expr,
+                    ty,
+                    builder,
+                    self.package,
+                    bindings,
+                    &format!("child {kind} '{name}'"),
+                )
+            })
+            .collect()
+    }
+
+    fn child_state(
+        &self,
+        builder: &mut FnBuilder,
+        bindings: &Bindings,
+    ) -> Result<Vec<BValue>, String> {
+        let regs = self.child.harness.transition.registers.iter();
+        self.map_fields(
+            builder,
+            bindings,
+            &self.plan.state,
+            regs.map(|r| (r.name.as_str(), &r.ty)),
+            "state",
+        )
+    }
+
+    /// A child reset edge has the same assertion event as the parent edge,
+    /// translated to the child's physical polarity. Cold reset is forced.
+    fn child_sample(
+        &self,
+        builder: &mut FnBuilder,
+        bindings: &Bindings,
+        parent_reset: Option<BValue>,
+        cold: bool,
+        budget: &mut usize,
+    ) -> Result<Sample, String> {
+        let child = &self.child.harness;
+        let state = self.child_state(builder, bindings)?;
+        let ports = child
+            .input_indices
+            .iter()
+            .map(|&i| &child.transition.inputs[i]);
+        let data = self.map_fields(
+            builder,
+            bindings,
+            &self.plan.inputs,
+            ports.map(|p| (p.name.as_str(), &p.ty)),
+            "input",
+        )?;
+        let reset = match &child.transition.reset {
+            None => None,
+            Some(reset) if cold => Some(
+                builder
+                    .literal(IrValue::bool(!reset.active_low))
+                    .map_err(build_error)?,
+            ),
+            Some(reset) => match (&self.parent.harness.transition.reset, parent_reset) {
+                (Some(parent), Some(level)) if parent.active_low == reset.active_low => Some(level),
+                (Some(_), Some(level)) => Some(builder.not(level).map_err(build_error)?),
+                (None, None) => Some(
+                    builder
+                        .literal(IrValue::bool(reset.active_low))
+                        .map_err(build_error)?,
+                ),
+                _ => return Err("inconsistent parent reset interface".into()),
+            },
+        };
+        sample(
+            self.child,
+            self.child_entry,
+            builder,
+            &state,
+            &data,
+            reset,
+            budget,
+        )
+    }
+
+    /// Build the modeled successor of the parent and update its ghost history.
+    fn successor(
+        &self,
+        builder: &mut FnBuilder,
+        current: &Sample,
+        symbols: &Symbols,
+        history_types: &BTreeMap<String, Type>,
+        budget: &mut usize,
+    ) -> Result<Sample, String> {
+        let drives = symbols
+            .next
+            .as_ref()
+            .ok_or("missing successor-frame inputs")?;
+        let mut next = self.parent_sample(
+            builder,
+            &current.next_state,
+            drives,
+            &symbols.indices,
+            budget,
+        )?;
+        next.bindings
+            .extend(self.next_history(builder, &current.bindings, history_types)?);
+        Ok(next)
+    }
+
+    /// Compare the complete typed register values written by the child with
+    /// the map of the successor frame, including aggregate register contents.
+    fn correspondence(
+        &self,
+        builder: &mut FnBuilder,
+        child_next: &[BValue],
+        parent_next: &Bindings,
+    ) -> Result<Vec<BValue>, String> {
+        let mapped = self.child_state(builder, parent_next)?;
+        if child_next.len() != mapped.len() {
+            return Err("child successor state has the wrong arity".into());
+        }
+        mapped
+            .into_iter()
+            .zip(child_next)
+            .zip(&self.child.harness.transition.registers)
+            .map(|((mapped, &actual), reg)| {
+                builder.eq(mapped, actual).map_err(|e| {
+                    format!(
+                        "child register '{}' ({}) correspondence: {e}",
+                        reg.name, reg.ty
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Construct a witness for the child's initial state. Its power-up state
+    /// and reset-edge drives are the maps of the parent's power-up frame. A
+    /// clock-only child can start in any mapped state.
+    fn initialization(&self) -> Result<Initialization, String> {
+        let mut builder = FnBuilder::new(&query_name(self.package, "bx_transfer_init"));
+        let parent_reset = self.parent.harness.transition.reset.as_ref();
+        let symbols = self.symbols(&mut builder, parent_reset.is_some(), &BTreeMap::new())?;
+        let mut budget = MAX_PROOF_WORK;
+        let mut initial = self.parent_sample(
+            &mut builder,
+            &symbols.state,
+            &symbols.current,
+            &symbols.indices,
+            &mut budget,
+        )?;
+        let mut types = BTreeMap::new();
+        let mut values = Bindings::new();
+        for (name, history) in &self.plan.history {
+            // Initializers can read the parent and fixed index. All history
+            // values come into existence together, so none is in scope yet.
+            let value = history
+                .initial
+                .build(&mut builder, self.package, &initial.bindings)
+                .map_err(|e| format!("history.{name} initial: {e}"))?;
+            types.insert(
+                name.clone(),
+                builder.get_type(value).map_err(build_error)?.clone(),
+            );
+            values.insert(format!("history.{name}"), value);
+        }
+        initial.bindings.extend(values);
+        let mut assumptions = vec![initial.legal];
+        if let (Some(level), Some(reset)) = (symbols.current.reset, parent_reset) {
+            assumptions.push(if reset.active_low {
+                builder.not(level).map_err(build_error)?
+            } else {
+                level
+            });
+        }
+        let child_reset = self
+            .child
+            .harness
+            .transition
+            .reset
+            .is_some()
+            .then(|| {
+                self.child_sample(
+                    &mut builder,
+                    &initial.bindings,
+                    symbols.current.reset,
+                    true,
+                    &mut budget,
+                )
+            })
+            .transpose()?;
+        let first = if parent_reset.is_some() {
+            self.successor(&mut builder, &initial, &symbols, &types, &mut budget)?
+        } else {
+            initial
+        };
+        assumptions.push(first.legal);
+        let mut checks = vec![self.matches(&mut builder, &first.bindings)?];
+        if let Some(reset_sample) = child_reset {
+            // The independently proved child guarantee is available only
+            // after establishing this initialized child frame.
+            checks.extend([reset_sample.legal, reset_sample.edge_ok]);
+            checks.extend(self.correspondence(
+                &mut builder,
+                &reset_sample.next_state,
+                &first.bindings,
+            )?);
+        }
+        Ok(Initialization {
+            query: self.finish(builder, &assumptions, &checks)?,
+            history_types: types,
+        })
+    }
+
+    /// Current-match plus legal input licenses the child guarantee. That fact
+    /// may establish the next match. No successor observation is assumed.
+    fn step_query(
+        &self,
+        goal: StepCheck,
+        types: &BTreeMap<String, Type>,
+    ) -> Result<Package, String> {
+        let mut builder = FnBuilder::new(&query_name(self.package, "bx_transfer_step"));
+        let symbols = self.symbols(
+            &mut builder,
+            matches!(goal, StepCheck::EdgeCorrespondence),
+            types,
+        )?;
+        let mut budget = MAX_PROOF_WORK;
+        let mut current = self.parent_sample(
+            &mut builder,
+            &symbols.state,
+            &symbols.current,
+            &symbols.indices,
+            &mut budget,
+        )?;
+        // Save observable parent data and the fixed index as the fact's
+        // environment before introducing any auxiliary history.
+        let observations = current.bindings.clone();
+        current.bindings.extend(symbols.history.clone());
+        let mut assumptions = vec![
+            current.legal,
+            self.matches(&mut builder, &current.bindings)?,
+        ];
+        let child = self.child_sample(
+            &mut builder,
+            &current.bindings,
+            symbols.current.reset,
+            false,
+            &mut budget,
+        )?;
+        let checks = match goal {
+            StepCheck::InputAdmissibility => vec![child.legal],
+            StepCheck::EdgeCorrespondence => {
+                assumptions.extend([child.legal, child.property]);
+                let next = self.successor(&mut builder, &current, &symbols, types, &mut budget)?;
+                assumptions.push(next.legal);
+                let mut checks =
+                    self.correspondence(&mut builder, &child.next_state, &next.bindings)?;
+                checks.push(self.matches(&mut builder, &next.bindings)?);
+                checks
+            }
+            StepCheck::ObservationImplication => {
+                assumptions.extend([child.legal, child.property]);
+                vec![predicate(
+                    &self.plan.fact,
+                    &mut builder,
+                    self.package,
+                    &observations,
+                )?]
+            }
+        };
+        self.finish(builder, &assumptions, &checks)
+    }
+
+    fn finish(
+        &self,
+        mut builder: FnBuilder,
+        assumptions: &[BValue],
+        checks: &[BValue],
+    ) -> Result<Package, String> {
+        let premise = conjunction(&mut builder, assumptions).map_err(build_error)?;
+        let conclusion = conjunction(&mut builder, checks).map_err(build_error)?;
+        let skipped = builder.not(premise).map_err(build_error)?;
+        let goal = builder.or(skipped, conclusion).map_err(build_error)?;
+        let function = builder
+            .build_in_package(goal, self.package)
+            .map_err(build_error)?;
+        package_with_reachable_callees(self.package, &function)
+    }
+}

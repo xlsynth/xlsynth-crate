@@ -3,7 +3,12 @@
 //! Word-level base and induction obligations for persistent BX invariant
 //! blocks.
 
-use std::collections::{BTreeSet, HashMap};
+pub(crate) mod composition;
+pub(crate) mod rules;
+pub(crate) mod terms;
+pub(crate) mod transfer;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
@@ -60,6 +65,8 @@ pub struct BxInvariantProof {
     transition_package: Package,
     has_bounds: bool,
     frame_work: usize,
+    /// Independent child harnesses referenced by this plan.
+    children: BTreeMap<String, BxInvariantProof>,
 }
 
 /// Base checks the initialized trace. The two step obligations start in an
@@ -114,7 +121,9 @@ pub fn prepare_selected_invariant_proofs(
                     format!("{}: no #[invariant] block named '{name}'", path.display())
                 })?;
             let outputs = match tactic {
-                Some(InvariantTactic::Induct { lemmas }) => Some(invariant.lemma_outputs(lemmas)?),
+                Some(InvariantTactic::Induct { lemmas, .. }) => {
+                    Some(invariant.lemma_outputs(lemmas)?)
+                }
                 None => None,
             };
             (std::slice::from_ref(invariant), outputs)
@@ -129,11 +138,36 @@ pub fn prepare_selected_invariant_proofs(
                     if let Some(outputs) = &lemma_outputs {
                         harness.retain_lemmas(outputs, &hardware)?;
                     }
-                    BxInvariantProof::new(
-                        harness,
-                        Arc::clone(&hardware),
-                        selection.and_then(|s| s.tactic),
-                    )
+                    let tactic = selection.and_then(|s| s.tactic);
+                    let mut proof = BxInvariantProof::new(harness, Arc::clone(&hardware), tactic)?;
+                    if let Some(InvariantTactic::Induct { transfers, .. }) = tactic {
+                        for transfer in transfers.values() {
+                            let child = &transfer.child;
+                            if child == &program.name {
+                                return Err(format!(
+                                    "UseInvariant cannot use its own invariant '{child}'"
+                                ));
+                            }
+                            if proof.children.contains_key(child) {
+                                continue;
+                            }
+                            let decl = invariants
+                                .iter()
+                                .find(|p| &p.name == child)
+                                .ok_or_else(|| format!("unknown child invariant '{child}'"))?;
+                            let harness = InvariantHarness::prepare(
+                                decl,
+                                &compiled.checked,
+                                &hardware,
+                                path,
+                            )?;
+                            proof.children.insert(
+                                child.clone(),
+                                BxInvariantProof::new(harness, Arc::clone(&hardware), None)?,
+                            );
+                        }
+                    }
+                    Ok(proof)
                 })
                 .map_err(|e| {
                     format!(
@@ -298,6 +332,7 @@ impl BxInvariantProof {
             transition_package: package,
             has_bounds,
             frame_work,
+            children: BTreeMap::new(),
         })
     }
 
@@ -524,6 +559,7 @@ mod tests {
     use super::BxInvariantObligation::{Base, LemmaStep, PropertyStep};
     use super::*;
     use crate::empty_package;
+    use crate::invariant_prover::{ProofExpr, Rule};
     use xlsynth_pir::IrBits;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
@@ -632,12 +668,36 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
         const PROPERTY: u8 = 4;
         for selected in [Vec::new(), vec!["valid".to_string()]] {
             let tactic = InvariantTactic::Induct {
+                spdx: None,
                 lemmas: selected.clone(),
+                subgoals: Default::default(),
+                theorems: Default::default(),
+                transfers: Default::default(),
             };
             let proof = bounds_proof(Some(&tactic))?;
             let relation_holds = |mask| selected.is_empty() || mask & LEMMA == 0;
             for kind in [Base, LemmaStep, PropertyStep] {
                 let query = proof.induct_query(kind)?;
+                // Cutting on true preserves each obligation's truth table,
+                // including the independently checked cold reset edge.
+                let cut = Rule::Have {
+                    fact: ProofExpr::Literal {
+                        literal: "bits[1]:1".into(),
+                    },
+                    proof: Default::default(),
+                    then: Default::default(),
+                };
+                let package = &proof.transition_package;
+                let leaves = composition::induction_queries(
+                    &proof,
+                    package.get_top_fn().unwrap(),
+                    package,
+                    kind,
+                    &cut,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
                 // The implication observes one arbitrary state and has no
                 // history.
                 let first_masks = if kind == PropertyStep { 0..1 } else { 0..8 };
@@ -669,6 +729,19 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
                         assert_eq!(
                             result.value,
                             IrValue::bool(expected),
+                            "{kind:?}, lemmas {selected:?}, masks {first}, {last}"
+                        );
+                        let mut closed = true;
+                        for (label, leaf) in &leaves {
+                            let FnEvalResult::Success(result) =
+                                eval_fn_in_package(leaf, leaf.get_top_fn().unwrap(), &args)
+                            else {
+                                return Err(format!("could not evaluate Induct {kind:?} {label}"));
+                            };
+                            closed &= result.value == IrValue::bool(true);
+                        }
+                        assert_eq!(
+                            closed, expected,
                             "{kind:?}, lemmas {selected:?}, masks {first}, {last}"
                         );
                     }

@@ -2,6 +2,7 @@
 
 //! Bounded checking and k-induction for clocked BX invariants.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -13,6 +14,12 @@ use xlsynth_prover::prover::Prover;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 
 use crate::BxInvariantObligation::{Base, LemmaStep, PropertyStep};
+use crate::test_runner::invariant::composition;
+pub use crate::test_runner::invariant::{
+    rules::{Rule, Sample, Theorem},
+    terms::ProofExpr,
+    transfer::{FixedIndex, History, Transfer},
+};
 use crate::{
     BxInvariantProof, BxInvariantSuite, ImportOptions, ResetBehavior, empty_package,
     prepare_invariant_proofs,
@@ -31,7 +38,30 @@ pub enum InvariantMode {
 pub enum InvariantTactic {
     /// The conjunction of the named `#[lemma]` observations is inductive and
     /// implies the property. An empty conjunction is true.
-    Induct { lemmas: Vec<String> },
+    Induct {
+        /// Optional license header for a checked-in tactic file.
+        #[serde(rename = "_spdx", default)]
+        spdx: Option<String>,
+        lemmas: Vec<String>,
+        #[serde(default)]
+        subgoals: Subgoals,
+        #[serde(default)]
+        theorems: BTreeMap<String, Theorem>,
+        #[serde(default)]
+        transfers: BTreeMap<String, Transfer>,
+    },
+}
+
+/// Proofs of the three induction obligations. Each defaults to a solver query.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Subgoals {
+    #[serde(default)]
+    pub initialization: Rule,
+    #[serde(default)]
+    pub preservation: Rule,
+    #[serde(default)]
+    pub property: Rule,
 }
 
 /// A root invariant named by its BX declaration and its optional proof tactic.
@@ -218,12 +248,36 @@ pub fn check_invariant(
     max_depth: NonZeroUsize,
     mut solve: impl FnMut(&Package) -> Result<InvariantQueryResult, String>,
 ) -> Result<InvariantResult, String> {
-    if let Some(InvariantTactic::Induct { lemmas }) = &property.tactic {
+    if let Some(InvariantTactic::Induct {
+        lemmas,
+        subgoals,
+        theorems,
+        transfers,
+        ..
+    }) = &property.tactic
+    {
         if mode == InvariantMode::Bmc {
             return Err("Induct requires induction mode".into());
         }
-        return check_induct(property, lemmas, solve);
+        if subgoals == &Subgoals::default() && theorems.is_empty() && transfers.is_empty() {
+            return check_induct(property, lemmas, solve);
+        }
+        return composition::check_plan(
+            property, subgoals, theorems, transfers, max_depth, &mut solve,
+        );
     }
+    check_direct(property, mode, max_depth, &mut solve)
+}
+
+pub(crate) type Solver<'a> = dyn FnMut(&Package) -> Result<InvariantQueryResult, String> + 'a;
+
+/// Independently prove a harness from its own transition and observations.
+pub(crate) fn check_direct(
+    property: &BxInvariantProof,
+    mode: InvariantMode,
+    max_depth: NonZeroUsize,
+    solve: &mut Solver<'_>,
+) -> Result<InvariantResult, String> {
     let mut helpers_proved = !property.has_lemmas();
     let last = max_depth.get();
     let first = if mode == InvariantMode::Bmc { last } else { 1 };

@@ -10,6 +10,9 @@ use std::process::Command;
 
 use anyhow::Result;
 
+#[path = "bx_invariant/composition.rs"]
+mod composition;
+
 const PARITY: &str = r#"#[invariant]
 block parity_equivalent(clk, rst, toggle: bool) -> bool {
     reg lhs: u2 = u2:0;

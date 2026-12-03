@@ -595,8 +595,9 @@ xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
 - `--invariant NAME` checks the private `#[invariant]` block with that exact
   name. By default the command checks every invariant in the input file.
 - `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the
-  block selected by `--invariant`. The `Induct` tactic uses induction mode and
-  checks a single clock step for every valid `--max-depth` setting.
+  block selected by `--invariant`. In induction mode, `Induct` checks one
+  clock step on the selected block. Each child used by `UseInvariant` is
+  proved independently by k-induction up to `--max-depth`.
 - `--max-depth <K>` sets the maximum induction depth or the number of BMC
   samples. The default is 16. When the block declares reset, its initial reset
   edge precedes the first sample.
