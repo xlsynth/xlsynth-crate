@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx-fuzz"
-version = "0.89.0"
+version = "0.90.0"
 publish = false
 edition = "2024"
 
@@ -11,9 +11,9 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 num-bigint = "0.4.6"
 tempfile = "3.20"
-xlsynth = { path = "../../xlsynth", version = "0.89.0" }
-xlsynth-bx = { path = "..", version = "0.89.0" }
-xlsynth-pir = { path = "../../xlsynth-pir", version = "0.89.0" }
+xlsynth = { path = "../../xlsynth", version = "0.90.0" }
+xlsynth-bx = { path = "..", version = "0.90.0" }
+xlsynth-pir = { path = "../../xlsynth-pir", version = "0.90.0" }
 
 [workspace]
 members = ["."]
