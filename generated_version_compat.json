@@ -1,4 +1,8 @@
 {
+  "0.89.0": {
+    "xlsynth_release_version": "0.65.2",
+    "crate_release_datetime": "2026-12-02 15:39:25 PST"
+  },
   "0.88.0": {
     "xlsynth_release_version": "0.65.2",
     "crate_release_datetime": "2026-12-01 19:39:30 PST"
