@@ -686,6 +686,39 @@ gives the input fields `x` and `y` and output field `out`, all of type
 BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
 `x`. See the [offline interface check](../scripts/bx_contract).
 
+### `bx-verify-link` checks a Lean contract before emitting linked IR
+
+Run this example in the [delay example directory](../xlsynth-lean/examples/block_contract).
+The caller's build selects the BX file and specification. Keep them fixed
+when trying another implementation and proof.
+
+```shell
+xlsynth-driver bx-verify-link caller.bx --extern delay --link-ir delay.ir \
+  --spec-dir spec --proof-dir proof --lean /path/to/bin/lean --work-dir work \
+  > linked.ir
+```
+
+All six options in the example are required. The optional `--clock-reset`
+accepts only `sync_high_v1` (the default). DSLX paths and warning handling
+are the same as for `bx-extern-to-lean`.
+
+- `--extern` selects a leaf instantiated directly by the BX top.
+- `--link-ir` supplies the package with the implementation.
+- `--spec-dir` supplies the owner's Lean sources, including `Spec.lean`
+  defining `Spec.Holds` over the generated public interface.
+- `--proof-dir` supplies the implementation proof, including `Proof.lean`
+  proving `Proof.satisfies : Target.Satisfies`.
+- `--lean` selects the Lean executable. Only use trusted sources. Checking
+  can execute code.
+- `--work-dir` names an empty or new directory. Inspect the generated child
+  model, binding, target and build products there.
+
+Check the exit status and use the returned package directly. The driver
+extracts the selected child from that exact serialization. It writes proof
+diagnostics to stderr and emits IR on stdout only on success. The proof
+covers the child from the first clock after reset. Check the parent wiring
+and all assumptions separately. See the [contract example and limits](../xlsynth-lean/README.md#check-a-bx-extern-block-against-a-lean-specification).
+
 ### `ir-block-to-lean`: Block IR to Lean
 
 Generate a raw Lean clock-step model for a block in a saved XLS IR package. The model imports the project module `XlsynthLean.IR`.

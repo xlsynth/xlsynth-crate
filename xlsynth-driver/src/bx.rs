@@ -118,6 +118,35 @@ pub fn extern_to_lean_command() -> Command {
     )
 }
 
+pub fn verify_link_command() -> Command {
+    let path = |name: &'static str, help: &'static str| {
+        Arg::new(name)
+            .long(name)
+            .required(true)
+            .value_parser(value_parser!(PathBuf))
+            .help(help)
+    };
+    block_contract_args(
+        Command::new("bx-verify-link").about(
+            "Writes linked caller IR only after checking a direct child's Lean trace contract",
+        ),
+    )
+    .arg(link_ir_arg().required(true))
+    .arg(path(
+        "spec-dir",
+        "Owner's Lean specification directory containing Spec.lean",
+    ))
+    .arg(path(
+        "proof-dir",
+        "Trusted Lean proof sources including Proof.lean",
+    ))
+    .arg(path(
+        "work-dir",
+        "Fresh directory for the generated models and proof build",
+    ))
+    .arg(path("lean", "Path to the Lean executable"))
+}
+
 fn checked_contract(input: &BxInput<'_>) -> Result<xlsynth_bx::CheckedModule> {
     let module =
         xlsynth_bx::check_source_file_with_options(&input.source, input.path, &input.imports)
@@ -131,6 +160,39 @@ pub fn extern_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) ->
         let module = checked_contract(&input)?;
         let name = matches.get_one::<String>("extern").unwrap();
         write_stdout(&block::emit_extern_interface(&module, name)?);
+        Ok(())
+    })
+}
+
+pub fn verify_link(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    with_bx_input(matches, config, |input| {
+        let module = checked_contract(&input)?;
+        let name = matches.get_one::<String>("extern").unwrap();
+        let verified = block::verify_link(
+            &module,
+            input.package,
+            name,
+            block::BlockProof {
+                lean: matches.get_one::<PathBuf>("lean").expect("required --lean"),
+                spec_dir: matches
+                    .get_one::<PathBuf>("spec-dir")
+                    .expect("required --spec-dir"),
+                proof_dir: matches
+                    .get_one::<PathBuf>("proof-dir")
+                    .expect("required --proof-dir"),
+                work_dir: matches
+                    .get_one::<PathBuf>("work-dir")
+                    .expect("required --work-dir"),
+            },
+        )?;
+        eprintln!(
+            "{}\n{}{}",
+            verified.proof.lean_version, verified.proof.stdout, verified.proof.stderr
+        );
+        if let Some(count) = verified.proof.native_checks_replayed {
+            eprintln!("Verified Proof.satisfies for '{name}' and replayed {count} native checks.");
+        }
+        write_stdout(&verified.ir);
         Ok(())
     })
 }

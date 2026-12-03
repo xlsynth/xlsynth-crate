@@ -13,6 +13,9 @@ use crate::process::{resolve_lean_executable, run_lean_process};
 use crate::support::{AIG_PROOF_SUPPORT, IR_SUPPORT, write_file};
 use crate::{InterfaceDirection, LeanError, LeanModuleName};
 
+mod block;
+pub(crate) use block::{BlockProofModules, check_block_proof};
+
 const CHECK_SOURCE: &str = r#"-- SPDX-License-Identifier: Apache-2.0
 
 import Target
@@ -321,16 +324,42 @@ fn run_prepared_proof(
     let lean_executable = resolve_lean_executable(lean_executable)?;
     let work_root = absolute_path(work_root)?;
     prepare_empty_work_directory(&work_root)?;
-    let (ir_audit, fixed_files) = match proof_sources {
-        ProofInputs::Aig(_) => (None, &[][..]),
-        ProofInputs::Ir(ir, policy) => (Some((&ir.theorem, policy)), FIXED_IR_PROOF_FILES),
+    let fixed_files = match proof_sources {
+        ProofInputs::Aig(_) => &[][..],
+        ProofInputs::Ir(..) => FIXED_IR_PROOF_FILES,
     };
     copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
-    let module_roots = [work_root.as_path()];
+    run_with_diagnostics(&lean_executable, &work_root, |result| {
+        let generated_modules = modules.iter().map(PathBuf::from).collect::<Vec<_>>();
+        for relative in &generated_modules {
+            compile_module(
+                &lean_executable,
+                &work_root,
+                relative,
+                "generated target compilation",
+                result,
+            )?;
+        }
+        check_proof_against_target(
+            &lean_executable,
+            &work_root,
+            &generated_modules,
+            proof_sources,
+            result,
+        )
+    })
+}
+
+/// Preserve the Lean version and completed steps' diagnostics on failure.
+fn run_with_diagnostics(
+    lean: &Path,
+    work: &Path,
+    run: impl FnOnce(&mut LeanProofOutput) -> Result<(), LeanError>,
+) -> Result<LeanProofOutput, LeanProofFailure> {
     let version_output = run_lean_process(
-        &lean_executable,
-        &work_root,
-        &module_roots,
+        lean,
+        work,
+        &[work],
         "version query",
         &[OsString::from("--version")],
     )?;
@@ -341,50 +370,29 @@ fn run_prepared_proof(
         stderr: String::new(),
     };
 
-    let generated_modules = modules.iter().map(PathBuf::from).collect::<Vec<_>>();
-    for relative in &generated_modules {
-        compile_module(
-            &lean_executable,
-            &work_root,
-            relative,
-            "generated target compilation",
-            &mut result,
-        )
-        .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    }
-    // Keep the original generated declarations in the driver before Lean reads
-    // any helper, including during dependency discovery.
-    let target_objects = read_compiled_modules(&work_root, &generated_modules)
-        .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    let proof_modules = stage_proof_sources(proof_sources, &work_root, artifacts)
-        .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    let ordered_proof_modules = order_proof_modules(
-        &lean_executable,
-        &work_root,
-        &proof_modules,
-        &generated_modules,
-    )
-    .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    for relative in ordered_proof_modules {
-        compile_module(
-            &lean_executable,
-            &work_root,
-            &relative,
-            "user proof compilation",
-            &mut result,
-        )
-        .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    }
-    verify_compiled_proof(
-        &lean_executable,
-        &work_root,
-        target_objects,
-        &proof_modules,
-        ir_audit,
-        &mut result,
-    )
-    .map_err(|error| LeanProofFailure::with_output(error, &result))?;
+    run(&mut result).map_err(|error| LeanProofFailure::with_output(error, &result))?;
     Ok(result)
+}
+
+/// Freeze the compiled target before Lean sees candidate code, including
+/// during dependency discovery. Kernel replay uses these original objects.
+fn check_proof_against_target(
+    lean: &Path,
+    work: &Path,
+    target_modules: &[PathBuf],
+    proof_sources: ProofInputs<'_>,
+    result: &mut LeanProofOutput,
+) -> Result<(), LeanError> {
+    let ir_audit = match proof_sources {
+        ProofInputs::Aig(_) => None,
+        ProofInputs::Ir(ir, policy) => Some((&ir.theorem, policy)),
+    };
+    let target_objects = read_compiled_modules(work, target_modules)?;
+    let proof_modules = stage_proof_sources(proof_sources, work, target_modules)?;
+    for relative in order_proof_modules(lean, work, &proof_modules, target_modules)? {
+        compile_module(lean, work, &relative, "user proof compilation", result)?;
+    }
+    verify_compiled_proof(lean, work, target_objects, &proof_modules, ir_audit, result)
 }
 
 /// Reads the public .olean and any split module parts that Lean emitted.
@@ -586,7 +594,7 @@ fn copy_prepared_target(
 fn stage_proof_sources(
     sources: ProofInputs<'_>,
     work_root: &Path,
-    artifacts: &[&str],
+    target_modules: &[PathBuf],
 ) -> Result<Vec<PathBuf>, LeanError> {
     let (root, entry, helpers, theorem) = match sources {
         ProofInputs::Aig(s) => (&s.root, &s.body, &s.modules, None),
@@ -604,12 +612,7 @@ fn stage_proof_sources(
     let mut staged = BTreeMap::<PathBuf, PathBuf>::new();
     let mut modules = vec![PathBuf::from("UserProof.lean")];
     let mut imports = Vec::new();
-    let reserved = artifacts
-        .iter()
-        .copied()
-        .chain(["UserProof.lean"])
-        .map(PathBuf::from)
-        .collect::<BTreeSet<_>>();
+    let reserved = target_modules.iter().collect::<BTreeSet<_>>();
     // The named entry module comes first so the verifier can check the
     // selected declaration's module of origin independently of user syntax.
     let entry_module = theorem.map(|_| entry.as_path());
@@ -656,12 +659,7 @@ fn stage_proof_sources(
         }
     }
     for (relative, source_path) in staged {
-        let contents = fs::read(&source_path).map_err(|source| LeanError::Io {
-            operation: "reading Lean proof input",
-            path: source_path,
-            source,
-        })?;
-        write_file(work_root, &relative, &contents)?;
+        copy_source(source_path, work_root, &relative)?;
     }
     let body_source = match theorem {
         Some(name) => format!("_root_.{}", crate::gate_fn::quoted_lean_name(name.as_str())),
@@ -674,6 +672,15 @@ fn stage_proof_sources(
     let source = user_proof_source(&body_source, &imports);
     write_file(work_root, Path::new("UserProof.lean"), source.as_bytes())?;
     Ok(modules)
+}
+
+fn copy_source(source_path: PathBuf, work: &Path, relative: &Path) -> Result<(), LeanError> {
+    let contents = fs::read(&source_path).map_err(|source| LeanError::Io {
+        operation: "reading Lean proof input",
+        path: source_path,
+        source,
+    })?;
+    write_file(work, relative, &contents)
 }
 
 /// Generates the imports and fixed theorem declaration around a Lean term.

@@ -18,5 +18,5 @@ jobs:
           persist-credentials: false
       - name: Fetch build dependencies
         run: docker build -f scripts/bx_contract/Dockerfile -t bx-contract .
-      - name: Build and check the BX interface offline
+      - name: Build the driver and check the BX interface and proofs offline
         run: docker run --rm --network=none bx-contract
