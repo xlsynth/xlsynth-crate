@@ -6,6 +6,7 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
+use serde::Deserialize;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::Package;
 use xlsynth_prover::prover::Prover;
@@ -22,6 +23,22 @@ use crate::{
 pub enum InvariantMode {
     Bmc,
     Induction,
+}
+
+/// A proof strategy for the original Boolean result of one BX invariant.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "tactic", deny_unknown_fields)]
+pub enum InvariantTactic {
+    /// The conjunction of the named `#[lemma]` observations is inductive and
+    /// implies the property. An empty conjunction is true.
+    Induct { lemmas: Vec<String> },
+}
+
+/// A root invariant named by its BX declaration and its optional proof tactic.
+#[derive(Clone, Copy)]
+pub struct InvariantSelection<'a> {
+    pub name: &'a str,
+    pub tactic: Option<&'a InvariantTactic>,
 }
 
 /// Result of asking the solver whether the Boolean top function is universally
@@ -161,6 +178,38 @@ fn solve_query(package: &Package, prover: &dyn Prover) -> Result<InvariantQueryR
     }
 }
 
+/// Check that reset establishes the relation, one clock preserves it, and it
+/// implies the original property at every legal sample.
+fn check_induct(
+    property: &BxInvariantProof,
+    lemmas: &[String],
+    mut solve: impl FnMut(&Package) -> Result<InvariantQueryResult, String>,
+) -> Result<InvariantResult, String> {
+    for (obligation, label) in [
+        (Base, "Induct reset establishment"),
+        (LemmaStep, "Induct clock preservation"),
+        (PropertyStep, "Induct property implication"),
+    ] {
+        let result = match property.induct_query(obligation) {
+            Ok(query) => solve(&query).map_err(|e| format!("{label}: {e}"))?,
+            Err(reason) => InvariantQueryResult::Inconclusive(reason),
+        };
+        let reason = match result {
+            InvariantQueryResult::Proved => continue,
+            InvariantQueryResult::Counterexample(_) => {
+                // Even a reachable failure of the proposed relation can leave
+                // the original property true.
+                format!("failed for lemmas {lemmas:?}")
+            }
+            InvariantQueryResult::Inconclusive(reason) => reason,
+        };
+        return Ok(InvariantResult::Inconclusive {
+            reason: format!("{label}: {reason}"),
+        });
+    }
+    Ok(InvariantResult::Proved { depth: 1 })
+}
+
 /// Checks initialized prefixes and establishes every helper before using it
 /// to strengthen the main induction step. Only a base witness is reachable.
 pub fn check_invariant(
@@ -169,6 +218,12 @@ pub fn check_invariant(
     max_depth: NonZeroUsize,
     mut solve: impl FnMut(&Package) -> Result<InvariantQueryResult, String>,
 ) -> Result<InvariantResult, String> {
+    if let Some(InvariantTactic::Induct { lemmas }) = &property.tactic {
+        if mode == InvariantMode::Bmc {
+            return Err("Induct requires induction mode".into());
+        }
+        return check_induct(property, lemmas, solve);
+    }
     let mut helpers_proved = !property.has_lemmas();
     let last = max_depth.get();
     let first = if mode == InvariantMode::Bmc { last } else { 1 };

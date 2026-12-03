@@ -45,6 +45,226 @@ fn run(
     Ok((stdout, stderr))
 }
 
+const TACTIC_SUITE: &str = r#"enum Drive : u2 { Hold = 0, Swap = 3 }
+#[invariant]
+block registers_stay_clear_other(clk, rst) -> bool {
+    #[lemma] let decoy = true;
+    false
+}
+#[invariant]
+block registers_stay_clear(clk, rst, drive: Drive) -> bool {
+    reg a: bool = false;
+    reg b: bool = false;
+    if drive == Drive::Swap {
+        a := b;
+        b := a;
+    }
+    #[lemma] let a_clear = !a;
+    #[lemma] let b_clear = !b;
+    #[lemma] let a_set = a;
+    !(a || b) && (drive == Drive::Hold || drive == Drive::Swap)
+}
+"#;
+
+#[test]
+fn induct_checks_the_selected_relation_and_exact_property() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let flags = [
+        "--invariant=registers_stay_clear",
+        "--tactic_json=tactic.json",
+    ];
+    let tactic_path = dir.path().join("tactic.json");
+    fs::write(
+        &tactic_path,
+        r#"{"tactic":"Induct","lemmas":["a_clear","b_clear"]}"#,
+    )?;
+    let (status, _) = run(dir.path(), TACTIC_SUITE, "bx-prove-invariant", &flags, true)?;
+    assert_eq!(
+        status,
+        "invariant registers_stay_clear ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+
+    // Reset clears a. Either bit can feed the other, so both clear bits are
+    // needed for the relation to be closed under a clock. The empty relation
+    // cannot imply the property on an arbitrary state, even though the
+    // property itself is inductive.
+    for (lemmas, obligation) in [
+        (vec!["a_set"], "Induct reset establishment"),
+        (vec!["a_clear"], "Induct clock preservation"),
+        (vec![], "Induct property implication"),
+    ] {
+        let tactic = serde_json::json!({"tactic": "Induct", "lemmas": lemmas});
+        fs::write(&tactic_path, serde_json::to_vec(&tactic)?)?;
+        let (status, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &flags,
+            false,
+        )?;
+        assert_eq!(
+            status,
+            "invariant registers_stay_clear ... INCONCLUSIVE\n0 proved; 0 bounded; 0 disproved; 1 inconclusive; 0 errors\n"
+        );
+        let expected = format!("{obligation}: failed for lemmas {lemmas:?}");
+        assert!(
+            diagnostic.lines().any(|line| line == expected),
+            "{diagnostic}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn induct_resolves_lemmas_only_on_the_selected_invariant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("tactic.json"),
+        r#"{"tactic":"Induct","lemmas":["decoy"]}"#,
+    )?;
+    for (selector, expected) in [
+        (
+            "--invariant=registers_stay_clear",
+            "unknown lemma 'decoy' in invariant 'registers_stay_clear'",
+        ),
+        (
+            "--invariant=registers_stay",
+            "no #[invariant] block named 'registers_stay'",
+        ),
+    ] {
+        let (_, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &[selector, "--tactic_json=tactic.json"],
+            false,
+        )?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
+fn tactic_json_requires_a_named_induction_goal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("tactic.json");
+    fs::write(&path, r#"{"tactic":"Induct","lemmas":[]}"#)?;
+    let tactic = "--tactic_json=tactic.json";
+    let goal = "--invariant=registers_stay_clear";
+    for (flags, expected) in [
+        (vec![tactic], "--invariant"),
+        (
+            vec![tactic, goal, "--mode=bmc"],
+            "Induct requires --mode induction",
+        ),
+    ] {
+        let (_, diagnostic) = run(
+            dir.path(),
+            TACTIC_SUITE,
+            "bx-prove-invariant",
+            &flags,
+            false,
+        )?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    fs::write(
+        &path,
+        r#"{"tactic":"Induct","lemmas":[],"property":"registers_stay_clear_other"}"#,
+    )?;
+    let (_, diagnostic) = run(
+        dir.path(),
+        TACTIC_SUITE,
+        "bx-prove-invariant",
+        &[tactic, goal],
+        false,
+    )?;
+    assert!(
+        diagnostic.contains("unknown field `property`"),
+        "{diagnostic}"
+    );
+
+    let (status, _) = run(
+        dir.path(),
+        TACTIC_SUITE,
+        "bx-prove-invariant",
+        &["--invariant=registers_stay_clear_other"],
+        false,
+    )?;
+    assert_eq!(
+        status,
+        "invariant registers_stay_clear_other ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn induct_checks_reachable_operations_after_lemma_selection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tactic_path = dir.path().join("tactic.json");
+    let flags = [
+        "--invariant=chosen",
+        "--tactic_json=tactic.json",
+        "--warnings-as-errors=false",
+    ];
+    let source = r#"#[invariant]
+block chosen(clk, x: u4) -> bool {
+    let (p, q) = umulp(x, x);
+    #[lemma] let unused = p == q;
+    true
+}
+"#;
+    let nested = r#"fn pair(x: u4) -> bool {
+    let (p, q) = umulp(x, x);
+    p == q
+}
+fn compare_parts(x: u4) -> bool { pair(x) }
+#[invariant] block chosen(clk, x: u4) -> bool {
+    #[lemma] let unused = compare_parts(x);
+    true
+}
+"#;
+    let empty = r#"{"tactic":"Induct","lemmas":[]}"#;
+    let selected = r#"{"tactic":"Induct","lemmas":["unused"]}"#;
+    fs::write(&tactic_path, empty)?;
+    for bx in [source, nested] {
+        let (status, _) = run(dir.path(), bx, "bx-prove-invariant", &flags, true)?;
+        assert_eq!(
+            status,
+            "invariant chosen ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+        );
+    }
+
+    let property_uses_lemma = source.replace("    true\n", "    unused\n");
+    let effectful = r#"block monitored(clk, x: u4) -> bool {
+    assert!(x == u4:0, "zero_input");
+    x == u4:0
+}
+#[invariant] block chosen(clk, x: u4) -> bool {
+    #[lemma] let unused = monitored(x);
+    true
+}
+"#;
+    for (tactic, bx, expected) in [
+        (selected, source, "reachable partial-product multiply"),
+        (selected, nested, "reachable partial-product multiply"),
+        (
+            empty,
+            property_uses_lemma.as_str(),
+            "reachable partial-product multiply",
+        ),
+        (
+            empty,
+            effectful,
+            "reachable hardware assertion 'zero_input'",
+        ),
+    ] {
+        fs::write(&tactic_path, tactic)?;
+        let (_, diagnostic) = run(dir.path(), bx, "bx-prove-invariant", &flags, false)?;
+        assert!(diagnostic.contains(expected), "{diagnostic}");
+    }
+    Ok(())
+}
+
 #[test]
 fn independently_proved_lemma_closes_equivalence() -> Result<()> {
     let dir = tempfile::tempdir()?;
