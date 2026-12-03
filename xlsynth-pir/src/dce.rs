@@ -2,11 +2,16 @@
 
 //! Dead-code elimination utilities for XLS IR functions.
 
-use crate::ir::{Fn, NodePayload, NodeRef};
-use crate::ir_utils::{compact_and_toposort_in_place, is_observable_effect_root, operands};
+use std::collections::HashSet;
+
+use crate::ir::{Fn, NodePayload, NodeRef, Package};
+use crate::ir_inline::reachable_functions_in_dependency_order;
+use crate::ir_utils::{
+    compact_and_toposort_in_place, direct_function_references, is_observable_effect_root, operands,
+};
 
 /// Computes nodes required by the return value or an observable effect.
-fn compute_live_nodes(f: &Fn) -> Vec<bool> {
+fn compute_live_nodes(f: &Fn, mut effect_root: impl FnMut(&NodePayload) -> bool) -> Vec<bool> {
     let mut live: Vec<bool> = vec![false; f.nodes.len()];
     let mut stack: Vec<NodeRef> = vec![
         f.ret_node_ref
@@ -16,7 +21,7 @@ fn compute_live_nodes(f: &Fn) -> Vec<bool> {
         f.nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| is_observable_effect_root(&node.payload))
+            .filter(|(_, node)| effect_root(&node.payload))
             .map(|(index, _)| NodeRef { index }),
     );
     while let Some(nr) = stack.pop() {
@@ -48,7 +53,7 @@ pub fn get_dead_nodes(f: &Fn) -> Vec<NodeRef> {
         f.ret_node_ref.is_some(),
         "get_dead_nodes: function has no return node"
     );
-    let live = compute_live_nodes(f);
+    let live = compute_live_nodes(f, is_observable_effect_root);
 
     // Dead nodes are those never marked live.
     let mut dead: Vec<NodeRef> = Vec::new();
@@ -66,6 +71,50 @@ pub fn get_dead_nodes(f: &Fn) -> Vec<NodeRef> {
 /// preserved even if they would otherwise be considered dead, to satisfy
 /// validation rules requiring a Param for each declared parameter.
 pub fn remove_dead_nodes(f: &Fn) -> Fn {
+    remove_dead_nodes_with_effect_roots(f, is_observable_effect_root)
+}
+
+/// Remove dead nodes from the entry function, resolving its callees in the
+/// package so unused calls to effect-free functions can also be removed.
+pub fn remove_dead_nodes_in_package(package: &Package, entry: &Fn) -> Result<Fn, String> {
+    let roots: Vec<_> = direct_function_references(entry).into_iter().collect();
+    if roots.is_empty() {
+        return Ok(remove_dead_nodes(entry));
+    }
+    let mut effectful = HashSet::new();
+    for callee in reachable_functions_in_dependency_order(package, &roots)? {
+        if callee.name == entry.name {
+            return Err(format!("recursive function reference to '{}'", entry.name));
+        }
+        if callee
+            .nodes
+            .iter()
+            .any(|node| has_observable_effect(&node.payload, &effectful))
+        {
+            effectful.insert(callee.name.as_str());
+        }
+    }
+    Ok(remove_dead_nodes_with_effect_roots(entry, |payload| {
+        has_observable_effect(payload, &effectful)
+    }))
+}
+
+/// Callers inherit the observable effects of their already classified callees.
+fn has_observable_effect(payload: &NodePayload, effectful: &HashSet<&str>) -> bool {
+    match payload {
+        NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
+            effectful.contains(to_apply.as_str())
+        }
+        NodePayload::CountedFor { body, .. } => effectful.contains(body.as_str()),
+        _ => is_observable_effect_root(payload),
+    }
+}
+
+/// Compact the graph around its return value and the specified effect roots.
+fn remove_dead_nodes_with_effect_roots(
+    f: &Fn,
+    effect_root: impl FnMut(&NodePayload) -> bool,
+) -> Fn {
     let n = f.nodes.len();
     assert!(n > 0, "remove_dead_nodes: function has no nodes");
     assert!(
@@ -73,7 +122,7 @@ pub fn remove_dead_nodes(f: &Fn) -> Fn {
         "remove_dead_nodes: function has no return node"
     );
 
-    let live = compute_live_nodes(f);
+    let live = compute_live_nodes(f, effect_root);
 
     // Always keep layout-invariant nodes:
     // - node[0] is reserved Nil
@@ -238,6 +287,45 @@ mod tests {
             assert!(g.nodes.iter().any(|node| node.text_id == effect_id));
         }
         assert!(g.nodes.iter().all(|node| node.text_id != 6));
+    }
+
+    #[test]
+    fn package_dce_keeps_unused_calls_with_transitive_effects() {
+        let fixture = r#"package test
+fn leaf(x: bits[1] id=1) -> bits[1] {
+  LEAF_EFFECT
+  ret value: bits[1] = identity(x, id=4)
+}
+fn mapper(x: bits[1] id=5) -> bits[1] {
+  ret mapped: bits[1] = invoke(x, to_apply=leaf, id=6)
+}
+fn step(i: bits[2] id=7, acc: bits[1] id=8) -> bits[1] {
+  ret updated: bits[1] = invoke(acc, to_apply=mapper, id=9)
+}
+fn relay(x: bits[1] id=15) -> bits[1] {
+  ret forwarded: bits[1] = invoke(x, to_apply=mapper, id=16)
+}
+top fn entry(xs: bits[1][2] id=10, initial: bits[1] id=11) -> bits[1] {
+  unused_map: bits[1][2] = map(xs, to_apply=mapper, id=12)
+  unused_loop: bits[1] = counted_for(initial, trip_count=2, stride=1, body=step, id=13)
+  unused_call: bits[1] = invoke(initial, to_apply=relay, id=17)
+  ret result: bits[1] = identity(initial, id=14)
+}"#;
+        let assertion = r#"tok: token = after_all(id=2)
+  check: token = assert(tok, x, message="predicate failed", label="check_x", id=3)"#;
+        for (effect, expected_calls) in [("", vec![]), (assertion, vec!["mapper", "relay", "step"])]
+        {
+            let source = fixture.replace("LEAF_EFFECT", effect);
+            let package = Parser::new(&source).parse_and_validate_package().unwrap();
+            let reduced =
+                remove_dead_nodes_in_package(&package, package.get_top_fn().unwrap()).unwrap();
+            assert_eq!(
+                direct_function_references(&reduced)
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                expected_calls
+            );
+        }
     }
 
     #[test]

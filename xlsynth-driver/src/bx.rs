@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use xlsynth::dslx;
-use xlsynth_bx::invariant_prover::{InvariantMode, InvariantResult, check_invariant_suite};
+use xlsynth_bx::invariant_prover::{
+    InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
+};
 use xlsynth_bx::{
     BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    compile_source_file, empty_package, prepare_invariant_proofs, prepare_quickcheck_proofs,
-    run_tests_with_options,
+    compile_source_file, empty_package, prepare_quickcheck_proofs,
+    prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -169,6 +171,21 @@ pub fn bx_prove_invariant_command() -> Command {
     add_bx_source_args(
         Command::new("bx-prove-invariant")
             .about("Checks clocked BX invariants by k-induction or bounded model checking"),
+    )
+    .arg(
+        Arg::new("invariant")
+            .long("invariant")
+            .value_name("NAME")
+            .help("Check only the #[invariant] block with this exact name"),
+    )
+    .arg(
+        Arg::new("tactic-json")
+            .long("tactic-json")
+            .visible_alias("tactic_json")
+            .value_name("PATH")
+            .value_parser(value_parser!(PathBuf))
+            .requires("invariant")
+            .help("Read an induction tactic for the selected invariant from a JSON file"),
     )
     .arg(
         Arg::new("engine")
@@ -579,6 +596,19 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         Some("induction") => InvariantMode::Induction,
         _ => unreachable!("clap validates the proof mode"),
     };
+    let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
+    let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
+        if mode == InvariantMode::Bmc {
+            return Err(anyhow!("Induct requires --mode induction"));
+        }
+        let json = fs::read_to_string(path)
+            .map_err(|e| anyhow!("could not read tactic file {}: {e}", path.display()))?;
+        let tactic: InvariantTactic = serde_json::from_str(&json)
+            .map_err(|e| anyhow!("invalid tactic in {}: {e}", path.display()))?;
+        Some(tactic)
+    } else {
+        None
+    };
     let depth = *matches
         .get_one::<NonZeroUsize>("max-depth")
         .expect("clap supplies a default depth");
@@ -596,7 +626,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         },
     );
     with_bx_input(matches, config, |input| {
-        let suite = prepare_invariant_proofs(
+        let suite = prepare_selected_invariant_proofs(
             &input.source,
             input.path,
             input.package,
@@ -606,6 +636,10 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             },
             &input.imports,
             input.warnings_as_errors,
+            invariant_name.map(|name| InvariantSelection {
+                name,
+                tactic: tactic.as_ref(),
+            }),
         )
         .map_err(anyhow::Error::msg)?;
         for warning in &suite.warnings {

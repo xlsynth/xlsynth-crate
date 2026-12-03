@@ -3,12 +3,13 @@
 //! Word-level base and induction obligations for persistent BX invariant
 //! blocks.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
-use xlsynth_pir::ir::{Package, Type};
+use xlsynth_pir::dce::remove_dead_nodes_in_package;
+use xlsynth_pir::ir::{NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
@@ -18,6 +19,7 @@ use super::proof_domain::legal_stimulus;
 use super::prove::check_transition_contracts;
 use super::quickcheck::Stimulus;
 use super::{InvariantProgram, compile_tests};
+use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
 /// The persistent invariants declared in the root BX file, in source order.
@@ -47,6 +49,7 @@ pub(super) struct InvariantHarness {
 /// hardware shared across the suite for concrete counterexample replay.
 pub struct BxInvariantProof {
     pub(super) harness: InvariantHarness,
+    pub(crate) tactic: Option<InvariantTactic>,
     /// All invariants share the original compiled hardware. Concrete replay
     /// needs its original callees and bounds annotations to report the IR node
     /// that failed for the solver's input.
@@ -77,15 +80,61 @@ pub fn prepare_invariant_proofs(
     options: &ImportOptions<'_>,
     warnings_as_errors: bool,
 ) -> Result<BxInvariantSuite, String> {
+    prepare_selected_invariant_proofs(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        None,
+    )
+}
+
+/// Prepare one named invariant with its selected observations, or all root
+/// invariants in declaration order when no selection is supplied.
+pub fn prepare_selected_invariant_proofs(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    selection: Option<InvariantSelection<'_>>,
+) -> Result<BxInvariantSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
     let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
-    let properties = compiled
-        .suite
-        .invariants
+    let invariants = &compiled.suite.invariants;
+    let (selected, lemma_outputs) = match selection {
+        Some(InvariantSelection { name, tactic }) => {
+            let invariant = invariants
+                .iter()
+                .find(|program| program.name == name)
+                .ok_or_else(|| {
+                    format!("{}: no #[invariant] block named '{name}'", path.display())
+                })?;
+            let outputs = match tactic {
+                Some(InvariantTactic::Induct { lemmas }) => Some(invariant.lemma_outputs(lemmas)?),
+                None => None,
+            };
+            (std::slice::from_ref(invariant), outputs)
+        }
+        None => (invariants.as_slice(), None),
+    };
+    let properties = selected
         .iter()
         .map(|program| {
             let proof = InvariantHarness::prepare(program, &compiled.checked, &hardware, path)
-                .and_then(|harness| BxInvariantProof::new(harness, Arc::clone(&hardware)))
+                .and_then(|mut harness| {
+                    if let Some(outputs) = &lemma_outputs {
+                        harness.retain_lemmas(outputs, &hardware)?;
+                    }
+                    BxInvariantProof::new(
+                        harness,
+                        Arc::clone(&hardware),
+                        selection.and_then(|s| s.tactic),
+                    )
+                })
                 .map_err(|e| {
                     format!(
                         "{}:{}:{}: invariant '{}': {e}",
@@ -105,6 +154,29 @@ pub fn prepare_invariant_proofs(
         properties,
         warnings: compiled.warnings,
     })
+}
+
+impl InvariantProgram {
+    /// Resolve lemma names to this invariant's one-based transition output
+    /// fields.
+    fn lemma_outputs(&self, names: &[String]) -> Result<Vec<usize>, String> {
+        let fields: HashMap<_, _> = self
+            .lemmas
+            .iter()
+            .enumerate()
+            .map(|(i, lemma)| (lemma.name.as_str(), i + 1))
+            .collect();
+        let mut selected = BTreeSet::new();
+        for name in names {
+            let field = fields
+                .get(name.as_str())
+                .ok_or_else(|| format!("unknown lemma '{name}' in invariant '{}'", self.name))?;
+            if !selected.insert(*field) {
+                return Err(format!("duplicate lemma '{name}' in Induct tactic"));
+            }
+        }
+        Ok(selected.into_iter().collect())
+    }
 }
 
 impl InvariantHarness {
@@ -163,18 +235,65 @@ impl InvariantHarness {
             path: path.to_owned(),
         })
     }
+
+    /// Project the transition onto the original property, selected observations
+    /// in source order, and every next-register value before checking
+    /// contracts.
+    fn retain_lemmas(&mut self, outputs: &[usize], hardware: &Package) -> Result<(), String> {
+        let transition = &mut self.transition;
+        let output_count = transition.outputs.len();
+        let function = &mut transition.function;
+        let ret = function
+            .ret_node_ref
+            .ok_or("missing invariant transition result")?;
+        let NodePayload::Tuple(fields) = &function.get_node(ret).payload else {
+            return Err("expected invariant transition to return an explicit tuple".into());
+        };
+        let kept_outputs = std::iter::once(0).chain(outputs.iter().copied());
+        let projected: Vec<_> = kept_outputs
+            .clone()
+            .chain(output_count..fields.len())
+            .map(|i| fields[i])
+            .collect();
+        let ty = Type::Tuple(
+            projected
+                .iter()
+                .map(|&r| Box::new(function.get_node_ty(r).clone()))
+                .collect(),
+        );
+        let result = function.get_node_mut(ret);
+        result.payload = NodePayload::Tuple(projected);
+        result.ty = ty.clone();
+        function.ret_ty = ty;
+        // Drop calls confined to discarded observations when their callees are
+        // effect-free. Hardware assertions and their calling sites stay live.
+        transition.function = remove_dead_nodes_in_package(hardware, function)?;
+        transition.outputs = kept_outputs
+            .map(|i| transition.outputs[i].clone())
+            .collect();
+        self.program.lemmas = outputs
+            .iter()
+            .map(|i| self.program.lemmas[i - 1].clone())
+            .collect();
+        Ok(())
+    }
 }
 
 impl BxInvariantProof {
     /// Add bounds obligations directly to the transition used by solver
     /// queries.
-    fn new(harness: InvariantHarness, hardware: Arc<Package>) -> Result<Self, String> {
+    fn new(
+        harness: InvariantHarness,
+        hardware: Arc<Package>,
+        tactic: Option<&InvariantTactic>,
+    ) -> Result<Self, String> {
         let mut package = package_with_reachable_callees(&hardware, &harness.transition.function)?;
         check_transition_contracts(&package)?;
         let has_bounds = proof_bounds::instrument(&mut package)?;
         let frame_work = frame_work(&harness.transition, &package, has_bounds)?;
         Ok(Self {
             harness,
+            tactic: tactic.cloned(),
             replay_hardware: hardware,
             transition_package: package,
             has_bounds,
@@ -199,6 +318,33 @@ impl BxInvariantProof {
         if obligation == BxInvariantObligation::LemmaStep && !self.has_lemmas() {
             return Err("expected a nonempty invariant lemma group".into());
         }
+        self.query_observations(
+            obligation,
+            depth,
+            obligation != BxInvariantObligation::LemmaStep,
+        )
+    }
+
+    /// Establish and preserve the selected relation, then check it implies the
+    /// original property at a single arbitrary sample.
+    pub(crate) fn induct_query(
+        &self,
+        obligation: BxInvariantObligation,
+    ) -> Result<Package, String> {
+        let implication = obligation == BxInvariantObligation::PropertyStep;
+        // A step query has `depth` transitions before its final observation.
+        // The implication has zero, so it assumes no previous property value.
+        self.query_observations(obligation, usize::from(!implication), implication)
+    }
+
+    /// Unroll the transition and attach only the requested Boolean
+    /// observations.
+    fn query_observations(
+        &self,
+        obligation: BxInvariantObligation,
+        depth: usize,
+        include_property: bool,
+    ) -> Result<Package, String> {
         let harness = &self.harness;
         let base = obligation == BxInvariantObligation::Base;
         let starts_with_reset = base && harness.reset_index.is_some();
@@ -252,6 +398,9 @@ impl BxInvariantProof {
         let entry = package.get_top_fn().ok_or("missing invariant transition")?;
         let signature = InvokeSignature::from_function(entry).map_err(build)?;
         let output_count = harness.transition.outputs.len();
+        // Field zero holds the original property. The remaining outputs are
+        // the lemmas retained on this harness.
+        let first_output = if include_property { 0 } else { 1 };
         let field_count = output_count + state.len();
         let mut assumptions = Vec::new();
         let mut checks = Vec::new();
@@ -297,7 +446,8 @@ impl BxInvariantProof {
             // edge. Lemmas are independently inductive over the totalized
             // transition and can then establish edge validity in the main
             // induction step.
-            if self.has_bounds && obligation != BxInvariantObligation::LemmaStep {
+            let initial_reset = starts_with_reset && t == 0;
+            if self.has_bounds && (initial_reset || include_property) {
                 let target = if base || last {
                     &mut checks
                 } else {
@@ -311,13 +461,12 @@ impl BxInvariantProof {
                     );
                 }
             }
-            if starts_with_reset && t == 0 {
+            if initial_reset {
                 continue;
             }
-            for i in 0..output_count {
+            for i in first_output..output_count {
                 let target = match (obligation, i, last) {
                     (BxInvariantObligation::Base, ..) => &mut checks,
-                    (BxInvariantObligation::LemmaStep, 0, _) => continue,
                     (BxInvariantObligation::LemmaStep, _, true)
                     | (BxInvariantObligation::PropertyStep, 0, true) => &mut checks,
                     _ => &mut assumptions,
@@ -379,8 +528,9 @@ mod tests {
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
-    #[test]
-    fn bounds_follow_sample_and_edge_scopes_through_induction() -> Result<(), String> {
+    /// A lowered invariant with independent bounds on the edge, lemma and
+    /// property.
+    fn bounds_proof(tactic: Option<&InvariantTactic>) -> Result<BxInvariantProof, String> {
         let linked = parse_xls_ir_package(
             r#"package linked
 fn lookup(a: bits[1][1] id=1, i: bits[1] id=2) -> bits[1] {
@@ -396,15 +546,24 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
     #[lemma] let valid = lookup([true], lemma_idx);
     q == lookup([true], prop_idx)
 }"#;
-        let suite = prepare_invariant_proofs(
+        let suite = prepare_selected_invariant_proofs(
             source,
             Path::new("bounds.bx"),
             linked,
             ResetBehavior::default(),
             &ImportOptions::default(),
             true,
+            Some(InvariantSelection {
+                name: "sampled",
+                tactic,
+            }),
         )?;
-        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        suite.properties.into_iter().next().unwrap().proof
+    }
+
+    #[test]
+    fn bounds_follow_sample_and_edge_scopes_through_induction() -> Result<(), String> {
+        let proof = bounds_proof(None)?;
         const EDGE: u8 = 1;
         const LEMMA: u8 = 2;
         const PROPERTY: u8 = 4;
@@ -460,6 +619,59 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
                             "'sampled' at {location}: IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
                         )
                     );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn induct_checks_bounds_on_selected_observations_and_reachable_edges() -> Result<(), String> {
+        const EDGE: u8 = 1;
+        const LEMMA: u8 = 2;
+        const PROPERTY: u8 = 4;
+        for selected in [Vec::new(), vec!["valid".to_string()]] {
+            let tactic = InvariantTactic::Induct {
+                lemmas: selected.clone(),
+            };
+            let proof = bounds_proof(Some(&tactic))?;
+            let relation_holds = |mask| selected.is_empty() || mask & LEMMA == 0;
+            for kind in [Base, LemmaStep, PropertyStep] {
+                let query = proof.induct_query(kind)?;
+                // The implication observes one arbitrary state and has no
+                // history.
+                let first_masks = if kind == PropertyStep { 0..1 } else { 0..8 };
+                for first in first_masks {
+                    for last in 0..8 {
+                        let expected = match kind {
+                            Base => first & EDGE == 0 && relation_holds(last),
+                            LemmaStep => !relation_holds(first) || relation_holds(last),
+                            PropertyStep => !relation_holds(last) || last & (EDGE | PROPERTY) == 0,
+                        };
+                        let mut args = vec![IrValue::bool(true)];
+                        let mut frame = |mask, has_free_reset| {
+                            for bit in [EDGE, LEMMA, PROPERTY] {
+                                args.push(IrValue::bool(mask & bit != 0));
+                            }
+                            if has_free_reset {
+                                args.push(IrValue::bool(false));
+                            }
+                        };
+                        if kind != PropertyStep {
+                            frame(first, kind != Base);
+                        }
+                        frame(last, true);
+                        let FnEvalResult::Success(result) =
+                            eval_fn_in_package(&query, query.get_top_fn().unwrap(), &args)
+                        else {
+                            return Err("Induct bounds obligation did not evaluate".into());
+                        };
+                        assert_eq!(
+                            result.value,
+                            IrValue::bool(expected),
+                            "{kind:?}, lemmas {selected:?}, masks {first}, {last}"
+                        );
+                    }
                 }
             }
         }

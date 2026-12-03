@@ -575,13 +575,14 @@ counter example and the current proof limits are in the
 
 ### `bx-prove-invariant` checks per-cycle properties and their helper lemmas
 
-Checks each private `#[invariant]` block in the input file with fresh symbolic
-data inputs each cycle. The block's trailing Boolean defines the predicate
-for the current cycle. An induction proof establishes that it stays true on
-every legal execution from the specified initialization, for arbitrarily many
-cycles. In BMC mode, a successful result covers the sampled prefix. Both
-modes also check every named `#[lemma]` and the bounds of marked array
-accesses in sampled observations and register updates.
+By default, the command checks each private `#[invariant]` block in the input
+file with fresh symbolic data inputs each cycle. The block's trailing Boolean
+defines the predicate for the current cycle. An induction proof establishes
+that it stays true on every legal execution from the specified initialization,
+for arbitrarily many cycles. In BMC mode, a successful result covers the
+sampled prefix. The command checks every named `#[lemma]` by default. An
+`Induct` tactic selects the lemmas for its proof. Both check the bounds of
+marked array accesses in the observations they use and in register updates.
 
 ```shell
 xlsynth-driver bx-prove-invariant parity.bx --engine=bitwuzla --max-depth 8
@@ -591,6 +592,11 @@ xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
 - `--engine bitwuzla` uses the in-process Bitwuzla engine (default). Build the
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
+- `--invariant NAME` checks the private `#[invariant]` block with that exact
+  name. By default the command checks every invariant in the input file.
+- `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the
+  block selected by `--invariant`. The `Induct` tactic uses induction mode and
+  checks a single clock step for every valid `--max-depth` setting.
 - `--max-depth <K>` sets the maximum induction depth or the number of BMC
   samples. The default is 16. When the block declares reset, its initial reset
   edge precedes the first sample.
@@ -598,13 +604,18 @@ xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
 - `--dslx-path`, `--dslx-stdlib-path`, `--link-ir`, `--warnings-as-errors`, and
   `--reset-active-low` have the same behavior as in `bx-test`.
 
-An initialized counterexample produces a replayed trace. An open induction
-step at the depth limit, an unsupported operation, or a solver timeout yields
-an inconclusive result. Each property is reported separately. The command exits
-successfully when every property passes the selected mode and at least one was
-checked. Three runnable examples compare DSLX state machines using the same
-input stream and show the effect of induction depth and a checked helper lemma.
+In direct induction and BMC, an initialized counterexample produces a replayed
+trace. An open induction step at the depth limit, an unsupported operation,
+or a solver timeout yields an inconclusive result. Each property is reported
+separately. The command exits successfully when every selected property passes
+and at least one was checked. Three runnable examples compare DSLX state
+machines using the same input stream and show the effect of induction depth
+and a checked helper lemma.
 [Observational equivalence case studies](examples/bx-observational-equivalence/README.md)
+
+For a worked example of `--tactic_json`, including how to choose `#[lemma]`
+bindings and interpret a failed proof, see the
+[BX induction guide](../xlsynth-bx/docs/induct.md).
 
 ### `bx-to-lean`: BX to raw and readable Lean
 

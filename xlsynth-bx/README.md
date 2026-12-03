@@ -1107,6 +1107,8 @@ left state could appear to agree with the right machine for arbitrarily many
 idle cycles. Proving `lhs_is_live` excludes that state from the induction step.
 The engine checks that all helpers hold from reset and proves their conjunction
 is preserved before using it in the proof of the trailing Boolean.
+For the tactic JSON format, a worked example, and guidance on choosing lemmas
+and interpreting proof results, see the [Induct tactic guide](docs/induct.md).
 
 BX builds a block called a *harness* so the prover can read these values.
 For `parity_equivalent`, its two outputs are the final parity comparison
