@@ -31,9 +31,8 @@ use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
 
 use crate::ast::{SourcePosition, TestKind};
-use crate::{
-    BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check, lower_module,
-};
+use crate::lower::{LoweredModule, lower_with_imports};
+use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior, bx_import, check};
 use simulation::{Observed, Simulation};
 
 /// Concrete trials per clocked property, reproducible from the same seed.
@@ -362,13 +361,13 @@ pub fn run_tests_with_options(
         clocked_package,
         warnings,
     } = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let clocked = clocked_package.as_ref().unwrap_or(&package);
+    let clocked = &clocked_package.as_ref().unwrap_or(&package).package;
     let mut tests: Vec<_> = suite
         .programs
         .into_iter()
         .map(|program| {
             let package = match program.kind {
-                TestKind::Function => &package,
+                TestKind::Function => &package.package,
                 TestKind::Block => clocked,
             };
             if let Some(params) = &program.quickcheck_params {
@@ -420,8 +419,8 @@ pub fn run_tests_with_options(
 struct CompiledTests {
     suite: TestSuite,
     checked: CheckedModule,
-    package: Package,
-    clocked_package: Option<Package>,
+    package: LoweredModule,
+    clocked_package: Option<LoweredModule>,
     warnings: Vec<BxWarning>,
 }
 
@@ -467,14 +466,14 @@ fn compile_tests(
     let clocked_seed = suite
         .pure_harnesses_for_clocked_lowering(&checked)
         .map(|pure_harnesses| (package.clone(), pure_harnesses));
-    let package = lower_module(&checked, package, reset).map_err(at_file)?;
+    let package = lower_with_imports(&checked, package, reset, |_| {}).map_err(at_file)?;
     let warnings = take_warnings(&mut checked, path, warnings_as_errors)?;
     let clocked_package = if let Some((seed, pure_harnesses)) = clocked_seed {
         checked
             .functions
             .retain(|f| !pure_harnesses.contains(f.name.as_str()));
         checked.functions_with_test_discards.clear();
-        Some(lower_module(&checked, seed, reset).map_err(at_file)?)
+        Some(lower_with_imports(&checked, seed, reset, |_| {}).map_err(at_file)?)
     } else {
         None
     };
