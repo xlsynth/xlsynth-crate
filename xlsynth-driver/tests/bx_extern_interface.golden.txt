@@ -1,0 +1,21 @@
+-- Public data pins in BX declaration order.
+-- sync_high_v1: observe after one synchronous high reset edge, then hold reset low.
+
+open _root_ renaming Repr -> L.Repr
+local notation "L.BitVec" => _root_.BitVec
+
+namespace Interface
+
+structure Input where
+  Constructors.mk ::
+  «x» : L.BitVec 8
+  «y» : L.BitVec 8
+  deriving L.Repr
+
+structure Output where
+  Constructors.mk ::
+  «second» : L.BitVec 8
+  «first» : L.BitVec 8
+  deriving L.Repr
+
+end Interface
