@@ -11,9 +11,12 @@ use anyhow::{Context, Result};
 use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
+use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::compare_golden_text;
+#[cfg(feature = "iverilog-tests")]
+use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue, Port};
 use xlsynth_vastly::{
     FixtureRunner, Signedness, Value4, compile_combo_module, compile_pipeline_module, eval_combo,
     plan_combo_eval,
@@ -419,6 +422,95 @@ pub block adder(a: u8, b: u8) -> Sum {
         let outputs = eval_combo(&module, &plan, &inputs).unwrap();
         assert_eq!(outputs["low"].to_u64_if_known(), Some((a + b) & 255));
         assert_eq!(outputs["carry"].to_u64_if_known(), Some((a + b) >> 8));
+    }
+    Ok(())
+}
+
+#[test]
+fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("chain.bx"), include_str!("bx2ir_flow_chain.bx"))?;
+    let ir = stdout(root, &["bx2ir", "chain.bx"])?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let pipeline = package.get_top_block().context("missing pipeline block")?;
+    assert_eq!(
+        pipeline
+            .instantiations
+            .iter()
+            .map(|i| (i.name.as_str(), i.block.as_str()))
+            .collect::<Vec<_>>(),
+        [("first", "br_flow_reg_fwd"), ("second", "br_flow_reg_fwd")]
+    );
+    BlockEvaluator::prepare(&package, &pipeline.name)?;
+    fs::write(root.join("chain.ir"), ir)?;
+    let rtl = stdout(root, &["block2sv", "chain.ir"])?;
+    xlsynth_test_helpers::assert_valid_sv(&rtl);
+    #[cfg(feature = "iverilog-tests")]
+    check_forward_register_handshakes(&rtl)?;
+    Ok(())
+}
+
+/// Exercises the emitted hierarchy across reset, a full stall and simultaneous
+/// push/pop.
+#[cfg(feature = "iverilog-tests")]
+fn check_forward_register_handshakes(rtl: &str) -> Result<()> {
+    let port = |(name, width): (&str, usize)| Port {
+        name: name.into(),
+        width,
+    };
+    let interface = Interface {
+        module: "pipeline".into(),
+        clock: Some("clk".into()),
+        inputs: [
+            ("rst", 1),
+            ("push_valid", 1),
+            ("push_data", 8),
+            ("pop_ready", 1),
+        ]
+        .map(port)
+        .into(),
+        outputs: [("push_ready", 1), ("pop_valid", 1), ("pop_data", 8)]
+            .map(port)
+            .into(),
+        state: vec![],
+    };
+    let mut sim = Icarus::new(rtl, interface)?;
+    // Observe each handshake before its clock edge. The payload has no reset
+    // value.
+    for (rst, valid, data, ready, expected_ready, expected_head) in [
+        (1, 0, 0, 0, None, None),
+        (0, 1, 11, 0, Some(1), None),
+        (0, 1, 22, 0, Some(1), None),
+        (0, 1, 33, 0, Some(0), Some(11)),
+        (0, 1, 33, 1, Some(1), Some(11)),
+        (0, 0, 0, 1, Some(1), Some(22)),
+        (0, 0, 0, 1, Some(1), Some(33)),
+        (0, 0, 0, 1, Some(1), None),
+    ] {
+        let inputs = [
+            ("rst", 1, rst),
+            ("push_valid", 1, valid),
+            ("push_data", 8, data),
+            ("pop_ready", 1, ready),
+        ]
+        .map(|(name, width, value)| (name.into(), LogicValue::from_u64(width, value)))
+        .into();
+        if let Some(expected_ready) = expected_ready {
+            let outputs = sim.evaluate(&inputs)?.outputs;
+            assert_eq!(
+                outputs["push_ready"].to_u64_if_known(),
+                Some(expected_ready)
+            );
+            assert_eq!(
+                outputs["pop_valid"].to_u64_if_known(),
+                Some(u64::from(expected_head.is_some()))
+            );
+            if let Some(head) = expected_head {
+                assert_eq!(outputs["pop_data"].to_u64_if_known(), Some(head));
+            }
+        }
+        sim.cycle(&inputs)?;
     }
     Ok(())
 }

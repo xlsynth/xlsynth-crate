@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Tuple-field dependencies across calls in a verified IR package.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::{BuilderError, invalid};
+use crate::ir::{self, NodePayload, NodeRef, Unop};
+use crate::ir_utils::operands;
+
+/// A node or formal parameter and the tuple indices selected from it.
+/// Store the outermost index last so tuple construction can consume it.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(super) struct Projection {
+    pub(super) index: usize,
+    pub(super) fields: Vec<usize>,
+}
+
+impl Projection {
+    pub(super) fn whole(node: NodeRef) -> Self {
+        Self {
+            index: node.index,
+            fields: Vec::new(),
+        }
+    }
+
+    fn at(node: NodeRef, fields: &[usize]) -> Self {
+        Self {
+            index: node.index,
+            fields: fields.to_vec(),
+        }
+    }
+}
+
+/// Memoizes the formal parameters and fields used by each demanded return
+/// projection. The caller substitutes its own operands at each invoke site.
+pub(super) struct FunctionDependencies<'a, 'p> {
+    get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>,
+    summaries: HashMap<(&'p str, Vec<usize>), Vec<Projection>>,
+    param_indices: HashMap<&'p str, HashMap<NodeRef, usize>>,
+}
+
+/// A call whose selected return cone is awaiting traversal or a callee summary.
+struct ReturnCone<'p> {
+    function: &'p ir::Fn,
+    fields: Vec<usize>,
+    pending: Vec<Projection>,
+    visited: HashSet<Projection>,
+    params: BTreeSet<Projection>,
+}
+
+impl<'p> ReturnCone<'p> {
+    fn new(function: &'p ir::Fn, fields: &[usize]) -> Result<Self, BuilderError> {
+        let result = function
+            .ret_node_ref
+            .ok_or_else(|| invalid(format!("function '{}' has no return value", function.name)))?;
+        Ok(Self {
+            function,
+            fields: fields.to_vec(),
+            pending: vec![Projection::at(result, fields)],
+            visited: HashSet::new(),
+            params: BTreeSet::new(),
+        })
+    }
+}
+
+/// A node's dependencies can be substituted once its callee summary is cached.
+enum DependencyStep<'p> {
+    Operands(Vec<Projection>),
+    NeedsSummary(&'p ir::Fn),
+}
+
+impl<'a, 'p> FunctionDependencies<'a, 'p> {
+    pub(super) fn new(get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>) -> Self {
+        Self {
+            get_fn,
+            summaries: HashMap::new(),
+            param_indices: HashMap::new(),
+        }
+    }
+
+    /// Follows a projection through structural operations. Other operations
+    /// keep their ordinary dependencies on the complete operand values.
+    pub(super) fn dependencies(
+        &mut self,
+        index: usize,
+        fields: &[usize],
+        payload: &NodePayload,
+    ) -> Result<Vec<Projection>, BuilderError> {
+        loop {
+            match self.dependency_step(index, fields, payload)? {
+                DependencyStep::Operands(edges) => return Ok(edges),
+                DependencyStep::NeedsSummary(function) => {
+                    self.summarize_return(function, fields)?
+                }
+            }
+        }
+    }
+
+    /// Resolves a single node using the summaries already available.
+    fn dependency_step(
+        &self,
+        index: usize,
+        fields: &[usize],
+        payload: &NodePayload,
+    ) -> Result<DependencyStep<'p>, BuilderError> {
+        let edges = match payload {
+            NodePayload::TupleIndex { tuple, index } => {
+                let mut input = Projection::at(*tuple, fields);
+                input.fields.push(*index);
+                vec![input]
+            }
+            NodePayload::Tuple(members) if !fields.is_empty() => {
+                let (&index, rest) = fields.split_last().unwrap();
+                let member = members
+                    .get(index)
+                    .ok_or_else(|| invalid("tuple projection out of bounds"))?;
+                vec![Projection::at(*member, rest)]
+            }
+            NodePayload::Unop(Unop::Identity, input) => vec![Projection::at(*input, fields)],
+            NodePayload::Sel { selector, .. }
+            | NodePayload::PrioritySel { selector, .. }
+            | NodePayload::OneHotSel { selector, .. }
+                if !fields.is_empty() =>
+            {
+                // The control is scalar. Each data alternative contributes
+                // only the requested field.
+                operands(payload)
+                    .into_iter()
+                    .map(|arg| {
+                        if arg == *selector {
+                            Projection::whole(arg)
+                        } else {
+                            Projection::at(arg, fields)
+                        }
+                    })
+                    .collect()
+            }
+            NodePayload::Invoke { to_apply, operands } => {
+                let function = (self.get_fn)(to_apply)
+                    .ok_or_else(|| invalid(format!("missing invoked function '{to_apply}'")))?;
+                if function.ffi_proto().is_some() {
+                    // The external implementation can use any argument.
+                    operands.iter().copied().map(Projection::whole).collect()
+                } else {
+                    let Some(params) = self
+                        .summaries
+                        .get(&(function.name.as_str(), fields.to_vec()))
+                    else {
+                        return Ok(DependencyStep::NeedsSummary(function));
+                    };
+                    params
+                        .iter()
+                        .map(|param| {
+                            let arg = operands
+                                .get(param.index)
+                                .ok_or_else(|| invalid("missing invoke operand"))?;
+                            Ok(Projection::at(*arg, &param.fields))
+                        })
+                        .collect::<Result<_, BuilderError>>()?
+                }
+            }
+            _ if fields.is_empty() => operands(payload)
+                .into_iter()
+                .map(Projection::whole)
+                .collect(),
+            // Treat a field of an opaque producer as depending on the entire
+            // value, including its implicit instance connections in a block.
+            _ => vec![Projection {
+                index,
+                fields: Vec::new(),
+            }],
+        };
+        Ok(DependencyStep::Operands(edges))
+    }
+
+    /// Walks selected return cones on a heap stack, stopping at formal
+    /// parameters.
+    fn summarize_return(
+        &mut self,
+        function: &'p ir::Fn,
+        fields: &[usize],
+    ) -> Result<(), BuilderError> {
+        let mut stack = vec![ReturnCone::new(function, fields)?];
+        let mut active = HashSet::from([function.name.as_str()]);
+        while let Some(frame) = stack.last_mut() {
+            let Some(value) = frame.pending.pop() else {
+                let finished = stack.pop().unwrap();
+                let name = finished.function.name.as_str();
+                active.remove(name);
+                self.summaries.insert(
+                    (name, finished.fields),
+                    finished.params.into_iter().collect(),
+                );
+                continue;
+            };
+            if frame.visited.contains(&value) {
+                continue;
+            }
+            let function = frame.function;
+            let node = NodeRef { index: value.index };
+            let payload = &function.get_node(node).payload;
+            if matches!(payload, NodePayload::Param) {
+                let indices = self.param_indices.entry(&function.name).or_insert_with(|| {
+                    function
+                        .params
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(i, node)| (node, i))
+                        .collect()
+                });
+                let &index = indices
+                    .get(&node)
+                    .ok_or_else(|| invalid("unlisted function parameter"))?;
+                frame.params.insert(Projection {
+                    index,
+                    fields: value.fields.clone(),
+                });
+            } else {
+                match self.dependency_step(value.index, &value.fields, payload)? {
+                    DependencyStep::Operands(edges) => frame.pending.extend(edges),
+                    DependencyStep::NeedsSummary(callee) => {
+                        if !active.insert(callee.name.as_str()) {
+                            return Err(invalid(format!("recursive invoke of '{}'", callee.name)));
+                        }
+                        let child = ReturnCone::new(callee, &value.fields)?;
+                        // Replay this invoke after its summary has been cached.
+                        frame.pending.push(value);
+                        stack.push(child);
+                        continue;
+                    }
+                }
+            }
+            frame.visited.insert(value);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write;
+
+    use super::{FunctionDependencies, Projection};
+    use crate::ir_parser::Parser;
+
+    #[test]
+    fn deep_call_chain_preserves_selected_argument() {
+        let mut source = String::from(
+            r#"package deep_calls
+
+fn helper0(x: bits[1] id=1, y: bits[1] id=2) -> (bits[1], bits[1]) {
+  ret pair: (bits[1], bits[1]) = tuple(x, y, id=3)
+}
+"#,
+        );
+        // Each wrapper swaps its arguments. After an even number of swaps
+        // the first result field comes from the outermost first parameter.
+        const DEPTH: usize = 2048;
+        for layer in 1..=DEPTH {
+            writeln!(
+                source,
+                r#"
+fn helper{layer}(x: bits[1] id={x}, y: bits[1] id={y}) -> (bits[1], bits[1]) {{
+  ret result: (bits[1], bits[1]) = invoke(y, x, to_apply=helper{prev}, id={result})
+}}"#,
+                x = 3 * layer + 1,
+                y = 3 * layer + 2,
+                result = 3 * layer + 3,
+                prev = layer - 1
+            )
+            .unwrap();
+        }
+        let package = Parser::new(&source).parse_and_verify_package().unwrap();
+        let wrapper = package.get_fn(&format!("helper{DEPTH}")).unwrap();
+        let result = wrapper.ret_node_ref.unwrap();
+        let get_fn = |name: &str| package.get_fn(name);
+        let mut analysis = FunctionDependencies::new(&get_fn);
+        assert_eq!(
+            analysis
+                .dependencies(result.index, &[0], &wrapper.get_node(result).payload)
+                .unwrap(),
+            [Projection::whole(wrapper.params[0])]
+        );
+    }
+}

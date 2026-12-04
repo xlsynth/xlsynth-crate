@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+struct State { valid: bool, data: u8 }
+struct Output { push_ready: bool, pop_valid: bool, pop_data: u8 }
+struct StepResult { next: State, output: Output }
+
+fn step(state: State, push_valid: bool, push_data: u8, pop_ready: bool) -> StepResult {
+    let push_ready = pop_ready || !state.valid;
+    let next = State {
+        valid: if push_ready { push_valid } else { state.valid },
+        data: if push_ready && push_valid { push_data } else { state.data },
+    };
+    let output = Output { push_ready, pop_valid: state.valid, pop_data: state.data };
+    StepResult { next, output }
+}
+
+block br_flow_reg_fwd(clk, push_valid: bool, push_data: u8, pop_ready: bool) -> Output {
+    reg valid: bool = false;
+    reg data: u8;
+    let result = step(State { valid, data }, push_valid, push_data, pop_ready);
+    valid := result.next.valid;
+    data := result.next.data;
+    result.output
+}
+
+pub block pipeline(clk, push_valid: bool, push_data: u8, pop_ready: bool) -> Output {
+    let mid_ready: bool;
+    let first = br_flow_reg_fwd(push_valid, push_data, mid_ready);
+    let second = br_flow_reg_fwd(first.pop_valid, first.pop_data, pop_ready);
+    mid_ready = second.push_ready;
+    Output { push_ready: first.push_ready, pop_valid: second.pop_valid, pop_data: second.pop_data }
+}

@@ -192,26 +192,60 @@ impl<'a> BlockInvokeInliner<'a> {
             } else {
                 expand_iterations(&call, function, &mut expanded.nodes, &mut last_id)?
             };
-            // Retain user-assigned names. Explicit operator.<id> spellings
-            // must follow the new operator instead.
-            let call = &mut expanded.nodes[index];
-            if call
-                .name
-                .as_deref()
-                .and_then(|name| name.strip_prefix(call.payload.get_operator()))
-                .and_then(|suffix| suffix.strip_prefix('.'))
-                .is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                })
-            {
-                call.name = None;
-            }
-            call.payload = replacement;
+            replace_payload(&mut expanded.nodes[index], replacement);
             index += 1;
         }
         expanded.compact_and_toposort()?;
+        forward_tuple_projections(&mut expanded.nodes);
         self.last_id = last_id;
         Ok(Cow::Owned(expanded))
+    }
+}
+
+/// Preserves source positions, node IDs, and user-assigned names across
+/// rewrites.
+fn replace_payload(node: &mut Node, replacement: NodePayload) {
+    // Explicit operator.<id> spellings must follow the new operator.
+    if node
+        .name
+        .as_deref()
+        .and_then(|name| name.strip_prefix(node.payload.get_operator()))
+        .and_then(|suffix| suffix.strip_prefix('.'))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    {
+        node.name = None;
+    }
+    node.payload = replacement;
+}
+
+/// Connects projections of constructed tuples directly to their selected field.
+fn forward_tuple_projections(nodes: &mut [Node]) {
+    // Inlining wraps each call result in an identity. Remember the source
+    // behind each identity so nested projections resolve in a single pass
+    // over the operand-before-user order.
+    let mut sources: Vec<NodeRef> = Vec::with_capacity(nodes.len());
+    for index in 0..nodes.len() {
+        let source = match nodes[index].payload {
+            NodePayload::Unop(Unop::Identity, arg) => sources[arg.index],
+            NodePayload::TupleIndex {
+                tuple,
+                index: field,
+            } => {
+                let tuple = sources[tuple.index];
+                if let NodePayload::Tuple(fields) = &nodes[tuple.index].payload {
+                    let selected = fields[field];
+                    replace_payload(
+                        &mut nodes[index],
+                        NodePayload::Unop(Unop::Identity, selected),
+                    );
+                    sources[selected.index]
+                } else {
+                    NodeRef { index }
+                }
+            }
+            _ => NodeRef { index },
+        };
+        sources.push(source);
     }
 }
 
@@ -399,6 +433,55 @@ mod tests {
     use crate::block_transition::lower_block_transition;
     use crate::ir_eval::{FnEvalResult, eval_fn_in_package};
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn nested_tuple_projections_forward_inlined_fields_and_preserve_metadata() {
+        let source = r#"package projections
+file_number 0 "projections.x"
+
+fn wrap(x: bits[8] id=1, y: bits[8] id=2) -> ((bits[8], bits[8]), bits[8]) {
+  pair: (bits[8], bits[8]) = tuple(x, y, id=3)
+  ret result: ((bits[8], bits[8]), bits[8]) = tuple(pair, x, id=4)
+}
+
+top block sample(data: (bits[8], bits[8]), output: bits[8]) {
+  data: (bits[8], bits[8]) = input_port(name=data, id=5)
+  left: bits[8] = tuple_index(data, index=0, id=6)
+  right: bits[8] = tuple_index(data, index=1, id=7)
+  call: ((bits[8], bits[8]), bits[8]) = invoke(left, right, to_apply=wrap, id=8)
+  nested: (bits[8], bits[8]) = tuple_index(call, index=0, id=9)
+  selected: bits[8] = tuple_index(nested, index=1, id=10, pos=[(0,8,12)])
+  output: () = output_port(selected, name=output, id=11)
+}
+"#;
+        let mut package = Parser::new(source).parse_and_verify_package().unwrap();
+        let block = package.get_block_mut("sample").unwrap();
+        let nested = block.nodes.iter_mut().find(|n| n.text_id == 9).unwrap();
+        nested.name = Some("tuple_index.9".to_string());
+        let selected = block.nodes.iter().find(|n| n.text_id == 10).unwrap();
+        let position = selected.pos.clone();
+
+        let package = inline_block_invokes_in_package(package).unwrap();
+        let block = package.get_top_block().unwrap();
+        let nested = block.nodes.iter().find(|n| n.text_id == 9).unwrap();
+        assert!(matches!(
+            nested.payload,
+            NodePayload::Unop(Unop::Identity, _)
+        ));
+        assert_eq!(nested.name, None);
+        let selected = block.nodes.iter().find(|n| n.text_id == 10).unwrap();
+        assert_eq!(selected.name.as_deref(), Some("selected"));
+        assert_eq!(selected.pos, position);
+        let NodePayload::Unop(Unop::Identity, field) = selected.payload else {
+            panic!("expected the nested projection to forward its field");
+        };
+        let field = block.get_node(field);
+        assert_eq!(field.text_id, 7);
+        assert!(matches!(
+            field.payload,
+            NodePayload::TupleIndex { index: 1, .. }
+        ));
+    }
 
     #[test]
     fn unrolling_keeps_zero_trip_carry_and_strided_wide_induction() -> Result<(), String> {

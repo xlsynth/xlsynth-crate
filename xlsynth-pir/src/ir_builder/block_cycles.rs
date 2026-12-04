@@ -2,11 +2,12 @@
 
 //! Hierarchical combinational dependencies without cloning or expanding blocks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod field_dependencies;
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
-use crate::ir::{Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
-use crate::ir_utils::operands;
+use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
+use field_dependencies::{FunctionDependencies, Projection};
 
 type InputDependencies = BTreeSet<String>;
 type OutputDependencies = BTreeMap<String, InputDependencies>;
@@ -27,11 +28,16 @@ pub(crate) struct BlockHierarchy {
 /// reaching each output. Registers cut dependencies, so sequential feedback is
 /// permitted. Inout reads are sources and drives are sinks. External blocks use
 /// their behavioral model's dependencies. Foreign-function implementations are
-/// opaque to this analysis.
-#[cfg(test)]
-fn verify_block_combinational_cycles(block: &Block, package: &Package) -> Result<(), BuilderError> {
+/// opaque to this analysis. The block and its package members must already be
+/// structurally verified.
+pub fn verify_block_combinational_cycles(
+    block: &Block,
+    package: &Package,
+) -> Result<(), BuilderError> {
     // Only children need interface summaries; nobody consumes the root's.
-    BlockHierarchy::default().check(block, &|name| package.get_block(name))
+    BlockHierarchy::default().check(block, &|name| package.get_block(name), &|name| {
+        package.get_fn(name)
+    })
 }
 
 impl BlockHierarchy {
@@ -40,9 +46,15 @@ impl BlockHierarchy {
         &mut self,
         block: &Block,
         get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        get_fn: &dyn Fn(&str) -> Option<&'p ir::Fn>,
     ) -> Result<(), BuilderError> {
         let result = self
-            .verify_graph(block, get_block, &mut BTreeSet::new())
+            .verify_graph(
+                block,
+                get_block,
+                &mut FunctionDependencies::new(get_fn),
+                &mut BTreeSet::new(),
+            )
             .map(|_| ());
         self.evict_if_over_budget(MAX_RETAINED_DEPENDENCY_ENTRIES);
         result
@@ -63,7 +75,12 @@ impl BlockHierarchy {
         block: &Block,
         package: &Package,
     ) -> Result<(), BuilderError> {
-        self.summarize_with(block, &|name| package.get_block(name), &mut BTreeSet::new())
+        self.summarize_with(
+            block,
+            &|name| package.get_block(name),
+            &mut FunctionDependencies::new(&|name| package.get_fn(name)),
+            &mut BTreeSet::new(),
+        )
     }
 
     /// Memoizes only each child's interface dependencies, not interior nodes.
@@ -71,12 +88,13 @@ impl BlockHierarchy {
         &mut self,
         block: &Block,
         get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        functions: &mut FunctionDependencies<'_, 'p>,
         active: &mut BTreeSet<String>,
     ) -> Result<(), BuilderError> {
         if self.summaries.contains_key(&block.name) {
             return Ok(());
         }
-        let graph = self.verify_graph(block, get_block, active)?;
+        let graph = self.verify_graph(block, get_block, functions, active)?;
         let summary = graph_output_dependencies(block, &graph)?;
         let entries = 1 + summary.len() + summary.values().map(BTreeSet::len).sum::<usize>();
         self.dependency_entries = self.dependency_entries.saturating_add(entries);
@@ -89,8 +107,9 @@ impl BlockHierarchy {
         &mut self,
         block: &Block,
         get_block: &dyn Fn(&str) -> Option<&'p Block>,
+        functions: &mut FunctionDependencies<'_, 'p>,
         active: &mut BTreeSet<String>,
-    ) -> Result<Vec<Vec<NodeRef>>, BuilderError> {
+    ) -> Result<DependencyGraph, BuilderError> {
         if !active.insert(block.name.clone()) {
             return Err(invalid(format!(
                 "recursive block instantiation involving '{}'",
@@ -108,7 +127,7 @@ impl BlockHierarchy {
                     )));
                 }
                 // Check unobserved children as well as visible output cones.
-                self.summarize_with(child, get_block, active)?;
+                self.summarize_with(child, get_block, functions, active)?;
             }
         }
         let mut input_connections: BTreeMap<&str, BTreeMap<&str, NodeRef>> = BTreeMap::new();
@@ -130,13 +149,17 @@ impl BlockHierarchy {
             .iter()
             .map(|instance| (instance.name.as_str(), instance))
             .collect();
-        let mut dependencies = Vec::with_capacity(block.nodes.len());
-        for node in &block.nodes {
-            let mut edges = operands(&node.payload);
+        let mut graph = DependencyGraph::new(block.nodes.len());
+        let mut index = 0;
+        while index < graph.len() {
+            let (node_index, fields) = graph.value(index);
+            let node = &block.nodes[node_index];
+            let mut edges = functions.dependencies(node_index, fields, &node.payload)?;
             if let NodePayload::InstantiationOutput {
                 instantiation,
                 port_name,
             } = &node.payload
+                && fields.is_empty()
             {
                 let definition = definitions.get(instantiation.as_str()).ok_or_else(|| {
                     invalid(format!(
@@ -165,7 +188,7 @@ impl BlockHierarchy {
                                         "unconnected input '{input}' on instance '{instantiation}'"
                                     ))
                                 })?;
-                            edges.push(*connection);
+                            edges.push(Projection::whole(*connection));
                         }
                     }
                     InstantiationKind::Extern | InstantiationKind::OpaqueExternBlock { .. } => {
@@ -175,17 +198,75 @@ impl BlockHierarchy {
                     }
                 }
             }
-            dependencies.push(edges);
+            let edges = edges
+                .into_iter()
+                .map(|value| graph.intern(value))
+                .collect::<Result<_, _>>()?;
+            graph.dependencies.push(edges);
+            index += 1;
         }
-        verify_graph_acyclic(block, &dependencies)?;
+        verify_graph_acyclic(block, &graph)?;
         active.remove(&block.name);
-        Ok(dependencies)
+        Ok(graph)
     }
 }
 
-/// Checks even unobserved nodes in O(nodes + edges) time and O(nodes) space.
-fn verify_graph_acyclic(block: &Block, dependencies: &[Vec<NodeRef>]) -> Result<(), BuilderError> {
-    let mut colors = vec![0u8; block.nodes.len()];
+/// A vertex is a whole block node or a demanded field of that node. Keeping
+/// field vertices distinct also preserves paths through shared tuple producers.
+struct DependencyGraph {
+    whole_nodes: usize,
+    fields: Vec<Projection>,
+    projected: HashMap<Projection, usize>,
+    dependencies: Vec<Vec<usize>>,
+}
+
+impl DependencyGraph {
+    fn new(nodes: usize) -> Self {
+        Self {
+            whole_nodes: nodes,
+            fields: Vec::new(),
+            projected: HashMap::new(),
+            dependencies: Vec::with_capacity(nodes),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.whole_nodes + self.fields.len()
+    }
+
+    /// Returns the original block node and any selected fields for a vertex.
+    fn value(&self, index: usize) -> (usize, &[usize]) {
+        if index < self.whole_nodes {
+            (index, &[])
+        } else {
+            let field = &self.fields[index - self.whole_nodes];
+            (field.index, &field.fields)
+        }
+    }
+
+    /// Original node indices denote whole values. Append field vertices on
+    /// demand.
+    fn intern(&mut self, value: Projection) -> Result<usize, BuilderError> {
+        if value.index >= self.whole_nodes {
+            return Err(invalid(format!(
+                "block references missing node {}",
+                value.index
+            )));
+        }
+        if value.fields.is_empty() {
+            return Ok(value.index);
+        }
+        Ok(*self.projected.entry(value.clone()).or_insert_with(|| {
+            let index = self.whole_nodes + self.fields.len();
+            self.fields.push(value);
+            index
+        }))
+    }
+}
+
+/// Checks even unobserved nodes in time linear in the projected graph.
+fn verify_graph_acyclic(block: &Block, graph: &DependencyGraph) -> Result<(), BuilderError> {
+    let mut colors = vec![0u8; graph.len()];
     for root in 0..block.nodes.len() {
         if colors[root] == 2 {
             continue;
@@ -193,22 +274,16 @@ fn verify_graph_acyclic(block: &Block, dependencies: &[Vec<NodeRef>]) -> Result<
         colors[root] = 1;
         let mut pending = vec![(root, 0usize)];
         while let Some((node, next_edge)) = pending.last_mut() {
-            if let Some(dependency) = dependencies[*node].get(*next_edge) {
+            if let Some(&index) = graph.dependencies[*node].get(*next_edge) {
                 *next_edge += 1;
-                let index = dependency.index;
-                let color = colors.get(index).ok_or_else(|| {
-                    invalid(format!(
-                        "block '{}' references missing node {index}",
-                        block.name
-                    ))
-                })?;
+                let color = colors[index];
                 match color {
                     1 => {
                         let start = pending
                             .iter()
                             .position(|(node, _)| *node == index)
                             .expect("active node is on the DFS path");
-                        return Err(cycle_error(block, &pending[start..]));
+                        return Err(cycle_error(block, graph, &pending[start..]));
                     }
                     0 => {
                         colors[index] = 1;
@@ -228,13 +303,13 @@ fn verify_graph_acyclic(block: &Block, dependencies: &[Vec<NodeRef>]) -> Result<
 }
 
 /// Converts the cyclic segment of the DFS path into block-local text IDs.
-fn cycle_error(block: &Block, path: &[(usize, usize)]) -> BuilderError {
+fn cycle_error(block: &Block, graph: &DependencyGraph, path: &[(usize, usize)]) -> BuilderError {
     let steps = path
         .iter()
         .zip(path.iter().cycle().skip(1))
         .map(|(&(index, _), &(next, _))| {
-            let node = &block.nodes[index];
-            let dependency = &block.nodes[next];
+            let node = &block.nodes[graph.value(index).0];
+            let dependency = &block.nodes[graph.value(next).0];
             let connection = match (&node.payload, &dependency.payload) {
                 (
                     NodePayload::InstantiationOutput {
@@ -267,15 +342,16 @@ fn cycle_error(block: &Block, path: &[(usize, usize)]) -> BuilderError {
 
 /// Traces each output cone in a checked graph, retaining only interface sets.
 ///
-/// Each output visits a reachable node/edge at most once. The scratch storage
-/// is O(nodes), independent of transitive dependency sizes at interior nodes;
-/// only the output-to-input relation itself can require quadratic storage.
+/// Each output visits a reachable vertex/edge at most once. The scratch storage
+/// is O(vertices), independent of transitive dependency sizes at interior
+/// nodes; only the output-to-input relation itself can require quadratic
+/// storage.
 fn graph_output_dependencies(
     block: &Block,
-    dependencies: &[Vec<NodeRef>],
+    graph: &DependencyGraph,
 ) -> Result<OutputDependencies, BuilderError> {
     // Tag visits by output instead of clearing O(nodes) storage for each cone.
-    let mut visited = vec![None; block.nodes.len()];
+    let mut visited = vec![None; graph.len()];
     let mut pending = Vec::new();
     let mut summary = BTreeMap::new();
     for port in &block.ports {
@@ -291,15 +367,15 @@ fn graph_output_dependencies(
         };
         let mut inputs = BTreeSet::new();
         visited[reference.index] = Some(*reference);
-        pending.push(*reference);
+        pending.push(reference.index);
         while let Some(node) = pending.pop() {
-            if let NodePayload::InputPort { name, .. } = &block.nodes[node.index].payload {
+            if let NodePayload::InputPort { name, .. } = &block.nodes[graph.value(node).0].payload {
                 inputs.insert(name.clone());
             }
-            for dependency in &dependencies[node.index] {
-                if visited[dependency.index] != Some(*reference) {
-                    visited[dependency.index] = Some(*reference);
-                    pending.push(*dependency);
+            for &dependency in &graph.dependencies[node] {
+                if visited[dependency] != Some(*reference) {
+                    visited[dependency] = Some(*reference);
+                    pending.push(dependency);
                 }
             }
         }
@@ -359,10 +435,40 @@ top block child(x: bits[8], y: bits[8], z: bits[8], left: bits[8], right: bits[8
             .verify_graph(
                 package.get_top_block().unwrap(),
                 &|name| package.get_block(name),
+                &mut FunctionDependencies::new(&|name| package.get_fn(name)),
                 &mut BTreeSet::new(),
             )
             .unwrap();
         assert!(root_check.summaries.is_empty());
+    }
+
+    #[test]
+    fn selected_helper_field_depends_on_control_and_both_alternatives() {
+        let source = r#"package selected_fields
+fn choose(s: bits[1] id=1, a: bits[8] id=2, b: bits[8] id=3, sibling: bits[8] id=4) -> (bits[8], bits[8]) {
+  left: (bits[8], bits[8]) = tuple(a, sibling, id=5)
+  right: (bits[8], bits[8]) = tuple(b, sibling, id=6)
+  ret result: (bits[8], bits[8]) = sel(s, cases=[left, right], id=7)
+}
+top block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[8]) {
+  s: bits[1] = input_port(name=s, id=8)
+  a: bits[8] = input_port(name=a, id=9)
+  b: bits[8] = input_port(name=b, id=10)
+  sibling: bits[8] = input_port(name=sibling, id=11)
+  both: (bits[8], bits[8]) = invoke(s, a, b, sibling, to_apply=choose, id=12)
+  first: bits[8] = tuple_index(both, index=0, id=13)
+  out: () = output_port(first, name=out, id=14)
+}
+"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let mut hierarchy = BlockHierarchy::default();
+        hierarchy
+            .summarize(package.get_top_block().unwrap(), &package)
+            .unwrap();
+        assert_eq!(
+            hierarchy.summaries["stage"]["out"],
+            BTreeSet::from(["a".into(), "b".into(), "s".into()])
+        );
     }
 
     #[test]

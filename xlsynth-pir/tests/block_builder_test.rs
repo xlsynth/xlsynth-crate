@@ -1009,6 +1009,76 @@ top block wrapper() {
 }
 
 #[test]
+fn instance_feedback_tracks_nested_helper_return_fields_at_each_call() {
+    let source = r#"package projected_calls
+
+fn fields(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], (bits[1], bits[1])) {
+  both: bits[1] = xor(a, b, id=3)
+  nested: (bits[1], bits[1]) = tuple(b, both, id=4)
+  ret result: (bits[1], (bits[1], bits[1])) = tuple(a, nested, id=5)
+}
+
+fn nested_fields(a: bits[1] id=6, b: bits[1] id=7) -> (bits[1], bits[1]) {
+  result: (bits[1], (bits[1], bits[1])) = invoke(a, b, to_apply=fields, id=8)
+  ret nested: (bits[1], bits[1]) = tuple_index(result, index=1, id=9)
+}
+
+block child(x: bits[1], y: bits[1], straight: bits[1], swapped: bits[1], parity: bits[1]) {
+  x: bits[1] = input_port(name=x, id=10)
+  y: bits[1] = input_port(name=y, id=11)
+  xy: (bits[1], bits[1]) = invoke(x, y, to_apply=nested_fields, id=12)
+  yx: (bits[1], bits[1]) = invoke(y, x, to_apply=nested_fields, id=13)
+  first_xy: bits[1] = tuple_index(xy, index=0, id=14)
+  first_yx: bits[1] = tuple_index(yx, index=0, id=15)
+  both_xy: bits[1] = tuple_index(xy, index=1, id=16)
+  straight: () = output_port(first_xy, name=straight, id=17)
+  swapped: () = output_port(first_yx, name=swapped, id=18)
+  parity: () = output_port(both_xy, name=parity, id=19)
+}
+"#;
+    let package = Parser::new(source).parse_and_verify_package().unwrap();
+    let child = package.get_block("child").unwrap();
+    for (output, dependent_inputs) in [
+        ("straight", &["y"][..]),
+        ("swapped", &["x"][..]),
+        ("parity", &["x", "y"][..]),
+    ] {
+        for feedback_input in ["x", "y"] {
+            let mut parent = BlockBuilder::new("parent");
+            let data = parent.input_port("data", Type::Bits(1)).unwrap();
+            let instance = parent.instantiate("u", child).unwrap();
+            let feedback = parent.instantiation_output(instance, output).unwrap();
+            for other in ["straight", "swapped", "parity"] {
+                if other != output {
+                    parent.instantiation_output(instance, other).unwrap();
+                }
+            }
+            for input in ["x", "y"] {
+                let value = if input == feedback_input {
+                    feedback
+                } else {
+                    data
+                };
+                parent.instantiation_input(instance, input, value).unwrap();
+            }
+            let result = parent.build_in_package(&package);
+            if dependent_inputs.contains(&feedback_input) {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, BuilderError::CombinationalCycle { block, steps }
+                        if block == "parent" && steps.iter().any(|step| step.connection.as_ref()
+                            .is_some_and(|c| c.instance == "u" && c.input_port == feedback_input
+                                && c.output_port == output))),
+                    "{error}"
+                );
+            } else {
+                result.unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn instance_feedback_distinguishes_combinational_cycles_from_registered_state() {
     for (registered, external) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut child = BlockBuilder::new("child");

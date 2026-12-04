@@ -1001,13 +1001,13 @@ impl Builder<BlockState> {
         let mut block = self.into_block();
         if has_wires {
             // Preserve a cycle witness before reordering explicit operands.
-            hierarchy.check(&block, get_block)?;
+            hierarchy.check(&block, get_block, get_fn)?;
             block.compact_and_toposort().map_err(invalid)?;
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
-            hierarchy.check(&block, get_block)?;
+            hierarchy.check(&block, get_block, get_fn)?;
         }
         Ok(block)
     }

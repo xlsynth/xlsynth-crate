@@ -188,7 +188,7 @@ pub(crate) fn emit_package(
             }
         }
     }
-    crate::hierarchy::verify_hierarchy(&ordered)?;
+    crate::hierarchy::verify_hierarchy(package, blocks[top])?;
     validate_module_names(&ordered, &emitted, top, top_module_name)?;
 
     let mut file = VastFile::new(VastFileType::SystemVerilog);

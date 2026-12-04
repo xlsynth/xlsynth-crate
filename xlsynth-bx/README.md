@@ -1779,8 +1779,11 @@ pub block accumulate(clk, step: u8) -> u8 {
 ```
 
 The register in `delay` breaks the feedback path across cycles. BX checks
-same-cycle dependencies at Block IR node and child port granularity and
-reports combinational cycles at their participating source connections.
+same-cycle dependencies between child ports and reports combinational cycles
+at their participating source connections. When a block returns a struct from
+a pure helper, BX traces each selected field back to the inputs it uses. For
+a ready/valid stage, this lets registered data flow forward while ready flows
+back through the same two instances.
 
 ### Generic blocks
 
