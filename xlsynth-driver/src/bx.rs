@@ -33,21 +33,21 @@ use crate::common::{DEFAULT_WARNINGS_AS_ERRORS, write_stdout, write_stdout_line}
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
 
-/// Adds the source, linking, and reset options shared by the BX commands.
-fn add_bx_source_args(command: Command) -> Command {
+fn link_ir_arg() -> Arg {
+    Arg::new("link-ir")
+        .long("link-ir")
+        .value_name("PACKAGE")
+        .value_parser(value_parser!(PathBuf))
+        .help("IR package providing implementations for BX extern declarations")
+}
+
+fn add_bx_input_args(command: Command) -> Command {
     command
         .arg(
             Arg::new("input")
                 .value_name("BX_FILE")
                 .required(true)
                 .value_parser(value_parser!(PathBuf)),
-        )
-        .arg(
-            Arg::new("link-ir")
-                .long("link-ir")
-                .value_name("PACKAGE")
-                .value_parser(value_parser!(PathBuf))
-                .help("IR package providing implementations for BX extern declarations"),
         )
         .arg(
             Arg::new("dslx_path")
@@ -72,7 +72,15 @@ fn add_bx_source_args(command: Command) -> Command {
                 .value_name("DIR")
                 .help("Override the DSLX standard library directory"),
         )
-        .arg(reset_flag("reset-active-low", "Use active-low reset (default active-high)"))
+}
+
+fn add_bx_source_args(command: Command) -> Command {
+    add_bx_input_args(command)
+        .arg(link_ir_arg())
+        .arg(reset_flag(
+            "reset-active-low",
+            "Use active-low reset (default active-high)",
+        ))
 }
 
 fn reset_flag(name: &'static str, help: &'static str) -> Arg {
@@ -84,6 +92,48 @@ fn reset_flag(name: &'static str, help: &'static str) -> Arg {
         .default_missing_value("true")
         .default_value("false")
         .value_parser(value_parser!(bool))
+}
+
+fn block_contract_args(command: Command) -> Command {
+    add_bx_input_args(command)
+        .arg(
+            Arg::new("extern")
+                .long("extern")
+                .required(true)
+                .value_name("BLOCK")
+                .help("Clocked extern block declared in the BX file"),
+        )
+        .arg(
+            Arg::new("clock-reset")
+                .long("clock-reset")
+                .value_parser([block::SYNC_HIGH_V1])
+                .default_value(block::SYNC_HIGH_V1)
+                .help("Observe from the cycle after one synchronous high reset edge, then keep reset low"),
+        )
+}
+
+pub fn extern_to_lean_command() -> Command {
+    block_contract_args(
+        Command::new("bx-extern-to-lean")
+            .about("Writes public Lean data pins from a BX extern declaration to stdout"),
+    )
+}
+
+fn checked_contract(input: &BxInput<'_>) -> Result<xlsynth_bx::CheckedModule> {
+    let module =
+        xlsynth_bx::check_source_file_with_options(&input.source, input.path, &input.imports)
+            .map_err(anyhow::Error::msg)?;
+    report_warnings(input.path, input.warnings_as_errors, module.warnings())?;
+    Ok(module)
+}
+
+pub fn extern_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    with_bx_source(matches, config, None, |input| {
+        let module = checked_contract(&input)?;
+        let name = matches.get_one::<String>("extern").unwrap();
+        write_stdout(&block::emit_extern_interface(&module, name)?);
+        Ok(())
+    })
 }
 
 /// Compilation commands emit a design with one selected top block.
@@ -295,7 +345,6 @@ struct BxInput<'a> {
     source: String,
     package: Package,
     imports: ImportOptions<'a>,
-    active_low: bool,
     warnings_as_errors: bool,
 }
 
@@ -305,12 +354,22 @@ fn with_bx_input<T>(
     config: &Option<ToolchainConfig>,
     run: impl FnOnce(BxInput<'_>) -> Result<T>,
 ) -> Result<T> {
+    let link = matches.get_one::<PathBuf>("link-ir").map(PathBuf::as_path);
+    with_bx_source(matches, config, link, run)
+}
+
+fn with_bx_source<T>(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    link: Option<&Path>,
+    run: impl FnOnce(BxInput<'_>) -> Result<T>,
+) -> Result<T> {
     let path = matches
         .get_one::<PathBuf>("input")
         .expect("clap requires BX_FILE");
     let source = fs::read_to_string(path)
         .with_context(|| format!("failed to read BX file '{}'", path.display()))?;
-    let package = if let Some(link) = matches.get_one::<PathBuf>("link-ir") {
+    let package = if let Some(link) = link {
         let ir = fs::read_to_string(link)
             .with_context(|| format!("failed to read linked IR file '{}'", link.display()))?;
         parse_xls_ir_package(&ir).map_err(|error| {
@@ -347,7 +406,6 @@ fn with_bx_input<T>(
         source,
         package,
         imports,
-        active_low: matches.get_flag("reset-active-low"),
         warnings_as_errors,
     })
 }
@@ -360,7 +418,7 @@ fn compile_input(
 ) -> Result<(Package, Vec<SourceRange>)> {
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
-            active_low: input.active_low,
+            active_low: matches.get_flag("reset-active-low"),
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
         let CompiledFile {
@@ -424,7 +482,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
 pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
-            active_low: input.active_low,
+            active_low: matches.get_flag("reset-active-low"),
             asynchronous: false,
         };
         let defaults = BxTestOptions::default();
@@ -531,7 +589,7 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             input.path,
             input.package,
             ResetBehavior {
-                active_low: input.active_low,
+                active_low: matches.get_flag("reset-active-low"),
                 asynchronous: false,
             },
             &input.imports,
@@ -653,7 +711,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     );
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
-            active_low: input.active_low,
+            active_low: matches.get_flag("reset-active-low"),
             asynchronous: false,
         };
         let suite = if let Some(top) = top {
@@ -753,7 +811,7 @@ pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Res
             .and_then(|stem| stem.to_str())
             .context("BX input requires a UTF-8 module name")?;
         let reset = ResetBehavior {
-            active_low: input.active_low,
+            active_low: matches.get_flag("reset-active-low"),
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
         let compiled = if let Some(path) = matches.get_one::<String>("link-dslx") {

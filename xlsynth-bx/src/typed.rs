@@ -116,6 +116,18 @@ impl CheckedModule {
     pub fn extern_blocks(&self) -> &[ExternBlock] {
         &self.extern_blocks
     }
+    /// Lower named data ports with the same struct layouts used when linking
+    /// extern blocks. This also works before an implementation is available.
+    pub fn port_types(&self, ports: &[Param]) -> Result<Vec<(String, IrType)>, String> {
+        let mut layouts = crate::layout::Layouts::new(&self.structs);
+        ports
+            .iter()
+            .map(|port| {
+                let ty = layouts.lower(&port.ty).map_err(|error| error.to_string())?;
+                Ok((port.name.clone(), ty))
+            })
+            .collect()
+    }
     /// Concrete DSLX specializations, indexed by
     /// [`TypedExprKind::ImportedCall`].
     pub fn imported_calls(&self) -> &[ImportedCall] {
