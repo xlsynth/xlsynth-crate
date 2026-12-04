@@ -27,8 +27,8 @@ pub(crate) use binding_types::{
     FunctionAnnotation, FunctionAnnotationCache, FunctionAnnotationPlan,
 };
 pub(crate) use effect_source::{EffectFunctionSource, EffectSources, is_token_builtin};
-pub(crate) use outline_graph::DslxSourceLoader;
 use outline_graph::{DeclId, ImportFeatures, NativeSourceFiles, OutlineGraph, ResolvedShape};
+pub(crate) use outline_graph::{DslxSourceLoader, UseBinding};
 
 /// The Rust declaration and BX layout associated with a checked native type.
 #[derive(Default)]
@@ -115,7 +115,7 @@ pub(crate) struct ImportedStructs {
     struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
     struct_default_values: BTreeMap<(DeclId, usize), specialization::StructDefaultValues>,
     explicit_types: BTreeMap<String, dslx::Type>,
-    /// Concrete non-record exports already reflected from the native snapshot.
+    /// Concrete non-record exports already resolved in this source snapshot.
     reflected_aliases: BTreeMap<String, Type>,
     /// Public DSLX names for whole aggregates, including private nominal
     /// leaves.
@@ -145,6 +145,20 @@ pub(crate) struct ImportedStructs {
     probe_index: usize,
 }
 
+/// Selects a typechecker for the complete reachable DSLX import graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImportBackend {
+    Automatic,
+    RustOnly,
+    Native,
+}
+
+/// Types and, for graphs checked by DSLX, their native checking context.
+pub(crate) struct CheckedImports {
+    pub(crate) structs: ImportedStructs,
+    pub(crate) native: Option<ImportData>,
+}
+
 impl ImportedStructs {
     /// Capture the reachable sources and validate the requested BX uses with
     /// native dependency-import semantics.
@@ -154,47 +168,62 @@ impl ImportedStructs {
         stdlib: &Path,
         paths: &[&Path],
     ) -> Result<(Self, Option<ImportData>), String> {
-        Self::from_sources(uses, DslxSourceLoader::new(stdlib, paths), |_, error| error)
+        let checked = Self::from_sources(
+            uses,
+            DslxSourceLoader::new(stdlib, paths),
+            ImportBackend::Automatic,
+            |_, error| error,
+        )?
+        .expect("native fallback allowed");
+        Ok((checked.structs, checked.native))
     }
 
-    /// Attribute outline and native typecheck failures to the requesting BX
-    /// use.
+    /// Select the checker for the complete graph before creating native
+    /// files or handles. Attribute import failures to the requesting BX use.
     pub(crate) fn from_sources<E: From<String>>(
         uses: &[UsePath],
         loader: DslxSourceLoader<'_>,
+        backend: ImportBackend,
         use_failure: impl Fn(usize, String) -> E,
-    ) -> Result<(Self, Option<ImportData>), E> {
-        let graph = loader
+    ) -> Result<Option<CheckedImports>, E> {
+        let mut graph = loader
             .finish(uses)
             .map_err(|(index, error)| use_failure(index, error))?;
-        let files = (!uses.is_empty())
-            .then(|| graph.native_source_files().map(Rc::new))
-            .transpose()?;
-        let mut data = files.as_deref().map(NativeSourceFiles::import_data);
-        let registry = Self::for_snapshot(Rc::new(graph), files);
-        if let Some(data) = data.as_mut() {
-            for (index, path) in uses.iter().enumerate() {
-                let subject = path.components.join(".");
-                let use_path = path.components.join("::");
-                let source = if registry.graph.has_module(&subject) {
-                    format!("import {subject} as bx_module;")
-                } else {
-                    format!("#![feature(use_syntax)]\nuse {use_path};")
-                };
-                registry
-                    .check_probe(&source, &format!("0bx_use_{index}"), data)
-                    .map_err(|e| {
-                        use_failure(
-                            index,
-                            format!(
-                                "checking use '{use_path}': {}",
-                                registry.remap_diagnostic(e)
-                            ),
-                        )
-                    })?;
-            }
+        // An empty graph has no DSLX annotations or declarations to retain.
+        if (graph.roots.is_empty() || backend != ImportBackend::Native)
+            && let Some(result) = graph.check_type_graph()
+        {
+            result.map_err(|(index, error)| use_failure(index, error))?;
+            return Ok(Some(CheckedImports {
+                structs: Self::for_snapshot(Rc::new(graph), None),
+                native: None,
+            }));
         }
-        Ok((registry, data))
+        if backend == ImportBackend::RustOnly {
+            return Ok(None);
+        }
+        graph.index_aggregate_aliases();
+        let files = graph.native_source_files()?;
+        let mut data = files.import_data();
+        let registry = Self::for_snapshot(Rc::new(graph), Some(Rc::new(files)));
+        for (index, binding) in registry.root_bindings().iter().enumerate() {
+            let source = match binding {
+                UseBinding::Module(subject) => format!("import {subject} as bx_module;"),
+                UseBinding::Member(_) => format!("#![feature(use_syntax)]\nuse {binding};"),
+            };
+            registry
+                .check_probe(&source, &format!("0bx_use_{index}"), &mut data)
+                .map_err(|e| {
+                    use_failure(
+                        index,
+                        format!("checking use '{binding}': {}", registry.remap_diagnostic(e)),
+                    )
+                })?;
+        }
+        Ok(Some(CheckedImports {
+            structs: registry,
+            native: Some(data),
+        }))
     }
 
     /// Pair the frozen declaration graph with the native handles of one
@@ -447,8 +476,8 @@ impl ImportedStructs {
             .expect("DSLX imports have a source snapshot")
     }
 
-    pub(crate) fn has_module(&self, subject: &str) -> bool {
-        self.graph.has_module(subject)
+    pub(crate) fn root_bindings(&self) -> &[UseBinding] {
+        &self.graph.roots
     }
 
     pub(crate) fn import_features(&self, subject: &str) -> ImportFeatures {
@@ -823,6 +852,49 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         self.reflect_spelling(subject, member, spelling, data)
     }
 
+    /// Resolve a public type and include the record definitions its BX users
+    /// need, in field dependency order.
+    pub(crate) fn resolve_rust_type(
+        &mut self,
+        subject: &str,
+        member: &str,
+    ) -> Result<Type, String> {
+        let ty = self
+            .graph
+            .checked_type(subject, member)
+            .cloned()
+            .ok_or_else(|| format!("unknown or private DSLX type '{subject}::{member}'"))?;
+        self.include_checked_structs(&ty);
+        Ok(ty)
+    }
+
+    /// Register each reachable nominal definition once. The Rust graph
+    /// checker has already bounded the expanded depth and checked its fields.
+    fn include_checked_structs(&mut self, ty: &Type) {
+        match ty {
+            Type::Named(name) if !self.named_layouts.contains_key(name) => {
+                let def = self
+                    .graph
+                    .checked_struct(name)
+                    .expect("checked struct declaration")
+                    .clone();
+                for field in &def.fields {
+                    self.include_checked_structs(&field.ty);
+                }
+                self.named_layouts
+                    .insert(name.clone(), self.definitions.len());
+                self.definitions.push(def);
+            }
+            Type::Tuple(fields) => {
+                for field in fields {
+                    self.include_checked_structs(field);
+                }
+            }
+            Type::Array { element, .. } => self.include_checked_structs(element),
+            _ => { /* Scalars and previously included records need no definitions. */ }
+        }
+    }
+
     #[cfg(test)]
     fn resolve_named(
         &mut self,
@@ -884,7 +956,6 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         spelling: &str,
         data: &mut ImportData,
     ) -> Result<Type, String> {
-        self.bind_exports(data)?;
         let path = format!("{subject}::{spelling}");
         if let Some(&index) = self.named_layouts.get(&path) {
             return Ok(Type::Named(self.definitions[index].name.clone()));
@@ -892,12 +963,44 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         if let Some(ty) = self.reflected_aliases.get(&path) {
             return Ok(ty.clone());
         }
+        let reflected = self.reflect_native_spelling(subject, member, spelling, &path, data)?;
+        if let Type::Named(canonical) = &reflected {
+            let index = self.named_layouts[canonical];
+            self.named_layouts.insert(path, index);
+        } else {
+            if matches!(reflected, Type::Tuple(_) | Type::Array { .. })
+                && !self.aggregate_spellings.contains_key(&reflected)
+            {
+                self.index_aggregate_members(
+                    &reflected,
+                    &Rc::from(path.as_str()),
+                    &mut String::new(),
+                    true,
+                );
+                self.aggregate_spellings
+                    .insert(reflected.clone(), path.clone());
+            }
+            self.reflected_aliases.insert(path, reflected.clone());
+        }
+        Ok(reflected)
+    }
+
+    /// Obtain a nominal or computed type from its native declaration witness.
+    fn reflect_native_spelling(
+        &mut self,
+        subject: &str,
+        member: &str,
+        spelling: &str,
+        path: &str,
+        data: &mut ImportData,
+    ) -> Result<Type, String> {
+        self.bind_exports(data)?;
         let witness = TypeWitness {
             imports: format!("import {subject} as bx_module;\n"),
             params: format!("value: bx_module::{spelling}"),
             expr: "value".into(),
         };
-        let ty = if let Some(ty) = self.explicit_types.get(&path) {
+        let ty = if let Some(ty) = self.explicit_types.get(path) {
             ty.clone()
         } else {
             // Resolve the exact requested alias or generated declaration. Its
@@ -922,31 +1025,12 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                     .entry(def)
                     .or_default()
                     .public_name
-                    .get_or_insert_with(|| path.clone());
+                    .get_or_insert_with(|| path.to_owned());
             }
             ty
         };
         let written = self.graph.named(subject, member);
-        let reflected = self.reflect_at(&ty, data, Some(&witness), written.as_ref(), false, 0)?;
-        if let Type::Named(canonical) = &reflected {
-            let index = self.named_layouts[canonical];
-            self.named_layouts.insert(path, index);
-        } else {
-            if matches!(reflected, Type::Tuple(_) | Type::Array { .. })
-                && !self.aggregate_spellings.contains_key(&reflected)
-            {
-                self.index_aggregate_members(
-                    &reflected,
-                    &Rc::from(path.as_str()),
-                    &mut String::new(),
-                    true,
-                );
-                self.aggregate_spellings
-                    .insert(reflected.clone(), path.clone());
-            }
-            self.reflected_aliases.insert(path, reflected.clone());
-        }
-        Ok(reflected)
+        self.reflect_at(&ty, data, Some(&witness), written.as_ref(), false, 0)
     }
 
     pub(crate) fn reflect_result(
@@ -1335,9 +1419,242 @@ mod tests {
 
     fn load(uses: &str, paths: &[&Path]) -> Result<(ImportedStructs, ImportData), String> {
         let module = crate::parse_module(uses)?;
-        let (registry, data) =
-            ImportedStructs::load(&module.uses, xlsynth::default_dslx_stdlib_path(), paths)?;
-        Ok((registry, data.ok_or("expected imported modules")?))
+        let loader = DslxSourceLoader::new(xlsynth::default_dslx_stdlib_path(), paths);
+        let checked =
+            ImportedStructs::from_sources(&module.uses, loader, ImportBackend::Native, |_, e| e)?
+                .expect("native backend selected");
+        Ok((
+            checked.structs,
+            checked.native.ok_or("expected imported modules")?,
+        ))
+    }
+
+    #[test]
+    fn mixed_graphs_resolve_structural_and_nominal_aliases_natively()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        fs::write(
+            root.path().join("sizes.x"),
+            r#"type Hidden = xN[true][129];
+pub type Wide = (Hidden);
+pub type Empty = bits[0][2];
+pub enum u84 : u8 { Z = 0 }"#,
+        )?;
+        fs::write(
+            root.path().join("frame.x"),
+            r#"import sizes as fmt;
+type Row = (fmt::Wide, fmt::Empty, bool, s6);
+pub type Frame = Row[0x2];
+const WIDTH = u32:3;
+pub type Computed = uN[WIDTH];
+pub type Nominal = (fmt::u84, u8);"#,
+        )?;
+        let (mut registry, mut data) = load("use frame;", &[root.path()])?;
+        let expected = Type::array(
+            Type::Tuple(vec![
+                Type::Tuple(vec![Type::Bits {
+                    signed: true,
+                    width: 129,
+                }]),
+                Type::array(Type::unsigned(0), 2),
+                Type::unsigned(1),
+                Type::Bits {
+                    signed: true,
+                    width: 6,
+                },
+            ]),
+            2,
+        );
+        assert_eq!(
+            registry.resolve_exported_type("frame", "Frame", &mut data)?,
+            expected
+        );
+        let witnesses = registry.type_witnesses();
+        assert!(witnesses > 0);
+        assert_eq!(
+            registry.resolve_exported_type("frame", "Frame", &mut data)?,
+            expected
+        );
+        assert_eq!(registry.type_witnesses(), witnesses);
+        assert_eq!(registry.aggregate_spelling(&expected), Some("frame::Frame"));
+        assert_eq!(
+            registry.resolve_exported_type("frame", "Computed", &mut data)?,
+            Type::unsigned(3)
+        );
+        assert_eq!(
+            registry.resolve_exported_type("frame", "Nominal", &mut data)?,
+            Type::Tuple(vec![
+                Type::Enum {
+                    name: "sizes::u84".into(),
+                    signed: false,
+                    width: 8
+                },
+                Type::unsigned(8)
+            ])
+        );
+        assert!(
+            registry
+                .resolve_exported_type("frame", "Row", &mut data)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_alias_graphs_check_transitive_private_declarations_without_native_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let options = crate::ImportOptions {
+            additional_search_paths: vec![root.path()],
+            ..Default::default()
+        };
+        let bx = "use frame; block inspect(clk, x: frame::Frame) -> (s7, u8)[2] { x }";
+        let uses = crate::parse_module("use frame;")?.uses;
+        let formats = root.path().join("formats.x");
+        fs::write(&formats, "type Hidden = s7; pub type Pair = (Hidden, u8);")?;
+        fs::write(
+            root.path().join("frame.x"),
+            "import formats as f; pub type Frame = f::Pair[2];",
+        )?;
+        let (_, native) =
+            ImportedStructs::load(&uses, xlsynth::default_dslx_stdlib_path(), &[root.path()])?;
+        assert!(native.is_none());
+        let strict =
+            crate::check_source_with_rust_imports(bx, &options)?.expect("alias-only import graph");
+        let automatic = crate::check_source_with_options(bx, &options)?;
+        assert_eq!(
+            strict.blocks()[0].params[0].ty,
+            automatic.blocks()[0].result
+        );
+        for source in [
+            "use formats::Hidden; block inspect(clk, x: Hidden) -> s7 { x }",
+            "use frame; block inspect(clk, x: frame::Missing) -> u8 { x }",
+            "use frame; block inspect(clk, x: u8) -> u8 { frame::Frame(x) }",
+        ] {
+            assert!(
+                crate::check_source_with_rust_imports(source, &options).is_err(),
+                "{source}"
+            );
+        }
+
+        fs::write(&formats, "pub type Pair = (s7, u8); type Unused = Missing;")?;
+        assert!(crate::check_source_with_rust_imports(bx, &options).is_err());
+        assert!(crate::check_source_with_options(bx, &options).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_inference_probe_keeps_native_free_aliases_from_the_original_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let source = root.path().join("wire.x");
+        fs::write(&source, "type Hidden = u8; pub type Row = Hidden[3];")?;
+        let options = crate::ImportOptions {
+            additional_search_paths: vec![root.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut resolver = crate::dslx_import::ImportResolver::new(&uses, &options)?;
+        let row = resolver.resolve_named("wire", "Row")?;
+        assert_eq!(row, Type::array(Type::unsigned(8), 3));
+        fs::remove_file(source)?;
+        assert_eq!(
+            resolver
+                .for_inference_probe()
+                .resolve_named("wire", "Row")?,
+            row
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_inference_probe_keeps_native_free_struct_definitions_after_source_removal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let dep = root.path().join("protocol.x");
+        fs::write(&dep, "struct Tag { x: u8 } pub struct Packet { tag: Tag }")?;
+        let wire = root.path().join("wire.x");
+        fs::write(&wire, "import protocol; pub type Frame = protocol::Packet;")?;
+        let options = crate::ImportOptions {
+            additional_search_paths: vec![root.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let (registry, native) =
+            ImportedStructs::load(&uses, xlsynth::default_dslx_stdlib_path(), &[root.path()])?;
+        assert!(native.is_none());
+        assert!(registry.files.is_none());
+        let mut resolver = crate::dslx_import::ImportResolver::new(&uses, &options)?;
+        let frame = resolver.resolve_named("wire", "Frame")?;
+        fs::remove_file(dep)?;
+        fs::remove_file(wire)?;
+        let mut probe = resolver.for_inference_probe();
+        assert_eq!(probe.resolve_named("wire", "Frame")?, frame);
+        assert_eq!(probe.struct_defs(), resolver.struct_defs());
+        assert_eq!(probe.struct_defs().len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unused_function_in_a_transitive_dependency_selects_native_checking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let options = crate::ImportOptions {
+            additional_search_paths: vec![root.path()],
+            ..Default::default()
+        };
+        fs::write(
+            root.path().join("frame_types.x"),
+            "import formats; pub type Frame = formats::Byte;",
+        )?;
+        let bx = "use frame_types::Frame; block inspect(clk, x: Frame) -> u8 { x }";
+        for (body, valid) in [("u8:1", true), ("u7:1", false)] {
+            fs::write(
+                root.path().join("formats.x"),
+                format!("pub type Byte = u8; fn unused() -> u8 {{ {body} }}"),
+            )?;
+            assert!(crate::check_source_with_rust_imports(bx, &options)?.is_none());
+            let checked = crate::check_source_with_options(bx, &options);
+            if valid {
+                checked?;
+            } else {
+                assert!(
+                    checked.is_err(),
+                    "expected DSLX to reject the unused function"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imported_aliases_resolve_names_visible_at_the_declaration()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let options = crate::ImportOptions {
+            additional_search_paths: vec![root.path()],
+            ..Default::default()
+        };
+        let bx = "use io_types; block sample(clk, x: io_types::Native) -> u8 { x }";
+        let file = root.path().join("io_types.x");
+        fs::write(root.path().join("wire.x"), "pub type Source = u8;")?;
+        for binding in ["type Source = u8;", "use wire::Source;"] {
+            let features = "#![feature(io_objects)]\n#![feature(use_syntax)]\n";
+            let alias = "pub type Native = Source;";
+            fs::write(&file, format!("{features}{alias}\n{binding}"))?;
+            assert!(
+                crate::check_source_with_options(bx, &options).is_err(),
+                "{binding}"
+            );
+        }
+        for source in [
+            "#![feature(io_objects)]\ntype Source = u8; pub type Native = Source;",
+            "import wire as src; pub type Native = src::Source;",
+        ] {
+            fs::write(&file, source)?;
+            crate::check_source_with_options(bx, &options)?;
+        }
+        Ok(())
     }
 
     #[test]

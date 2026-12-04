@@ -19,6 +19,7 @@ use crate::ast::{
     StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
+use crate::import_structs::ImportBackend;
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
@@ -2378,6 +2379,13 @@ pub(crate) struct CheckFailure {
 }
 
 impl CheckFailure {
+    fn into_diagnostic(self) -> String {
+        match self.import_context {
+            Some(context) => format!("{context}: {}", self.message),
+            None => self.message,
+        }
+    }
+
     fn in_body(owner: &str, span: Option<SourceSpan>, message: String) -> Self {
         Self {
             owner: Some(owner.to_owned()),
@@ -2433,24 +2441,35 @@ pub(crate) fn check_sources_for_editor(
                 .map(|(name, info)| (name.clone(), info.path.clone()))
         })
         .collect();
-    check_sources_impl(root, imports, options, None, Some(body_spans), |_| {}, None).map_err(
-        |error| {
-            let subject = error
-                .owner
-                .as_deref()
-                .and_then(crate::bx_import::library_item)
-                .map(|(subject, _)| subject);
-            let file = subject
-                .and_then(|name| paths.get(name))
-                .map_or(root_path, |p| p.as_path());
-            crate::EditorDiagnostic {
-                file: file.to_owned(),
-                span: error.span,
-                message: crate::bx_import::diagnostic_in_module(error.message, subject),
-                severity: crate::EditorSeverity::Error,
-            }
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        None,
+        Some(body_spans),
+        ImportCheck {
+            backend: ImportBackend::Automatic,
+            on_import: |_| {},
+            captured_sources: None,
         },
     )
+    .map(|checked| checked.expect("native fallback allowed"))
+    .map_err(|error| {
+        let subject = error
+            .owner
+            .as_deref()
+            .and_then(crate::bx_import::library_item)
+            .map(|(subject, _)| subject);
+        let file = subject
+            .and_then(|name| paths.get(name))
+            .map_or(root_path, |p| p.as_path());
+        crate::EditorDiagnostic {
+            file: file.to_owned(),
+            span: error.span,
+            message: crate::bx_import::diagnostic_in_module(error.message, subject),
+            severity: crate::EditorSeverity::Error,
+        }
+    })
 }
 
 /// Elaborate test-only harnesses before draining the shared specialization
@@ -2473,13 +2492,47 @@ pub(crate) fn check_sources_with_tests(
         options,
         tests,
         None,
-        on_import,
-        captured_sources,
+        ImportCheck {
+            // LinkedStruct annotations are owned by native DSLX modules.
+            backend: if captured_sources.is_some() {
+                ImportBackend::Native
+            } else {
+                ImportBackend::Automatic
+            },
+            on_import,
+            captured_sources,
+        },
     )
-    .map_err(|error| match error.import_context {
-        Some(context) => format!("{context}: {}", error.message),
-        None => error.message,
-    })
+    .map(|checked| checked.expect("native fallback allowed"))
+    .map_err(CheckFailure::into_diagnostic)
+}
+
+pub(crate) fn check_sources_with_rust_imports(
+    root: &Module,
+    imports: crate::bx_import::SourceImports<'_>,
+    options: &ImportOptions<'_>,
+) -> Result<Option<CheckedModule>, String> {
+    check_sources_impl(
+        root,
+        imports,
+        options,
+        None,
+        None,
+        ImportCheck {
+            backend: ImportBackend::RustOnly,
+            on_import: |_| {},
+            captured_sources: None,
+        },
+    )
+    .map_err(CheckFailure::into_diagnostic)
+}
+
+/// Import validation policy and the checked DSLX artifacts requested by a
+/// caller.
+struct ImportCheck<'a, F> {
+    backend: ImportBackend,
+    on_import: F,
+    captured_sources: Option<&'a mut crate::import_structs::CapturedSources>,
 }
 
 fn check_sources_impl(
@@ -2488,9 +2541,8 @@ fn check_sources_impl(
     options: &ImportOptions<'_>,
     mut tests: Option<&mut crate::test_runner::TestSuite>,
     body_spans: Option<&BTreeMap<String, BodySpans>>,
-    on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
-    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
-) -> Result<CheckedModule, CheckFailure> {
+    import_check: ImportCheck<'_, impl FnMut(xlsynth::dslx::TypecheckedModule)>,
+) -> Result<Option<CheckedModule>, CheckFailure> {
     let linked = imports.libraries.as_ref();
     let module = linked.map_or(root, |l| &l.module);
     let mut names = BTreeSet::new();
@@ -2538,16 +2590,20 @@ fn check_sources_impl(
         }
         declare_item(source_name)?;
     }
-    let mut resolver = ImportResolver::with_bindings(
+    let Some(mut resolver) = ImportResolver::with_bindings(
         &module.uses,
         options,
         linked.map(|l| l.dslx_bindings.as_slice()),
         imports.native,
-    )?;
+        import_check.backend,
+    )?
+    else {
+        return Ok(None);
+    };
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
-    resolver.capture_written_types(captured_sources.is_some());
+    resolver.capture_written_types(import_check.captured_sources.is_some());
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -3069,11 +3125,11 @@ fn check_sources_impl(
     } else {
         None
     };
-    if let Some(sources) = captured_sources {
+    if let Some(sources) = import_check.captured_sources {
         *sources = resolver.take_sources();
     }
-    checked.imports = resolver.finish_with_calls(used.as_ref(), on_import)?;
-    Ok(checked)
+    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import)?;
+    Ok(Some(checked))
 }
 
 /// Check labels against the elaborated hardware and propagate reset demand

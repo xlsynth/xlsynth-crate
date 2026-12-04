@@ -37,6 +37,18 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_imported_alias_layouts"
+path = "fuzz_targets/fuzz_bx_dslx_imported_alias_layouts.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_imported_struct_layouts"
+path = "fuzz_targets/fuzz_bx_dslx_imported_struct_layouts.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_imported_array_literals"
 path = "fuzz_targets/fuzz_bx_dslx_imported_array_literals.rs"
 test = false

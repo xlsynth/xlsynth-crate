@@ -1570,6 +1570,63 @@ fn word_bindings(link: &xlsynth_bx::LinkedStruct) -> Result<BTreeMap<String, u64
 }
 
 #[test]
+fn retained_type_only_import_keeps_the_alias_and_its_struct_declaration()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(root.path(), "wire.x", "pub struct Header { data: u8 }")?;
+    write_module(
+        root.path(),
+        "bus.x",
+        "import wire; pub type Payload = wire::Header;",
+    )?;
+    let bx = "use bus::Payload; block passthrough(clk, x: Payload) -> Payload { x }";
+    let options = search_paths(&[root.path()]);
+    let rust = xlsynth_bx::check_source_with_rust_imports(bx, &options)?
+        .ok_or("expected a Rust-checkable import graph")?;
+    let compiled = xlsynth_bx::compile_with_source(
+        bx,
+        empty_package("top"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    root.close()?;
+    assert_eq!(
+        compiled.imported_modules,
+        BTreeSet::from(["bus".into(), "wire".into()])
+    );
+    let written = &compiled.source.blocks[0].params[0].ty;
+    let checked = &compiled.checked.blocks()[0].params[0].ty;
+    assert_eq!(checked, &rust.blocks()[0].params[0].ty);
+    let link = compiled
+        .imported_structs
+        .get(written, checked)
+        .ok_or("missing written alias")?;
+    let reference = link
+        .annotation
+        .to_type_ref_type_annotation()
+        .ok_or("expected a type reference")?;
+    let alias = reference
+        .get_type_ref()
+        .get_type_definition()
+        .to_colon_ref()
+        .ok_or("expected a qualified alias")?;
+    assert_eq!(alias.get_attr(), "Payload");
+    let ty = link
+        .module
+        .get_type_info()
+        .get_type_for_type_annotation(&link.annotation)
+        .ok_or("missing checked type")?;
+    let declaration = ty.get_struct_def()?;
+    assert_eq!(declaration.get_identifier(), "Header");
+    assert_eq!(
+        link.module_names
+            .source_module_name(&declaration.get_owner_module().get_name()),
+        "wire"
+    );
+    Ok(())
+}
+
+#[test]
 fn retained_struct_annotations_use_evaluated_arguments() -> Result<(), Box<dyn Error>> {
     for (definition, application, expected) in [
         (

@@ -6,16 +6,121 @@ use std::{error::Error, fs, io, path::Path};
 use tempfile::{TempDir, tempdir};
 use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, check_module_with_options, empty_package, lower_module,
-    parse_module,
+    ImportOptions, ResetBehavior, check_module_with_options, check_source_with_options,
+    check_source_with_rust_imports, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::IrValue;
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::libxls_bridge::value_to_libxls;
 
 use super::directed_expr_eval::compile_dslx_module;
 use super::expr_eval::{
     BlockEvaluator, ExpressionEvaluator, bx_source, compile_bundled_module, dslx_source,
 };
+
+#[test]
+fn concrete_struct_aliases_keep_the_same_bx_layout_through_both_import_checkers()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let types = dir.path().join("leaf.x");
+    let records = r#"
+struct Internal { hi: sN[65], lo: u3 }
+pub type Sample = Internal;
+pub struct Packet { samples: Sample[2], flag: bool }
+"#;
+    fs::write(
+        dir.path().join("relay.x"),
+        "import leaf as wire; pub type Frame = wire::Packet; pub type Lane = wire::Sample;",
+    )?;
+    fs::write(
+        dir.path().join("facade.x"),
+        "import relay; pub type Frame = relay::Frame; pub type Lane = relay::Lane;",
+    )?;
+    let bx = r#"
+use facade::{Frame, Lane};
+fn id<T>(x: T) -> T { x }
+fn patch(p: Frame, lo: u3) -> Frame {
+    let old = id(p.samples[u32:0]);
+    let updated = Lane { lo, ..old };
+    Frame { samples: [updated, p.samples[u32:1]], ..p }
+}
+block capture(clk, p: Frame, lo: u3) -> Frame {
+    reg q: Frame = zero!();
+    q := patch(p, lo);
+    q
+}
+"#;
+    fs::write(
+        &types,
+        format!("{records} fn first(p: Packet) -> Sample {{ p.samples[u32:0] }}"),
+    )?;
+    assert!(check_source_with_rust_imports(bx, &options)?.is_none());
+    let native = check_source_with_options(bx, &options)?;
+
+    fs::write(&types, records)?;
+    let strict = check_source_with_rust_imports(bx, &options)?.ok_or("expected Rust checking")?;
+    let automatic = check_source_with_options(bx, &options)?;
+    assert_eq!(strict.structs(), native.structs());
+    assert_eq!(strict.structs(), automatic.structs());
+    assert_eq!(strict.blocks()[0].result, native.blocks()[0].result);
+    let package = lower_module(&strict, empty_package("packets"), ResetBehavior::default())?;
+    let patch = package.get_fn("patch").ok_or("missing patch")?;
+    let input = IrValue::parse_typed(
+        "([(bits[65]:1234, bits[3]:2), (bits[65]:4567, bits[3]:3)], bits[1]:1)",
+    )?;
+    let expected = IrValue::parse_typed(
+        "([(bits[65]:1234, bits[3]:6), (bits[65]:4567, bits[3]:3)], bits[1]:1)",
+    )?;
+    assert_eq!(
+        eval_fn_in_package_value(&package, patch, &[input, IrValue::make_ubits(3, 6)?]),
+        expected
+    );
+    Ok(())
+}
+
+#[test]
+fn native_free_struct_imports_reject_private_types_and_distinct_equal_layouts()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let options = search_paths(&[dir.path()]);
+    let wire = dir.path().join("wire.x");
+    let source =
+        "struct Hidden { value: u8 } pub type Payload = Hidden; pub struct Frame { data: Hidden }";
+    fs::write(&wire, source)?;
+    fs::write(
+        dir.path().join("other.x"),
+        "pub struct Payload { value: u8 }",
+    )?;
+    for bx in [
+        "use wire; fn inspect(x: wire::Hidden) -> u8 { x.value }",
+        "use wire::Hidden; fn inspect(x: Hidden) -> u8 { x.value }",
+        "use wire; use other; fn cast(x: wire::Payload) -> other::Payload { x }",
+        "use wire; use other; fn update(x: other::Payload) -> wire::Payload { wire::Payload { ..x } }",
+        "use wire; fn inspect(x: wire::Frame) -> u8 { x.data.missing }",
+    ] {
+        assert!(
+            check_source_with_rust_imports(bx, &options).is_err(),
+            "{bx}"
+        );
+        assert!(check_source_with_options(bx, &options).is_err(), "{bx}");
+    }
+    let bx = "use wire; fn value(x: wire::Frame) -> u8 { x.data.value }";
+    assert!(check_source_with_rust_imports(bx, &options)?.is_some());
+    for unused in [
+        "struct Unused { value: Missing }",
+        "struct Early { value: Later } struct Later { value: u8 }",
+        "struct Frame { data: Hidden }",
+    ] {
+        fs::write(&wire, format!("{source}\n{unused}"))?;
+        assert!(
+            check_source_with_rust_imports(bx, &options).is_err(),
+            "{unused}"
+        );
+        assert!(check_source_with_options(bx, &options).is_err(), "{unused}");
+    }
+    Ok(())
+}
 
 #[test]
 fn std_ordering_retains_its_nominal_type_and_signed_encoding() -> Result<(), Box<dyn Error>> {
