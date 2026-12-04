@@ -12,7 +12,8 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::super::proof::MAX_PROOF_WORK;
-use super::composition::{Sample, query_name, sample};
+use super::composition::{Sample, leaf_queries, query_name, sample};
+use super::rules::{Rule, RuleLeaf, Theorem, compile_rule, implication};
 use super::terms::{Bindings, ProofExpr, parse_type, predicate};
 use super::{BxInvariantProof, conjunction};
 use crate::lower::LoweredModule;
@@ -30,7 +31,25 @@ pub struct Transfer {
     pub indices: BTreeMap<String, FixedIndex>,
     #[serde(default, rename = "match")]
     pub matching: Option<ProofExpr>,
+    #[serde(default)]
+    pub edge_correspondence: EdgeCorrespondence,
     pub fact: ProofExpr,
+}
+
+/// Proofs for groups of generated child next-state equalities.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCorrespondence {
+    pub groups: Vec<RegisterGroup>,
+}
+
+/// Child registers whose mapped and computed next values are proved equal
+/// together.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterGroup {
+    pub registers: Vec<String>,
+    pub proof: Rule,
 }
 
 /// A deterministic history variable initialized at power-up and updated from
@@ -100,6 +119,7 @@ struct Simulation<'a> {
     parent_entry: &'a Fn,
     child_entry: &'a Fn,
     plan: &'a Transfer,
+    theorems: &'a BTreeMap<String, Theorem>,
 }
 
 /// Parent inputs sampled together at one clock edge.
@@ -144,14 +164,15 @@ impl StepCheck {
 
 /// Generate independent universal queries. A child observation is licensed
 /// only at a frame whose initialization or preceding edges already match.
-pub(crate) fn transfer_queries(
-    parent: &BxInvariantProof,
-    child: &BxInvariantProof,
-    package: &Package,
+pub(crate) fn transfer_queries<'p>(
+    parent: &'p BxInvariantProof,
+    child: &'p BxInvariantProof,
+    package: &'p Package,
     parent_entry: &str,
     child_entry: &str,
-    transfer: &Transfer,
-) -> Result<Vec<(String, Package)>, String> {
+    transfer: &'p Transfer,
+    theorems: &'p BTreeMap<String, Theorem>,
+) -> Result<impl Iterator<Item = Result<(String, Package), String>> + use<'p>, String> {
     let sim = Simulation {
         parent,
         child,
@@ -163,26 +184,30 @@ pub(crate) fn transfer_queries(
             .get_fn(child_entry)
             .ok_or("missing child transition")?,
         plan: transfer,
+        theorems,
     };
     let init = sim
         .initialization()
         .map_err(|e| format!("initialization: {e}"))?;
-    let mut queries = vec![("initialization".to_owned(), init.query)];
+    let mut steps = Vec::new();
     for check in [
         StepCheck::InputAdmissibility,
         StepCheck::EdgeCorrespondence,
         StepCheck::ObservationImplication,
     ] {
         let label = check.label();
-        let query = sim
-            .step_query(check, &init.history_types)
+        let queries = sim
+            .step_queries(check, &init.history_types)
             .map_err(|e| format!("{label}: {e}"))?;
-        queries.push((label.to_owned(), query));
+        steps.push(queries);
     }
-    Ok(queries)
+    Ok(
+        std::iter::once(Ok(("initialization".to_owned(), init.query)))
+            .chain(steps.into_iter().flatten()),
+    )
 }
 
-impl Simulation<'_> {
+impl<'p> Simulation<'p> {
     fn current_drives(&self, builder: &mut FnBuilder, t: usize) -> Result<Drives, String> {
         let h = &self.parent.harness;
         let data = h
@@ -544,11 +569,11 @@ impl Simulation<'_> {
 
     /// Current-match plus legal input licenses the child guarantee. That fact
     /// may establish the next match. No successor observation is assumed.
-    fn step_query(
+    fn step_queries(
         &self,
         goal: StepCheck,
         types: &BTreeMap<String, Type>,
-    ) -> Result<Package, String> {
+    ) -> Result<impl Iterator<Item = Result<(String, Package), String>> + use<'p>, String> {
         let mut builder = FnBuilder::new(&query_name(self.package, "bx_transfer_step"));
         let symbols = self.symbols(
             &mut builder,
@@ -586,7 +611,25 @@ impl Simulation<'_> {
                 assumptions.push(next.legal);
                 let mut checks =
                     self.correspondence(&mut builder, &child.next_state, &next.bindings)?;
-                checks.push(self.matches(&mut builder, &next.bindings)?);
+                let next_match = self.matches(&mut builder, &next.bindings)?;
+                if !self.plan.edge_correspondence.groups.is_empty() {
+                    let mut bindings = next.bindings.clone();
+                    for (point, observed) in [("current", &current), ("next", &next)] {
+                        for (name, &value) in &observed.bindings {
+                            bindings.insert(format!("{point}.{name}"), value);
+                        }
+                    }
+                    bindings.insert("current.child.property".into(), child.property);
+                    let leaves = self.grouped_edge_leaves(
+                        &mut builder,
+                        &bindings,
+                        &assumptions,
+                        checks,
+                        next_match,
+                    )?;
+                    return leaf_queries(self.package, builder, leaves);
+                }
+                checks.push(next_match);
                 checks
             }
             StepCheck::ObservationImplication => {
@@ -599,7 +642,87 @@ impl Simulation<'_> {
                 )?]
             }
         };
-        self.finish(builder, &assumptions, &checks)
+        let conclusion = conjunction(&mut builder, &checks).map_err(build_error)?;
+        let predicate = implication(&mut builder, &assumptions, conclusion)?;
+        leaf_queries(
+            self.package,
+            builder,
+            vec![RuleLeaf {
+                label: goal.label().into(),
+                predicate,
+            }],
+        )
+    }
+
+    /// Partition the generated equalities. Each group starts with the same
+    /// edge premises, and no transfer certificate is available inside its own
+    /// proof.
+    fn grouped_edge_leaves(
+        &self,
+        builder: &mut FnBuilder,
+        bindings: &Bindings,
+        assumptions: &[BValue],
+        equalities: Vec<BValue>,
+        next_match: BValue,
+    ) -> Result<Vec<RuleLeaf>, String> {
+        let mut remaining: BTreeMap<_, _> = self
+            .child
+            .harness
+            .transition
+            .registers
+            .iter()
+            .map(|reg| reg.name.as_str())
+            .zip(equalities)
+            .collect();
+        let mut leaves = Vec::new();
+        for group in &self.plan.edge_correspondence.groups {
+            if group.registers.is_empty() {
+                return Err("empty register group".into());
+            }
+            let mut checks = Vec::with_capacity(group.registers.len());
+            for name in &group.registers {
+                let value = remaining.remove(name.as_str()).ok_or_else(|| {
+                    if self.plan.state.contains_key(name) {
+                        format!("duplicate child register '{name}' in edge groups")
+                    } else {
+                        format!("unknown child register '{name}' in edge group")
+                    }
+                })?;
+                checks.push(value);
+            }
+            let goal = conjunction(builder, &checks).map_err(build_error)?;
+            let label = format!("edge correspondence registers {:?}", group.registers);
+            let group_leaves = compile_rule(
+                &group.proof,
+                builder,
+                &self.parent.replay_hardware,
+                bindings,
+                assumptions,
+                goal,
+                self.theorems,
+                &BTreeMap::new(),
+            )
+            .map_err(|e| format!("registers {:?}: {e}", group.registers))?;
+            for mut leaf in group_leaves {
+                leaf.label = format!("{label} {}", leaf.label);
+                leaves.push(leaf);
+            }
+        }
+        if !remaining.is_empty() {
+            let (names, checks): (Vec<_>, Vec<_>) = remaining.into_iter().unzip();
+            let goal = conjunction(builder, &checks).map_err(build_error)?;
+            leaves.push(RuleLeaf {
+                label: format!("edge correspondence ungrouped registers {names:?}"),
+                predicate: implication(builder, assumptions, goal)?,
+            });
+        }
+        if self.plan.matching.is_some() {
+            leaves.push(RuleLeaf {
+                label: "edge correspondence match preservation".into(),
+                predicate: implication(builder, assumptions, next_match)?,
+            });
+        }
+        Ok(leaves)
     }
 
     fn finish(
@@ -608,10 +731,8 @@ impl Simulation<'_> {
         assumptions: &[BValue],
         checks: &[BValue],
     ) -> Result<Package, String> {
-        let premise = conjunction(&mut builder, assumptions).map_err(build_error)?;
         let conclusion = conjunction(&mut builder, checks).map_err(build_error)?;
-        let skipped = builder.not(premise).map_err(build_error)?;
-        let goal = builder.or(skipped, conclusion).map_err(build_error)?;
+        let goal = implication(&mut builder, assumptions, conclusion)?;
         let function = builder
             .build_in_package(goal, self.package)
             .map_err(build_error)?;

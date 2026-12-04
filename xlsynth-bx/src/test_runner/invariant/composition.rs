@@ -175,7 +175,7 @@ fn append_transition(
 
 /// Generate a separate Boolean query for each leaf so an open obligation has
 /// a stable name. The leaves share the same sampled signals and assumptions.
-fn leaf_queries(
+pub(super) fn leaf_queries(
     package: &Package,
     mut builder: FnBuilder,
     leaves: Vec<RuleLeaf>,
@@ -388,13 +388,10 @@ pub(crate) fn check_plan(
             &parent_entry,
             &child_entries[&transfer.child],
             transfer,
+            theorems,
         )
         .map_err(|e| format!("transfer '{name}': {e}"))?;
-        if let Some(open) = discharge(
-            &format!("transfer '{name}'"),
-            queries.into_iter().map(Ok),
-            solve,
-        )? {
+        if let Some(open) = discharge(&format!("transfer '{name}'"), queries, solve)? {
             return Ok(open);
         }
     }

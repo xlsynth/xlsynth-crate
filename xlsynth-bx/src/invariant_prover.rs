@@ -18,7 +18,7 @@ use crate::test_runner::invariant::composition;
 pub use crate::test_runner::invariant::{
     rules::{Rule, Sample, Theorem},
     terms::ProofExpr,
-    transfer::{FixedIndex, History, Transfer},
+    transfer::{EdgeCorrespondence, FixedIndex, History, RegisterGroup, Transfer},
 };
 use crate::{
     BxInvariantProof, BxInvariantSuite, ImportOptions, ResetBehavior, empty_package,

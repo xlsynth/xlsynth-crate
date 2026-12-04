@@ -123,7 +123,7 @@ fn theorem_query(
 }
 
 /// Build one leaf of the rule tree as the implication Γ => G.
-fn implication(
+pub(super) fn implication(
     builder: &mut FnBuilder,
     assumptions: &[BValue],
     goal: BValue,
