@@ -91,7 +91,7 @@ impl BxInvariantProof {
         let harness = &self.harness;
         let trace = Trace::from_model(harness, depth, model)?;
         let mut pir =
-            PirCircuit::from_transition(&self.replay_hardware, harness.transition.clone())?;
+            PirCircuit::from_transition(&self.replay_hardware.package, harness.transition.clone())?;
         pir.reset_trial(&trace.registers);
         match trace.execute(
             harness,
