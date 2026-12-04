@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::composition::{REGISTERED_OUTPUTS, REGISTERED_PLAN, run_plan};
+use super::run;
+
+#[test]
+fn edge_groups_apply_producer_theorems_and_check_ungrouped_registers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = format!(
+        "{REGISTERED_OUTPUTS}\n{}",
+        r#"
+pub fn captures(q: bool, data: bool, reset: bool) -> bool {
+    same_bit(q, on_edge(data, reset))
+}
+pub fn captures_masked(q: bool, mask_q: bool, data: bool, mask: bool, reset: bool) -> bool {
+    captures(masked(q, mask_q), masked(data, mask), reset)
+}"#
+    );
+    let mut plan: Value = serde_json::from_str(REGISTERED_PLAN)?;
+    let formal = |name: &str| json!({"ref":format!("param.{name}")});
+    // The producer and its history both capture pre-edge inputs. Applying
+    // the theorem must establish both capture premises on this parent edge.
+    plan["theorems"] = json!({"producer":{
+        "parameters":{"q":"bits[1]", "mask_q":"bits[1]", "data":"bits[1]", "mask":"bits[1]", "reset":"bits[1]"},
+        "premises":[
+            {"call":"captures","args":[formal("q"), formal("data"), formal("reset")]},
+            {"call":"captures","args":[formal("mask_q"), formal("mask"), formal("reset")]}
+        ],
+        "conclusion":{"call":"captures_masked","args":[formal("q"), formal("mask_q"), formal("data"), formal("mask"), formal("reset")]}
+    }});
+    plan["transfers"]["registered"]["edge_correspondence"] = json!({"groups":[
+        {"registers":["output_q"],"proof":{
+            "rule":"UseTheorem","theorem":"producer","arguments":{
+                "q":{"ref":"next.state.output_q"}, "mask_q":{"ref":"next.history.mask_q"},
+                "data":{"ref":"current.input.data"}, "mask":{"ref":"current.input.mask"},
+                "reset":{"ref":"current.reset"}
+            }
+        }},
+        {"registers":["reference_q"],"proof":{
+            "rule":"Have","fact":{"ref":"current.child.property"},"then":{"rule":"Solve"}
+        }}
+    ]});
+    run_plan(dir.path(), &source, "parent_registered", &plan, true)?;
+
+    // The mapping still commutes, but the producer did not capture the fresh
+    // input supplied after the edge. This theorem instance must stay open.
+    let mut bad_premise = plan.clone();
+    bad_premise["transfers"]["registered"]["edge_correspondence"]["groups"][0]["proof"]["arguments"]
+        ["data"] = json!({"ref":"next.input.data"});
+    let (_, diagnostic) = run_plan(
+        dir.path(),
+        &source,
+        "parent_registered",
+        &bad_premise,
+        false,
+    )?;
+    assert!(
+        diagnostic.contains("UseTheorem 'producer'/premise 1"),
+        "{diagnostic}"
+    );
+
+    let transfer = &mut plan["transfers"]["registered"];
+    transfer["edge_correspondence"]["groups"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    transfer["history"]["older_mask"] = json!({
+        "initial":{"literal":"bits[1]:0"},
+        "next":{"call":"on_edge","args":[{"ref":"history.mask_q"},{"ref":"reset"}]}
+    });
+    transfer["state"]["reference_q"]["args"][1] = json!({"ref":"history.older_mask"});
+    let (report, diagnostic) = run_plan(dir.path(), &source, "parent_registered", &plan, false)?;
+    assert_eq!(
+        report,
+        "invariant parent_registered ... INCONCLUSIVE\n0 proved; 0 bounded; 0 disproved; 1 inconclusive; 0 errors\n"
+    );
+    assert!(
+        diagnostic.contains(r#"edge correspondence ungrouped registers ["reference_q"]"#),
+        "{diagnostic}"
+    );
+    // Putting the delayed register in the producer's group must still prove
+    // its equality, even when the theorem establishes the first register's.
+    plan["transfers"]["registered"]["edge_correspondence"]["groups"][0]["registers"] =
+        json!(["output_q", "reference_q"]);
+    let (_, diagnostic) = run_plan(dir.path(), &source, "parent_registered", &plan, false)?;
+    assert!(
+        diagnostic.contains(r#"registers ["output_q", "reference_q"]"#)
+            && diagnostic.contains("UseTheorem 'producer'/conclusion"),
+        "{diagnostic}"
+    );
+    let (report, _) = run(
+        dir.path(),
+        &source,
+        "bx-prove-invariant",
+        &["--invariant=child_registered"],
+        true,
+    )?;
+    assert_eq!(
+        report,
+        "invariant child_registered ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn edge_groups_preserve_match_on_warm_reset_after_covering_all_registers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = format!(
+        "{REGISTERED_OUTPUTS}\n{}",
+        r#"
+pub fn reset_before_start(reset: bool, started: bool) -> bool { !reset || !started }
+"#
+    );
+    let mut plan: Value = serde_json::from_str(REGISTERED_PLAN)?;
+    let transfer = &mut plan["transfers"]["registered"];
+    transfer["edge_correspondence"] = json!({"groups":[
+        {"registers":["output_q", "reference_q"],"proof":{"rule":"Solve"}}
+    ]});
+    transfer["history"]["started"] = json!({
+        "initial":{"literal":"bits[1]:0"},"next":{"literal":"bits[1]:1"}
+    });
+    transfer["history"]["matched"] = json!({
+        "initial":{"literal":"bits[1]:1"},
+        "next":{"call":"reset_before_start","args":[{"ref":"reset"},{"ref":"history.started"}]}
+    });
+    transfer["match"] = json!({"ref":"history.matched"});
+    let (_, diagnostic) = run_plan(dir.path(), &source, "parent_registered", &plan, false)?;
+    assert!(
+        diagnostic.contains("edge correspondence match preservation"),
+        "{diagnostic}"
+    );
+    Ok(())
+}
+
+#[test]
+fn edge_group_proofs_cannot_assume_the_transfer_or_its_successor_guarantee() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut plan: Value = serde_json::from_str(REGISTERED_PLAN)?;
+    for (proof, diagnostic_text) in [
+        (
+            json!({
+                "rule":"Have","fact":{"literal":"bits[1]:1"},
+                "proof":{"rule":"UseInvariant","transfer":"registered","sample":"current"}
+            }),
+            "transfer fact unavailable at this sample",
+        ),
+        (
+            json!({"rule":"Have","fact":{"ref":"next.child.property"}}),
+            "unknown proof reference 'next.child.property'",
+        ),
+        (
+            json!({"rule":"Have","fact":{"ref":"goal"}}),
+            "unknown proof reference 'goal'",
+        ),
+    ] {
+        plan["transfers"]["registered"]["edge_correspondence"] = json!({"groups":[{
+            "registers":["output_q"],"proof":proof
+        }]});
+        let (_, diagnostic) = run_plan(
+            dir.path(),
+            REGISTERED_OUTPUTS,
+            "parent_registered",
+            &plan,
+            false,
+        )?;
+        assert!(diagnostic.contains(diagnostic_text), "{diagnostic}");
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_groups_reject_unknown_duplicate_and_empty_register_lists() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut plan: Value = serde_json::from_str(REGISTERED_PLAN)?;
+    let group = |registers: &[&str]| json!({"registers":registers, "proof":{"rule":"Solve"}});
+    for (groups, diagnostic_text) in [
+        (
+            vec![group(&["missing"])],
+            "unknown child register 'missing'",
+        ),
+        (
+            vec![group(&["output_q", "output_q"])],
+            "duplicate child register 'output_q'",
+        ),
+        (
+            vec![group(&["output_q", "reference_q"]), group(&["reference_q"])],
+            "duplicate child register 'reference_q'",
+        ),
+        (vec![group(&[])], "empty register group"),
+    ] {
+        plan["transfers"]["registered"]["edge_correspondence"] = json!({"groups":groups});
+        let (_, diagnostic) = run_plan(
+            dir.path(),
+            REGISTERED_OUTPUTS,
+            "parent_registered",
+            &plan,
+            false,
+        )?;
+        assert!(diagnostic.contains(diagnostic_text), "{diagnostic}");
+    }
+    Ok(())
+}

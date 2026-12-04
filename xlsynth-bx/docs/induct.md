@@ -198,3 +198,53 @@ Use `index.i` in the state and input mappings and in the transfer's fact.
 BX checks correspondence for an arbitrary value held fixed throughout the
 trace. At a consuming sample, the fact is instantiated with `input.selected`,
 which can select a different lane on each cycle.
+
+#### Guiding the proof of an edge
+
+Use `edge_correspondence.groups` on a transfer when a register update needs
+an intermediate fact. Each group names one or more child registers, and each
+register can appear in at most one group. BX generates
+an equality for each register by evaluating its declared state map after
+the parent edge and comparing the result with the value written by the
+child on that edge. The group's proof must establish all its equalities.
+
+For example, add the following field to the `registered` transfer in the
+registered-output plan. The `Have` rule proves what the parent captured on
+this edge. Its continuation then proves the generated equality for the
+child's `output_q`, whose state map also uses the updated mask history.
+
+```json
+{
+  "edge_correspondence": {
+    "groups": [
+      {
+        "registers": ["output_q"],
+        "proof": {
+          "rule": "Have",
+          "fact": {
+            "call": "same_bit",
+            "args": [
+              {"ref": "next.state.output_q"},
+              {"call": "on_edge", "args": [{"ref": "current.input.data"}, {"ref": "current.reset"}]}
+            ]
+          }
+        }
+      }
+    ]
+  }
+}
+```
+
+Each group can use `Solve`, `Have`, and `UseTheorem`. Unqualified references
+select the next parent sample. Use `current.` or `next.` to name the sample
+explicitly, including for history. An `index.<name>` has the same value
+at both samples. Each group starts with the current match and the proved
+current child observation (`current.child.property`) under legal inputs.
+A theorem application must prove every instantiated premise in that scope.
+The child observation at the next sample becomes available after the edge
+has been proved.
+
+BX uses `Solve` for every unmentioned register (here, `reference_q`) and for
+preservation of `match`. Every check must pass on every legal edge, including
+an asserted warm reset. Omitting `edge_correspondence` leaves the whole edge
+up to `Solve`.
