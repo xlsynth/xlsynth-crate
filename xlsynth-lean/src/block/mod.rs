@@ -18,7 +18,7 @@ mod readable;
 mod segments;
 mod source_types;
 pub use bx::{CompiledBx, compile_bx, compile_bx_with_dslx};
-pub use contract::{SYNC_HIGH_V1, emit_extern_interface};
+pub use contract::{BlockProof, SYNC_HIGH_V1, VerifiedLink, emit_extern_interface, verify_link};
 
 pub use raw::{LeanBlockBundle, emit, write_to};
 pub(crate) use raw::{identifier, source_record_value};

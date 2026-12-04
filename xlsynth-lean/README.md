@@ -8,7 +8,8 @@ BX source. With BX source it also emits a typed interface and correspondence
 proofs.
 
 The companion Lean library is tested with Lean 4.34.1. Building the Rust crate
-does not require Lean to be installed.
+does not require Lean to be installed. To specify a block before implementing
+it, try the [two delay circuits](#check-a-bx-extern-block-against-a-lean-specification).
 
 ## Export a GateFn
 
@@ -217,6 +218,102 @@ When migrating a proof that referred to a checked helper through
 `XlsBlock.Helpers` or `XlsReadable.Calls`, call its declaration under
 `XLS.<module>` with the source argument types. Scripts that build individual
 files must now compile `ReadableTypes.lean` before `Generated.lean`.
+
+## Check a BX extern block against a Lean specification
+
+A caller can fix its public ports and write properties before choosing the
+registers. The [delay example](examples/block_contract/caller.bx)
+declares two byte inputs. The [specification](examples/block_contract/spec/Spec.lean)
+requires zero on the first observed clock and the previous `x` on every later
+clock, for every possible `y`. Any implementation that meets those obligations
+can use the same caller and specification.
+
+From `xlsynth-lean/examples/block_contract`, first inspect the public
+records. This step needs only the BX declaration.
+
+```sh
+xlsynth-driver bx-extern-to-lean caller.bx --extern delay --clock-reset sync_high_v1
+```
+
+The example caller uses `delay(y, x)`. BX connects the caller's `y` to the
+child's `x` and the caller's `x` to the child's `y` in declaration order.
+The linker and Lean binding match the child's names to physical pins.
+So the previous child `x` is the previous caller `y`.
+BX splits a top-level tuple result into numbered outputs and a struct result
+into named outputs. The generated `Interface.Input` and `Interface.Output`
+records use physical XLS values. Within a pin, bits become `BitVec`, arrays
+become `Vector`, and tuples end in `Unit`.
+
+To use a candidate, supply its IR and [proof](examples/block_contract/proof/Proof.lean).
+The caller's build must select the same trusted BX declaration and
+`--spec-dir` for every candidate. Choose an empty or new work directory.
+Use the Lean executable from the
+[pinned toolchain](lean/lean-toolchain).
+
+```sh
+xlsynth-driver bx-verify-link caller.bx --extern delay --link-ir delay.ir \
+  --clock-reset sync_high_v1 \
+  --spec-dir spec --proof-dir proof --lean /path/to/bin/lean --work-dir work \
+  > linked.ir
+```
+
+Check the exit status before consuming `linked.ir`. The command writes the
+linked package to stdout only on success. Shell redirection can create or
+truncate a file even if the command fails. Use the returned package for
+downstream work. Relinking or changing a helper requires a new check.
+
+The [first circuit](examples/block_contract/delay.ir) stores one byte. Its
+physical ports list `y` before `x`. The [second](examples/block_contract/pair.bx)
+stores both bytes in a tuple. Try it with the same specification and proof.
+
+```sh
+xlsynth-driver bx2ir pair.bx > pair.ir
+xlsynth-driver bx-verify-link caller.bx --extern delay --link-ir pair.ir \
+  --clock-reset sync_high_v1 \
+  --spec-dir spec --proof-dir proof --lean /path/to/bin/lean --work-dir pair-work \
+  > pair-linked.ir
+```
+
+Both `bx-extern-to-lean` and `bx-verify-link` use `sync_high_v1`, the only
+supported clock and reset convention.
+The build keeps the following sources in the work directory.
+
+- Lean compiles `Interface.lean` and the owner's `Spec.lean` before `HW.lean`.
+  The owner defines `Spec.Holds` on a function from input streams to output
+  streams and chooses the assumptions and guarantees.
+- `HW.lean` comes from the selected direct child of the BX top in the serialized
+  package. It includes the child's reachable helper functions.
+- `Binding.lean` connects data pins by name. Starting from arbitrary registers,
+  it drives one synchronous active-high reset edge with arbitrary data, discards
+  that output and holds reset low thereafter. Time zero is the next cycle.
+- `Target.lean` requires `Spec.Holds (Binding.run q resetData)` for every
+  `q` and `resetData`. Supply `Proof.satisfies : Target.Satisfies` in
+  `Proof.lean`. Internally the existing replay checker calls its target
+  `Target.Equivalent`. Two implementations can produce different outputs
+  for the same inputs if the owner's specification permits both.
+
+The checker builds fresh objects from the two source trees. It rejects module
+collisions, replays the proof against the fixed target, and audits dependencies
+for the standard axioms and recomputed native Boolean checks. To try a failing
+substitution, change `identity(a, id=3)` to `identity(b, id=3)` in a copy
+of `delay.ir`. Ordinary BX linking still succeeds. With a fresh work directory
+the same proof fails because the result now tracks the child's `y`.
+
+The example makes no assumptions about the data. In a conditional
+specification, state each assumption alongside the property that needs
+it. The parent must establish those assumptions on the actual wires.
+
+Use trusted Lean sources on a trusted host. Elaboration and native checks can
+execute code. The checker does not sandbox them. Review the owner specification
+for missing requirements and impossible assumptions. The proof covers the
+selected leaf's post-reset behavior. Check the parent wiring and the
+properties of all other children separately. The selected block must
+be a leaf. The checker rejects assertions and array operations
+marked `assumed_in_bounds` there and in its helpers. Translation from XLS to Lean
+and downstream optimization and RTL generation remain trusted.
+
+The [offline check](../scripts/bx_contract) exercises both layouts and
+repeats extraction from the returned IR with `ir-block-to-lean --top delay`.
 
 ## GateFn interface and graph contract
 
