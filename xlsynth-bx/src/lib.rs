@@ -104,6 +104,18 @@ fn check_source(
     check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
 }
 
+/// Check BX source without invoking the native DSLX frontend for imports.
+/// Returns `Ok(None)` if any reachable DSLX module requires native checking.
+/// Errors encountered while reading or checking the supported graph are
+/// returned to the caller.
+pub fn check_source_with_rust_imports(
+    source: &str,
+    options: &ImportOptions<'_>,
+) -> Result<Option<CheckedModule>, String> {
+    let (module, imports) = bx_import::read(source, options, false)?;
+    check::check_sources_with_rust_imports(&module, imports, options).map_err(bx_import::diagnostic)
+}
+
 /// Check BX source and its imports, retaining the root path for diagnostics.
 pub fn check_source_file_with_options(
     source: &str,
@@ -245,8 +257,10 @@ pub struct CompiledModule {
 
 /// Compile BX while retaining the source graph for each linked DSLX import.
 ///
-/// The result preserves written type names for ports and keeps the logical
-/// subjects of all imported DSLX modules, even those with no linked calls.
+/// This entry point checks DSLX imports natively to retain their type
+/// annotations. The result preserves written type names for ports and keeps the
+/// logical subjects of all imported DSLX modules, even those with no linked
+/// calls.
 pub fn compile_with_source(
     source: &str,
     package: Package,

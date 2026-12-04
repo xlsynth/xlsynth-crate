@@ -22,7 +22,8 @@ use crate::ImportOptions;
 use crate::ast::{StructDef, Type, UsePath};
 use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
 use crate::import_structs::{
-    DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportedStructs,
+    DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportBackend, ImportedStructs,
+    UseBinding,
 };
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
@@ -95,13 +96,6 @@ pub(crate) struct ImportBatch {
     pub(crate) call_ids: Vec<usize>,
 }
 
-/// A use leaf names either a module or a member of its parent module.
-#[derive(Clone)]
-enum UseBinding {
-    Module(String),
-    Member { subject: String, name: String },
-}
-
 /// Inputs selecting a native function invocation before DSLX supplies defaults.
 #[derive(Eq, Hash, PartialEq)]
 struct CallInputs {
@@ -121,7 +115,8 @@ struct ConstantCall {
 
 /// Per-check import graph and memoized concrete function signatures.
 pub(crate) struct ImportResolver {
-    bindings: BTreeMap<String, UseBinding>,
+    /// Remapped BX names index the ordered uses in the shared source snapshot.
+    bindings: BTreeMap<String, usize>,
     subjects: BTreeSet<String>,
     stdlib_path: PathBuf,
     /// libxls v0.61 can leave ImportData invalid after a failed typecheck.
@@ -152,7 +147,15 @@ impl ImportResolver {
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
         let native = DslxSourceLoader::new(stdlib, &options.additional_search_paths);
-        Self::with_bindings(declarations, options, None, native).map_err(|failure| failure.message)
+        Self::with_bindings(
+            declarations,
+            options,
+            None,
+            native,
+            ImportBackend::Automatic,
+        )
+        .map(|resolver| resolver.expect("native fallback allowed"))
+        .map_err(|failure| failure.message)
     }
 
     /// Source paths remain intact for native typechecking. Each BX file can
@@ -162,7 +165,8 @@ impl ImportResolver {
         options: &ImportOptions<'_>,
         aliases: Option<&[String]>,
         native: DslxSourceLoader<'_>,
-    ) -> Result<Self, CheckFailure> {
+        backend: ImportBackend,
+    ) -> Result<Option<Self>, CheckFailure> {
         let stdlib_path = options
             .dslx_stdlib_path
             .unwrap_or(xlsynth::default_dslx_stdlib_path());
@@ -180,40 +184,32 @@ impl ImportResolver {
             Some(aliases) => CheckFailure::declaration(&aliases[index], message),
             None => message.into(),
         };
-        let mut names = BTreeSet::new();
+        let mut bindings = BTreeMap::new();
         for (i, declaration) in declarations.iter().enumerate() {
             crate::bx_import::validate_use_path(declaration).map_err(|e| use_failure(i, e))?;
             let leaf = declaration.binding().expect("validated use");
             let binding = aliases.map_or(leaf, |a| a[i].as_str());
-            if !names.insert(binding) {
+            if bindings.insert(binding.to_owned(), i).is_some() {
                 return Err(use_failure(i, format!("duplicate use binding '{binding}'")));
             }
         }
-        let (structs, imports) = ImportedStructs::from_sources(declarations, native, use_failure)?;
-        let mut bindings = BTreeMap::new();
-        let mut subjects = BTreeSet::new();
-        for (i, declaration) in declarations.iter().enumerate() {
-            let (leaf, parents) = declaration.components.split_last().expect("validated use");
-            let subject = declaration.components.join(".");
-            let binding = if structs.has_module(&subject) {
-                subjects.insert(subject.clone());
-                UseBinding::Module(subject)
-            } else {
-                let parent = parents.join(".");
-                subjects.insert(parent.clone());
-                UseBinding::Member {
-                    subject: parent,
-                    name: leaf.clone(),
-                }
-            };
-            bindings.insert(aliases.map_or(leaf, |a| &a[i]).clone(), binding);
-        }
-        Ok(Self {
+        let Some(checked) =
+            ImportedStructs::from_sources(declarations, native, backend, use_failure)?
+        else {
+            return Ok(None);
+        };
+        let structs = checked.structs;
+        let subjects = structs
+            .root_bindings()
+            .iter()
+            .map(|binding| binding.subject().to_owned())
+            .collect();
+        Ok(Some(Self {
             bindings,
             structs,
             subjects,
             stdlib_path: stdlib_path.to_owned(),
-            imports: Ok(imports),
+            imports: Ok(checked.native),
             ids: HashMap::new(),
             binding_types: BTreeMap::new(),
             context_types: HashMap::new(),
@@ -224,7 +220,7 @@ impl ImportResolver {
             constant_work: 0,
             explicit_count: 0,
             explicit_work: 0,
-        })
+        }))
     }
 
     pub(crate) fn call_count(&self) -> usize {
@@ -236,7 +232,7 @@ impl ImportResolver {
     /// context.
     pub(crate) fn for_inference_probe(&self) -> Self {
         let structs = self.structs.isolated_native_types();
-        let imports = self.has_imports().then(|| structs.fresh_import_data());
+        let imports = structs.files.as_ref().map(|files| files.import_data());
         Self {
             bindings: self.bindings.clone(),
             subjects: self.subjects.clone(),
@@ -334,20 +330,26 @@ impl ImportResolver {
         !self.subjects.is_empty()
     }
 
+    fn binding(&self, name: &str) -> Option<&UseBinding> {
+        self.bindings
+            .get(name)
+            .map(|&index| &self.structs.root_bindings()[index])
+    }
+
     /// Map a qualified module use or an unqualified member use to its DSLX
     /// module and member. Other names belong to BX declarations.
     pub(crate) fn lookup(&self, source_name: &str) -> Result<Option<(String, String)>, String> {
         if let Some((head, member)) = source_name.split_once("::") {
-            return match self.bindings.get(head) {
+            return match self.binding(head) {
                 Some(UseBinding::Module(subject)) => Ok(Some((subject.clone(), member.to_owned()))),
-                Some(UseBinding::Member { .. }) => Err(format!(
+                Some(UseBinding::Member(_)) => Err(format!(
                     "use binding '{head}' is a DSLX member and cannot qualify '{source_name}'"
                 )),
                 None => Ok(None),
             };
         }
-        match self.bindings.get(source_name) {
-            Some(UseBinding::Member { subject, name }) => Ok(Some((subject.clone(), name.clone()))),
+        match self.binding(source_name) {
+            Some(UseBinding::Member(id)) => Ok(Some((id.subject.clone(), id.name.clone()))),
             Some(UseBinding::Module(_)) => Err(format!(
                 "use binding '{source_name}' names a DSLX module and requires a member"
             )),
@@ -360,7 +362,7 @@ impl ImportResolver {
         &self,
         prefix: &str,
     ) -> Result<Option<(String, String)>, String> {
-        if matches!(self.bindings.get(prefix), Some(UseBinding::Module(_))) {
+        if matches!(self.binding(prefix), Some(UseBinding::Module(_))) {
             return Ok(None);
         }
         self.lookup(prefix)
@@ -373,9 +375,9 @@ impl ImportResolver {
         let (head, suffix) = name
             .split_once("::")
             .map_or((name, None), |(h, m)| (h, Some(m)));
-        let (subject, member) = match (self.bindings.get(head)?, suffix) {
+        let (subject, member) = match (self.binding(head)?, suffix) {
             (UseBinding::Module(subject), Some(member)) => (subject, member),
-            (UseBinding::Member { subject, name }, None) => (subject, name.as_str()),
+            (UseBinding::Member(id), None) => (&id.subject, id.name.as_str()),
             _ => return None,
         };
         self.structs
@@ -523,7 +525,7 @@ impl ImportResolver {
             .as_mut()
             .map_err(|error| error.clone())?
             .as_mut()
-            .expect("declared DSLX import graph");
+            .ok_or("DSLX import graph contains only type declarations")?;
         let result = probe(&mut self.structs, imports);
         if let Err(error) = &result {
             self.imports = Err(error.clone());
@@ -583,6 +585,9 @@ impl ImportResolver {
         subject: &str,
         member: &str,
     ) -> Result<Type, String> {
+        if self.structs.files.is_none() {
+            return self.structs.resolve_rust_type(subject, member);
+        }
         self.with_imports(|structs, imports| {
             structs
                 .resolve_exported_type(subject, member, imports)

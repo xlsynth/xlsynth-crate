@@ -1129,7 +1129,7 @@ list, or any outcome short of an unbounded proof fails the test. Enable
 `with-bitwuzla-system` or `with-bitwuzla-built` on the test's
 `xlsynth-prover` dependency for the in-process Bitwuzla backend shown here.
 
-```rust
+```rust,no_run,test_harness
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -1358,7 +1358,27 @@ let package = compile_with_options(&source, empty_package("design"), ResetBehavi
 # Ok::<(), String>(())
 ```
 
-The importer consults the additional directories in the supplied order. `dslx_stdlib_path` can override the bundled library location. The Rust frontend records imports, type declarations, aliases, and field order from one source snapshot. Its `parse_dslx_outline` API exposes the written types and enum values. BX gives DSLX a private copy of that snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
+The importer consults the additional directories in the supplied order. `dslx_stdlib_path` can override the bundled library location. The Rust frontend records imports, type declarations, aliases, and field order from one source snapshot. Its `parse_dslx_outline` API exposes the written types and enum values.
+
+BX can check a complete DSLX import graph in Rust when its modules contain ordinary `import` declarations, concrete non-parametric structs with distinct field names, and type aliases. Fields and aliases can use bits, tuples, arrays with literal dimensions, and earlier visible types.
+
+```text
+// wire.x
+pub struct Header { valid: bool, data: u8[4] }
+
+// bus.x
+import wire;
+pub type Payload = wire::Header;
+
+// consumer.bx
+use bus::Payload;
+use wire::Header;
+fn as_header(x: Payload) -> Header { x }
+```
+
+`Payload` and `Header` name the same struct. A separately declared struct with the same fields has its own identity. BX checks private and unused declarations as well as the exported types. If a reachable module uses a function, a parametric struct, an attribute, a computed dimension, or another construct outside this subset, BX sends the whole graph to the native DSLX frontend. Rust callers can use `check_source_with_rust_imports` to require the Rust path. It returns `Ok(None)` when a graph needs native checking.
+
+`compile_with_source` checks imports with the native DSLX frontend so it can return the original checked type annotations alongside the lowered package. For native checking, BX gives DSLX a private copy of the snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
 
 BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
 

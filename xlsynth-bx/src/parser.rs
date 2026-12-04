@@ -629,6 +629,62 @@ pub(crate) fn parse_value_type(source: &str) -> Result<Type, String> {
     Ok(ty)
 }
 
+/// Read the structural DSLX subset with literal dimensions. Other
+/// expressions and parametric applications require the native checker.
+pub(crate) fn parse_written_concrete_type(source: &str) -> Option<Type> {
+    // DSLX's kApproximateExpressionDepthLimit is exclusive. A leaf annotation
+    // with a typed literal dimension adds five levels, counting the annotation
+    // and both pairs of ParseTerm / ParseTermLhs for a literal such as u32:8.
+    // Let DSLX decide near the limit, including for leaves with simpler syntax.
+    const DSLX_EXPRESSION_DEPTH_LIMIT: usize = 64;
+    const TYPED_DIMENSION_DEPTH: usize = 5;
+
+    let mut parser = Parser::new(source, false).ok()?;
+    let original = std::mem::take(&mut parser.tokens);
+    let mut tuple_depth = 0usize;
+    let mut i = 0;
+    while i < original.len() {
+        let token = original[i];
+        parser.tokens.push(token);
+        i += 1;
+        if token.text == "(" {
+            tuple_depth += 1;
+            if tuple_depth + TYPED_DIMENSION_DEPTH >= DSLX_EXPRESSION_DEPTH_LIMIT {
+                return None;
+            }
+        } else if token.text == ")" {
+            tuple_depth = tuple_depth.checked_sub(1)?;
+        } else if token.text == "[" {
+            // Both a dimension inferred as u32 and an explicitly typed u32
+            // literal have the same value. Keep the number for the type parser.
+            if original.get(i)?.text == "u32" && original.get(i + 1)?.text == ":" {
+                i += 2;
+            }
+            let literal = original.get(i)?.text;
+            if original.get(i + 1)?.text != "]" {
+                return None;
+            }
+            if !matches!(literal, "true" | "false") {
+                let magnitude = normalized_integer(literal)?;
+                let (digits, radix) = radix_digits(&magnitude);
+                u32::from_str_radix(digits, radix).ok()?;
+            } else if original[i - 1].text == ":" {
+                return None;
+            }
+        }
+    }
+    if !parser.tokens.iter().all(|t| {
+        matches!(t.text, "" | "(" | ")" | "," | "[" | "]" | "::")
+            || is_dslx_member_name(t.text)
+            || number_token(t.text)
+    }) {
+        return None;
+    }
+    parser.value_context = ValueContext::DslxItem;
+    let ty = parser.ty().ok()?;
+    parser.peek(0).is_empty().then_some(ty)
+}
+
 /// Cursor over the token stream, whose final element always represents EOF.
 struct Parser<'s> {
     source: &'s str,

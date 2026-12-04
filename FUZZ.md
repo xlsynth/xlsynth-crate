@@ -510,6 +510,18 @@ Compares concrete module type aliases in BX and pinned DSLX. Generated chains re
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_type_aliases -- -max_len=13 -len_control=0`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_alias_layouts.rs
+
+Generates three DSLX modules with alias chains, independent or shared dependencies, and public aliases of private types. BX checks structural graphs in Rust with native fallback disabled. A DSLX function imports the same graph and supplies an independent acceptance decision and type metadata for every BX port. The comparison preserves signedness, bit widths, tuple arity and array dimensions, including unit, singletons, empty arrays and widths above 64. Invalid programs exercise mismatched result types, missing or private aliases, forward references, duplicate or malformed declarations, missing dependencies and import cycles. Errors in unused aliases must reject the entire graph. Separate samples exercise the ordinary fallback when the graph contains a function or a nonliteral dimension.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_alias_layouts -- -max_len=13 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_layouts.rs
+
+Compares BX's Rust-only checker with DSLX on graphs of concrete structs and cross-module aliases. Two modules declare same-named structs with identical fields. A third exposes them through alias chains, private nested structs, arrays, and tuples. The oracle checks whether each consumer typechecks, then compares port types, field names and order, and which occurrences name the same struct declaration. Invalid graphs include ill-typed unused fields, references to private or later types, and attempts to interchange two nominally distinct records.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_struct_layouts -- -max_len=9 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_bit_type_attributes.rs
 
 Compares `MIN`, `MAX`, and `ZERO` on fixed-width bit types and aliases with pinned DSLX. It varies width (including zero, one, and above 64), signedness, local and imported aliases, match patterns, and repeated calls at different parametric types. The oracle checks inferred constant types and values, native execution, and lowered BX and DSLX results. It also checks enum members sharing attribute names and rejection of unknown attributes, shadowed types, non-bit receivers, and unsupported receiver spellings.
