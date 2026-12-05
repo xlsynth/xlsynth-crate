@@ -5,3 +5,6 @@ defaultTargets = ["XlsynthTactics"]
 
 [[lean_lib]]
 name = "XlsynthTactics"
+
+[[lean_lib]]
+name = "XlsynthLean"
