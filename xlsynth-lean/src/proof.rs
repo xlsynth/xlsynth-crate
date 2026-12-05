@@ -23,6 +23,17 @@ example : Target.Equivalent := UserProof.equivalent
 
 const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", "Target.lean", "Check.lean"];
 
+const TACTIC_SOURCES: &[(&str, &str)] = &[
+    (
+        "XlsynthTactics.lean",
+        include_str!("../lean/XlsynthTactics.lean"),
+    ),
+    (
+        "XlsynthTactics/KernelRfl.lean",
+        crate::XLS_KERNEL_RFL_SOURCE,
+    ),
+];
+
 /// Mechanically generated circuits and root proposition for an equivalence
 /// proof.
 #[derive(Debug, Clone)]
@@ -90,7 +101,7 @@ end Target
 /// The body is a complete Lean term, such as `by ...`. The runner generates
 /// `UserProof.lean` with imports and the fixed theorem declaration. Helpers
 /// retain their paths relative to `root`, which determine their Lean module
-/// names.
+/// names. A helper can import `XlsynthTactics` to use the bundled tactics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanProofSources {
     pub root: PathBuf,
@@ -124,6 +135,8 @@ impl LeanTheoremName {
 }
 
 /// A user module defining the selected IR theorem, and its available imports.
+/// The runner supplies imported `XlsynthTactics` modules automatically.
+/// Explicitly listed modules take precedence over the bundled versions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanIrProofSources {
     pub root: PathBuf,
@@ -356,12 +369,12 @@ fn run_prepared_proof(
     // any helper, including during dependency discovery.
     let target_objects = read_compiled_modules(&work_root, &generated_modules)
         .map_err(|error| LeanProofFailure::with_output(error, &result))?;
-    let proof_modules = stage_proof_sources(proof_sources, &work_root, artifacts)
+    let mut proof_modules = stage_proof_sources(proof_sources, &work_root, artifacts)
         .map_err(|error| LeanProofFailure::with_output(error, &result))?;
     let ordered_proof_modules = order_proof_modules(
         &lean_executable,
         &work_root,
-        &proof_modules,
+        &mut proof_modules,
         &generated_modules,
     )
     .map_err(|error| LeanProofFailure::with_output(error, &result))?;
@@ -738,11 +751,29 @@ fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModu
     Ok(name)
 }
 
-/// Uses Lean's source dependency listing to topologically order proof modules.
+/// Let Lean resolve imports against the same sources as the Lake package.
+/// An explicitly supplied module remains an ordinary user proof input.
+fn stage_tactics(root: &Path) -> Result<BTreeSet<PathBuf>, LeanError> {
+    let mut available = BTreeSet::new();
+    for &(name, source) in TACTIC_SOURCES {
+        let path = Path::new(name);
+        // Project files are already staged. Ask the filesystem so a different
+        // spelling on a case-insensitive volume also preserves the user's file.
+        if root.join(path).exists() {
+            continue;
+        }
+        write_file(root, path, source.as_bytes())?;
+        available.insert(path.to_path_buf());
+    }
+    Ok(available)
+}
+
+/// Append imported tactics to the replay list, keeping the IR entry first.
+/// Return the separate dependency order needed for compilation.
 fn order_proof_modules(
     lean_executable: &Path,
     work_root: &Path,
-    proof_modules: &[PathBuf],
+    proof_modules: &mut Vec<PathBuf>,
     generated_modules: &[PathBuf],
 ) -> Result<Vec<PathBuf>, LeanError> {
     let canonical_root = fs::canonicalize(work_root).map_err(|source| LeanError::Io {
@@ -750,10 +781,13 @@ fn order_proof_modules(
         path: work_root.to_path_buf(),
         source,
     })?;
-    let proof_set = proof_modules.iter().cloned().collect::<BTreeSet<_>>();
+    let mut proof_set = proof_modules.iter().cloned().collect::<BTreeSet<_>>();
+    let mut available = stage_tactics(work_root)?;
     let generated_set = generated_modules.iter().cloned().collect::<BTreeSet<_>>();
     let mut pending = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
-    for relative in proof_modules {
+    let mut next = 0;
+    while let Some(relative) = proof_modules.get(next).cloned() {
+        next += 1;
         let output = run_lean_process(
             lean_executable,
             work_root,
@@ -763,7 +797,7 @@ fn order_proof_modules(
                 OsString::from("--src-deps"),
                 OsString::from("-R"),
                 work_root.as_os_str().to_os_string(),
-                work_root.join(relative).into_os_string(),
+                work_root.join(&relative).into_os_string(),
             ],
         )?;
         let mut dependencies = BTreeSet::new();
@@ -777,6 +811,10 @@ fn order_proof_modules(
             let Ok(dependency) = canonical.strip_prefix(&canonical_root) else {
                 continue;
             };
+            if available.remove(dependency) {
+                proof_set.insert(dependency.to_path_buf());
+                proof_modules.push(dependency.to_path_buf());
+            }
             if proof_set.contains(dependency) {
                 dependencies.insert(dependency.to_path_buf());
             } else if !generated_set.contains(dependency) {
@@ -787,7 +825,7 @@ fn order_proof_modules(
                 )));
             }
         }
-        pending.insert(relative.clone(), dependencies);
+        pending.insert(relative, dependencies);
     }
     let mut ordered = Vec::with_capacity(pending.len());
     while !pending.is_empty() {
@@ -903,8 +941,8 @@ mod tests {
     use super::LeanTheoremName;
     #[cfg(feature = "lean-tests")]
     use super::{
-        LeanError, LeanProofOutput, compile_module, read_compiled_modules, verify_compiled_proof,
-        write_file,
+        LeanError, LeanProofOutput, compile_module, order_proof_modules, read_compiled_modules,
+        verify_compiled_proof, write_file,
     };
 
     #[test]
@@ -923,6 +961,34 @@ mod tests {
         ] {
             assert!(LeanTheoremName::new(name).is_err(), "{name:?}");
         }
+    }
+
+    #[cfg(feature = "lean-tests")]
+    #[test]
+    fn indirect_tactic_imports_join_replay_after_the_entry() {
+        let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write_file(root, Path::new("Entry.lean"), b"import Helper\n").unwrap();
+        write_file(root, Path::new("Helper.lean"), b"import XlsynthTactics\n").unwrap();
+        let mut replay = vec!["Entry.lean".into(), "Helper.lean".into()];
+        order_proof_modules(&lean, root, &mut replay, &[]).unwrap();
+
+        // A module omitted from replay would be treated as a trusted import.
+        assert_eq!(replay[0], Path::new("Entry.lean"));
+        assert!(replay.contains(&PathBuf::from("XlsynthTactics.lean")));
+        assert!(replay.contains(&PathBuf::from("XlsynthTactics/KernelRfl.lean")));
+    }
+
+    #[test]
+    fn explicitly_supplied_tactic_source_takes_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = std::path::Path::new("XlsynthTactics/KernelRfl.lean");
+        let source = b"-- Project-specific version\n";
+        super::write_file(dir.path(), module, source).unwrap();
+        let available = super::stage_tactics(dir.path()).unwrap();
+        assert!(!available.contains(module));
+        assert_eq!(std::fs::read(dir.path().join(module)).unwrap(), source);
     }
 
     #[cfg(feature = "lean-tests")]

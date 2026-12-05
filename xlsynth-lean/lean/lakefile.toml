@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name = "xlsynth_tactics"
+defaultTargets = ["XlsynthTactics"]
+
+[[lean_lib]]
+name = "XlsynthTactics"
