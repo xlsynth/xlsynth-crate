@@ -1,0 +1,28 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_sed_decoder_block::br_ecc_sed_decoder;
+
+#[test]
+block reset_flushes_valid_while_the_pending_word_advances() {
+    reg valid: bool;
+    reg word: u4;
+    let out = br_ecc_sed_decoder<3, true, true>(valid, word);
+    tick!(rst: true);
+
+    // Put an even-parity word at the output and an odd-parity word at the input stage.
+    valid := true;
+    word := 0b0011;
+    tick!();
+    word := 0b1000;
+    tick!();
+    assert!(out.dec_valid);
+    assert_eq(out.dec_codeword, 0b0011);
+    assert!(!out.dec_error_due && !out.dec_error_syndrome);
+
+    valid := false;
+    tick!(rst: true);
+    assert!(!out.dec_valid);
+    assert_eq(out.dec_codeword, 0b1000);
+    assert_eq(out.dec_data, 0);
+    assert!(out.dec_error_due && out.dec_error_syndrome);
+}

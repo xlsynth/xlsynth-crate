@@ -42,6 +42,8 @@ The `br_ram_flops` port covers a single-clock, full-word 1R1W RAM with one tile,
 
 In `br_ecc_sed_encoder`, the consumer observes the codeword when `enc_valid` is high. Its low bits carry the input word and its high bit gives the codeword even parity. Enabling the input register delays the data before encoding. Enabling the output register delays the complete codeword. Each adds one cycle, and a reset edge clears the registered valids. With both disabled, the codeword follows the live input even while `data_valid` is low. [Parity encoder](src/dslx/ecc_sed_encoder.x) · [Clocked encoder](src/dslx/ecc_sed_encoder_block.bx)
 
+In `br_ecc_sed_decoder`, `dec_valid` guards the received codeword, its low data bits, and both error flags. Odd parity sets both flags, and the decoder forwards the received bits unchanged even when it detects an error. With both registers disabled, the raw outputs follow the live codeword even when `rcv_valid` is low. Each enabled stage adds one cycle and captures its payload when its incoming valid is high. Synchronous reset clears the registered valids. [Parity decoder](src/dslx/ecc_sed_decoder.x) · [Clocked decoder](src/dslx/ecc_sed_decoder_block.bx)
+
 ### How to prove the valid-guarded property
 
 Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.

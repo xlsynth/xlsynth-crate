@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+use ecc_sed_decoder::ecc_sed_decode;
+
+pub struct Output<W: u32> {
+    dec_valid: bool,
+    dec_codeword: bits[W + 1],
+    dec_error_due: bool,
+    dec_error_syndrome: bool,
+    dec_data: bits[W],
+}
+
+// Each enabled stage adds one cycle. Reset clears registered valids. Payload
+// registers capture on their own input valid, including on reset edges.
+#[allow(combinational_block)]
+pub block br_ecc_sed_decoder<W: u32 = {1}, REGISTER_INPUTS: bool = {false},
+                             REGISTER_OUTPUTS: bool = {false}>
+    (clk, rcv_valid: bool, rcv_codeword: bits[W + 1]) -> Output<W> {
+    let received = br_delay_valid<{REGISTER_INPUTS as u32}, {W + 1}>(rcv_valid, rcv_codeword);
+    let decoded = ecc_sed_decode<W>(received.out);
+    // Bedrock captures the codeword, syndrome, and detected-uncorrectable
+    // flag together. Both flag bits receive the same syndrome on capture.
+    let result = br_delay_valid<{REGISTER_OUTPUTS as u32}, {W + 3}>(
+        received.out_valid, received.out ++ decoded.syndrome ++ decoded.syndrome);
+    let codeword = result.out[2+:bits[W + 1]];
+    Output<W> {
+        dec_valid: result.out_valid, dec_codeword: codeword,
+        dec_error_due: result.out[0+:u1], dec_error_syndrome: result.out[1+:u1],
+        dec_data: codeword as bits[W],
+    }
+}

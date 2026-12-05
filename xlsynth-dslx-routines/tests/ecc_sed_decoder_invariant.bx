@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ecc_sed_decoder_block::br_ecc_sed_decoder;
+
+// The default forwards the live codeword even on idle and reset cycles.
+#[invariant]
+block default_bypass(clk, rst, valid: bool, word: u2) -> bool {
+    let out = br_ecc_sed_decoder(valid, word);
+    let error = word[1+:u1] != word[0+:u1];
+    out.dec_valid == valid && out.dec_codeword == word && out.dec_data == word[0+:u1] &&
+    out.dec_error_due == error && out.dec_error_syndrome == error
+}
+
+// Check capture and hold at the pins. Reset clears valid history while a
+// payload register still captures any word qualified before the reset edge.
+block registered_pipeline<INPUT_STAGE: bool, OUTPUT_STAGE: bool>
+    (clk, valid: bool, word: u4) -> bool {
+    let out = br_ecc_sed_decoder<3, INPUT_STAGE, OUTPUT_STAGE>(valid, word);
+    let pins = out.dec_codeword ++ out.dec_error_due ++ out.dec_error_syndrome;
+    reg valids: u2 = 0;
+    reg previous_word: u4;
+    valids := valids[0+:u1] ++ valid;
+    previous_word := word;
+    let two_stages = INPUT_STAGE && OUTPUT_STAGE;
+    let capture = if two_stages { valids[0+:u1] } else { valid };
+    let captured_word = if two_stages { previous_word } else { word };
+    let error = xor_reduce(captured_word);
+    reg expected_pins: u6;
+    expected_pins := if capture { captured_word ++ error ++ error } else { pins };
+
+    // On the initial reset edge, the input stage can already contain any
+    // valid and word. The output must either hold all pins or capture a
+    // codeword with matching flags. Subsequent non-reset edges have an exact
+    // expected payload.
+    reg previous_pins: u6;
+    previous_pins := pins;
+    reg after_reset: bool = false;
+    after_reset := true;
+    let flags_match = out.dec_error_due == xor_reduce(out.dec_codeword) &&
+                      out.dec_error_syndrome == out.dec_error_due;
+    let payload_matches = if two_stages && !after_reset {
+        pins == previous_pins || flags_match
+    } else {
+        pins == expected_pins
+    };
+    let expected_valid = if two_stages { valids[1+:u1] } else { valids[0+:u1] };
+    out.dec_valid == expected_valid && out.dec_data == out.dec_codeword[0+:u3] &&
+    payload_matches && (OUTPUT_STAGE || flags_match)
+}
+
+#[invariant]
+block input_register(clk, rst, valid: bool, word: u4) -> bool {
+    let matches = registered_pipeline<true, false>(valid, word);
+    matches
+}
+
+#[invariant]
+block output_register(clk, rst, valid: bool, word: u4) -> bool {
+    let matches = registered_pipeline<false, true>(valid, word);
+    matches
+}
+
+#[invariant]
+block both_registers(clk, rst, valid: bool, word: u4) -> bool {
+    let matches = registered_pipeline<true, true>(valid, word);
+    matches
+}
