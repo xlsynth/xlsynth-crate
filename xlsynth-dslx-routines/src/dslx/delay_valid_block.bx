@@ -27,3 +27,12 @@ pub block br_delay_valid<N: u32 = {0}, W: u32, FIRST_STAGE_UNGATED: bool = {fals
         out_valid_stages: ports.out_valid_stages, out_stages: ports.out_stages,
     }
 }
+
+// Delay each tile's word independently under its own valid bit.
+pub block delay_tiles<T: u32, STAGES: u32, W: u32>
+    (clk, valid: bits[T], payload: bits[W][T]) -> (bits[T], bits[W][T]) {
+    unroll_for! (tile, (valids, payloads)): (u32, (bits[T], bits[W][T])) in 0..T {
+        let delayed = br_delay_valid<STAGES, W>(valid[tile+:u1], payload[tile]);
+        (bit_slice_update(valids, tile, delayed.out_valid), update(payloads, tile, delayed.out))
+    }((valid, payload))
+}

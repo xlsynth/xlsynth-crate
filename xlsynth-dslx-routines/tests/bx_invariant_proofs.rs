@@ -36,6 +36,20 @@ fn ram_addr_decoder_pipelines_qualified_transactions() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn ram_data_rd_pipe_returns_delayed_responses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_data_rd_pipe_invariant",
+        &[
+            "default_passthrough",
+            "single_row_width_stage",
+            "depth_stage",
+            "width_and_depth_stages",
+        ],
+        NonZeroUsize::new(3).unwrap(),
+    )
+}
+
+#[test]
 fn ram_flops_preserves_the_last_write_to_each_row() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "ram_flops_invariant",

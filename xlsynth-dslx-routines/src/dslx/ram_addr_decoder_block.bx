@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use delay_valid_block::br_delay_valid;
+use delay_valid_block::delay_tiles;
 use ram_addr_decoder::{Output, addr_width, ram_addr_decode};
-
-// Each tile captures its payload only when its own valid bit advances.
-block delay_tiles<T: u32, STAGES: u32, W: u32>
-    (clk, valid: bits[T], payload: bits[W][T]) -> (bits[T], bits[W][T]) {
-    unroll_for! (tile, (valids, payloads)): (u32, (bits[T], bits[W][T])) in 0..T {
-        let delayed = br_delay_valid<STAGES, W>(valid[tile+:u1], payload[tile]);
-        (bit_slice_update(valids, tile, delayed.out_valid), update(payloads, tile, delayed.out))
-    }((valid, payload))
-}
 
 // Decode first, then delay each tile's address and optional data independently.
 // STAGES = 0 drives the live decode. Synchronous reset flushes pipeline valids.

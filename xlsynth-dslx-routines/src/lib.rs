@@ -15,6 +15,8 @@ pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
 pub const RAM_ADDR_DECODER_DSLX: &str = include_str!("dslx/ram_addr_decoder.x");
 pub const RAM_ADDR_DECODER_BLOCK_BX: &str = include_str!("dslx/ram_addr_decoder_block.bx");
+pub const RAM_DATA_RD_PIPE_DSLX: &str = include_str!("dslx/ram_data_rd_pipe.x");
+pub const RAM_DATA_RD_PIPE_BLOCK_BX: &str = include_str!("dslx/ram_data_rd_pipe_block.bx");
 pub const RAM_FLOPS_DSLX: &str = include_str!("dslx/ram_flops.x");
 pub const RAM_FLOPS_BLOCK_BX: &str = include_str!("dslx/ram_flops_block.bx");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
@@ -122,6 +124,20 @@ pub fn ram_addr_decoder_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/ram_addr_decoder_block.bx"
+    ))
+}
+
+pub fn ram_data_rd_pipe_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_data_rd_pipe.x"
+    ))
+}
+
+pub fn ram_data_rd_pipe_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_data_rd_pipe_block.bx"
     ))
 }
 
