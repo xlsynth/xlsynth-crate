@@ -8,14 +8,13 @@ use std::collections::BTreeMap;
 
 use libfuzzer_sys::fuzz_target;
 use xlsynth_codegen::BlockCodegenOptions;
-use xlsynth_codegen_fuzz::iverilog::interface;
 use xlsynth_codegen_fuzz::preflight::{Oracles, validate};
 use xlsynth_codegen_fuzz::{
     INPUT_SAMPLE_COUNT, deterministic_rng, emit, generate_inputs, parse_reference, references,
     top_block,
 };
 use xlsynth_g8r_fuzz::random_block::flatten_value;
-use xlsynth_test_helpers::rtl_sim::{Icarus, LogicValue};
+use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue};
 
 fuzz_target!(init: {
     if let Err(error) = validate(Oracles::Icarus) {
@@ -30,11 +29,13 @@ fuzz_target!(init: {
     let ir = references::partial_product(signed, lhs_width, rhs_width, result_width);
     let package = parse_reference(&ir);
     let rtl = emit(&package, &BlockCodegenOptions::default());
+    let block = top_block(&package);
+    let interface =
+        Interface::from_block(block, None).expect("valid partial-product block interface");
     let mut simulator = xlsynth_codegen_fuzz::fuzz_tool!(
-        Icarus::new(&rtl, interface(&package, None))
+        Icarus::new(&rtl, interface)
             .map_err(|error| error.with_context(format!("Icarus compilation failed:\n{ir}")))
     );
-    let block = top_block(&package);
     let mut rng = deterministic_rng(&ir);
     for sample in 0..INPUT_SAMPLE_COUNT {
         let inputs = generate_inputs(block, &mut rng);

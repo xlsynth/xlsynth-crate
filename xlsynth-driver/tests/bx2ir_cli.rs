@@ -12,11 +12,13 @@ use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
 use xlsynth_pir::block_eval::BlockEvaluator;
+#[cfg(feature = "iverilog-tests")]
+use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::compare_golden_text;
 #[cfg(feature = "iverilog-tests")]
-use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue, Port};
+use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue};
 use xlsynth_vastly::{
     FixtureRunner, Signedness, Value4, compile_combo_module, compile_pipeline_module, eval_combo,
     plan_combo_eval,
@@ -447,35 +449,15 @@ fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<(
     let rtl = stdout(root, &["block2sv", "chain.ir"])?;
     xlsynth_test_helpers::assert_valid_sv(&rtl);
     #[cfg(feature = "iverilog-tests")]
-    check_forward_register_handshakes(&rtl)?;
+    check_forward_register_handshakes(&rtl, pipeline)?;
     Ok(())
 }
 
 /// Exercises the emitted hierarchy across reset, a full stall and simultaneous
 /// push/pop.
 #[cfg(feature = "iverilog-tests")]
-fn check_forward_register_handshakes(rtl: &str) -> Result<()> {
-    let port = |(name, width): (&str, usize)| Port {
-        name: name.into(),
-        width,
-    };
-    let interface = Interface {
-        module: "pipeline".into(),
-        clock: Some("clk".into()),
-        inputs: [
-            ("rst", 1),
-            ("push_valid", 1),
-            ("push_data", 8),
-            ("pop_ready", 1),
-        ]
-        .map(port)
-        .into(),
-        outputs: [("push_ready", 1), ("pop_valid", 1), ("pop_data", 8)]
-            .map(port)
-            .into(),
-        state: vec![],
-    };
-    let mut sim = Icarus::new(rtl, interface)?;
+fn check_forward_register_handshakes(rtl: &str, pipeline: &Block) -> Result<()> {
+    let mut sim = Icarus::new(rtl, Interface::from_block(pipeline, None)?)?;
     // Observe each handshake before its clock edge. The payload has no reset
     // value.
     for (rst, valid, data, ready, expected_ready, expected_head) in [
