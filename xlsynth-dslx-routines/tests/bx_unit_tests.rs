@@ -6,7 +6,27 @@ use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_grant_hold_test.bx");
+    run_clocked_tests(
+        "arb_grant_hold_test",
+        &[
+            "releases_after_last_beat",
+            "disabled_update_preserves_hold_and_reset_clears_it",
+        ],
+    )
+}
+
+#[test]
+fn ecc_sed_decoder_captures_a_pending_codeword_on_reset() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_clocked_tests(
+        "ecc_sed_decoder_test",
+        &["reset_flushes_valid_while_the_pending_word_advances"],
+    )
+}
+
+/// Runs a clocked BX fixture and checks that every expected test executed.
+fn run_clocked_tests(module: &str, expected: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
     let source = std::fs::read_to_string(&path)?;
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
@@ -15,19 +35,13 @@ fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     let report = run_tests(
         &source,
         &path,
-        empty_package("arb_grant_hold_test"),
+        empty_package(module),
         ResetBehavior::default(),
         &imports,
         true,
     )?;
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "releases_after_last_beat",
-            "disabled_update_preserves_hold_and_reset_clears_it"
-        ]
-    );
+    assert_eq!(names, expected);
     for test in report.tests {
         assert_eq!(test.failure, None, "{}", test.name);
     }

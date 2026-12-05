@@ -112,6 +112,20 @@ fn combined_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn ecc_sed_decoder_pipelines_codewords_and_errors() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ecc_sed_decoder_invariant",
+        &[
+            "default_bypass",
+            "input_register",
+            "output_register",
+            "both_registers",
+        ],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",

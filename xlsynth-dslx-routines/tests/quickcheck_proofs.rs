@@ -178,6 +178,15 @@ fn mul_seq_variant_quickchecks_prove() {
 }
 
 #[test]
+fn ecc_sed_decoder_reports_odd_errors_and_forwards_received_data() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_sed_decoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn delay_valid_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::delay_valid_path(),
