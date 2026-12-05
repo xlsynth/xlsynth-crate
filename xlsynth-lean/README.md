@@ -477,6 +477,29 @@ Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize <;> bv_decide` introduces hypotheses, rewrites common XLS
 operations, and submits remaining goals to Lean's bit-vector solver.
 
+### Checking a large equality by reduction
+
+Try `xls_kernel_rfl` when `rfl` is slow on two large circuit expressions that
+compute the same term by unfolding definitions. It asks the kernel to compare
+the two sides directly, then supplies a reflexivity proof. It requires an
+equality with no unresolved metavariables. A mismatch fails immediately, so
+another tactic can use a hypothesis or rewrite the goal.
+
+```lean
+import XlsynthTactics.KernelRfl
+
+example (a b : BitVec 8) (h : a = b) : a = b := by
+  first | xls_kernel_rfl | exact h
+```
+
+Copy [KernelRfl.lean](lean/XlsynthTactics/KernelRfl.lean) to
+`proof/XlsynthTactics/KernelRfl.lean` and import it as above. From the parent
+directory, add `--proof-root proof --proof-source proof/XlsynthTactics/KernelRfl.lean`
+to `ir-fn-lean-check`. Rust callers can write `XLS_KERNEL_RFL_SOURCE` to the
+same path and include it in `LeanIrProofSources::modules`. The
+[examples](tests/fixtures/KernelRflExamples.lean) include a proof comparing two
+exported functions.
+
 ### Factoring a proof at helper calls
 
 Import `XlsynthLean.IRDecompose` to prove a contract for a helper once and

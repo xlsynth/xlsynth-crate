@@ -18,6 +18,46 @@ top fn passthrough(unused: (bits[1], bits[7]) id=1, values: bits[3][2] id=2) -> 
 }
 "#;
 
+// Verifies: The optional tactic works under strict kernel replay.
+// Catches: Missing imports and equality failures reported too late for
+// fallback.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn kernel_reflexivity_checks_exported_models() {
+    let lean = PathBuf::from(
+        std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN to the Lean executable"),
+    );
+    let pkg = Parser::new(IDENTITY).parse_and_validate_package().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("target");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+
+    let helper = root.join("XlsynthTactics/KernelRfl.lean");
+    fs::create_dir(root.join("XlsynthTactics")).unwrap();
+    fs::write(&helper, xlsynth_lean::XLS_KERNEL_RFL_SOURCE).unwrap();
+    let module = root.join("KernelRflExamples.lean");
+    fs::write(&module, include_str!("fixtures/KernelRflExamples.lean")).unwrap();
+    let sources = LeanIrProofSources {
+        root: root.into(),
+        module,
+        theorem: LeanTheoremName::new("passthrough_eq").unwrap(),
+        modules: vec![helper],
+    };
+    let checked = run_ir_function_equivalence_proof_with_policy(
+        &lean,
+        &target,
+        &sources,
+        &root.join("work"),
+        LeanIrAxiomPolicy::RejectNativeChecks,
+    )
+    .unwrap();
+    assert_eq!(checked.native_checks_replayed, Some(0));
+}
+
 // Verifies: Both proof models match the ordinary Lean export byte for byte.
 // Catches: A proof-specific layout or mismatched entrypoints.
 #[test]

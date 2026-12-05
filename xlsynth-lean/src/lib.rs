@@ -44,3 +44,8 @@ pub use support::write_lean_support;
 
 /// Lean release used to validate the companion library.
 pub const TESTED_LEAN_VERSION: &str = "4.34.1";
+
+/// Optional Lean source for `xls_kernel_rfl`. Stage it as
+/// `XlsynthTactics/KernelRfl.lean` under the proof root and list it in
+/// [`LeanIrProofSources::modules`] when importing `XlsynthTactics.KernelRfl`.
+pub const XLS_KERNEL_RFL_SOURCE: &str = include_str!("../lean/XlsynthTactics/KernelRfl.lean");
