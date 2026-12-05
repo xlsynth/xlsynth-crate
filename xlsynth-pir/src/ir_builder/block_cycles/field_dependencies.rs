@@ -36,8 +36,14 @@ impl Projection {
 /// projection. The caller substitutes its own operands at each invoke site.
 pub(super) struct FunctionDependencies<'a, 'p> {
     get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>,
-    summaries: HashMap<(&'p str, Vec<usize>), Vec<Projection>>,
-    param_indices: HashMap<&'p str, HashMap<NodeRef, usize>>,
+    functions: HashMap<&'p str, FunctionSummary>,
+}
+
+/// Maps each demanded return field path to the formal parameter fields it uses.
+#[derive(Default)]
+struct FunctionSummary {
+    returns: HashMap<Vec<usize>, Vec<Projection>>,
+    param_ordinals: Option<HashMap<NodeRef, usize>>,
 }
 
 /// A call whose selected return cone is awaiting traversal or a callee summary.
@@ -74,8 +80,7 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
     pub(super) fn new(get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>) -> Self {
         Self {
             get_fn,
-            summaries: HashMap::new(),
-            param_indices: HashMap::new(),
+            functions: HashMap::new(),
         }
     }
 
@@ -137,18 +142,11 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
                     .collect()
             }
             NodePayload::Invoke { to_apply, operands } => {
-                let function = (self.get_fn)(to_apply)
-                    .ok_or_else(|| invalid(format!("missing invoked function '{to_apply}'")))?;
-                if function.ffi_proto().is_some() {
-                    // The external implementation can use any argument.
-                    operands.iter().copied().map(Projection::whole).collect()
-                } else {
-                    let Some(params) = self
-                        .summaries
-                        .get(&(function.name.as_str(), fields.to_vec()))
-                    else {
-                        return Ok(DependencyStep::NeedsSummary(function));
-                    };
+                if let Some(params) = self
+                    .functions
+                    .get(to_apply.as_str())
+                    .and_then(|summary| summary.returns.get(fields))
+                {
                     params
                         .iter()
                         .map(|param| {
@@ -158,6 +156,14 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
                             Ok(Projection::at(*arg, &param.fields))
                         })
                         .collect::<Result<_, BuilderError>>()?
+                } else {
+                    let function = (self.get_fn)(to_apply)
+                        .ok_or_else(|| invalid(format!("missing invoked function '{to_apply}'")))?;
+                    if function.ffi_proto().is_none() {
+                        return Ok(DependencyStep::NeedsSummary(function));
+                    }
+                    // The external implementation can use any argument.
+                    operands.iter().copied().map(Projection::whole).collect()
                 }
             }
             _ if fields.is_empty() => operands(payload)
@@ -188,10 +194,11 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
                 let finished = stack.pop().unwrap();
                 let name = finished.function.name.as_str();
                 active.remove(name);
-                self.summaries.insert(
-                    (name, finished.fields),
-                    finished.params.into_iter().collect(),
-                );
+                self.functions
+                    .entry(name)
+                    .or_default()
+                    .returns
+                    .insert(finished.fields, finished.params.into_iter().collect());
                 continue;
             };
             if frame.visited.contains(&value) {
@@ -201,15 +208,10 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
             let node = NodeRef { index: value.index };
             let payload = &function.get_node(node).payload;
             if matches!(payload, NodePayload::Param) {
-                let indices = self.param_indices.entry(&function.name).or_insert_with(|| {
-                    function
-                        .params
-                        .iter()
-                        .copied()
-                        .enumerate()
-                        .map(|(i, node)| (node, i))
-                        .collect()
-                });
+                let summary = self.functions.entry(&function.name).or_default();
+                let indices = summary
+                    .param_ordinals
+                    .get_or_insert_with(|| function.params.iter().copied().zip(0..).collect());
                 let &index = indices
                     .get(&node)
                     .ok_or_else(|| invalid("unlisted function parameter"))?;
