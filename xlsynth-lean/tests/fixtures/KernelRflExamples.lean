@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 import Target
-import XlsynthTactics.KernelRfl
+import XlsynthTactics
 
 -- The two exports have distinct names but compute the same output.
 theorem passthrough_eq : Target.Equivalent := by

@@ -36,16 +36,13 @@ fn kernel_reflexivity_checks_exported_models() {
         .write_to(&target)
         .unwrap();
 
-    let helper = root.join("XlsynthTactics/KernelRfl.lean");
-    fs::create_dir(root.join("XlsynthTactics")).unwrap();
-    fs::write(&helper, xlsynth_lean::XLS_KERNEL_RFL_SOURCE).unwrap();
     let module = root.join("KernelRflExamples.lean");
     fs::write(&module, include_str!("fixtures/KernelRflExamples.lean")).unwrap();
     let sources = LeanIrProofSources {
         root: root.into(),
         module,
         theorem: LeanTheoremName::new("passthrough_eq").unwrap(),
-        modules: vec![helper],
+        modules: vec![],
     };
     let checked = run_ir_function_equivalence_proof_with_policy(
         &lean,
@@ -123,6 +120,11 @@ fn checks_ir_proofs_and_rejects_unproved_assumptions() {
     .unwrap();
     run_ir_function_equivalence_proof(&lean, &target, &sources, &dir.path().join("good")).unwrap();
     assert!(!dir.path().join("good/Check.lean").exists());
+    assert!(
+        !dir.path()
+            .join("good/XlsynthTactics/KernelRfl.olean")
+            .exists()
+    );
 
     fs::write(
         &sources.module,

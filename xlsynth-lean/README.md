@@ -487,7 +487,7 @@ theorem Adder.equivalent : Target.Equivalent := by
 ```
 
 Select `Adder.equivalent` with `--proof-theorem` in the driver or `proof_theorem`
-in the Bazel rule. Supply any modules imported by `Adder.lean` as additional
+in the Bazel rule. Supply your project's helper modules as additional
 sources. The driver generates a wrapper that imports `Adder` and references the
 selected theorem by its qualified name. The final verifier uses the original
 compiled target to check the theorem, its defining module, and the wrapper's
@@ -498,6 +498,43 @@ Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
 XLS operations. Using `bv_decide` on remaining goals adds native checks
 for the solver's certificates.
+
+### Using the tactic library
+
+In an `ir-fn-lean-check` proof, import the library alongside the generated
+target. For example, when both exports implement the same passthrough function
+with two inputs, the entire proof can be
+
+```lean
+import Target
+import XlsynthTactics
+
+theorem passthrough_eq : Target.Equivalent := by
+  intro unused values
+  xls_kernel_rfl
+```
+
+The checker supplies the library offline. It compiles the library modules
+imported by your proof or any supplied helper, including indirect imports.
+The verifier replays the modules the proof actually imports, directly or
+indirectly. If you supply a module explicitly, your copy takes precedence.
+
+For `g8r-lean-check`, the proof body is a term. Put the import in a helper
+listed with `--proof-source`. The generated wrapper imports that helper.
+
+For an ordinary Lean project, add the [Lake package](lean/lakefile.toml) to
+your `lakefile.toml`. Replace the revision below with the commit used to
+build your driver and use the matching [Lean version](lean/lean-toolchain).
+
+```toml
+[[require]]
+name = "xlsynth_tactics"
+git = { url = "https://github.com/xlsynth/xlsynth-crate.git", subDir = "xlsynth-lean/lean" }
+rev = "<commit>"
+```
+
+Run `lake update` and `lake build`. The package supplies the tactics.
+The `Target` module in the example comes from the exported proof target.
 
 ### Checking a large equality by reduction
 
@@ -514,13 +551,8 @@ example (a b : BitVec 8) (h : a = b) : a = b := by
   first | xls_kernel_rfl | exact h
 ```
 
-Copy [KernelRfl.lean](lean/XlsynthTactics/KernelRfl.lean) to
-`proof/XlsynthTactics/KernelRfl.lean` and import it as above. From the parent
-directory, add `--proof-root proof --proof-source proof/XlsynthTactics/KernelRfl.lean`
-to `ir-fn-lean-check`. Rust callers can write `XLS_KERNEL_RFL_SOURCE` to the
-same path and include it in `LeanIrProofSources::modules`. The
-[examples](tests/fixtures/KernelRflExamples.lean) include a proof comparing two
-exported functions.
+The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
+proof and cases where the tactic leaves the goal for another tactic.
 
 ### Factoring a proof at helper calls
 
