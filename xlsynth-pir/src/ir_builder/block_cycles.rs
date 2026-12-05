@@ -24,11 +24,16 @@ pub(crate) struct BlockHierarchy {
 
 /// Checks implicit instance connections as well as explicit graph edges.
 ///
-/// Each distinct child block is checked once and summarized by the input ports
-/// reaching each output. Registers cut dependencies, so sequential feedback is
-/// permitted. Inout reads are sources and drives are sinks. External blocks use
-/// their behavioral model's dependencies. Foreign-function implementations are
-/// opaque to this analysis. The block and its package members must already be
+/// For each child output port, trace its same-cycle cone of influence back to
+/// the child's input ports. Register reads end a path at stored state. An
+/// output driven by a register therefore has an empty input set, while
+/// `ready || !valid_q` depends only on `ready` when `valid_q` is a register.
+/// Compute this summary once per child definition during the hierarchy check
+/// and follow the corresponding parent wires at each instance.
+///
+/// Inout reads are sources and drives are sinks. External blocks use their
+/// behavioral model's dependencies. Foreign-function implementations are opaque
+/// to this analysis. The block and its package members must already be
 /// structurally verified.
 pub fn verify_block_combinational_cycles(
     block: &Block,
