@@ -514,9 +514,10 @@ theorem passthrough_eq : Target.Equivalent := by
   xls_kernel_rfl
 ```
 
-One import gives you `xls_kernel_rfl` and the existing IR tactics
-`xls_unfold`, `ir_bv_normalize` and `xls_cut`. In a standalone Lean project,
-import `XlsynthTactics.KernelRfl` for equality alone to skip the IR library.
+One import gives you `xls_kernel_rfl`, `xls_project_bit` and the existing
+IR tactics `xls_unfold`, `ir_bv_normalize` and `xls_cut`. In a standalone
+Lean project, import `XlsynthTactics.KernelRfl` or
+`XlsynthTactics.ProjectBit` individually to skip the IR library.
 
 The installed checker supplies the library offline. List only your own
 helpers as proof sources. The checker follows imports and replays the
@@ -564,6 +565,29 @@ example (a b : BitVec 8) (h : a = b) : a = b := by
 
 The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
 proof and cases where the tactic leaves the goal for another tactic.
+
+### Following a single bit through a packed word
+
+Use `xls_project_bit` when the left side of an equality reads one bit at a
+known position. It follows that bit through concatenation, slicing, resizing
+and bitwise OR. For example, the first bit above a three-bit tag comes from
+bit zero of the payload, whatever computed the payload.
+
+```lean
+import XlsynthTactics.ProjectBit
+
+example (payload : BitVec 5) (tag : BitVec 3) :
+    (payload ++ tag).getLsbD 3 = payload.getLsbD 0 := by
+  xls_project_bit
+```
+
+Widths, indices and slice offsets on the selected path must reduce to numbers.
+The tactic can leave other operations as symbolic source bits. It checks the
+proof against the goal immediately. If the result needs a hypothesis or more
+simplification, use `first` to try another tactic on failure.
+
+See the [examples](tests/fixtures/ProjectBitExamples.lean) for a whole-word proof and
+a fallback that uses a hypothesis.
 
 ### Factoring a proof at helper calls
 
