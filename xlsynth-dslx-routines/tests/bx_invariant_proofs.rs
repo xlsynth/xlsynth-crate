@@ -27,6 +27,20 @@ fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn ecc_sed_encoder_pipelines_codewords() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ecc_sed_encoder_invariant",
+        &[
+            "default_bypass",
+            "input_register",
+            "output_register",
+            "both_registers",
+        ],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn ram_addr_decoder_pipelines_qualified_transactions() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "ram_addr_decoder_invariant",
