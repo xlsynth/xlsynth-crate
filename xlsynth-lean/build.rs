@@ -25,7 +25,8 @@ fn collect_modules(dir: &Path, paths: &mut Vec<PathBuf>) -> io::Result<()> {
 fn main() -> io::Result<()> {
     let root = Path::new("lean");
     let mut paths = vec![root.join("XlsynthTactics.lean")];
-    // Watch the directory too, so adding or removing a module rebuilds the list.
+    // Watch the directory too, so adding or removing a module rebuilds the
+    // list.
     println!("cargo:rerun-if-changed=lean/XlsynthTactics");
     println!("cargo:rerun-if-changed=lean/XlsynthTactics.lean");
     collect_modules(&root.join("XlsynthTactics"), &mut paths)?;
