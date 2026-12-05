@@ -388,7 +388,7 @@ jobs:
           echo "LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
 
-      - name: Install pinned Lean release
+      - name: Install pinned Lean release and build the tactic library
         if: matrix.os == 'ubuntu-24.04'
         working-directory: ${{ runner.temp }}
         run: |
@@ -402,6 +402,7 @@ jobs:
           rm "$lean_dir.tar.zst"
           "$RUNNER_TEMP/$lean_dir/bin/lean" --version
           echo "XLSYNTH_LEAN=$RUNNER_TEMP/$lean_dir/bin/lean" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/$lean_dir/bin/lake" -d "$GITHUB_WORKSPACE/xlsynth-lean/lean" build
 
       - name: Install pinned Yosys and select external-tool tests
         if: matrix.os == 'ubuntu-24.04'

@@ -74,11 +74,18 @@ fn check_spdx_identifier(file_path: &Path) -> bool {
 fn find_missing_spdx_files(root: &Path) -> Vec<PathBuf> {
     let mut missing_spdx_files = Vec::new();
     let mut dir_worklist: Vec<PathBuf> = vec![root.into()];
+    let lake_artifacts = root.join("xlsynth-lean/lean/.lake");
+    let lake_manifest = root.join("xlsynth-lean/lean/lake-manifest.json");
 
     while let Some(dir) = dir_worklist.pop() {
         for entry in fs::read_dir(dir).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
+
+            // Lake generates both paths when building the tactic library.
+            if path == lake_artifacts || path == lake_manifest {
+                continue;
+            }
 
             if path.is_dir() {
                 // Exclude directories that should not be checked
@@ -192,6 +199,22 @@ fn test_finds_rust_file_missing_spdx_in_tempdir() {
     let missing_spdx_files = find_missing_spdx_files(temp_dir_path);
     assert_eq!(missing_spdx_files.len(), 1);
     assert!(missing_spdx_files.contains(&missing_spdx_file));
+}
+
+#[test]
+fn test_checks_lean_sources_after_a_lake_build() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let package = temp_dir.path().join("xlsynth-lean/lean");
+    fs::create_dir_all(package.join(".lake/build")).unwrap();
+    fs::write(package.join(".lake/build/Module.olean"), b"").unwrap();
+    fs::write(package.join("lake-manifest.json"), "{}").unwrap();
+    let missing_source = package.join("Module.lean");
+    fs::write(&missing_source, "def value := 0\n").unwrap();
+
+    assert_eq!(
+        find_missing_spdx_files(temp_dir.path()),
+        vec![missing_source]
+    );
 }
 
 #[test]
