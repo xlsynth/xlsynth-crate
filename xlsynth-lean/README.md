@@ -2,10 +2,9 @@
 
 `xlsynth-lean` exports pure XLS IR functions, combinational `GateFn` graphs and
 stateful XLS blocks to executable Lean. The function and gate exporters can
-evaluate batches and return typed results to Rust. The gate exporter also
-checks user-supplied equivalence proofs. The block exporter accepts block IR or
-BX source. With BX source it also emits a typed interface and correspondence
-proofs.
+evaluate batches, return typed results to Rust and check user-supplied
+equivalence proofs. The block exporter accepts block IR or BX source. With
+BX source it also emits a typed interface and correspondence proofs.
 
 The companion Lean library is tested with Lean 4.34.1. Building the Rust crate
 does not require Lean to be installed.
@@ -319,12 +318,13 @@ def Circuit.Equivalent (lhs rhs : Circuit inputCount outputCount) : Prop :=
 ```
 
 The proof file contains a complete Lean term for `Target.Equivalent`, including
-`by` when using tactics. For example, the small three-input AND test uses:
+`by` when using tactics. For example, if both sides embed identical AAG
+contents, the circuits agree by definition.
 
 ```lean
 by
-  unfold Target.Equivalent XlsynthLean.Aig.Circuit.Equivalent
-  native_decide
+  intro inputs
+  rfl
 ```
 
 The runner generates `UserProof.lean` with `import Target`, imports for every
@@ -334,9 +334,6 @@ verbatim inside those parentheses, preserving its whitespace and literals. A
 direct term such as `Helpers.Proof.equivalent` is also accepted. The body is a
 term fragment rather than a standalone Lean module, so it does not contain
 top-level imports or a theorem declaration.
-
-This example's `native_decide` uses Lean's native execution trust and contributes
-a generated axiom to the proof.
 
 The prepared directory contains the companion support sources, `Lhs.aag`,
 `Rhs.aag`, `Target.lean`, and `Check.lean`. It can be retained
@@ -351,12 +348,9 @@ order, and Lean's `--src-deps` mode determines their compilation order. The
 selected installation must include its Lean sources.
 Generated module roots and colliding paths are rejected. Before processing
 the proof, the driver saves the compiled target and its generated dependencies.
-A separate verifier loads those originals alongside the compiled proof modules,
-replays the proof declarations through Lean's kernel, and looks up
-`UserProof.equivalent` and `Target.Equivalent` by their internal names.
-It checks that the theorem's type is definitionally equal to the generated
-proposition. User syntax can therefore help write a proof without changing the
-verifier's interpretation of the goal.
+A separate verifier loads those originals alongside the compiled proof modules.
+It looks up `UserProof.equivalent` and `Target.Equivalent` by their internal
+names so user syntax cannot change the verifier's interpretation of the goal.
 
 The runner invokes Lean directly and does not manage Lake projects. Lean's
 default solver lookup finds the bundled CaDiCaL beside the Lean executable.
@@ -365,13 +359,40 @@ The caller chooses the proof tactics.
 `check_equivalence_proof` remains a convenience API for a single proof body; it
 prepares and checks the target in a temporary directory.
 
-A successful `LeanProofOutput` means Lean accepted the named theorem at the
-generated target type. It returns `lean_version` and the captured `stdout` and
+A successful `LeanProofOutput` includes the
+[audit result](#equivalence-proof-audit), `lean_version` and the captured `stdout` and
 `stderr` from successful compilation steps. A `LeanProofFailure` retains the
 underlying `LeanError`, the Lean version if its query succeeded, and diagnostics
-from completed compilation steps and the failed process. The checker performs
-no axiom audit: Lean's normal acceptance of declarations using axioms or
-`sorry` applies.
+from completed compilation steps and the failed process.
+
+## Equivalence proof audit
+
+For both gate and IR proofs, the verifier replays proof declarations through
+Lean's kernel. The generated wrapper must still name the original
+`Target.Equivalent` as its type. A user-supplied IR theorem can spell out
+the same goal in any definitionally equal form. The verifier follows dependencies
+through helpers and generated definitions. A reachable `sorry` fails the
+audit. An unused declaration containing one does not affect it.
+
+The verifier allows `propext`, `Classical.choice` and `Quot.sound`. By
+default it also accepts an axiom asserting that a closed Boolean computation
+is true. The verifier must independently rerun the computation and get
+`true`. This replay trusts Lean's compiler. All other axioms fail.
+
+Only IR offers a stricter mode that rejects native checks. Use
+`--reject-native-checks` or
+`run_ir_function_equivalence_proof_with_policy` with
+`LeanIrAxiomPolicy::RejectNativeChecks`.
+
+On success, `LeanProofOutput.native_checks_replayed` is `Some(n)`, where
+`n` counts distinct native axioms across all dependencies. If there are
+none, the result is `Some(0)`. Generated gate targets already use
+`native_decide` to validate the AAG inputs. Even a proof by reflexivity
+inherits those checks. Rerun older gate results that lack an audit.
+
+The verifier trusts the input designs, translation and Lean toolchain.
+Elaboration and native code run with the caller's permissions. Use a
+separate sandbox for untrusted code and protect the verifier and toolchain.
 
 ## Lean semantics and conversion trust
 
@@ -470,12 +491,13 @@ in the Bazel rule. Supply any modules imported by `Adder.lean` as additional
 sources. The driver generates a wrapper that imports `Adder` and references the
 selected theorem by its qualified name. The final verifier uses the original
 compiled target to check the theorem, its defining module, and the wrapper's
-reference to it.
+reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
+for allowed assumptions and the IR option to reject native checks.
 
 Import `XlsynthLean.IRProof` for selector and shift lemmas and the
-`ir_bv_normalize` tactic. For bit-vector obligations,
-`ir_bv_normalize <;> bv_decide` introduces hypotheses, rewrites common XLS
-operations, and submits remaining goals to Lean's bit-vector solver.
+`ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
+XLS operations. Using `bv_decide` on remaining goals adds native checks
+for the solver's certificates.
 
 ### Factoring a proof at helper calls
 
@@ -517,21 +539,6 @@ which arguments correspond to each numbered hypothesis.
 The routing example applies distinct contracts on the two sides of an
 equivalence. [Routing proof](tests/fixtures/decomposition/RouteProof.lean)
 
-The checker inspects the theorem's transitive axiom dependencies. By default it permits
-Lean's `propext`, `Classical.choice` and `Quot.sound`, and replays closed Boolean
-checks from native tactics with Lean's compiler, including the LRAT checks
-used by `bv_decide`. A successful IR audit returns the number of distinct checks
-replayed in `LeanProofOutput.native_checks_replayed`. Use
-`run_ir_function_equivalence_proof_with_policy` with `LeanIrAxiomPolicy::RejectNativeChecks`
-to allow only those three axioms. The verifier reports the first disallowed dependency
-even if it comes from an imported helper theorem. SAT search can still supply evidence
-for a kernel-checked proof term. Unproved assumptions and `sorry` fail either policy. This
-uses the same independent root-type check as the AIG proof runner. Proof
-elaboration and native computation run with the caller's OS permissions.
-Running untrusted code requires a separate sandbox that protects the toolchain
-and the verification process. The supplied IR, translator, and Lean toolchain
-are trusted inputs.
-
 ## Validation
 
 Run the Rust-only tests with
@@ -547,6 +554,9 @@ and set `XLSYNTH_LEAN` to the executable from the [pinned toolchain](lean/lean-t
 XLSYNTH_LEAN=/path/to/lean/bin/lean \
   cargo test -p xlsynth-lean --features lean-tests
 ```
+
+With the same `XLSYNTH_LEAN` setting, run the CLI proof tests with
+`cargo test -p xlsynth-driver --features lean-tests --test g8r_lean_test`.
 
 The block tests check BX field order across a BX constructor and a separately compiled DSLX selector.
 

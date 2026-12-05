@@ -408,7 +408,7 @@ jobs:
         run: |
           python3 scripts/install_ci_yosys.py "$RUNNER_TEMP/codegen-eda"
           echo "XLSYNTH_YOSYS_PATH=$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" >> "$GITHUB_ENV"
-          echo "EXTERNAL_TEST_FEATURES=iverilog-tests,yosys-tests,xlsynth-lean/lean-tests" >> "$GITHUB_ENV"
+          echo "EXTERNAL_TEST_FEATURES=iverilog-tests,yosys-tests,xlsynth-driver/lean-tests" >> "$GITHUB_ENV"
           "$RUNNER_TEMP/codegen-eda/oss-cad-suite/bin/yosys" -V
           iverilog -V
           vvp -V
