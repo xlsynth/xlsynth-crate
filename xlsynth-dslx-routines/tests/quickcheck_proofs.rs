@@ -21,6 +21,24 @@ fn counter_update_modes_prove() {
 }
 
 #[test]
+fn ecc_secded_encoder_preserves_message_and_has_zero_syndrome() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_secded_encoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn ecc_secded_decoder_corrects_single_and_detects_double_errors() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_secded_decoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn ecc_sed_encoder_preserves_data_and_has_even_parity() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_sed_encoder_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
