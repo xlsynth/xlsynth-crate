@@ -453,6 +453,18 @@ fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<(
     Ok(())
 }
 
+#[test]
+fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("chain.bx"), include_str!("bx2ir_flow_chain.bx"))?;
+    assert_eq!(
+        stdout(root, &["bx-test", "chain.bx"])?,
+        "test stalled_pipeline ... ok\n1 passed; 0 failed\n"
+    );
+    Ok(())
+}
+
 /// Exercises the emitted hierarchy across reset, a full stall and simultaneous
 /// push/pop.
 #[cfg(feature = "iverilog-tests")]
@@ -494,6 +506,60 @@ fn check_forward_register_handshakes(rtl: &str, pipeline: &Block) -> Result<()> 
         }
         sim.cycle(&inputs)?;
     }
+    Ok(())
+}
+
+#[test]
+fn ir_block_eval_schedules_feedback_through_a_selected_helper_result() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("feedback.bx"),
+        r#"struct StepResult { next: u8, output: (u8,) }
+extern fn step(alt: bool, d: u8, q: u8) -> StepResult;
+
+block choose(clk, alt: bool, d: u8) -> u8 {
+    reg q: u8 = u8:0;
+    let result = step(alt, d, q);
+    q := result.next;
+    result.output.0
+}
+
+pub block feedback(clk, alt: bool) -> u8 {
+    let d: u8;
+    let y = choose(alt, d);
+    d = y;
+    y
+}"#,
+    )?;
+    fs::write(
+        root.join("helpers.ir"),
+        r#"package helpers
+fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
+    flipped: bits[8] = not(q)
+    output0: (bits[8]) = tuple(q)
+    output1: (bits[8]) = tuple(flipped)
+    keep: (bits[8], (bits[8])) = tuple(d, output0)
+    flip: (bits[8], (bits[8])) = tuple(d, output1)
+    ret selected: (bits[8], (bits[8])) = sel(alt, cases=[keep, flip])
+}"#,
+    )?;
+    let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
+    fs::write(root.join("feedback.ir"), ir)?;
+    fs::write(
+        root.join("inputs.irvals"),
+        "{rst: bits[1]:0, alt: bits[1]:1}\n{rst: bits[1]:0, alt: bits[1]:0}\n{rst: bits[1]:0, alt: bits[1]:1}\n",
+    )?;
+    let outputs = stdout(
+        root,
+        &[
+            "ir-block-eval",
+            "feedback.ir",
+            "--input-irvals=inputs.irvals",
+            "--initial-state-all-zeros",
+        ],
+    )?;
+    assert_eq!(outputs, "bits[8]:255\nbits[8]:255\nbits[8]:0\n");
     Ok(())
 }
 

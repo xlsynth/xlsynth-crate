@@ -192,7 +192,7 @@ impl<'a> BlockInvokeInliner<'a> {
             } else {
                 expand_iterations(&call, function, &mut expanded.nodes, &mut last_id)?
             };
-            replace_payload(&mut expanded.nodes[index], replacement);
+            expanded.nodes[index].replace_payload(replacement);
             index += 1;
         }
         expanded.compact_and_toposort()?;
@@ -200,22 +200,6 @@ impl<'a> BlockInvokeInliner<'a> {
         self.last_id = last_id;
         Ok(Cow::Owned(expanded))
     }
-}
-
-/// Preserves source positions, node IDs, and user-assigned names across
-/// rewrites.
-fn replace_payload(node: &mut Node, replacement: NodePayload) {
-    // Explicit operator.<id> spellings must follow the new operator.
-    if node
-        .name
-        .as_deref()
-        .and_then(|name| name.strip_prefix(node.payload.get_operator()))
-        .and_then(|suffix| suffix.strip_prefix('.'))
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
-    {
-        node.name = None;
-    }
-    node.payload = replacement;
 }
 
 /// Connects projections of constructed tuples directly to their selected field.
@@ -234,10 +218,7 @@ fn forward_tuple_projections(nodes: &mut [Node]) {
                 let tuple = sources[tuple.index];
                 if let NodePayload::Tuple(fields) = &nodes[tuple.index].payload {
                     let selected = fields[field];
-                    replace_payload(
-                        &mut nodes[index],
-                        NodePayload::Unop(Unop::Identity, selected),
-                    );
+                    nodes[index].replace_payload(NodePayload::Unop(Unop::Identity, selected));
                     sources[selected.index]
                 } else {
                     NodeRef { index }

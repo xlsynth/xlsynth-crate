@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
@@ -460,9 +461,13 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    caller
-        .compact_and_toposort()
-        .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    schedule_with_tuple_fields(caller, Block::compact_and_toposort, || {
+        max_text_id = max_text_id
+            .checked_add(1)
+            .ok_or("block_inline: node IDs overflow usize")?;
+        Ok(max_text_id)
+    })
+    .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 

@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog_with_register_names};
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_inline::flatten_block_hierarchy;
-use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
+use xlsynth_pir::block_inline::{extract_modeled_block_hierarchy, inline_all_blocks_in_package};
+use xlsynth_pir::block_invoke_inline::{BlockInvokeInliner, inline_block_invokes_in_package};
 use xlsynth_pir::ir::{Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_value_utils::{
@@ -62,7 +62,11 @@ pub(super) struct Simulation {
 
 impl Simulation {
     pub(super) fn new(package: &Package, top: &str) -> Result<Self, String> {
-        let package = flatten_block_hierarchy(package, top)?;
+        // Resolve selected helper fields before connecting child ports.
+        // Otherwise flattening can introduce a cycle through an unused field.
+        let hierarchy = extract_modeled_block_hierarchy(package, top)?;
+        let mut package = inline_block_invokes_in_package(hierarchy)?;
+        inline_all_blocks_in_package(&mut package)?;
         Self::compile_rtl(Cow::Owned(package), top, None)
     }
 
@@ -79,24 +83,30 @@ impl Simulation {
                 )
             })
         });
-        Self::compile_rtl(
-            Cow::Borrowed(package),
-            top,
-            has_loops.then_some(MAX_UNROLLED_NODES),
-        )
+        let mut inliner = BlockInvokeInliner::new(package)?;
+        let block = if has_loops {
+            inliner.inline_block_with_unrolling(top, MAX_UNROLLED_NODES)?
+        } else {
+            inliner.inline_block(top)?
+        };
+        let expanded = match block {
+            Cow::Owned(block) => Some(block),
+            Cow::Borrowed(_) => None,
+        };
+        Self::compile_rtl(Cow::Borrowed(package), top, expanded)
     }
 
-    /// Inlines functions in the flattened test block, then compiles its RTL
-    /// and binds its data ports and state.
+    /// Compiles the flattened, call-expanded test block and binds its ports and
+    /// state. A cross-check can supply its expanded block separately so PIR
+    /// keeps the original calls.
     fn compile_rtl(
         mut package: Cow<'_, Package>,
         top: &str,
-        unroll_budget: Option<usize>,
+        expanded: Option<Block>,
     ) -> Result<Self, String> {
-        let mut inliner = BlockInvokeInliner::new(&package)?;
-        let mut block = match unroll_budget {
-            Some(limit) => inliner.inline_block_with_unrolling(top, limit)?,
-            None => inliner.inline_block(top)?,
+        let mut block = match expanded {
+            Some(block) => Cow::Owned(block),
+            None => Cow::Borrowed(package.get_block(top).ok_or("missing test block")?),
         };
         let outputs = block
             .output_ports()
@@ -428,6 +438,7 @@ fn apply_drives(
 mod tests {
     use std::path::Path;
 
+    use xlsynth_pir::block_inline::flatten_block_hierarchy;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
     use super::*;

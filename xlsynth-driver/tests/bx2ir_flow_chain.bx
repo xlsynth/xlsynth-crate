@@ -30,3 +30,36 @@ pub block pipeline(clk, push_valid: bool, push_data: u8, pop_ready: bool) -> Out
     mid_ready = second.push_ready;
     Output { push_ready: first.push_ready, pop_valid: second.pop_valid, pop_data: second.pop_data }
 }
+
+#[test]
+block stalled_pipeline() {
+    reg push_valid: bool = false;
+    reg push_data: u8 = u8:0;
+    reg pop_ready: bool = false;
+    let output = pipeline(push_valid, push_data, pop_ready);
+
+    tick!(rst: true);
+    assert!(!output.pop_valid);
+    push_valid := true;
+    push_data := u8:11;
+    tick!();
+    push_data := u8:22;
+    tick!();
+    assert!(!output.push_ready);
+    assert!(output.pop_valid);
+    assert_eq(output.pop_data, u8:11);
+
+    push_data := u8:33;
+    tick!();
+    assert_eq(output.pop_data, u8:11);
+    pop_ready := true;
+    assert!(output.push_ready);
+    tick!();
+    assert_eq(output.pop_data, u8:22);
+    push_valid := false;
+    tick!();
+    assert!(output.pop_valid);
+    assert_eq(output.pop_data, u8:33);
+    tick!();
+    assert!(!output.pop_valid);
+}
