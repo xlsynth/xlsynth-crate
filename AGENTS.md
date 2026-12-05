@@ -15,11 +15,6 @@
 
 This separation makes functionality testable without a CLI, keeps dependencies focused, and avoids duplication across binaries.
 
-## Lean proofs
-
-Before writing or changing a Lean proof, read and follow
-[Writing Lean proofs](xlsynth-lean/README.md#writing-lean-proofs).
-
 ## Portable paths in repo content
 
 - Do not put machine-specific absolute paths in checked-in code or documentation

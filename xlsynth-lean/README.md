@@ -283,59 +283,6 @@ Responses use the same bit ordering:
 An empty string represents a zero-width vector. Lean computes and returns these
 values; it does not generate a theorem for each test vector.
 
-## Writing Lean proofs
-
-Prove the exact requested obligation. Preserve its assumptions, quantifiers
-and the semantics of its definitions. Never use `sorry`, `admit`, invented
-axioms or changes that weaken the obligation or bypass verification.
-
-Prefer proofs that introduce no additional assumptions about compiled
-computations. Avoid `native_decide`, `decide +native`, `bv_decide` and
-equivalent tactics or helpers that introduce native axioms. If no practical
-alternative works, explain why and identify the native checks introduced by
-the proof separately from those inherited from the target.
-
-For example, compare `#print axioms Target.Equivalent` and
-`#print axioms UserProof.equivalent` in a scratch module that imports
-`UserProof`. This reveals additional axioms introduced by the proof,
-including through imported helpers.
-
-Run the project's authoritative checker against the original obligation
-and report its result. For xlsynth equivalence proofs, use `g8r-lean-check`,
-`ir-fn-lean-check` or the corresponding library API. Confirm that the
-verifier successfully replayed every native check before claiming success.
-
-If the proof or verification is incomplete, state what remains.
-
-## Equivalence proof audit
-
-For both gate and IR proofs, the verifier replays proof declarations through
-Lean's kernel. The generated wrapper must still name the original
-`Target.Equivalent` as its type. A user-supplied IR theorem can spell out
-the same goal in any definitionally equal form. The verifier follows dependencies
-through helpers and generated definitions. A reachable `sorry` fails the
-audit. An unused declaration containing one does not affect it.
-
-The verifier allows `propext`, `Classical.choice` and `Quot.sound`. By
-default it also accepts an axiom asserting that a closed Boolean computation
-is true. The verifier must independently rerun the computation and get
-`true`. This replay trusts Lean's compiler. All other axioms fail.
-
-Only IR offers a stricter mode that rejects native checks. Use
-`--reject-native-checks` or
-`run_ir_function_equivalence_proof_with_policy` with
-`LeanIrAxiomPolicy::RejectNativeChecks`.
-
-On success, `LeanProofOutput.native_checks_replayed` is `Some(n)`, where
-`n` counts distinct native axioms across all dependencies. If there are
-none, the result is `Some(0)`. Generated gate targets already use
-`native_decide` to validate the AAG inputs. Even a proof by reflexivity
-inherits those checks. Rerun older gate results that lack an audit.
-
-The verifier trusts the input designs, translation and Lean toolchain.
-Elaboration and native code run with the caller's permissions. Use a
-separate sandbox for untrusted code and protect the verifier and toolchain.
-
 ## Check an equivalence proof
 
 Prepare a target from two `GateFn` graphs, then run a supplied proof:
@@ -417,6 +364,35 @@ A successful `LeanProofOutput` includes the
 `stderr` from successful compilation steps. A `LeanProofFailure` retains the
 underlying `LeanError`, the Lean version if its query succeeded, and diagnostics
 from completed compilation steps and the failed process.
+
+## Equivalence proof audit
+
+For both gate and IR proofs, the verifier replays proof declarations through
+Lean's kernel. The generated wrapper must still name the original
+`Target.Equivalent` as its type. A user-supplied IR theorem can spell out
+the same goal in any definitionally equal form. The verifier follows dependencies
+through helpers and generated definitions. A reachable `sorry` fails the
+audit. An unused declaration containing one does not affect it.
+
+The verifier allows `propext`, `Classical.choice` and `Quot.sound`. By
+default it also accepts an axiom asserting that a closed Boolean computation
+is true. The verifier must independently rerun the computation and get
+`true`. This replay trusts Lean's compiler. All other axioms fail.
+
+Only IR offers a stricter mode that rejects native checks. Use
+`--reject-native-checks` or
+`run_ir_function_equivalence_proof_with_policy` with
+`LeanIrAxiomPolicy::RejectNativeChecks`.
+
+On success, `LeanProofOutput.native_checks_replayed` is `Some(n)`, where
+`n` counts distinct native axioms across all dependencies. If there are
+none, the result is `Some(0)`. Generated gate targets already use
+`native_decide` to validate the AAG inputs. Even a proof by reflexivity
+inherits those checks. Rerun older gate results that lack an audit.
+
+The verifier trusts the input designs, translation and Lean toolchain.
+Elaboration and native code run with the caller's permissions. Use a
+separate sandbox for untrusted code and protect the verifier and toolchain.
 
 ## Lean semantics and conversion trust
 
@@ -521,7 +497,7 @@ for allowed assumptions and the IR option to reject native checks.
 Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
 XLS operations. Using `bv_decide` on remaining goals adds native checks
-for the solver's certificates. See [Writing Lean proofs](#writing-lean-proofs).
+for the solver's certificates.
 
 ### Factoring a proof at helper calls
 

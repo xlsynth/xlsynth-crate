@@ -3929,8 +3929,7 @@ beside the Lean executable.
 The verifier checks the exact original goal and runs the same
 [audit](../xlsynth-lean/README.md#equivalence-proof-audit) as
 `ir-fn-lean-check` in its default mode. The gate command has no
-`--reject-native-checks` flag. See [Writing Lean proofs](../xlsynth-lean/README.md#writing-lean-proofs)
-when choosing tactics.
+`--reject-native-checks` flag.
 
 Successful JSON results retain status `accepted_by_lean`, set
 `audit_performed` to `true` and include `native_checks_replayed`, the number
