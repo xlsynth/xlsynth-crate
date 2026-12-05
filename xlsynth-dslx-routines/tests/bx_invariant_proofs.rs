@@ -27,6 +27,39 @@ fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn ecc_secded_decoder_pipelines_received_words_and_errors() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ecc_secded_decoder_invariant",
+        &[
+            "default_bypass",
+            "input_register",
+            "syndrome_register",
+            "output_register",
+            "input_and_syndrome_registers",
+            "input_and_output_registers",
+            "syndrome_and_output_registers",
+            "all_registers",
+            "registered_channel",
+        ],
+        NonZeroUsize::new(3).unwrap(),
+    )
+}
+
+#[test]
+fn ecc_secded_encoder_pipelines_codewords_and_slices() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ecc_secded_encoder_invariant",
+        &[
+            "default_bypass",
+            "input_register",
+            "output_register",
+            "both_registers",
+        ],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn ecc_sed_encoder_pipelines_codewords() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "ecc_sed_encoder_invariant",
