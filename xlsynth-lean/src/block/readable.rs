@@ -10,16 +10,23 @@ use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
 
 mod callable_names;
 mod calls;
+mod equations;
 mod forwarding;
 mod source_names;
 
 use anyhow::{Context, Result, bail, ensure};
-use xlsynth_pir::ir::{self, NodePayload, NodeRef, Type};
+use xlsynth_pir::{
+    ir::{self, NodePayload, NodeRef, Type},
+    ir_utils,
+};
 
 use crate::block::{
     BlockContext,
     raw::{self as lean, LeanBlockBundle, identifier, lean_type},
-    source_types::{SourceType, StatefulInterface, TypeDecl, resolve_aliases, source_shape},
+    source_types::{
+        HelperName, SourceType, StatefulInterface, StructField, TypeDecl, resolve_aliases,
+        source_shape,
+    },
 };
 use callable_names::CallableNames;
 use source_names::{declaring_name, module_identifier, source_type_in, write_struct};
@@ -39,13 +46,20 @@ fn tuple_value(elements: impl DoubleEndedIterator<Item = String>) -> String {
     })
 }
 
-/// The checked declarations used by the public interfaces and their codecs.
+/// A checked block or helper graph, with inferred types in graph node order.
 struct Presentation<'a> {
+    graph: &'a ir::NodeGraph,
     block: &'a BlockContext<'a>,
     declarations: &'a [TypeDecl],
     bx_namespace: &'a str,
     callables: &'a CallableNames<'a>,
     interface: &'a StatefulInterface,
+    node_types: Vec<Option<SourceType>>,
+    /// A shared graph node is traversed once for each distinct nominal context.
+    annotation_contexts: Vec<Vec<SourceType>>,
+    names: Vec<String>,
+    /// Evaluator binders that can shadow a module prefix in a rendered type.
+    local_names: BTreeSet<String>,
     register_fields: Vec<String>,
 }
 
@@ -79,19 +93,14 @@ pub(super) fn emit(
         interface.bx_module.clone()
     };
     let callables = CallableNames::new(block, declarations, interface, &bx_namespace)?;
-    let presentation = Presentation {
+    let presentation = Presentation::new(
         block,
         declarations,
         interface,
-        bx_namespace: &bx_namespace,
-        callables: &callables,
-        register_fields: block
-            .graph
-            .registers
-            .iter()
-            .map(|r| identifier(&r.name))
-            .collect::<Result<_>>()?,
-    };
+        &bx_namespace,
+        &callables,
+        None,
+    )?;
     let mut generated = lean::emit_checked(block, BLOCK_NAMESPACE, &presentation)?;
     generated.push_str(&callables.helper_aliases);
     let mut bundle = LeanBlockBundle {
@@ -110,6 +119,171 @@ pub(super) fn emit(
 }
 
 impl<'a> Presentation<'a> {
+    /// Infer local types from the checked boundaries of this graph. A record
+    /// name must come from a declaration, never just a matching tuple shape.
+    fn new(
+        block: &'a BlockContext<'a>,
+        declarations: &'a [TypeDecl],
+        interface: &'a StatefulInterface,
+        bx_namespace: &'a str,
+        callables: &'a CallableNames<'a>,
+        helper: Option<&'a ir::Fn>,
+    ) -> Result<Self> {
+        let graph: &ir::NodeGraph = match helper {
+            Some(f) => f,
+            None => &block.graph,
+        };
+        let signature = helper.and_then(|f| interface.helpers.get(&f.name));
+        let (names, used) = if let Some((function, signature)) = helper.zip(signature) {
+            Self::binding_names(function, signature)?
+        } else {
+            (Vec::new(), BTreeSet::new())
+        };
+        let register_fields = block
+            .graph
+            .registers
+            .iter()
+            .map(|r| identifier(&r.name))
+            .collect::<Result<_>>()?;
+        let mut result = Self {
+            graph,
+            block,
+            declarations,
+            bx_namespace,
+            callables,
+            interface,
+            node_types: graph
+                .nodes
+                .iter()
+                .map(|n| (n.ty == Type::Bits(1)).then_some(SourceType::Bool))
+                .collect(),
+            annotation_contexts: vec![Vec::new(); graph.nodes.len()],
+            names,
+            local_names: used,
+            register_fields,
+        };
+        if let Some((function, signature)) = helper.zip(signature) {
+            for (param, (_, ty)) in function.params.iter().zip(&signature.params) {
+                result.node_types[param.index] = Some(ty.clone());
+            }
+        }
+        let order = ir_utils::get_topological_nodes(&graph.nodes);
+        for reference in &order {
+            match &graph.get_node(*reference).payload {
+                NodePayload::CountedFor {
+                    init,
+                    body,
+                    invariant_args,
+                    ..
+                } if let Some(signature) = interface.helpers.get(body) => {
+                    result.node_types[reference.index] = Some(signature.result.clone());
+                    result.annotate(*init, &signature.params[1].1)?;
+                    for (arg, (_, ty)) in invariant_args.iter().zip(&signature.params[2..]) {
+                        result.annotate(*arg, ty)?;
+                    }
+                }
+                NodePayload::Invoke { to_apply, operands } => {
+                    if let Some(signature) = interface.helpers.get(to_apply) {
+                        result.node_types[reference.index] = Some(signature.result.clone());
+                        for (arg, (_, ty)) in operands.iter().zip(&signature.params) {
+                            result.annotate(*arg, ty)?;
+                        }
+                    }
+                }
+                NodePayload::InputPort { name, .. } => {
+                    result.node_types[reference.index] = interface.inputs.get(name).cloned();
+                }
+                NodePayload::RegisterRead { register } => {
+                    result.node_types[reference.index] = result.register_type(register)?;
+                }
+                _ => {
+                    // Other operations have no declared type to copy here.
+                    // Their uses or operands can supply a source type later.
+                }
+            }
+        }
+        // Supply declared destination types before following projections
+        // forward.
+        for node in &graph.nodes {
+            if let NodePayload::RegisterWrite { arg, register, .. } = &node.payload
+                && let Some(ty) = result.register_type(register)?
+            {
+                result.annotate(*arg, &ty)?;
+            }
+        }
+        if let Some(function) = helper {
+            if let Some(signature) = signature {
+                result.annotate(
+                    function.ret_node_ref.context("helper has no return node")?,
+                    &signature.result,
+                )?;
+            }
+        } else {
+            for (port, ty) in block.graph.output_ports().zip(&interface.outputs) {
+                result.annotate(block.graph.output_value(port), ty)?;
+            }
+        }
+        for reference in order {
+            let node = graph.get_node(reference);
+            match &node.payload {
+                NodePayload::Array(args) if result.node_types[reference.index].is_none() => {
+                    if let Some(element) = result.common_operand_type(args.iter())? {
+                        result.node_types[reference.index] = Some(SourceType::Array {
+                            element: Box::new(element),
+                            size: args.len(),
+                        });
+                    }
+                }
+                NodePayload::Sel { cases, default, .. }
+                | NodePayload::PrioritySel { cases, default, .. }
+                    if matches!(node.ty, Type::Array(_))
+                        && result.node_types[reference.index].is_none() =>
+                {
+                    result.node_types[reference.index] =
+                        result.common_operand_type(cases.iter().chain(default))?;
+                }
+                NodePayload::ArrayIndex { array, indices, .. } => {
+                    if let Some(ty) = &result.node_types[array.index] {
+                        result.node_types[reference.index] =
+                            Some(result.indexed_type(ty, indices.len())?.clone());
+                    }
+                }
+                NodePayload::ArrayUpdate { array, .. } => {
+                    if let Some(ty) = result.node_types[array.index].clone() {
+                        result.annotate(reference, &ty)?;
+                    }
+                }
+                NodePayload::TupleIndex { tuple, index } => {
+                    if let Some(field) = result.struct_field(*tuple, *index)? {
+                        result.node_types[reference.index] = Some(field.source_type.clone());
+                    } else if let Some(source_type) = &result.node_types[tuple.index]
+                        && let SourceType::Tuple { members } = result.unalias(source_type)?
+                    {
+                        result.node_types[reference.index] = Some(members[*index].clone());
+                    }
+                }
+                _ => {
+                    // No operand supplies a new source type here. Keep any
+                    // existing annotation, or render with the physical IR type.
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn struct_field(&self, tuple: NodeRef, index: usize) -> Result<Option<&StructField>> {
+        if let Some(ty) = &self.node_types[tuple.index]
+            && let SourceType::Struct { name } = self.unalias(ty)?
+        {
+            let TypeDecl::Struct { fields, .. } = self.declaration(name)? else {
+                unreachable!("validated struct reference")
+            };
+            Ok(Some(&fields[index]))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Resolve a nominal reference within this presentation's checked
     /// catalogue.
     fn declaration(&self, name: &str) -> Result<&TypeDecl> {
@@ -122,6 +296,36 @@ impl<'a> Presentation<'a> {
     fn register_type(&self, register: &str) -> Result<Option<SourceType>> {
         Ok(self.interface.registers.get(register).cloned())
     }
+
+    /// Keep a shared spelling, or its common target if only the aliases differ.
+    ///
+    /// Array literals and selections can infer a type only when every operand
+    /// has one and all agree. Equal physical shapes alone leave the type
+    /// unknown.
+    fn common_operand_type<'b>(
+        &self,
+        mut operands: impl Iterator<Item = &'b NodeRef>,
+    ) -> Result<Option<SourceType>> {
+        let Some(mut common) = operands
+            .next()
+            .and_then(|arg| self.node_types[arg.index].clone())
+        else {
+            return Ok(None);
+        };
+        for arg in operands {
+            let Some(ty) = &self.node_types[arg.index] else {
+                return Ok(None);
+            };
+            if *ty != common {
+                common = resolve_aliases(&common, self.declarations)?;
+                if resolve_aliases(ty, self.declarations)? != common {
+                    return Ok(None);
+                }
+            }
+        }
+        Ok(Some(common))
+    }
+
     /// Recover a declaration's nominal kind without erasing its name.
     fn named_type(&self, name: &str) -> Result<SourceType> {
         Ok(match self.declaration(name)? {
@@ -143,8 +347,117 @@ impl<'a> Presentation<'a> {
         }
     }
 
+    /// Follow one array dimension per index, retaining any alias on the result.
+    fn indexed_type<'b>(&'b self, mut ty: &'b SourceType, rank: usize) -> Result<&'b SourceType> {
+        for _ in 0..rank {
+            let SourceType::Array { element, .. } = self.unalias(ty)? else {
+                anyhow::bail!("indexed source type is not an array: {ty:?}");
+            };
+            ty = element;
+        }
+        Ok(ty)
+    }
+
+    /// Rebuild an indexed operand's source type from its IR lengths and the
+    /// result's type.
+    fn array_type_for_index(shape: &Type, rank: usize, element: &SourceType) -> Result<SourceType> {
+        if rank == 0 {
+            Ok(element.clone())
+        } else if let Type::Array(array) = shape {
+            Ok(SourceType::Array {
+                element: Box::new(Self::array_type_for_index(
+                    &array.element_type,
+                    rank - 1,
+                    element,
+                )?),
+                size: array.element_count,
+            })
+        } else {
+            bail!("expected an array dimension in a verified array index")
+        }
+    }
+
+    /// Propagate each destination type through array operations, tuples, and
+    /// selections.
+    ///
+    /// A node retains its first inferred type, while each distinct context is
+    /// propagated through its operands. Uses with another type convert through
+    /// the physical representation instead of changing the shared binding.
+    fn annotate(&mut self, reference: NodeRef, ty: &SourceType) -> Result<()> {
+        if self.annotation_contexts[reference.index].contains(ty) {
+            Ok(())
+        } else {
+            self.annotation_contexts[reference.index].push(ty.clone());
+            if self.node_types[reference.index].is_none() {
+                self.node_types[reference.index] = Some(ty.clone());
+            }
+            let payload = self.graph.get_node(reference).payload.clone();
+            match payload {
+                NodePayload::Array(args) => {
+                    let element = self.indexed_type(ty, 1)?.clone();
+                    for arg in args {
+                        self.annotate(arg, &element)?;
+                    }
+                }
+                NodePayload::ArrayIndex { array, indices, .. }
+                    if self.node_types[array.index].is_none() =>
+                {
+                    let array_type = Self::array_type_for_index(
+                        &self.graph.get_node(array).ty,
+                        indices.len(),
+                        ty,
+                    )?;
+                    self.annotate(array, &array_type)?;
+                }
+                NodePayload::ArrayUpdate {
+                    array,
+                    value,
+                    indices,
+                    ..
+                } => {
+                    let element = self.indexed_type(ty, indices.len())?.clone();
+                    self.annotate(array, ty)?;
+                    self.annotate(value, &element)?;
+                }
+                NodePayload::Tuple(args) => {
+                    if let SourceType::Struct { name } = self.unalias(ty)? {
+                        let TypeDecl::Struct { fields, .. } = self.declaration(name)? else {
+                            unreachable!("validated struct reference")
+                        };
+                        let types: Vec<_> = fields.iter().map(|f| f.source_type.clone()).collect();
+                        for (arg, ty) in args.into_iter().zip(types) {
+                            self.annotate(arg, &ty)?;
+                        }
+                    } else if let SourceType::Tuple { members } = self.unalias(ty)? {
+                        for (arg, ty) in args.into_iter().zip(members.clone()) {
+                            self.annotate(arg, &ty)?;
+                        }
+                    }
+                }
+                NodePayload::Sel { cases, default, .. } => {
+                    for arg in cases.into_iter().chain(default) {
+                        self.annotate(arg, ty)?;
+                    }
+                }
+                NodePayload::PrioritySel { cases, default, .. } => {
+                    for arg in cases.into_iter().chain(default) {
+                        self.annotate(arg, ty)?;
+                    }
+                }
+                _ => {
+                    // Non-structural expressions keep their inferred type.
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// These annotations occur in a generated namespace, sometimes after an
+    /// evaluator local has bound a name that also names a source module.
     fn source_type(&self, ty: &SourceType) -> Result<String> {
-        source_type_in(self.bx_namespace, ty, None, &|_| false)
+        source_type_in(self.bx_namespace, ty, None, &|n| {
+            self.local_names.contains(n)
+        })
     }
 
     /// Encode toward physical values or decode toward the requested source

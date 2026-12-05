@@ -108,15 +108,21 @@ pub(super) struct StatefulInterface {
     pub(super) outputs: Vec<SourceType>,
 }
 
+/// Public source names are shared by linked copies of one specialization.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub(super) struct HelperName {
+    pub(super) module: String,
+    pub(super) local: String,
+    /// Alternative spelling with module-qualified enum type arguments.
+    pub(super) qualified_local: String,
+}
+
 /// Source names and types used to render a linked IR function in readable Lean.
 pub(super) struct HelperSignature {
-    /// Public declaring module and local name, including specialization
-    /// arguments. Linked copies of the same specialization share this name.
-    pub(super) source_name: (String, String),
+    /// A compiler-outlined loop keeps its own IR symbol.
+    pub(super) source_name: Option<HelperName>,
     pub(super) params: Vec<(String, SourceType)>,
     pub(super) result: SourceType,
-    /// Alternative local name with module-qualified enum type arguments.
-    pub(super) qualified_local: String,
 }
 
 /// Resolve a name within the collected leaf declarations, rejecting unknowns.

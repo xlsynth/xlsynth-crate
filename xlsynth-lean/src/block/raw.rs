@@ -94,8 +94,11 @@ pub fn write_to(
 /// Render source-declared functions using their checked types. A callee
 /// without a source declaration keeps its physical signature.
 pub(super) trait CheckedCalls {
-    /// Return the physical result of applying the source function to these
-    /// physical arguments, or `None` for a physical-only helper.
+    /// Project a named BX record field while keeping block wires physical.
+    fn block_projection(&self, tuple: NodeRef, index: usize, value: &str)
+    -> Result<Option<String>>;
+
+    /// Invoke a source-typed helper from a physical equation.
     fn call(&self, physical: &str, args: &[String]) -> Result<Option<String>>;
 
     /// Write the source function in place of its raw definition. Return
@@ -120,9 +123,9 @@ pub(super) fn emit_checked(
 /// source declarations directly. If `CheckedCalls::call` returns `None` for
 /// a physical-only helper, they call that helper in `namespace.Helpers`.
 #[derive(Clone, Copy)]
-struct CallTargets<'a> {
-    namespace: &'a str,
-    checked: Option<&'a dyn CheckedCalls>,
+pub(super) struct CallTargets<'a> {
+    pub(super) namespace: &'a str,
+    pub(super) checked: Option<&'a dyn CheckedCalls>,
 }
 
 fn emit_with_calls(
@@ -583,12 +586,11 @@ fn write_helper(source: &mut String, calls: CallTargets<'_>, function: &ir::Fn) 
         write!(source, "abbrev Bodies.{name}")?;
         write_call_binders(source, namespace, &callees)?;
     }
-    let params: Vec<_> = function
-        .params
-        .iter()
-        .map(|&param| node_name(function, param))
-        .collect();
-    for (param, param_name) in function.params.iter().zip(&params) {
+    let names = (0..function.nodes.len())
+        .map(|index| node_name(function, NodeRef { index }))
+        .collect::<Vec<_>>();
+    for param in &function.params {
+        let param_name = &names[param.index];
         write!(
             source,
             " ({param_name} : {})",
@@ -596,41 +598,6 @@ fn write_helper(source: &mut String, calls: CallTargets<'_>, function: &ir::Fn) 
         )?;
     }
     writeln!(source, " : {} :=", lean_type(&function.ret_ty)?)?;
-    let result = write_helper_equations(source, namespace, function, calls.checked, &params)?;
-    writeln!(source, "  {result}\n")?;
-    if !callees.is_empty() {
-        writeln!(
-            source,
-            "def Helpers.{name} := _root_.{namespace}.Bodies.{name}{}\n",
-            raw_call_arguments(namespace, &callees)?
-        )?;
-    }
-    Ok(())
-}
-
-/// Write a function's IR equations under a physical or source-typed
-/// signature. `physical_params` supplies an atomic Lean term for each
-/// parameter in signature order. Return the physical result's term so the
-/// enclosing definition can decode it when needed.
-pub(super) fn write_helper_equations(
-    source: &mut String,
-    namespace: &str,
-    function: &ir::Fn,
-    checked: Option<&dyn CheckedCalls>,
-    physical_params: &[String],
-) -> Result<String> {
-    let calls = CallTargets { namespace, checked };
-    let mut names = (0..function.nodes.len())
-        .map(|index| node_name(function, NodeRef { index }))
-        .collect::<Vec<_>>();
-    ensure!(
-        function.params.len() == physical_params.len(),
-        "wrong number of physical arguments for {}",
-        function.name
-    );
-    for (param, name) in function.params.iter().zip(physical_params) {
-        names[param.index].clone_from(name);
-    }
     for reference in ir_utils::get_topological_nodes(&function.nodes) {
         let node = function.get_node(reference);
         if !matches!(node.payload, NodePayload::Nil | NodePayload::Param) {
@@ -654,7 +621,15 @@ pub(super) fn write_helper_equations(
         }
     }
     let result = function.ret_node_ref.context("helper has no return node")?;
-    Ok(names.swap_remove(result.index))
+    writeln!(source, "  {}\n", names[result.index])?;
+    if !callees.is_empty() {
+        writeln!(
+            source,
+            "def Helpers.{name} := _root_.{namespace}.Bodies.{name}{}\n",
+            raw_call_arguments(namespace, &callees)?
+        )?;
+    }
+    Ok(())
 }
 
 /// Emit each computation once in a bounded leaf, passing live values directly
@@ -735,10 +710,21 @@ fn write_node_binding(
 ) -> Result<()> {
     let context = node_context(block, reference);
     let ty = lean_type(block.graph.get_node_ty(reference)).with_context(|| context.clone())?;
-    let expression = node_expression(calls, &block.graph, reference, |arg| {
-        Ok(LeanOperand::Atom(operand(arg)))
-    })
-    .with_context(|| context.clone())?;
+    // Direct field forwarding must reduce to the original physical projection
+    // on symbolic inputs. Inserting codecs here would require another proof
+    // of the round trip in the public clock wrapper.
+    let expression = if let Some(checked) = calls.checked
+        && let NodePayload::TupleIndex { tuple, index } = block.graph.get_node(reference).payload
+        && !is_interface_projection(&block.graph, tuple)
+        && let Some(field) = checked.block_projection(tuple, index, &operand(tuple))?
+    {
+        field
+    } else {
+        node_expression(calls, &block.graph, reference, |arg| {
+            Ok(LeanOperand::Atom(operand(arg)))
+        })
+        .with_context(|| context.clone())?
+    };
     writeln!(source, "  -- {}", comment(&context))?;
     writeln!(source, "  let {name} : {ty} := {expression}")?;
     Ok(())
@@ -948,7 +934,7 @@ fn predicate(value: &str) -> String {
 /// output ports return unit here; their effects are collected by `emit_block`.
 /// For a counted loop, bind the invariant operands in IR order, leaving the
 /// body's index and carry parameters for the fold to supply on each iteration.
-fn node_expression(
+pub(super) fn node_expression(
     calls: CallTargets<'_>,
     graph: &ir::NodeGraph,
     reference: NodeRef,

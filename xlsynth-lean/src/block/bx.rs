@@ -247,7 +247,8 @@ impl CompiledBx {
                 interface
                     .helpers
                     .values()
-                    .map(|helper| (helper.source_name.0.as_str(), helper.source_name.1.as_str())),
+                    .filter_map(|helper| helper.source_name.as_ref())
+                    .map(|name| (name.module.as_str(), name.local.as_str())),
             )
         {
             ensure!(
@@ -263,7 +264,8 @@ impl CompiledBx {
             interface
                 .helpers
                 .get(&function.name)
-                .is_none_or(|signature| definitions.insert(&signature.source_name))
+                .and_then(|sig| sig.source_name.as_ref())
+                .is_none_or(|name| definitions.insert(name))
         });
         readable::emit(&block, &declarations, &interface)
     }

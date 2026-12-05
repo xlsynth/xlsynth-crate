@@ -129,15 +129,18 @@ several outputs become a Lean product in port order. The register and port
 types come from checked declarations. The current state argument and the next
 state returned by `step` have the same named fields. A proof can read a
 register field on either state and pass the result of one step directly to
-the next. Inside each function, the generator represents ordinary XLS values
-as bitvectors, arrays and tuples.
+the next. Inside checked functions, local equations use the source names and
+types that can be recovered from the IR and checked declarations. For example,
+indexing an array of `Slot` records can yield a `Slot` and read `slot.write.data`.
+Values with only a physical shape use bitvectors, arrays and tuples.
 
 Public source declarations live under `XLS.<full logical module>`. For
 example, importing `left.bus` and `right.bus` gives the proof author distinct
 types `XLS.left.bus.Packet` and `XLS.right.bus.Packet`. Readable DSLX functions
 use the same rule, including concrete specializations such as
-`XLS.left.bus.«choose<5>»`. Compiler-generated loop bodies take physical XLS
-values. If a loop body calls a source-declared function, its Lean definition
+`XLS.left.bus.«choose<5>»`. Compiler-generated loop bodies keep the checked types of
+their accumulator and captures when the callers agree. Other parameters use
+their structural IR types. If a loop body calls a source-declared function, its Lean definition
 calls that function by name. The called function contains the IR operations
 that compute its result.
 
@@ -182,10 +185,8 @@ emitter spells those two parameter names `«xls argument _root_»` and
 At a checked call, the caller converts physical arguments to the callee's
 declared types and converts its result to the representation the caller uses.
 An argument already represented by the same bitvector type passes directly.
-Both clock interfaces call the same functions. A proof can read
-`packet.valid` from a helper's result even when the helper computed that
-bit by selecting a tuple position. Helpers whose source signature cannot be
-represented and loop callbacks created during compilation take physical arguments.
+Both clock interfaces call the same functions. Helpers whose source signature
+cannot be represented take physical arguments.
 
 For large blocks the generator puts up to 160 graph computations in each
 leaf function. Each leaf reads the wires it needs and returns the values
