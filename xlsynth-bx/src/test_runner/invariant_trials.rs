@@ -17,7 +17,8 @@ use super::InvariantProgram;
 use super::invariant::{BxInvariantProof, InvariantHarness};
 use super::proof::check_block_expansion;
 use super::quickcheck::{Concrete, PirCircuit};
-use super::simulation::{Observed, Simulation, flatten_for_trials};
+use super::simulation::{Observed, Simulation};
+use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
 };

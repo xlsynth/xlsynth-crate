@@ -16,7 +16,8 @@ use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
 use super::proof_bounds::executed_callee;
-use super::simulation::{Observed, Simulation, flatten_for_trials};
+use super::simulation::{Observed, Simulation};
+use super::trial_hierarchy::flatten_for_trials;
 use super::{
     AssertionTiming, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckOptions, QuickCheckReport, TestExpression, TestProgram,

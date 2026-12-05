@@ -7,7 +7,10 @@ use xlsynth_pir::block_eval::{
     BlockAssumptionFailure, BlockEvalError, BlockEvalSite, BlockEvaluator, RegisterInit,
     test_fixtures,
 };
-use xlsynth_pir::block_inline::{flatten_block_hierarchy, inline_all_blocks_in_package};
+use xlsynth_pir::block_inline::{
+    HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_hierarchy,
+    inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
+};
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::NodeRef;
 use xlsynth_pir::ir_eval::{AssumptionFailureKind, EvalObserver, SelectEvent, SelectKind};
@@ -290,7 +293,8 @@ top block connected(control: bits[2], result: bits[2]) {
         let source = template.replace("SELECT(", &format!("{select}, "));
         let package = Parser::new(&source).parse_and_verify_package().unwrap();
         let evaluator = BlockEvaluator::prepare(&package, "connected").unwrap();
-        let flat = flatten_block_hierarchy(&package, "connected").unwrap();
+        let mut flat = extract_modeled_block_hierarchy(&package, "connected").unwrap();
+        inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::TupleFields).unwrap();
         let flat_eval = BlockEvaluator::prepare(&flat, "connected").unwrap();
         let state = evaluator.initial_state(RegisterInit::AllZeros).unwrap();
         let flat_state = flat_eval.initial_state(RegisterInit::AllZeros).unwrap();

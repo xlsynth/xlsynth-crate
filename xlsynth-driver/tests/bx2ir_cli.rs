@@ -487,6 +487,98 @@ fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()>
     Ok(())
 }
 
+#[test]
+fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = concat!(
+        include_str!("bx2ir_flow_chain.bx"),
+        r#"
+extern block checked(clk, i: u8) -> bool;
+extern block discard(clk, actual: bool) -> bool;
+
+#[quickcheck] block standalone() -> bool { let value = checked(u8:2); value }
+#[quickcheck] block alongside_pipeline() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:2);
+    value && output.push_ready
+}
+#[quickcheck] block sibling_actual() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:2);
+    let ignored = discard(value);
+    ignored && output.push_ready
+}
+#[quickcheck] block valid_sibling_actual() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:1);
+    let ignored = discard(value);
+    ignored && output.push_ready
+}
+"#
+    );
+    fs::write(root.join("contracts.bx"), source)?;
+    fs::write(
+        root.join("linked.ir"),
+        r#"package linked
+fn lookup(i: bits[8] id=1) -> bits[1] {
+  xs: bits[8][2] = literal(value=[17, 29], id=2)
+  discarded: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
+  ret pass: bits[1] = literal(value=1, id=4)
+}
+fn nested(i: bits[8] id=5) -> bits[1] {
+  ret observed: bits[1] = invoke(i, to_apply=lookup, id=6)
+}
+fn ignore(actual: bits[1] id=7) -> bits[1] {
+  ret pass: bits[1] = literal(value=1, id=8)
+}
+block checked(clk: clock, i: bits[8], out: bits[1]) {
+  i: bits[8] = input_port(name=i, id=9)
+  value: bits[1] = invoke(i, to_apply=nested, id=10)
+  out: () = output_port(value, name=out, id=11)
+}
+block discard(clk: clock, actual: bits[1], out: bits[1]) {
+  actual: bits[1] = input_port(name=actual, id=12)
+  pass: bits[1] = invoke(actual, to_apply=ignore, id=13)
+  out: () = output_port(pass, name=out, id=14)
+}
+"#,
+    )?;
+    let output = driver(
+        root,
+        &[
+            "bx-test",
+            "contracts.bx",
+            "--link-ir=linked.ir",
+            "--quickcheck-trials=1",
+            "--invariant-cycles=2",
+            "--seed=38",
+            "--cross-check-vastly",
+        ],
+    )?;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr)?;
+    let failures: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.split_once(": test '")?.1.split_once("' at tick 0: "))
+        .collect();
+    let expected = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
+    assert_eq!(
+        failures,
+        [
+            ("standalone", expected),
+            ("alongside_pipeline", expected),
+            ("sibling_actual", expected)
+        ],
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.lines().last(),
+        Some("4 passed; 3 failed")
+    );
+    Ok(())
+}
+
 /// Exercises the emitted hierarchy across reset, a full stall and simultaneous
 /// push/pop.
 #[cfg(feature = "iverilog-tests")]
