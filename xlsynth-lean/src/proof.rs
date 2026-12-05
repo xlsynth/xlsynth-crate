@@ -10,7 +10,7 @@ use xlsynth_g8r::aig::GateFn;
 use crate::gate_fn::export_gate_fn_aag;
 use crate::ir_proof::FIXED_IR_PROOF_FILES;
 use crate::process::{resolve_lean_executable, run_lean_process};
-use crate::support::{AIG_PROOF_SUPPORT, IR_SUPPORT, write_file};
+use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, write_file};
 use crate::{InterfaceDirection, LeanError, LeanModuleName};
 
 const CHECK_SOURCE: &str = r#"-- SPDX-License-Identifier: Apache-2.0
@@ -23,16 +23,7 @@ example : Target.Equivalent := UserProof.equivalent
 
 const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", "Target.lean", "Check.lean"];
 
-const TACTIC_SOURCES: &[(&str, &str)] = &[
-    (
-        "XlsynthTactics.lean",
-        include_str!("../lean/XlsynthTactics.lean"),
-    ),
-    (
-        "XlsynthTactics/KernelRfl.lean",
-        crate::XLS_KERNEL_RFL_SOURCE,
-    ),
-];
+const TACTIC_SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tactics.rs"));
 
 /// Mechanically generated circuits and root proposition for an equivalence
 /// proof.
@@ -136,7 +127,7 @@ impl LeanTheoremName {
 
 /// A user module defining the selected IR theorem, and its available imports.
 /// The runner supplies imported `XlsynthTactics` modules automatically.
-/// Explicitly listed modules take precedence over the bundled versions.
+/// A supplied copy of a bundled module must have identical contents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanIrProofSources {
     pub root: PathBuf,
@@ -481,11 +472,9 @@ fn verify_compiled_proof(
     }
     for module in proof_modules {
         if module != Path::new("UserProof.lean") {
-            args.push(
-                proof_module_name(module, ir_audit.is_none())?
-                    .as_str()
-                    .into(),
-            );
+            // Project names were validated at staging. The library can also
+            // supply modules under XlsynthLean, a reserved project name.
+            args.push(module_components(module)?.join(".").into());
         }
     }
     let output = run_lean_process(lean, root, &[], "equivalence check", &args)?;
@@ -706,8 +695,7 @@ fn user_proof_source(body: &str, imports: &[LeanModuleName]) -> String {
     source
 }
 
-/// Returns the validated module name implied by a helper's relative path.
-fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModuleName, LeanError> {
+fn module_components(path: &Path) -> Result<Vec<String>, LeanError> {
     if path.extension().and_then(|value| value.to_str()) != Some("lean") {
         return Err(LeanError::InvalidProofSources(format!(
             "proof module {} must have a .lean extension",
@@ -715,7 +703,7 @@ fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModu
         )));
     }
     let without_extension = path.with_extension("");
-    let parts = without_extension
+    without_extension
         .components()
         .map(|component| {
             component
@@ -729,7 +717,12 @@ fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModu
                     ))
                 })
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect()
+}
+
+/// Returns the validated module name implied by a helper's relative path.
+fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModuleName, LeanError> {
+    let parts = module_components(path)?;
     if parts.first().is_some_and(|part| {
         (reserve_gate_checker && part.eq_ignore_ascii_case("Check"))
             || ["Generated", "Target", "UserProof"]
@@ -751,18 +744,39 @@ fn proof_module_name(path: &Path, reserve_gate_checker: bool) -> Result<LeanModu
     Ok(name)
 }
 
-/// Let Lean resolve imports against the same sources as the Lake package.
-/// An explicitly supplied module remains an ordinary user proof input.
-fn stage_tactics(root: &Path) -> Result<BTreeSet<PathBuf>, LeanError> {
+/// IR proofs already have fixed copies of the IR modules. Gate proofs can
+/// import the same modules as ordinary dependencies subject to replay.
+fn stage_tactics(
+    root: &Path,
+    generated: &BTreeSet<PathBuf>,
+) -> Result<BTreeSet<PathBuf>, LeanError> {
     let mut available = BTreeSet::new();
-    for &(name, source) in TACTIC_SOURCES {
+    for &(name, source) in TACTIC_SOURCES
+        .iter()
+        .chain(FIXED_IR_PROOF_FILES)
+        .chain([&IR])
+    {
         let path = Path::new(name);
-        // Project files are already staged. Ask the filesystem so a different
-        // spelling on a case-insensitive volume also preserves the user's file.
-        if root.join(path).exists() {
+        if generated.contains(path) {
             continue;
         }
-        write_file(root, path, source.as_bytes())?;
+        let staged = root.join(path);
+        if staged.exists() {
+            // Older callers can still supply an identical copy. Never mix
+            // a different implementation into the library behind an import.
+            let existing = fs::read(&staged).map_err(|source| LeanError::Io {
+                operation: "reading staged Lean module",
+                path: staged,
+                source,
+            })?;
+            if existing != source {
+                return Err(LeanError::InvalidProofSources(format!(
+                    "{name} conflicts with the bundled Lean library. Remove the copy or rename the project module"
+                )));
+            }
+            continue;
+        }
+        write_file(root, path, source)?;
         available.insert(path.to_path_buf());
     }
     Ok(available)
@@ -782,8 +796,8 @@ fn order_proof_modules(
         source,
     })?;
     let mut proof_set = proof_modules.iter().cloned().collect::<BTreeSet<_>>();
-    let mut available = stage_tactics(work_root)?;
     let generated_set = generated_modules.iter().cloned().collect::<BTreeSet<_>>();
+    let mut available = stage_tactics(work_root, &generated_set)?;
     let mut pending = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
     let mut next = 0;
     while let Some(relative) = proof_modules.get(next).cloned() {
@@ -976,18 +990,30 @@ mod tests {
 
         // A module omitted from replay would be treated as a trusted import.
         assert_eq!(replay[0], Path::new("Entry.lean"));
-        assert!(replay.contains(&PathBuf::from("XlsynthTactics.lean")));
-        assert!(replay.contains(&PathBuf::from("XlsynthTactics/KernelRfl.lean")));
+        for &(module, _) in super::TACTIC_SOURCES {
+            assert!(replay.contains(&PathBuf::from(module)), "missing {module}");
+        }
+        for module in ["IR", "IRProof", "IRDecompose"] {
+            assert!(replay.contains(&PathBuf::from(format!("XlsynthLean/{module}.lean"))));
+        }
     }
 
     #[test]
-    fn explicitly_supplied_tactic_source_takes_precedence() {
+    fn accepts_matching_library_copies_and_rejects_conflicting_ones() {
         let dir = tempfile::tempdir().unwrap();
         let module = std::path::Path::new("XlsynthTactics/KernelRfl.lean");
+        let generated = Default::default();
+        super::stage_tactics(dir.path(), &generated).unwrap();
+        let available = super::stage_tactics(dir.path(), &generated).unwrap();
+        assert!(!available.contains(module));
         let source = b"-- Project-specific version\n";
         super::write_file(dir.path(), module, source).unwrap();
-        let available = super::stage_tactics(dir.path()).unwrap();
-        assert!(!available.contains(module));
+        let error = super::stage_tactics(dir.path(), &generated).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("conflicts with the bundled Lean library")
+        );
         assert_eq!(std::fs::read(dir.path().join(module)).unwrap(), source);
     }
 

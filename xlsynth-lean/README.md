@@ -492,10 +492,14 @@ theorem passthrough_eq : Target.Equivalent := by
   xls_kernel_rfl
 ```
 
-The checker supplies the library offline. It compiles the library modules
-imported by your proof or any supplied helper, including indirect imports.
-The verifier replays the modules the proof actually imports, directly or
-indirectly. If you supply a module explicitly, your copy takes precedence.
+One import gives you `xls_kernel_rfl` and the existing IR tactics
+`xls_unfold`, `ir_bv_normalize` and `xls_cut`. In a standalone Lean project,
+import `XlsynthTactics.KernelRfl` for equality alone to skip the IR library.
+
+The installed checker supplies the library offline. List only your own
+helpers as proof sources. The checker follows imports and replays the
+proof modules against the fixed target. If you previously copied a tactic
+into your project, remove the copy. A conflicting copy is an error.
 
 For `g8r-lean-check`, the proof body is a term. Put the import in a helper
 listed with `--proof-source`. The generated wrapper imports that helper.
@@ -511,8 +515,15 @@ git = { url = "https://github.com/xlsynth/xlsynth-crate.git", subDir = "xlsynth-
 rev = "<commit>"
 ```
 
+For a local checkout, replace `git` and `rev` with
+`path = "../xlsynth-crate/xlsynth-lean/lean"`.
 Run `lake update` and `lake build`. The package supplies the tactics.
 The `Target` module in the example comes from the exported proof target.
+
+To publish another tactic, add its Lean module under
+[`XlsynthTactics/`](lean/XlsynthTactics) and import it from
+[`XlsynthTactics.lean`](lean/XlsynthTactics.lean). Cargo packages the
+directory automatically.
 
 ### Checking a large equality by reduction
 
