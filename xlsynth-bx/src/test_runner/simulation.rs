@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog_with_register_names};
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_inline::{extract_modeled_block_hierarchy, inline_all_blocks_in_package};
+use xlsynth_pir::block_inline::{
+    extract_modeled_block_hierarchy, flatten_block_hierarchy, inline_all_blocks_in_package,
+};
 use xlsynth_pir::block_invoke_inline::{BlockInvokeInliner, inline_block_invokes_in_package};
 use xlsynth_pir::ir::{Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
@@ -60,13 +62,29 @@ pub(super) struct Simulation {
     settled: Option<BTreeMap<String, Value4>>,
 }
 
+/// Resolves helper return fields before connecting ports between instances.
+fn flatten_with_inlined_invokes(package: &Package, top: &str) -> Result<Package, String> {
+    let hierarchy = extract_modeled_block_hierarchy(package, top)?;
+    let mut package = inline_block_invokes_in_package(hierarchy)?;
+    inline_all_blocks_in_package(&mut package)?;
+    Ok(package)
+}
+
+/// Keeps ordinary invokes for PIR trials whenever the wired graph schedules.
+/// A whole invoke can introduce a false dependency through an unselected
+/// return field. In that case expose the helper body and retry the schedule.
+pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
+    match flatten_block_hierarchy(package, top) {
+        Err(error) if error.starts_with("block_inline: compaction failed: cycle detected:") => {
+            flatten_with_inlined_invokes(package, top)
+        }
+        result => result,
+    }
+}
+
 impl Simulation {
     pub(super) fn new(package: &Package, top: &str) -> Result<Self, String> {
-        // Resolve selected helper fields before connecting child ports.
-        // Otherwise flattening can introduce a cycle through an unused field.
-        let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-        let mut package = inline_block_invokes_in_package(hierarchy)?;
-        inline_all_blocks_in_package(&mut package)?;
+        let package = flatten_with_inlined_invokes(package, top)?;
         Self::compile_rtl(Cow::Owned(package), top, None)
     }
 

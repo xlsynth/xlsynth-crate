@@ -63,3 +63,26 @@ block stalled_pipeline() {
     tick!();
     assert!(!output.pop_valid);
 }
+
+#[quickcheck]
+block delivers_pair(a: u8, b: u8) -> bool {
+    reg data: u8 = u8:0;
+    reg ready: bool = false;
+    let output = pipeline(true, data, ready);
+    tick!(rst: true);
+    data := a;
+    tick!();
+    data := b;
+    tick!();
+    assert!(output.pop_valid);
+    assert_eq(output.pop_data, a);
+    ready := true;
+    tick!();
+    output.pop_valid && output.pop_data == b
+}
+
+#[invariant]
+block ready_when_draining(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
+    let output = pipeline(valid, data, ready);
+    !ready || output.push_ready
+}

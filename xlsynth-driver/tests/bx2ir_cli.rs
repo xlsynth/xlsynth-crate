@@ -459,8 +459,30 @@ fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()>
     let root = directory.path();
     fs::write(root.join("chain.bx"), include_str!("bx2ir_flow_chain.bx"))?;
     assert_eq!(
-        stdout(root, &["bx-test", "chain.bx"])?,
-        "test stalled_pipeline ... ok\n1 passed; 0 failed\n"
+        stdout(
+            root,
+            &[
+                "bx-test",
+                "chain.bx",
+                "--quickcheck-trials",
+                "3",
+                "--invariant-cycles",
+                "5",
+                "--seed",
+                "38",
+                "--cross-check-vastly",
+            ]
+        )?,
+        concat!(
+            "test stalled_pipeline ... ok\n",
+            "quickcheck delivers_pair: 3 concrete trials (seed 38)\n",
+            "  Vastly from X: 3 true, 0 false, 0 indeterminate\n",
+            "test delivers_pair ... ok\n",
+            "invariant ready_when_draining: 3 concrete trials of 5 cycles (seed 38)\n",
+            "  Vastly from X: 3 true, 0 false, 0 indeterminate\n",
+            "test ready_when_draining ... ok\n",
+            "3 passed; 0 failed\n",
+        )
     );
     Ok(())
 }
