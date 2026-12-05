@@ -661,6 +661,31 @@ xlsynth-driver bx-to-lean counter.bx --output-dir lean
 - Reset defaults to synchronous and active-high. Use `--reset-active-low` to
   change polarity. The clock-step model rejects asynchronous register resets.
 
+### `bx-extern-to-lean` generates public Lean types from BX
+
+Write `Interface.Input` and `Interface.Output` to stdout. The BX file can
+contain just the extern declaration. You can write the specification before
+choosing an implementation or its registers.
+
+```shell
+xlsynth-driver bx-extern-to-lean caller.bx --extern delay > Interface.lean
+```
+
+- `--extern <BLOCK>` selects the required clocked extern declaration.
+- `--clock-reset sync_high_v1` is the only supported convention and the
+  default. Assert synchronous active-high reset for one edge, ignore that
+  cycle's outputs, then hold reset low. The next cycle is time zero.
+  Generating the interface does not check an implementation's reset.
+- Use `--dslx-path` and `--dslx-stdlib-path` as in
+  [`bx2ir`](#bx2ir-bx-to-block-ir). Warnings stop the build by default.
+  Use `--warnings-as-errors=false` to continue after a warning.
+
+For example, `extern block delay(clk, rst, x: u8, y: u8) -> u8;`
+gives the input fields `x` and `y` and output field `out`, all of type
+`BitVec 8`. A struct result exposes the fields in declaration order.
+BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
+`x`. See the [offline interface check](../scripts/bx_contract).
+
 ### `ir-block-to-lean`: Block IR to Lean
 
 Generate a raw Lean clock-step model for a block in a saved XLS IR package. The model imports the project module `XlsynthLean.IR`.

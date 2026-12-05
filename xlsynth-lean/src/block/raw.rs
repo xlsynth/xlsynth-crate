@@ -908,7 +908,7 @@ impl RecordFields {
 
 /// Emit a physical record in the block namespace, preserving IR field names and
 /// order.
-fn record_type<'a>(
+pub(super) fn record_type<'a>(
     namespace: &str,
     name: &str,
     fields: impl Iterator<Item = (&'a str, &'a Type)>,
