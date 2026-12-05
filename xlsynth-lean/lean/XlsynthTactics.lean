@@ -2,3 +2,4 @@
 
 import XlsynthLean.IRDecompose
 import XlsynthTactics.KernelRfl
+import XlsynthTactics.ProjectBit
