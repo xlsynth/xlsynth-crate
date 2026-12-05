@@ -7,7 +7,6 @@ use std::path::Path;
 
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
-use xlsynth_pir::block_inline::flatten_block_hierarchy;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
 use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, Type as IrType};
 use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
@@ -18,6 +17,7 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use super::proof_bounds::executed_callee;
 use super::simulation::{Observed, Simulation};
+use super::trial_hierarchy::flatten_for_trials;
 use super::{
     AssertionTiming, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
     FourValuedReport, Harness, QuickCheckOptions, QuickCheckReport, TestExpression, TestProgram,
@@ -671,7 +671,7 @@ pub(super) fn run(
         four_valued: options.cross_check_vastly.then(FourValuedReport::default),
     };
     let result = (|| -> Result<Option<String>, String> {
-        let package = flatten_block_hierarchy(package, &program.harness)?;
+        let package = flatten_for_trials(package, &program.harness)?;
         let mut pir = PirCircuit::new(&package, &program.harness)?;
         let mut rtl = options
             .cross_check_vastly
@@ -739,6 +739,7 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::{ImportOptions, ResetBehavior, compile, empty_package, run_tests_with_quickcheck};
+    use xlsynth_pir::block_inline::flatten_block_hierarchy;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
     #[test]

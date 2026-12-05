@@ -9,14 +9,16 @@ use std::path::Path;
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_inline::flatten_block_hierarchy;
+use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
 use super::invariant::{BxInvariantProof, InvariantHarness};
+use super::proof::check_block_expansion;
 use super::quickcheck::{Concrete, PirCircuit};
 use super::simulation::{Observed, Simulation};
+use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
 };
@@ -330,10 +332,12 @@ pub(super) fn run(
         four_valued: qc.cross_check_vastly.then(FourValuedReport::default),
     };
     let result = (|| -> Result<(), String> {
-        let harness = InvariantHarness::prepare(program, checked, hardware, path)?;
-        let mut pir = PirCircuit::from_transition(hardware, harness.transition.clone())?;
+        check_block_expansion(hardware, &program.harness)?;
+        let flat = flatten_for_trials(hardware, &program.harness)?;
+        let transition = lower_block_transition(&flat, &program.harness)?;
+        let harness = InvariantHarness::from_transition(program, checked, transition, path)?;
+        let mut pir = PirCircuit::from_transition(&flat, harness.transition.clone())?;
         let mut rtl = if qc.cross_check_vastly {
-            let flat = flatten_block_hierarchy(hardware, &program.harness)?;
             Some(Simulation::from_flattened(&flat, &program.harness)?)
         } else {
             None

@@ -7,7 +7,10 @@ use xlsynth_pir::block_eval::{
     BlockAssumptionFailure, BlockEvalError, BlockEvalSite, BlockEvaluator, RegisterInit,
     test_fixtures,
 };
-use xlsynth_pir::block_inline::{flatten_block_hierarchy, inline_all_blocks_in_package};
+use xlsynth_pir::block_inline::{
+    HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_hierarchy,
+    inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
+};
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::NodeRef;
 use xlsynth_pir::ir_eval::{AssumptionFailureKind, EvalObserver, SelectEvent, SelectKind};
@@ -246,6 +249,101 @@ impl EvalObserver for Observed {
     }
     fn on_select(&mut self, event: SelectEvent) {
         self.selections.push(event);
+    }
+}
+
+#[test]
+fn schedules_nested_selected_fields_while_observing_original_nodes() {
+    let template = r#"package feedback
+block leaf(control: bits[2], feedback: bits[2], result: bits[2]) {
+  control: bits[2] = input_port(name=control, id=1)
+  feedback: bits[2] = input_port(name=feedback, id=2)
+  one: bits[2] = literal(value=1, id=3)
+  two: bits[2] = literal(value=2, id=4)
+  three: bits[2] = literal(value=3, id=5)
+  a: (bits[2], bits[2]) = tuple(one, feedback, id=6)
+  b: (bits[2], bits[2]) = tuple(two, feedback, id=7)
+  d: (bits[2], bits[2]) = tuple(three, feedback, id=8)
+  aa: ((bits[2], bits[2])) = tuple(a, id=9)
+  bb: ((bits[2], bits[2])) = tuple(b, id=10)
+  dd: ((bits[2], bits[2])) = tuple(d, id=11)
+  choice: ((bits[2], bits[2])) = SELECT(id=12)
+  alias: ((bits[2], bits[2])) = identity(choice, id=13)
+  pair: (bits[2], bits[2]) = tuple_index(alias, index=0, id=14)
+  value: bits[2] = tuple_index(pair, index=0, id=15)
+  result: () = output_port(value, name=result, id=16)
+}
+top block connected(control: bits[2], result: bits[2]) {
+  instantiation leaf(block=leaf, kind=block)
+  control: bits[2] = input_port(name=control, id=17)
+  value: bits[2] = instantiation_output(instantiation=leaf, port_name=result, id=18)
+  selector: () = instantiation_input(control, instantiation=leaf, port_name=control, id=19)
+  loopback: () = instantiation_input(value, instantiation=leaf, port_name=feedback, id=20)
+  result: () = output_port(value, name=result, id=21)
+}
+"#;
+    for (select, expected) in [
+        ("sel(control, cases=[aa, bb], default=dd", [1, 2, 3, 3]),
+        (
+            "priority_sel(control, cases=[aa, bb], default=dd",
+            [3, 1, 2, 1],
+        ),
+        ("one_hot_sel(control, cases=[aa, bb]", [0, 1, 2, 3]),
+    ] {
+        let source = template.replace("SELECT(", &format!("{select}, "));
+        let package = Parser::new(&source).parse_and_verify_package().unwrap();
+        let evaluator = BlockEvaluator::prepare(&package, "connected").unwrap();
+        let mut flat = extract_modeled_block_hierarchy(&package, "connected").unwrap();
+        inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::TupleFields).unwrap();
+        let flat_eval = BlockEvaluator::prepare(&flat, "connected").unwrap();
+        let state = evaluator.initial_state(RegisterInit::AllZeros).unwrap();
+        let flat_state = flat_eval.initial_state(RegisterInit::AllZeros).unwrap();
+        for (control, data) in expected.into_iter().enumerate() {
+            let input = [IrValue::make_ubits(2, control as u64).unwrap()];
+            let mut seen = Observed::default();
+            let cycle = evaluator
+                .step_with_instance_observer(&state, &input, "leaf", &mut seen)
+                .unwrap();
+            let data = IrValue::make_ubits(2, data).unwrap();
+            assert_eq!(cycle.outputs, [data.clone()]);
+            assert_eq!(
+                flat_eval.step(&flat_state, &input).unwrap().outputs,
+                cycle.outputs
+            );
+            // Both members equal data since the second member sees loopback.
+            let pair = IrValue::make_tuple(&[data.clone(), data.clone()]);
+            assert_eq!(
+                seen.values[&12].1,
+                IrValue::make_tuple(std::slice::from_ref(&pair))
+            );
+            assert_eq!(seen.values[&14].1, pair);
+            assert_eq!(seen.values[&15].1, data);
+            assert!(!seen.selections.is_empty());
+            assert!(seen.selections.iter().all(|event| event.node_text_id == 12));
+        }
+
+        // Both an independently selected branch and the selector itself can
+        // carry real feedback. A default participates just like a named case.
+        let cyclic_sources = [
+            source.replace("tuple(one, feedback", "tuple(feedback, one"),
+            source.replace("instantiation_input(control,", "instantiation_input(value,"),
+        ];
+        for cyclic in cyclic_sources.into_iter().chain(
+            select
+                .contains("default")
+                .then(|| source.replace("tuple(three, feedback", "tuple(feedback, three")),
+        ) {
+            let package = Parser::new(&cyclic).parse_and_verify_package().unwrap();
+            assert!(matches!(
+                BlockEvaluator::prepare(&package, "connected"),
+                Err(BlockEvalError::Preparation(error)) if error.contains("cycle detected")
+            ));
+            assert!(
+                flatten_block_hierarchy(&package, "connected")
+                    .unwrap_err()
+                    .contains("cycle detected")
+            );
+        }
     }
 }
 

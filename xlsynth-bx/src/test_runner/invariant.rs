@@ -190,6 +190,17 @@ impl InvariantHarness {
     ) -> Result<Self, String> {
         check_block_expansion(hardware, &program.harness)?;
         let transition = lower_block_transition(hardware, &program.harness)?;
+        Self::from_transition(program, checked, transition, path)
+    }
+
+    /// Binds stimulus domains and observations to an already lowered
+    /// transition.
+    pub(super) fn from_transition(
+        program: &InvariantProgram,
+        checked: &CheckedModule,
+        transition: BlockTransition,
+        path: &Path,
+    ) -> Result<Self, String> {
         let ports: HashMap<_, _> = transition
             .inputs
             .iter()

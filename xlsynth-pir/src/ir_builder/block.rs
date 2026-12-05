@@ -1001,13 +1001,13 @@ impl Builder<BlockState> {
         let mut block = self.into_block();
         if has_wires {
             // Preserve a cycle witness before reordering explicit operands.
-            hierarchy.check(&block, get_block)?;
+            hierarchy.check(&block, get_block, get_fn)?;
             block.compact_and_toposort().map_err(invalid)?;
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
-            hierarchy.check(&block, get_block)?;
+            hierarchy.check(&block, get_block, get_fn)?;
         }
         Ok(block)
     }
@@ -1100,11 +1100,6 @@ impl Builder<BlockState> {
         // Package members are immutable for this finalization. Each instance
         // still compares its own snapshot with its destination's signature.
         let mut signatures = BTreeMap::new();
-        let parent_has_clock = self
-            .state
-            .ports
-            .iter()
-            .any(|p| matches!(p, BlockPort::Clock(_)));
         for instance in &self.state.instances {
             let target = instance.definition.block.as_str();
             let matches = match &instance.signature {
@@ -1117,11 +1112,6 @@ impl Builder<BlockState> {
                                     "instance target block '{target}' is missing from package"
                                 ))
                             })?;
-                            if !parent_has_clock && block.clock_port_name().is_some() {
-                                return Err(invalid(format!(
-                                    "clocked instance target '{target}' requires a clock on the parent block"
-                                )));
-                            }
                             entry.insert(block_signature(block)?)
                         }
                     };

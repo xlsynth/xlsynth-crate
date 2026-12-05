@@ -12,6 +12,7 @@ mod proof_domain;
 mod prove;
 mod quickcheck;
 mod simulation;
+mod trial_hierarchy;
 
 pub use prove::{BxProofCase, BxProofSuite, BxQuickCheckProof, prepare_quickcheck_proofs};
 

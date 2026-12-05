@@ -1,218 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Exact combinational-dependency analysis across block instantiations.
-
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-
-use xlsynth_pir::ir::{Block, NodePayload};
-use xlsynth_pir::ir_utils::operands;
+use xlsynth_pir::ir::{Block, Package};
+use xlsynth_pir::ir_builder::{BuilderError, verify_block_combinational_cycles};
 
 use crate::BlockCodegenError;
 
-type OutputDependencies = BTreeMap<String, BTreeSet<String>>;
-
-/// Rejects combinational cycles without treating registered child paths as
-/// feedback.
-pub(crate) fn verify_hierarchy(ordered_blocks: &[&Block]) -> Result<(), BlockCodegenError> {
-    let mut dependencies = BTreeMap::<&str, OutputDependencies>::new();
-
-    for &block in ordered_blocks {
-        let mut successors = vec![BTreeSet::new(); block.nodes.len()];
-        let mut incoming_counts = vec![0usize; block.nodes.len()];
-        let mut instance_inputs = BTreeMap::<(&str, &str), usize>::new();
-        let mut instance_outputs = Vec::<(&str, &str, usize)>::new();
-
-        for (index, node) in block.nodes.iter().enumerate() {
-            for operand in operands(&node.payload) {
-                add_edge(&mut successors, &mut incoming_counts, operand.index, index);
-            }
-
-            match &node.payload {
-                NodePayload::InstantiationInput {
-                    instantiation,
-                    port_name,
-                    ..
-                } => {
-                    instance_inputs.insert((instantiation.as_str(), port_name.as_str()), index);
-                }
-                NodePayload::InstantiationOutput {
-                    instantiation,
-                    port_name,
-                } => {
-                    instance_outputs.push((instantiation.as_str(), port_name.as_str(), index));
-                }
-                _ => {
-                    // Explicit operands completely describe ordinary node
-                    // dependencies.
-                }
-            }
-        }
-
-        for (instance_name, output_name, output_node) in instance_outputs {
-            let instance = block
-                .instantiations
-                .iter()
-                .find(|instance| instance.name == instance_name)
-                .ok_or_else(|| {
-                    BlockCodegenError::InvalidBlock(format!(
-                        "block `{}` references undeclared instance `{instance_name}`",
-                        block.name
-                    ))
-                })?;
-            let Some(child_name) = instance.referenced_block() else {
-                // Opaque external modules and foreign functions provide no
-                // internal connectivity for this cycle check.
-                continue;
-            };
-
-            let child_dependencies = dependencies.get(child_name).ok_or_else(|| {
-                BlockCodegenError::InvalidBlock(format!(
-                    "block `{}` instantiates child `{}` before its dependencies are available",
-                    block.name, instance.block
-                ))
-            })?;
-            let output_dependencies = child_dependencies.get(output_name).ok_or_else(|| {
-                BlockCodegenError::InvalidBlock(format!(
-                    "instance `{instance_name}` of block `{}` has no output `{output_name}`",
-                    instance.block
-                ))
-            })?;
-
-            for input_name in output_dependencies {
-                let input_node = instance_inputs
-                    .get(&(instance_name, input_name.as_str()))
-                    .copied()
-                    .ok_or_else(|| {
-                        BlockCodegenError::InvalidBlock(format!(
-                            "instance `{instance_name}` of block `{}` has no connected input \
-                             `{input_name}`",
-                            instance.block
-                        ))
-                    })?;
-                add_edge(
-                    &mut successors,
-                    &mut incoming_counts,
-                    input_node,
-                    output_node,
-                );
-            }
-        }
-
-        let input_names = block
-            .input_ports()
-            .map(|node| (node.index, block.port_name(node)))
-            .collect::<BTreeMap<_, _>>();
-        let mut node_dependencies = vec![BTreeSet::<usize>::new(); block.nodes.len()];
-        let mut ready = incoming_counts
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &count)| (count == 0).then_some(index))
-            .collect::<VecDeque<_>>();
-        let mut visited = 0usize;
-
-        while let Some(index) = ready.pop_front() {
-            visited += 1;
-            if input_names.contains_key(&index) {
-                node_dependencies[index].insert(index);
-            }
-
-            let inherited = std::mem::take(&mut node_dependencies[index]);
-            for &successor in &successors[index] {
-                node_dependencies[successor].extend(inherited.iter().copied());
-                incoming_counts[successor] -= 1;
-                if incoming_counts[successor] == 0 {
-                    ready.push_back(successor);
-                }
-            }
-            node_dependencies[index] = inherited;
-        }
-
-        if visited != block.nodes.len() {
-            let index = incoming_counts
-                .iter()
-                .enumerate()
-                .find(|&(index, &count)| {
-                    count != 0
-                        && matches!(
-                            block.nodes[index].payload,
-                            NodePayload::InstantiationInput { .. }
-                                | NodePayload::InstantiationOutput { .. }
-                        )
+/// Checks the selected hierarchy and reports cycles using codegen's node names.
+pub(crate) fn verify_hierarchy(package: &Package, top: &Block) -> Result<(), BlockCodegenError> {
+    verify_block_combinational_cycles(top, package).map_err(|error| {
+        if let BuilderError::CombinationalCycle { block, steps } = &error {
+            let witness = steps.iter().find(|step| step.connection.is_some()).or(steps.first());
+            if let Some(step) = witness
+                && let Some(node) = package.get_block(block).and_then(|block| {
+                    block.nodes.iter().find(|node| node.text_id == step.node_id)
                 })
-                .or_else(|| {
-                    incoming_counts
-                        .iter()
-                        .enumerate()
-                        .find(|&(_, &count)| count != 0)
-                })
-                .map(|(index, _)| index)
-                .expect("an unvisited node has a nonzero incoming count");
-            let node = &block.nodes[index];
-            let node_name = node
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}.{}", node.payload.get_operator(), node.text_id));
-            return Err(BlockCodegenError::InvalidBlock(format!(
-                "block `{}` contains a combinational cycle through its block hierarchy \
-                 at node `{node_name}`",
-                block.name
-            )));
+            {
+                let name = node.name.clone().unwrap_or_else(|| {
+                    format!("{}.{}", node.payload.get_operator(), node.text_id)
+                });
+                return BlockCodegenError::InvalidBlock(format!(
+                    "block `{block}` contains a combinational cycle through its block hierarchy at node `{name}`"
+                ));
+            }
         }
-
-        let mut outputs = OutputDependencies::new();
-        for port in block.output_ports() {
-            let node = block.output_value(port);
-            outputs.insert(
-                block.port_name(port).to_string(),
-                node_dependencies[node.index]
-                    .iter()
-                    .map(|&index| input_names[&index].to_string())
-                    .collect(),
-            );
-        }
-        dependencies.insert(block.name.as_str(), outputs);
-    }
-
-    Ok(())
-}
-
-/// Adds one unique zero-delay edge and updates its destination's indegree.
-fn add_edge(
-    successors: &mut [BTreeSet<usize>],
-    incoming_counts: &mut [usize],
-    source: usize,
-    destination: usize,
-) {
-    if successors[source].insert(destination) {
-        incoming_counts[destination] += 1;
-    }
+        BlockCodegenError::InvalidBlock(error.to_string())
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use xlsynth_pir::ir::{Block, Package, PackageMember};
+    use xlsynth_pir::ir::Package;
     use xlsynth_pir::ir_parser::Parser;
 
     use super::verify_hierarchy;
-    use crate::BlockCodegenError;
+    use crate::{BlockCodegenError, BlockCodegenOptions, emit_system_verilog};
 
     /// Parses public synthetic IR and preserves dependency-before-parent order.
     fn parse_blocks(source: &str) -> Package {
         Parser::new(source)
             .parse_and_verify_package()
             .unwrap_or_else(|error| panic!("invalid public test package:\n{source}\n{error}"))
-    }
-
-    /// Collects package blocks in their already-verified declaration order.
-    fn ordered_blocks(package: &Package) -> Vec<&Block> {
-        package
-            .members
-            .iter()
-            .filter_map(|member| match member {
-                PackageMember::Block(block) => Some(block),
-                PackageMember::Function(_) => None,
-            })
-            .collect()
     }
 
     #[test]
@@ -238,7 +65,7 @@ top block feedback(result: bits[8]) {
         for source in [source, external.as_str()] {
             let package = parse_blocks(source);
             assert!(matches!(
-                verify_hierarchy(&ordered_blocks(&package)),
+                verify_hierarchy(&package, package.get_top_block().unwrap()),
                 Err(BlockCodegenError::InvalidBlock(message))
                     if message.contains("block `feedback` contains a combinational cycle")
             ));
@@ -273,7 +100,7 @@ top block feedback(result: bits[8]) {
         );
 
         assert!(matches!(
-            verify_hierarchy(&ordered_blocks(&package)),
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
             Err(BlockCodegenError::InvalidBlock(message))
                 if message.contains("block `feedback` contains a combinational cycle")
         ));
@@ -301,19 +128,24 @@ top block feedback(clk: clock, result: bits[8]) {
 "#,
         );
 
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+        assert_eq!(
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
+            Ok(())
+        );
     }
 
     #[test]
     fn unrelated_child_input_and_output_do_not_create_false_feedback() {
-        let package = parse_blocks(
-            r#"package public_independent_ports
+        let source = r#"package public_independent_ports
 
 block independent(left: bits[8], right: bits[8], first: bits[8], second: bits[8]) {
   left: bits[8] = input_port(name=left, id=1)
   right: bits[8] = input_port(name=right, id=2)
-  first: () = output_port(left, name=first, id=3)
-  second: () = output_port(right, name=second, id=4)
+  pair: (bits[8], bits[8]) = tuple(left, right, id=11)
+  first_field: bits[8] = tuple_index(pair, index=0, id=12)
+  second_field: bits[8] = tuple_index(pair, index=1, id=13)
+  first: () = output_port(first_field, name=first, id=3)
+  second: () = output_port(second_field, name=second, id=4)
 }
 
 top block connected(value: bits[8], result: bits[8]) {
@@ -325,10 +157,17 @@ top block connected(value: bits[8], result: bits[8]) {
   connected_right: () = instantiation_input(value, instantiation=component, port_name=right, id=9)
   result: () = output_port(first_value, name=result, id=10)
 }
-"#,
-        );
-
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+"#;
+        let package = parse_blocks(source);
+        let options = BlockCodegenOptions::default();
+        emit_system_verilog(&package, &options).unwrap();
+        let cyclic =
+            parse_blocks(&source.replace("tuple_index(pair, index=1", "tuple_index(pair, index=0"));
+        assert!(matches!(
+            emit_system_verilog(&cyclic, &options),
+            Err(BlockCodegenError::InvalidBlock(message))
+                if message.contains("block `connected` contains a combinational cycle")
+        ));
     }
 
     #[test]
@@ -356,7 +195,10 @@ top block feedback(clk: clock, direct: bits[8], delayed: bits[8]) {
 "#,
         );
 
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+        assert_eq!(
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -385,7 +227,7 @@ top block feedback(clk: clock, direct: bits[8], delayed: bits[8]) {
         );
 
         assert!(matches!(
-            verify_hierarchy(&ordered_blocks(&package)),
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
             Err(BlockCodegenError::InvalidBlock(message))
                 if message.contains("block `feedback` contains a combinational cycle")
         ));
@@ -423,7 +265,10 @@ top block feedback(clk: clock, rst: bits[1], empty: bits[0], empty_result: bits[
 "#,
         );
 
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+        assert_eq!(
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -440,7 +285,10 @@ top block feedback(result: bits[8]) {
 "#,
         );
 
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+        assert_eq!(
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
+            Ok(())
+        );
     }
 
     #[test]
@@ -463,6 +311,9 @@ top block feedback(result: bits[8]) {
 "#,
         );
 
-        assert_eq!(verify_hierarchy(&ordered_blocks(&package)), Ok(()));
+        assert_eq!(
+            verify_hierarchy(&package, package.get_top_block().unwrap()),
+            Ok(())
+        );
     }
 }

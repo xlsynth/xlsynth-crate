@@ -11,9 +11,14 @@ use anyhow::{Context, Result};
 use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
+use xlsynth_pir::block_eval::BlockEvaluator;
+#[cfg(feature = "iverilog-tests")]
+use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::compare_golden_text;
+#[cfg(feature = "iverilog-tests")]
+use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue};
 use xlsynth_vastly::{
     FixtureRunner, Signedness, Value4, compile_combo_module, compile_pipeline_module, eval_combo,
     plan_combo_eval,
@@ -420,6 +425,255 @@ pub block adder(a: u8, b: u8) -> Sum {
         assert_eq!(outputs["low"].to_u64_if_known(), Some((a + b) & 255));
         assert_eq!(outputs["carry"].to_u64_if_known(), Some((a + b) >> 8));
     }
+    Ok(())
+}
+
+#[test]
+fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("chain.bx"), include_str!("bx2ir_flow_chain.bx"))?;
+    let ir = stdout(root, &["bx2ir", "chain.bx"])?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let pipeline = package.get_top_block().context("missing pipeline block")?;
+    assert_eq!(
+        pipeline
+            .instantiations
+            .iter()
+            .map(|i| (i.name.as_str(), i.block.as_str()))
+            .collect::<Vec<_>>(),
+        [("first", "br_flow_reg_fwd"), ("second", "br_flow_reg_fwd")]
+    );
+    BlockEvaluator::prepare(&package, &pipeline.name)?;
+    fs::write(root.join("chain.ir"), ir)?;
+    let rtl = stdout(root, &["block2sv", "chain.ir"])?;
+    xlsynth_test_helpers::assert_valid_sv(&rtl);
+    #[cfg(feature = "iverilog-tests")]
+    check_forward_register_handshakes(&rtl, pipeline)?;
+    Ok(())
+}
+
+#[test]
+fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("chain.bx"), include_str!("bx2ir_flow_chain.bx"))?;
+    assert_eq!(
+        stdout(
+            root,
+            &[
+                "bx-test",
+                "chain.bx",
+                "--quickcheck-trials",
+                "3",
+                "--invariant-cycles",
+                "5",
+                "--seed",
+                "38",
+                "--cross-check-vastly",
+            ]
+        )?,
+        concat!(
+            "test stalled_pipeline ... ok\n",
+            "quickcheck delivers_pair: 3 concrete trials (seed 38)\n",
+            "  Vastly from X: 3 true, 0 false, 0 indeterminate\n",
+            "test delivers_pair ... ok\n",
+            "invariant ready_when_draining: 3 concrete trials of 5 cycles (seed 38)\n",
+            "  Vastly from X: 3 true, 0 false, 0 indeterminate\n",
+            "test ready_when_draining ... ok\n",
+            "3 passed; 0 failed\n",
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = concat!(
+        include_str!("bx2ir_flow_chain.bx"),
+        r#"
+extern block checked(clk, i: u8) -> bool;
+extern block discard(clk, actual: bool) -> bool;
+
+#[quickcheck] block standalone() -> bool { let value = checked(u8:2); value }
+#[quickcheck] block alongside_pipeline() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:2);
+    value && output.push_ready
+}
+#[quickcheck] block sibling_actual() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:2);
+    let ignored = discard(value);
+    ignored && output.push_ready
+}
+#[quickcheck] block valid_sibling_actual() -> bool {
+    let output = pipeline(true, u8:11, true);
+    let value = checked(u8:1);
+    let ignored = discard(value);
+    ignored && output.push_ready
+}
+"#
+    );
+    fs::write(root.join("contracts.bx"), source)?;
+    fs::write(
+        root.join("linked.ir"),
+        r#"package linked
+fn lookup(i: bits[8] id=1) -> bits[1] {
+  xs: bits[8][2] = literal(value=[17, 29], id=2)
+  discarded: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
+  ret pass: bits[1] = literal(value=1, id=4)
+}
+fn nested(i: bits[8] id=5) -> bits[1] {
+  ret observed: bits[1] = invoke(i, to_apply=lookup, id=6)
+}
+fn ignore(actual: bits[1] id=7) -> bits[1] {
+  ret pass: bits[1] = literal(value=1, id=8)
+}
+block checked(clk: clock, i: bits[8], out: bits[1]) {
+  i: bits[8] = input_port(name=i, id=9)
+  value: bits[1] = invoke(i, to_apply=nested, id=10)
+  out: () = output_port(value, name=out, id=11)
+}
+block discard(clk: clock, actual: bits[1], out: bits[1]) {
+  actual: bits[1] = input_port(name=actual, id=12)
+  pass: bits[1] = invoke(actual, to_apply=ignore, id=13)
+  out: () = output_port(pass, name=out, id=14)
+}
+"#,
+    )?;
+    let output = driver(
+        root,
+        &[
+            "bx-test",
+            "contracts.bx",
+            "--link-ir=linked.ir",
+            "--quickcheck-trials=1",
+            "--invariant-cycles=2",
+            "--seed=38",
+            "--cross-check-vastly",
+        ],
+    )?;
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr)?;
+    let failures: Vec<_> = stderr
+        .lines()
+        .filter_map(|line| line.split_once(": test '")?.1.split_once("' at tick 0: "))
+        .collect();
+    let expected = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
+    assert_eq!(
+        failures,
+        [
+            ("standalone", expected),
+            ("alongside_pipeline", expected),
+            ("sibling_actual", expected)
+        ],
+        "{stderr}"
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)?.lines().last(),
+        Some("4 passed; 3 failed")
+    );
+    Ok(())
+}
+
+/// Exercises the emitted hierarchy across reset, a full stall and simultaneous
+/// push/pop.
+#[cfg(feature = "iverilog-tests")]
+fn check_forward_register_handshakes(rtl: &str, pipeline: &Block) -> Result<()> {
+    let mut sim = Icarus::new(rtl, Interface::from_block(pipeline, None)?)?;
+    // Observe each handshake before its clock edge. The payload has no reset
+    // value.
+    for (rst, valid, data, ready, expected_ready, expected_head) in [
+        (1, 0, 0, 0, None, None),
+        (0, 1, 11, 0, Some(1), None),
+        (0, 1, 22, 0, Some(1), None),
+        (0, 1, 33, 0, Some(0), Some(11)),
+        (0, 1, 33, 1, Some(1), Some(11)),
+        (0, 0, 0, 1, Some(1), Some(22)),
+        (0, 0, 0, 1, Some(1), Some(33)),
+        (0, 0, 0, 1, Some(1), None),
+    ] {
+        let inputs = [
+            ("rst", 1, rst),
+            ("push_valid", 1, valid),
+            ("push_data", 8, data),
+            ("pop_ready", 1, ready),
+        ]
+        .map(|(name, width, value)| (name.into(), LogicValue::from_u64(width, value)))
+        .into();
+        if let Some(expected_ready) = expected_ready {
+            let outputs = sim.evaluate(&inputs)?.outputs;
+            assert_eq!(
+                outputs["push_ready"].to_u64_if_known(),
+                Some(expected_ready)
+            );
+            assert_eq!(
+                outputs["pop_valid"].to_u64_if_known(),
+                Some(u64::from(expected_head.is_some()))
+            );
+            if let Some(head) = expected_head {
+                assert_eq!(outputs["pop_data"].to_u64_if_known(), Some(head));
+            }
+        }
+        sim.cycle(&inputs)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn ir_block_eval_schedules_feedback_through_a_selected_helper_result() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("feedback.bx"),
+        r#"struct StepResult { next: u8, output: (u8,) }
+extern fn step(alt: bool, d: u8, q: u8) -> StepResult;
+
+block choose(clk, alt: bool, d: u8) -> u8 {
+    reg q: u8 = u8:0;
+    let result = step(alt, d, q);
+    q := result.next;
+    result.output.0
+}
+
+pub block feedback(clk, alt: bool) -> u8 {
+    let d: u8;
+    let y = choose(alt, d);
+    d = y;
+    y
+}"#,
+    )?;
+    fs::write(
+        root.join("helpers.ir"),
+        r#"package helpers
+fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
+    flipped: bits[8] = not(q)
+    output0: (bits[8]) = tuple(q)
+    output1: (bits[8]) = tuple(flipped)
+    keep: (bits[8], (bits[8])) = tuple(d, output0)
+    flip: (bits[8], (bits[8])) = tuple(d, output1)
+    ret selected: (bits[8], (bits[8])) = sel(alt, cases=[keep, flip])
+}"#,
+    )?;
+    let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
+    fs::write(root.join("feedback.ir"), ir)?;
+    fs::write(
+        root.join("inputs.irvals"),
+        "{rst: bits[1]:0, alt: bits[1]:1}\n{rst: bits[1]:0, alt: bits[1]:0}\n{rst: bits[1]:0, alt: bits[1]:1}\n",
+    )?;
+    let outputs = stdout(
+        root,
+        &[
+            "ir-block-eval",
+            "feedback.ir",
+            "--input-irvals=inputs.irvals",
+            "--initial-state-all-zeros",
+        ],
+    )?;
+    assert_eq!(outputs, "bits[8]:255\nbits[8]:255\nbits[8]:0\n");
     Ok(())
 }
 

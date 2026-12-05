@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::IrValue;
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
@@ -440,8 +441,12 @@ pub(super) fn prepare(package: &Package, top: &str) -> Result<Prepared, String> 
     // A parent and a child can each be acyclic alone, but their wiring can
     // close a combinational loop. This also schedules reused instances for a
     // single pass per edge.
-    let mapping = compact_and_toposort_with_mapping_in_place(&mut function)
-        .map_err(|e| format!("cannot schedule block '{top}': {e}"))?;
+    let mapping = schedule_with_tuple_fields(
+        &mut function,
+        compact_and_toposort_with_mapping_in_place,
+        fresh_id,
+    )
+    .map_err(|e| format!("cannot schedule block '{top}': {e}"))?;
     let mut sorted = vec![None; function.nodes.len()];
     for (origin, new_ref) in origins.into_iter().zip(mapping) {
         if let Some(new_ref) = new_ref {

@@ -1050,6 +1050,22 @@ pub struct Node {
 }
 
 impl Node {
+    /// Replaces an operator, preserving its ID, source positions and any
+    /// user-assigned name. Explicit operator.<id> names follow the new
+    /// operator.
+    pub(crate) fn replace_payload(&mut self, replacement: NodePayload) {
+        if self
+            .name
+            .as_deref()
+            .and_then(|name| name.strip_prefix(self.payload.get_operator()))
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        {
+            self.name = None;
+        }
+        self.payload = replacement;
+    }
+
     /// Returns a parameter's required name from its canonical graph node.
     pub fn param_name(&self) -> &str {
         assert!(

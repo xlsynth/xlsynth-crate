@@ -373,6 +373,69 @@ block loop_contract(x: u8) -> bool {
 }
 
 #[test]
+fn feedback_cannot_hide_a_bounds_contract_in_a_discarded_tuple_field() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"extern block leaf(clk, i: u8, feedback: bool) -> bool;
+
+block loopback(clk, i: u8) -> bool {
+    let wire: bool;
+    let result = leaf(i, wire);
+    wire = result;
+    result
+}
+
+#[quickcheck] block direct() -> bool { let result = leaf(u8:2, false); result }
+#[quickcheck] block connected() -> bool { let result = loopback(u8:2); result }
+"#;
+    fs::write(
+        dir.path().join("checked.ir"),
+        r#"package checked
+block leaf(clk: clock, i: bits[8], feedback: bits[1], out: bits[1]) {
+  i: bits[8] = input_port(name=i)
+  feedback: bits[1] = input_port(name=feedback)
+  xs: bits[8][2] = literal(value=[17, 29])
+  checked: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true)
+  visible: bits[1] = literal(value=1)
+  joined: (bits[1], bits[8], bits[1]) = tuple(visible, checked, feedback)
+  projected: bits[1] = tuple_index(joined, index=0)
+  out: () = output_port(projected, name=out)
+}
+"#,
+    )?;
+    let (report, diagnostics) = prove(dir.path(), source, &["--link-ir=checked.ir"], false)?;
+    assert_eq!(
+        report,
+        concat!(
+            "quickcheck direct ... DISPROVED\n",
+            "quickcheck connected ... INCONCLUSIVE\n",
+            "0 proved; 1 disproved; 1 inconclusive; 0 errors\n"
+        )
+    );
+    assert!(diagnostics.contains("out of bounds despite assumed_in_bounds=true"));
+    let (report, diagnostics) = run(
+        dir.path(),
+        &[
+            "bx-test",
+            "suite.bx",
+            "--link-ir=checked.ir",
+            "--quickcheck-trials=1",
+            "--seed=38",
+        ],
+        false,
+    )?;
+    assert!(report.contains("0 passed; 2 failed"), "{report}");
+    assert!(
+        diagnostics.contains("out of bounds despite assumed_in_bounds=true"),
+        "{diagnostics}"
+    );
+    assert!(
+        diagnostics.contains("while preserving eager evaluation of sampled contracts"),
+        "{diagnostics}"
+    );
+    Ok(())
+}
+
+#[test]
 fn checks_each_mapped_loop_iteration_and_each_dimension_of_a_discarded_update() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(

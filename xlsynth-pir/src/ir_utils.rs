@@ -630,6 +630,10 @@ pub fn param_type_by_name(f: &Fn, param_name: &str) -> Option<Type> {
         .map(|param| param.ty.clone())
 }
 
+/// Identifies cycle errors from graph compaction, which also returns layout
+/// and operand-reference errors.
+pub(crate) const CYCLE_ERROR_PREFIX: &str = "cycle detected:";
+
 /// Checks operand references for cycles and out-of-range node indices.
 pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
     let n = f.nodes.len();
@@ -677,7 +681,7 @@ pub fn verify_no_cycle(f: &NodeGraph) -> Result<(), String> {
                         .map(|nr| ir::node_textual_id(f, *nr))
                         .collect::<Vec<String>>()
                         .join(" -> ");
-                    return Err(format!("cycle detected: {cycle_desc}"));
+                    return Err(format!("{CYCLE_ERROR_PREFIX} {cycle_desc}"));
                 }
                 continue;
             }

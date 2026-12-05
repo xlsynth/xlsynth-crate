@@ -85,7 +85,7 @@ pub(super) fn instrument(package: &mut Package) -> Result<bool, String> {
     Ok(has_bounds)
 }
 
-fn marked(payload: &NodePayload) -> bool {
+pub(super) fn marked(payload: &NodePayload) -> bool {
     matches!(
         payload,
         NodePayload::ArrayIndex {

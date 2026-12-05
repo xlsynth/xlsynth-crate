@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
@@ -159,6 +160,23 @@ pub fn extract_modeled_block_hierarchy(
 /// Inlines block instantiations, substituting the behavioral model for each
 /// external block. Only the top block remains after inlining.
 pub fn inline_all_blocks_in_package(pkg: &mut ir::Package) -> Result<(), String> {
+    inline_all_blocks_with_scheduling(pkg, HierarchySchedule::WholeValues)
+}
+
+/// Chooses the dependencies retained when connecting instance boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HierarchySchedule {
+    /// Preserve eager evaluation of every operand of the original graph.
+    WholeValues,
+    /// Allow independent tuple fields to be scheduled separately.
+    TupleFields,
+}
+
+/// Flattens block instances with the specified scheduling semantics.
+pub fn inline_all_blocks_with_scheduling(
+    pkg: &mut ir::Package,
+    schedule: HierarchySchedule,
+) -> Result<(), String> {
     reject_reachable_opaque_extern_blocks(pkg, pkg.get_top_block().map(|top| top.name.as_str()))?;
     if let Some(top) = pkg.get_top_block() {
         let mut selected = std::collections::BTreeSet::new();
@@ -208,7 +226,7 @@ pub fn inline_all_blocks_in_package(pkg: &mut ir::Package) -> Result<(), String>
                 continue;
             }
             has_instantiations = true;
-            let inlined = inline_block_instantiations(pkg, &mut block)?;
+            let inlined = inline_block_instantiations(pkg, &mut block, schedule)?;
             if inlined {
                 pkg.replace_block(&name, block)?;
                 progress = true;
@@ -253,7 +271,11 @@ fn fixed_names(block: &Block) -> HashMap<String, usize> {
         .collect()
 }
 
-fn inline_block_instantiations(pkg: &ir::Package, block: &mut Block) -> Result<bool, String> {
+fn inline_block_instantiations(
+    pkg: &ir::Package,
+    block: &mut Block,
+    schedule: HierarchySchedule,
+) -> Result<bool, String> {
     let mut inlined_any = false;
     let mut names = fixed_names(block);
     loop {
@@ -285,7 +307,14 @@ fn inline_block_instantiations(pkg: &ir::Package, block: &mut Block) -> Result<b
                 .map(|node| node.text_id)
                 .max()
                 .unwrap_or(0);
-            inline_single_instantiation(block, &inst.name, &callee, package_max_id, &mut names)?;
+            inline_single_instantiation(
+                block,
+                &inst.name,
+                &callee,
+                package_max_id,
+                &mut names,
+                schedule,
+            )?;
             did_inline = true;
             inlined_any = true;
             break;
@@ -303,6 +332,7 @@ fn inline_single_instantiation(
     callee: &Block,
     package_max_id: usize,
     names: &mut HashMap<String, usize>,
+    schedule: HierarchySchedule,
 ) -> Result<(), String> {
     let input_map = collect_instantiation_inputs(caller, inst_name)?;
     let output_map = collect_callee_outputs(callee)?;
@@ -460,9 +490,18 @@ fn inline_single_instantiation(
     caller.instantiations.retain(|inst| inst.name != inst_name);
     caller.reset = reset;
 
-    caller
-        .compact_and_toposort()
-        .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
+    match schedule {
+        HierarchySchedule::WholeValues => caller.compact_and_toposort(),
+        HierarchySchedule::TupleFields => {
+            schedule_with_tuple_fields(caller, Block::compact_and_toposort, || {
+                max_text_id = max_text_id
+                    .checked_add(1)
+                    .ok_or("block_inline: node IDs overflow usize")?;
+                Ok(max_text_id)
+            })
+        }
+    }
+    .map_err(|e| format!("block_inline: compaction failed: {e}"))?;
     Ok(())
 }
 

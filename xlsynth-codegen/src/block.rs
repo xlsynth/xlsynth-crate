@@ -174,21 +174,8 @@ pub(crate) fn emit_package(
         if emitted.contains(block.name.as_str()) {
             validate_single_register_writes(block)?;
         }
-        if block.clock_port_name().is_none() {
-            for instance in &block.instantiations {
-                if let Some(child_name) = instance.referenced_block()
-                    && let Some(clock_name) = blocks[child_name].clock_port_name()
-                {
-                    return Err(BlockCodegenError::InvalidBlock(format!(
-                        "instance `{}` of block `{}` requires clock port \
-                         `{clock_name}`, but parent block `{}` has no clock",
-                        instance.name, instance.block, block.name
-                    )));
-                }
-            }
-        }
     }
-    crate::hierarchy::verify_hierarchy(&ordered)?;
+    crate::hierarchy::verify_hierarchy(package, blocks[top])?;
     validate_module_names(&ordered, &emitted, top, top_module_name)?;
 
     let mut file = VastFile::new(VastFileType::SystemVerilog);

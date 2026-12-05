@@ -15,6 +15,7 @@ use tempfile::TempDir;
 pub use xlsynth::external_tool::run_checked;
 use xlsynth::external_tool::{ToolError, kill_process_group, set_process_group};
 use xlsynth_pir::IrBits;
+use xlsynth_pir::ir::Block;
 
 pub type Bindings = BTreeMap<String, LogicValue>;
 type WriteRequest = (String, Sender<std::io::Result<()>>);
@@ -97,6 +98,7 @@ pub struct StateSignal {
     pub expression: String,
 }
 
+/// DUT port bindings and state observations used by the simulation testbench.
 #[derive(Clone, Debug)]
 pub struct Interface {
     pub module: String,
@@ -104,6 +106,34 @@ pub struct Interface {
     pub outputs: Vec<Port>,
     pub clock: Option<String>,
     pub state: Vec<StateSignal>,
+}
+
+impl Interface {
+    /// Binds the selected block's ports, clock, and nonempty registers.
+    pub fn from_block(block: &Block, module_name: Option<&str>) -> Result<Self, ToolError> {
+        let port = |p| Port {
+            name: block.port_name(p).to_owned(),
+            width: block.port_type(p).bit_count(),
+        };
+        let mut state = Vec::new();
+        for register in &block.registers {
+            let width = register.ty.bit_count();
+            if width != 0 {
+                state.push(StateSignal {
+                    name: register.name.clone(),
+                    width,
+                    expression: format!("dut.{}", identifier(&register.name)?),
+                });
+            }
+        }
+        Ok(Self {
+            module: module_name.unwrap_or(&block.name).to_owned(),
+            inputs: block.input_ports().map(port).collect(),
+            outputs: block.output_ports().map(port).collect(),
+            clock: block.clock_port_name().map(str::to_owned),
+            state,
+        })
+    }
 }
 
 #[derive(Debug)]

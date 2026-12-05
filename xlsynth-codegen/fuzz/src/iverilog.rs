@@ -5,53 +5,13 @@
 use std::time::Duration;
 
 use xlsynth::external_tool::ToolError;
-use xlsynth_g8r_fuzz::random_block::block_output_types;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::random_inputs::generate_mixed_irbits_with_rng;
 use xlsynth_test_helpers::iverilog::required_iverilog_toolchain;
-use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, Port, StateSignal, identifier};
+use xlsynth_test_helpers::rtl_sim::{Icarus, Interface};
 
 use crate::semantics::Trace;
 use crate::{INPUT_SAMPLE_COUNT, deterministic_rng, top_block};
-
-/// Derives testbench bindings from block IR without parsing the emitted RTL.
-pub fn interface(package: &Package, module_name: Option<&str>) -> Interface {
-    let block = top_block(package);
-    let types = block_output_types(block);
-    Interface {
-        module: module_name.unwrap_or(&block.name).to_owned(),
-        inputs: block
-            .input_ports()
-            .map(|p| Port {
-                name: block.port_name(p).to_string(),
-                width: block.port_type(p).bit_count(),
-            })
-            .collect(),
-        outputs: block
-            .output_ports()
-            .map(|port| block.port_name(port))
-            .zip(types)
-            .map(|(name, ty)| Port {
-                name: name.to_string(),
-                width: ty.bit_count(),
-            })
-            .collect(),
-        clock: block.clock_port_name().map(str::to_string),
-        state: block
-            .registers
-            .iter()
-            .filter(|r| r.ty.bit_count() != 0)
-            .map(|r| {
-                let name = format!("dut.{}", identifier(&r.name).unwrap());
-                StateSignal {
-                    name: r.name.clone(),
-                    width: r.ty.bit_count(),
-                    expression: name,
-                }
-            })
-            .collect(),
-    }
-}
 
 /// Checks concrete outputs and next state with a real event-driven simulator.
 pub fn assert_rtl_semantics(
@@ -72,7 +32,8 @@ pub fn assert_rtl_trace(
     trace: &Trace,
 ) -> Result<(), ToolError> {
     let ir = package.to_string();
-    let mut simulator = Icarus::new(rtl, interface(package, module_name))
+    let interface = Interface::from_block(top_block(package), module_name)?;
+    let mut simulator = Icarus::new(rtl, interface)
         .map_err(|e| e.with_context(format!("Icarus compilation\nIR:\n{ir}")))?;
     simulator
         .set_state(&trace.initial_state)
