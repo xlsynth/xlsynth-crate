@@ -1100,11 +1100,6 @@ impl Builder<BlockState> {
         // Package members are immutable for this finalization. Each instance
         // still compares its own snapshot with its destination's signature.
         let mut signatures = BTreeMap::new();
-        let parent_has_clock = self
-            .state
-            .ports
-            .iter()
-            .any(|p| matches!(p, BlockPort::Clock(_)));
         for instance in &self.state.instances {
             let target = instance.definition.block.as_str();
             let matches = match &instance.signature {
@@ -1117,11 +1112,6 @@ impl Builder<BlockState> {
                                     "instance target block '{target}' is missing from package"
                                 ))
                             })?;
-                            if !parent_has_clock && block.clock_port_name().is_some() {
-                                return Err(invalid(format!(
-                                    "clocked instance target '{target}' requires a clock on the parent block"
-                                )));
-                            }
                             entry.insert(block_signature(block)?)
                         }
                     };

@@ -116,14 +116,16 @@ impl BlockHierarchy {
                 block.name
             )));
         }
+        let parent_has_clock = block.clock_port_name().is_some();
         for instance in &block.instantiations {
             if let Some(child_name) = instance.referenced_block() {
                 let child = get_block(child_name)
                     .ok_or_else(|| invalid(format!("missing child block '{child_name}'")))?;
-                if child.clock_port_name().is_some() && block.clock_port_name().is_none() {
+                if !parent_has_clock && let Some(clock_name) = child.clock_port_name() {
                     return Err(invalid(format!(
-                        "clocked child '{}' requires a clock on parent block '{}'",
-                        child.name, block.name
+                        "instance `{}` of block `{}` requires clock port \
+                         `{clock_name}`, but parent block `{}` has no clock",
+                        instance.name, child.name, block.name
                     )));
                 }
                 // Check unobserved children as well as visible output cones.
@@ -651,7 +653,7 @@ top block parent(clk: clock, out: bits[8]) {
         assert_eq!(
             check(source),
             Err(invalid(
-                "clocked child 'leaf' requires a clock on parent block 'middle'"
+                "instance `inner` of block `leaf` requires clock port `tick`, but parent block `middle` has no clock"
             ))
         );
     }

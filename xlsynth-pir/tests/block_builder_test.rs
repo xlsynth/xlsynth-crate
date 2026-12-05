@@ -1224,7 +1224,14 @@ fn clocked_instances_require_a_parent_clock_but_not_the_same_clock_name() {
             );
             assert_standard_package(&package);
         } else {
-            assert!(result.is_err());
+            assert_eq!(
+                result.unwrap_err(),
+                BuilderError::InvalidOperation(
+                    "instance `child` of block `registered_child` requires clock port \
+                     `child_clk`, but parent block `parent` has no clock"
+                        .into()
+                )
+            );
             assert_eq!(package.to_string(), before);
         }
     }
