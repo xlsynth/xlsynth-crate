@@ -21,6 +21,15 @@ fn counter_update_modes_prove() {
 }
 
 #[test]
+fn ecc_sed_encoder_preserves_data_and_has_even_parity() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_sed_encoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn ram_addr_decoder_routes_each_tile() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_addr_decoder_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

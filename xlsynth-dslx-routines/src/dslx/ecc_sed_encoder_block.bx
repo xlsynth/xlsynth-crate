@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_valid_block::br_delay_valid;
+use ecc_sed_encoder::ecc_sed_encode;
+
+pub struct Output<W: u32> {
+    enc_valid: bool,
+    enc_codeword: bits[W + 1],
+}
+
+// Each enabled stage adds one cycle. Synchronous reset clears registered
+// valids. Each payload register captures whenever its input valid is high,
+// including on a reset edge. With both stages disabled, the output is live.
+#[allow(combinational_block)]
+pub block br_ecc_sed_encoder<W: u32 = {1}, REGISTER_INPUTS: bool = {false},
+                             REGISTER_OUTPUTS: bool = {false}>
+    (clk, data_valid: bool, data: bits[W]) -> Output<W> {
+    let message = br_delay_valid<{REGISTER_INPUTS as u32}, W>(data_valid, data);
+    let codeword = ecc_sed_encode(message.out);
+    let encoded = br_delay_valid<{REGISTER_OUTPUTS as u32}, {W + 1}>(message.out_valid, codeword);
+    Output<W> { enc_valid: encoded.out_valid, enc_codeword: encoded.out }
+}

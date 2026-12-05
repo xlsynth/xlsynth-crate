@@ -40,6 +40,8 @@ In `br_ram_data_rd_pipe`, all width slices of a returning depth tile must be val
 
 The `br_ram_flops` port covers a single-clock, full-word 1R1W RAM with one tile, zero pipeline stages, and `UseStructuredGates = 0`. Its `rd_data_valid` follows `rd_addr_valid` even for a row that has never been written. With memory reset disabled, the caller can observe arbitrary initial contents on a valid read. A write with known data establishes the addressed row's value. With bypass enabled, a simultaneous read of that row sees the new data immediately. With memory reset enabled, a reset edge establishes zero in every row. The clocked proof tracks the most recent write to an arbitrary row and checks its read data, including on idle reads. [RAM transition](src/dslx/ram_flops.x) · [Clocked RAM invariant](tests/ram_flops_invariant.bx)
 
+In `br_ecc_sed_encoder`, the consumer observes the codeword when `enc_valid` is high. Its low bits carry the input word and its high bit gives the codeword even parity. Enabling the input register delays the data before encoding. Enabling the output register delays the complete codeword. Each adds one cycle, and a reset edge clears the registered valids. With both disabled, the codeword follows the live input even while `data_valid` is low. [Parity encoder](src/dslx/ecc_sed_encoder.x) · [Clocked encoder](src/dslx/ecc_sed_encoder_block.bx)
+
 ### How to prove the valid-guarded property
 
 Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.
