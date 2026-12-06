@@ -36,6 +36,11 @@ pub const ECC_SED_DECODER_DSLX: &str = include_str!("dslx/ecc_sed_decoder.x");
 pub const ECC_SED_DECODER_BLOCK_BX: &str = include_str!("dslx/ecc_sed_decoder_block.bx");
 pub const ECC_SED_ENCODER_DSLX: &str = include_str!("dslx/ecc_sed_encoder.x");
 pub const ECC_SED_ENCODER_BLOCK_BX: &str = include_str!("dslx/ecc_sed_encoder_block.bx");
+pub const ECC_SECDED_ENCODER_DSLX: &str = include_str!("dslx/ecc_secded_encoder.x");
+pub const ECC_SECDED_ENCODER_BLOCK_BX: &str = include_str!("dslx/ecc_secded_encoder_block.bx");
+pub const ECC_SECDED_DECODER_DSLX: &str = include_str!("dslx/ecc_secded_decoder.x");
+pub const ECC_SECDED_DECODER_BLOCK_BX: &str = include_str!("dslx/ecc_secded_decoder_block.bx");
+pub const ECC_SECDED_PARITY_DSLX: &str = include_str!("dslx/ecc_secded_parity.x");
 pub const COUNTER_DSLX: &str = include_str!("dslx/counter.x");
 pub const COUNTER_BLOCK_BX: &str = include_str!("dslx/counter_block.bx");
 pub const COUNTER_INCR_DSLX: &str = include_str!("dslx/counter_incr.x");
@@ -272,6 +277,41 @@ pub fn ecc_sed_encoder_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/ecc_sed_encoder_block.bx"
+    ))
+}
+
+pub fn ecc_secded_encoder_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ecc_secded_encoder.x"
+    ))
+}
+
+pub fn ecc_secded_encoder_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ecc_secded_encoder_block.bx"
+    ))
+}
+
+pub fn ecc_secded_decoder_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ecc_secded_decoder.x"
+    ))
+}
+
+pub fn ecc_secded_decoder_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ecc_secded_decoder_block.bx"
+    ))
+}
+
+pub fn ecc_secded_parity_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ecc_secded_parity.x"
     ))
 }
 

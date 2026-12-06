@@ -47,3 +47,19 @@ fn run_clocked_tests(module: &str, expected: &[&str]) -> Result<(), Box<dyn std:
     }
     Ok(())
 }
+
+#[test]
+fn ecc_secded_decoder_clocked_errors_and_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "ecc_secded_decoder_test",
+        &["back_to_back_errors_and_reset_capture"],
+    )
+}
+
+#[test]
+fn ecc_secded_encoder_clocked_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "ecc_secded_encoder_test",
+        &["reset_captures_pending_codeword_and_clears_valid"],
+    )
+}
