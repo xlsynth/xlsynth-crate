@@ -331,6 +331,8 @@ BX and native DSLX callers also import the same generic functions from a `.x` mo
 
 Defaulted calls compare the inferred widths and values of literals, tuples, arrays, factories, and named maps. A type default can depend on an earlier width and element type. Conflicting data or result types must be rejected when the argument is omitted. In multi-module cases the default names a private library alias and the explicit override names a different type with the same spelling in the caller.
 
+For pure function calls, the target compares omitted type arguments, explicit type arguments, and explicitly typed operands in separate scopes. It varies signed and unsigned let-bound literals, inline and let-bound tuples, and the position of the literal field. A derived value default reports the inferred width, and casts expose signedness. All three spellings must agree within each frontend and produce the same value across BX and DSLX. Both frontends must reject a lone inline numeric literal when it is the only evidence for a type parameter.
+
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_function_type_parametrics --sanitizer none`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_function_value_parametrics.rs

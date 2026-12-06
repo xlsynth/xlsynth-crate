@@ -425,26 +425,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             result,
             target,
         } = self.check_dependent_callback_inputs(callback, source)?;
-        let bindings = self
-            .function_type_bindings
-            .as_mut()
-            .expect("block type bindings");
-        let mut result_bindings =
-            Bindings::new(&bindings.referenced_parameters([&callback.result]));
-        result_bindings.infer_source_type(&callback.result, &result, self.structs, false)?;
-        bindings.merge_callback_results(&result_bindings, |nodes| {
-            self.function_registry
-                .as_deref_mut()
-                .expect("module function registry")
-                .charge_bindings(nodes)
-        })?;
-        let expected = self.source_type(&callback.result)?;
-        if !compatible(&expected, &result) {
-            return Err(format!(
-                "callback '{}' returns {result}, expected {expected}",
-                callback.name
-            ));
-        }
+        let result_bindings = self.bind_callback_result_type(callback, &result)?;
         self.names.insert(callback.name.clone());
         Ok(Rc::new(BoundCallback {
             signature: CallbackParam {
@@ -455,6 +436,36 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             target,
             result_bindings,
         }))
+    }
+
+    /// Bind structural result variables before checking dimensions that can
+    /// refer to them, as in `(T, uN[bit_count<T>()])`.
+    pub(super) fn bind_callback_result_type(
+        &mut self,
+        callback: &CallbackParam,
+        result: &Type,
+    ) -> Result<Bindings, String> {
+        let bindings = self
+            .function_type_bindings
+            .as_mut()
+            .expect("callback type bindings");
+        let mut result_bindings =
+            Bindings::new(&bindings.referenced_parameters([&callback.result]));
+        result_bindings.infer_source_type(&callback.result, result, self.structs, false)?;
+        bindings.merge_callback_results(&result_bindings, |nodes| {
+            self.function_registry
+                .as_deref_mut()
+                .expect("module function registry")
+                .charge_bindings(nodes)
+        })?;
+        let expected = self.source_type(&callback.result)?;
+        if !compatible(&expected, result) {
+            return Err(format!(
+                "callback '{}' returns {result}, expected {expected}",
+                callback.name
+            ));
+        }
+        Ok(result_bindings)
     }
 
     /// Resolve a symbolic block callback and use its result to extend or

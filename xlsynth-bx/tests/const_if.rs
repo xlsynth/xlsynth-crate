@@ -419,11 +419,19 @@ fn sample()->(u8,u8,u8,u8,u8,u8,u8,u8) {
             "(bits[8]:1,bits[8]:0,bits[8]:1,bits[8]:0,bits[8]:0,bits[8]:0,bits[8]:3,bits[8]:3)"
         )?
     );
-    for (formal, body, arg) in [("(T,)", "p.0", "(1,)"), ("T[2]", "p[u32:0]", "[255+1,3]")] {
+    for (formal, body, arg, expected) in [
+        ("(T,)", "p.0", "(1,)", "bits[16]:1"),
+        ("T[2]", "p[u32:0]", "[255+1,3]", "bits[16]:0"),
+    ] {
         let bare = format!(
             "fn unwrap<T:type>(p:{formal})->T {{ {body} }} fn sample()->u16 {{ let x=unwrap({arg}); x as u16 }}"
         );
-        assert!(compile_design(&bare).is_err(), "{arg}");
+        let pkg = compile_design(&bare)?;
+        assert_eq!(
+            eval_fn_in_package_value(&pkg, pkg.get_fn("sample").ok_or("missing sample")?, &[]),
+            IrValue::parse_typed(expected)?,
+            "{arg}"
+        );
     }
     Ok(())
 }
