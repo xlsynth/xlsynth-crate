@@ -6,6 +6,7 @@
 //! This is useful for ensuring the gate simulation is correct.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use half::bf16;
 use rand::SeedableRng;
@@ -16,22 +17,24 @@ use xlsynth_g8r::aig_sim::gate_sim::{self, Collect};
 #[allow(unused_imports)]
 use xlsynth_g8r::assert_within;
 use xlsynth_g8r::test_utils::{
-    Opt, flat_ir_bits_to_ir_value_bf16, ir_value_bf16_to_flat_ir_bits, load_bf16_mul_sample,
-    make_bf16,
+    LoadedSample, Opt, flat_ir_bits_to_ir_value_bf16, ir_value_bf16_to_flat_ir_bits,
+    load_bf16_mul_sample, make_bf16,
 };
 use xlsynth_g8r::use_count::get_id_to_use_count;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::random_inputs::generate_mixed_irbits_with_rng;
 
+static BF16_MUL: LazyLock<LoadedSample> = LazyLock::new(|| load_bf16_mul_sample(Opt::Yes));
+
 #[test]
 fn test_bf16_mul_zero_zero() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let loaded_sample = load_bf16_mul_sample(Opt::Yes);
+    let loaded_sample = &BF16_MUL;
     let ir_fn = loaded_sample
         .g8r_pkg
         .get_fn(&loaded_sample.mangled_fn_name)
         .unwrap();
-    let gate_fn = loaded_sample.gate_fn;
+    let gate_fn = &loaded_sample.gate_fn;
 
     let arg0 = make_bf16(bf16::from_f32(0.0));
     let arg1 = make_bf16(bf16::from_f32(0.0));
@@ -44,8 +47,7 @@ fn test_bf16_mul_zero_zero() {
 
     let gate_arg0_bits = ir_value_bf16_to_flat_ir_bits(&arg0);
     let gate_arg1_bits = ir_value_bf16_to_flat_ir_bits(&arg1);
-    let gate_result_sim =
-        gate_sim::eval(&gate_fn, &[gate_arg0_bits, gate_arg1_bits], Collect::None);
+    let gate_result_sim = gate_sim::eval(gate_fn, &[gate_arg0_bits, gate_arg1_bits], Collect::None);
 
     // GateFn outputs are flattened. The mul_bf16 returns a single BF16 tuple.
     assert_eq!(gate_result_sim.outputs.len(), 1);
@@ -60,15 +62,16 @@ fn test_bf16_mul_zero_zero() {
 #[test]
 fn test_bf16_mul_random() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let loaded_sample = load_bf16_mul_sample(Opt::Yes);
+    let loaded_sample = &BF16_MUL;
     let ir_fn = loaded_sample
         .g8r_pkg
         .get_fn(&loaded_sample.mangled_fn_name)
         .unwrap();
-    let gate_fn = loaded_sample.gate_fn;
+    let gate_fn = &loaded_sample.gate_fn;
 
     let mut rng = Pcg64Mcg::seed_from_u64(0xbf16);
 
+    let mut sim = gate_sim::PreparedGateSim::new(gate_fn);
     for i in 0..256 {
         let inputs = generate_mixed_irbits_with_rng(&mut rng, &[16, 16]);
         let f0_bits = inputs[0].to_u64().unwrap() as u16;
@@ -100,8 +103,7 @@ fn test_bf16_mul_random() {
 
         let gate_arg0_bits = ir_value_bf16_to_flat_ir_bits(&arg0);
         let gate_arg1_bits = ir_value_bf16_to_flat_ir_bits(&arg1);
-        let gate_result_sim =
-            gate_sim::eval(&gate_fn, &[gate_arg0_bits, gate_arg1_bits], Collect::None);
+        let gate_result_sim = sim.eval(&[gate_arg0_bits, gate_arg1_bits], Collect::None);
 
         assert_eq!(gate_result_sim.outputs.len(), 1);
         let gate_result_bits = &gate_result_sim.outputs[0];
@@ -119,7 +121,7 @@ fn test_bf16_mul_random() {
 fn test_bf16_mul_g8r_stats() {
     let _ = env_logger::builder().is_test(true).try_init();
     log::info!("loading bf16 mul sample");
-    let loaded_sample = load_bf16_mul_sample(Opt::Yes);
+    let loaded_sample = &BF16_MUL;
     let gate_fn = &loaded_sample.gate_fn;
 
     log::info!("getting id to use count");
