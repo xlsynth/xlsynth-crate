@@ -2,13 +2,13 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
 use serde_json::Value;
 use xlsynth_g8r::gate_builder::{GateBuilder, GateBuilderOptions};
 use xlsynth_lean::prepare_equivalence_target;
+use xlsynth_test_helpers::write_executable_fixture;
 
 fn prepare_identity(root: &Path) {
     let mut builder = GateBuilder::new("identity".to_string(), GateBuilderOptions::no_opt());
@@ -62,7 +62,7 @@ fn failed_proof_json_preserves_version_and_process_diagnostics() {
     let directory = tempfile::tempdir().unwrap();
     prepare_identity(directory.path());
     let lean = directory.path().join("lean");
-    std::fs::write(
+    write_executable_fixture(
         &lean,
         r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -92,7 +92,6 @@ exit 0
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let report = check(
         directory.path(),
@@ -112,7 +111,7 @@ fn a_success_message_without_an_audit_result_fails() {
     let root = dir.path();
     prepare_identity(root);
     let lean = root.join("lean");
-    std::fs::write(
+    write_executable_fixture(
         &lean,
         r#"#!/bin/sh
 case "$1" in
@@ -124,7 +123,6 @@ esac
 "#,
     )
     .unwrap();
-    std::fs::set_permissions(&lean, std::fs::Permissions::from_mode(0o755)).unwrap();
     let report = check(root, &lean, &["g8r-lean-check"], "by rfl", false);
     assert!(
         report["error"]

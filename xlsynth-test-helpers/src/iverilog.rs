@@ -146,9 +146,6 @@ pub fn required_iverilog_toolchain() -> Result<&'static IcarusToolchain, &'stati
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::fs::File;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::Barrier;
     use std::thread;
@@ -156,30 +153,16 @@ mod tests {
     use xlsynth::external_tool::ToolFailureKind;
 
     use super::IcarusToolchain;
-
-    /// Waits for any fork-inherited writers before exposing an executable.
-    fn write_executable(path: &Path, script: &str) {
-        let mut file = File::create(path).unwrap();
-        file.lock().unwrap();
-        file.write_all(script.as_bytes()).unwrap();
-        file.set_permissions(std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        // A concurrent fork can retain this writable descriptor until exec,
-        // even after our close. Keep its flock attached to the open file
-        // description, then wait from a read-only descriptor for all writers
-        // to close. Explicitly unlocking would reintroduce the ETXTBSY race.
-        // https://github.com/rust-lang/rust/issues/114554
-        drop(file);
-        File::open(path).unwrap().lock_shared().unwrap();
-    }
+    use crate::write_executable_fixture;
 
     /// Provides a successful version probe and a caller-selected tool body.
     fn fake_tool(directory: &Path, name: &str, body: &str) -> PathBuf {
         let path = directory.join(name);
-        write_executable(
+        write_executable_fixture(
             &path,
             &format!("#!/bin/sh\nif [ \"$1\" = \"-V\" ]; then exit 0; fi\n{body}\n"),
-        );
+        )
+        .unwrap();
         path
     }
 
@@ -298,7 +281,7 @@ mod tests {
             (&working, "#!/bin/sh\nexit 0\n"),
             (&broken, "#!/bin/sh\necho broken >&2\nexit 1\n"),
         ] {
-            write_executable(path, script);
+            write_executable_fixture(path, script).unwrap();
         }
         IcarusToolchain::new(&working, &working).unwrap();
         for (compiler, runtime, name) in
