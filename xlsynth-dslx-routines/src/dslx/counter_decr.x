@@ -32,10 +32,9 @@ pub fn counter_decr_step<V: u32, D: u32, REINIT_AND_DECR: bool = {true}, SATURAT
         difference + (max_value + 1)
     };
 
-    // Keep the explicit hold so synthesis can infer the register enable.
-    let load = rst || reinit || decr_valid;
-    let data = if rst { initial_value } else { value_next };
-    let next = if load { data } else { value };
+    // On idle cycles value_next already equals value. The BX block controls
+    // the register enable separately from this synchronous reset data mux.
+    let next = if rst { initial_value } else { value_next };
     (counter::Output<V> { value, value_next }, next)
 }
 

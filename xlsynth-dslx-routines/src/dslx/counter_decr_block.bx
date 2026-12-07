@@ -17,11 +17,19 @@ pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 
     const_assert!((MAX_VALUE >> (V - 1)) == 1 && (MAX_DECREMENT >> (D - 1)) == 1);
     const_assert!((MAX_DECREMENT as bits[V]) <= MAX_VALUE);
     reg value: bits[V];
-    let (output, next) = counter_decr_step<V, D, REINIT_AND_DECR, SATURATE>(
+    let (output, data) = counter_decr_step<V, D, REINIT_AND_DECR, SATURATE>(
         MAX_VALUE, value, rst, reinit, initial_value, decr_valid, decr);
 
-    // Inline checks skip reset edges. Otherwise the register samples value_next.
-    assert!(next == output.value_next, "capture_projection");
+    // A synchronous reset must sample initial_value even when both requests are low.
+    let clock_enable = rst || reinit || decr_valid;
+    if clock_enable {
+        value := data;
+    }
+
+    // Inline checks skip reset edges. On a disabled edge the current count
+    // must already equal the combinational projection.
+    let captured = if clock_enable { data } else { value };
+    assert!(captured == output.value_next, "capture_projection");
 
     // Check subtraction by adding the decrement back. All sums are V bits,
     // so MAX_VALUE + 1 also covers the full-width (natural wrap) case.
@@ -29,6 +37,9 @@ pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 
     let amount = decr as bits[V];
     let take = decr_valid && (!reinit || REINIT_AND_DECR);
     let borrow = amount > base;
+
+    // A valid decrement of zero still clocks the register. An idle edge does not.
+    assert!(clock_enable == (reinit || take), "clock_on_request");
     if !take {
         assert!(output.value_next == base, "hold_or_reinit");
     }
@@ -48,7 +59,6 @@ pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 
         assert!(output.value_next <= MAX_VALUE, "projection_in_range");
     }
 
-    value := next;
     output
 }
 
