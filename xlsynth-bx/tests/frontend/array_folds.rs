@@ -135,13 +135,35 @@ const WRAP = id(fold([u8:3], (1, zero!()), |a, x| (a.0, x)));
 const SUM = id(fold([1, 2], zero!(), |a, x| a + x));
 const RANGE = id(rfold(1..3, zero!(), |a, x| a + x));
 const WIDE = first(fold([u8:3], (1, zero!()), |a, x| (a.0, x)), (u16:2, u8:7));
+const PAIR = first(fold([u8:3], (u8:1, zero!()), |a, x| a),
+                   rfold([u8:3], (zero!(), u16:2), |a, x| a));
 const_assert!(WRAP == id(VAL) && WRAP == (u1:1, u8:3));
 const_assert!(SUM == u2:3 && RANGE == u2:3);
 const_assert!(WIDE == (u16:1, u8:3));
+const_assert!(PAIR == (u8:1, u16:0));
 "#;
     check_module(&parse_module(source)?)?;
     let ambiguous = "fn id<T: type>(x: T) -> T { x } const BAD = id(fold([u8:3], 1, |a, x| a));";
     assert!(check_module(&parse_module(ambiguous)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn folds_supply_missing_value_parametric_widths() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn id<N: u32>(v: uN[N]) -> uN[N] { v }
+fn pair<N: u32>(v: (uN[N], u8)) -> (uN[N], u8) { v }
+fn first<N: u32>(v: (uN[N], u8), w: uN[N]) -> (uN[N], u8) { v }
+fn defaulted<N: u32 = {u32:16}>(v: uN[N]) -> uN[N] { v }
+const SCALAR = id(fold([1, 2], zero!(), |a, x| a + x));
+const TUPLE = pair(rfold([u8:3], (1, zero!()), |a, x| (a.0, x)));
+const WIDER = first(fold([u8:3], (1, zero!()), |a, x| (a.0, x)), u16:2);
+const EXPLICIT = id<16>(fold([u8:3], zero!(), |a, x| a));
+const DEFAULT = defaulted(rfold([u8:3], zero!(), |a, x| a));
+const_assert!(SCALAR == u2:3 && TUPLE == (u1:1, u8:3));
+const_assert!(WIDER == (u16:1, u8:3) && EXPLICIT == u16:0 && DEFAULT == u16:0);
+"#;
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
@@ -393,6 +415,38 @@ const R = Tagged<4> {{ tag: 2, ..fold([u8:3], zero!(), |a, x| {callback}) }};
         assert!(
             check_module(&parse_module(&conflict)?).is_err(),
             "accepted {callback}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn conditional_splat_bases_share_a_fold_type_across_branches() -> Result<(), Box<dyn Error>> {
+    let declaration = "struct Ty<N: u32, T: type, U: type> { n: uN[N], t: T, u: U }";
+    let folded = "fold([u8:1], zero!(), |a, x| Ty<4> { n: 1, t: x, u: zero!() })";
+    let record = "Ty<4> { n: 2, t: zero!(), u: u16:2 }";
+    for (left, right, expected) in [
+        (folded, record, "(u8:1, u16:0)"),
+        (record, folded, "(u8:0, u16:2)"),
+    ] {
+        let base = format!("if true {{ {left} }} else {{ {right} }}");
+        let open_base = base.replace("Ty<4>", "Ty");
+        let source = format!(
+            r#"
+{declaration}
+const BASE = {base};
+const BOUND = Ty<4> {{ n: 3, ..BASE }};
+const INLINE = Ty<4> {{ n: 3, ..{base} }};
+const OPEN = Ty<4> {{ n: 3, ..{open_base} }};
+const_assert!(BOUND == INLINE && INLINE == OPEN);
+const_assert!((OPEN.t, OPEN.u) == {expected} && OPEN.n == u4:3);
+"#
+        );
+        check_module(&parse_module(&source)?)?;
+        let conflict = format!("{declaration} const OUT = Ty<5> {{ n: 3, ..{base} }};");
+        assert!(
+            check_module(&parse_module(&conflict)?).is_err(),
+            "accepted {conflict}"
         );
     }
     Ok(())

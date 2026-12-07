@@ -703,6 +703,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Combine exact result constraints from folds, their seeds and sibling
     /// operands, including complementary fields of a partially typed tuple.
     pub(super) fn fold_result_type(&mut self, items: &[&Expr]) -> Result<Option<Type>, String> {
+        self.fold_result_type_with_prefix(items, None)
+    }
+
+    /// Share an enclosing struct update's arguments with every sibling whose
+    /// result contributes fields to the carry.
+    pub(super) fn fold_result_type_with_prefix(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
+    ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
         let names = items
             .iter()
@@ -714,6 +724,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         for expr in items {
             let operand = infer.expr(expr, None);
             infer.same(result, operand);
+        }
+        if let Some((name, arguments)) = prefix {
+            infer.constrain_record_prefix(result, name, arguments);
         }
         if infer.fold_sibling_minima {
             let minima = 0..infer.bounds.len();

@@ -1856,8 +1856,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(checked)
     }
 
-    /// A contextual constructor can supply a defaulted value once other data
-    /// or callbacks have determined the types used to evaluate that default.
+    /// Recover remaining dimensions from constructor defaults, then from a
+    /// fold's normally elaborated iterable and seed.
     pub(super) fn infer_contextual_defaults<'p>(
         &mut self,
         inputs: &mut [Input<'_>],
@@ -1875,28 +1875,45 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .get(owner)
             .map(|f| &f.params)
             .or_else(|| self.decls.templates.get(owner).map(|t| &t.block.params));
+        let mut fold_groups = Vec::new();
         for (index, (input, param)) in inputs.iter_mut().zip(params).enumerate() {
+            let mut folds = Vec::new();
             let scope = ConstructorScope {
                 owner,
                 params: owner_params.map_or(&[][..], |params| &params[..=index]),
             };
             input.visit_leaves(&param.ty, &mut |pattern, leaf| {
-                if let Input::Contextual {
-                    expr,
-                    prepared: None,
-                } = leaf
+                if let Input::Contextual { expr, prepared } = leaf
+                    && prepared.is_none()
                 {
-                    self.infer_constructor_default(
-                        pattern,
-                        expr,
-                        scope,
-                        types,
-                        inferred,
-                        MAX_ELABORATION_DEPTH,
-                    )?;
+                    if super::has_callback_fold_result(expr) && inferred.needs_witness(pattern) {
+                        folds.push((pattern, *expr, prepared));
+                    } else {
+                        self.infer_constructor_default(
+                            pattern,
+                            expr,
+                            scope,
+                            types,
+                            inferred,
+                            MAX_ELABORATION_DEPTH,
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
+            inferred.finish_argument();
+            if !folds.is_empty() {
+                fold_groups.push(folds);
+            }
+        }
+        for folds in fold_groups {
+            for (pattern, expr, prepared) in folds {
+                if inferred.needs_witness(pattern) {
+                    let value = self.expr(expr, None)?;
+                    inferred.infer(pattern, &value.ty, self.structs, self.resolver)?;
+                    *prepared = Some(value);
+                }
+            }
             inferred.finish_argument();
         }
         Ok(())

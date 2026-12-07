@@ -1106,12 +1106,19 @@ impl<'m> BodyChecker<'_, 'm> {
         if let Some(values) = self.infer_struct_siblings(items, Some((name, prefix)))? {
             return Ok(values);
         }
-        let index = match self.common_hint(items)? {
-            super::CommonTypeHint::FromExpr(index) => index,
-            super::CommonTypeHint::Inferred(_) => items.len() - 1,
-        };
-        let anchor = self.splat_base_with_prefix(items[index], name, prefix)?;
-        self.check_siblings(items, index, anchor)
+        match self.common_hint_with_prefix(items, Some((name, prefix)))? {
+            super::CommonTypeHint::FromExpr(index) => {
+                let anchor = self.splat_base_with_prefix(items[index], name, prefix)?;
+                self.check_siblings(items, index, anchor)
+            }
+            super::CommonTypeHint::Inferred(ty) => {
+                self.check_struct_splat_type(StructApplication::Applied(name, prefix), &ty)?;
+                items
+                    .iter()
+                    .map(|item| self.expr(item, Some(&ty)))
+                    .collect()
+            }
+        }
     }
 
     /// Qualified and directly imported spellings can name the same DSLX

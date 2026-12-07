@@ -6186,6 +6186,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     fn common_hint(&mut self, items: &[&Expr]) -> Result<CommonTypeHint, String> {
+        self.common_hint_with_prefix(items, None)
+    }
+
+    /// A partially specialized struct update can constrain the type shared by
+    /// folds and other branches of its base expression.
+    fn common_hint_with_prefix(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[struct_parametrics::BoundStructArgument])>,
+    ) -> Result<CommonTypeHint, String> {
         if items
             .iter()
             .any(|item| self.contains_inferred_aggregate(item))
@@ -6206,7 +6216,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             }
             if items.len() > 1
                 && items.iter().any(|item| has_callback_fold_result(item))
-                && let Some(ty) = self.fold_result_type(items)?
+                && let Some(ty) = self.fold_result_type_with_prefix(items, prefix)?
             {
                 return Ok(CommonTypeHint::Inferred(ty));
             }

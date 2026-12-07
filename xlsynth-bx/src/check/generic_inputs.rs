@@ -15,7 +15,8 @@ use super::struct_parametrics::StructWitness;
 use super::value_parametrics::InferredBindings;
 use super::{
     BlockSpecialization, BlockTemplate, BodyChecker, BranchSelector, MAX_ELABORATION_DEPTH,
-    MatchSelector, TypeResolver, has_aggregate_literal, validate_ir_type_nodes,
+    MatchSelector, TypeResolver, has_aggregate_literal, has_callback_fold_result,
+    validate_ir_type_nodes,
 };
 
 /// A block's specialized interface and the data arguments checked against it.
@@ -514,7 +515,9 @@ impl<'m> BodyChecker<'_, 'm> {
                 if let (Type::Named(name), Input::Contextual { expr, .. }) = (ty, &*input)
                     && bindings.declares(name)
                     && bindings.needs_input_type(ty)
-                    && (matches!(expr, Expr::Tuple(_)) || expr.unannotated_array().is_some())
+                    && (matches!(expr, Expr::Tuple(_))
+                        || expr.unannotated_array().is_some()
+                        || has_callback_fold_result(expr))
                 {
                     groups
                         .entry(name.as_str())
@@ -641,6 +644,17 @@ impl<'m> BodyChecker<'_, 'm> {
         }
         if infer_literal_widths && !deferred && !items.is_empty() {
             return self.unify_values(items).map(Some);
+        }
+        if items.len() > 1
+            && items.iter().any(|item| has_callback_fold_result(item))
+            && let Some(ty) = self.fold_result_type(items)?
+        {
+            // Each argument can supply a different leaf of the same carry.
+            return items
+                .iter()
+                .map(|item| self.expr(item, Some(&ty)))
+                .collect::<Result<_, _>>()
+                .map(Some);
         }
         Ok(None)
     }
