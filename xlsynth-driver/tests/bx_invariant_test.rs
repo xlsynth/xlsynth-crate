@@ -911,3 +911,28 @@ pub block wrapper(clk, x: bool) -> bool {
     }
     Ok(())
 }
+
+#[test]
+fn selection_requires_reachable_source_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block other(clk, x: bool) -> bool {
+    assert!(x, "unreachable");
+    x
+}
+pub block root(clk, x: bool) -> bool {
+    assert!(false);
+    assert!(true, "safe");
+    x
+}"#;
+    let check =
+        |flags: &[&str], success| run(dir.path(), source, "bx-prove-invariant", flags, success);
+    check(&["--top=root", "--assertions=safe"], true)?;
+    let (_, err) = check(&["--top=root", "--assertions=safe,unreachable"], false)?;
+    assert!(
+        err.contains("unknown assertion label 'unreachable'"),
+        "{err}"
+    );
+    let (_, err) = check(&["--assertions=safe"], false)?;
+    assert!(err.contains("--top <BLOCK>"), "{err}");
+    Ok(())
+}
