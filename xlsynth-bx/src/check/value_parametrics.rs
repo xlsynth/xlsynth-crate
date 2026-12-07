@@ -1537,7 +1537,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         tuple_member: bool,
     ) -> Result<Option<TypedExpr>, String> {
         if !inferred.needs_witness(formal)
-            || self.prepared_map_count(expr).is_some() && !self.has_concrete_element_type(expr)?
+            || (self.prepared_map_count(expr).is_some() || super::has_callback_fold_result(expr))
+                && !self.has_concrete_element_type(expr)?
         {
             return Ok(None);
         }
@@ -1713,7 +1714,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut needs_sibling = true;
         for expr in exprs {
-            let contextual = if self.prepared_map_count(expr).is_some() {
+            let contextual = if self.prepared_map_count(expr).is_some()
+                || super::has_callback_fold_result(expr)
+            {
                 !self.has_concrete_element_type(expr)?
             } else {
                 crate::infer_literal::requires_sibling_type(

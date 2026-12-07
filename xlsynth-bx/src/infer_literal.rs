@@ -581,8 +581,19 @@ fn collect_minimum_with_calls(
         Expr::UnrollFor(fold) if fold.annotation.is_none() => {
             return collect_fold_seed(&fold.seed, "unroll_for!", minimum, calls);
         }
-        Expr::For(fold) if fold.annotation.is_none() => {
+        Expr::For(fold) if fold.takes_type_from_seed() => {
             return collect_fold_seed(&fold.seed, "for", minimum, calls);
+        }
+        Expr::For(fold)
+            if let Some(callback) = &fold.fold_callback
+                && callback.accumulator_type.is_none()
+                && callback.result_type.is_none()
+                && matches!(calls, MinimumContext::Siblings(_)) =>
+        {
+            // A callback can constrain its own carry. Until the checker
+            // resolves that step, keep an open seed available to a sibling.
+            let name = if callback.reverse { "rfold" } else { "fold" };
+            return collect_fold_seed(&fold.seed, name, minimum, calls);
         }
         Expr::Name(_) | Expr::Field { .. } | Expr::Index { .. } => {
             if let Some(dslx) = bindings.and_then(|lookup| lookup.dslx_reference(expr)) {
@@ -913,7 +924,7 @@ fn collect_projected_with_calls(
             }
             Ok(!items.is_empty())
         }
-        (Expr::For(fold), Some(_)) if fold.annotation.is_none() => {
+        (Expr::For(fold), Some(_)) if fold.takes_type_from_seed() => {
             collect_projected_with_calls(&fold.seed, path, bindings, minimum, calls)
         }
         (Expr::UnrollFor(fold), Some(_)) if fold.annotation.is_none() => {
@@ -1542,6 +1553,24 @@ pub(crate) fn has_concrete_leaf_type(
         &mut None,
         MinimumContext::Siblings(needs_result),
     )?)
+}
+
+/// Whether a callback's accumulator can determine the result of this scalar
+/// expression, including operands that share its type.
+pub(crate) fn has_callback_fold_result(expr: &Expr) -> bool {
+    match expr {
+        Expr::For(fold) => fold.fold_callback.is_some(),
+        Expr::Unary { value, .. }
+        | Expr::Binary {
+            op: BinaryOp::Shr | BinaryOp::Shl,
+            left: value,
+            ..
+        } => has_callback_fold_result(value),
+        Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
+            has_callback_fold_result(left) || has_callback_fold_result(right)
+        }
+        _ => false,
+    }
 }
 
 /// A result-inferred expression with no literal width must wait for a typed

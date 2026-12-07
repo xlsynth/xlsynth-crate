@@ -6,6 +6,8 @@ mod support;
 mod alias_expressions;
 #[path = "frontend/array_concat.rs"]
 mod array_concat;
+#[path = "frontend/array_folds.rs"]
+mod array_folds;
 #[path = "frontend/array_update.rs"]
 mod array_update;
 #[path = "frontend/bit_type_attributes.rs"]

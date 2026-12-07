@@ -23,8 +23,8 @@ use crate::import_structs::ImportBackend;
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
-    context_operands, has_common_bit_type, has_concrete_leaf_type, minimum_operand_type,
-    minimum_type, projected_type_compatible, unify_inferred_members,
+    context_operands, has_callback_fold_result, has_common_bit_type, has_concrete_leaf_type,
+    minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
 use crate::warnings::WarningCollector;
@@ -6004,7 +6004,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             // The surrounding array type can supply the element type of an
             // empty map or of a body such as `zero!()`.
             Expr::UnrollMap(_) | Expr::Range { .. } => true,
-            Expr::For(fold) if fold.annotation.is_none() => contains(&fold.seed),
+            Expr::For(fold) if fold.takes_type_from_seed() => contains(&fold.seed),
+            Expr::For(fold) if let Some(callback) = &fold.fold_callback => {
+                callback.accumulator_type.is_none() && callback.result_type.is_none()
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. }) => has_callback_fold_result(value),
             Expr::UnrollFor(fold) if fold.annotation.is_none() => contains(&fold.seed),
             Expr::Struct { .. }
             | Expr::AppliedStruct { .. }
@@ -6070,6 +6074,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         match expr {
             Expr::UnrollMap(map) => self.map_element_type_witness(map),
+            Expr::For(fold) if let Some(callback) = &fold.fold_callback => {
+                Ok(callback.accumulator_type.is_some()
+                    || callback.result_type.is_some()
+                    || self.fold_result_has_type(expr)?)
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. })
+                if has_callback_fold_result(value) =>
+            {
+                self.fold_result_has_type(value)
+            }
             Expr::Range { start, limit, .. } => Ok(self.concrete_element_type(start, widths)?
                 || self.concrete_element_type(limit, widths)?),
             Expr::SelectedOperand(value) => self.concrete_element_type(value, widths),
@@ -6157,7 +6171,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             }
             for (i, item) in items.iter().enumerate() {
-                if matches!(item, Expr::UnrollMap(_) | Expr::Range { .. })
+                if (matches!(item, Expr::UnrollMap(_) | Expr::Range { .. })
+                    || has_callback_fold_result(item))
                     && self.has_concrete_element_type(item)?
                 {
                     return Ok(CommonTypeHint::FromExpr(i));

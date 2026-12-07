@@ -226,13 +226,23 @@ impl<'a> SourceNode<'a> {
                 Expr::For(fold) => {
                     pending.leave_scope();
                     pending.push(Expression(&fold.body));
-                    pending.push_loop_inputs(
-                        &fold.element,
-                        &fold.accumulator,
-                        &fold.annotation,
-                        &fold.iterable,
-                        &fold.seed,
-                    );
+                    if let Some(callback) = &fold.fold_callback {
+                        pending.extend(callback.result_type.iter().map(Annotation));
+                        pending.bind_pattern(&fold.element);
+                        pending.extend(callback.element_type.iter().map(Annotation));
+                        pending.bind_pattern(&fold.accumulator);
+                        pending.extend(callback.accumulator_type.iter().map(Annotation));
+                        pending.push(Expression(&fold.seed));
+                        pending.push(Iterable(&fold.iterable));
+                    } else {
+                        pending.push_loop_inputs(
+                            &fold.element,
+                            &fold.accumulator,
+                            &fold.annotation,
+                            &fold.iterable,
+                            &fold.seed,
+                        );
+                    }
                 }
                 Expr::Map(map) => {
                     pending.leave_scope();

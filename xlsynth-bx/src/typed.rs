@@ -492,6 +492,8 @@ pub struct TypedFor {
     pub accumulator: Param,
     pub iterable: TypedIterable,
     pub trip_count: usize,
+    /// Visit elements from the end of the iterable for an `rfold`.
+    pub reverse: bool,
     pub seed: TypedExpr,
     pub bindings: Vec<CheckedBinding>,
     pub output: TypedExpr,
@@ -1253,10 +1255,11 @@ impl TypedFor {
         accumulator: Param,
         iterable: TypedIterable,
         trip_count: usize,
+        reverse: bool,
         seed: TypedExpr,
-        bindings: Vec<CheckedBinding>,
-        output: TypedExpr,
+        body: (Vec<CheckedBinding>, TypedExpr),
     ) -> Self {
+        let (bindings, output) = body;
         let mut captures = body_inputs(&bindings, &output);
         let uses_element = captures
             .remove(&element.name)
@@ -1267,6 +1270,7 @@ impl TypedFor {
             accumulator,
             iterable,
             trip_count,
+            reverse,
             seed,
             bindings,
             output,
@@ -1310,6 +1314,11 @@ impl TypedFor {
         for ordinal in 0..self.trip_count {
             locals.clear();
             if self.uses_element {
+                let ordinal = if self.reverse {
+                    self.trip_count - 1 - ordinal
+                } else {
+                    ordinal
+                };
                 let element = match &self.iterable {
                     TypedIterable::Array(_) => array.as_ref()?.get_element(ordinal).ok()?,
                     TypedIterable::Range { start } => {

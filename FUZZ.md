@@ -305,6 +305,12 @@ Compares counted `for` expressions in BX blocks and local functions with pinned 
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_counted_for --sanitizer none`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_fold.rs
+
+Compares BX `fold` and `rfold` against DSLX counted loops that visit the same array in ascending and descending order. Named functions and inline binary lambdas exercise scalar and tuple elements and accumulators, independent widths and signedness, runtime captures, and order-sensitive arithmetic. Casts, `encode`, `one_hot`, and nested builtin calls vary how the callback determines its accumulator width. Seeds vary between runtime inputs, expressions, explicitly typed zero and inferred `zero!()`. Each inferred seed has an explicitly typed positive control. BX block IR results are checked against DSLX constant evaluation, including empty and singleton arrays, and against compiled DSLX IR for nonempty inputs. The target detects incorrect callback argument order, traversal direction, accumulator inference, and capture handling.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_fold -- -max_len=14 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_map_lambda.rs
 
 Compares `map` in BX blocks and local functions with pinned DSLX typechecking, concrete calls, and compiled IR. Named callbacks exercise local functions, inferred width-parametric DSLX imports, and BX callback parameters. Both `map(xs, f)` and `map(xs, |x| f(x))` in BX must produce DSLX's named-map result for the same arrays or typed ranges, including aggregate elements and results. Invalid cases vary arity, element widths, shadowing, and non-array inputs. For untyped literal arrays and ranges, the target checks the actual DSLX element width when typechecking permits a wider named parameter.

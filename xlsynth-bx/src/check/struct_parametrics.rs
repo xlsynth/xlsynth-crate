@@ -733,7 +733,7 @@ impl<'m> BodyChecker<'_, 'm> {
     /// Find constructors whose type can depend on an enclosing result group.
     pub(super) fn contains_type_struct_constructor(&self, expr: &Expr) -> bool {
         match expr {
-            Expr::For(fold) if fold.annotation.is_none() => {
+            Expr::For(fold) if fold.takes_type_from_seed() => {
                 self.contains_type_struct_constructor(&fold.seed)
             }
             Expr::UnrollFor(fold) if fold.annotation.is_none() => {
@@ -913,7 +913,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 };
             }
             Expr::For(fold)
-                if fold.annotation.is_none()
+                if fold.takes_type_from_seed()
                     && self.contains_type_struct_constructor(&fold.seed) =>
             {
                 return self.with_dslx_value_context(|checker| {

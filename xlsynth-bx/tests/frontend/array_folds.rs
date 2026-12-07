@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::support::search_paths;
+use std::{error::Error, fs};
+use tempfile::tempdir;
+use xlsynth_bx::{
+    ResetBehavior, check_module, check_source_with_options, compile, empty_package, parse_module,
+};
+use xlsynth_pir::IrValue;
+use xlsynth_pir::block2fn::combinational_block_to_fn;
+use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
+
+#[test]
+fn callbacks_infer_the_seed_without_a_result_annotation() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn append_digit(acc: u16, digit: u8) -> u16 { acc * u16:10 + (digit as u16) }
+fn sum_with_bias(xs: u8[3], bias: u8) -> u8 {
+    type Carry = u16;
+    let wide_bias: Carry = bias as Carry;
+    let sum = fold(xs, zero!(), |acc, x| acc + wide_bias + (x as Carry));
+    sum as u8
+}
+const DIGITS = [u8:1, u8:2, u8:3];
+const FORWARD = fold(DIGITS, zero!(), append_digit);
+const BACKWARD = rfold(DIGITS, zero!(), append_digit);
+const SUM = fold(DIGITS, zero!(), |acc, digit| acc + (digit as u16));
+const ANNOTATED = fold(DIGITS, zero!(), |acc, digit| -> u32 { acc + (digit as u32) });
+const INITIAL = rfold(u8[0]:[], u32:19, |acc, digit| acc + (digit as u32));
+const SPAN = rfold(u8:2..=u8:4, zero!(), append_digit);
+const ENCODED = rfold([u3:4, u3:1], zero!(), |acc, x| acc + encode(x));
+const_assert!(FORWARD == u16:123);
+const_assert!(BACKWARD == u16:321);
+const_assert!(SUM == u16:6);
+const_assert!(ANNOTATED == u32:6);
+const_assert!(INITIAL == u32:19);
+const_assert!(SPAN == u16:432);
+const_assert!(ENCODED == u2:2);
+const_assert!(sum_with_bias(DIGITS, u8:1) == u8:9);
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
+fn fold_seeds_get_context_from_a_sibling_or_an_enclosing_step() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+const XS = [u8:1, u8:2];
+const LEFT = [fold(XS, zero!(), |a, x| a), u16:3];
+const RIGHT = [u16:3, rfold(XS, zero!(), |a, x| a)];
+const STEPS = [fold(XS, zero!(), |a, x| a), rfold(XS, zero!(), |a, x| a + x)];
+const NESTED = fold([u16:5], rfold(XS, zero!(), |a, x| a), |a, x| a + x);
+fn id<N:u32>(x:uN[N]) -> uN[N] { x }
+const GENERIC = id(fold(XS, zero!(), |a, x| a + x));
+const WRAPPED = [fold(XS, zero!(), |a, x| a), rfold(XS, zero!(), |a, x| a + x) + 1];
+const_assert!(LEFT == [u16:0, u16:3]);
+const_assert!(RIGHT == [u16:3, u16:0]);
+const_assert!(STEPS == [u8:0, u8:3]);
+const_assert!(NESTED == u16:5);
+const_assert!(GENERIC == u8:3);
+const_assert!(WRAPPED == [u8:0, u8:4]);
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
+fn runtime_folds_emit_counted_loops_and_capture_block_inputs() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+#[allow(combinational_block)]
+block sample(xs: u8[3], start: u16, bias: u8) -> (u16,u16) {
+    let left = fold(xs, start, |acc, x| acc * u16:10 + ((x + bias) as u16));
+    let right = rfold(xs, start, |acc, x| acc * u16:10 + ((x + bias) as u16));
+    (left, right)
+}
+"#;
+    let package = compile(source, empty_package("digits"), ResetBehavior::default())?;
+    xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
+    let trips = package
+        .members
+        .iter()
+        .flat_map(|m| &m.graph().nodes)
+        .filter_map(|n| match &n.payload {
+            NodePayload::CountedFor {
+                trip_count, stride, ..
+            } => Some((*trip_count, *stride)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(trips, [(3, 1), (3, 1)]);
+    let block = package.get_block("sample").ok_or("missing sample block")?;
+    let function = combinational_block_to_fn(block)?;
+    let args = [
+        IrValue::parse_typed("[bits[8]:1,bits[8]:2,bits[8]:3]")?,
+        IrValue::make_ubits(16, 5)?,
+        IrValue::make_ubits(8, 1)?,
+    ];
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &args),
+        IrValue::parse_typed("(bits[16]:5234, bits[16]:5432)")?
+    );
+    Ok(())
+}
+
+#[test]
+fn later_lambda_annotations_can_use_earlier_parameters() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("rows.bx"),
+        r#"
+pub fn last_row(rows: u8[2][2], acc: u8[3]) -> u8[2] {
+    fold(rows, zero!(), |acc: u8[2], x: u8[array_size(acc)]| -> u8[array_size(x)] { x })
+}
+"#,
+    )?;
+    let source = r#"
+use rows;
+const_assert!(rows::last_row([[u8:1, u8:2], [u8:3, u8:4]], zero!()) == [u8:3, u8:4]);
+const_assert!(fold([1, 2], u8:0, |acc, x: u8| acc + x) == u8:3);
+"#;
+    check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    Ok(())
+}
+
+#[test]
+fn folds_check_step_types_even_on_empty_arrays() -> Result<(), Box<dyn Error>> {
+    for call in [
+        "fold(xs, u16:0, |acc, x| x)",
+        "rfold(xs, u16:0, |acc, x: u16| acc + x)",
+        "fold(xs, u16:0, unary)",
+        "rfold(xs, u16:0, |acc, x| -> u16 { false })",
+    ] {
+        let source =
+            format!("fn unary(x: u16) -> u16 {{ x }} fn probe(xs: u8[0]) -> u16 {{ {call} }}");
+        assert!(
+            check_module(&parse_module(&source)?).is_err(),
+            "accepted {call}"
+        );
+    }
+    let ambiguous = r#"const AMBIGUOUS = fold([u8:1], zero!(), |acc, x| acc);"#;
+    assert!(check_module(&parse_module(ambiguous)?).is_err());
+    let impure = r#"
+block child(clk, x: u8) -> u8 { reg q: u8 = 0; q := x; q }
+block probe(clk, xs: u8[0]) -> u8 { fold(xs, u8:0, |acc, x| child(acc + x)) }
+"#;
+    let error = check_module(&parse_module(impure)?).unwrap_err();
+    assert!(error.contains("block 'child'"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn bx_libraries_preserve_callback_scope_and_custom_fold_functions() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("digits.bx"),
+        r#"
+type Carry = u16;
+fn append(acc: Carry, x: u8) -> Carry { acc * Carry:10 + (x as Carry) }
+pub fn backwards(xs: u8[3]) -> Carry {
+    rfold(xs, zero!(), |a: Carry, x| -> Carry { append(a, x) })
+}
+pub fn fold(a: u8, b: u8, c: u8) -> u8 { a + b + c }
+"#,
+    )?;
+    fs::write(
+        dir.path().join("math.x"),
+        r#"
+pub fn append_digit(acc: u16, digit: u8) -> u16 { acc * u16:10 + (digit as u16) }
+pub fn add_digit<N: u32>(acc: uN[N], digit: u8) -> uN[N] { acc + (digit as uN[N]) }
+pub fn add<N: u32>(acc: uN[N], digit: uN[N]) -> uN[N] { acc + digit }
+"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let source = r#"
+use digits;
+use math;
+fn combine<F: fn(u16, u8) -> u16>(xs: u8[3]) -> u16 { fold(xs, zero!(), F) }
+fn append(a: u16, x: u8) -> u16 { a * u16:10 + (x as u16) }
+const XS = [u8:1, u8:2, u8:3];
+const VIA_DSLX = rfold(XS, zero!(), math::append_digit);
+const_assert!(VIA_DSLX == u16:321);
+const VIA_SPECIALIZATION = fold(XS, zero!(), math::add_digit<16>);
+const_assert!(VIA_SPECIALIZATION == u16:6);
+const VIA_ELEMENT = fold(XS, zero!(), math::add);
+const_assert!(VIA_ELEMENT == u8:6);
+const_assert!(digits::backwards(XS) == u16:321);
+const_assert!(combine<append>(XS) == u16:123);
+const_assert!(digits::fold(u8:1, u8:2, u8:3) == u8:6);
+"#;
+    check_source_with_options(source, &options)?;
+    check_source_with_options(
+        r#"
+use digits::fold;
+const ARG = u8:3;
+const_assert!(fold(u8:1, u8:2, ARG) == u8:6);
+"#,
+        &options,
+    )?;
+    Ok(())
+}

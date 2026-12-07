@@ -249,18 +249,9 @@ impl BindingInference<'_, '_> {
         }
     }
 
-    pub(super) fn refinements(mut self) -> Result<Refinements, String> {
-        if self.record_work > crate::check::MAX_TYPE_SIZE {
-            return Err(format!(
-                "record field inference exceeds the expansion limit of {}",
-                crate::check::MAX_TYPE_SIZE
-            ));
-        }
-        let mut solved = Refinements::default();
-        if self.literals.is_empty() && self.contextual_calls.is_empty() {
-            return Ok(solved);
-        }
-        self.finish_native_probes(&mut solved);
+    /// Solve exact width and signedness evidence before applying literal
+    /// defaults.
+    fn exact_dimensions(&mut self) -> Result<(Dimension<bool>, Dimension<usize>), String> {
         let mut sign = Dimension::new(self.nodes.len());
         let mut width = Dimension::new(self.nodes.len());
         for (a, b) in std::mem::take(&mut self.same_width) {
@@ -294,6 +285,36 @@ impl BindingInference<'_, '_> {
         }
 
         self.propagate_builtin_widths(&mut width)?;
+        Ok((sign, width))
+    }
+
+    /// Recover the type of an open fold accumulator from exact callback
+    /// constraints.
+    pub(super) fn exact_type(mut self, term: Term) -> Result<Option<Type>, String> {
+        let (mut sign, mut width) = self.exact_dimensions()?;
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        Ok(self.term_type(
+            term,
+            &mut Some((&mut sign, &mut width)),
+            &mut NominalTypeUse::Live,
+            crate::check::MAX_ELABORATION_DEPTH,
+            &mut remaining,
+        ))
+    }
+
+    pub(super) fn refinements(mut self) -> Result<Refinements, String> {
+        if self.record_work > crate::check::MAX_TYPE_SIZE {
+            return Err(format!(
+                "record field inference exceeds the expansion limit of {}",
+                crate::check::MAX_TYPE_SIZE
+            ));
+        }
+        let mut solved = Refinements::default();
+        if self.literals.is_empty() && self.contextual_calls.is_empty() {
+            return Ok(solved);
+        }
+        self.finish_native_probes(&mut solved);
+        let (mut sign, mut width) = self.exact_dimensions()?;
 
         // A generic call may need a later argument or result use to
         // supply its full type. Finish these probes before inserting

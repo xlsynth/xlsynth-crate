@@ -7,10 +7,10 @@ use super::{
     BUILTIN_PREFIX, Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver,
     ResultContext, StructTable,
 };
-use crate::ast::{Block, Expr, Stmt, Type};
+use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
 use crate::typed::{ConstantFunctions, TypedExprKind};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 mod calls;
@@ -549,6 +549,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &'s mut self,
         uses_scalar_context: bool,
         prior: &'s Refinements,
+        lookup_names: Option<BTreeSet<&str>>,
     ) -> BindingInference<'s, 'm> {
         let unqualified_builtin_map = self.is_builtin_map("map", |_| false).unwrap_or(false);
         let callbacks = self
@@ -605,17 +606,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             block_position: self.block_position,
             shadows: Vec::new(),
         };
-        for (name, ty) in &self.values {
+        let mut add_value = |name: &str, ty: &Type, value: Option<&super::TypedExpr>| {
             let term = infer.canonical(ty);
-            let literal = self
-                .function_values
-                .get(name)
-                .and_then(|typed| match &typed.kind {
-                    TypedExprKind::Literal(value) => Some((typed, value)),
-                    _ => None,
-                });
+            let literal = value.and_then(|typed| match &typed.kind {
+                TypedExprKind::Literal(value) => Some((typed, value)),
+                _ => None,
+            });
             infer.names.insert(
-                name.clone(),
+                name.to_owned(),
                 expressions::Local {
                     ty: term,
                     boolean: literal.and_then(|(_, value)| value.to_bool().ok()),
@@ -627,8 +625,67 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     }),
                 },
             );
+        };
+        if let Some(names) = lookup_names {
+            for &name in &names {
+                if let Some(value) = self
+                    .loop_values
+                    .get(name)
+                    .or_else(|| self.function_values.get(name))
+                {
+                    add_value(name, &value.ty, Some(value));
+                } else if let Some(ty) = self.values.get(name) {
+                    add_value(name, ty, None);
+                }
+            }
+            for name in names {
+                if let Some(alias) = self.local_type_aliases.get(name) {
+                    let term = infer.canonical(&alias.ty);
+                    infer.aliases.insert(name.to_owned(), term);
+                }
+            }
+        } else {
+            for (name, ty) in &self.values {
+                add_value(name, ty, self.function_values.get(name));
+            }
         }
         infer
+    }
+
+    /// Propagate constraints from the typed element and step through its
+    /// accumulator parameter and result before materializing an open seed.
+    pub(super) fn fold_carry_type(
+        &mut self,
+        fold: &ForLoop,
+        element: &Type,
+    ) -> Result<Option<Type>, String> {
+        let prior = Refinements::default();
+        let annotations = fold.fold_callback.iter().flat_map(|callback| {
+            callback
+                .element_type
+                .iter()
+                .chain(&callback.accumulator_type)
+                .chain(&callback.result_type)
+        });
+        let names = std::iter::once(SourceNode::Expression(&fold.body))
+            .chain(annotations.map(SourceNode::Annotation))
+            .flat_map(SourceNode::free_lookup_names)
+            .collect();
+        let mut infer = self.binding_inference(true, &prior, Some(names));
+        let element = infer.canonical(element);
+        let carry = infer.fresh();
+        infer.counted_body(fold, element, carry, None);
+        infer.exact_type(carry)
+    }
+
+    /// Determine whether a callback fold can establish its own result before
+    /// choosing the operand that supplies a common type to its siblings.
+    pub(super) fn fold_result_has_type(&mut self, expr: &Expr) -> Result<bool, String> {
+        let prior = Refinements::default();
+        let names = SourceNode::Expression(expr).free_lookup_names().collect();
+        let mut infer = self.binding_inference(true, &prior, Some(names));
+        let result = infer.expr(expr, None);
+        Ok(infer.exact_type(result)?.is_some())
     }
 
     /// Retry constexpr selection when a later use determines a selector input's
@@ -648,7 +705,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut constant_budgets = super::ConstantBudgets::default();
         let mut remaining = super::MAX_TYPE_SIZE;
         loop {
-            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior);
+            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior, None);
             infer.constant_functions = constant_functions.take();
             infer.constant_budgets = std::mem::take(&mut constant_budgets);
             infer.statements(statements);

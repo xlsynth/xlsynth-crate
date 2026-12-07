@@ -381,6 +381,9 @@ macro_rules! annotation_walk {
                                 Expr::For(fold) => {
                                     pending.extend([Self::Value(&$($mut)? fold.body), Self::Value(&$($mut)? fold.seed), Self::Iterable(&$($mut)? fold.iterable)]);
                                     pending.extend(fold.annotation.$iter().flat_map(|(element, accumulator)| [Self::Annotation(element), Self::Annotation(accumulator)]));
+                                    if let Some(callback) = &$($mut)? fold.fold_callback {
+                                        pending.extend(callback.accumulator_type.$iter().chain(callback.element_type.$iter()).chain(callback.result_type.$iter()).map(Self::Annotation));
+                                    }
                                 }
                                 Expr::UnrollFor(fold) => {
                                     pending.extend([Self::Value(&$($mut)? fold.result), Self::Value(&$($mut)? fold.seed), Self::Iterable(&$($mut)? fold.iterable)]);

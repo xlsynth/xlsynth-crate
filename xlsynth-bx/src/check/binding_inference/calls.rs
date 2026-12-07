@@ -739,11 +739,8 @@ impl<'m> BindingInference<'_, 'm> {
             );
         } else if let Ok(Some((subject, member))) = self.resolver.lookup(name) {
             let arguments = self.native_parametric_arguments(&subject, &member, parametrics);
-            if let Some((arguments, _)) = &arguments
-                && arguments
-                    .iter()
-                    .flatten()
-                    .any(|arg| matches!(arg, BoundParametricArgument::Type(_)))
+            if self.resolver.function_has_parametrics(&subject, &member)
+                && let Some((arguments, _)) = &arguments
                 && let Some(signature) = self.private_type_probe().and_then(|probe| {
                     probe
                         .resolver

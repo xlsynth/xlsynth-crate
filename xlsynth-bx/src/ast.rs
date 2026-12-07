@@ -994,7 +994,7 @@ impl Expr {
     /// seed.
     pub(crate) fn unannotated_loop_seed(&self) -> Option<&Expr> {
         match self {
-            Self::For(fold) if fold.annotation.is_none() => Some(&fold.seed),
+            Self::For(fold) if fold.takes_type_from_seed() => Some(&fold.seed),
             Self::UnrollFor(fold) if fold.annotation.is_none() => Some(&fold.seed),
             _ => None,
         }
@@ -1034,10 +1034,32 @@ pub struct ForLoop {
     pub element: BindingPattern,
     pub accumulator: BindingPattern,
     pub annotation: Option<(Type, Type)>,
+    pub fold_callback: Option<FoldCallback>,
     pub iterable: ForIterable,
     pub body: Expr,
     pub seed: Expr,
 }
+
+impl ForLoop {
+    /// Whether carry inference may substitute the seed for the loop result.
+    /// Callback folds can additionally obtain a concrete type from their step.
+    pub(crate) fn takes_type_from_seed(&self) -> bool {
+        self.annotation.is_none() && self.fold_callback.is_none()
+    }
+}
+
+/// Direction and optional callback annotations from a `fold` or `rfold` call.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct FoldCallback {
+    pub reverse: bool,
+    pub accumulator_type: Option<Type>,
+    pub element_type: Option<Type>,
+    pub result_type: Option<Type>,
+}
+
+/// Hygienic arguments in the generated loop body for a named fold callback.
+pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
+pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
 
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

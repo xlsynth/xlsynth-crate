@@ -772,11 +772,11 @@ struct type or a braced constructor such as `{Config { gain: u8:4 }}`.
 
 #### Callable parameters
 
-Declare callable parameters between angle brackets in the order callers will supply them. Give each callback its argument and result types. As with a local function declaration, omitting the result annotation means `()`. Inside the function body, invoke the parameter directly or pass a unary parameter as the callback in `map(xs, F)`.
+Declare callable parameters between angle brackets in the order callers will supply them. Give each callback its argument and result types. As with a local function declaration, omitting the result annotation means `()`. Inside the function body, invoke the parameter directly, pass a unary callback to `map(xs, F)`, or pass a binary callback to `fold(xs, seed, F)` or `rfold(xs, seed, F)`.
 
 ```text
 fn fold4<F: fn(u16, u16) -> u16>(xs: u16[4], seed: u16) -> u16 {
-    for (x, acc) in xs { F(acc, x) }(seed)
+    fold(xs, seed, F)
 }
 
 fn add16(a: u16, b: u16) -> u16 { a + b }
@@ -793,8 +793,9 @@ Callable parameters can share a declaration with value parametrics. For example,
 that order at `apply<8, inc>(x)`. Invoke the callback in the function body.
 Defaults and type dimensions can call earlier pure BX functions, including
 helpers from imported BX modules. Callable parameters cannot be assigned to a
-`let`, returned, or forwarded to another template. Inline lambdas remain
-available in `map` expressions. Callable parameters are a BX extension.
+`let`, returned, or forwarded to another template. Inline lambdas are
+available in `map`, `fold`, and `rfold` expressions. Callable parameters are
+a BX extension.
 
 ### Range expressions
 
@@ -859,6 +860,34 @@ xlsynth-driver bx2ir offsets.bx > offsets.ir
 opt_main offsets.ir > offsets.opt.ir
 xlsynth-driver block2sv offsets.opt.ir > offsets.sv
 ```
+
+### Folding an array
+
+Use `fold(xs, seed, step)` to visit an array from first to last, or
+`rfold(xs, seed, step)` to visit it from last to first. A constant integer
+range also works as the iterable. Both call
+`step(accumulator, element)` and return the final accumulator. The callback
+can be a named function or a two-parameter lambda that captures enclosing
+values. Its result has the accumulator's type, which can differ from the
+element type.
+
+```text
+fn append_digit(acc: u16, digit: u8) -> u16 {
+    acc * u16:10 + (digit as u16)
+}
+
+const DIGITS = [u8:1, u8:2, u8:3];
+const FORWARD = fold(DIGITS, zero!(), append_digit);    // u16:123
+const BACKWARD = rfold(DIGITS, zero!(), append_digit);  // u16:321
+const SUM = fold(DIGITS, zero!(), |acc, x| acc + (x as u16));  // u16:6
+```
+
+Here both the named function and the lambda give the seed `zero!()` the type
+`u16`. A seed such as `u16:0` can supply the type itself. An empty array
+returns the seed, and BX still typechecks the callback. Nonempty folds lower
+to the same XLS IR `counted_for` used by an explicit loop. In DSLX the
+forward form is `for (x, acc) in xs { step(acc, x) }(seed)`, and the reverse
+form traverses `array_rev(xs)`.
 
 ### Counted for expressions
 

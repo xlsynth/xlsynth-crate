@@ -3,8 +3,8 @@
 use super::conditions::ScalarConstant;
 use super::{BindingInference, InferredLiteral, Member, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, LetBinding, MatchPattern, ScopeStatement, Stmt,
-    Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, LetBinding, MatchPattern, ScopeStatement,
+    Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::{TypedExpr, TypedExprKind};
@@ -272,6 +272,40 @@ impl BindingInference<'_, '_> {
         for (name, local) in bindings {
             self.install_local(name, local);
         }
+    }
+
+    /// Link the step's parameters and result to the caller's element and carry.
+    pub(super) fn counted_body(
+        &mut self,
+        fold: &ForLoop,
+        element: Term,
+        carry: Term,
+        binding: Option<&str>,
+    ) {
+        self.scoped(|this| {
+            if let Some((element_ty, carry_ty)) = &fold.annotation {
+                this.require(element, element_ty);
+                this.require(carry, carry_ty);
+            }
+            let callback = fold.fold_callback.as_ref();
+            if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
+                this.require(carry, ty);
+            }
+            this.pattern(&fold.accumulator, carry, None);
+            if let Some(ty) = callback.and_then(|c| c.element_type.as_ref()) {
+                this.require(element, ty);
+            }
+            this.pattern(&fold.element, element, None);
+            if let Some(ty) = fold
+                .fold_callback
+                .as_ref()
+                .and_then(|c| c.result_type.as_ref())
+            {
+                this.require(carry, ty);
+            }
+            let body = this.expr(&fold.body, binding);
+            this.same(carry, body);
+        });
     }
 
     /// A literal whose type is already fixed by its initializer has no open
@@ -708,16 +742,7 @@ impl BindingInference<'_, '_> {
                 let (array, _) = self.iterable(&fold.iterable);
                 let elem = self.member(array, Member::Element);
                 let acc = self.expr(&fold.seed, binding);
-                self.scoped(|this| {
-                    if let Some((elem_ty, acc_ty)) = &fold.annotation {
-                        this.require(elem, elem_ty);
-                        this.require(acc, acc_ty);
-                    }
-                    this.pattern(&fold.element, elem, None);
-                    this.pattern(&fold.accumulator, acc, None);
-                    let body = this.expr(&fold.body, binding);
-                    this.same(acc, body);
-                });
+                self.counted_body(fold, elem, acc, binding);
                 acc
             }
             Expr::UnrollFor(fold) => {
