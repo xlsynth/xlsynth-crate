@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use counter_decr_block::br_counter_decr;
+
+#[invariant]
+block default_decrement(clk, rst, reinit: bool, initial_value: u1, decr_valid: bool, decr: u1) -> bool {
+    reg count: u1;
+    let base = if reinit { initial_value } else { count };
+    let projected = base ^ (decr_valid && decr);
+    count := if rst { initial_value } else { projected };
+    let out = br_counter_decr(reinit, initial_value, decr_valid, decr);
+    out.value == count && out.value_next == projected
+}
+
+// Count modulo six, including decrements from a newly selected initial value.
+#[invariant]
+block wrapping_decrement(clk, rst, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    reg count: u3;
+    let initial = if initial_value <= 5 { initial_value } else { u3:5 };
+    let base = if reinit { initial } else { count };
+    let amount = if decr_valid { decr } else { u2:0 };
+    let projected = (((base as u4) + 6 - (amount as u4)) % 6) as u3;
+    count := if rst { initial } else { projected };
+    let out = br_counter_decr<3, 2, 5, 3>(reinit, initial, decr_valid, decr);
+    out.value == count && out.value_next == projected && count <= 5
+}
+
+// With simultaneous reinit and decrement disabled, reinit replaces the
+// count. Leave the disabled payload unconstrained, including encoding 3.
+#[invariant]
+block saturating_decrement(clk, rst, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    reg count: u3;
+    let amount = if decr_valid && decr > 2 { u2:2 } else { decr };
+    let projected = if reinit {
+        initial_value
+    } else if !decr_valid {
+        count
+    } else if count < (amount as u3) {
+        u3:0
+    } else {
+        count - (amount as u3)
+    };
+    count := if rst { initial_value } else { projected };
+    let out = br_counter_decr<3, 2, 7, 2, false, true>(reinit, initial_value, decr_valid, amount);
+    out.value == count && out.value_next == projected
+}

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Synchronous reset samples the initial_value input.
+#![allow(block_reset_signal)]
+
+use counter::Output;
+use counter_decr::counter_decr_step;
+
+// Bedrock's decrement-only counter. MAX_VALUE and MAX_DECREMENT default to
+// all ones at their respective port widths. Bound each valid decrement by
+// MAX_DECREMENT and initial_value by MAX_VALUE.
+pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 as bits[V])},
+                          MAX_DECREMENT: bits[D] = {!(0 as bits[D])}, REINIT_AND_DECR: bool = {true},
+                          SATURATE: bool = {false}>
+    (clk, rst, reinit: bool, initial_value: bits[V], decr_valid: bool, decr: bits[D]) -> Output<V> {
+    const_assert!(D >= 1 && D <= V);
+    const_assert!((MAX_VALUE >> (V - 1)) == 1 && (MAX_DECREMENT >> (D - 1)) == 1);
+    const_assert!((MAX_DECREMENT as bits[V]) <= MAX_VALUE);
+    reg value: bits[V];
+    let (output, next) = counter_decr_step<V, D, REINIT_AND_DECR, SATURATE>(
+        MAX_VALUE, value, rst, reinit, initial_value, decr_valid, decr);
+    value := next;
+    output
+}
