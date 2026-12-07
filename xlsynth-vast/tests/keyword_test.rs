@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_vast::is_system_verilog_keyword;
+use xlsynth_vast::{DataKind, VastFile, VastFileType, is_system_verilog_keyword};
 
 #[test]
 fn recognizes_keywords_from_each_supported_language_revision() {
@@ -46,7 +46,6 @@ fn keyword_recognition_is_exact_and_case_sensitive() {
 
 #[test]
 fn rejects_keywords_across_declaration_scopes() {
-    use xlsynth_vast::{VastFile, VastFileType};
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("top");
     let ty = file.make_bit_vector_type(8, false).unwrap();
@@ -76,18 +75,16 @@ fn rejects_keywords_across_declaration_scopes() {
 
 #[test]
 fn verilog_allows_system_verilog_only_names() {
-    use xlsynth_vast::{VastFile, VastFileType};
     let mut file = VastFile::new(VastFileType::Verilog);
     let module = file.add_module("logic");
     let ty = file.make_scalar_type();
     file.add_wire(module, "bit", &ty).unwrap();
     assert!(file.add_reg(module, "wire", &ty).is_err());
-    assert_eq!(file.emit(), "module logic;\n  wire bit;\nendmodule\n");
+    assert_eq!(file.emit(), include_str!("goldens/verilog_names.golden.v"));
 }
 
 #[test]
 fn escaped_names_are_consistent_in_declarations_and_references() {
-    use xlsynth_vast::{DataKind, VastFile, VastFileType};
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("priority");
     assert_eq!(file.module_name(module), "priority");
@@ -111,20 +108,17 @@ fn escaped_names_are_consistent_in_declarations_and_references() {
         .unwrap();
     file.add_member_instantiation(top, inst).unwrap();
     file.generate_add_localparam(inner, "value", &param.to_expr());
-    let sv = file.emit();
-    assert!(sv.contains(r"localparam logic \reg  = \wire ;"), "{sv}");
-    assert!(sv.contains(r"localparam value = \reg ;"), "{sv}");
-    assert!(sv.contains(r"begin : \case "), "{sv}");
-    assert!(sv.contains(r"\priority  u_child ("), "{sv}");
+    assert_eq!(file.emit(), include_str!("goldens/escaped_names.golden.sv"));
 }
 
 #[test]
 fn escapes_both_identifiers_in_qualified_types() {
-    use xlsynth_vast::{VastFile, VastFileType};
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("top");
     let ty = file.make_extern_package_type("package", "reg");
     file.add_input(module, "data", &ty).unwrap();
-    let sv = file.emit();
-    assert!(sv.contains(r"\package ::\reg  data"), "{sv}");
+    assert_eq!(
+        file.emit(),
+        include_str!("goldens/qualified_type.golden.sv")
+    );
 }

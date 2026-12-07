@@ -747,7 +747,8 @@ fn emit_declaration_without_semicolon(
 fn emit_generate(file: &VastFile, handle: GenerateLoop) -> String {
     let generate = &file.ast.generates[handle.0.index];
     let label = generate.label.as_ref().map_or_else(String::new, |name| {
-        format!(" : {}", emit_identifier(file, name))
+        // The following newline terminates an escaped block label.
+        format!(" : {}", emit_identifier(file, name).trim_end())
     });
     let name = emit_identifier(file, &generate.name);
     let mut result = format!(
