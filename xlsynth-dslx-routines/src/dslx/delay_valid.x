@@ -33,7 +33,7 @@ pub fn delay_valid_step<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
         out_valid_stages,
         out_stages,
     };
-    let data = unroll_for! (i, data): (u32, bits[W * N]) in 0..N {
+    let data = for (i, data): (u32, bits[W * N]) in 0..N {
         if out_valid_stages[i+:u1] || (FIRST_STAGE_UNGATED && i == 0) {
             bit_slice_update(data, i * W, out_stages[(i * W)+:bits[W]])
         } else {

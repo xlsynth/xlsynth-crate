@@ -18,10 +18,10 @@ pub fn arb_rr_step<N: u32>
     -> (bits[N], bits[N]) {
     const_assert!(N >= 1);
     // Only requesters above the last winner participate before the search wraps.
-    let first_pass = unroll_for! (i, pending): (u32, bits[N]) in 0..N {
+    let first_pass = for (i, pending): (u32, bits[N]) in 0..N {
         bit_slice_update(pending, i, request[i+:u1] && (last_grant >> i) == 0)
     }(bits[N]:0);
-    let grant = unroll_for! (i, winners): (u32, bits[N]) in 0..N {
+    let grant = for (i, winners): (u32, bits[N]) in 0..N {
         // Before wraparound, only lower first-pass requests take precedence.
         // After wrapping, also defer to every first-pass request above this lane.
         // Bedrock always considers lane zero on this wrapped pass.

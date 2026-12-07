@@ -37,7 +37,7 @@ fn encoder_basis_rows<W: u32>() -> bits[W][enc::parity_width(W)] {
     const R = enc::parity_width(W);
     for (i, rows): (u32, bits[W][R]) in 0..W {
         let column = enc::ecc_secded_encode(bits[W]:1 << i).parity;
-        unroll_for! (r, updated): (u32, bits[W][R]) in 0..R {
+        for (r, updated): (u32, bits[W][R]) in 0..R {
             update(updated, r, bit_slice_update(updated[r], i, column[r+:u1]))
         }(rows)
     }([0, ...])
@@ -72,7 +72,7 @@ fn channel_matrix<W: u32>(data: bits[W], parity_error: bits[enc::parity_width(W)
     const R = enc::parity_width(W);
     const ROWS = encoder_basis_rows<W>();
     const VALID_COLUMNS = single_bit_columns<W>();
-    let expected_parity = unroll_for! (r, parity): (u32, bits[R]) in 0..R {
+    let expected_parity = for (r, parity): (u32, bits[R]) in 0..R {
         bit_slice_update(parity, r, xor_reduce(data & ROWS[r]))
     }(0);
     let encoded = enc::ecc_secded_encode(data);
