@@ -3867,9 +3867,9 @@ xlsynth-driver ir-fn-lean-prepare --lhs lhs.ir --rhs rhs.ir --output-dir target-
 
 Checks a named theorem in a Lean module against a bundle from `ir-fn-lean-prepare`.
 The driver generates a wrapper that imports the proof module and assigns the
-selected theorem to `UserProof.equivalent : Target.Equivalent`. The independent
-verifier checks the compiled proof against the original target, rejects unproved
-assumptions, and replays native Boolean checks used by tactics.
+selected theorem to `UserProof.equivalent : Target.Equivalent`. The verifier
+checks the compiled proof against the original target and runs the
+[equivalence proof audit](../xlsynth-lean/README.md#equivalence-proof-audit).
 
 ```bash
 xlsynth-driver ir-fn-lean-check --target-dir target-lean --lean /path/to/lean \
@@ -3879,7 +3879,7 @@ xlsynth-driver ir-fn-lean-check --target-dir target-lean --lean /path/to/lean \
 - `--target-dir <DIR>` and `--lean <PATH>` select the prepared target and Lean executable. Both are required.
 - `--proof <PATH>` is the required Lean module defining the theorem.
 - `--proof-theorem <NAME>` is the required Lean declaration name, including its namespace, such as `AdderProof.equivalent`.
-- `--reject-native-checks` requires the theorem and its dependencies to use only `propext`, `Classical.choice`, and `Quot.sound`. By default the verifier also accepts closed Boolean checks that it successfully replays with compiled Lean.
+- `--reject-native-checks` allows only `propext`, `Classical.choice` and `Quot.sound` throughout the proof's dependencies. By default the verifier also accepts native Boolean checks that replay successfully.
 - `--proof-root <DIR>` resolves Lean module paths and defaults to the directory containing `--proof`.
 - `--proof-source <PATH>` supplies an additional module imported by the proof or its dependencies. Repeat for each additional module.
 - `--work-dir <DIR>` keeps the staged proof and compiled modules in an empty directory. The default is temporary.
@@ -3936,9 +3936,16 @@ without a Lake project.
 `bv_decide` uses Lean's default solver lookup, which finds the bundled CaDiCaL
 beside the Lean executable.
 
-A successful result has status `accepted_by_lean` and `audit_performed: false`.
-The command performs no axiom audit; Lean's ordinary acceptance of axioms and
-`sorry` applies.
+The verifier checks the exact original goal and runs the same
+[audit](../xlsynth-lean/README.md#equivalence-proof-audit) as
+`ir-fn-lean-check` in its default mode. The gate command has no
+`--reject-native-checks` flag.
+
+Successful JSON results retain status `accepted_by_lean`, set
+`audit_performed` to `true` and include `native_checks_replayed`, the number
+of distinct native checks replayed, including those in the generated target.
+Rerun older results with `audit_performed` false before relying on the audit.
+Proof failures omit the count.
 
 ### `g8r-ir-equiv`
 

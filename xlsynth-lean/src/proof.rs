@@ -147,8 +147,8 @@ pub enum LeanIrAxiomPolicy {
 pub struct LeanProofOutput {
     /// Version string reported by the selected Lean executable.
     pub lean_version: String,
-    /// Number of distinct native Boolean axioms replayed by the IR audit.
-    /// AIG proof checks omit the audit and return `None`.
+    /// Number of distinct native Boolean axioms replayed across the target
+    /// and proof. Successful checks always return `Some`, including `Some(0)`.
     pub native_checks_replayed: Option<usize>,
     /// Combined standard output from the compilation steps.
     pub stdout: String,
@@ -228,8 +228,10 @@ pub fn prepare_equivalence_target(
 /// mode and compiled in dependency order. Solver selection is left to Lean's
 /// default lookup.
 ///
-/// Lean's normal acceptance policy applies, including its treatment of axioms
-/// and `sorry`. This function does not audit the proof or sandbox Lean.
+/// The verifier rechecks the theorem against the prepared target and audits
+/// its transitive dependencies. It accepts only `propext`, `Classical.choice`,
+/// `Quot.sound` and closed Boolean checks it successfully replays using Lean's
+/// compiler. A reachable `sorry` fails. This function does not sandbox Lean.
 pub fn run_equivalence_proof(
     lean_executable: &Path,
     target_root: &Path,
@@ -321,7 +323,7 @@ fn run_prepared_proof(
     let lean_executable = resolve_lean_executable(lean_executable)?;
     let work_root = absolute_path(work_root)?;
     prepare_empty_work_directory(&work_root)?;
-    let (ir_audit, fixed_files) = match proof_sources {
+    let (ir_selection, fixed_files) = match proof_sources {
         ProofInputs::Aig(_) => (None, &[][..]),
         ProofInputs::Ir(ir, policy) => (Some((&ir.theorem, policy)), FIXED_IR_PROOF_FILES),
     };
@@ -380,7 +382,7 @@ fn run_prepared_proof(
         &work_root,
         target_objects,
         &proof_modules,
-        ir_audit,
+        ir_selection,
         &mut result,
     )
     .map_err(|error| LeanProofFailure::with_output(error, &result))?;
@@ -426,7 +428,7 @@ fn verify_compiled_proof(
     work_root: &Path,
     target_objects: BTreeMap<PathBuf, Vec<u8>>,
     proof_modules: &[PathBuf],
-    ir_audit: Option<(&LeanTheoremName, LeanIrAxiomPolicy)>,
+    ir_selection: Option<(&LeanTheoremName, LeanIrAxiomPolicy)>,
     result: &mut LeanProofOutput,
 ) -> Result<(), LeanError> {
     let verification = tempfile::Builder::new()
@@ -456,7 +458,7 @@ fn verify_compiled_proof(
         root.join(verifier).into_os_string(),
         objects.into_os_string(),
     ];
-    if let Some((theorem, policy)) = ir_audit {
+    if let Some((theorem, policy)) = ir_selection {
         let mode = match policy {
             LeanIrAxiomPolicy::ReplayNativeChecks => "ir",
             LeanIrAxiomPolicy::RejectNativeChecks => "ir-strict",
@@ -469,7 +471,7 @@ fn verify_compiled_proof(
     for module in proof_modules {
         if module != Path::new("UserProof.lean") {
             args.push(
-                proof_module_name(module, ir_audit.is_none())?
+                proof_module_name(module, ir_selection.is_none())?
                     .as_str()
                     .into(),
             );
@@ -483,17 +485,15 @@ fn verify_compiled_proof(
             "equivalence verifier exited without confirming the root theorem".into(),
         ));
     }
-    if ir_audit.is_some() {
-        // Read only the verifier's private output, independently of diagnostics
-        // produced while compiling source modules.
-        let path = root.join("native-checks-replayed.json");
-        let bytes = fs::read(&path).map_err(|source| LeanError::Io {
-            operation: "reading IR axiom audit result",
-            path,
-            source,
-        })?;
-        result.native_checks_replayed = Some(serde_json::from_slice(&bytes)?);
-    }
+    // Require the verifier's private audit result regardless of any messages
+    // printed while compiling the proof.
+    let path = root.join("native-checks-replayed.json");
+    let bytes = fs::read(&path).map_err(|source| LeanError::Io {
+        operation: "reading axiom audit result",
+        path,
+        source,
+    })?;
+    result.native_checks_replayed = Some(serde_json::from_slice(&bytes)?);
     Ok(())
 }
 
@@ -925,9 +925,14 @@ mod tests {
         }
     }
 
+    /// Verify against the saved target, optionally compiling the proof with a
+    /// different one.
     #[cfg(feature = "lean-tests")]
-    #[test]
-    fn rejects_a_precompiled_proof_for_a_different_target() {
+    fn verify_compiled_fixture(
+        target: &str,
+        replacement: Option<&str>,
+        proof: &str,
+    ) -> Result<(), LeanError> {
         let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -943,35 +948,49 @@ mod tests {
             compile_module(&lean, root, path, "compiling test fixture", &mut output)
         };
 
-        compile(
-            "Target.lean",
-            "abbrev Target.Equivalent : Prop := (0 : Nat) = 1",
-        )
-        .unwrap();
+        compile("Target.lean", target).unwrap();
         let original = read_compiled_modules(root, &["Target.lean".into()]).unwrap();
-        compile(
-            "Target.lean",
-            "abbrev Target.Equivalent : Prop := (0 : Nat) = 0",
-        )
-        .unwrap();
-        compile(
-            "UserProof.lean",
-            "import Target\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
-        )
-        .unwrap();
-
-        // Its declared type has the correct name, but its proof body only
-        // typechecks against the second definition of Target.Equivalent.
-        let Err(failure) = verify_compiled_proof(
+        if let Some(replacement) = replacement {
+            compile("Target.lean", replacement).unwrap();
+        }
+        compile("UserProof.lean", proof).unwrap();
+        verify_compiled_proof(
             &lean,
             root,
             original,
             &["UserProof.lean".into()],
             None,
             &mut output,
-        ) else {
-            panic!("accepted a proof compiled against a different target");
-        };
+        )
+    }
+
+    #[cfg(feature = "lean-tests")]
+    #[test]
+    fn rejects_a_wrapper_that_omits_the_original_target_dependencies() {
+        // Both types reduce to True, but only the original mentions premise.
+        let failure = verify_compiled_fixture(
+            "axiom premise : True\nabbrev Target.Equivalent := (fun _ : True => True) premise",
+            None,
+            "import Target\ntheorem UserProof.equivalent : True := True.intro",
+        )
+        .unwrap_err();
+        assert!(
+            failure.to_string().contains("expected Target.Equivalent"),
+            "{failure}"
+        );
+    }
+
+    #[cfg(feature = "lean-tests")]
+    #[test]
+    fn rejects_a_precompiled_proof_for_a_different_target() {
+        // Its declared type has the correct name, but its proof body only
+        // typechecks against the second definition of Target.Equivalent.
+        let failure = verify_compiled_fixture(
+            "abbrev Target.Equivalent : Prop := (0 : Nat) = 1",
+            Some("abbrev Target.Equivalent : Prop := (0 : Nat) = 0"),
+            "import Target\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 &failure,
