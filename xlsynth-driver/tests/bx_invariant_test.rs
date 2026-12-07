@@ -847,3 +847,39 @@ pub block wrapper(clk, x: bool) -> bool {
     }
     Ok(())
 }
+
+#[test]
+fn exact_subset_checks_each_selected_label_and_ignores_the_rest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        for (left, right, failure) in [
+            (true, true, None),
+            (false, true, Some("left")),
+            (true, false, Some("right")),
+        ] {
+            let source = format!(
+                r#"pub block subset(clk, x: bool) -> bool {{
+    assert!(false, "excluded");
+    assert!({left}, "left");
+    assert!({right}, "right");
+    x
+}}"#
+            );
+            let (_, trace) = run(
+                dir.path(),
+                &source,
+                "bx-prove-invariant",
+                &["--top=subset", mode, "--assertions=right,left"],
+                failure.is_none(),
+            )?;
+            if let Some(label) = failure {
+                assert!(
+                    trace.contains(&format!("IR assertion '{label}' failed")),
+                    "{trace}"
+                );
+            }
+            assert!(!trace.contains("excluded"), "{trace}");
+        }
+    }
+    Ok(())
+}
