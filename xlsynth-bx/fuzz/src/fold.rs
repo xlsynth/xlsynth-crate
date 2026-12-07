@@ -68,7 +68,7 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
     };
     let step = match (operation & 3) % 3 {
         0 => format!("{value} - {word}"),
-        1 => format!("({word} + {value}) << u32:1"),
+        1 if carry_width > 0 => format!("({word} + {value}) << u32:1"),
         _ => format!("{word} + {value}"),
     };
     let step = if tuple_carry {
@@ -215,7 +215,9 @@ mod tests {
         for conversion in [8, 16, 24] {
             for width in [1, 8, 9, 65, 128] {
                 for flags in [0, 4, 16, 32] {
-                    check_fold(&[flags, 3, width - 1, 15, 3, conversion])?;
+                    for reducer in [0, 1] {
+                        check_fold(&[flags, 3, width - 1, 15, 3, conversion | reducer])?;
+                    }
                 }
             }
         }
