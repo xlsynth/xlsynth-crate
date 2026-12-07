@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_none_block::{br_flow_reg_none, flow_reg_none_core};
+
+// Count accepted pushes and pops independently of the DUT. An empty push/pop
+// cuts through immediately. A full push/pop replaces the stored head.
+block matches_queue<W: u32>(clk, push_valid: bool, push_data: bits[W], idle_data: bits[W],
+                            pop_ready: bool) -> bool {
+    let (first_full, first) = flow_reg_none_core<W>(push_valid, push_data, pop_ready);
+    let other_data = if push_valid { push_data } else { idle_data };
+    let (second_full, second) = flow_reg_none_core<W>(push_valid, other_data, pop_ready);
+    reg count: u2 = 0;
+    reg word: bits[W];
+    let empty = count == 0;
+    let ready = empty || pop_ready;
+    let valid = !empty || push_valid;
+    let push = push_valid && ready;
+    let pop = pop_ready && valid;
+    count := count + (push as u2) - (pop as u2);
+    word := if push { push_data } else { word };
+
+    // With both handshakes high, empty and full can present identical ports.
+    // Relate occupancy directly so induction distinguishes bypass from replacement.
+    let occupancy = count <= 1 && first_full == !empty && second_full == !empty;
+    // The empty stage drives the raw input even when invalid. Both instances
+    // must offer the same valid head despite independent idle and power-up data.
+    let head = if empty { push_data } else { word };
+    occupancy && first.push_ready == ready && first.pop_valid == valid && first.pop_data == head &&
+    second.push_ready == ready && second.pop_valid == valid && (!valid || second.pop_data == head)
+}
+
+#[invariant]
+block one_bit_queue(clk, rst, push_valid: bool, push_data: u1, idle_data: u1, pop_ready: bool) -> bool {
+    let matches = matches_queue<1>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+#[invariant]
+block byte_queue(clk, rst, push_valid: bool, push_data: u8, idle_data: u8, pop_ready: bool) -> bool {
+    let matches = matches_queue<8>(push_valid, push_data, idle_data, pop_ready);
+    matches
+}
+
+// At the default public ports, ready and valid propagate in the same cycle.
+// A stalled head remains visible across the next clock unless reset empties the stage.
+#[invariant]
+block public_handshake(clk, rst, push_valid: bool, push_data: u1, pop_ready: bool) -> bool {
+    let ports = br_flow_reg_none(push_valid, push_data, pop_ready);
+    reg was_stalled: bool = false;
+    reg previous_head: u1;
+    was_stalled := ports.pop_valid && !pop_ready;
+    previous_head := ports.pop_data;
+    (!push_valid || ports.pop_valid) && (!pop_ready || ports.push_ready) &&
+    (!was_stalled || (ports.pop_valid && ports.pop_data == previous_head))
+}
