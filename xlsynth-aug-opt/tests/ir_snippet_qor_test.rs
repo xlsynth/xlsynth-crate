@@ -356,10 +356,40 @@ fn split_adder_corpus_respects_equivalence_limits_and_ordering() {
     }
 }
 
-/// Preserves positive and negative priority cases through the full sandwich.
-#[test]
-fn priority_result_corpus_respects_equivalence_and_qor_limits() {
-    check_priority_result_corpus(ir_snippet_qor::load().unwrap());
+// Let libtest schedule the expensive fixtures alongside the rest of this
+// binary. Round-robin assignment spreads adjacent wide cases across workers
+// and automatically includes new fixtures without a name allowlist.
+mod priority_result_corpus_respects_equivalence_and_qor_limits {
+    use super::*;
+
+    fn check_shard(index: usize) {
+        let mut corpus = ir_snippet_qor::load().unwrap();
+        corpus.cases = corpus
+            .cases
+            .into_iter()
+            .filter(|case| matches!(case.expectations, Expectations::PriorityResult { .. }))
+            .skip(index)
+            .step_by(4)
+            .collect();
+        check_priority_result_corpus(corpus);
+    }
+
+    #[test]
+    fn shard_0() {
+        check_shard(0);
+    }
+    #[test]
+    fn shard_1() {
+        check_shard(1);
+    }
+    #[test]
+    fn shard_2() {
+        check_shard(2);
+    }
+    #[test]
+    fn shard_3() {
+        check_shard(3);
+    }
 }
 
 /// Reuses the generic corpus harness with a strict raw mapping profile.
