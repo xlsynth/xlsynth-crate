@@ -43,6 +43,67 @@ const_assert!(sum_with_bias(DIGITS, u8:1) == u8:9);
 }
 
 #[test]
+fn aggregate_accumulators_combine_seed_and_callback_types() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Box<T: type> { value: T }
+fn add(a: Box<u16>, x: u8) -> Box<u16> { Box { value: a.value + (x as u16) } }
+struct Word<N: u32> { value: uN[N] }
+fn add_word(a: Word<16>, x: u8) -> Word<16> { Word { value: a.value + (x as u16) } }
+const BOX = fold([u8:3, u8:4], Box { value: zero!() }, add);
+const WORD = fold([u8:3, u8:4], Word { value: zero!() }, add_word);
+const PAIR = rfold([u16:7], (u8:3, zero!()), |a, x| (a.0, x));
+const_assert!(BOX.value == u16:7);
+const_assert!(WORD.value == u16:7);
+const_assert!(PAIR == (u8:3, u16:7));
+
+#[allow(combinational_block)]
+block sum(tag: u8, xs: u16[2]) -> u16 {
+    let pair = fold(xs, (tag, zero!()), |a, x| (a.0, a.1 + x));
+    (pair.0 as u16) + pair.1
+}
+"#;
+    let package = compile(
+        source,
+        empty_package("accumulators"),
+        ResetBehavior::default(),
+    )?;
+    let block = package.get_block("sum").ok_or("missing sum block")?;
+    let function = combinational_block_to_fn(block)?;
+    let args = [
+        IrValue::make_ubits(8, 5)?,
+        IrValue::parse_typed("[bits[16]:3, bits[16]:8]")?,
+    ];
+    assert_eq!(
+        eval_fn_in_package_value(&package, &function, &args),
+        IrValue::make_ubits(16, 16)?
+    );
+    Ok(())
+}
+
+#[test]
+fn aggregate_accumulators_reject_unresolved_or_conflicting_types() -> Result<(), Box<dyn Error>> {
+    for call in [
+        "fold([u8:7], (u8:0, zero!()), |a, x| a)",
+        "fold([u8:7], Other { value: zero!() }, add)",
+        "fold([u8:7], Box { value: u8:0 }, add)",
+    ] {
+        let source = format!(
+            r#"
+struct Box<T: type> {{ value: T }}
+struct Other<T: type> {{ value: T }}
+fn add(a: Box<u16>, x: u8) -> Box<u16> {{ a }}
+const C = {call};
+"#
+        );
+        assert!(
+            check_module(&parse_module(&source)?).is_err(),
+            "accepted {call}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn fold_seeds_get_context_from_a_sibling_or_an_enclosing_step() -> Result<(), Box<dyn Error>> {
     let source = r#"
 const XS = [u8:1, u8:2];

@@ -52,8 +52,10 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
     };
     let carry_bits = format!("{carry_sign}N[{carry_width}]");
     let tuple_carry = flags & 8 != 0;
+    let partial_tuple = tuple_carry && seed_kind == 1 && operation & 32 != 0;
     let (carry, word) = if tuple_carry {
-        (format!("({carry_bits}, {carry_bits})"), "acc.0")
+        let second = if partial_tuple { "bool" } else { &carry_bits };
+        (format!("({carry_bits}, {second})"), "acc.0")
     } else {
         (carry_bits.clone(), "acc")
     };
@@ -70,7 +72,12 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
         _ => format!("{word} + {value}"),
     };
     let step = if tuple_carry {
-        format!("({step}, acc.1 ^ acc.0)")
+        let second = if partial_tuple {
+            "acc.1"
+        } else {
+            "acc.1 ^ acc.0"
+        };
+        format!("({step}, {second})")
     } else {
         step
     };
@@ -118,13 +125,16 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
     let typed_zero = format!("zero!<{carry}>()");
     let seed = match seed_kind {
         0 => "initial".to_owned(),
+        1 if partial_tuple => format!("(zero!<{carry_bits}>(), initial.1)"),
         1 if tuple_carry => "(!initial.1, initial.0 ^ bias)".to_owned(),
         1 => "(!initial ^ bias)".to_owned(),
         _ => typed_zero.clone(),
     };
-    // Observe scalar carries through a widening cast so the result annotation
-    // cannot supply the fold's accumulator width.
-    let (result, observation) = if tuple_carry {
+    // Project the running word before binding a partially inferred tuple.
+    // Binding the whole tuple can supply its type from subsequent uses.
+    let projection = if partial_tuple { ".0" } else { "" };
+    // Widen observed words so the result annotation cannot supply their width.
+    let (result, observation) = if tuple_carry && !partial_tuple {
         (format!("({carry}, {carry})"), "(first, last)".to_owned())
     } else {
         let widened = format!("uN[{}]", carry_width + 1);
@@ -141,11 +151,13 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
     } else {
         forward.clone()
     };
-    let reference = format!("{bindings}let first = {forward}; let last = {reverse}; {observation}");
+    let reference = format!(
+        "{bindings}let first = ({forward}){projection}; let last = ({reverse}){projection}; {observation}"
+    );
     let compare = |bx_seed: &str| {
         let body = format!(
-            "{bindings}let first = fold(xs, {bx_seed}, {callback});\n\
-             let last = rfold(xs, {bx_seed}, {callback});\n{observation}"
+            "{bindings}let first = fold(xs, {bx_seed}, {callback}){projection};\n\
+             let last = rfold(xs, {bx_seed}, {callback}){projection};\n{observation}"
         );
         let bx = format!("{helper}\n{}", bx_source(&params, &result, &body));
         compare_bx_program(
@@ -172,6 +184,9 @@ pub fn check_fold(data: &[u8]) -> Result<(), String> {
         // With the explicitly typed seed as a positive control, exercise the
         // same calls with the accumulator inferred solely from the callback.
         compare("zero!()")?;
+    } else if partial_tuple {
+        // The step supplies the word type, and the seed supplies the flag type.
+        compare("(zero!(), initial.1)")?;
     }
     Ok(())
 }
@@ -202,6 +217,16 @@ mod tests {
                 for flags in [0, 4, 16, 32] {
                     check_fold(&[flags, 3, width - 1, 15, 3, conversion])?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn infer_partial_tuple_carries() -> Result<(), String> {
+        for length in [0, 1, 4] {
+            for conversion in [0, 8, 16, 24] {
+                check_fold(&[8, length, 7, 71, 1, 32 | conversion])?;
             }
         }
         Ok(())

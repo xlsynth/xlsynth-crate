@@ -105,9 +105,10 @@ impl BodyChecker<'_, '_> {
                 }
                 checker.with_prepared_value(&fold.seed, |checker, seed| {
                     let inferred = if callback.is_some() && carry_hint.is_none()
-                        && !checker.has_concrete_element_type(seed)?
+                        && (!checker.has_concrete_element_type(seed)?
+                            || checker.contains_inferred_aggregate(seed))
                     {
-                        checker.fold_carry_type(fold, &iteration.ty)?
+                        checker.fold_carry_type(fold, seed, &iteration.ty)?
                     } else {
                         None
                     };

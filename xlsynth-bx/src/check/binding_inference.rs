@@ -652,11 +652,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         infer
     }
 
-    /// Propagate constraints from the typed element and step through its
-    /// accumulator parameter and result before materializing an open seed.
+    /// Combine exact type evidence from the prepared seed, element and callback
+    /// before elaborating an open accumulator.
     pub(super) fn fold_carry_type(
         &mut self,
         fold: &ForLoop,
+        seed: &Expr,
         element: &Type,
     ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
@@ -667,13 +668,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 .chain(&callback.accumulator_type)
                 .chain(&callback.result_type)
         });
-        let names = std::iter::once(SourceNode::Expression(&fold.body))
-            .chain(annotations.map(SourceNode::Annotation))
-            .flat_map(SourceNode::free_lookup_names)
-            .collect();
+        let names = [
+            SourceNode::Expression(seed),
+            SourceNode::Expression(&fold.body),
+        ]
+        .into_iter()
+        .chain(annotations.map(SourceNode::Annotation))
+        .flat_map(SourceNode::free_lookup_names)
+        .collect();
         let mut infer = self.binding_inference(true, &prior, Some(names));
         let element = infer.canonical(element);
-        let carry = infer.fresh();
+        let carry = infer.expr(seed, None);
         infer.counted_body(fold, element, carry, None);
         infer.exact_type(carry)
     }
