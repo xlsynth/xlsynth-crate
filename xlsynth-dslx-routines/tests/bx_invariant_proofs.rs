@@ -12,8 +12,8 @@ use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
 fn counter_decr_tracks_qualified_decrements_and_loads() -> Result<(), Box<dyn Error>> {
-    prove_invariants(
-        "counter_decr_invariant",
+    prove_invariants_at_path(
+        xlsynth_dslx_routines::counter_decr_block_path(),
         &[
             "default_decrement",
             "wrapping_decrement",
