@@ -80,6 +80,37 @@ pub fn lean_block_options() -> RandomBlockOptions {
     }
 }
 
+/// The first byte of a block fuzz input selects the wiring.
+enum BlockMode {
+    CallFree,
+    RegisteredInvoke,
+}
+
+impl BlockMode {
+    fn from_byte(byte: u8) -> Self {
+        if byte.is_multiple_of(2) {
+            Self::CallFree
+        } else {
+            Self::RegisteredInvoke
+        }
+    }
+}
+
+fn sample_invoke_output(rng: &mut impl RngCore) -> RegisteredInvokeOutput {
+    const ARITHMETIC_WEIGHT: u32 = 9;
+    const DIRECT_READ_WEIGHT: u32 = 1;
+    const ADD_PROBABILITY: f64 = 0.5;
+
+    let total_weight = ARITHMETIC_WEIGHT + DIRECT_READ_WEIGHT;
+    if !rng.gen_ratio(ARITHMETIC_WEIGHT, total_weight) {
+        RegisteredInvokeOutput::Register
+    } else if rng.gen_bool(ADD_PROBABILITY) {
+        RegisteredInvokeOutput::AddInputSquare
+    } else {
+        RegisteredInvokeOutput::SubtractInputSquare
+    }
+}
+
 /// Builds a random sequential block or clocks the result of a random function
 /// package into a register. Both use the same eight-clock differential oracle.
 pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
@@ -93,27 +124,20 @@ pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
     } else {
         data
     };
-    let (mode, graph) = graph.split_first().expect("padded graph");
+    let (&mode_byte, graph) = graph.split_first().expect("padded graph");
     let mut source = DepletableBytes::new(graph);
-    let options = if mode & 1 == 0 {
-        BlockPackageOptions::CallFree(&lean_block_options())
-    } else {
-        // The block emitter lowers extensions in the block itself. Helpers
-        // can invoke each other, but cannot contain maps or extensions.
-        BlockPackageOptions::RegisteredInvoke {
+    let options = match BlockMode::from_byte(mode_byte) {
+        BlockMode::CallFree => BlockPackageOptions::CallFree(&lean_block_options()),
+        BlockMode::RegisteredInvoke => BlockPackageOptions::RegisteredInvoke {
+            // The block emitter lowers extensions in the block itself. Helpers
+            // can invoke each other, but cannot contain maps or extensions.
             callee: &RandomFnOptions {
                 allow_map: false,
                 allow_extension_ops: false,
                 ..lean_function_options()
             },
-            output: if !rng.gen_ratio(9, 10) {
-                RegisteredInvokeOutput::Register
-            } else if rng.gen_bool(0.5) {
-                RegisteredInvokeOutput::AddInputSquare
-            } else {
-                RegisteredInvokeOutput::SubtractInputSquare
-            },
-        }
+            output: sample_invoke_output(rng),
+        },
     };
     generate_block_package(&mut source, options, StopPolicy::WhenEntropyDepleted)
         .expect("bounded block generation")
@@ -133,6 +157,19 @@ mod tests {
         let data = seed.to_le_bytes();
         let mut rng = StdRng::from_seed(*blake3::hash(&data).as_bytes());
         generate_lean_block(&data, &mut rng)
+    }
+
+    #[test]
+    fn only_odd_first_bytes_generate_calls() {
+        for (byte, expected) in [(0, false), (1, true), (254, false), (255, true)] {
+            let package = replay_package(byte);
+            let block = package.get_top_block().unwrap();
+            let has_call = block
+                .nodes
+                .iter()
+                .any(|node| matches!(node.payload, NodePayload::Invoke { .. }));
+            assert_eq!(has_call, expected, "first byte {byte}");
+        }
     }
 
     #[test]
