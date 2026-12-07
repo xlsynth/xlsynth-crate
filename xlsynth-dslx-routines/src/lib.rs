@@ -50,6 +50,8 @@ pub const ECC_SECDED_DECODER_BLOCK_BX: &str = include_str!("dslx/ecc_secded_deco
 pub const ECC_SECDED_PARITY_DSLX: &str = include_str!("dslx/ecc_secded_parity.x");
 pub const COUNTER_DSLX: &str = include_str!("dslx/counter.x");
 pub const COUNTER_BLOCK_BX: &str = include_str!("dslx/counter_block.bx");
+pub const COUNTER_DECR_DSLX: &str = include_str!("dslx/counter_decr.x");
+pub const COUNTER_DECR_BLOCK_BX: &str = include_str!("dslx/counter_decr_block.bx");
 pub const COUNTER_INCR_DSLX: &str = include_str!("dslx/counter_incr.x");
 pub const COUNTER_INCR_BLOCK_BX: &str = include_str!("dslx/counter_incr_block.bx");
 pub const CREDIT_COUNTER_DSLX: &str = include_str!("dslx/credit_counter.x");
@@ -376,6 +378,20 @@ pub fn counter_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/counter_block.bx"
+    ))
+}
+
+pub fn counter_decr_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/counter_decr.x"
+    ))
+}
+
+pub fn counter_decr_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/counter_decr_block.bx"
     ))
 }
 

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Synchronous reset samples the initial_value input.
+#![allow(block_reset_signal)]
+
+use counter::Output;
+use counter_decr::counter_decr_step;
+
+// Bedrock's decrement-only counter. MAX_VALUE and MAX_DECREMENT default to
+// all ones at their respective port widths. Bound each valid decrement by
+// MAX_DECREMENT and initial_value by MAX_VALUE.
+pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 as bits[V])},
+                          MAX_DECREMENT: bits[D] = {!(0 as bits[D])}, REINIT_AND_DECR: bool = {true},
+                          SATURATE: bool = {false}>
+    (clk, rst, reinit: bool, initial_value: bits[V], decr_valid: bool, decr: bits[D]) -> Output<V> {
+    const_assert!(D >= 1 && D <= V);
+    const_assert!((MAX_VALUE >> (V - 1)) == 1 && (MAX_DECREMENT >> (D - 1)) == 1);
+    const_assert!((MAX_DECREMENT as bits[V]) <= MAX_VALUE);
+    reg value: bits[V];
+    let (output, data) = counter_decr_step<V, D, REINIT_AND_DECR, SATURATE>(
+        MAX_VALUE, value, rst, reinit, initial_value, decr_valid, decr);
+
+    // A synchronous reset must sample initial_value even when both requests are low.
+    let clock_enable = rst || reinit || decr_valid;
+    if clock_enable {
+        value := data;
+    }
+
+    // Inline checks skip reset edges. On a disabled edge the current count
+    // must already equal the combinational projection.
+    let captured = if clock_enable { data } else { value };
+    assert!(captured == output.value_next, "capture_projection");
+
+    // Check subtraction by adding the decrement back. All sums are V bits,
+    // so MAX_VALUE + 1 also covers the full-width (natural wrap) case.
+    let base = if reinit { initial_value } else { value };
+    let amount = decr as bits[V];
+    let take = decr_valid && (!reinit || REINIT_AND_DECR);
+    let borrow = amount > base;
+
+    // A valid decrement of zero still clocks the register. An idle edge does not.
+    assert!(clock_enable == (reinit || take), "clock_on_request");
+    if !take {
+        assert!(output.value_next == base, "hold_or_reinit");
+    }
+    if take && !borrow {
+        assert!(output.value_next + amount == base, "subtract");
+    }
+    if take && borrow && SATURATE {
+        assert!(output.value_next == 0, "saturate_on_borrow");
+    }
+    if take && borrow && !SATURATE {
+        assert!(output.value_next + amount == base + MAX_VALUE + 1, "wrap_on_borrow");
+    }
+
+    // An unused count encoding is possible before reset. Check range closure
+    // without assuming a legal power-up value or constraining a disabled input.
+    if base <= MAX_VALUE && (!take || decr <= MAX_DECREMENT) {
+        assert!(output.value_next <= MAX_VALUE, "projection_in_range");
+    }
+
+    output
+}
+
+// From xlsynth-dslx-routines:
+// xlsynth-driver bx-prove-invariant src/dslx/counter_decr_block.bx --dslx-path src/dslx
+//
+// These concrete cases prove the inline checks too. The reference registers
+// live only in the proofs and check what was actually stored across each edge,
+// including a synchronous reset with a nonconstant initial value.
+#[invariant]
+block default_decrement(clk, rst, reinit: bool, initial_value: u1, decr_valid: bool, decr: u1) -> bool {
+    reg count: u1;
+    let base = if reinit { initial_value } else { count };
+    let projected = base ^ (decr_valid && decr);
+    count := if rst { initial_value } else { projected };
+    let out = br_counter_decr(reinit, initial_value, decr_valid, decr);
+    out.value == count && out.value_next == projected
+}
+
+// Count modulo six, including decrements from a newly selected initial value.
+#[invariant]
+block wrapping_decrement(clk, rst, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    reg count: u3;
+    let initial = if initial_value <= 5 { initial_value } else { u3:5 };
+    let base = if reinit { initial } else { count };
+    let amount = if decr_valid { decr } else { u2:0 };
+    let projected = (((base as u4) + 6 - (amount as u4)) % 6) as u3;
+    count := if rst { initial } else { projected };
+    let out = br_counter_decr<3, 2, 5, 3>(reinit, initial, decr_valid, decr);
+    out.value == count && out.value_next == projected && count <= 5
+}
+
+// With simultaneous reinit and decrement disabled, reinit replaces the
+// count. Leave the disabled payload unconstrained, including encoding 3.
+#[invariant]
+block saturating_decrement(clk, rst, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    reg count: u3;
+    let amount = if decr_valid && decr > 2 { u2:2 } else { decr };
+    let projected = if reinit {
+        initial_value
+    } else if !decr_valid {
+        count
+    } else if count < (amount as u3) {
+        u3:0
+    } else {
+        count - (amount as u3)
+    };
+    count := if rst { initial_value } else { projected };
+    let out = br_counter_decr<3, 2, 7, 2, false, true>(reinit, initial_value, decr_valid, amount);
+    out.value == count && out.value_next == projected
+}

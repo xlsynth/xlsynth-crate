@@ -11,6 +11,19 @@ use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, prepare_block_asse
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn counter_decr_tracks_qualified_decrements_and_loads() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_dslx_routines::counter_decr_block_path(),
+        &[
+            "default_decrement",
+            "wrapping_decrement",
+            "saturating_decrement",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn counter_incr_tracks_qualified_increments_and_loads() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "counter_incr_invariant",
