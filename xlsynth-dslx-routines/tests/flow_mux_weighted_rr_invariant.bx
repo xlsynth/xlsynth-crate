@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_weighted_rr_block::br_flow_mux_weighted_rr;
+
+#[invariant]
+block single_lane_handshake(clk, rst, weight: u1[1], valid: u1, data: u5[1], ready: bool) -> bool {
+    let out = br_flow_mux_weighted_rr<1, 5, 1, 1, false>(weight, valid, data, ready);
+    out.push_ready == (valid && ready) && out.pop_valid_unstable == valid &&
+    out.pop_data_unstable == data[0]
+}
+
+// Give each arbitrary five-bit word a one-hot lane tag so the public output
+// identifies its source even during backpressure, when push_ready is zero.
+block matches_handshake<PAIRWISE: bool>(clk, weights: u2[3], valid: u3, data: u5[3], ready: bool) -> bool {
+    let tagged = [u3:1 ++ data[0], u3:2 ++ data[1], u3:4 ++ data[2]];
+    let out = br_flow_mux_weighted_rr<3, 8, 3, 4, PAIRWISE>(weights, valid, tagged, ready);
+    let lane = out.pop_data_unstable[5+:u3];
+    let selected = lane == 1 || lane == 2 || lane == 4;
+    let has_request = valid != 0;
+    let valid_lane = if has_request { selected && (lane & valid) != 0 } else { lane == 0 };
+    let word = if lane == 1 { data[0] } else if lane == 2 { data[1] }
+               else if lane == 4 { data[2] } else { u5:0 };
+
+    // A stalled edge preserves the winner if it still requests and no new
+    // contender enters. Losing lanes, weights, and every payload may change.
+    // This checks the first ready cycle on resumption as well as further stalls.
+    reg stalled: bool = false;
+    reg previous_valid: u3 = 0;
+    reg previous_lane: u3 = 0;
+    stalled := !ready && has_request;
+    previous_valid := valid;
+    previous_lane := lane;
+    let same_winner = stalled && (valid & !previous_valid) == 0 && (valid & previous_lane) != 0;
+
+    // A transfer on the first cycle after reset refills every lane and spends one
+    // credit from the winner. Any funded requester then precedes all unfunded
+    // requesters, including when the weights change before the second offer.
+    reg after_reset: bool = true;
+    reg check_refill: bool = false;
+    reg funded: u3 = 0;
+    after_reset := false;
+    check_refill := after_reset && ready && has_request;
+    funded := for (i, mask): (u32, u3) in 0..3 {
+        bit_slice_update(mask, i, weights[i] > (lane[i+:u1] as u2))
+    }(u3:0);
+    let reset_order = !after_reset || lane == one_hot(valid, true) as u3;
+    let funded_first = !check_refill || (valid & funded) == 0 || (lane & funded) != 0;
+
+    out.pop_valid_unstable == has_request && valid_lane && out.pop_data_unstable as u5 == word &&
+    out.push_ready == (if ready { lane } else { 0 }) && (!same_winner || lane == previous_lane) &&
+    reset_order && funded_first
+}
+
+#[invariant]
+block unrolled_handshake_and_stall(clk, rst, weights: u2[3], valid: u3, data: u5[3], ready: bool) -> bool {
+    let matches = matches_handshake<false>(weights, valid, data, ready);
+    matches
+}
+
+#[invariant]
+block pairwise_handshake_and_stall(clk, rst, weights: u2[3], valid: u3, data: u5[3], ready: bool) -> bool {
+    let matches = matches_handshake<true>(weights, valid, data, ready);
+    matches
+}

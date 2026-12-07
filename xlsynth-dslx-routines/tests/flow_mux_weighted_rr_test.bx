@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_weighted_rr_block::br_flow_mux_weighted_rr;
+
+// Each row drives valid, per-lane words and pop_ready, then checks the ready
+// mask and offered word before the clock edge. A pending lane keeps its word
+// until it is accepted, including lane two across the first five rows.
+const CYCLES: (u3, u8[3], bool, u3, u8)[8] = [
+    (0b100, [0xa0, 0xb0, 0xc0], false, 0b000, 0xc0),
+    // Lane zero joins while stalled. It preempts lane two's offer.
+    (0b101, [0xa0, 0xb0, 0xc0], false, 0b000, 0xa0),
+    (0b101, [0xa0, 0xb0, 0xc0], true,  0b001, 0xa0),
+    // Lane zero got one unit at refill and already spent it. Lanes one and
+    // two spend their credits in round-robin order.
+    (0b111, [0xa1, 0xb0, 0xc0], true,  0b010, 0xb0),
+    (0b111, [0xa1, 0xb1, 0xc0], true,  0b100, 0xc0),
+    // Round-robin now starts at zero. Lane one's second credit wins first.
+    (0b011, [0xa1, 0xb1, 0xc0], true,  0b010, 0xb1),
+    (0b001, [0xa1, 0xb1, 0xc0], true,  0b001, 0xa1),
+    (0b000, [0xa1, 0xb1, 0xc0], true,  0b000, 0),
+];
+
+#[test]
+block stalled_offer_is_preempted_and_each_accepted_word_is_routed() {
+    reg push_valid: u3;
+    reg push_data: u8[3];
+    reg pop_ready: bool;
+    let weights: u2[3] = [1, 2, 1];
+    let unrolled = br_flow_mux_weighted_rr<3, 8, 3, 7, false>(weights, push_valid, push_data, pop_ready);
+    let pairwise = br_flow_mux_weighted_rr<3, 8, 3, 7, true>(weights, push_valid, push_data, pop_ready);
+    tick!(rst: true);
+    for (valid, data, ready, accepted, offered) in CYCLES {
+        push_valid := valid;
+        push_data := data;
+        pop_ready := ready;
+        assert_eq(unrolled.push_ready, accepted);
+        assert_eq(unrolled.pop_valid_unstable, valid != 0);
+        assert_eq(unrolled.pop_data_unstable, offered);
+        assert_eq(pairwise, unrolled);
+        tick!();
+    }
+}

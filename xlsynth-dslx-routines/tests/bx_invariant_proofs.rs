@@ -257,6 +257,20 @@ fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dy
 }
 
 #[test]
+fn weighted_flow_mux_routes_handshakes_and_preserves_stalled_priority() -> Result<(), Box<dyn Error>>
+{
+    prove_invariants(
+        "flow_mux_weighted_rr_invariant",
+        &[
+            "single_lane_handshake",
+            "unrolled_handshake_and_stall",
+            "pairwise_handshake_and_stall",
+        ],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "fifo_flops_invariant",
