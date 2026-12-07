@@ -1449,11 +1449,11 @@ pub(crate) fn projected_type_compatible(
     )
 }
 
-/// The expression supplying a group's type, or the minimum type of its
-/// literals.
+/// The expression supplying a group's type, or a type inferred across its
+/// operands.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CommonTypeHint {
-    Minimum(Type),
+    Inferred(Type),
     FromExpr(usize),
 }
 
@@ -1616,7 +1616,7 @@ pub(crate) fn common_type_hint(
         return Ok(CommonTypeHint::FromExpr(i));
     }
     match minimum {
-        Some(minimum) => Ok(CommonTypeHint::Minimum(minimum.inferred_type()?)),
+        Some(minimum) => Ok(CommonTypeHint::Inferred(minimum.inferred_type()?)),
         None if !items.is_empty() => Ok(CommonTypeHint::FromExpr(0)),
         None => Err("cannot infer an empty array's element type".into()),
     }
@@ -1654,7 +1654,7 @@ mod tests {
             assert_eq!(
                 common_type_hint(&[&literal(text), &literal("-1")], None, &|_, _| Ok(false))
                     .unwrap(),
-                CommonTypeHint::Minimum(Type::Bits {
+                CommonTypeHint::Inferred(Type::Bits {
                     signed: true,
                     width
                 }),

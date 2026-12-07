@@ -96,14 +96,19 @@ pub(super) struct RecordField<'m> {
     bindings: Rc<CallBindings<'m>>,
 }
 
-/// Fully bound arguments of a native record whose nominal type may be needed by
-/// a factory.
+/// The known argument prefix of a native record whose nominal type may be
+/// needed by a factory or fold.
 pub(super) struct RecordApplication<'m> {
-    declaration: &'m StructDef,
-    arguments: Vec<BoundStructArgument>,
+    pub(super) declaration: &'m StructDef,
+    pub(super) arguments: Vec<BoundStructArgument>,
 }
 
 impl<'m> RecordApplication<'m> {
+    pub(super) fn is_bound(&self) -> bool {
+        self.arguments.len()
+            == self.declaration.type_params.len() + self.declaration.value_parametrics.len()
+    }
+
     /// Intern the fully bound BX record in the supplied checker's type table.
     pub(super) fn resolve_in(&self, checker: &mut BodyChecker<'_, 'm>) -> Result<Type, String> {
         checker.specialize_struct(
@@ -1444,7 +1449,7 @@ impl<'m> BindingInference<'_, 'm> {
             let mut dependencies = DeferredApplications::new();
             let arguments = declaration
                 .parametric_bindings()
-                .map(|parameter| match parameter {
+                .map_while(|parameter| match parameter {
                     StructParametricRef::Type(name) => self
                         .record_argument_type(
                             formals.types[name],
@@ -1458,29 +1463,25 @@ impl<'m> BindingInference<'_, 'm> {
                         .cloned()
                         .map(BoundStructArgument::Value),
                 })
-                .collect::<Option<Vec<_>>>();
-            if let Some(arguments) = arguments {
-                if dependencies.is_empty() {
-                    self.record_applications.insert(
-                        record.0,
-                        RecordApplication {
-                            declaration,
-                            arguments,
+                .collect::<Vec<_>>();
+            let application = RecordApplication {
+                declaration,
+                arguments,
+            };
+            if dependencies.is_empty() {
+                self.record_applications.insert(record.0, application);
+            } else if application.is_bound() {
+                self.deferred_applications.insert(
+                    record.0,
+                    Rc::new(DeferredApplication {
+                        alias: format!("$inferred_record_{}", record.0),
+                        source: NominalSource::Record {
+                            name: declaration.name.clone(),
+                            arguments: application.arguments,
+                            dependencies,
                         },
-                    );
-                } else {
-                    self.deferred_applications.insert(
-                        record.0,
-                        Rc::new(DeferredApplication {
-                            alias: format!("$inferred_record_{}", record.0),
-                            source: NominalSource::Record {
-                                name: declaration.name.clone(),
-                                arguments,
-                                dependencies,
-                            },
-                        }),
-                    );
-                }
+                    }),
+                );
             }
             let bindings = Rc::new(formals);
             let fields = self.record_fields.entry(record.0).or_default();
@@ -1500,6 +1501,9 @@ impl<'m> BindingInference<'_, 'm> {
     /// Intern a concrete record on demand using the normal specialization and
     /// layout checks.
     pub(super) fn materialize_record(&mut self, root: usize) -> Option<Type> {
+        if !self.record_applications.get(&root)?.is_bound() {
+            return None;
+        }
         let application = self.record_applications.remove(&root)?;
         let mut checker = crate::check::BodyChecker::new(
             self.decls,

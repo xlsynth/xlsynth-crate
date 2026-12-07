@@ -869,7 +869,9 @@ range also works as the iterable. Both call
 `step(accumulator, element)` and return the final accumulator. The callback
 can be a named function or a two-parameter lambda that captures enclosing
 values. Its result has the accumulator's type, which can differ from the
-element type.
+element type. Each lambda parameter is in scope for later annotations and
+the body. For example, an element annotation can use `array_size(acc)`
+when the accumulator is an array.
 
 ```text
 fn append_digit(acc: u16, digit: u8) -> u16 {

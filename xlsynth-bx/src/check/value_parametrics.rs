@@ -2336,9 +2336,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 || self.concrete_element_type(expr, WitnessWidths::None)?
                 || aggregate_member && minimum_operand_type(expr, self.common_widths())?.is_some()
             {
-                // Bare scalars need context. Within a constructor the common
-                // minimum can bind the field without elaborating its values.
-                if aggregate_member && let CommonTypeHint::Minimum(ty) = self.common_hint(&exprs)? {
+                // Bare scalars need context. Within a constructor, sibling
+                // evidence can bind the field without elaborating its values.
+                if aggregate_member
+                    && let CommonTypeHint::Inferred(ty) = self.common_hint(&exprs)?
+                {
                     return witnesses.infer_source_type(formal, &ty, self.structs, false);
                 }
                 if let Some(values) =

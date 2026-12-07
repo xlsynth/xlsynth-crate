@@ -178,8 +178,18 @@ pub fn last_row(rows: u8[2][2], acc: u8[3]) -> u8[2] {
 use rows;
 const_assert!(rows::last_row([[u8:1, u8:2], [u8:3, u8:4]], zero!()) == [u8:3, u8:4]);
 const_assert!(fold([1, 2], u8:0, |acc, x: u8| acc + x) == u8:3);
+const ROW = fold([[1, 2]], [u16:0, u16:1], |acc, x: u16[array_size(acc)]| x);
+const_assert!(ROW == [u16:1, u16:2]);
+const FROM_ANNOTATION = rfold([[3, 4]], zero!(), |acc: u16[2], x: u16[array_size(acc)]| x);
+const_assert!(FROM_ANNOTATION == [u16:3, u16:4]);
+const RANGE = rfold(1..4, zero!<u8[8]>(), |acc, x: uN[array_size(acc)]| u8[8]:[x, ...]);
+const_assert!(RANGE[0] == u8:1);
 "#;
     check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    // The carry's shape is statically known even when its contents change per
+    // step.
+    let value_dependent = "const BAD = fold([1], u32:8, |acc, x: uN[acc]| acc);";
+    assert!(check_module(&parse_module(value_dependent)?).is_err());
     Ok(())
 }
 
@@ -257,5 +267,79 @@ const_assert!(fold(u8:1, u8:2, ARG) == u8:6);
 "#,
         &options,
     )?;
+    Ok(())
+}
+
+#[test]
+fn fold_carries_share_partial_tuple_types_with_siblings() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+const PAIRS = [
+    fold([u16:7], (zero!(), u8:1), |a, x| a),
+    (u16:3, zero!())
+];
+const_assert!(PAIRS == [(u16:0, u8:1), (u16:3, u8:0)]);
+
+const TRIPLE = if false {
+    (zero!(), zero!(), u32:5)
+} else {
+    rfold([u16:7], (u8:1, zero!(), zero!()), |a, x| (a.0, x, a.2))
+};
+const_assert!(TRIPLE == (u8:1, u16:7, u32:0));
+const MINIMA = [
+    fold([u8:7], (1, zero!()), |a, x| a),
+    (zero!(), u16:2)
+];
+const_assert!(MINIMA == [(u1:1, u16:0), (u1:0, u16:2)]);
+"#;
+    check_module(&parse_module(source)?)?;
+    let open = r#"
+const OPEN = [fold([u8:7], (zero!(), zero!()), |a, x| (1, a.1)), (zero!(), u16:2)];
+"#;
+    assert!(check_module(&parse_module(open)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn infer_record_accumulators_from_callback_fields() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Box<T: type> { value: T }
+struct Word<N: u32> { value: uN[N] }
+struct Tagged<N: u32, T: type> { tag: uN[N], payload: T }
+const XS = [u8:1, u8:2];
+const LAST = fold(XS, zero!(), |a, x| Box { value: x });
+const SUM = rfold(XS, Box { value: zero!() }, |a, x| Box { value: a.value + x });
+const WORD = fold(XS, zero!(), |a, x| Word { value: x });
+const TAGGED = fold(XS, zero!(), |a, x| {
+    if x == u8:1 { a } else { Tagged<4> { tag: 0, payload: Box { value: x } } }
+});
+const BOOL = fold([true], zero!(), |a, x| Box { value: x });
+fn read_bool(x: Box<bool>) -> bool { x.value }
+const_assert!(LAST.value == u8:2);
+const_assert!(SUM.value == u8:3);
+const_assert!(WORD.value == u8:2);
+const_assert!(TAGGED.tag == u4:0 && TAGGED.payload.value == u8:2);
+const_assert!(read_bool(BOOL));
+"#;
+    check_module(&parse_module(source)?)?;
+    Ok(())
+}
+
+#[test]
+fn aggregate_seed_literals_default_after_callback_and_sibling_constraints()
+-> Result<(), Box<dyn Error>> {
+    let source = r#"
+const XS = [u8:3];
+const PARTIAL = fold(XS, (1, zero!()), |a, x| (a.0, x));
+const TYPED = fold(XS, (1, u8:0), |a, x| (a.0, x));
+const_assert!(PARTIAL == TYPED);
+const_assert!(PARTIAL == (u1:1, u8:3));
+const NESTED = rfold(XS, (zero!(), [-1, 3]), |a, x| (x, a.1));
+const_assert!(NESTED == (u8:3, [s3:-1, s3:3]));
+const CONTEXT = [fold(XS, (1, zero!()), |a, x| (a.0, x)), (u16:2, u8:1)];
+const_assert!(CONTEXT == [(u16:1, u8:3), (u16:2, u8:1)]);
+"#;
+    check_module(&parse_module(source)?)?;
+    let ambiguous = "const R = fold([u8:3], 1, |a, x| a);";
+    assert!(check_module(&parse_module(ambiguous)?).is_err());
     Ok(())
 }

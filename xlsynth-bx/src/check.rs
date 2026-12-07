@@ -6104,12 +6104,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::For(fold) if let Some(callback) = fold.callback() => {
                 Ok(callback.accumulator_type.is_some()
                     || callback.result_type.is_some()
-                    || self.fold_result_has_type(expr)?)
+                    || self.fold_result_type(&[expr])?.is_some())
             }
             value @ (Expr::Unary { .. } | Expr::Binary { .. })
                 if has_callback_fold_result(value) =>
             {
-                self.fold_result_has_type(value)
+                Ok(self.fold_result_type(&[value])?.is_some())
             }
             Expr::Range { start, limit, .. } => Ok(self.concrete_element_type(start, widths)?
                 || self.concrete_element_type(limit, widths)?),
@@ -6203,6 +6203,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 {
                     return Ok(CommonTypeHint::FromExpr(i));
                 }
+            }
+            if items.len() > 1
+                && items.iter().any(|item| has_callback_fold_result(item))
+                && let Some(ty) = self.fold_result_type(items)?
+            {
+                return Ok(CommonTypeHint::Inferred(ty));
             }
         }
         let widths = self
@@ -6455,7 +6461,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.common_hint(items)?
         };
         match hint {
-            CommonTypeHint::Minimum(ty) => items
+            CommonTypeHint::Inferred(ty) => items
                 .iter()
                 .map(|item| self.expr(item, Some(&ty)))
                 .collect(),
@@ -6816,7 +6822,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 Ok((i, anchor))
             }
-            CommonTypeHint::Minimum(ty) => {
+            CommonTypeHint::Inferred(ty) => {
                 let i = items.len() - 1;
                 Ok((i, self.expr_in_group(items[i], Some(&ty))?))
             }

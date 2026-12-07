@@ -82,18 +82,52 @@ impl BodyChecker<'_, '_> {
         let (element_annotation, carry_annotation) = fold.syntax.parameter_types();
         // An independent annotation can size a literal iterable. A dimension
         // referencing the first lambda parameter needs the actual carry type.
-        let dependent_element = element_annotation.filter(|ty| {
-            callback.is_some()
-                && matches!(&fold.accumulator, BindingPattern::Name(acc) if
-                SourceNode::Annotation(ty).free_lookup_names().any(|name| name == acc))
-        });
-        let element_ty = element_annotation
-            .filter(|_| dependent_element.is_none())
-            .map(|ty| self.source_type(ty))
-            .transpose()?;
+        let dependent_carry = match (&fold.accumulator, element_annotation) {
+            (BindingPattern::Name(name), Some(ty))
+                if callback.is_some()
+                    && SourceNode::Annotation(ty)
+                        .free_lookup_names()
+                        .any(|n| n == name) =>
+            {
+                Some(name)
+            }
+            _ => None,
+        };
         let carry_ty = carry_annotation
             .map(|ty| self.source_type(ty))
             .transpose()?;
+        let given_carry = carry_ty.as_ref().or(match &context {
+            CarryContext::Expected(ty) => *ty,
+            CarryContext::Prepared(seed) => Some(&seed.ty),
+            CarryContext::StructPrefix { .. } => None,
+        });
+        let inferred_carry = if dependent_carry.is_some() && given_carry.is_none() {
+            self.fold_carry_type(fold, &fold.seed, None)?
+        } else {
+            None
+        };
+        let element_ty = match (
+            element_annotation,
+            dependent_carry,
+            given_carry.or(inferred_carry.as_ref()),
+        ) {
+            (Some(ty), Some(name), Some(carry)) => {
+                // Only the parameter's type is known. Its value changes with
+                // each iteration.
+                let mut saved = Vec::new();
+                let value = TypedExpr {
+                    ty: carry.clone(),
+                    kind: K::Name(format!("$for_carry_{}", self.next_counted_loop)),
+                };
+                self.bind_scoped_value(name, value, None, &mut saved);
+                let ty = self.source_type(ty);
+                self.leave_scope(saved);
+                Some(ty?)
+            }
+            (Some(ty), None, _) => Some(self.source_type(ty)?),
+            _ => None,
+        };
+        let deferred_element = element_annotation.filter(|_| element_ty.is_none());
         let iteration = self.counted_iteration(&fold.iterable, element_ty.as_ref())?;
         let seed = self.loop_seed(
             &fold.seed,
@@ -104,11 +138,12 @@ impl BodyChecker<'_, '_> {
                     return Err("for needs a typed seed or accumulator for an implicit literal result".into());
                 }
                 checker.with_prepared_value(&fold.seed, |checker, seed| {
+                    let carry_hint = carry_hint.or(inferred_carry.as_ref());
                     let inferred = if callback.is_some() && carry_hint.is_none()
                         && (!checker.has_concrete_element_type(seed)?
                             || checker.contains_inferred_aggregate(seed))
                     {
-                        checker.fold_carry_type(fold, seed, &iteration.ty)?
+                        checker.fold_carry_type(fold, seed, Some(&iteration.ty))?
                     } else {
                         None
                     };
@@ -136,7 +171,7 @@ impl BodyChecker<'_, '_> {
             &element,
             iteration.widths,
             &accumulator,
-            dependent_element,
+            deferred_element,
         )?;
         let value = self.generated_expr(TypedExpr {
             ty: seed.ty.clone(),

@@ -1108,7 +1108,7 @@ impl<'m> BodyChecker<'_, 'm> {
         }
         let index = match self.common_hint(items)? {
             super::CommonTypeHint::FromExpr(index) => index,
-            super::CommonTypeHint::Minimum(_) => items.len() - 1,
+            super::CommonTypeHint::Inferred(_) => items.len() - 1,
         };
         let anchor = self.splat_base_with_prefix(items[index], name, prefix)?;
         self.check_siblings(items, index, anchor)

@@ -243,6 +243,9 @@ struct BindingInference<'a, 'm> {
     initial_classes: BTreeMap<usize, Term>,
     contextual_calls: Vec<(*const Expr, Term)>,
     bounds: Vec<(Term, String, Option<*const Expr>)>,
+    /// Sibling fold probes can default aggregate leaves from seed and sibling
+    /// literals. The step and iterable contribute their exact types.
+    fold_sibling_minima: bool,
     origin: Option<*const Expr>,
     partial_bits: Vec<(Term, Option<bool>, Option<usize>)>,
     same_width: Vec<(Term, Term)>,
@@ -258,8 +261,8 @@ struct BindingInference<'a, 'm> {
     prior_native_witnesses: &'a BTreeMap<*const Expr, crate::dslx_import::TypeWitness>,
     /// Unobserved record fields grouped by type class and source field name.
     record_fields: BTreeMap<usize, BTreeMap<Member, Vec<calls::RecordField<'m>>>>,
-    /// Fully determined record applications awaiting a request for nominal
-    /// identity.
+    /// Known record argument prefixes, extended by field evidence when a fold
+    /// needs the nominal identity of an open constructor.
     record_applications: BTreeMap<usize, calls::RecordApplication<'m>>,
     /// Closed nominal applications with DSLX dependencies, resolved in the
     /// consumer's registry.
@@ -355,8 +358,13 @@ impl BindingInference<'_, '_> {
             if let Some(ty) = self.deferred_applications.remove(&b.0) {
                 self.deferred_applications.entry(a.0).or_insert(ty);
             }
-            if let Some(application) = self.record_applications.remove(&b.0) {
-                self.record_applications.entry(a.0).or_insert(application);
+            if let Some(application) = self.record_applications.remove(&b.0)
+                && self.record_applications.get(&a.0).is_none_or(|existing| {
+                    (application.is_bound(), application.arguments.len())
+                        > (existing.is_bound(), existing.arguments.len())
+                })
+            {
+                self.record_applications.insert(a.0, application);
             }
             if let Some(fields) = self.record_fields.remove(&b.0) {
                 for (member, declarations) in fields {
@@ -578,6 +586,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             initial_classes: BTreeMap::new(),
             contextual_calls: Vec::new(),
             bounds: Vec::new(),
+            fold_sibling_minima: false,
             origin: None,
             partial_bits: Vec::new(),
             same_width: Vec::new(),
@@ -658,7 +667,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &mut self,
         fold: &ForLoop,
         seed: &Expr,
-        element: &Type,
+        element: Option<&Type>,
     ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
         let annotations = fold.callback().into_iter().flat_map(|callback| {
@@ -673,24 +682,41 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             SourceNode::Expression(&fold.body),
         ]
         .into_iter()
+        .chain(
+            element
+                .is_none()
+                .then_some(SourceNode::Iterable(&fold.iterable)),
+        )
         .chain(annotations.map(SourceNode::Annotation))
         .flat_map(SourceNode::free_lookup_names)
         .collect();
         let mut infer = self.binding_inference(true, &prior, Some(names));
-        let element = infer.canonical(element);
-        let carry = infer.expr(seed, None);
-        infer.counted_body(fold, element, carry, None);
-        infer.exact_type(carry)
+        let element = element.map(|ty| infer.canonical(ty));
+        let result = infer.counted_result(fold, seed, element, None);
+        infer.fold_type(result.carry, result.seed_literals)
     }
 
-    /// Determine whether a callback fold can establish its own result before
-    /// choosing the operand that supplies a common type to its siblings.
-    pub(super) fn fold_result_has_type(&mut self, expr: &Expr) -> Result<bool, String> {
+    /// Combine exact result constraints from folds, their seeds and sibling
+    /// operands, including complementary fields of a partially typed tuple.
+    pub(super) fn fold_result_type(&mut self, items: &[&Expr]) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
-        let names = SourceNode::Expression(expr).free_lookup_names().collect();
+        let names = items
+            .iter()
+            .flat_map(|expr| SourceNode::Expression(expr).free_lookup_names())
+            .collect();
         let mut infer = self.binding_inference(true, &prior, Some(names));
-        let result = infer.expr(expr, None);
-        Ok(infer.exact_type(result)?.is_some())
+        let result = infer.fresh();
+        infer.fold_sibling_minima = items.len() > 1;
+        for expr in items {
+            let operand = infer.expr(expr, None);
+            infer.same(result, operand);
+        }
+        if infer.fold_sibling_minima {
+            let minima = 0..infer.bounds.len();
+            infer.fold_type(result, minima)
+        } else {
+            infer.exact_type(result)
+        }
     }
 
     /// Retry constexpr selection when a later use determines a selector input's

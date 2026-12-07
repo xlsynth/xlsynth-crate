@@ -5471,12 +5471,14 @@ impl<'s> Parser<'s> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
                 let accumulator = p.lambda_parameter()?;
+                p.hide_pattern_name(&accumulator.name);
                 p.expect(",")?;
                 let element = p.lambda_parameter()?;
                 if element.name != "_" && element.name == accumulator.name {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
-                let (result_type, body) = p.lambda_body(&[&accumulator, &element])?;
+                p.hide_pattern_name(&element.name);
+                let (result_type, body) = p.lambda_body(None)?;
                 Ok((accumulator, element, result_type, body))
             })?
         } else {
@@ -5534,8 +5536,10 @@ impl<'s> Parser<'s> {
     fn map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
         self.expect("|")?;
         let (parameter, result_type, body) = self.with_name_scope(|p| {
+            // DSLX's map parameter is visible in its own annotation.
+            p.bind_local_name(p.peek(0));
             let parameter = p.lambda_parameter()?;
-            let (result_type, body) = p.lambda_body(&[&parameter])?;
+            let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
             Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();
@@ -5552,10 +5556,9 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// Parse a parameter in its lambda's declaration scope.
+    /// Read a lambda parameter's name and annotation in the supplied scope.
     fn lambda_parameter(&mut self) -> Result<LambdaParameter, String> {
         let name = self.take_identifier(is_use_identifier)?;
-        self.bind_local_name(&name);
         let ty = if self.eat(":") {
             Some(self.ty()?)
         } else {
@@ -5567,7 +5570,7 @@ impl<'s> Parser<'s> {
     /// Parse a pure lambda body with every parameter shadowing outer callables.
     fn lambda_body(
         &mut self,
-        parameters: &[&LambdaParameter],
+        map_parameter: Option<&str>,
     ) -> Result<(Option<Type>, ParsedExpr), String> {
         self.eat(",");
         self.expect("|")?;
@@ -5576,8 +5579,8 @@ impl<'s> Parser<'s> {
         } else {
             None
         };
-        for parameter in parameters {
-            self.hide_pattern_name(&parameter.name);
+        if let Some(parameter) = map_parameter {
+            self.hide_pattern_name(parameter);
         }
         let body = if self.eat("{") {
             self.value_scope()?
@@ -9319,6 +9322,23 @@ fn after(a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
             assert!(matches!(call, Expr::Call { name, args } if name == "fold"
                 && matches!(args.as_slice(), [Expr::Name(_), Expr::Name(_), Expr::Binary { .. }])));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_lambda_parameters_shadow_names_after_their_own_annotations() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn step(a: u32, x: u32) -> u32 { a + x }
+fn sum(xs: u8[1]) -> u8 {
+    fold(xs, u8:0,
+        |fold: uN[fold([u32:8], u32:0, step)],
+         rfold: uN[rfold([u32:8], u32:0, step)]| fold + rfold)
+}
+const_assert!(sum([u8:7]) == u8:7);
+"#,
+        )?;
+        crate::check_module(&module)?;
         Ok(())
     }
 
