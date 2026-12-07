@@ -883,3 +883,31 @@ fn exact_subset_checks_each_selected_label_and_ignores_the_rest() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn selected_label_checks_every_child_instance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "selected");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let a = child(true);
+    let b = child(false);
+    a || b || x
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let (_, trace) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", mode, "--assertions=selected"],
+            false,
+        )?;
+        assert!(
+            trace.contains("IR assertion 'b__selected' failed"),
+            "{trace}"
+        );
+    }
+    Ok(())
+}
