@@ -48,6 +48,27 @@ block wrapper() {
 }
 
 #[test]
+fn bx_mapping_ignores_assertions_without_constraining_inputs_or_changing_the_source() {
+    let source = r#"package example
+
+top block monitor(x: bits[1], y: bits[1]) {
+  x: bits[1] = input_port(name=x, id=1)
+  t: token = after_all(id=2)
+  assert.3: token = assert(t, x, message="check x", id=3)
+  y: () = output_port(x, name=y, id=4)
+}
+"#;
+    let package = parse_xls_ir_package(source).unwrap();
+    let original = package.to_string();
+    let design = optimize_and_lower_bx_block(&package, GatifyOptions::all_opts_disabled()).unwrap();
+    assert_eq!(package.to_string(), original);
+    for x in [false, true] {
+        let result = gate_sim::eval(&design.transition, &[IrBits::bool(x)], Collect::None);
+        assert_eq!(result.outputs, vec![IrBits::bool(x)]);
+    }
+}
+
+#[test]
 fn optimized_block_preserves_quoted_source_filenames() {
     let source = r#"package example
 

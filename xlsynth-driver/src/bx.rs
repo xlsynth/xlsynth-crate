@@ -14,7 +14,7 @@ use xlsynth_bx::invariant_prover::{
 };
 use xlsynth_bx::{
     BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    compile_source_file, empty_package, prepare_quickcheck_proofs,
+    compile_source_file, empty_package, prepare_block_assertion_proof, prepare_quickcheck_proofs,
     prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
@@ -173,7 +173,14 @@ fn time_limit_arg() -> Arg {
 pub fn bx_prove_invariant_command() -> Command {
     add_bx_source_args(
         Command::new("bx-prove-invariant")
-            .about("Checks clocked BX invariants by k-induction or bounded model checking"),
+            .about("Checks BX invariants or inline block assertions by k-induction or bounded model checking"),
+    )
+    .arg(
+        Arg::new("top")
+            .long("top")
+            .value_name("BLOCK")
+            .conflicts_with("invariant")
+            .help("Prove the inline assertions of this concrete block and its children, without an invariant harness"),
     )
     .arg(
         Arg::new("invariant")
@@ -595,7 +602,7 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
     })
 }
 
-/// Checks named clocked invariants and reports reachable witnesses separately
+/// Check invariants or inline assertions and distinguish reachable failures
 /// from induction steps that remain open.
 pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let mode = match matches.get_one::<String>("mode").map(String::as_str) {
@@ -604,6 +611,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         _ => unreachable!("clap validates the proof mode"),
     };
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
+    let top = matches.get_one::<String>("top").map(String::as_str);
     let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
         if mode == InvariantMode::Bmc {
             return Err(anyhow!("Induct requires --mode induction"));
@@ -633,21 +641,34 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         },
     );
     with_bx_input(matches, config, |input| {
-        let suite = prepare_selected_invariant_proofs(
-            &input.source,
-            input.path,
-            input.package,
-            ResetBehavior {
-                active_low: input.active_low,
-                asynchronous: false,
-            },
-            &input.imports,
-            input.warnings_as_errors,
-            invariant_name.map(|name| InvariantSelection {
-                name,
-                tactic: tactic.as_ref(),
-            }),
-        )
+        let reset = ResetBehavior {
+            active_low: input.active_low,
+            asynchronous: false,
+        };
+        let suite = if let Some(top) = top {
+            prepare_block_assertion_proof(
+                &input.source,
+                input.path,
+                input.package,
+                reset,
+                &input.imports,
+                input.warnings_as_errors,
+                top,
+            )
+        } else {
+            prepare_selected_invariant_proofs(
+                &input.source,
+                input.path,
+                input.package,
+                reset,
+                &input.imports,
+                input.warnings_as_errors,
+                invariant_name.map(|name| InvariantSelection {
+                    name,
+                    tactic: tactic.as_ref(),
+                }),
+            )
+        }
         .map_err(anyhow::Error::msg)?;
         for warning in &suite.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
@@ -679,7 +700,12 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
                     ("ERROR".into(), Some(error))
                 }
             };
-            write_stdout_line(&format!("invariant {} ... {status}", case.name));
+            let kind = if top.is_some() {
+                "block assertions"
+            } else {
+                "invariant"
+            };
+            write_stdout_line(&format!("{kind} {} ... {status}", case.name));
             if let Some(message) = diagnostic {
                 eprintln!("{message}");
             }

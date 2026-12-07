@@ -449,17 +449,7 @@ fn compile_tests(
         .pure_harnesses_for_clocked_lowering(&checked)
         .map(|pure_harnesses| (package.clone(), pure_harnesses));
     let package = lower_module(&checked, package, reset).map_err(at_file)?;
-    let warnings = std::mem::take(&mut checked.warnings);
-    if warnings_as_errors && !warnings.is_empty() {
-        let messages = warnings
-            .iter()
-            .map(|w| w.display_with_root(path).to_string())
-            .collect::<Vec<_>>();
-        return Err(format!(
-            "{}\nBX warnings treated as errors",
-            messages.join("\n")
-        ));
-    }
+    let warnings = take_warnings(&mut checked, path, warnings_as_errors)?;
     let clocked_package = if let Some((seed, pure_harnesses)) = clocked_seed {
         checked
             .functions
@@ -476,6 +466,26 @@ fn compile_tests(
         clocked_package,
         warnings,
     })
+}
+
+/// Apply the same warning policy to test harnesses and ordinary block proofs.
+fn take_warnings(
+    checked: &mut CheckedModule,
+    path: &Path,
+    warnings_as_errors: bool,
+) -> Result<Vec<BxWarning>, String> {
+    let warnings = std::mem::take(&mut checked.warnings);
+    if warnings_as_errors && !warnings.is_empty() {
+        let messages = warnings
+            .iter()
+            .map(|w| w.display_with_root(path).to_string())
+            .collect::<Vec<_>>();
+        return Err(format!(
+            "{}\nBX warnings treated as errors",
+            messages.join("\n")
+        ));
+    }
+    Ok(warnings)
 }
 
 /// Pure calls check assertions when evaluated. Clocked hardware checks them on

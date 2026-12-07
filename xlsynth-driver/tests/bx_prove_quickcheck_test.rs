@@ -301,6 +301,47 @@ fn bounds_block_instance_expansion_before_flattening_only_the_selected_hierarchy
 }
 
 #[test]
+fn inline_assertions_sample_only_on_enabled_nonreset_ticks() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block check(clk, valid: bool, good: bool) -> bool {
+    if valid { assert!(good, "valid_needs_good"); }
+    good
+}
+#[quickcheck] block safe(reset: bool) -> bool {
+    reg valid: bool;
+    reg good: bool;
+    let out = check(valid, good);
+    valid := true;
+    good := false;
+    assert!(!out);
+    valid := reset;
+    tick!(rst: reset);
+    valid := true;
+    good := true;
+    tick!();
+    out
+}
+#[quickcheck] block unsafe_edge(reset: bool) -> bool {
+    let out = check(true, false);
+    tick!(rst: reset);
+    !out
+}"#;
+    for polarity in ["--reset-active-low=false", "--reset-active-low=true"] {
+        let (report, trace) = prove(dir.path(), source, &[polarity], false)?;
+        assert_eq!(
+            report,
+            "quickcheck safe ... proved\nquickcheck unsafe_edge ... DISPROVED\n1 proved; 1 disproved; 0 inconclusive; 0 errors\n"
+        );
+        assert!(
+            trace.contains("at tick 0: IR assertion 'valid_needs_good' failed"),
+            "{trace}"
+        );
+        assert!(trace.contains("inputs: [reset=bits[1]:0]"), "{trace}");
+    }
+    Ok(())
+}
+
+#[test]
 fn checks_linked_array_bounds_and_rejects_hardware_assertions_in_loop_bodies() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(

@@ -335,6 +335,66 @@ Inside a clocked `bx-test` harness, `tick!()` checks assertions in its
 flattened DUT, including child blocks. An assertion written directly in the
 test body executes when the test reaches that statement.
 
+### Proving inline block assertions
+
+Use `bx-prove-invariant --top BLOCK` to prove the assertions in an ordinary
+block and its children. No `#[invariant]` declaration is needed. For example,
+save the following as `counter.bx`.
+
+```text
+pub block counter(clk, advance: bool) -> u2 {
+    reg count: u2 = 0;
+    if advance {
+        count := if count == u2:2 { u2:0 } else { count + u2:1 };
+    }
+    assert!(count < u2:3, "count_in_range");
+    count
+}
+```
+
+```shell
+xlsynth-driver bx-prove-invariant counter.bx --top counter --mode=bmc --max-depth 32
+xlsynth-driver bx-prove-invariant counter.bx --top counter
+```
+
+The first command checks 32 samples after initialization. The second proves
+the range for all cycles by induction. Replacing the wraparound update with
+`count := count + u2:1;` gives a counterexample at cycle 3. Replay reports the
+assertion label, source location, initial register values, and input trace.
+
+The prover checks the assertions together using fresh legal inputs each cycle.
+It samples pre-edge values, respects statement guards, and skips assertions
+on reset edges. Registers without a reset value can start with arbitrary bits.
+For a clockless block the check covers all legal input combinations. A direct
+proof requires at least one assertion. For a parametric design, select a
+concrete wrapper such as the
+[three-requester grant holder](../xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx).
+From the workspace root, run the following command with `--top grant_holder_3`
+for unrestricted upstream grants. Use `--top checked_grant_holder` to also
+prove one-hot-or-zero grants and capture behavior under one-hot-or-zero stimulus.
+
+```shell
+xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx \
+    --dslx-path xlsynth-dslx-routines/src/dslx --top grant_holder_3
+```
+
+The [round-robin arbiter](../xlsynth-dslx-routines/src/dslx/arb_rr_block.bx)
+illustrates why proving assertions together helps. The internal assertion
+`last_grant_one_hot` establishes that the priority register has exactly one
+set bit. Induction can then exclude unreachable priority values when proving
+the grant checks. The prover also has to establish and preserve that register
+assertion.
+
+```shell
+xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_rr_invariant.bx \
+    --dslx-path xlsynth-dslx-routines/src/dslx --top round_robin_3
+```
+
+An existing `#[invariant]` also checks inline assertions in the blocks it
+instantiates. Use this form to constrain stimulus or supply helper lemmas.
+The assertions are proof obligations. The induction step can rely on them
+only for earlier samples in its hypothesis.
+
 ### Constants in concrete dimensions
 
 Use an earlier `u32` constant as a bit width or array length in a concrete type.
@@ -1052,9 +1112,11 @@ For `array_index` and `array_update` marked `assumed_in_bounds=true`, the
 solver proves that every index fits its array dimension whenever the test
 samples the expression or clocks a register update that depends on it. This
 includes operations in called functions. A violated bound disproves the
-property even when the sampled values compare equal. The bounded and inductive
-provers currently reject reachable hardware assertions, including `assert!`
-in ordinary BX blocks. Bounded proof also rejects partial-product multiplies
+property even when the sampled values compare equal. Each `tick!()` checks
+inline block assertions and the bounds of their predicates when reset is
+inactive. Merely reading a port does not sample a hardware assertion.
+The bounded and inductive provers still reject assertions inside linked IR
+function bodies. Bounded proof also rejects partial-product multiplies
 (`umulp` and `smulp`). A solver counterexample is replayed through the
 concrete BX runner to report the failing observation, clock edge, and stimulus
 trace. The proof covers the edges executed by the property.

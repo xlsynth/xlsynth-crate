@@ -2,6 +2,12 @@
 
 use arb_rr_block::br_arb_rr;
 
+// Concrete entry point for proving the arbiter's inline assertions directly.
+pub block round_robin_3(clk, enable_priority_update: bool, request: u3) -> u3 {
+    let arbiter = br_arb_rr<3>(enable_priority_update, request);
+    arbiter.grant
+}
+
 #[invariant]
 block single_requester(clk, rst, enable_priority_update: bool, request: u1) -> bool {
     let arbiter = br_arb_rr<1>(enable_priority_update, request);
@@ -15,8 +21,7 @@ block single_requester(clk, rst, enable_priority_update: bool, request: u1) -> b
 // request remains unchanged, however long priority has been frozen.
 #[invariant]
 block grant_order_and_hold(clk, rst, enable_priority_update: bool, request: u3) -> bool {
-    let arbiter = br_arb_rr<3>(enable_priority_update, request);
-    let grant = arbiter.grant;
+    let grant = round_robin_3(enable_priority_update, request);
     reg first: u3 = 1;
     let advance = enable_priority_update && grant != 0;
     if advance { first := (grant << 1) | (grant >> 2); }
@@ -51,9 +56,9 @@ block grant_order_and_hold(clk, rst, enable_priority_update: bool, request: u3) 
 // and go freely. Reset or a disabled update interrupts the two-grant history.
 #[invariant]
 block bounded_wait(clk, rst, enable_priority_update: bool, request: u3) -> bool {
-    let arbiter = br_arb_rr<3>(enable_priority_update, request);
-    let waiting = request & !arbiter.grant;
-    let advanced_waiters = if enable_priority_update && arbiter.grant != 0 { waiting } else { 0 };
+    let grant = round_robin_3(enable_priority_update, request);
+    let waiting = request & !grant;
+    let advanced_waiters = if enable_priority_update && grant != 0 { waiting } else { 0 };
     reg waited_once: u3 = 0;
     reg waited_twice: u3 = 0;
     waited_once := advanced_waiters;

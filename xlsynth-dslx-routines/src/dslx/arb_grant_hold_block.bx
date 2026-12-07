@@ -19,6 +19,13 @@ block grant_holder<N: u32>
     reg hold: bits[N];
     let (output, next) = arb_grant_hold_step(
         hold, rst, grant_hold, enable_grant_hold_update, grant_from_arb);
+    if hold != 0 {
+        assert!(output.grant == hold, "hold_drives_grant");
+        assert!(!output.enable_priority_update_to_arb, "held_masks_priority_update");
+    }
+    if !enable_grant_hold_update {
+        assert!(next == hold, "disabled_preserves_hold");
+    }
     hold := next;
     GrantHolder<N> {
         enable_priority_update_to_arb: output.enable_priority_update_to_arb,

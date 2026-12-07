@@ -216,7 +216,10 @@ impl<'a> Trace<'a> {
         for i in 0..self.cycles {
             let cycle = Some(i);
             Self::drive(harness, circuit, self.frame(i)).map_err(|e| failure(cycle, e.into()))?;
-            for index in (1..=program.lemmas.len()).chain(std::iter::once(0)) {
+            // Check lemmas before the main output. Direct block proofs have
+            // no observed outputs and check only the clock edge below.
+            let count = harness.transition.outputs.len();
+            for index in (1..count).chain((count != 0).then_some(0)) {
                 let (label, position) = if index == 0 {
                     ("property", program.position)
                 } else {
@@ -272,8 +275,13 @@ impl<'a> Trace<'a> {
             | ExecutionError::Assertion(s)
             | ExecutionError::Unknown(s) => s,
         };
+        let kind = if harness.transition.outputs.is_empty() {
+            "block"
+        } else {
+            "invariant"
+        };
         let mut text = format!(
-            "{}:{}:{}: invariant '{}' at {where_at}: {message}",
+            "{}:{}:{}: {kind} '{}' at {where_at}: {message}",
             harness.path.display(),
             failure.position.line,
             failure.position.column,
@@ -406,6 +414,7 @@ pub(super) fn run(
 mod tests {
     use std::num::NonZeroUsize;
     use std::path::Path;
+    use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 
     use super::*;
     use crate::{
@@ -422,8 +431,7 @@ block count_bound(clk, rst, enable: bool) -> bool {
 }"#;
 
     #[test]
-    fn child_runtime_assertion_fails_a_concrete_invariant_and_blocks_its_proof()
-    -> Result<(), String> {
+    fn child_runtime_assertion_fails_the_same_edge_in_simulation_and_proof() -> Result<(), String> {
         let source = r#"block monitored(clk, ok: bool) -> bool {
     assert!(ok, "child_contract");
     ok
@@ -462,11 +470,21 @@ block observe(clk) -> bool {
             &imports,
             true,
         )?;
+        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        let query = proof.query(crate::BxInvariantObligation::Base, 1)?;
+        let FnEvalResult::Success(result) =
+            eval_fn_in_package(&query, query.get_top_fn().unwrap(), &[])
+        else {
+            return Err("child assertion query did not evaluate".into());
+        };
+        assert_eq!(result.value, IrValue::bool(false));
+        let trace = proof.replay(1, &[])?;
         assert_eq!(
-            suite.properties[0].proof.as_ref().err().map(String::as_str),
-            Some(
-                "contract.bx:6:7: invariant 'observe': bounded proof does not yet support reachable hardware assertion 'child_contract' in 'bx_test_observe'"
-            )
+            trace.lines().next(),
+            tests.tests[0]
+                .failure
+                .as_deref()
+                .and_then(|s| s.lines().next())
         );
         Ok(())
     }

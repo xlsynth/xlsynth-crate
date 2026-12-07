@@ -41,8 +41,8 @@ pub use parser::outline::{
 pub use parser::parse_module;
 pub(crate) use test_runner::invariant::BxInvariantObligation;
 pub use test_runner::invariant::{
-    BxInvariantCase, BxInvariantProof, BxInvariantSuite, prepare_invariant_proofs,
-    prepare_selected_invariant_proofs,
+    BxInvariantCase, BxInvariantProof, BxInvariantSuite, prepare_block_assertion_proof,
+    prepare_invariant_proofs, prepare_selected_invariant_proofs,
 };
 pub use test_runner::{
     BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport, BxTestResult,

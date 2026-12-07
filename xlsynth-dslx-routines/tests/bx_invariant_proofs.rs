@@ -4,8 +4,10 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use xlsynth_bx::ImportOptions;
-use xlsynth_bx::invariant_prover::prove_invariant_file;
+use xlsynth_bx::invariant_prover::{
+    InvariantMode, InvariantResult, check_invariant_suite, prove_invariant_file,
+};
+use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, prepare_block_assertion_proof};
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
@@ -191,6 +193,43 @@ fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error
         ],
         NonZeroUsize::new(3).unwrap(),
     )
+}
+
+#[test]
+fn grant_holder_inline_assertions_hold_for_bounded_and_unbounded_traces()
+-> Result<(), Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_grant_hold_assertions.bx");
+    let imports = ImportOptions {
+        additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
+        ..Default::default()
+    };
+    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
+    for (mode, expected) in [
+        (InvariantMode::Bmc, InvariantResult::Bounded { cycles: 4 }),
+        (
+            InvariantMode::Induction,
+            InvariantResult::Proved { depth: 1 },
+        ),
+    ] {
+        for top in ["grant_holder_3", "checked_grant_holder"] {
+            let suite = prepare_block_assertion_proof(
+                include_str!("arb_grant_hold_assertions.bx"),
+                &path,
+                empty_package("arbiter"),
+                ResetBehavior::default(),
+                &imports,
+                true,
+                top,
+            )?;
+            let mut results =
+                check_invariant_suite(suite, prover.as_ref(), mode, NonZeroUsize::new(4).unwrap())?;
+            let case = results.next().ok_or("missing grant holder proof")?;
+            assert_eq!(case.name, top);
+            assert_eq!(case.result?, expected, "{top}");
+            assert!(results.next().is_none());
+        }
+    }
+    Ok(())
 }
 
 #[test]
