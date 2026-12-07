@@ -221,10 +221,10 @@ jobs:
           echo "DSLX_STDLIB_PATH=${XLSYNTH_TOOLS}/xls/dslx/stdlib" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=${XLSYNTH_TOOLS}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" >> "$GITHUB_ENV"
 
-      - name: Install CMake
+      - name: Install CMake and iverilog
         run: |
           sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake iverilog
 
       - name: Set up Rust
         uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
@@ -236,10 +236,8 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
 
-      - name: Install iverilog reference simulator
+      - name: Check iverilog reference simulator
         run: |
-          sudo apt-get update
-          sudo apt-get install -y iverilog
           iverilog -V
           vvp -V
 
@@ -258,6 +256,12 @@ jobs:
           chmod +x slang
           # Add slang to PATH for subprocess usage
           echo "$(pwd)" >> $GITHUB_PATH
+
+      - name: Enable Rust build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          key: iverilog-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run iverilog-backed tests
         run: |
@@ -291,7 +295,7 @@ jobs:
         timeout-minutes: 15
         run: |
           sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install cmake libclang-dev libz3-dev
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Resolve XLS release tag
         id: resolve-xls-tag-matrix
@@ -382,9 +386,8 @@ jobs:
       - name: Check build-script DSO runtime discovery
         run: bash scripts/check_build_script_dso_runtime.sh
 
-      - name: Install Z3 binary
+      - name: Configure Z3 library paths
         run: |
-          sudo apt-get install -y z3
           echo "LD_LIBRARY_PATH=/usr/lib:$LD_LIBRARY_PATH" >> $GITHUB_ENV
           echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
 
@@ -433,10 +436,12 @@ jobs:
 
       - name: Check codegen fuzz targets, native simulation, and preflight
         if: matrix.os == 'ubuntu-24.04'
+        env:
+          # The fuzz manifest is a separate workspace. Reuse compatible dependencies.
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           cargo check --manifest-path xlsynth-codegen/fuzz/Cargo.toml --all-targets --features external-yosys
-          cargo test --manifest-path xlsynth-codegen/fuzz/Cargo.toml --lib --features external-yosys
-          cargo test --manifest-path xlsynth-codegen/fuzz/Cargo.toml --test preflight_test --features external-yosys
+          cargo test --manifest-path xlsynth-codegen/fuzz/Cargo.toml --lib --test preflight_test --features external-yosys
           cargo run --manifest-path xlsynth-codegen/fuzz/Cargo.toml --example coverage -- --samples 8 --bytes 256 --seed 1 --check
 
 
@@ -474,10 +479,10 @@ jobs:
       - name: Check out code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
-      - name: Install Python and cache compression tools
+      - name: Install build dependencies and cache compression tools
         run: |
           bash scripts/ci_apt_retry.sh update
-          bash scripts/ci_apt_retry.sh install --no-install-recommends python3 python3-pip zstd
+          bash scripts/ci_apt_retry.sh install --no-install-recommends python3 python3-pip zstd curl unzip sudo build-essential pkg-config libssl-dev cmake libclang-dev libz3-dev zlib1g-dev
 
       - name: Resolve XLS release tag
         id: resolve-xls-tag-2004
@@ -491,12 +496,8 @@ jobs:
           path: xlsynth_tools
           key: ${{ runner.os }}-xls-tools-${{ steps.resolve-xls-tag-2004.outputs.tag }}-ubuntu2004
 
-      - name: Install dependencies for Python scripts and downloads
-        run: |
-          bash scripts/ci_apt_retry.sh update
-          # z3-sys needs libclang to generate bindings for system Z3.
-          bash scripts/ci_apt_retry.sh install --no-install-recommends python3 python3-pip curl unzip git sudo build-essential pkg-config libssl-dev cmake libclang-dev libz3-dev zlib1g-dev
-          pip3 install -r requirements.txt
+      - name: Install Python dependencies
+        run: pip3 install -r requirements.txt
 
       - name: Download xlsynth binaries
         env:
@@ -962,6 +963,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y valgrind
 
+      # Reuse the Ubuntu matrix artifacts; the downloader still runs on cache hits.
+      - name: Restore xlsynth tools for Valgrind
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: xlsynth_tools
+          key: ${{ runner.os }}-xls-tools-${{ steps.resolve-xls-tag-valgrind.outputs.tag }}-ubuntu2004
+
       - name: Download xlsynth binaries
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -1205,7 +1213,7 @@ jobs:
       - name: Install benchmark build dependencies
         run: |
           sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
@@ -1235,10 +1243,6 @@ jobs:
           prefix-key: v1-rust
           cache-on-failure: true
           key: benches-compile-${{ hashFiles('**/Cargo.lock') }}
-
-      - name: Install Z3 binary
-        run: |
-          sudo apt-get install -y z3
 
       - name: Download Bitwuzla shared library (rocky8)
         run: |
