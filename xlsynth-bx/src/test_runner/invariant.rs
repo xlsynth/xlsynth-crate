@@ -243,16 +243,18 @@ impl InvariantHarness {
         path: &Path,
     ) -> Result<Self, String> {
         let harness = Self::from_block(program, checked, hardware, path)?;
-        if harness.transition.outputs.len() != program.lemmas.len() + 1
-            || harness
-                .transition
-                .outputs
-                .iter()
-                .any(|p| p.ty != Type::Bits(1))
+        harness.check_invariants(program)?;
+        Ok(harness)
+    }
+
+    fn check_invariants(&self, program: &InvariantProgram) -> Result<(), String> {
+        let outputs = &self.transition.outputs;
+        if outputs.len() != program.lemmas.len() + 1
+            || outputs.iter().any(|p| p.ty != Type::Bits(1))
         {
             return Err("invalid invariant observation interface".into());
         }
-        Ok(harness)
+        Ok(())
     }
 
     /// Resolve the input ports of either a design block or an invariant.
