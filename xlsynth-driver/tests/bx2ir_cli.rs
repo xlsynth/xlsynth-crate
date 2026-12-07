@@ -429,6 +429,76 @@ pub block adder(a: u8, b: u8) -> Sum {
 }
 
 #[test]
+fn block2sv_and_bx_test_honor_the_rtl_expansion_limit() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("loop.ir"),
+        r#"package loops
+fn invert(i: bits[2] id=1, acc: bits[8] id=2) -> bits[8] {
+  ret inverted: bits[8] = not(acc, id=3)
+}
+block through_loop(clk: clock, x: bits[8], out: bits[8]) {
+  reg q(bits[8])
+  x: bits[8] = input_port(name=x, id=4)
+  result: bits[8] = counted_for(x, trip_count=2, stride=1, body=invert, id=5)
+  update: () = register_write(result, register=q, id=6)
+  value: bits[8] = register_read(register=q, id=7)
+  out: () = output_port(value, name=out, id=8)
+}"#,
+    )?;
+    fs::write(
+        root.join("suite.bx"),
+        r#"extern block through_loop(clk, x: u8) -> u8;
+#[test] block sample() {
+    let output = through_loop(u8:42);
+    tick!();
+    assert_eq(output, u8:42);
+}"#,
+    )?;
+    // Each of the two iterations adds an index, an invoke, and an inversion.
+    let small = "--max-rtl-expansion-nodes=5";
+    let sufficient = "--max-rtl-expansion-nodes=6";
+    let diagnostic =
+        "expanding calls in block 'through_loop' exceeds the budget of 5 additional IR nodes";
+
+    let rejected = driver(root, &["block2sv", "loop.ir", small])?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(rejected.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(rejected.stderr)?,
+        format!("error: {diagnostic}\n")
+    );
+    assert_eq!(
+        stdout(root, &["block2sv", "loop.ir", sufficient])?,
+        stdout(root, &["block2sv", "loop.ir"])?
+    );
+
+    let bx_args = ["bx-test", "suite.bx", "--link-ir=loop.ir"];
+    let mut args = bx_args.to_vec();
+    args.push(small);
+    let rejected = driver(root, &args)?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert_eq!(
+        rejected.stdout,
+        b"test sample ... FAILED\n0 passed; 1 failed\n"
+    );
+    assert_eq!(
+        String::from_utf8(rejected.stderr)?,
+        format!(
+            "suite.bx:2:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
+        )
+    );
+    let mut args = bx_args.to_vec();
+    args.push(sufficient);
+    assert_eq!(
+        stdout(root, &args)?,
+        "test sample ... ok\n1 passed; 0 failed\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn bx2ir_emits_rtl_for_chained_forward_registers_with_step_outputs() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

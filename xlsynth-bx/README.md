@@ -882,7 +882,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation, with a limit of 65,536 additional IR nodes including nested helper calls. `block2sv` counts each emitted module once. A clocked BX test counts each copy in its flattened circuit. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`; each emitted module counts once. Clocked BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -1018,8 +1018,8 @@ first procedural sample containing X or Z, including a snapshot or a branch
 condition. The four-valued counts are reported separately from the concrete
 property result. A failed concrete property, backend error, or concrete
 mismatch makes `bx-test` exit unsuccessfully. For the optional RTL run,
-maps and counted loops are expanded with a limit of 65,536 additional IR
-nodes per property harness, including nested body copies. The Vastly test
+maps and counted loops share the `--max-rtl-expansion-nodes` allowance per
+property harness, including nested body copies. The Vastly test
 harness samples hardware assertion predicates on the same edges as PIR.
 
 ### Bounded proofs for clocked properties

@@ -154,15 +154,19 @@ the behavioral model or opaque port interface for the chosen configuration.
 Use `input_casts={mode:"pkg::mode_t"}` on either external block kind to emit
 `.mode(pkg::mode_t'(signal))` when `mode` is connected to `signal`.
 
-The `block2sv` CLI calls `xlsynth_codegen::inline_invokes_for_codegen` to
-inline ordinary calls throughout the selected hierarchy, including behavioral
-models. It unrolls `counted_for` loops and expands `map` operations in emitted
-modules. When unrolling is needed, up to 65,536 additional IR nodes can be
-copied across those modules, including nested calls. Clocked BX unit tests use
-`flatten_block_for_codegen` to include behavioral models and count each
-expanded instance toward the same limit. Inlining preserves register boundaries and
-copies assertions, coverage, and traces from helpers. Use an explicit
-external instantiation for a function marked `#[ffi_proto]`.
+The `block2sv` CLI inlines ordinary calls throughout the selected hierarchy,
+including behavioral models. It unrolls `counted_for` loops and expands `map`
+operations in emitted modules. By default, the `block2sv` CLI has no cap on
+additional IR nodes. Set `--max-rtl-expansion-nodes` to bound expansion across
+emitted modules and their nested calls. Clocked BX tests and the Rust
+preparation APIs default to 16,777,216 additional nodes. Clocked tests include
+behavioral models and charge each expanded instance to the budget.
+The same flag overrides the `bx-test` limit. Rust callers can pass a node count to
+`inline_invokes_for_codegen_with_limit` or `flatten_block_for_codegen_with_limit`.
+The inliner separately limits the source positions copied from nested calls.
+Inlining preserves register boundaries and copies assertions, coverage, and
+traces from helpers. Use an explicit external instantiation for a function
+marked `#[ffi_proto]`.
 
 Name collisions use double-underscore suffixes such as `add_3__1`.
 Emitted ports (including clocks), instance names, and assertion/coverage labels

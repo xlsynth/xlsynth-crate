@@ -373,9 +373,9 @@ pub(crate) fn unsupported_invoke(block: &Block, callee: &str) -> BlockCodegenErr
     ))
 }
 
-/// Maximum number of IR nodes added when preparing a hierarchy with maps or
-/// loops.
-pub const MAX_RTL_EXPANSION_NODES: usize = 65_536;
+/// Default number of additional IR nodes allowed when preparing a hierarchy
+/// with maps or loops.
+pub const DEFAULT_MAX_RTL_EXPANSION_NODES: usize = 1 << 24;
 
 /// Checks whether a selected block or a helper it calls contains a loop or map.
 fn hierarchy_needs_unrolling<'a>(
@@ -413,7 +413,17 @@ pub fn inline_invokes_for_codegen(
     package: Package,
     explicit_top: Option<&str>,
 ) -> Result<Package, BlockCodegenError> {
-    prepare_calls_for_codegen(package, explicit_top, false)
+    inline_invokes_for_codegen_with_limit(package, explicit_top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares hierarchical RTL with a caller-supplied limit on additional IR
+/// nodes.
+pub fn inline_invokes_for_codegen_with_limit(
+    package: Package,
+    explicit_top: Option<&str>,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    prepare_calls_for_codegen(package, explicit_top, false, max_added_nodes)
 }
 
 /// Prepares a single flat RTL block, using behavioral models for external
@@ -422,9 +432,19 @@ pub fn flatten_block_for_codegen(
     package: &Package,
     top: &str,
 ) -> Result<Package, BlockCodegenError> {
+    flatten_block_for_codegen_with_limit(package, top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares flat RTL with a caller-supplied limit that accounts for every
+/// expanded instance.
+pub fn flatten_block_for_codegen_with_limit(
+    package: &Package,
+    top: &str,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
     let hierarchy =
         extract_modeled_block_hierarchy(package, top).map_err(BlockCodegenError::InvalidBlock)?;
-    let mut expanded = prepare_calls_for_codegen(hierarchy, Some(top), true)?;
+    let mut expanded = prepare_calls_for_codegen(hierarchy, Some(top), true, max_added_nodes)?;
     // Resolve helper return fields before connecting ports between instances.
     inline_all_blocks_with_scheduling(&mut expanded, HierarchySchedule::TupleFields)
         .map_err(BlockCodegenError::InvalidBlock)?;
@@ -436,6 +456,7 @@ fn prepare_calls_for_codegen(
     package: Package,
     explicit_top: Option<&str>,
     flatten_instances: bool,
+    max_added_nodes: usize,
 ) -> Result<Package, BlockCodegenError> {
     let top = select_top(&package, explicit_top)?;
     let blocks = blocks_in_dependency_order(&package, top)?;
@@ -481,7 +502,7 @@ fn prepare_calls_for_codegen(
             )
         })
         .collect::<Vec<_>>();
-    inline_block_calls_with_unrolling(package, &block_copies, MAX_RTL_EXPANSION_NODES)
+    inline_block_calls_with_unrolling(package, &block_copies, max_added_nodes)
         .map_err(BlockCodegenError::InvalidBlock)
 }
 

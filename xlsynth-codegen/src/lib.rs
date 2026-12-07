@@ -15,7 +15,11 @@ mod slicing;
 mod stages;
 pub mod sv_bridge_builder;
 
-pub use block::{MAX_RTL_EXPANSION_NODES, flatten_block_for_codegen, inline_invokes_for_codegen};
+pub use block::{
+    DEFAULT_MAX_RTL_EXPANSION_NODES, flatten_block_for_codegen,
+    flatten_block_for_codegen_with_limit, inline_invokes_for_codegen,
+    inline_invokes_for_codegen_with_limit,
+};
 pub use error::BlockCodegenError;
 pub use options::{
     BlockCodegenOptions, BlockCodegenOutput, BlockCodegenWithRegisterNames, Layout, SignalSource,

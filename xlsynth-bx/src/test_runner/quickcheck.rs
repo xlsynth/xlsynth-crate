@@ -19,8 +19,8 @@ use super::proof_bounds::executed_callee;
 use super::simulation::{Observed, Simulation};
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
-    AssertionTiming, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
-    FourValuedReport, Harness, QuickCheckOptions, QuickCheckReport, TestExpression, TestProgram,
+    AssertionTiming, BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError,
+    Failure, FourValuedReport, Harness, QuickCheckReport, TestExpression, TestProgram,
     check_evaluation_layouts, check_ir_assertions, input_name,
 };
 use crate::ast::{Param, Type};
@@ -663,8 +663,9 @@ pub(super) fn run(
     checked: &CheckedModule,
     path: &Path,
     active_low: bool,
-    options: QuickCheckOptions,
+    test_options: BxTestOptions,
 ) -> BxTestResult {
+    let options = test_options.quickcheck;
     let mut report = QuickCheckReport {
         seed: options.seed,
         trials: 0,
@@ -675,7 +676,13 @@ pub(super) fn run(
         let mut pir = PirCircuit::new(&package, &program.harness)?;
         let mut rtl = options
             .cross_check_vastly
-            .then(|| Simulation::from_flattened(&package, &program.harness))
+            .then(|| {
+                Simulation::from_flattened(
+                    &package,
+                    &program.harness,
+                    test_options.max_rtl_expansion_nodes,
+                )
+            })
             .transpose()?;
         let stimuli = Stimulus::for_params(params, &pir.transition, checked)?;
         let mut rng = Pcg64Mcg::seed_from_u64(options.seed);
@@ -738,7 +745,11 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ImportOptions, ResetBehavior, compile, empty_package, run_tests_with_quickcheck};
+    use crate::{
+        ImportOptions, QuickCheckOptions, ResetBehavior, compile, empty_package,
+        run_tests_with_quickcheck,
+    };
+    use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
     use xlsynth_pir::block_inline::flatten_block_hierarchy;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -1127,7 +1138,7 @@ block read(clk, idx: u8) -> u8 {
         )?;
         let flat = flatten_block_hierarchy(&package, "sample")?;
         let mut pir = PirCircuit::new(&flat, "sample")?;
-        let mut rtl = Simulation::from_flattened(&flat, "sample")?;
+        let mut rtl = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
         pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]));

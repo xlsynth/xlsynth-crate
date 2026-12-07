@@ -4,8 +4,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use xlsynth_codegen::{
-    BlockCodegenOptions, MAX_RTL_EXPANSION_NODES, emit_system_verilog_with_register_names,
-    flatten_block_for_codegen,
+    BlockCodegenOptions, emit_system_verilog_with_register_names,
+    flatten_block_for_codegen_with_limit,
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
@@ -63,13 +63,22 @@ pub(super) struct Simulation {
 }
 
 impl Simulation {
-    pub(super) fn new(package: &Package, top: &str) -> Result<Self, String> {
-        let package = flatten_block_for_codegen(package, top).map_err(|e| e.to_string())?;
+    pub(super) fn new(
+        package: &Package,
+        top: &str,
+        max_added_nodes: usize,
+    ) -> Result<Self, String> {
+        let package = flatten_block_for_codegen_with_limit(package, top, max_added_nodes)
+            .map_err(|e| e.to_string())?;
         Self::compile_rtl(Cow::Owned(package), top, None)
     }
 
     /// Prepares RTL from the same flattened hierarchy used for PIR evaluation.
-    pub(super) fn from_flattened(package: &Package, top: &str) -> Result<Self, String> {
+    pub(super) fn from_flattened(
+        package: &Package,
+        top: &str,
+        max_added_nodes: usize,
+    ) -> Result<Self, String> {
         // Only the RTL cross-check unrolls loops and maps. PIR evaluates them
         // directly. Ordinary function inlining does not need this budget.
         let has_loops = package.members.iter().any(|member| {
@@ -82,7 +91,7 @@ impl Simulation {
         });
         let mut inliner = BlockInvokeInliner::new(package)?;
         let block = if has_loops {
-            inliner.inline_block_with_unrolling(top, MAX_RTL_EXPANSION_NODES)?
+            inliner.inline_block_with_unrolling(top, max_added_nodes)?
         } else {
             inliner.inline_block(top)?
         };
@@ -435,6 +444,7 @@ fn apply_drives(
 mod tests {
     use std::path::Path;
 
+    use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
     use xlsynth_pir::block_inline::flatten_block_hierarchy;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
@@ -465,7 +475,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             q
         }"#;
         let package = compile(source, empty_package("sample"), ResetBehavior::default())?;
-        let mut sim = Simulation::new(&package, "sample")?;
+        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.drive("__bx_assert_probe_0", &IrValue::bool(false))?;
         sim.drive("good", &IrValue::bool(false))?;
         // q is X before this first edge, but the second assertion is false.
@@ -509,7 +519,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
                     active_low,
                 },
             )?;
-            let mut sim = Simulation::new(&package, "sample")?;
+            let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
             sim.drive("data", &first)?;
             assert_eq!(sim.output(0)?, first);
             assert_eq!(
@@ -548,7 +558,9 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             },
         )?;
         assert_eq!(
-            Simulation::new(&package, "sample").err().as_deref(),
+            Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)
+                .err()
+                .as_deref(),
             Some("BX test simulation does not support asynchronous reset")
         );
         Ok(())
@@ -563,7 +575,7 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
             IrValue::parse_typed("(bits[80]:0xabcdef12345678012345, [bits[4]:2, bits[4]:7], ())")
                 .map_err(|e| e.to_string())?;
         let state = BTreeMap::from([(register.name.clone(), value.clone())]);
-        let mut sim = Simulation::from_flattened(&flat, "sample")?;
+        let mut sim = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
         assert_eq!(sim.output(1)?, value);
         sim.drive("data", &value)?;
@@ -628,7 +640,7 @@ top block sample(clk: clock, data: bits[8], u0__r: bits[8], parent_q: bits[8]) {
             ("u0__r__1".into(), child.clone()),
             ("unit".into(), IrValue::make_tuple(&[])),
         ]);
-        let mut sim = Simulation::new(&package, "sample")?;
+        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&state))?;
         assert_eq!(sim.output(0)?, child);
         assert_eq!(sim.output(1)?, parent);
@@ -720,7 +732,7 @@ block sample(clk, words: u8[2]) -> u8 {
 }
 "#;
         let package = compile(source, empty_package("design"), ResetBehavior::default())?;
-        let mut sim = Simulation::new(&package, "sample")?;
+        let mut sim = Simulation::new(&package, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let words = IrValue::parse_typed("[bits[8]:4, bits[8]:7]").map_err(|e| e.to_string())?;
         sim.drive("words", &words)?;
         sim.tick()?;
@@ -729,7 +741,7 @@ block sample(clk, words: u8[2]) -> u8 {
     }
 
     #[test]
-    fn clocked_loop_budget_counts_nested_child_instances() {
+    fn clocked_loop_budget_counts_nested_child_instances() -> Result<(), String> {
         let package = parse_xls_ir_package(
             r#"package repeated
 fn step(i: bits[16] id=1, carry: bits[1] id=2) -> bits[1] {
@@ -737,24 +749,27 @@ fn step(i: bits[16] id=1, carry: bits[1] id=2) -> bits[1] {
 }
 block leaf() {
     seed: bits[1] = literal(value=0, id=3)
-    fold: bits[1] = counted_for(seed, trip_count=8193, stride=1, body=step, id=4)
+    fold: bits[1] = counted_for(seed, trip_count=2, stride=1, body=step, id=4)
 }
 block pair() {
     instantiation a(block=leaf, kind=block)
     instantiation b(block=leaf, kind=block)
 }
-top block harness() {
+top block harness(clk: clock) {
     instantiation left(block=pair, kind=block)
     instantiation right(block=pair, kind=block)
 }
 "#,
         )
-        .unwrap();
-        // The flat test circuit contains four copies of the same leaf.
+        .map_err(|e| e.to_string())?;
+        // The flat circuit contains four copies of the leaf. Each needs four
+        // nodes for its two induction literals and two body invokes.
         assert_eq!(
-            Simulation::new(&package, "harness").err().as_deref(),
-            Some("expanding calls in block 'leaf' exceeds the budget of 16384 additional IR nodes")
+            Simulation::new(&package, "harness", 15).err().as_deref(),
+            Some("expanding calls in block 'leaf' exceeds the budget of 3 additional IR nodes")
         );
+        Simulation::new(&package, "harness", 16)?;
+        Ok(())
     }
 
     #[test]
@@ -771,19 +786,18 @@ block sample(clk, words: u8[2]) -> u8[2] {
 "#;
         let package = compile(source, empty_package("design"), ResetBehavior::default())?;
         let flat = flatten_block_hierarchy(&package, "sample")?;
-        let mut inliner = BlockInvokeInliner::new(&flat)?;
         // The top-level map adds six nodes. Its copied callbacks and counted
         // loops must share that same allowance.
         assert_eq!(
-            inliner
-                .inline_block_with_unrolling("sample", 6)
-                .unwrap_err(),
-            "expanding calls in block 'sample' exceeds the budget of 6 additional IR nodes"
+            Simulation::from_flattened(&flat, "sample", 6)
+                .err()
+                .as_deref(),
+            Some("expanding calls in block 'sample' exceeds the budget of 6 additional IR nodes")
         );
         let words = IrValue::parse_typed("[bits[8]:2, bits[8]:10]").map_err(|e| e.to_string())?;
         let expected =
             IrValue::parse_typed("[bits[8]:10, bits[8]:34]").map_err(|e| e.to_string())?;
-        let mut sim = Simulation::from_flattened(&flat, "sample")?;
+        let mut sim = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         sim.reset_trial(Some(&BTreeMap::from([("q".into(), words.clone())])))?;
         assert_eq!(sim.output(0)?, words);
         sim.drive("words", &words)?;

@@ -338,7 +338,11 @@ pub(super) fn run(
         let harness = InvariantHarness::from_transition(program, checked, transition, path)?;
         let mut pir = PirCircuit::from_transition(&flat, harness.transition.clone())?;
         let mut rtl = if qc.cross_check_vastly {
-            Some(Simulation::from_flattened(&flat, &program.harness)?)
+            Some(Simulation::from_flattened(
+                &flat,
+                &program.harness,
+                options.max_rtl_expansion_nodes,
+            )?)
         } else {
             None
         };
@@ -531,6 +535,7 @@ block delayed(clk, rst, modes: Mode[2]) -> bool {
                 cross_check_vastly: true,
             },
             invariant_cycles: NonZeroUsize::new(8).unwrap(),
+            ..Default::default()
         };
         let report = run_tests_with_options(
             source,
@@ -584,6 +589,7 @@ block input_stays(clk, rst, data: bool) -> bool {
                     cross_check_vastly: false,
                 },
                 invariant_cycles: NonZeroUsize::new(cycles).unwrap(),
+                ..Default::default()
             };
             run_tests_with_options(
                 source,
@@ -617,6 +623,7 @@ block check_init(clk, rst, data: bool) -> bool {
                 cross_check_vastly: true,
             },
             invariant_cycles: NonZeroUsize::new(3).unwrap(),
+            ..Default::default()
         };
         let run = || {
             run_tests_with_options(

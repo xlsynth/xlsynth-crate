@@ -2121,6 +2121,7 @@ fn main() {
         .subcommand(
             clap::Command::new("block2sv")
                 .about("Converts an XLS block IR package to SystemVerilog")
+                .arg(common::max_rtl_expansion_nodes_arg(None))
                 .arg(
                     Arg::new("source-map-in")
                         .long("source-map-in")
