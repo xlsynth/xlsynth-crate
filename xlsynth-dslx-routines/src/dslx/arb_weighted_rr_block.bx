@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The single-requester interface also exposes reset.
+#![allow(block_reset_signal)]
+
+use arb_rr::arb_rr_init;
+use arb_weighted_rr::{State, arb_weighted_rr_init, arb_weighted_rr_step, weight_width};
+
+pub struct Output<N: u32> { grant: bits[N] }
+
+// Expose the before-state so invariants can check balances of inactive lanes
+// before they request service again.
+pub block arb_weighted_rr_core<N: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: u32,
+                               USE_PAIRWISE_ARB: bool = {false}>
+    (clk, enable_priority_update: bool, request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    -> (State<N, MAX_ACCUMULATED_WEIGHT>, bits[N]) {
+    const_assert!(N >= 2);
+    reg last_grant: bits[N] = arb_rr_init<N>();
+    reg accumulated_weight: bits[weight_width(MAX_ACCUMULATED_WEIGHT)][N] =
+        zero!<bits[weight_width(MAX_ACCUMULATED_WEIGHT)][N]>();
+    let state = State<N, MAX_ACCUMULATED_WEIGHT> { last_grant, accumulated_weight };
+    let (grant, next) = arb_weighted_rr_step<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
+        state, false, enable_priority_update, request, request_weight);
+    last_grant := next.last_grant;
+    accumulated_weight := next.accumulated_weight;
+    (state, grant)
+}
+
+// A single requester passes straight through. Larger arbiters store the
+// previous grant and a service balance for each lane.
+#[allow(combinational_block)]
+pub block br_arb_weighted_rr<N: u32 = {1}, MAX_WEIGHT: u32 = {1},
+                             MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT}, USE_PAIRWISE_ARB: bool = {false}>
+    (clk, rst, enable_priority_update: bool, request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    -> Output<N> {
+    const_assert!(N >= 1 && MAX_WEIGHT >= 1 && MAX_ACCUMULATED_WEIGHT >= MAX_WEIGHT);
+    let (_, grant) = const if N == 1 {
+        (arb_weighted_rr_init<N, MAX_ACCUMULATED_WEIGHT>(), request)
+    } else {
+        arb_weighted_rr_core<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
+            enable_priority_update, request, request_weight)
+    };
+    Output<N> { grant }
+}
