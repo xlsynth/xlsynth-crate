@@ -5193,9 +5193,9 @@ impl<'s> Parser<'s> {
         }
         self.expect(",")?;
         let mapped = if let MapCallbackSyntax::ToBits { separator } = callback {
-            self.map_to_bits(target, iterable, separator)?
+            self.grouped_callback(|p| p.map_to_bits(target, iterable, separator))?
         } else if matches!(callback, MapCallbackSyntax::SpecializedFunction) {
-            self.specialized_named_map(target, iterable)?
+            self.grouped_callback(|p| p.specialized_named_map(target, iterable))?
         } else if !lambda {
             let offset = self.tokens[self.pos].start;
             let callback = self.expr()?;
@@ -5203,10 +5203,8 @@ impl<'s> Parser<'s> {
                 return Err(self.error_at(offset, "expected a named map function"));
             };
             self.named_map(target, iterable, callback)?
-        } else if self.value_context == ValueContext::Block {
-            self.with_block_lambda("map", |p| p.map_lambda(iterable))?
         } else {
-            self.map_lambda(iterable)?
+            self.callback_operand("map", |p| p.map_lambda(iterable))?
         };
         self.eat(",");
         self.expect(")")?;
@@ -5300,11 +5298,6 @@ impl<'s> Parser<'s> {
         iterable: ParsedExpr,
         separator: usize,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|p| p.map_to_bits(target, iterable, separator))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
         let receiver = if self.pos + 1 == separator {
             ParsedType {
                 value: Type::Named(self.take_identifier(is_value_identifier)?),
@@ -5336,17 +5329,12 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// Parse a grouped or bare specialization of a map callback.
+    /// Parse a named map callback with explicit parametric arguments.
     fn specialized_named_map(
         &mut self,
         target: String,
         iterable: ParsedExpr,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let map = self.nested(|p| p.specialized_named_map(target, iterable))?;
-            self.expect(")")?;
-            return Ok(map);
-        }
         let callback = self.name_or_qualified_member()?;
         self.eat_turbofish();
         self.expect("<")?;
@@ -5363,12 +5351,35 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// Re-lex the callback portion of a BX block call with function tokens.
-    fn with_block_lambda<T>(
+    /// Each pair of parentheses consumes one level of the parser's nesting
+    /// budget.
+    fn grouped_callback<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.eat("(") {
+            return parse(self);
+        }
+        let callback = self.nested(|p| p.grouped_callback(parse))?;
+        self.expect(")")?;
+        Ok(callback)
+    }
+
+    /// Parse a callback operand, re-lexing inline block lambdas with function
+    /// tokens.
+    fn callback_operand<T>(
         &mut self,
         builtin: &str,
         parse: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
+        if self.value_context != ValueContext::Block
+            || !self.tokens[self.pos..]
+                .iter()
+                .find(|t| t.text != "(")
+                .is_some_and(|t| matches!(t.text, "|" | "||"))
+        {
+            return self.grouped_callback(parse);
+        }
         let mut depth = 0usize;
         let end = self.tokens[self.pos..]
             .iter()
@@ -5399,7 +5410,7 @@ impl<'s> Parser<'s> {
         let outer_angles = self.saved_angle_tokens.take();
         self.pos = 0;
         self.value_context = ValueContext::BlockLambda;
-        let parsed = parse(self).and_then(|value| {
+        let parsed = self.grouped_callback(parse).and_then(|value| {
             if self.peek(0).is_empty() {
                 Ok(value)
             } else {
@@ -5441,19 +5452,9 @@ impl<'s> Parser<'s> {
         self.expect(",")?;
         let seed = self.with_value_grammar(Self::expr)?;
         self.expect(",")?;
-        let mut offset = 0;
-        while self.peek(offset) == "(" {
-            offset += 1;
-        }
-        let fold = if self.value_context == ValueContext::Block
-            && matches!(self.peek(offset), "|" | "||")
-        {
-            self.with_block_lambda(if reverse { "rfold" } else { "fold" }, |p| {
-                p.fold_callback(iterable, seed, reverse)
-            })?
-        } else {
-            self.fold_callback(iterable, seed, reverse)?
-        };
+        let fold = self.callback_operand(if reverse { "rfold" } else { "fold" }, |p| {
+            p.fold_callback(iterable, seed, reverse)
+        })?;
         self.eat(",");
         self.expect(")")?;
         Ok(fold)
@@ -5467,11 +5468,6 @@ impl<'s> Parser<'s> {
         seed: ParsedExpr,
         reverse: bool,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let fold = self.nested(|p| p.fold_callback(iterable, seed, reverse))?;
-            self.expect(")")?;
-            return Ok(fold);
-        }
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
                 let accumulator = p.lambda_parameter()?;
@@ -5536,11 +5532,6 @@ impl<'s> Parser<'s> {
     /// Parse a unary map lambda in DSLX's pure expression grammar. An
     /// explicit return annotation requires a braced body.
     fn map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|parser| parser.map_lambda(iterable))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
         self.expect("|")?;
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             let parameter = p.lambda_parameter()?;
@@ -10134,6 +10125,14 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         let source = format!("block b(clk) -> bool {{ {}true }}", "!".repeat(10_000));
         assert!(
             parse_module(&source)
+                .unwrap_err()
+                .contains("syntax nesting exceeds")
+        );
+        let open = "(".repeat(MAX_SYNTAX_DEPTH + 1);
+        let close = ")".repeat(MAX_SYNTAX_DEPTH + 1);
+        let fold = format!("fn f(xs:u8[1]) -> u8 {{ fold(xs, u8:0, {open}|a, x| a + x{close}) }}");
+        assert!(
+            parse_module(&fold)
                 .unwrap_err()
                 .contains("syntax nesting exceeds")
         );
