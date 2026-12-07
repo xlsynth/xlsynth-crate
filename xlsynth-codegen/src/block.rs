@@ -3,11 +3,18 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use xlsynth::vast_helpers::{RegisterDefinition, RegisterScope, Reset};
+use xlsynth_pir::block_inline::{
+    HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
+};
+use xlsynth_pir::block_invoke_inline::{
+    inline_block_calls_with_unrolling, inline_block_invokes_in_blocks,
+};
 use xlsynth_pir::ir::{
-    Binop, Block, BlockPort, InstantiationKind, MemberType, NodePayload, NodeRef,
+    Binop, Block, BlockPort, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef,
     OpaqueExternPortKind, Package, PackageMember, Register, Type, Unop,
 };
-use xlsynth_pir::ir_utils::{get_topological, operands};
+use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
+use xlsynth_pir::ir_utils::{direct_function_references, get_topological, operands};
 use xlsynth_pir::ir_verify::verify_package;
 use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
@@ -366,18 +373,136 @@ pub(crate) fn unsupported_invoke(block: &Block, callee: &str) -> BlockCodegenErr
     ))
 }
 
-/// Inlines function calls in the selected top, child blocks, and behavioral
-/// models.
+/// Default number of additional IR nodes allowed when preparing a hierarchy
+/// with maps or loops.
+pub const DEFAULT_MAX_RTL_EXPANSION_NODES: usize = 1 << 24;
+
+/// Checks whether a selected block or a helper it calls contains a loop or map.
+fn hierarchy_needs_unrolling<'a>(
+    package: &Package,
+    blocks: impl IntoIterator<Item = &'a Block>,
+) -> Result<bool, BlockCodegenError> {
+    let needs_unrolling = |graph: &NodeGraph| {
+        graph.nodes.iter().any(|node| {
+            matches!(
+                node.payload,
+                NodePayload::CountedFor { .. } | NodePayload::Map { .. }
+            )
+        })
+    };
+    let mut roots = Vec::new();
+    for block in blocks {
+        if needs_unrolling(block) {
+            return Ok(true);
+        }
+        roots.extend(direct_function_references(block));
+    }
+    if roots.is_empty() {
+        return Ok(false);
+    }
+    let helpers = reachable_functions_in_dependency_order(package, &roots)
+        .map_err(BlockCodegenError::InvalidBlock)?;
+    Ok(helpers
+        .into_iter()
+        .any(|function| needs_unrolling(function)))
+}
+
+/// Inlines invokes throughout the selected hierarchy and unrolls maps and
+/// counted loops in emitted modules, sharing one node budget.
 pub fn inline_invokes_for_codegen(
     package: Package,
     explicit_top: Option<&str>,
 ) -> Result<Package, BlockCodegenError> {
+    inline_invokes_for_codegen_with_limit(package, explicit_top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares hierarchical RTL with a caller-supplied limit on additional IR
+/// nodes.
+pub fn inline_invokes_for_codegen_with_limit(
+    package: Package,
+    explicit_top: Option<&str>,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    prepare_calls_for_codegen(package, explicit_top, false, max_added_nodes)
+}
+
+/// Prepares a single flat RTL block, using behavioral models for external
+/// blocks.
+pub fn flatten_block_for_codegen(
+    package: &Package,
+    top: &str,
+) -> Result<Package, BlockCodegenError> {
+    flatten_block_for_codegen_with_limit(package, top, DEFAULT_MAX_RTL_EXPANSION_NODES)
+}
+
+/// Prepares flat RTL with a caller-supplied limit that accounts for every
+/// expanded instance.
+pub fn flatten_block_for_codegen_with_limit(
+    package: &Package,
+    top: &str,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
+    let hierarchy =
+        extract_modeled_block_hierarchy(package, top).map_err(BlockCodegenError::InvalidBlock)?;
+    let mut expanded = prepare_calls_for_codegen(hierarchy, Some(top), true, max_added_nodes)?;
+    // Resolve helper return fields before connecting ports between instances.
+    inline_all_blocks_with_scheduling(&mut expanded, HierarchySchedule::TupleFields)
+        .map_err(BlockCodegenError::InvalidBlock)?;
+    Ok(expanded)
+}
+
+/// Charges each expanded definition for the copies it contributes to the RTL.
+fn prepare_calls_for_codegen(
+    package: Package,
+    explicit_top: Option<&str>,
+    flatten_instances: bool,
+    max_added_nodes: usize,
+) -> Result<Package, BlockCodegenError> {
     let top = select_top(&package, explicit_top)?;
-    let names = blocks_in_dependency_order(&package, top)?
+    let blocks = blocks_in_dependency_order(&package, top)?;
+    let copies = if flatten_instances {
+        let mut copies = BTreeMap::from([(top, 1usize)]);
+        // Visit parents first so each child inherits the full multiplicity of
+        // every enclosing instance. Saturation still exceeds the node budget.
+        for block in blocks.iter().rev() {
+            let parent_copies = copies[block.name.as_str()];
+            for child in block
+                .instantiations
+                .iter()
+                .filter_map(|i| i.referenced_block())
+            {
+                let count = copies.entry(child).or_default();
+                *count = count.saturating_add(parent_copies);
+            }
+        }
+        copies
+    } else {
+        collect_emitted_blocks(&blocks, top)
+            .into_iter()
+            .map(|name| (name, 1))
+            .collect()
+    };
+    if !hierarchy_needs_unrolling(
+        &package,
+        blocks
+            .iter()
+            .copied()
+            .filter(|b| copies.contains_key(b.name.as_str())),
+    )? {
+        let names = blocks.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+        return inline_block_invokes_in_blocks(package, &names)
+            .map_err(BlockCodegenError::InvalidBlock);
+    }
+    let block_copies = blocks
         .into_iter()
-        .map(|block| block.name.clone())
+        .map(|b| {
+            (
+                b.name.clone(),
+                copies.get(b.name.as_str()).copied().unwrap_or(0),
+            )
+        })
         .collect::<Vec<_>>();
-    xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks(package, &names)
+    inline_block_calls_with_unrolling(package, &block_copies, max_added_nodes)
         .map_err(BlockCodegenError::InvalidBlock)
 }
 
@@ -1801,5 +1926,71 @@ fn strip_pipeline_prefix(name: &str) -> &str {
         &rest[digit_count + 1..]
     } else {
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn only_loops_reachable_from_the_selected_block_need_unrolling() {
+        let source = r#"package reachable_loops
+
+fn increment(x: bits[8] id=1) -> bits[8] {
+  one: bits[8] = literal(value=1, id=2)
+  ret result: bits[8] = add(x, one, id=3)
+}
+fn body(i: bits[2] id=4, carry: bits[8] id=5) -> bits[8] {
+  ret next: bits[8] = invoke(carry, to_apply=increment, id=6)
+}
+fn fold(seed: bits[8] id=7) -> bits[8] {
+  ret result: bits[8] = counted_for(seed, trip_count=3, stride=1, body=body, id=8)
+}
+fn delegate(seed: bits[8] id=9) -> bits[8] {
+  ret result: bits[8] = invoke(seed, to_apply=fold, id=10)
+}
+block plain() {
+  seed: bits[8] = literal(value=0, id=11)
+  result: bits[8] = invoke(seed, to_apply=increment, id=12)
+}
+block loop_caller() {
+  seed: bits[8] = literal(value=0, id=13)
+  result: bits[8] = invoke(seed, to_apply=delegate, id=14)
+}
+block with_external_model() {
+  instantiation external(block=loop_caller, kind=behavioral_extern_block)
+  seed: bits[8] = literal(value=0, id=15)
+  result: bits[8] = invoke(seed, to_apply=fold, id=16)
+}
+"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        for (top, expected) in [("plain", false), ("loop_caller", true)] {
+            let blocks = blocks_in_dependency_order(&package, top).unwrap();
+            assert_eq!(
+                hierarchy_needs_unrolling(&package, blocks).unwrap(),
+                expected,
+                "{top}"
+            );
+        }
+        let prepared = inline_invokes_for_codegen(package, Some("with_external_model")).unwrap();
+        for (name, has_loop) in [("with_external_model", false), ("loop_caller", true)] {
+            let block = prepared.get_block(name).unwrap();
+            assert!(
+                !block
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+            );
+            assert_eq!(
+                block
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::CountedFor { .. })),
+                has_loop,
+                "{name}"
+            );
+        }
     }
 }

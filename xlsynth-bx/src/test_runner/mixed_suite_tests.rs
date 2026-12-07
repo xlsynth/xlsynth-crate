@@ -4,8 +4,10 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
-use super::{QuickCheckOptions, TestSuite, run_tests_with_quickcheck};
-use crate::{ImportOptions, ResetBehavior, bx_import, check};
+use super::{
+    BxTestOptions, QuickCheckOptions, TestSuite, run_tests_with_options, run_tests_with_quickcheck,
+};
+use crate::{ImportOptions, ResetBehavior, bx_import, check, empty_package};
 
 const HELPERS_AND_PURE_TEST: &str = r#"
 extern fn lookup(xs: u8[2], i: u8) -> u8;
@@ -158,5 +160,52 @@ fn select_first(x: bits[8] id=1) -> bits[8] {
         );
     }
     assert_eq!(clocked.quickcheck.as_ref().unwrap().trials, 0);
+    Ok(())
+}
+
+#[test]
+fn rtl_budget_applies_only_to_property_cross_checks() -> Result<(), String> {
+    let source = r#"
+fn plus_two(x: u8) -> u8 {
+    for (_, acc) in u8:0..u8:2 { acc + u8:1 }(x)
+}
+#[quickcheck] block procedural(x: u8) -> bool { plus_two(x) == x + u8:2 }
+#[invariant] block persistent(clk, x: u8) -> bool { plus_two(x) == x + u8:2 }
+"#;
+    for (cross_check_vastly, max_rtl_expansion_nodes) in [(false, 0), (true, 0), (true, 128)] {
+        let report = run_tests_with_options(
+            source,
+            Path::new("budget.bx"),
+            empty_package("budget"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            BxTestOptions {
+                quickcheck: QuickCheckOptions {
+                    trials: NonZeroUsize::MIN,
+                    cross_check_vastly,
+                    ..Default::default()
+                },
+                invariant_cycles: NonZeroUsize::MIN,
+                max_rtl_expansion_nodes,
+            },
+        )?;
+        assert_eq!(report.tests.len(), 2);
+        for test in &report.tests {
+            if cross_check_vastly && max_rtl_expansion_nodes == 0 {
+                let expected = format!(
+                    "expanding calls in block 'bx_test_{}' exceeds the budget of 0 additional IR nodes",
+                    test.name
+                );
+                // The procedural runner prefixes its backend diagnostic with a
+                // source location.
+                let message = test.failure.as_deref().expect("RTL expansion should fail");
+                assert_eq!(message.rsplit(": ").next(), Some(expected.as_str()));
+            } else {
+                assert_eq!(test.failure, None);
+                assert_eq!(test.quickcheck.as_ref().unwrap().trials, 1);
+            }
+        }
+    }
     Ok(())
 }

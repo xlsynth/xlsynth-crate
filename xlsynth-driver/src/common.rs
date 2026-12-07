@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use clap::ArgMatches;
+use clap::{Arg, ArgMatches};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process;
@@ -10,6 +10,19 @@ use xlsynth_pir::ir_parser;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
+
+/// Defines the shared node budget for commands that expand maps and loops for
+/// RTL.
+pub fn max_rtl_expansion_nodes_arg(default: Option<usize>) -> Arg {
+    let default = default.map_or_else(|| "unlimited".to_owned(), |nodes| nodes.to_string());
+    Arg::new("max-rtl-expansion-nodes")
+        .long("max-rtl-expansion-nodes")
+        .value_name("COUNT")
+        .value_parser(clap::value_parser!(usize))
+        .help(format!(
+            "Maximum additional IR nodes when expanding maps or counted loops for RTL (default {default})"
+        ))
+}
 
 // Specification for a pipeline generation can be either stages-based or
 // clock-period-based.

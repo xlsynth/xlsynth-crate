@@ -59,6 +59,9 @@ impl Default for QuickCheckOptions {
 pub struct BxTestOptions {
     pub quickcheck: QuickCheckOptions,
     pub invariant_cycles: NonZeroUsize,
+    /// Maximum additional IR nodes when expanding maps and counted loops for
+    /// RTL simulation.
+    pub max_rtl_expansion_nodes: usize,
 }
 
 impl Default for BxTestOptions {
@@ -66,6 +69,7 @@ impl Default for BxTestOptions {
         Self {
             quickcheck: QuickCheckOptions::default(),
             invariant_cycles: NonZeroUsize::new(16).unwrap(),
+            max_rtl_expansion_nodes: xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES,
         }
     }
 }
@@ -353,13 +357,18 @@ pub fn run_tests_with_options(
                         &checked,
                         path,
                         reset.active_low,
-                        test_options.quickcheck,
+                        test_options,
                     ),
                 );
             }
-            let result = run_program(&program, package, reset.active_low)
-                .err()
-                .map(|f| f.diagnostic(path, &program));
+            let result = run_program(
+                &program,
+                package,
+                reset.active_low,
+                test_options.max_rtl_expansion_nodes,
+            )
+            .err()
+            .map(|f| f.diagnostic(path, &program));
             (
                 program.position,
                 BxTestResult {
@@ -739,7 +748,12 @@ struct Execution<'a> {
     trace: Option<(&'a BTreeMap<usize, String>, &'a mut quickcheck::TrialTrace)>,
 }
 
-fn run_program(program: &TestProgram, package: &Package, active_low: bool) -> Result<(), Failure> {
+fn run_program(
+    program: &TestProgram,
+    package: &Package,
+    active_low: bool,
+    max_rtl_expansion_nodes: usize,
+) -> Result<(), Failure> {
     let at_declaration = |message| program.at_declaration(message);
     let mut simulation;
     let harness = match program.kind {
@@ -769,7 +783,8 @@ fn run_program(program: &TestProgram, package: &Package, active_low: bool) -> Re
             }
         }
         TestKind::Block => {
-            simulation = Simulation::new(package, &program.harness).map_err(at_declaration)?;
+            simulation = Simulation::new(package, &program.harness, max_rtl_expansion_nodes)
+                .map_err(at_declaration)?;
             Harness::Block(&mut simulation)
         }
     };

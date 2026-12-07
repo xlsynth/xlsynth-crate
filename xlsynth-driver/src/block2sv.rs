@@ -5,9 +5,18 @@ use std::io::Write;
 use anyhow::Context;
 use clap::ArgMatches;
 use xlsynth_codegen::{
-    BlockCodegenOptions, Layout, emit_system_verilog, inline_invokes_for_codegen,
+    BlockCodegenOptions, Layout, emit_system_verilog, inline_invokes_for_codegen_with_limit,
 };
 use xlsynth_pir::ir_parser::Parser;
+
+/// An explicit RTL export has an expansion budget only when the caller sets
+/// one.
+fn max_rtl_expansion_nodes(matches: &ArgMatches) -> usize {
+    matches
+        .get_one::<usize>("max-rtl-expansion-nodes")
+        .copied()
+        .unwrap_or(usize::MAX)
+}
 
 /// Parses package-form block IR and emits its selected block as SystemVerilog.
 pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
@@ -57,7 +66,11 @@ pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
         );
     }
 
-    let package = inline_invokes_for_codegen(package, options.top.as_deref())?;
+    let package = inline_invokes_for_codegen_with_limit(
+        package,
+        options.top.as_deref(),
+        max_rtl_expansion_nodes(matches),
+    )?;
     let output = if let Some(dest) = matches.get_one::<String>("source-map-out") {
         let sources = matches
             .get_one::<String>("source-map-in")
@@ -84,4 +97,20 @@ pub fn handle_block2sv(matches: &ArgMatches) -> anyhow::Result<()> {
         stdout.write_all(b"\n")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::max_rtl_expansion_nodes;
+    use crate::common::max_rtl_expansion_nodes_arg;
+    use clap::Command;
+
+    #[test]
+    fn block2sv_has_no_implicit_expansion_limit() -> Result<(), clap::Error> {
+        let matches = Command::new("block2sv")
+            .arg(max_rtl_expansion_nodes_arg(None))
+            .try_get_matches_from(["block2sv"])?;
+        assert_eq!(max_rtl_expansion_nodes(&matches), usize::MAX);
+        Ok(())
+    }
 }

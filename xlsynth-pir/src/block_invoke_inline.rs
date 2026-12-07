@@ -35,15 +35,51 @@ pub fn inline_block_invokes_in_package(package: Package) -> Result<Package, Stri
 /// Inlines calls in the named blocks in order, then verifies the entire
 /// package. Unselected blocks can still contain invokes.
 pub fn inline_block_invokes_in_blocks(
-    mut package: Package,
+    package: Package,
     block_names: &[String],
+) -> Result<Package, String> {
+    let blocks = block_names.iter().map(|name| (name.as_str(), 1));
+    inline_calls_in_blocks(package, blocks, None)
+}
+
+/// Inlines invokes, maps and counted loops, charging each added node for every
+/// copy of its block in the consumer's RTL representation. Zero-copy blocks
+/// are models used for dependency analysis and need only invoke inlining.
+pub fn inline_block_calls_with_unrolling(
+    package: Package,
+    block_copies: &[(String, usize)],
+    max_added_nodes: usize,
+) -> Result<Package, String> {
+    let blocks = block_copies
+        .iter()
+        .map(|(name, copies)| (name.as_str(), *copies));
+    inline_calls_in_blocks(package, blocks, Some(max_added_nodes))
+}
+
+/// Expands each block definition once and verifies the resulting package.
+fn inline_calls_in_blocks<'a>(
+    mut package: Package,
+    blocks: impl Iterator<Item = (&'a str, usize)>,
+    mut unrolling_budget: Option<usize>,
 ) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut inliner = BlockInvokeInliner::from_verified_package(&package);
     let mut replacements = Vec::new();
-    for name in block_names {
-        if let Cow::Owned(block) = inliner.inline_block(name)? {
-            replacements.push((inliner.blocks[name.as_str()].0, block));
+    for (name, copies) in blocks {
+        let block = if let Some(remaining) = &mut unrolling_budget
+            && copies > 0
+        {
+            // Each appended node consumes one fresh ID. Dividing by the copy
+            // count ensures the charge will fit in the remaining budget.
+            let previous_id = inliner.last_id;
+            let block = inliner.inline_block_with_unrolling(name, *remaining / copies)?;
+            *remaining -= (inliner.last_id - previous_id) * copies;
+            block
+        } else {
+            inliner.inline_block(name)?
+        };
+        if let Cow::Owned(block) = block {
+            replacements.push((inliner.blocks[name].0, block));
         }
     }
     if !replacements.is_empty() {
@@ -545,6 +581,13 @@ block untouched() {
             inliner.inline_block("untouched").unwrap(),
             Cow::Borrowed(_)
         ));
+        // Each copy of first adds one node, and each copy of second adds two.
+        let copies = [("first".to_owned(), 2), ("second".to_owned(), 3)];
+        assert_eq!(
+            inline_block_calls_with_unrolling(package.clone(), &copies, 7).unwrap_err(),
+            "expanding calls in block 'second' exceeds the budget of 1 additional IR nodes",
+        );
+        inline_block_calls_with_unrolling(package.clone(), &copies, 8).unwrap();
         let expanded = inline_block_invokes_in_package(package).unwrap();
         let first = expanded.get_block("first").unwrap();
         let labels: Vec<_> = first

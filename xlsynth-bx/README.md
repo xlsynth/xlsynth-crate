@@ -851,13 +851,12 @@ callback maps directly to its linked function. For a
 capturing callback, BX evaluates the first element directly and lowers the
 remaining elements to a `counted_for` with the captures as invariant
 arguments. Structural unrolling and generic block specialization
-charge each copy of the callback to the elaboration work limit. Optimize the
-IR to inline maps and unroll counted loops before emitting SystemVerilog.
+charge each copy of the callback to the elaboration work limit. `block2sv`
+expands both forms when preparing the selected block hierarchy for RTL.
 
 ```shell
 xlsynth-driver bx2ir offsets.bx > offsets.ir
-opt_main offsets.ir > offsets.opt.ir
-xlsynth-driver block2sv offsets.opt.ir > offsets.sv
+xlsynth-driver block2sv offsets.ir > offsets.sv
 ```
 
 ### Counted for expressions
@@ -883,12 +882,11 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. To emit SystemVerilog with `block2sv`, run the XLS loop-unrolling pass first. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`; each emitted module counts once. Clocked BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
-opt_main --passes=loop_unroll checksum.ir > checksum.unrolled.ir
-xlsynth-driver block2sv checksum.unrolled.ir > checksum.sv
+xlsynth-driver block2sv checksum.ir > checksum.sv
 ```
 
 ## Unit tests
@@ -965,9 +963,8 @@ diagnostic gives its source location, clock edge, and compared values.
 
 Clocked `#[test]` blocks use synchronous reset and the same SystemVerilog lowering as
 `block2sv`. The runner executes procedural `for` statements in a test on
-the host. Value-producing expressions in the DUT or test circuit must lower
-to supported Block IR. Raw `counted_for` and `map` IR nodes require expansion
-before SystemVerilog code generation.
+the host. RTL preparation expands value-producing counted loops and maps
+in the DUT, the test circuit, and their helpers.
 
 ### Clocked QuickCheck properties
 
@@ -1021,8 +1018,8 @@ first procedural sample containing X or Z, including a snapshot or a branch
 condition. The four-valued counts are reported separately from the concrete
 property result. A failed concrete property, backend error, or concrete
 mismatch makes `bx-test` exit unsuccessfully. For the optional RTL run,
-maps and counted loops are expanded with a limit of 65,536 additional IR
-nodes per property harness, including nested body copies. The Vastly test
+maps and counted loops share the `--max-rtl-expansion-nodes` allowance per
+property harness, including nested body copies. The Vastly test
 harness samples hardware assertion predicates on the same edges as PIR.
 
 ### Bounded proofs for clocked properties
@@ -1491,7 +1488,7 @@ If an imported function requires an implicit token, BX reports the DSLX call pat
 
 BX can follow a direct helper call in the body of a counted loop over a nonempty literal range, such as `for (_, acc) in u32:0..u32:1 { leaf::checked(acc) }(x)`. If the body branches between helpers, the range might be empty, or the initializer could introduce an earlier effect, BX reports the call path it can verify.
 
-Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. When writing block IR, `bx2ir` inlines calls in block bodies, including nested calls, and retains the function definitions. Rust callers passing a lowered BX package to `xlsynth-codegen` can prepare it with `xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package`. Some functions, including `std::popcount`, contain a loop in their original IR. These loops also need unrolling before RTL emission.
+Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. When writing block IR, `bx2ir` inlines calls in block bodies, including nested calls, and retains the function definitions. Rust callers can prepare the selected hierarchy for RTL with `xlsynth_codegen::inline_invokes_for_codegen`. This expands loops in imported helpers such as `std::popcount`.
 
 ## Clocked blocks
 

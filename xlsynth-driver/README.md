@@ -529,6 +529,10 @@ tests still run, and the command exits with a nonzero status if any test fails.
 - `--cross-check-vastly` compares each QuickCheck or invariant sample against generated RTL
   from identical concrete state and reports an additional four-valued run from
   unknown DUT register state. By default both run in the PIR interpreter.
+- `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
+  maps, counted loops, and nested calls for each clocked unit test or Vastly
+  cross-check. Repeated hardware instances each count toward the limit. The
+  default is 16,777,216 nodes.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
@@ -754,12 +758,15 @@ xlsynth-driver block2fn \
 Emits an XLS block IR package as synthesizable SystemVerilog using the native
 Rust block emitter. Existing registers, resets, load enables, and hierarchy are
 preserved. Each register must have exactly one write node. Before emission,
-the driver inlines ordinary `invoke` nodes throughout the selected block hierarchy,
-including nested calls. It verifies the expanded IR so combinational loop checks
-see the inputs each function actually uses. The Rust emitter requires callers to
-inline invokes in the blocks they pass for emission. Use an
-explicit external instantiation for a function marked `#[ffi_proto]`. Lower
-`map` operations and unroll `counted_for` loops before emission.
+the driver inlines ordinary `invoke` nodes, unrolls `counted_for` loops, and
+expands `map` operations in emitted modules and their helpers.
+With an explicit expansion limit, unrolling shares one node budget across
+those modules, including nodes copied from nested calls. The driver verifies
+the expanded IR so combinational loop checks see the inputs each function
+actually uses. Rust callers can run `xlsynth_codegen::inline_invokes_for_codegen`
+with the default library limit of 16,777,216 nodes or supply a limit to
+`xlsynth_codegen::inline_invokes_for_codegen_with_limit` before emission.
+Use an explicit external instantiation for a function marked `#[ffi_proto]`.
 
 For a SystemVerilog module with a block IR behavioral model, use
 `instantiation u(block=model, kind=behavioral_extern_block)`. The RTL module
@@ -815,6 +822,9 @@ Flags:
 
 - `--top <BLOCK>` selects a block and overrides the package top. If omitted, the
   package top is used; a package with exactly one block also selects that block.
+- `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used when
+  expanding maps and counted loops across emitted modules. Each module
+  definition counts once. By default, expansion is unlimited.
 - `--layout <none|pipeline>` selects the emitted source organization. The default
   is `none`. Pipeline layout requires a feed-forward register graph and rejects
   external block instances, inout ports, and inout nets in the selected top or
@@ -4920,8 +4930,8 @@ else branch and writes `1`. XLS block IR represents reset as a single bit.
 
 The block IR package retains the stage and helper function definitions. The stitcher
 recursively expands ordinary calls in the top block. A call to an FFI function
-requires an explicit external instantiation. Expand `map` and unroll `counted_for`
-before rendering stages that use them with `block2sv`.
+requires an explicit external instantiation. `block2sv` expands `map` and
+`counted_for` operations when preparing the stages for RTL.
 
 Tokens occupy no bits in a packed data port or register. To pack an array
 with data bits, the wrapper uses `array_index`, whose result type must be

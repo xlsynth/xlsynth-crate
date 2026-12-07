@@ -104,6 +104,9 @@ pub fn bx_test_command() -> Command {
     let command = Command::new("bx-test")
         .about("Runs unit tests, clocked QuickChecks and invariants in a BX file");
     add_bx_source_args(command)
+        .arg(crate::common::max_rtl_expansion_nodes_arg(Some(
+            BxTestOptions::default().max_rtl_expansion_nodes,
+        )))
         .arg(
             Arg::new("quickcheck-trials")
                 .long("quickcheck-trials")
@@ -434,6 +437,10 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
                     cross_check_vastly: matches.get_flag("cross-check-vastly"),
                 },
                 invariant_cycles,
+                max_rtl_expansion_nodes: matches
+                    .get_one::<usize>("max-rtl-expansion-nodes")
+                    .copied()
+                    .unwrap_or(defaults.max_rtl_expansion_nodes),
             },
         )
         .map_err(anyhow::Error::msg)?;
