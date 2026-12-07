@@ -21,4 +21,6 @@ zerocopy = { version = "0.8", features = ["derive"] }
 [build-dependencies]
 memchr = "2"
 rustix = "1"
+# serde_derive and clap_derive already use syn 3 in every fuzz workspace.
+# Align extra-traits on that host dependency. Cargo resolves syn 2 separately.
 syn = { version = "3", features = ["extra-traits"] }
