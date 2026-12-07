@@ -21,6 +21,14 @@ fn weighted_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn weighted_flow_mux_stalled_and_accepted_words() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_weighted_rr_test",
+        &["stalled_offer_is_preempted_and_each_accepted_word_is_routed"],
+    )
+}
+
+#[test]
 fn ecc_sed_decoder_captures_a_pending_codeword_on_reset() -> Result<(), Box<dyn std::error::Error>>
 {
     run_clocked_tests(
