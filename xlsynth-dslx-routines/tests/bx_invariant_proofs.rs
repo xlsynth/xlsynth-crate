@@ -203,6 +203,21 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_weighted_rr_invariant",
+        &[
+            "single_requester",
+            "unrolled_grant_and_credits",
+            "pairwise_grant_and_credits",
+            "unrolled_bounded_service",
+            "pairwise_bounded_service",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "fifo_flops_invariant",
