@@ -412,21 +412,25 @@ fn check_priority_result_corpus(corpus: ir_snippet_qor::Corpus) {
             .iter()
             .any(|case| matches!(case.expectations, Expectations::PriorityResult { .. }))
     );
-    for (mode, rounds) in [
-        (AugOptMode::PirOnly, 1),
-        (AugOptMode::Sandwich, 1),
-        (AugOptMode::Sandwich, 3),
-    ] {
-        for case in &corpus.cases {
-            let Expectations::PriorityResult {
-                expected_fusions,
-                disabled_limits,
-                enabled_limits,
-            } = &case.expectations
-            else {
-                // Other rewrite families retain their own comparisons above.
-                continue;
-            };
+    for case in &corpus.cases {
+        let Expectations::PriorityResult {
+            expected_fusions,
+            disabled_limits,
+            enabled_limits,
+        } = &case.expectations
+        else {
+            // Other rewrite families retain their own comparisons above.
+            continue;
+        };
+        // Different modes and negative cases can emit byte-identical IR.
+        // Keep proofs local to this fixture and mapping profile, and still
+        // check every configuration's rewrite statistics and cost limits.
+        let mut verified = BTreeMap::new();
+        for (mode, rounds) in [
+            (AugOptMode::PirOnly, 1),
+            (AugOptMode::Sandwich, 1),
+            (AugOptMode::Sandwich, 3),
+        ] {
             let context = format!("{} ({mode:?}, rounds={rounds})", case.name);
             let [disabled, enabled] = [false, true].map(|fuse_priority_results| {
                 run_aug_opt_over_ir_text_with_stats(
@@ -459,14 +463,18 @@ fn check_priority_result_corpus(corpus: ir_snippet_qor::Corpus) {
                 ("disabled", disabled, disabled_limits),
                 ("enabled", enabled, enabled_limits),
             ] {
-                #[cfg(feature = "has-bitwuzla")]
-                check_equivalence(&case.text, &result.output_text)
-                    .unwrap_or_else(|error| panic!("{context}, {label}: {error}"));
-                let cost = measure_cost(&result.output_text, &case.original, &corpus.profile)
-                    .unwrap_or_else(|error| panic!("{context}, {label}: {error}"));
+                let cost = verified
+                    .entry(result.output_text)
+                    .or_insert_with_key(|text| {
+                        #[cfg(feature = "has-bitwuzla")]
+                        check_equivalence(&case.text, text)
+                            .unwrap_or_else(|error| panic!("{context}, {label}: {error}"));
+                        measure_cost(text, &case.original, &corpus.profile)
+                            .unwrap_or_else(|error| panic!("{context}, {label}: {error}"))
+                    });
                 eprintln!("{context}, {label}: {cost:?}");
                 assert_within_limits(
-                    &cost,
+                    cost,
                     limits,
                     corpus.profile.graph_le_tolerance,
                     &format!("{context}, {label}"),
