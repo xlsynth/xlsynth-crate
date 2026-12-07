@@ -6,13 +6,12 @@
 //! Blocks can sample a generated function's result on each clock.
 
 use rand::{Rng, RngCore};
-use xlsynth_pir::ir::{Package, Type};
+use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_random::{
-    ArrayAssumptionMode, DepletableBytes, OperationSet, RandomBlockOptions, RandomBlockResetTiming,
-    RandomFnOptions, RandomOperation, StopPolicy, generate_block_package, generate_package,
+    ArrayAssumptionMode, BlockPackageOptions, DepletableBytes, OperationSet, RandomBlockOptions,
+    RandomBlockResetTiming, RandomFnOptions, RandomOperation, RegisteredInvokeOutput, StopPolicy,
+    generate_block_package,
 };
-use xlsynth_pir::random_inputs::{BitValuePattern, generate_pattern_value};
-use xlsynth_pir::{BlockBuilder, RegisterWriteOptions, ResetBehavior};
 
 /// Configures function generation for comparing pure return values in Lean and
 /// PIR.
@@ -51,7 +50,7 @@ pub fn lean_function_options() -> RandomFnOptions {
     }
 }
 
-/// Configures a single clocked block with synchronous reset on every register.
+/// Configures a call-free block with synchronous reset on every register.
 ///
 /// Ports and registers may have zero width. The block reuses the function
 /// generator's value operations except for `Invoke` and `Map`, which need a
@@ -84,7 +83,7 @@ pub fn lean_block_options() -> RandomBlockOptions {
 /// Builds a random sequential block or clocks the result of a random function
 /// package into a register. Both use the same eight-clock differential oracle.
 pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
-    // The block generator consumes a wiring header before any body operations.
+    // Call-free blocks consume a wiring header before any body operations.
     // Expand short corpus entries reproducibly so they can exercise both.
     let mut padded = [0u8; 512];
     let graph = if data.len() < padded.len() {
@@ -96,96 +95,29 @@ pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
     };
     let (mode, graph) = graph.split_first().expect("padded graph");
     let mut source = DepletableBytes::new(graph);
-    if mode & 1 == 0 {
-        return generate_block_package(
-            &mut source,
-            &lean_block_options(),
-            StopPolicy::WhenEntropyDepleted,
-        )
-        .expect("bounded block generation")
-        .package;
-    }
-
-    // The block emitter resolves invokes in helpers. It lowers extensions
-    // in the block itself, and does not lower maps or extensions in helpers.
-    let options = RandomFnOptions {
-        allow_map: false,
-        allow_extension_ops: false,
-        ..lean_function_options()
-    };
-    let mut package = generate_package(&mut source, &options, StopPolicy::WhenEntropyDepleted)
-        .expect("bounded function generation")
-        .package;
-    let function = package.get_top_fn().expect("generated top function");
-    let mut block = BlockBuilder::new("sample");
-    block.clock_port("clk").unwrap();
-    let reset = block.input_port("rst", Type::Bits(1)).unwrap();
-    block.set_reset(reset, ResetBehavior::default()).unwrap();
-    let args: Vec<_> = function
-        .param_nodes()
-        .map(|p| block.input_port(p.param_name(), p.ty.clone()).unwrap())
-        .collect();
-    let result = block.invoke(function, &args).unwrap();
-    let data = rng.gen_ratio(9, 10).then(|| {
-        // A nullary helper (or one with only narrow/aggregate arguments)
-        // still needs a varying operand for the output arithmetic.
-        args.iter()
-            .find_map(|&arg| match block.get_type(arg).unwrap() {
-                Type::Bits(width) if *width >= 2 => Some((arg, *width)),
-                _ => None,
-            })
-            .unwrap_or_else(|| (block.input_port("data", Type::Bits(8)).unwrap(), 8))
-    });
-    // A zero-bit result has just one value. Store the data alongside it
-    // so that an enabled write can still change the register.
-    let carried_data = data.filter(|_| function.ret_ty.bit_count() == 0);
-    let write_value = if let Some((operand, _)) = carried_data {
-        block.tuple(&[result, operand]).unwrap()
+    let options = if mode & 1 == 0 {
+        BlockPackageOptions::CallFree(&lean_block_options())
     } else {
-        result
-    };
-    let reg_ty = block.get_type(write_value).unwrap().clone();
-    let zero = generate_pattern_value(&reg_ty, BitValuePattern::Zero);
-    let reg = block.register("q", reg_ty, Some(zero.clone())).unwrap();
-    let old = block.register_read(reg).unwrap();
-    let (out, load_enable) = if let Some((data, data_width)) = data {
-        let enable = block.bit_slice(data, 0, 1).unwrap();
-        let (state, state_width) = if carried_data.is_some() {
-            (block.tuple_index(old, 1).unwrap(), data_width)
-        } else if let Type::Bits(width) = function.ret_ty {
-            (old, width)
-        } else {
-            let zero = block.literal(zero).unwrap();
-            (block.ne(old, zero).unwrap(), 1)
-        };
-        // Three bits suffice to distinguish 2 squared from 0 squared.
-        let width = data_width.max(state_width).max(3);
-        let data = block.zero_extend(data, width).unwrap();
-        let state = block.zero_extend(state, width).unwrap();
-        let square = block.umul(data, data).unwrap();
-        let out = if rng.gen_bool(0.5) {
-            block.add(state, square).unwrap()
-        } else {
-            block.sub(state, square).unwrap()
-        };
-        (out, Some(enable))
-    } else {
-        (old, None)
-    };
-    block.output_port("out", out).unwrap();
-    block
-        .register_write(
-            reg,
-            write_value,
-            RegisterWriteOptions {
-                reset: Some(reset),
-                load_enable,
+        // The block emitter lowers extensions in the block itself. Helpers
+        // can invoke each other, but cannot contain maps or extensions.
+        BlockPackageOptions::RegisteredInvoke {
+            callee: &RandomFnOptions {
+                allow_map: false,
+                allow_extension_ops: false,
+                ..lean_function_options()
             },
-        )
-        .unwrap();
-    block.build_into_package(&mut package).unwrap();
-    package.set_top_block("sample").unwrap();
-    package
+            output: if !rng.gen_ratio(9, 10) {
+                RegisteredInvokeOutput::Register
+            } else if rng.gen_bool(0.5) {
+                RegisteredInvokeOutput::AddInputSquare
+            } else {
+                RegisteredInvokeOutput::SubtractInputSquare
+            },
+        }
+    };
+    generate_block_package(&mut source, options, StopPolicy::WhenEntropyDepleted)
+        .expect("bounded block generation")
+        .package
 }
 
 #[cfg(test)]
@@ -195,6 +127,7 @@ mod tests {
     use xlsynth_ir_value::IrValue;
     use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
     use xlsynth_pir::ir::NodePayload;
+    use xlsynth_pir::random_inputs::{BitValuePattern, generate_pattern_value};
 
     fn replay_package(seed: u32) -> Package {
         let data = seed.to_le_bytes();
@@ -233,9 +166,10 @@ mod tests {
             ])
         };
         let state = evaluator
-            .initial_state(RegisterInit::Supplied(vec![register(10)]))
+            .initial_state(RegisterInit::Supplied(vec![register(11)]))
             .unwrap();
-        for (data, next) in [(2, 10), (3, 3)] {
+        // An even input holds even when the previous data is odd.
+        for (data, next) in [(2, 11), (3, 3)] {
             let inputs: Vec<_> = block
                 .input_ports()
                 .map(|p| {
@@ -250,7 +184,7 @@ mod tests {
             assert_eq!(cycle.next_state.values(), [register(next)]);
             assert_eq!(
                 cycle.outputs,
-                [IrValue::make_ubits(8, 10 + data * data).unwrap()]
+                [IrValue::make_ubits(8, 11 + data * data).unwrap()]
             );
         }
     }

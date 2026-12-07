@@ -937,21 +937,22 @@ cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_ca
 
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
-Generates a sequential PIR block with synchronous reset and optional load
-enables. The target shares the function fuzzer's pure operations and value
-types, including extension operations, arrays, tuples, and bit vectors from
-0 to 129 bits wide. The target also generates blocks that call a random
-function on their inputs and register the result. These functions can invoke
-other generated helpers. In 90% of helper-bearing blocks, an odd data input
-`x` enables the register write. An even `x` holds the register. Synchronous
-reset takes priority over both. The output independently computes `s + x*x`
-or `s - x*x` using the current register value `s`. For aggregate registers,
-`s` is one when the aggregate is nonzero and zero otherwise. When the helper
-result contains no bits, the register stores `(result, x)` and `s` is the
-previously stored `x`. The generator
-uses a scalar helper input of at least two bits for `x`, or adds an eight-bit
-input if none qualifies. The other 10% output the previous register value and
-write the helper result whenever reset is inactive.
+Uses PIR's shared block generator with synchronous reset and optional load
+enables. Ordinary block options keep calls disabled. The target shares the
+function fuzzer's pure operations and value types, including extensions,
+arrays, tuples, and bit vectors from 0 to 129 bits wide.
+
+When the first byte is odd, the target requests a block that calls a random
+function on its inputs and registers the result. That function can call other
+generated helpers. In 90% of these blocks, an odd data input `x` enables the
+write. An even `x` holds the register. Synchronous reset takes priority over
+both. The output independently computes `s + x*x` or `s - x*x` using the
+current register value `s`. For aggregate registers, `s` is one when the
+aggregate is nonzero and zero otherwise. When the helper result contains no
+bits, the register stores `(result, x)` and `s` is the previously stored `x`.
+The generator takes `x` from a scalar helper input at least two bits wide or
+adds an eight-bit input if none qualifies. The other 10% output the previous
+register value and write the helper result whenever reset is inactive.
 The fuzz bytes determine the block, initial registers, and eight clocks of
 inputs. The first and fifth clocks assert reset using the generated polarity.
 On every clock the target compares every Lean output and next register against
