@@ -800,3 +800,50 @@ invariant parity ... INCONCLUSIVE
     );
     Ok(())
 }
+
+#[test]
+fn selected_assertions_filter_proof_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "first");
+    assert!(x == x, "safe");
+    assert!(x, "second");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let value = child(x);
+    value
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let check = |selection: &str, success| {
+            run(
+                dir.path(),
+                source,
+                "bx-prove-invariant",
+                &["--top=wrapper", mode, selection],
+                success,
+            )
+        };
+        let (report, _) = check("--assertions=safe", true)?;
+        assert!(report.contains("wrapper [safe]"), "{report}");
+        let (_, trace) = check("--assertions=safe,second", false)?;
+        assert!(trace.contains("IR assertion 'second' failed"), "{trace}");
+    }
+    for (flag, expected) in [
+        (
+            "--assertions=safe,missing",
+            "unknown assertion label 'missing'",
+        ),
+        ("--assertions=safe,", "nonempty assertion label"),
+    ] {
+        let (_, err) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", flag],
+            false,
+        )?;
+        assert!(err.contains(expected), "{err}");
+    }
+    Ok(())
+}

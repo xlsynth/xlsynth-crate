@@ -61,8 +61,19 @@ impl std::error::Error for RemoveAssertsPackageError {}
 /// Token users still see the incoming token. The caller can then eliminate
 /// unused predicates or retain them as explicit proof results.
 pub fn bypass_asserts_in_place(graph: &mut NodeGraph) {
+    bypass_asserts_matching(graph, |_| true);
+}
+
+/// Bypass only assertions whose labels match the predicate.
+pub fn bypass_asserts_matching(graph: &mut NodeGraph, mut matches: impl FnMut(&str) -> bool) {
     for node in &mut graph.nodes {
-        if let NodePayload::Assert { token, .. } = node.payload {
+        if let NodePayload::Assert {
+            token, ref label, ..
+        } = node.payload
+        {
+            if !matches(label) {
+                continue;
+            }
             node.payload = NodePayload::Unop(Unop::Identity, token);
             // Dotted names encode the operator in serialized XLS IR.
             if node.name.as_deref().is_some_and(|s| s.contains('.')) {
