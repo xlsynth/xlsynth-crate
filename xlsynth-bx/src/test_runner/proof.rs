@@ -13,6 +13,7 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
 
+use super::proof_bounds::TransitionChecks;
 use super::quickcheck::Stimulus;
 use super::{TestAction, TestIterable, TestProgram, TestStep, input_name};
 use crate::ast::SourcePosition;
@@ -69,7 +70,7 @@ pub(super) fn lower_property(
     transition: &BlockTransition,
     domains: &[Stimulus],
     transition_package: &Package,
-    has_bounds: bool,
+    checks: TransitionChecks,
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
     check_schedule(&program.steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
@@ -177,7 +178,7 @@ pub(super) fn lower_property(
         active_low: reset.active_low,
         input_count: transition.inputs.len(),
         output_count: transition.outputs.len(),
-        bounds_offset: has_bounds.then_some(transition.outputs.len() + transition.registers.len()),
+        checks,
         signature: InvokeSignature::from_function(transition_fn).map_err(|e| e.to_string())?,
         settled: None,
         predicates: Vec::new(),
@@ -325,9 +326,7 @@ struct SymbolicExecution {
     active_low: bool,
     input_count: usize,
     output_count: usize,
-    /// The instrumented transition appends one bounds predicate per original
-    /// field.
-    bounds_offset: Option<usize>,
+    checks: TransitionChecks,
     signature: InvokeSignature,
     settled: Option<BValue>,
     predicates: Vec<BValue>,
@@ -358,7 +357,7 @@ impl SymbolicExecution {
         guard: Option<BValue>,
         position: SourcePosition,
     ) -> Result<BValue, BuilderError> {
-        if let Some(offset) = self.bounds_offset {
+        if let Some(offset) = self.checks.bounds_offset {
             charge(&mut self.work_left, 1, position)?;
             let in_bounds = self.builder.tuple_index(tuple, offset + index)?;
             self.assert(in_bounds, guard)?;
@@ -425,6 +424,17 @@ impl SymbolicExecution {
         };
         self.set(self.reset_index, reset);
         let sampled = self.settle(position)?;
+        if let Some(holds) = self
+            .checks
+            .edge_assertion(&mut self.builder, sampled, asserted)?
+        {
+            charge(
+                &mut self.work_left,
+                1 + usize::from(self.checks.bounds_offset.is_some()),
+                position,
+            )?;
+            self.predicates.push(holds);
+        }
         for index in self.input_count..self.frame.len() {
             let field = self.output_count + (index - self.input_count);
             let next = self.sample_field(sampled, field, None, position)?;

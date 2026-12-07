@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Helpers for removing assertion operations from PIR functions.
+//! Helpers for removing assertion operations from PIR functions and blocks.
 
 use crate::dce;
-use crate::ir::{Fn, MemberType, NodePayload, NodeRef, Package, PackageMember};
+use crate::ir::{Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Unop};
 use crate::ir_utils;
 use std::fmt;
 
@@ -56,6 +56,21 @@ impl fmt::Display for RemoveAssertsPackageError {
 }
 
 impl std::error::Error for RemoveAssertsPackageError {}
+
+/// Bypass assertion effects in place without changing any node references.
+/// Token users still see the incoming token. The caller can then eliminate
+/// unused predicates or retain them as explicit proof results.
+pub fn bypass_asserts_in_place(graph: &mut NodeGraph) {
+    for node in &mut graph.nodes {
+        if let NodePayload::Assert { token, .. } = node.payload {
+            node.payload = NodePayload::Unop(Unop::Identity, token);
+            // Dotted names encode the operator in serialized XLS IR.
+            if node.name.as_deref().is_some_and(|s| s.contains('.')) {
+                node.name = None;
+            }
+        }
+    }
+}
 
 /// Returns a clone of `f` with every `assert` bypassed and then full DCE
 /// applied.

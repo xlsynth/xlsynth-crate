@@ -587,15 +587,23 @@ for arbitrarily many cycles. In BMC mode, a successful result covers the
 sampled prefix. The command checks every named `#[lemma]` by default. An
 `Induct` tactic selects the lemmas for its proof. Both check the bounds of
 marked array accesses in the observations they use and in register updates.
+Both modes also check inline `assert!` statements in the selected hierarchy.
+Use `--top` for a direct proof without an invariant harness.
 
 ```shell
 xlsynth-driver bx-prove-invariant parity.bx --engine=bitwuzla --max-depth 8
 xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
+xlsynth-driver bx-prove-invariant counter.bx --top counter
 ```
 
 - `--engine bitwuzla` uses the in-process Bitwuzla engine (default). Build the
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
+- `--top BLOCK` checks the conjunction of the inline assertions in a concrete
+  root block and its children. It ignores ordinary data outputs and requires
+  at least one assertion. Use a concrete wrapper to specialize a parametric
+  block. This option conflicts with `--invariant`. See the
+  [inline assertion example](../xlsynth-bx/README.md#proving-inline-block-assertions).
 - `--invariant NAME` checks the private `#[invariant]` block with that exact
   name. By default the command checks every invariant in the input file.
 - `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::lower_block_transition;
-use xlsynth_pir::ir::{Binop, NodePayload, Package};
+use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck};
@@ -75,11 +75,10 @@ pub fn prepare_quickcheck_proofs(
             proof::check_block_expansion(&hardware, &program.harness)?;
             let transition = lower_block_transition(&hardware, &program.harness)?;
             let mut callees = package_with_reachable_callees(&hardware, &transition.function)?;
-            check_transition_contracts(&callees)?;
+            let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
             let domains = quickcheck::Stimulus::for_params(params, &transition, &compiled.checked)?;
-            let has_bounds = proof_bounds::instrument(&mut callees)?;
             let predicate =
-                proof::lower_property(&program, &transition, &domains, &callees, has_bounds)?;
+                proof::lower_property(&program, &transition, &domains, &callees, checks)?;
             Ok((
                 package_with_reachable_callees(&callees, &predicate)?,
                 domains,
@@ -118,30 +117,6 @@ pub fn prepare_quickcheck_proofs(
         properties,
         warnings: compiled.warnings,
     })
-}
-
-/// Reject reachable operations whose behavior the Boolean proof cannot model.
-pub(super) fn check_transition_contracts(package: &Package) -> Result<(), String> {
-    for member in &package.members {
-        let graph = member.graph();
-        for node in &graph.nodes {
-            let reason = match &node.payload {
-                NodePayload::Assert { label, message, .. } if label.is_empty() => {
-                    format!("hardware assertion with message {message:?}")
-                }
-                NodePayload::Assert { label, .. } => format!("hardware assertion '{label}'"),
-                NodePayload::Binop(Binop::Umulp | Binop::Smulp, ..) => {
-                    "partial-product multiply".to_owned()
-                }
-                _ => continue,
-            };
-            return Err(format!(
-                "bounded proof does not yet support reachable {reason} in '{}'",
-                graph.name
-            ));
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

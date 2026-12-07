@@ -2,6 +2,7 @@
 
 //! Lowering from XLS block IR into a state-preserving sequential gate function.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use xlsynth_pir::IrBits;
@@ -14,6 +15,7 @@ use xlsynth_pir::ir::{
     self, Block, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef, PackageMember,
     Type,
 };
+use xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_in_place;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_utils::{get_topological, operands, remap_payload_with};
 use xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type;
@@ -84,13 +86,25 @@ pub fn optimize_and_lower_bx_block(
             matches!(instance.kind, InstantiationKind::OpaqueExternBlock { .. })
         }))
     });
-    let modeled_hierarchy;
-    let package = if has_opaque_instances {
-        modeled_hierarchy = extract_modeled_block_hierarchy(package, &top)?;
-        &modeled_hierarchy
+    let mut package = if has_opaque_instances {
+        Cow::Owned(extract_modeled_block_hierarchy(package, &top)?)
     } else {
-        package
+        Cow::Borrowed(package)
     };
+    // Gates have no assertion effects. Drop them on the synthesis copy before
+    // XLS tries to separate non-synthesizable logic, which it cannot do for
+    // blocks. The optimizer can then remove assertion-only logic as dead code.
+    if package.members.iter().any(|member| {
+        matches!(member, PackageMember::Block(block) if block.nodes.iter().any(|node| {
+            matches!(node.payload, NodePayload::Assert { .. })
+        }))
+    }) {
+        for member in &mut package.to_mut().members {
+            if let PackageMember::Block(block) = member {
+                bypass_asserts_in_place(&mut block.graph);
+            }
+        }
+    }
     let optimized = xlsynth::optimize_ir_text(&package.to_string(), &top)
         .map_err(|e| format!("optimizing block '{top}': {e}"))?;
     let mut package = Parser::new(&optimized)

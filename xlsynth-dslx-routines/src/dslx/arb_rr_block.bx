@@ -9,6 +9,9 @@ pub struct Output<N: u32> { grant: bits[N] }
 
 block registered_arbiter<N: u32>(clk, enable_priority_update: bool, request: bits[N]) -> bits[N] {
     reg last_grant: bits[N] = arb_rr_init<N>();
+    // Reset records one winner. Proving this state invariant alongside the
+    // output assertions rules out unreachable priorities in the induction step.
+    assert!(last_grant != 0 && (last_grant & (last_grant - 1)) == 0, "last_grant_one_hot");
     // The register initializer implements synchronous reset.
     let (grant, next) = arb_rr_step(last_grant, false, enable_priority_update, request);
     last_grant := next;
@@ -25,5 +28,8 @@ pub block br_arb_rr<N: u32>(clk, rst, enable_priority_update: bool, request: bit
     } else {
         registered_arbiter<N>(enable_priority_update, request)
     };
+    assert!((grant & (grant - 1)) == 0, "at_most_one_winner");
+    assert!((grant & !request) == 0, "winner_requested");
+    assert!((grant != 0) == (request != 0), "grant_when_requested");
     Output<N> { grant }
 }

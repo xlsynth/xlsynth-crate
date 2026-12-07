@@ -2,7 +2,9 @@
 
 Use `Induct` to prove a named `#[invariant]` block with a group of Boolean
 `#[lemma]` bindings from that block. The invariant's trailing Boolean is the
-property you want to establish on every legal cycle.
+property you want to establish on every legal cycle. If the circuit contains
+inline block assertions, the final implication must also establish those
+assertions on every enabled, nonreset edge.
 
 ## Two registers that stay clear
 

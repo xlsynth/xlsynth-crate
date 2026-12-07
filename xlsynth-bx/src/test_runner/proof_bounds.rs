@@ -1,25 +1,135 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turn evaluated array bounds contracts into ordinary Boolean proof results.
+//! Turn sampled assertions and array bounds contracts into Boolean proof
+//! results.
 
 use std::collections::{HashMap, HashSet};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_invoke_inline::expand_iterations;
+use xlsynth_pir::dce::remove_dead_nodes;
 use xlsynth_pir::ir::{
     Binop, Fn, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
+use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
+use xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_in_place;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils::{compact_and_toposort_in_place, get_topological, operands};
 
 use super::proof::MAX_PROOF_WORK;
 
+/// The symbolic transition returns outputs, next state, an optional conjunction
+/// of block assertions, then (when needed) one bounds bit per preceding field.
+#[derive(Clone, Copy)]
+pub(super) struct TransitionChecks {
+    pub(super) bounds_offset: Option<usize>,
+    pub(super) assertion_index: Option<usize>,
+}
+
+impl TransitionChecks {
+    /// Retain the assertion cone as a result before instrumenting bounds, so
+    /// indices used only by assertions are checked on exactly the same edges.
+    pub(super) fn prepare(package: &mut Package) -> Result<Self, String> {
+        let top = package.get_top_fn().ok_or("missing proof transition")?;
+        let Type::Tuple(fields) = &top.ret_ty else {
+            return Err("expected a transition result tuple".into());
+        };
+        let field_count = fields.len();
+        let mut predicates = Vec::new();
+        for member in &package.members {
+            let graph = member.graph();
+            for node in &graph.nodes {
+                let reason = match &node.payload {
+                    NodePayload::Assert { activate, .. } if graph.name == top.name => {
+                        predicates.push(*activate);
+                        continue;
+                    }
+                    // Assertions in linked function bodies need per-call
+                    // sampling. Never silently discard them.
+                    NodePayload::Assert { label, message, .. } if label.is_empty() => {
+                        format!("hardware assertion with message {message:?}")
+                    }
+                    NodePayload::Assert { label, .. } => format!("hardware assertion '{label}'"),
+                    NodePayload::Binop(Binop::Umulp | Binop::Smulp, ..) => {
+                        "partial-product multiply".to_owned()
+                    }
+                    _ => continue,
+                };
+                return Err(format!(
+                    "bounded proof does not yet support reachable {reason} in '{}'",
+                    graph.name
+                ));
+            }
+        }
+        let assertion_index = if predicates.is_empty() {
+            None
+        } else {
+            expose_assertions(package, predicates)?;
+            Some(field_count)
+        };
+        let result_count = field_count + usize::from(assertion_index.is_some());
+        Ok(Self {
+            assertion_index,
+            bounds_offset: instrument(package)?.then_some(result_count),
+        })
+    }
+
+    /// Match concrete tick sampling, including the physical reset mask for
+    /// linked blocks and for bounds in the predicate cone.
+    pub(super) fn edge_assertion(
+        &self,
+        builder: &mut FnBuilder,
+        sampled: BValue,
+        asserted_reset: Option<BValue>,
+    ) -> Result<Option<BValue>, BuilderError> {
+        let Some(index) = self.assertion_index else {
+            return Ok(None);
+        };
+        let mut holds = builder.tuple_index(sampled, index)?;
+        if let Some(offset) = self.bounds_offset {
+            let valid = builder.tuple_index(sampled, offset + index)?;
+            holds = builder.and(holds, valid)?;
+        }
+        if let Some(reset) = asserted_reset {
+            holds = builder.or(reset, holds)?;
+        }
+        Ok(Some(holds))
+    }
+}
+
+/// Append the already guarded assertion predicates as one result. Only the
+/// solver copy loses its effect nodes. Replay keeps labels and source
+/// locations.
+fn expose_assertions(package: &mut Package, predicates: Vec<NodeRef>) -> Result<(), String> {
+    let mut allocation = ProofAllocation {
+        last_id: package_max_emitted_node_id(package),
+        remaining: MAX_PROOF_WORK,
+    };
+    let top = package.get_top_fn_mut().ok_or("missing proof transition")?;
+    let holds = allocation
+        .conjunction(top, predicates)?
+        .ok_or("missing assertion predicates")?;
+    let ret = top.ret_node_ref.ok_or("missing proof transition result")?;
+    let NodePayload::Tuple(fields) = &mut top.get_node_mut(ret).payload else {
+        return Err("expected a transition result tuple".into());
+    };
+    fields.push(holds);
+    let Type::Tuple(types) = &mut top.ret_ty else {
+        return Err("expected a transition result tuple type".into());
+    };
+    types.push(Box::new(Type::Bits(1)));
+    top.get_node_mut(ret).ty = top.ret_ty.clone();
+    bypass_asserts_in_place(top);
+    *top = remove_dead_nodes(top);
+    Ok(())
+}
+
 /// Returns true when it appends one bounds predicate per transition result
 /// field. Called functions return (value, all_bounds_ok) because concrete
 /// invocation evaluates their entire retained bodies, including operations
 /// outside the returned value's cone.
-pub(super) fn instrument(package: &mut Package) -> Result<bool, String> {
+fn instrument(package: &mut Package) -> Result<bool, String> {
     if !package
         .members
         .iter()

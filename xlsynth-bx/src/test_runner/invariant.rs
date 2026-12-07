@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Word-level base and induction obligations for persistent BX invariant
-//! blocks.
+//! Word-level base and induction obligations for BX invariants and inline
+//! block assertions.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -14,21 +14,21 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::proof::{MAX_PROOF_WORK, check_block_expansion, expanded_node_visits};
-use super::proof_bounds;
+use super::proof_bounds::TransitionChecks;
 use super::proof_domain::legal_stimulus;
-use super::prove::check_transition_contracts;
 use super::quickcheck::Stimulus;
 use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
-/// The persistent invariants declared in the root BX file, in source order.
+/// The root file's declared invariants in source order, or a single joint
+/// proof of a selected block's inline assertions.
 pub struct BxInvariantSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxInvariantCase>,
 }
 
-/// A named invariant and the result of preparing its transition system.
+/// A named proof and the result of preparing its transition system.
 pub struct BxInvariantCase {
     pub name: String,
     pub proof: Result<BxInvariantProof, String>,
@@ -58,7 +58,7 @@ pub struct BxInvariantProof {
     /// depth. Bounds instrumentation replaces array annotations with Boolean
     /// results that the solver can check.
     transition_package: Package,
-    has_bounds: bool,
+    checks: TransitionChecks,
     frame_work: usize,
 }
 
@@ -156,6 +156,60 @@ pub fn prepare_selected_invariant_proofs(
     })
 }
 
+/// Prepare a joint proof of the inline assertions in a concrete root block
+/// and its children. The suite uses the same typed input domains, reset
+/// initialization, and concrete replay as a declared invariant.
+pub fn prepare_block_assertion_proof(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    top: &str,
+) -> Result<BxInvariantSuite, String> {
+    let (root, imports) = crate::bx_import::read(source, options, false)?;
+    let position = root
+        .blocks
+        .iter()
+        .find(|b| b.name == top)
+        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?
+        .name_position
+        .ok_or("missing block declaration position")?;
+    let mut checked = crate::check::check_sources(&root, imports, options)
+        .map_err(crate::bx_import::diagnostic)?;
+    crate::set_root_path(&mut checked, path);
+    let hardware = Arc::new(crate::lower_module(&checked, package, reset)?);
+    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
+        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
+    })?;
+    let program = InvariantProgram {
+        name: top.to_owned(),
+        position,
+        harness: top.to_owned(),
+        params: block.params.clone(),
+        lemmas: Vec::new(),
+    };
+    let mut harness = InvariantHarness::from_block(&program, &checked, &hardware, path)?;
+    // Ordinary data outputs are not Boolean properties. Keep all register
+    // updates and assertion effects, even if no output depends on them.
+    harness.retain_outputs(&[], &hardware)?;
+    let proof = BxInvariantProof::new(harness, hardware, None).and_then(|proof| {
+        if proof.checks.assertion_index.is_none() {
+            return Err(format!("block '{top}' has no reachable inline assertions"));
+        }
+        Ok(proof)
+    });
+    Ok(BxInvariantSuite {
+        warnings,
+        properties: vec![BxInvariantCase {
+            name: top.to_owned(),
+            proof,
+        }],
+    })
+}
+
 impl InvariantProgram {
     /// Resolve lemma names to this invariant's one-based transition output
     /// fields.
@@ -183,6 +237,28 @@ impl InvariantHarness {
     /// Resolve source-order input and observation names against the flattened
     /// block interface.
     pub(super) fn prepare(
+        program: &InvariantProgram,
+        checked: &CheckedModule,
+        hardware: &Package,
+        path: &Path,
+    ) -> Result<Self, String> {
+        let harness = Self::from_block(program, checked, hardware, path)?;
+        harness.check_invariants(program)?;
+        Ok(harness)
+    }
+
+    fn check_invariants(&self, program: &InvariantProgram) -> Result<(), String> {
+        let outputs = &self.transition.outputs;
+        if outputs.len() != program.lemmas.len() + 1
+            || outputs.iter().any(|p| p.ty != Type::Bits(1))
+        {
+            return Err("invalid invariant observation interface".into());
+        }
+        Ok(())
+    }
+
+    /// Resolve the input ports of either a design block or an invariant.
+    fn from_block(
         program: &InvariantProgram,
         checked: &CheckedModule,
         hardware: &Package,
@@ -226,11 +302,6 @@ impl InvariantHarness {
         if input_indices.len() + usize::from(reset_index.is_some()) != transition.inputs.len() {
             return Err("invalid invariant input interface".into());
         }
-        if transition.outputs.len() != program.lemmas.len() + 1
-            || transition.outputs.iter().any(|p| p.ty != Type::Bits(1))
-        {
-            return Err("invalid invariant observation interface".into());
-        }
         let domains = program
             .params
             .iter()
@@ -251,6 +322,20 @@ impl InvariantHarness {
     /// in source order, and every next-register value before checking
     /// contracts.
     fn retain_lemmas(&mut self, outputs: &[usize], hardware: &Package) -> Result<(), String> {
+        let kept = std::iter::once(0)
+            .chain(outputs.iter().copied())
+            .collect::<Vec<_>>();
+        self.retain_outputs(&kept, hardware)?;
+        self.program.lemmas = outputs
+            .iter()
+            .map(|i| self.program.lemmas[i - 1].clone())
+            .collect();
+        Ok(())
+    }
+
+    /// Keep the same observations for replay and symbolic execution. A direct
+    /// assertion proof needs no output ports.
+    fn retain_outputs(&mut self, outputs: &[usize], hardware: &Package) -> Result<(), String> {
         let transition = &mut self.transition;
         let output_count = transition.outputs.len();
         let function = &mut transition.function;
@@ -260,7 +345,7 @@ impl InvariantHarness {
         let NodePayload::Tuple(fields) = &function.get_node(ret).payload else {
             return Err("expected invariant transition to return an explicit tuple".into());
         };
-        let kept_outputs = std::iter::once(0).chain(outputs.iter().copied());
+        let kept_outputs = outputs.iter().copied();
         let projected: Vec<_> = kept_outputs
             .clone()
             .chain(output_count..fields.len())
@@ -282,32 +367,27 @@ impl InvariantHarness {
         transition.outputs = kept_outputs
             .map(|i| transition.outputs[i].clone())
             .collect();
-        self.program.lemmas = outputs
-            .iter()
-            .map(|i| self.program.lemmas[i - 1].clone())
-            .collect();
         Ok(())
     }
 }
 
 impl BxInvariantProof {
-    /// Add bounds obligations directly to the transition used by solver
-    /// queries.
+    /// Instrument the solver transition while preserving the original for
+    /// replay.
     fn new(
         harness: InvariantHarness,
         hardware: Arc<Package>,
         tactic: Option<&InvariantTactic>,
     ) -> Result<Self, String> {
         let mut package = package_with_reachable_callees(&hardware, &harness.transition.function)?;
-        check_transition_contracts(&package)?;
-        let has_bounds = proof_bounds::instrument(&mut package)?;
-        let frame_work = frame_work(&harness.transition, &package, has_bounds)?;
+        let checks = TransitionChecks::prepare(&mut package)?;
+        let frame_work = frame_work(&harness.transition, &package, checks)?;
         Ok(Self {
             harness,
             tactic: tactic.cloned(),
             replay_hardware: hardware,
             transition_package: package,
-            has_bounds,
+            checks,
             frame_work,
         })
     }
@@ -409,8 +489,8 @@ impl BxInvariantProof {
         let entry = package.get_top_fn().ok_or("missing invariant transition")?;
         let signature = InvokeSignature::from_function(entry).map_err(build)?;
         let output_count = harness.transition.outputs.len();
-        // Field zero holds the original property. The remaining outputs are
-        // the lemmas retained on this harness.
+        // Declared invariants return their property followed by the retained
+        // lemmas. Direct block proofs observe only edge assertions.
         let first_output = if include_property { 0 } else { 1 };
         let field_count = output_count + state.len();
         let mut assumptions = Vec::new();
@@ -458,22 +538,39 @@ impl BxInvariantProof {
             // transition and can then establish edge validity in the main
             // induction step.
             let initial_reset = starts_with_reset && t == 0;
-            if self.has_bounds && (initial_reset || include_property) {
-                let target = if base || last {
-                    &mut checks
-                } else {
-                    &mut assumptions
-                };
+            let edge_obligations = if base || last {
+                &mut checks
+            } else {
+                &mut assumptions
+            };
+            if let Some(offset) = self.checks.bounds_offset
+                && (initial_reset || include_property)
+            {
                 for field in output_count..field_count {
-                    target.push(
+                    edge_obligations.push(
                         builder
-                            .tuple_index(sampled, field_count + field)
+                            .tuple_index(sampled, offset + field)
                             .map_err(build)?,
                     );
                 }
             }
             if initial_reset {
                 continue;
+            }
+            // Only earlier induction frames may assume the inline assertions.
+            // Lemmas must stand on their own, including for an Induct tactic.
+            if include_property && self.checks.assertion_index.is_some() {
+                let asserted_reset = match (reset, &harness.transition.reset) {
+                    (Some(raw), Some(info)) if info.active_low => {
+                        Some(builder.not(raw).map_err(build)?)
+                    }
+                    _ => reset,
+                };
+                edge_obligations.extend(
+                    self.checks
+                        .edge_assertion(&mut builder, sampled, asserted_reset)
+                        .map_err(build)?,
+                );
             }
             for i in first_output..output_count {
                 let target = match (obligation, i, last) {
@@ -485,12 +582,8 @@ impl BxInvariantProof {
                 target.push(builder.tuple_index(sampled, i).map_err(build)?);
                 // A sampled predicate and its bounds are one induction
                 // assertion.
-                if self.has_bounds {
-                    target.push(
-                        builder
-                            .tuple_index(sampled, field_count + i)
-                            .map_err(build)?,
-                    );
+                if let Some(offset) = self.checks.bounds_offset {
+                    target.push(builder.tuple_index(sampled, offset + i).map_err(build)?);
                 }
             }
         }
@@ -508,15 +601,16 @@ impl BxInvariantProof {
 fn frame_work(
     transition: &BlockTransition,
     package: &Package,
-    bounds: bool,
+    checks: TransitionChecks,
 ) -> Result<usize, String> {
     let fields = transition
         .outputs
         .len()
-        .saturating_add(transition.registers.len());
+        .saturating_add(transition.registers.len())
+        .saturating_add(usize::from(checks.assertion_index.is_some()));
     Ok(expanded_node_visits(package, &transition.function.name)?
         .saturating_add(transition.inputs.len())
-        .saturating_add(fields.saturating_mul(1 + usize::from(bounds)))
+        .saturating_add(fields.saturating_mul(1 + usize::from(checks.bounds_offset.is_some())))
         .saturating_add(1))
 }
 
