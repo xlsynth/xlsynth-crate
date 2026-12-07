@@ -148,6 +148,11 @@ def fuzz_build_args(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
+        "--group",
+        choices=("codegen", "remaining"),
+        help="Run one CI group instead of all fuzz packages.",
+    )
+    parser.add_argument(
         "--fuzz-run-args",
         default=DEFAULT_FUZZ_RUN_ARGS,
         help="Build arguments passed to cargo-fuzz, e.g. '--dev'. "
@@ -272,6 +277,22 @@ def main() -> int:
     unknown = set(args.features) - known_features
     if unknown:
         parser.error(f"unknown fuzz features: {', '.join(sorted(unknown))}")
+
+    # Partition only after global validation. New packages run in remaining.
+    if args.group:
+        codegen = {
+            "xlsynth-bx",
+            "xlsynth-codegen",
+            "xlsynth-driver",
+            "xlsynth-pir-compiler",
+        }
+        fuzz_targets = [
+            (path, targets)
+            for path, targets in fuzz_targets
+            if (path.parent.name in codegen) == (args.group == "codegen")
+        ]
+        if not fuzz_targets:
+            parser.error(f"no fuzz targets in group {args.group}")
 
     # Build workspaces sequentially to reuse artifacts without competing for the
     # shared Cargo target-directory lock. Fuzz executions still run concurrently.

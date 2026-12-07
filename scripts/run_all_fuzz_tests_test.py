@@ -77,6 +77,21 @@ class FuzzRunnerTest(unittest.TestCase):
         ):
             return runner.main()
 
+    def test_groups_partition_all_targets_including_new_packages(self):
+        self.project("xlsynth-bx", ["bx_a", "bx_b"])
+        self.project("xlsynth-codegen", ["cg"])
+        self.project("xlsynth-new", ["new"])
+        for group, expected in [
+            ("codegen", ["bx_a", "bx_b", "cg"]),
+            ("remaining", ["new"]),
+        ]:
+            self.commands.clear()
+            self.assertEqual(self.run_suite("--group", group), 0)
+            self.assertCountEqual(
+                [cmd[cmd.index("--") - 1] for cmd in self.commands if "--" in cmd],
+                expected,
+            )
+
     def test_default_shares_build_outputs_and_preserves_smoke_settings(self):
         path = self.project("alpha", ["first"], ["with-bitwuzla-system"])
         self.assertEqual(self.run_suite(), 0)
