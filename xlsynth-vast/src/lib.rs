@@ -50,218 +50,242 @@ pub fn is_system_verilog_simple_identifier(name: &str) -> bool {
 /// Keywords are case-sensitive. This includes the complete Verilog keyword
 /// set together with the SystemVerilog additions through IEEE 1800-2012.
 pub fn is_system_verilog_keyword(identifier: &str) -> bool {
+    is_verilog_keyword(identifier)
+        || matches!(
+            identifier,
+            "accept_on"
+                | "alias"
+                | "always_comb"
+                | "always_ff"
+                | "always_latch"
+                | "assert"
+                | "assume"
+                | "before"
+                | "bind"
+                | "bins"
+                | "binsof"
+                | "bit"
+                | "break"
+                | "byte"
+                | "chandle"
+                | "checker"
+                | "class"
+                | "clocking"
+                | "const"
+                | "constraint"
+                | "context"
+                | "continue"
+                | "cover"
+                | "covergroup"
+                | "coverpoint"
+                | "cross"
+                | "dist"
+                | "do"
+                | "endchecker"
+                | "endclass"
+                | "endclocking"
+                | "endgroup"
+                | "endinterface"
+                | "endpackage"
+                | "endprogram"
+                | "endproperty"
+                | "endsequence"
+                | "enum"
+                | "eventually"
+                | "expect"
+                | "export"
+                | "extends"
+                | "extern"
+                | "final"
+                | "first_match"
+                | "foreach"
+                | "forkjoin"
+                | "global"
+                | "iff"
+                | "ignore_bins"
+                | "illegal_bins"
+                | "implements"
+                | "implies"
+                | "import"
+                | "inside"
+                | "int"
+                | "interconnect"
+                | "interface"
+                | "intersect"
+                | "join_any"
+                | "join_none"
+                | "let"
+                | "local"
+                | "logic"
+                | "longint"
+                | "matches"
+                | "modport"
+                | "nettype"
+                | "new"
+                | "nexttime"
+                | "null"
+                | "package"
+                | "packed"
+                | "priority"
+                | "program"
+                | "property"
+                | "protected"
+                | "pure"
+                | "rand"
+                | "randc"
+                | "randcase"
+                | "randsequence"
+                | "ref"
+                | "reject_on"
+                | "restrict"
+                | "return"
+                | "s_always"
+                | "s_eventually"
+                | "s_nexttime"
+                | "s_until"
+                | "s_until_with"
+                | "sequence"
+                | "shortint"
+                | "shortreal"
+                | "soft"
+                | "solve"
+                | "static"
+                | "string"
+                | "strong"
+                | "struct"
+                | "super"
+                | "sync_accept_on"
+                | "sync_reject_on"
+                | "tagged"
+                | "this"
+                | "throughout"
+                | "timeprecision"
+                | "timeunit"
+                | "type"
+                | "typedef"
+                | "union"
+                | "unique"
+                | "unique0"
+                | "until"
+                | "until_with"
+                | "untyped"
+                | "var"
+                | "virtual"
+                | "void"
+                | "wait_order"
+                | "weak"
+                | "wildcard"
+                | "with"
+                | "within"
+        )
+}
+
+/// IEEE Std 1364-2005, Annex B, including configuration keywords.
+fn is_verilog_keyword(identifier: &str) -> bool {
     matches!(
         identifier,
-        "accept_on"
-            | "alias"
-            | "always"
-            | "always_comb"
-            | "always_ff"
-            | "always_latch"
+        "always"
             | "and"
-            | "assert"
             | "assign"
-            | "assume"
             | "automatic"
-            | "before"
             | "begin"
-            | "bind"
-            | "bins"
-            | "binsof"
-            | "bit"
-            | "break"
             | "buf"
             | "bufif0"
             | "bufif1"
-            | "byte"
             | "case"
             | "casex"
             | "casez"
             | "cell"
-            | "chandle"
-            | "checker"
-            | "class"
-            | "clocking"
             | "cmos"
             | "config"
-            | "const"
-            | "constraint"
-            | "context"
-            | "continue"
-            | "cover"
-            | "covergroup"
-            | "coverpoint"
-            | "cross"
             | "deassign"
             | "default"
             | "defparam"
             | "design"
             | "disable"
-            | "dist"
-            | "do"
             | "edge"
             | "else"
             | "end"
             | "endcase"
-            | "endchecker"
-            | "endclass"
-            | "endclocking"
             | "endconfig"
             | "endfunction"
             | "endgenerate"
-            | "endgroup"
-            | "endinterface"
             | "endmodule"
-            | "endpackage"
             | "endprimitive"
-            | "endprogram"
-            | "endproperty"
-            | "endsequence"
             | "endspecify"
             | "endtable"
             | "endtask"
-            | "enum"
             | "event"
-            | "eventually"
-            | "expect"
-            | "export"
-            | "extends"
-            | "extern"
-            | "final"
-            | "first_match"
             | "for"
             | "force"
-            | "foreach"
             | "forever"
             | "fork"
-            | "forkjoin"
             | "function"
             | "generate"
             | "genvar"
-            | "global"
             | "highz0"
             | "highz1"
             | "if"
-            | "iff"
             | "ifnone"
-            | "ignore_bins"
-            | "illegal_bins"
-            | "implements"
-            | "implies"
-            | "import"
             | "incdir"
             | "include"
             | "initial"
             | "inout"
             | "input"
-            | "inside"
             | "instance"
-            | "int"
             | "integer"
-            | "interconnect"
-            | "interface"
-            | "intersect"
             | "join"
-            | "join_any"
-            | "join_none"
             | "large"
-            | "let"
             | "liblist"
             | "library"
-            | "local"
             | "localparam"
-            | "logic"
-            | "longint"
             | "macromodule"
-            | "matches"
             | "medium"
-            | "modport"
             | "module"
             | "nand"
             | "negedge"
-            | "nettype"
-            | "new"
-            | "nexttime"
             | "nmos"
             | "nor"
             | "noshowcancelled"
             | "not"
             | "notif0"
             | "notif1"
-            | "null"
             | "or"
             | "output"
-            | "package"
-            | "packed"
             | "parameter"
             | "pmos"
             | "posedge"
             | "primitive"
-            | "priority"
-            | "program"
-            | "property"
-            | "protected"
             | "pull0"
             | "pull1"
             | "pulldown"
             | "pullup"
             | "pulsestyle_ondetect"
             | "pulsestyle_onevent"
-            | "pure"
-            | "rand"
-            | "randc"
-            | "randcase"
-            | "randsequence"
             | "rcmos"
             | "real"
             | "realtime"
-            | "ref"
             | "reg"
-            | "reject_on"
             | "release"
             | "repeat"
-            | "restrict"
-            | "return"
             | "rnmos"
             | "rpmos"
             | "rtran"
             | "rtranif0"
             | "rtranif1"
-            | "s_always"
-            | "s_eventually"
-            | "s_nexttime"
-            | "s_until"
-            | "s_until_with"
             | "scalared"
-            | "sequence"
-            | "shortint"
-            | "shortreal"
             | "showcancelled"
             | "signed"
             | "small"
-            | "soft"
-            | "solve"
             | "specify"
             | "specparam"
-            | "static"
-            | "string"
-            | "strong"
             | "strong0"
             | "strong1"
-            | "struct"
-            | "super"
             | "supply0"
             | "supply1"
-            | "sync_accept_on"
-            | "sync_reject_on"
             | "table"
-            | "tagged"
             | "task"
-            | "this"
-            | "throughout"
             | "time"
-            | "timeprecision"
-            | "timeunit"
             | "tran"
             | "tranif0"
             | "tranif1"
@@ -271,36 +295,35 @@ pub fn is_system_verilog_keyword(identifier: &str) -> bool {
             | "triand"
             | "trior"
             | "trireg"
-            | "type"
-            | "typedef"
-            | "union"
-            | "unique"
-            | "unique0"
             | "unsigned"
-            | "until"
-            | "until_with"
-            | "untyped"
             | "use"
             | "uwire"
-            | "var"
             | "vectored"
-            | "virtual"
-            | "void"
             | "wait"
-            | "wait_order"
             | "wand"
-            | "weak"
             | "weak0"
             | "weak1"
             | "while"
-            | "wildcard"
             | "wire"
-            | "with"
-            | "within"
             | "wor"
             | "xnor"
             | "xor"
     )
+}
+
+/// Reject unescaped keywords before inserting a declaration into its scope.
+/// The keyword set is specified by IEEE Std 1800-2023, Annex B.
+pub fn check_identifier_keyword(name: &str, kind: &str) -> Result<(), VastError> {
+    if is_system_verilog_keyword(name) {
+        return Err(keyword_error(name, kind));
+    }
+    Ok(())
+}
+
+fn keyword_error(name: &str, kind: &str) -> VastError {
+    VastError(format!(
+        "Cannot emit {kind}: `{name}` is a reserved SystemVerilog keyword"
+    ))
 }
 
 /// Builds a package import from identifier tokens or a wildcard item.
@@ -513,6 +536,20 @@ impl VastFile {
         }
     }
 
+    fn is_keyword(&self, name: &str) -> bool {
+        match self.file_type {
+            VastFileType::Verilog => is_verilog_keyword(name),
+            VastFileType::SystemVerilog => is_system_verilog_keyword(name),
+        }
+    }
+
+    fn check_identifier_keyword(&self, name: &str, kind: &str) -> Result<(), VastError> {
+        if self.is_keyword(name) {
+            return Err(keyword_error(name, kind));
+        }
+        Ok(())
+    }
+
     /// Enforces the common namespace shared by module ports and declarations.
     fn check_unique_module_name(
         &self,
@@ -520,6 +557,7 @@ impl VastFile {
         name: &str,
         kind: &str,
     ) -> Result<(), VastError> {
+        self.check_identifier_keyword(name, kind)?;
         let module = &self.ast.modules[self.check(module.0)];
         if !module.defined_names.contains(name) {
             return Ok(());
@@ -836,6 +874,7 @@ impl VastFile {
         name: &str,
         kind: &str,
     ) -> Result<(), VastError> {
+        self.check_identifier_keyword(name, kind)?;
         let function = &self.ast.functions[self.check(function.0)];
         if !function.defined_names.contains(name) {
             return Ok(());
@@ -1900,6 +1939,7 @@ impl VastFile {
         name: &str,
         arguments: impl IntoIterator<Item = SvArgument>,
     ) -> Result<Expr, VastError> {
+        self.check_identifier_keyword(name, "function")?;
         if name.is_empty() {
             return Err(VastError("function call name must not be empty".into()));
         }
@@ -2517,6 +2557,7 @@ impl VastFile {
         connection_names: &[&str],
         connection_expressions: &[Option<&Expr>],
     ) -> Result<Instantiation, VastError> {
+        self.check_identifier_keyword(instance_name, "instance")?;
         if parameter_names.len() != parameter_arguments.len() {
             return Err(VastError(
                 "module-instantiation parameter names and values must have equal lengths".into(),
@@ -2530,6 +2571,7 @@ impl VastFile {
         for (kind, names) in [("parameter", parameter_names), ("port", connection_names)] {
             let mut seen = HashSet::with_capacity(names.len());
             for name in names {
+                self.check_identifier_keyword(name, kind)?;
                 if !seen.insert(*name) {
                     return Err(VastError(format!(
                         "duplicate module-instantiation {kind} name: {name}"
@@ -3180,6 +3222,7 @@ impl VastFile {
         end: &Expr,
         label: Option<&str>,
     ) -> Result<GenerateLoop, VastError> {
+        self.check_identifier_keyword(name, "genvar")?;
         let module_index = self.check(module.0);
         self.check(start.0);
         self.check(end.0);

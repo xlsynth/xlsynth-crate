@@ -459,7 +459,7 @@ fn combinational_conditionals_emit_multiple_else_if_arms_and_ordered_else_statem
     file.block_add_blocking_assignment(default, &primary.to_expr(), &zero);
     file.block_add_blocking_assignment(default, &fallback.to_expr(), &one);
 
-    let expected = r#"module priority(
+    let expected = r#"module \priority (
   input wire first,
   input wire second,
   input wire third

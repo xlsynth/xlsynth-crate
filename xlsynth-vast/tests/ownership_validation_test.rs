@@ -415,7 +415,7 @@ fn constant_slices_reject_negative_lower_indices() {
 fn module_instantiations_reject_mismatched_parameter_lists() {
     let mut file = VastFile::new(VastFileType::Verilog);
     let error = file
-        .make_instantiation("child", "instance", &["WIDTH"], &[], &[], &[])
+        .make_instantiation("child", "u_child", &["WIDTH"], &[], &[], &[])
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -427,7 +427,7 @@ fn module_instantiations_reject_mismatched_parameter_lists() {
 fn module_instantiations_reject_mismatched_connection_lists() {
     let mut file = VastFile::new(VastFileType::Verilog);
     let error = file
-        .make_instantiation("child", "instance", &[], &[], &["input"], &[])
+        .make_instantiation("child", "u_child", &[], &[], &["data_in"], &[])
         .unwrap_err();
     assert_eq!(
         error.to_string(),
@@ -485,8 +485,15 @@ fn instantiations_reject_connection_expressions_from_another_file() {
     let mut other = VastFile::new(VastFileType::Verilog);
     let foreign = other.make_unsized_decimal_literal(1);
 
-    file.make_instantiation("child", "instance", &[], &[], &["input"], &[Some(&foreign)])
-        .unwrap();
+    file.make_instantiation(
+        "child",
+        "u_child",
+        &[],
+        &[],
+        &["data_in"],
+        &[Some(&foreign)],
+    )
+    .unwrap();
 }
 
 #[test]

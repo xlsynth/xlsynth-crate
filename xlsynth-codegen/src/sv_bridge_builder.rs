@@ -13,6 +13,11 @@ use xlsynth_pir::ir::Type;
 use xlsynth_pir::libxls_bridge::{bits_from_libxls, value_from_libxls};
 use xlsynth_pir::{IrFormatPreference, IrValue};
 
+/// Check the final spelling after applying the selected SV naming policy.
+fn check_sv_name(name: &str, kind: &str) -> Result<(), XlsynthError> {
+    xlsynth_vast::check_identifier_keyword(name, kind).map_err(|err| XlsynthError(err.0))
+}
+
 /// The suffix used when we typedef logic to a type name.
 const LOGIC_ALIAS_SUFFIX: &str = "_t";
 
@@ -399,6 +404,7 @@ impl SvBridgeBuilder {
     }
 
     fn define_or_error(&mut self, name: &str, ctx: &str) -> Result<(), XlsynthError> {
+        check_sv_name(name, ctx)?;
         let inserted = self.defined.insert(name.to_string());
         if inserted {
             Ok(())
@@ -440,6 +446,7 @@ impl SvBridgeBuilder {
 
     fn struct_member_line(member: &StructMemberData) -> Result<String, XlsynthError> {
         let member_name = &member.name;
+        check_sv_name(member_name, "struct field")?;
 
         // Note: this is the type that type inference determined the member is;
         // i.e. it will be something like `BitsType`, `StructType`,
@@ -516,7 +523,9 @@ impl SvBridgeBuilder {
                         Some(&member_annotation),
                         indent_level + 1,
                     )?;
-                    fields.push(format!("{}: {initializer}", member.get_name()));
+                    let name = member.get_name();
+                    check_sv_name(&name, "struct field")?;
+                    fields.push(format!("{name}: {initializer}"));
                 }
                 Ok(format_assignment_pattern(&fields, indent_level))
             }
@@ -702,6 +711,24 @@ mod tests {
             format_bits_constant(&value, true, 129),
             "129'sh1ffffffffffffffffffffffffffffffff"
         );
+    }
+
+    #[test]
+    fn rejects_reserved_struct_fields() {
+        for name in ["reg", "always_comb"] {
+            let src = format!("pub struct SomeState {{ {name}: u32 }}");
+            let err = simple_convert_for_test(&src).unwrap_err();
+            assert!(
+                err.to_string().contains(&format!(
+                    "struct field: `{name}` is a reserved SystemVerilog keyword"
+                )),
+                "{err}"
+            );
+        }
+        let sv =
+            simple_convert_for_test("pub struct SomeState { Reg: u32, reg_en: bool }").unwrap();
+        assert!(sv.contains(" Reg;"));
+        assert!(sv.contains(" reg_en;"));
     }
 
     /// Reusable scaffolding for converting a single DSLX module contents to SV.
@@ -1232,6 +1259,33 @@ enum Status: u8 { DEFAULT_RECORD = 0 }
 
         assert!(!is_screaming_snake_case("FooBar"));
         assert!(!is_screaming_snake_case("blah"));
+    }
+
+    #[test]
+    fn rejects_reserved_fields_in_imported_struct_constants() {
+        let mut imports = dslx::ImportData::default();
+        let _imported = dslx::parse_and_typecheck(
+            "pub struct State { reg: u32 }",
+            "imported.x",
+            "imported",
+            &mut imports,
+        )
+        .unwrap();
+        let module = dslx::parse_and_typecheck(
+            "import imported; pub const INIT = imported::State { reg: u32:0 };",
+            "importer.x",
+            "importer",
+            &mut imports,
+        )
+        .unwrap();
+        let mut builder =
+            SvBridgeBuilder::with_enum_case_policy(SvEnumCaseNamingPolicy::Unqualified);
+        let err = convert_imported_module(&module, &mut builder).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("`reg` is a reserved SystemVerilog keyword"),
+            "{err}"
+        );
     }
 
     #[test]

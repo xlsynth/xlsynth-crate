@@ -102,7 +102,7 @@ fn packed_arrays_preserve_element_width_and_total_flat_width() {
         .unwrap();
     file.add_wire(module, "signed_array", &signed_array)
         .unwrap();
-    let expected = r#"module packed;
+    let expected = r#"module \packed ;
   wire [2:0][1:0][9:0] unsigned_array;
   wire signed [2:0][1:0][9:0] signed_array;
 endmodule

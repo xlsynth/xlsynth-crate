@@ -37,10 +37,20 @@ pub(crate) fn emit_file(file: &VastFile) -> String {
     result
 }
 
+/// Infallible builders retain logical names in the AST. Escape only at
+/// emission.
+fn emit_identifier(file: &VastFile, name: &str) -> String {
+    if file.is_keyword(name) {
+        format!("\\{name} ")
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Emits one expression with the same parenthesization rules as XLS VAST.
 pub(crate) fn emit_expr(file: &VastFile, expr: Expr) -> String {
     match &file.ast.expressions[expr.0.index] {
-        ExprData::Name { name, .. } => name.clone(),
+        ExprData::Name { name, .. } => emit_identifier(file, name),
         ExprData::ExternalValue { package, name } => match package {
             Some(package) => format!("{package}::{name}"),
             None => name.clone(),
@@ -253,7 +263,13 @@ pub(crate) fn emit_type(file: &VastFile, data_type: VastDataType) -> String {
             &format!("[{}:0]", width_limit(file, *width, *width_value)),
         ),
         TypeData::Extern { package, name } => match package {
-            Some(package) => format!("{package}::{name}"),
+            Some(package) => format!(
+                "{}::{}",
+                emit_identifier(file, package),
+                emit_identifier(file, name)
+            ),
+            // Unqualified type text can also be a built-in spelling such as
+            // `string`.
             None => name.clone(),
         },
         TypeData::Integer { signed, kind } => match kind {
@@ -366,7 +382,7 @@ fn emit_package_import(import: &PackageImport) -> String {
 
 /// Emits a module header and its ordered module members.
 fn emit_module(file: &VastFile, module: &ModuleData) -> String {
-    let mut result = format!("module {}", module.name);
+    let mut result = format!("module {}", emit_identifier(file, &module.name));
     for import in &module.imports {
         result.push(' ');
         result.push_str(&emit_package_import(import));
@@ -576,18 +592,19 @@ fn emit_member(file: &VastFile, member: &MemberData) -> String {
             int_kind,
         } => {
             let keyword = if *local { "localparam" } else { "parameter" };
+            let name = emit_identifier(file, name);
             let declaration = if let Some(definition) = def {
                 let definition = &file.ast.defs[definition.0.index];
                 emit_declaration_without_semicolon(
                     file,
                     definition.kind,
                     definition.data_type,
-                    &definition.name,
+                    &name,
                 )
             } else if *int_kind {
                 format!("int {name}")
             } else {
-                name.clone()
+                name
             };
             format!("{keyword} {declaration} = {};", emit_expr(file, *rhs))
         }
@@ -729,18 +746,14 @@ fn emit_declaration_without_semicolon(
 /// Emits a nested generate loop and all of its ordered module members.
 fn emit_generate(file: &VastFile, handle: GenerateLoop) -> String {
     let generate = &file.ast.generates[handle.0.index];
-    let label = generate
-        .label
-        .as_ref()
-        .map_or_else(String::new, |name| format!(" : {name}"));
+    let label = generate.label.as_ref().map_or_else(String::new, |name| {
+        format!(" : {}", emit_identifier(file, name))
+    });
+    let name = emit_identifier(file, &generate.name);
     let mut result = format!(
-        "for (genvar {} = {}; {} < {}; {} = {} + 1) begin{label}",
-        generate.name,
+        "for (genvar {name} = {}; {name} < {}; {name} = {name} + 1) begin{label}",
         emit_expr(file, generate.start),
-        generate.name,
         emit_expr(file, generate.end),
-        generate.name,
-        generate.name
     );
     for member in &generate.members {
         result.push('\n');
@@ -861,7 +874,7 @@ fn emit_case(file: &VastFile, handle: CaseStatement) -> String {
 /// Emits an instantiation, including multiline named parameters and ports.
 fn emit_instantiation(file: &VastFile, handle: Instantiation) -> String {
     let instantiation = &file.ast.instantiations[handle.0.index];
-    let mut result = format!("{} ", instantiation.module_name);
+    let mut result = format!("{} ", emit_identifier(file, &instantiation.module_name));
     if !instantiation.parameters.is_empty() {
         result.push_str("#(\n");
         for (index, (name, expr)) in instantiation.parameters.iter().enumerate() {
@@ -993,10 +1006,11 @@ fn emit_select(file: &VastFile, expr: Expr, text: &mut String) -> bool {
             name,
             data_type: Some(ty),
         } if matches!(file.ast.data_types[ty.0.index], TypeData::Scalar { .. }) => {
+            let name = emit_identifier(file, name);
             if file.type_is_signed(*ty) {
                 write!(text, "{{{name}}}").expect("writing to String cannot fail");
             } else {
-                text.push_str(name);
+                text.push_str(&name);
             }
             true
         }
