@@ -3,6 +3,7 @@
 //! Inference of concrete BX types for generic block input ports.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
@@ -814,6 +815,9 @@ pub(super) struct Bindings {
     /// Defaulted formals wait for their declaration-scope type. A data
     /// operand cannot override that choice while its dependencies are inferred.
     pub(super) pending_defaults: BTreeSet<String>,
+    /// A function call can supply a literal witness when evaluating a concrete
+    /// annotation first reaches an unresolved parameter in its definition.
+    pub(super) missing_type: Option<Rc<Cell<Option<String>>>>,
     types: BTreeMap<String, Option<TypeArgument>>,
 }
 
@@ -887,6 +891,7 @@ impl Bindings {
     pub(super) fn new(type_params: &[String]) -> Self {
         Self {
             pending_defaults: BTreeSet::new(),
+            missing_type: None,
             types: type_params
                 .iter()
                 .map(|name| (name.clone(), None))
@@ -942,6 +947,22 @@ impl Bindings {
             self.types.get(name).is_some_and(Option::is_none)
                 && !self.pending_defaults.contains(name)
         })
+    }
+
+    /// A tuple or array field whose type is known can contextualize its own
+    /// operand while sibling fields supply omitted type arguments.
+    pub(super) fn has_contextual_field(&self, pattern: &Type) -> bool {
+        match pattern {
+            Type::Tuple(fields) => fields.iter().any(|field| self.has_contextual_field(field)),
+            Type::Array { element, .. } | Type::ParametricArray { element, .. } => {
+                self.has_contextual_field(element)
+            }
+            field => !self.needs_input_type(field),
+        }
+    }
+
+    pub(super) fn references_type_parameter(&self, pattern: &Type) -> bool {
+        Self::contains_type_variable(pattern, |name| self.declares(name))
     }
 
     fn contains_type_variable(pattern: &Type, select: impl Fn(&str) -> bool + Copy) -> bool {

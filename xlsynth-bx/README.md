@@ -657,6 +657,13 @@ BX emits XLS IR for runtime array operations. For an out-of-range index, IR read
 
 Pure functions accept explicit and inferred type arguments. Both `fn id<T>(x: T) -> T { x }` and `fn id<T: type>(x: T) -> T { x }` specialize at `id(x)`. The call's data arguments bind types, including element types inside arrays and fields inside tuples. Repeated occurrences must agree on signedness and nominal record identity. `bool` and `u1` are equivalent. Both `id(u8:1)` and `id<u8>(1)` bind `T` to `u8`. An explicit argument can also select a type that appears only in the function body. For example, `fn width<T: type>() -> u32 { bit_count<T>() }` returns 16 at `width<u16>()`.
 
+For `fn width<T: type>(x: T) -> u32 { bit_count<T>() }`, the call
+`let v = 5; width(v)` returns 3. The binding supplies its inferred type
+`u3`. An inline call `width(5)` needs an explicit type, as in `width<u3>(5)`.
+Tuple fields supply their own types. Passing `(x, 7)` to a formal `(A, B)`
+with `x: u8` binds `A = u8` and `B = u3`. These bindings can also supply
+later defaults such as `W: u32 = {bit_count<B>()}`.
+
 A type parameter can supply a default in its declaration. For example,
 `fn id<T: type = u8>(x: T) -> T { x }` gives `id(1)` the type `u8`.
 `id<u16>(1)` selects `u16` explicitly. When the caller omits the type,

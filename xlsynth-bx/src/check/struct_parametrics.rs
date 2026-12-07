@@ -917,7 +917,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     && self.contains_type_struct_constructor(&fold.seed) =>
             {
                 return self.with_dslx_value_context(|checker| {
-                    let Some(seed) = checker.constructor_dimension_witness(&fold.seed)? else {
+                    let Some(seed) = checker.constructor_type_witness(&fold.seed)? else {
                         return Ok(StructWitness::Deferred);
                     };
                     checker
@@ -929,7 +929,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 if fold.annotation.is_none()
                     && self.contains_type_struct_constructor(&fold.seed) =>
             {
-                let Some(seed) = self.constructor_dimension_witness(&fold.seed)? else {
+                let Some(seed) = self.constructor_type_witness(&fold.seed)? else {
                     return Ok(StructWitness::Deferred);
                 };
                 return self
@@ -966,7 +966,7 @@ impl<'m> BodyChecker<'_, 'm> {
     ) -> Result<StructWitness, String> {
         let first = self.statements.len();
         let base = if let Some(splat) = base {
-            let Some(base) = self.constructor_dimension_witness(&splat.value)? else {
+            let Some(base) = self.constructor_type_witness(&splat.value)? else {
                 self.discard_temporary_statements(first);
                 return Ok(StructWitness::Deferred);
             };

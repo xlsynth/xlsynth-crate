@@ -542,9 +542,9 @@ impl<'m> BodyChecker<'_, 'm> {
         Ok(())
     }
 
-    /// Obtain a dimension witness from the whole constructor type when its
-    /// fields can determine that type without the callee's context.
-    pub(super) fn constructor_dimension_witness(
+    /// Obtain the whole constructor type when its fields can determine it
+    /// independently of the callee, including their minimum literal widths.
+    pub(super) fn constructor_type_witness(
         &mut self,
         expr: &Expr,
     ) -> Result<Option<TypedExpr>, String> {
@@ -896,6 +896,17 @@ impl<'m> BodyChecker<'_, 'm> {
                 charged_fill: 0,
                 checked_type,
             });
+        }
+        if matches!(pattern, InputPattern::Function(None))
+            && let Type::Array { element, .. } | Type::ParametricArray { element, .. } = formal
+            && expr.unannotated_array().is_some()
+            && bindings.has_contextual_field(element)
+        {
+            // The selected rows supply independent evidence before later
+            // arguments, while fields with known types still receive context.
+            let mut input = self.infer_input(formal, expr, bindings, pattern)?;
+            self.infer_literal_columns(formal, &mut input, bindings, Bindings::needs_input_type)?;
+            return Ok(input);
         }
         // An array's element type reflects every row, even if the selected
         // expression appears in just one of them.

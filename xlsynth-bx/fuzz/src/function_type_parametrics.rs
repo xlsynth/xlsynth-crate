@@ -5,7 +5,7 @@
 
 use crate::eval::expr_eval::bx_source;
 use crate::function_oracle::{
-    DslxExecution, FunctionProgram, compare_bx_program, compare_imported_program,
+    DslxExecution, FunctionProgram, check_sources, compare_bx_program, compare_imported_program,
 };
 use crate::input_seed;
 use crate::struct_type_parameters::Payload;
@@ -17,18 +17,128 @@ fn zip_with<A,B,R,F:fn(A,B)->R,N:u32>(xs:A[N], ys:B[N])->R[N] {
 }
 "#;
 
-/// Keep short zip and explicit-call samples and select defaults or native
-/// imports with an additional byte.
+/// Keep short zip and explicit-call samples and select other call families
+/// with an additional byte.
 pub fn check_function_type_parametrics(data: &[u8]) -> Result<(), String> {
     match data.get(7).copied().unwrap_or(0) & 3 {
-        1 | 3 => check_type_defaults(data),
+        1 => check_type_defaults(data),
         2 => check_imported_type_arguments(data),
+        3 => check_omitted_type_arguments(data),
         _ => match data.get(6).copied().unwrap_or(0) % 4 {
             0 => check_zip(data, 0),
             family @ (1 | 2) => check_explicit_arguments(data, family),
             _ => check_zip(data, 1 + usize::from(data[0] % 3)),
         },
     }
+}
+
+/// Compare independent calls with omitted types, explicit types, and typed
+/// operands.
+fn check_omitted_type_arguments(data: &[u8]) -> Result<(), String> {
+    let flags = data[0];
+    let tuple = flags & 1 != 0;
+    let bound = flags & 2 != 0;
+    let magnitude = u16::from_le_bytes([data[1], data[2]]);
+    let negative = flags & 4 != 0 && magnitude != 0;
+    let (literal, literal_type) = if negative {
+        let width = 1 + u16::BITS - (magnitude - 1).leading_zeros();
+        (format!("-{magnitude}"), format!("sN[{width}]"))
+    } else {
+        let width = u16::BITS - magnitude.leading_zeros();
+        (magnitude.to_string(), format!("uN[{width}]"))
+    };
+    let input = format!(
+        "{}N[{}]",
+        if flags & 8 == 0 { 'u' } else { 's' },
+        1 + u16::from(data[3])
+    );
+    let pair = |left: &str, right: &str| {
+        if flags & 16 == 0 {
+            format!("{left},{right}")
+        } else {
+            format!("{right},{left}")
+        }
+    };
+    let (helper, explicit, item) = if tuple {
+        (
+            r#"fn observe<A:type,B:type,W:u32={bit_count<B>()}>(v:(A,B))->(u32,u32,u32,u32) {
+                (bit_count<A>(), W, v.0 as u32, v.1 as u32)
+             }"#,
+            pair(&input, &literal_type),
+            "(u32,u32,u32,u32)",
+        )
+    } else {
+        (
+            "fn observe<T:type,W:u32={bit_count<T>()}>(v:T)->(u32,u32) { (W, v as u32) }",
+            literal_type.clone(),
+            "(u32,u32)",
+        )
+    };
+    let call = |types: &str, literal: &str| {
+        let expr = if tuple {
+            format!("({})", pair("x", literal))
+        } else {
+            literal.to_owned()
+        };
+        if bound {
+            format!("let v = {expr}; observe{types}(v)")
+        } else {
+            format!("observe{types}({expr})")
+        }
+    };
+    // Each spelling gets its own scope, so explicit types and typed fields
+    // cannot constrain the unannotated let or tuple in the omitted call.
+    let param = if tuple { "x" } else { "_x" };
+    let omitted = format!(
+        "fn omitted({param}:{input})->{item} {{ {} }}",
+        call("", &literal)
+    );
+    let mut functions = format!(
+        r#"{helper}
+fn explicit({param}:{input})->{item} {{ {} }}
+fn annotated({param}:{input})->{item} {{ {} }}"#,
+        call(&format!("<{explicit}>"), &literal),
+        call("", &format!("{literal_type}:{literal}")),
+    );
+    let agree = if tuple || bound {
+        functions.push('\n');
+        functions.push_str(&omitted);
+        "expected == annotated(x) && expected == omitted(x)"
+    } else {
+        // Check the lone inline literal's rejection separately, so both
+        // frontends must still accept the explicitly typed calls.
+        let rejected = format!("{helper}\n{omitted}");
+        check_sources(
+            &rejected,
+            &format!("#![feature(generics)]\n{rejected}"),
+            Some(false),
+            &[],
+        )?;
+        "expected == annotated(x)"
+    };
+    // Compare the explicit value across frontends, and require each frontend's
+    // agreement predicate to equal true independently.
+    let bx_calls = format!("let expected = explicit(x); (expected, {agree}, true)");
+    let dslx_calls = format!("let expected = explicit(x); (expected, true, {agree})");
+    let result = format!("({item},bool,bool)");
+    let params = format!("x:{input}");
+    let bx = format!("{functions}\n{}", bx_source(&params, &result, &bx_calls));
+    compare_bx_program(
+        &bx,
+        FunctionProgram {
+            functions: format!("#![feature(generics)]\n{functions}"),
+            params,
+            result,
+            body: dslx_calls,
+            valid: Some(true),
+            dslx_ir: true,
+            dynamic_index: None,
+        },
+        input_seed(data),
+        DslxExecution::ConcreteConstants,
+        Vec::new(),
+        &[],
+    )
 }
 
 /// Apply the same imported DSLX function at distinct phantom types and
@@ -561,6 +671,14 @@ fn check_explicit_arguments(data: &[u8], family: u8) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_function_type_parametrics;
+
+    #[test]
+    fn compare_omitted_type_arguments() -> Result<(), String> {
+        for (flags, value) in [(0, 5), (1, 7), (2, 0), (3, 127), (6, 8), (21, 3), (31, 1)] {
+            check_function_type_parametrics(&[flags, value, 0, 7, 0, 0, 0, 3])?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn compare_imported_function_type_arguments() -> Result<(), String> {
