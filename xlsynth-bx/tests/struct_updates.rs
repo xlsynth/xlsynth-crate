@@ -529,17 +529,8 @@ fn run(t: bool) -> (u8, bool) {
 #[test]
 fn imported_partial_splat_receives_its_siblings_remaining_arguments() -> Result<(), Box<dyn Error>>
 {
-    // Only the imported parametric struct is needed for splat inference.
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("sample_float.x"),
-        r#"pub struct APFloat<E: u32, F: u32> {
-            sign: u1,
-            bexp: uN[E],
-            fraction: uN[F],
-        }"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let options = search_paths(&[&fixtures]);
     let source = r#"
 use sample_float;
 const EXP = u32:7;
