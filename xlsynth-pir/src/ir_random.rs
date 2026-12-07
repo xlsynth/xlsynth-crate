@@ -13,10 +13,10 @@ use crate::ir::{
     Binop, Block, BlockPort, BlockReset, ExtNaryAddArchitecture, ExtNaryAddTerm, FileTable, Fn,
     MemberType, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Register, Type, Unop,
 };
-use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place, rebase_fn_ids};
+use crate::ir_rebase_ids::{rebase_block_ids_in_place, rebase_fn_ids};
 use crate::ir_utils::{is_observable_effect_root, operands};
 use crate::math::ceil_log2;
-use crate::random_inputs::{BitValuePattern, generate_pattern_value, generate_uniform_value};
+use crate::random_inputs::generate_uniform_value;
 
 const TRACE_FORMAT_SPECIFIERS: [&str; 9] = [
     "{}", "{:u}", "{:d}", "{:x}", "{:0x}", "{:#x}", "{:b}", "{:0b}", "{:#b}",
@@ -930,40 +930,20 @@ pub fn generate_block<S: EntropySource>(
     options: &RandomBlockOptions,
     stop_policy: StopPolicy,
 ) -> Result<GeneratedBlock, GenerationError> {
-    options.validate()?;
-    validate_stop_policy(stop_policy)?;
-    BlockGenerator::new(source, options, stop_policy).generate_block("random_block_0".to_string())
+    BlockGenerator::new(source, options.into(), stop_policy)?
+        .generate_block("random_block_0".to_string())
 }
 
-/// Selects how a block that registers a function result exposes its old state.
-///
-/// Arithmetic uses the first scalar input at least two bits wide, adding an
-/// eight-bit input if necessary. The state operand is the previous scalar
-/// value or a nonzero test for aggregates. For a zero-bit result the register
-/// also stores the input, and its previous value supplies the state operand.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegisteredInvokeOutput {
-    /// Expose the register and load every cycle outside reset.
-    Register,
-    /// Add the square of the input to the state operand, loading on odd inputs.
-    AddInputSquare,
-    /// Subtract the square of the input from the state operand, loading on odd
-    /// inputs.
-    SubtractInputSquare,
-}
-
-/// Selects the wiring of a generated block and the functions it needs.
+/// Whether the ordinary block body can call other members of its package.
 #[derive(Debug, Clone, Copy)]
 pub enum BlockPackageOptions<'a> {
-    /// Generate a standalone block, even if function operations include invoke.
+    /// Generate a self-contained block. This is the default for borrowed
+    /// options.
     CallFree(&'a RandomBlockOptions),
-    /// Call a generated pure function on the block inputs and register its
-    /// result with synchronous reset to zero. The function options and stop
-    /// policy bound the callees. Their signature determines the block ports.
-    RegisteredInvoke {
-        callee: &'a RandomFnOptions,
-        output: RegisteredInvokeOutput,
-    },
+    /// Include `invoke` among the enabled body operations. Calls are optional.
+    /// The block has its own invoke budget and can call up to `max_functions`
+    /// generated helpers, including their callees.
+    AllowInvokes(&'a RandomBlockOptions),
 }
 
 impl<'a> From<&'a RandomBlockOptions> for BlockPackageOptions<'a> {
@@ -972,36 +952,31 @@ impl<'a> From<&'a RandomBlockOptions> for BlockPackageOptions<'a> {
     }
 }
 
-/// Generates and verifies a top block together with any functions it calls.
-/// Passing ordinary `&RandomBlockOptions` retains the standalone wiring header.
+/// Generates and verifies the top block together with any helpers it calls.
 pub fn generate_block_package<'a, S: EntropySource>(
     source: &mut S,
     options: impl Into<BlockPackageOptions<'a>>,
     stop_policy: StopPolicy,
 ) -> Result<GeneratedBlockPackage, GenerationError> {
-    let (package, stats) = match options.into() {
-        BlockPackageOptions::CallFree(options) => {
-            let generated = generate_block(source, options, stop_policy)?;
-            let stats = generated.stats.clone();
-            (generated.into_top_package("random_block_package"), stats)
-        }
-        BlockPackageOptions::RegisteredInvoke { callee, output } => {
-            if callee.allow_events {
-                return Err(GenerationError::InvalidOptions(
-                    "registered invokes require data-only functions".into(),
-                ));
-            }
-            let mut package = generate_package(source, callee, stop_policy)?.package;
-            let function = package.get_top_fn().expect("generated function package");
-            let GeneratedBlock { mut block, stats } =
-                FunctionGenerator::new(callee).register_invoke(function, output);
-            rebase_block_ids_in_place(&mut block, package_max_emitted_node_id(&package))
-                .map_err(|error| GenerationError::Construction(error.to_string()))?;
-            package.top = Some((block.name.clone(), MemberType::Block));
-            package.members.push(PackageMember::Block(block));
-            (package, stats)
-        }
+    let mut generator = BlockGenerator::new(source, options.into(), stop_policy)?;
+    let GeneratedBlock { mut block, stats } =
+        generator.generate_block("random_block_0".to_string())?;
+    // Helper IDs are assigned as callees finish. Keep the block's original
+    // IDs when no helpers were generated.
+    rebase_block_ids_in_place(&mut block, generator.package.next_text_id - 1)
+        .map_err(|error| GenerationError::Construction(error.to_string()))?;
+    let mut package = Package {
+        name: "random_block_package".to_string(),
+        file_table: FileTable::new(),
+        members: generator
+            .package
+            .completed_functions
+            .into_iter()
+            .map(|completed| PackageMember::Function(completed.function))
+            .collect(),
+        top: Some((block.name.clone(), MemberType::Block)),
     };
+    package.members.push(PackageMember::Block(block));
     crate::ir_verify::verify_package(&package)
         .map_err(|error| GenerationError::Construction(error.to_string()))?;
     Ok(GeneratedBlockPackage {
@@ -1010,44 +985,68 @@ pub fn generate_block_package<'a, S: EntropySource>(
     })
 }
 
-/// A declared register and the references needed to wire its next value.
 #[derive(Debug, Clone)]
 struct GeneratedRegisterState {
     name: String,
     ty: Type,
     reset_ref: Option<NodeRef>,
-    read: NodeRef,
 }
 
-/// Data and optional enable selected before writes are materialized.
 struct GeneratedRegisterWrite {
     next_ref: NodeRef,
     load_enable: Option<NodeRef>,
 }
 
 struct BlockGenerator<'a, S> {
-    source: &'a mut S,
+    package: PackageGenerator<'a, S>,
     options: &'a RandomBlockOptions,
-    stop_policy: StopPolicy,
+    calls: BodyCalls,
     output_wiring: Vec<u64>,
     register_wiring: Vec<(u64, u64)>,
 }
 
 impl<'a, S: EntropySource> BlockGenerator<'a, S> {
-    fn new(source: &'a mut S, options: &'a RandomBlockOptions, stop_policy: StopPolicy) -> Self {
+    fn new(
+        source: &'a mut S,
+        mode: BlockPackageOptions<'a>,
+        stop_policy: StopPolicy,
+    ) -> Result<Self, GenerationError> {
+        let (options, calls) = match mode {
+            BlockPackageOptions::CallFree(options) => (options, BodyCalls::default()),
+            BlockPackageOptions::AllowInvokes(options) => {
+                let function = &options.function_options;
+                let invokes_left = if function
+                    .enabled_operations
+                    .contains(RandomOperation::Invoke)
+                {
+                    function.max_invokes_per_function
+                } else {
+                    0
+                };
+                (
+                    options,
+                    BodyCalls {
+                        invokes_left,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        options.validate()?;
+        validate_stop_policy(stop_policy)?;
         let output_wiring = (0..options.max_output_ports)
             .map(|_| source.take_u64())
             .collect();
         let register_wiring = (0..options.max_registers)
             .map(|_| (source.take_u64(), source.take_u64()))
             .collect();
-        Self {
-            source,
+        Ok(Self {
+            package: PackageGenerator::new(source, &options.function_options, stop_policy),
             options,
-            stop_policy,
+            calls,
             output_wiring,
             register_wiring,
-        }
+        })
     }
 
     fn generate_block(&mut self, name: String) -> Result<GeneratedBlock, GenerationError> {
@@ -1057,7 +1056,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let input_count = self.choose_input_count()?;
         for index in 0..input_count {
             let ty = self.choose_interface_type(&generator);
-            generator.add_block_input(&mut block, format!("in{index}"), ty);
+            self.add_block_input(&mut generator, &mut block, format!("in{index}"), ty);
         }
 
         let register_count = self.choose_register_count(generator.params.len())?;
@@ -1097,7 +1096,23 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             writes
         };
 
-        Ok(generator.finish_block(block, &registers, register_writes, &output_refs))
+        for (register, write) in registers.iter().zip(register_writes) {
+            generator.add_node(
+                Type::nil(),
+                NodePayload::RegisterWrite {
+                    arg: write.next_ref,
+                    register: register.name.clone(),
+                    load_enable: write.load_enable,
+                    reset: register.reset_ref,
+                },
+                Some(format!("{}_d", register.name)),
+            );
+        }
+
+        self.materialize_output_ports(&mut generator, &mut block, &output_refs);
+        block.graph.nodes = generator.nodes;
+        let stats = gather_block_stats(&block);
+        Ok(GeneratedBlock { block, stats })
     }
 
     fn choose_input_count(&mut self) -> Result<usize, GenerationError> {
@@ -1133,7 +1148,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             self.options.min_input_ports,
             max_input_count,
         ))
@@ -1165,10 +1180,32 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             minimum_registers,
             max_register_count,
         ))
+    }
+
+    fn add_block_input(
+        &mut self,
+        generator: &mut FunctionGenerator<'_>,
+        block: &mut Block,
+        name: String,
+        ty: Type,
+    ) -> NodeRef {
+        let node_ref = generator.add_node(
+            ty.clone(),
+            NodePayload::InputPort {
+                name: name.clone(),
+                sv_type: None,
+            },
+            Some(name.clone()),
+        );
+        // The construction pool retains input signature facts for budgeting
+        // and stage-local type selection, without constructing a function.
+        generator.params.push(node_ref);
+        block.ports.push(BlockPort::Input(node_ref));
+        node_ref
     }
 
     fn maybe_add_reset_port(
@@ -1181,7 +1218,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let reset_required = self.options.require_reset_on_all_registers && register_count > 0;
         if register_count == 0
             || !self.options.allow_reset
-            || (!reset_required && self.source.take_u64() & 1 == 0)
+            || (!reset_required && self.package.source.take_u64() & 1 == 0)
         {
             return Ok(None);
         }
@@ -1201,16 +1238,16 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             return Ok(None);
         }
 
-        let reset_ref = generator.add_block_input(block, "rst".to_string(), Type::Bits(1));
+        let reset_ref = self.add_block_input(generator, block, "rst".to_string(), Type::Bits(1));
         let asynchronous = match self.options.reset_timing {
             RandomBlockResetTiming::Synchronous => false,
             RandomBlockResetTiming::Asynchronous => true,
-            RandomBlockResetTiming::Either => self.source.take_u64() & 1 != 0,
+            RandomBlockResetTiming::Either => self.package.source.take_u64() & 1 != 0,
         };
         block.reset = Some(BlockReset {
             port: reset_ref,
             asynchronous,
-            active_low: self.source.take_u64() & 1 != 0,
+            active_low: self.package.source.take_u64() & 1 != 0,
         });
         Ok(Some(reset_ref))
     }
@@ -1222,6 +1259,10 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         register_count: usize,
         reset_ref: Option<NodeRef>,
     ) -> Vec<GeneratedRegisterState> {
+        if register_count != 0 {
+            block.ports.insert(0, BlockPort::Clock("clk".to_string()));
+        }
+
         let reset_enabled = self.choose_register_reset_enabled(register_count, reset_ref);
         let mut registers = Vec::with_capacity(register_count);
         for index in 0..register_count {
@@ -1236,9 +1277,25 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             } else {
                 None
             };
-            let reset =
-                register_reset_ref.map(|port| (port, generate_uniform_value(self.source, &ty)));
-            registers.push(generator.add_block_register(block, name, ty, reset));
+            let reset_value =
+                register_reset_ref.map(|_| generate_uniform_value(self.package.source, &ty));
+            block.registers.push(Register {
+                name: name.clone(),
+                ty: ty.clone(),
+                reset_value,
+            });
+            generator.add_node(
+                ty.clone(),
+                NodePayload::RegisterRead {
+                    register: name.clone(),
+                },
+                Some(format!("{name}_q")),
+            );
+            registers.push(GeneratedRegisterState {
+                name,
+                ty,
+                reset_ref: register_reset_ref,
+            });
         }
         registers
     }
@@ -1247,11 +1304,11 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
     fn choose_interface_type(&mut self, generator: &FunctionGenerator<'_>) -> Type {
         let existing =
             block_data_types(generator, self.options.allow_zero_width_ports_and_registers);
-        if !existing.is_empty() && self.source.take_u64() % 3 == 0 {
-            existing[choose_count(self.source, existing.len())].clone()
+        if !existing.is_empty() && self.package.source.take_u64() % 3 == 0 {
+            existing[choose_count(self.package.source, existing.len())].clone()
         } else {
             random_block_interface_type(
-                self.source,
+                self.package.source,
                 &self.options.function_options,
                 self.options.allow_zero_width_ports_and_registers,
             )
@@ -1269,6 +1326,15 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let capacity = self.options.function_options.max_nodes.saturating_sub(
             generator.nodes.len().saturating_sub(1) + registers.len() + output_port_reserve,
         );
+        let reads: Vec<_> = generator
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                matches!(node.payload, NodePayload::RegisterRead { .. })
+                    .then_some(NodeRef { index })
+            })
+            .collect();
         let params: Vec<_> = generator
             .nodes
             .iter()
@@ -1285,7 +1351,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             let available = if stage == 0 {
                 params.as_slice()
             } else {
-                std::slice::from_ref(&registers[stage - 1].read)
+                std::slice::from_ref(&reads[stage - 1])
             };
             for node_ref in available {
                 generator
@@ -1296,13 +1362,17 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             }
             let end = capacity * (stage + 1) / (registers.len() + 1);
             while body_nodes < end && !stopped {
-                if !should_add_node(self.source, self.stop_policy, body_nodes) {
+                if !should_add_node(self.package.source, self.package.stop_policy, body_nodes) {
                     stopped = true;
                     break;
                 }
-                let added = generator.add_random_body_node(
-                    self.source,
-                    operation_budget(self.stop_policy, end - body_nodes, body_nodes),
+                let added = self.package.add_random_body_node(
+                    generator,
+                    &mut self.calls,
+                    self.options
+                        .function_options
+                        .max_nested_counted_for_iterations,
+                    operation_budget(self.package.stop_policy, end - body_nodes, body_nodes),
                 )?;
                 if added == 0 {
                     stopped = true;
@@ -1343,7 +1413,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             return vec![true; register_count];
         }
         let mut enabled: Vec<bool> = (0..register_count)
-            .map(|_| self.source.take_u64() & 1 != 0)
+            .map(|_| self.package.source.take_u64() & 1 != 0)
             .collect();
         if register_count > 1 {
             if enabled.iter().all(|value| *value) {
@@ -1385,11 +1455,19 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         }
 
         while body_nodes < body_capacity
-            && should_add_node(self.source, self.stop_policy, body_nodes)
+            && should_add_node(self.package.source, self.package.stop_policy, body_nodes)
         {
-            let added = generator.add_random_body_node(
-                self.source,
-                operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
+            let added = self.package.add_random_body_node(
+                generator,
+                &mut self.calls,
+                self.options
+                    .function_options
+                    .max_nested_counted_for_iterations,
+                operation_budget(
+                    self.package.stop_policy,
+                    body_capacity - body_nodes,
+                    body_nodes,
+                ),
             )?;
             if added == 0 {
                 break;
@@ -1401,13 +1479,13 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
 
     fn add_random_data_literal(&mut self, generator: &mut FunctionGenerator<'_>) -> NodeRef {
         let ty = random_block_interface_type(
-            self.source,
+            self.package.source,
             &self.options.function_options,
             self.options.allow_zero_width_ports_and_registers,
         );
         generator.add_node(
             ty.clone(),
-            NodePayload::Literal(generate_uniform_value(self.source, &ty)),
+            NodePayload::Literal(generate_uniform_value(self.package.source, &ty)),
             None,
         )
     }
@@ -1443,7 +1521,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             min_output_count,
             max_output_count,
         ))
@@ -1509,213 +1587,20 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let index = (choice % (refs.len() as u64 + 1)) as usize;
         index.checked_sub(1).map(|index| refs[index])
     }
-}
 
-impl FunctionGenerator<'_> {
-    /// Keep input types in the same pool as body nodes for wiring and budgets.
-    fn add_block_input(&mut self, block: &mut Block, name: String, ty: Type) -> NodeRef {
-        let port = self.add_node(
-            ty,
-            NodePayload::InputPort {
-                name: name.clone(),
-                sv_type: None,
-            },
-            Some(name),
-        );
-        self.params.push(port);
-        block.ports.push(BlockPort::Input(port));
-        port
-    }
-
-    /// Declare a register and expose its value at the start of the clock.
-    fn add_block_register(
-        &mut self,
+    fn materialize_output_ports(
+        &self,
+        generator: &mut FunctionGenerator<'_>,
         block: &mut Block,
-        name: String,
-        ty: Type,
-        reset: Option<(NodeRef, IrValue)>,
-    ) -> GeneratedRegisterState {
-        if block.registers.is_empty() {
-            block.ports.insert(0, BlockPort::Clock("clk".to_string()));
-        }
-        let (reset_ref, reset_value) = reset.unzip();
-        block.registers.push(Register {
-            name: name.clone(),
-            ty: ty.clone(),
-            reset_value,
-        });
-        let read = self.add_node(
-            ty.clone(),
-            NodePayload::RegisterRead {
-                register: name.clone(),
-            },
-            Some(format!("{name}_q")),
-        );
-        GeneratedRegisterState {
-            name,
-            ty,
-            reset_ref,
-            read,
-        }
-    }
-
-    /// Derive the interface from the callee so even a nullary or aggregate
-    /// function has a live path to a register write.
-    fn register_invoke(mut self, function: &Fn, output: RegisteredInvokeOutput) -> GeneratedBlock {
-        let mut block = Block::new("random_block_0");
-        let reset = self.add_block_input(&mut block, "rst".into(), Type::Bits(1));
-        block.reset = Some(BlockReset {
-            port: reset,
-            asynchronous: false,
-            active_low: false,
-        });
-        let operands: Vec<_> = function
-            .param_nodes()
-            .map(|p| self.add_block_input(&mut block, p.param_name().into(), p.ty.clone()))
-            .collect();
-        let arithmetic = match output {
-            RegisteredInvokeOutput::Register => None,
-            RegisteredInvokeOutput::AddInputSquare => Some(Binop::Add),
-            RegisteredInvokeOutput::SubtractInputSquare => Some(Binop::Sub),
-        }
-        .map(|op| {
-            // The low bit enables writes. Another bit lets the output vary
-            // across two clocks that both hold the register.
-            let input = operands
-                .iter()
-                .copied()
-                .find(|&arg| matches!(self.get_node(arg).ty, Type::Bits(width) if width >= 2))
-                .unwrap_or_else(|| self.add_block_input(&mut block, "data".into(), Type::Bits(8)));
-            (input, op)
-        });
-        let result = self.add_node(
-            function.ret_ty.clone(),
-            NodePayload::Invoke {
-                to_apply: function.name.clone(),
-                operands,
-            },
-            None,
-        );
-        // A zero-bit result alone cannot change the state. Carry the input
-        // alongside it so arithmetic outputs still observe holds and loads.
-        let carry_input = function.ret_ty.bit_count() == 0;
-        let next_ref = if let Some((input, _)) = arithmetic
-            && carry_input
-        {
-            let fields = vec![
-                Box::new(function.ret_ty.clone()),
-                Box::new(self.get_node(input).ty.clone()),
-            ];
-            self.add_node(
-                Type::Tuple(fields),
-                NodePayload::Tuple(vec![result, input]),
-                None,
-            )
-        } else {
-            result
-        };
-        let ty = self.get_node(next_ref).ty.clone();
-        let zero = generate_pattern_value(&ty, BitValuePattern::Zero);
-        let reg = self.add_block_register(&mut block, "q".into(), ty, Some((reset, zero.clone())));
-        let (out, load_enable) = if let Some((input, op)) = arithmetic {
-            let enable = self.add_node(
-                Type::Bits(1),
-                NodePayload::BitSlice {
-                    arg: input,
-                    start: 0,
-                    width: 1,
-                },
-                None,
-            );
-            let state = if carry_input {
-                self.add_node(
-                    self.get_node(input).ty.clone(),
-                    NodePayload::TupleIndex {
-                        tuple: reg.read,
-                        index: 1,
-                    },
-                    None,
-                )
-            } else if matches!(reg.ty, Type::Bits(_)) {
-                reg.read
-            } else {
-                let zero = self.add_node(reg.ty.clone(), NodePayload::Literal(zero), None);
-                self.add_node(
-                    Type::Bits(1),
-                    NodePayload::Binop(Binop::Ne, reg.read, zero),
-                    None,
-                )
-            };
-            (
-                self.combine_with_input_square(state, op, input),
-                Some(enable),
-            )
-        } else {
-            (reg.read, None)
-        };
-        let write = GeneratedRegisterWrite {
-            next_ref,
-            load_enable,
-        };
-        self.finish_block(block, &[reg], vec![write], &[out])
-    }
-
-    /// Compute the output independently of the call that drives the write.
-    fn combine_with_input_square(&mut self, state: NodeRef, op: Binop, input: NodeRef) -> NodeRef {
-        // Three bits distinguish 2 squared from 0 squared.
-        let width = self
-            .get_node(input)
-            .ty
-            .bit_count()
-            .max(self.get_node(state).ty.bit_count())
-            .max(3);
-        let mut extend = |arg| {
-            self.add_node(
-                Type::Bits(width),
-                NodePayload::ZeroExt {
-                    arg,
-                    new_bit_count: width,
-                },
-                None,
-            )
-        };
-        let x = extend(input);
-        let s = extend(state);
-        let square = self.add_node(
-            Type::Bits(width),
-            NodePayload::Binop(Binop::Umul, x, x),
-            None,
-        );
-        self.add_node(Type::Bits(width), NodePayload::Binop(op, s, square), None)
-    }
-
-    /// Materialize the chosen wiring before measuring live operations.
-    fn finish_block(
-        mut self,
-        mut block: Block,
-        registers: &[GeneratedRegisterState],
-        writes: Vec<GeneratedRegisterWrite>,
         outputs: &[NodeRef],
-    ) -> GeneratedBlock {
-        for (register, write) in registers.iter().zip(writes) {
-            self.add_node(
-                Type::nil(),
-                NodePayload::RegisterWrite {
-                    arg: write.next_ref,
-                    register: register.name.clone(),
-                    load_enable: write.load_enable,
-                    reset: register.reset_ref,
-                },
-                Some(format!("{}_d", register.name)),
-            );
-        }
+    ) {
         for (index, arg) in outputs.iter().enumerate() {
             let name = if outputs.len() == 1 {
                 "out".to_string()
             } else {
                 format!("out{index}")
             };
-            let port = self.add_node(
+            let port = generator.add_node(
                 Type::nil(),
                 NodePayload::OutputPort {
                     name: name.clone(),
@@ -1726,9 +1611,25 @@ impl FunctionGenerator<'_> {
             );
             block.ports.push(BlockPort::Output(port));
         }
-        block.graph.nodes = self.nodes;
-        let stats = gather_block_stats(&block);
-        GeneratedBlock { block, stats }
+    }
+}
+
+/// Calls still available in one body. Pipeline stages share the block's budget.
+/// Only function bodies may additionally select maps and counted loops.
+#[derive(Default)]
+struct BodyCalls {
+    invokes_left: usize,
+    counted_fors_left: usize,
+    allow_map: bool,
+}
+
+impl BodyCalls {
+    fn for_function(options: &RandomFnOptions) -> Self {
+        Self {
+            invokes_left: options.max_invokes_per_function,
+            counted_fors_left: options.max_counted_fors_per_function,
+            allow_map: options.allow_map,
+        }
     }
 }
 
@@ -1804,15 +1705,13 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
 
         let body_capacity = self.options.max_nodes - generator.params.len();
         let mut body_nodes = 0;
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(self.options);
         while body_nodes < body_capacity
             && (body_nodes == 0 || should_add_node(self.source, self.stop_policy, body_nodes))
         {
             let added = self.add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 nested_iteration_budget,
                 operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
             )?;
@@ -1853,15 +1752,13 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
 
         let body_capacity = self.options.max_nodes - required_node_count;
         let mut body_nodes = 0;
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(self.options);
         while body_nodes < body_capacity
             && should_add_node(self.source, self.stop_policy, body_nodes)
         {
             let added = self.add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 nested_iteration_budget,
                 operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
             )?;
@@ -1899,33 +1796,28 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
     fn add_random_body_node(
         &mut self,
         generator: &mut FunctionGenerator<'_>,
-        invoke_count: &mut usize,
-        counted_for_count: &mut usize,
+        calls: &mut BodyCalls,
         nested_iteration_budget: usize,
         budget: usize,
     ) -> Result<usize, GenerationError> {
         let state = generator.begin_budgeted_operation(self.source, budget);
         let mut applicable = generator.applicable_operations();
-        if self.options.allow_map
+        if calls.allow_map
             && self
                 .options
                 .enabled_operations
                 .contains(RandomOperation::Map)
             && self.options.max_params > 0
-            && *invoke_count < self.options.max_invokes_per_function
+            && calls.invokes_left > 0
             && self.next_function_index < self.options.max_functions
             && !generator.array_types().is_empty()
         {
             applicable.push(RandomOperation::Map);
         }
-        if *invoke_count < self.options.max_invokes_per_function
-            && self.can_emit_invoke(generator, nested_iteration_budget)
-        {
+        if calls.invokes_left > 0 && self.can_emit_invoke(generator, nested_iteration_budget) {
             applicable.push(RandomOperation::Invoke);
         }
-        if *counted_for_count < self.options.max_counted_fors_per_function
-            && self.can_emit_counted_for(generator)
-        {
+        if calls.counted_fors_left > 0 && self.can_emit_counted_for(generator) {
             applicable.push(RandomOperation::CountedFor);
         }
         if applicable.is_empty() {
@@ -1937,7 +1829,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         let operation = applicable[choose_count(self.source, applicable.len())];
         if operation == RandomOperation::Map {
             generator.discard_budgeted_operation();
-            *invoke_count += 1;
+            calls.invokes_left -= 1;
             let ty = generator.choose_array_type(self.source);
             let array = generator.choose_ref_for_type(self.source, &ty);
             let element = ty.get_array_element_type();
@@ -1967,7 +1859,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         }
         if operation == RandomOperation::Invoke {
             generator.discard_budgeted_operation();
-            *invoke_count += 1;
+            calls.invokes_left -= 1;
             let before = generator.nodes.len();
             self.try_emit_invoke(generator, nested_iteration_budget)?
                 .expect("invoke was selected only after checking applicability");
@@ -1976,7 +1868,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         }
         if operation == RandomOperation::CountedFor {
             generator.discard_budgeted_operation();
-            *counted_for_count += 1;
+            calls.counted_fors_left -= 1;
             let before = generator.nodes.len();
             self.try_emit_counted_for(generator, nested_iteration_budget)?
                 .expect("counted_for was selected only after checking applicability");
@@ -4565,14 +4457,12 @@ mod tests {
             PackageGenerator::new(&mut entropy, &options, StopPolicy::ExactBodyNodes(1));
         let mut generator = FunctionGenerator::new(&options);
         generator.add_named_param("wide".into(), Type::Bits(32));
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(&options);
 
         let added = package_generator
             .add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 options.max_nested_counted_for_iterations,
                 3,
             )

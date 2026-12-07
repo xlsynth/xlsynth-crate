@@ -13,9 +13,8 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_random::{
     ArrayAssumptionMode, BlockPackageOptions, BlockTopology, DepletableBytes, FunctionSignature,
     GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions,
-    RandomOperation, RegisteredInvokeOutput, RngEntropy, StopPolicy, generate_block,
-    generate_block_package, generate_fn, generate_fn_with_signature, generate_package,
-    generate_same_signature_pair,
+    RandomOperation, RngEntropy, StopPolicy, generate_block, generate_block_package, generate_fn,
+    generate_fn_with_signature, generate_package, generate_same_signature_pair,
 };
 use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::ir_verify::verify_package;
@@ -333,54 +332,89 @@ fn depleted_entropy_constructs_a_minimal_deterministic_package() {
 }
 
 #[test]
-fn block_calls_require_opt_in_and_feed_a_register_write() {
-    let options = RandomBlockOptions::default();
+fn block_invokes_require_both_opt_in_and_an_enabled_operation() {
+    let mut options = RandomBlockOptions {
+        function_options: RandomFnOptions {
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let generate = |choice: BlockPackageOptions<'_>| {
         generate_block_package(
             &mut RngEntropy::new(Pcg64Mcg::new(42)),
             choice,
-            StopPolicy::ExactBodyNodes(8),
+            StopPolicy::ExactBodyNodes(12),
         )
         .unwrap()
+        .package
     };
     let plain = generate((&options).into());
-    assert_eq!(plain.package.members.len(), 1);
+    assert_eq!(plain.members.len(), 1);
     assert!(
-        !plain.block_stats[0]
-            .emitted_operations
-            .contains_key("invoke")
+        generate(BlockPackageOptions::AllowInvokes(&options))
+            .members
+            .len()
+            > 1
     );
+    options.function_options.max_invokes_per_function = 0;
+    assert_eq!(
+        generate(BlockPackageOptions::AllowInvokes(&options)).to_string(),
+        plain.to_string()
+    );
+    options.function_options.max_invokes_per_function = 3;
+    options.function_options.enabled_operations = OperationSet::new([RandomOperation::Literal]);
+    assert_eq!(
+        generate(BlockPackageOptions::AllowInvokes(&options)).to_string(),
+        plain.to_string()
+    );
+}
 
-    for output in [
-        RegisteredInvokeOutput::Register,
-        RegisteredInvokeOutput::AddInputSquare,
-        RegisteredInvokeOutput::SubtractInputSquare,
+#[test]
+fn calls_share_a_budget_across_the_block_and_can_reuse_helpers() {
+    for topology in [
+        BlockTopology::Combinational,
+        BlockTopology::GeneralSequential,
+        BlockTopology::FeedForwardPipeline,
     ] {
-        let choice = BlockPackageOptions::RegisteredInvoke {
-            callee: &options.function_options,
-            output,
+        let options = RandomBlockOptions {
+            topology,
+            min_input_ports: 1,
+            min_output_ports: 1,
+            function_options: RandomFnOptions {
+                max_functions: 1,
+                max_invokes_per_function: 2,
+                enabled_operations: OperationSet::new([
+                    RandomOperation::Literal,
+                    RandomOperation::Invoke,
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
         };
-        let generated = generate(choice);
-        validate_generated_block_package(&generated.package);
-        assert_eq!(
-            generated.package.to_string(),
-            generate(choice).package.to_string()
-        );
-        let block = generated.package.get_top_block().unwrap();
-        let call = block
-            .node_refs()
-            .into_iter()
-            .find(|&r| matches!(block.get_node(r).payload, NodePayload::Invoke { .. }))
+        let mut reused = false;
+        for seed in 0..32 {
+            let generated = generate_block_package(
+                &mut RngEntropy::new(Pcg64Mcg::new(seed)),
+                BlockPackageOptions::AllowInvokes(&options),
+                StopPolicy::ExactBodyNodes(16),
+            )
             .unwrap();
-        let write = block
-            .register_accesses()
-            .unique_write(&block.registers[0].name)
-            .unwrap();
-        let NodePayload::RegisterWrite { arg, .. } = block.get_node(write).payload else {
-            panic!("expected a register write");
-        };
-        assert!(node_depends_on(block, arg, call));
-        assert_eq!(generated.block_stats[0].live_operations["invoke"], 1);
+            validate_generated_block_package(&generated.package);
+            let block = generated.package.get_top_block().unwrap();
+            let count = block
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+                .count();
+            assert!(count <= 2);
+            assert_eq!(generated.package.members.len(), 1 + usize::from(count > 0));
+            reused |= count == 2;
+        }
+        assert!(reused, "{topology:?} never reused its helper");
     }
 }
 

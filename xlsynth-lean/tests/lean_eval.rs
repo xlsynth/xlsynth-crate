@@ -61,6 +61,66 @@ fn block_trace_observes_old_state_and_carries_simultaneous_writes() {
     }
 }
 
+// Verifies: Combinational outputs and a direct read all observe pre-clock
+// state. Catches: Using the helper's new value too early or ignoring enable or
+// reset.
+#[test]
+fn block_trace_distinguishes_helper_writes_from_current_outputs() {
+    let package = Parser::new(
+        r#"package transitions
+fn bump(x: bits[8] id=1) -> bits[8] {
+  one: bits[8] = literal(value=1, id=2)
+  ret next: bits[8] = add(x, one, id=3)
+}
+
+fn helper(x: bits[8] id=4) -> bits[8] {
+  ret result: bits[8] = invoke(x, to_apply=bump, id=5)
+}
+
+top block sample(clk: clock, rst: bits[1], x: bits[8], plus: bits[8], minus: bits[8], direct: bits[8]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg gated(bits[8], reset_value=0)
+  reg always_load(bits[8], reset_value=0)
+  rst: bits[1] = input_port(name=rst, id=6)
+  x: bits[8] = input_port(name=x, id=7)
+  q: bits[8] = register_read(register=gated, id=8)
+  previous: bits[8] = register_read(register=always_load, id=9)
+  value: bits[8] = invoke(x, to_apply=helper, id=10)
+  odd: bits[1] = bit_slice(x, start=0, width=1, id=11)
+  square: bits[8] = umul(x, x, id=12)
+  sum: bits[8] = add(q, square, id=13)
+  difference: bits[8] = sub(q, square, id=14)
+  write_gated: () = register_write(value, register=gated, load_enable=odd, reset=rst, id=15)
+  write_always: () = register_write(value, register=always_load, reset=rst, id=16)
+  plus: () = output_port(sum, name=plus, id=17)
+  minus: () = output_port(difference, name=minus, id=18)
+  direct: () = output_port(previous, name=direct, id=19)
+}"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let block = package.get_top_block().unwrap();
+    let byte = |n| IrValue::make_ubits(8, n).unwrap();
+    // Even inputs hold q while both arithmetic outputs change. The last
+    // odd input would enable both writes, but synchronous reset wins.
+    let cases = [
+        (false, 2, [46, 38, 17], [42, 3]),
+        (false, 4, [58, 26, 3], [42, 5]),
+        (false, 3, [51, 33, 5], [4, 4]),
+        (true, 5, [29, 235, 4], [0, 0]),
+        (false, 2, [4, 252, 0], [0, 3]),
+    ];
+    let inputs = cases.map(|(reset, x, _, _)| vec![IrValue::bool(reset), byte(x)]);
+    let trace = evaluator()
+        .eval_block_trace(&package, block, &[byte(42), byte(17)], &inputs)
+        .unwrap();
+    assert_eq!(trace.len(), cases.len());
+    for (cycle, (_, _, outputs, next)) in trace.iter().zip(cases) {
+        assert_eq!(cycle.outputs, outputs.map(byte));
+        assert_eq!(cycle.next_state, next.map(byte));
+    }
+}
+
 // Verifies: Array registers carry wide and zero-width tuple fields over clocks.
 // Catches: Reordered elements, lost high bits, or reads of a same-clock write.
 #[test]

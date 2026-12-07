@@ -937,22 +937,28 @@ cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_ca
 
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
-Uses PIR's shared block generator with synchronous reset and optional load
-enables. Ordinary block options keep calls disabled. The target shares the
-function fuzzer's pure operations and value types, including extensions,
+PIR generates sequential blocks with synchronous reset, optional load enables,
+and independently selected outputs and register writes. Values can include
 arrays, tuples, and bit vectors from 0 to 129 bits wide.
 
-When the first byte is odd, the target requests a block that calls a random
-function on its inputs and registers the result. That function can call other
-generated helpers. In 90% of these blocks, an odd data input `x` enables the
-write. An even `x` holds the register. Synchronous reset takes priority over
-both. The output independently computes `s + x*x` or `s - x*x` using the
-current register value `s`. For aggregate registers, `s` is one when the
-aggregate is nonzero and zero otherwise. When the helper result contains no
-bits, the register stores `(result, x)` and `s` is the previously stored `x`.
-The generator takes `x` from a scalar helper input at least two bits wide or
-adds an eight-bit input if none qualifies. The other 10% output the previous
-register value and write the helper result whenever reset is inactive.
+- An **even** first byte keeps the block call-free and permits PIR extensions.
+- An **odd** first byte allows function calls (`invoke`) at arbitrary positions
+  in the block body. The Lean block emitter lowers extensions only in the
+  block itself, so both profiles that allow calls disable extensions.
+
+Odd inputs alternate between the full operation set and a compact profile.
+The compact profile caps blocks and helpers at 16 nodes each and bit vectors
+at 8 bits. It samples six other operations alongside literals and calls.
+This leaves more room for caller logic after a call and makes matching types
+more common. Neither profile prescribes the output or the next state.
+
+When calls are enabled, PIR uses the same generator as random functions to
+create a helper or reuse a function with type-compatible arguments in scope.
+Call results enter the pool of available values, so later operations, outputs,
+and register writes can use them. Helpers may invoke other helpers. A block
+may contain zero, one, or several calls. A call need not affect the observed
+trace.
+
 The fuzz bytes determine the block, initial registers, and eight clocks of
 inputs. The first and fifth clocks assert reset using the generated polarity.
 On every clock the target compares every Lean output and next register against
