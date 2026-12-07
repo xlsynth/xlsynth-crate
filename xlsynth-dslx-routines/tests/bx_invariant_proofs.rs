@@ -122,6 +122,15 @@ fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_reg_none_invariant",
+        &["one_bit_queue", "byte_queue", "public_handshake"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn forward_flow_register_satisfies_handshake() -> Result<(), Box<dyn Error>> {
     prove_invariants("flow_reg_fwd_invariant", &["handshake"], NonZeroUsize::MIN)
 }
