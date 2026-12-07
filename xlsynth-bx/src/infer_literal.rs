@@ -1558,19 +1558,11 @@ pub(crate) fn has_concrete_leaf_type(
 /// Whether a callback's accumulator can determine the result of this scalar
 /// expression, including operands that share its type.
 pub(crate) fn has_callback_fold_result(expr: &Expr) -> bool {
-    match expr {
-        Expr::For(fold) => fold.callback().is_some(),
-        Expr::Unary { value, .. }
-        | Expr::Binary {
-            op: BinaryOp::Shr | BinaryOp::Shl,
-            left: value,
-            ..
-        } => has_callback_fold_result(value),
-        Expr::Binary { op, left, right } if has_common_bit_type(*op) => {
-            has_callback_fold_result(left) || has_callback_fold_result(right)
-        }
-        _ => false,
-    }
+    has_contextual_result(expr, &|value| match value {
+        Expr::For(fold) => Some(fold.callback().is_some()),
+        Expr::Unary { .. } | Expr::Binary { .. } => None,
+        _ => Some(false),
+    })
 }
 
 /// A result-inferred expression with no literal width must wait for a typed

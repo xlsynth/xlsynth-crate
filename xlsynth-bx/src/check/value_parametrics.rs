@@ -20,10 +20,10 @@ use super::struct_parametrics::{
     BoundStructArgument, StructApplication, StructLiteralError, struct_field_map,
 };
 use super::{
-    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface, K,
-    MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape, WitnessWidths, bits,
-    child_type_budget, compatible, declare, literal_copy_work, minimum_type, resolve_type,
-    source_type_nodes,
+    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface,
+    IterationWitnessContext, K, MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape,
+    WitnessWidths, bits, child_type_budget, compatible, declare, literal_copy_work, minimum_type,
+    resolve_type, source_type_nodes,
 };
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
@@ -1537,8 +1537,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         tuple_member: bool,
     ) -> Result<Option<TypedExpr>, String> {
         if !inferred.needs_witness(formal)
-            || (self.prepared_map_count(expr).is_some() || super::has_callback_fold_result(expr))
-                && !self.has_concrete_element_type(expr)?
+            || self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
+                == Some(false)
         {
             return Ok(None);
         }
@@ -1714,10 +1714,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut needs_sibling = true;
         for expr in exprs {
-            let contextual = if self.prepared_map_count(expr).is_some()
-                || super::has_callback_fold_result(expr)
+            let contextual = if let Some(witness) =
+                self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
             {
-                !self.has_concrete_element_type(expr)?
+                !witness
             } else {
                 crate::infer_literal::requires_sibling_type(
                     expr,
