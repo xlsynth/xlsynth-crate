@@ -185,43 +185,6 @@ fn top(
     )
 }
 
-/// Computes QoR rows for the selected CLZ routines and tunings.
-fn gather_clz_qor_rows() -> Vec<QorRow> {
-    let mut rows = Vec::new();
-    for width in [8u32, 16, 32] {
-        let cases = [
-            ("linear", clz_wrapper_source(width, "clz_linear", None)),
-            (
-                "prefix_mask",
-                clz_wrapper_source(width, "clz_prefix_mask", None),
-            ),
-            (
-                "grouped_default",
-                clz_wrapper_source(width, "clz_grouped", None),
-            ),
-            (
-                "grouped_tuned",
-                match width {
-                    8 => clz_wrapper_source(width, "clz_grouped", Some(2)),
-                    16 => clz_wrapper_source(width, "clz_grouped", Some(4)),
-                    32 => clz_wrapper_source(width, "clz_grouped", Some(8)),
-                    _ => unreachable!(),
-                },
-            ),
-        ];
-        for (variant, source) in cases {
-            let stats = gate_stats_for_wrapper("clz_qor.x", &source, "top");
-            rows.push(QorRow {
-                width,
-                variant,
-                live_nodes: stats.live_nodes,
-                deepest_path: stats.deepest_path,
-            });
-        }
-    }
-    rows
-}
-
 /// Computes QoR rows for the selected add routines and tunings.
 fn gather_add_qor_rows() -> Vec<QorRow> {
     let mut rows = Vec::new();
@@ -393,26 +356,53 @@ fn gather_seq_step_qor_rows() -> Vec<QorRow> {
     rows
 }
 
-#[test]
-fn clz_variants_g8r_qor_snapshot() {
+fn check_clz_qor(routine: &str, cases: [(u32, Option<u32>, usize, usize); 3]) {
     let _ = env_logger::builder().is_test(true).try_init();
-    let got = gather_clz_qor_rows();
-    #[rustfmt::skip]
-    let want: &[QorRow] = &[
-        QorRow { width: 8, variant: "linear", live_nodes: 43, deepest_path: 12 },
-        QorRow { width: 8, variant: "prefix_mask", live_nodes: 82, deepest_path: 18 },
-        QorRow { width: 8, variant: "grouped_default", live_nodes: 40, deepest_path: 8 },
-        QorRow { width: 8, variant: "grouped_tuned", live_nodes: 36, deepest_path: 9 },
-        QorRow { width: 16, variant: "linear", live_nodes: 110, deepest_path: 24 },
-        QorRow { width: 16, variant: "prefix_mask", live_nodes: 196, deepest_path: 32 },
-        QorRow { width: 16, variant: "grouped_default", live_nodes: 90, deepest_path: 12 },
-        QorRow { width: 16, variant: "grouped_tuned", live_nodes: 90, deepest_path: 12 },
-        QorRow { width: 32, variant: "linear", live_nodes: 269, deepest_path: 48 },
-        QorRow { width: 32, variant: "prefix_mask", live_nodes: 433, deepest_path: 55 },
-        QorRow { width: 32, variant: "grouped_default", live_nodes: 197, deepest_path: 20 },
-        QorRow { width: 32, variant: "grouped_tuned", live_nodes: 220, deepest_path: 18 },
-    ];
-    assert_eq!(got.as_slice(), want);
+    for (width, group, nodes, depth) in cases {
+        let source = clz_wrapper_source(width, routine, group);
+        let stats = gate_stats_for_wrapper("clz_qor.x", &source, "top");
+        assert_eq!(
+            (stats.live_nodes, stats.deepest_path),
+            (nodes, depth),
+            "{routine} width {width} group {group:?}"
+        );
+    }
+}
+
+#[test]
+fn clz_linear_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_linear",
+        [(8, None, 43, 12), (16, None, 110, 24), (32, None, 269, 48)],
+    );
+}
+
+#[test]
+fn clz_prefix_mask_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_prefix_mask",
+        [(8, None, 82, 18), (16, None, 196, 32), (32, None, 433, 55)],
+    );
+}
+
+#[test]
+fn clz_grouped_default_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_grouped",
+        [(8, None, 40, 8), (16, None, 90, 12), (32, None, 197, 20)],
+    );
+}
+
+#[test]
+fn clz_grouped_tuned_g8r_qor_snapshot() {
+    check_clz_qor(
+        "clz_grouped",
+        [
+            (8, Some(2), 36, 9),
+            (16, Some(4), 90, 12),
+            (32, Some(8), 220, 18),
+        ],
+    );
 }
 
 #[test]

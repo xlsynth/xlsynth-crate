@@ -4,7 +4,7 @@ use rand::{SeedableRng, rngs::StdRng};
 use xlsynth_g8r::aig::dce::dce;
 use xlsynth_g8r::aig::gate::AigNode;
 use xlsynth_g8r::aig::get_summary_stats::get_aig_stats;
-use xlsynth_g8r::aig_sim::gate_sim::{self, Collect};
+use xlsynth_g8r::aig_sim::gate_sim::PreparedGateSim;
 use xlsynth_g8r::gate_builder::GateBuilderOptions;
 use xlsynth_g8r::gatify::ir2gate::{GatifyOptions, IrRegion, gatify_prepared_fn, gatify_region};
 use xlsynth_g8r::ir2gate_utils::AdderMapping;
@@ -60,6 +60,7 @@ fn check_samples(f: &ir::Fn, count: usize, rng: &mut StdRng, hash: bool) {
         },
     )
     .unwrap();
+    let mut sim = PreparedGateSim::new(&mapped.gate_fn);
     for args in generate_mixed_argument_sets_with_rng(f, rng, count) {
         let expected = match eval_fn(f, &args) {
             FnEvalResult::Success(r) => r.value.to_bits().unwrap(),
@@ -70,7 +71,7 @@ fn check_samples(f: &ir::Fn, count: usize, rng: &mut StdRng, hash: bool) {
             .map(|a| a.to_bits().unwrap())
             .collect::<Vec<_>>();
         assert_eq!(
-            gate_sim::eval(&mapped.gate_fn, &inputs, Collect::None).outputs,
+            sim.eval_outputs(&inputs),
             vec![expected],
             "{f}\nargs={args:?}"
         );
@@ -303,6 +304,7 @@ fn arithmetic_cluster_published_dot_product() {
             < get_aig_stats(&dce(&resolved.gate_fn)).and_nodes
     );
     let mut rng = StdRng::seed_from_u64(0x2026_10_12);
+    let mut sim = PreparedGateSim::new(&fused.gate_fn);
     for args in generate_mixed_argument_sets_with_rng(&f, &mut rng, 256) {
         let expected = match eval_fn(&f, &args) {
             FnEvalResult::Success(r) => r.value.to_bits().unwrap(),
@@ -317,10 +319,7 @@ fn arithmetic_cluster_published_dot_product() {
                 IrBits::from_lsb_is_0(&bits)
             })
             .collect::<Vec<_>>();
-        assert_eq!(
-            gate_sim::eval(&fused.gate_fn, &inputs, Collect::None).outputs,
-            vec![expected]
-        );
+        assert_eq!(sim.eval_outputs(&inputs), vec![expected]);
     }
 }
 
@@ -467,6 +466,7 @@ fn arithmetic_rows_add_only_and_shared_boundaries() {
                         },
                     )
                     .unwrap();
+                    let mut sim = PreparedGateSim::new(&mapped.gate_fn);
                     for args in generate_mixed_argument_sets_with_rng(&f, &mut rng, 64) {
                         let expected = match eval_fn(&f, &args) {
                             FnEvalResult::Success(r) => r.value,
@@ -477,7 +477,7 @@ fn arithmetic_rows_add_only_and_shared_boundaries() {
                             .unwrap();
                         let inputs: Vec<_> = args.iter().map(|a| a.to_bits().unwrap()).collect();
                         assert_eq!(
-                            gate_sim::eval(&mapped.gate_fn, &inputs, Collect::None).outputs,
+                            sim.eval_outputs(&inputs),
                             vec![IrBits::from_lsb_is_0(&bits)],
                             "{f}\n{args:?}"
                         );
