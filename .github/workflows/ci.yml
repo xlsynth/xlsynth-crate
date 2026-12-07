@@ -1070,8 +1070,12 @@ jobs:
             -p sample-usage \
             --verbose
 
-  fuzz-smoke:
-    name: Fuzz Smoke Test
+  fuzz-group:
+    name: Fuzz smoke (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [codegen, remaining]
     runs-on: ubuntu-latest
     env:
       # Reuse compiler outputs across days. Bump this date to test a new nightly.
@@ -1119,8 +1123,10 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/sccache
-          key: fuzz-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-${{ github.sha }}
-          restore-keys: fuzz-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-
+          key: fuzz-sccache-v2-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-${{ github.sha }}
+          restore-keys: |
+            fuzz-sccache-v2-${{ matrix.group }}-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-
+            fuzz-sccache-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_TOOLCHAIN }}-
 
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
@@ -1171,6 +1177,7 @@ jobs:
           cargo install --locked --version 0.13.2 cargo-fuzz
 
       - name: Audit priority-result fusion coverage
+        if: matrix.group == 'remaining'
         env:
           XLSYNTH_TOOLS: /tmp/xlsynth_tools_smoke
           XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
@@ -1188,7 +1195,7 @@ jobs:
           XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
           DSLX_STDLIB_PATH: /tmp/xlsynth_tools_smoke/xls/dslx/stdlib
         run: |
-          python3 scripts/run_all_fuzz_tests.py \
+          python3 scripts/run_all_fuzz_tests.py --group "${{ matrix.group }}" \
             --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci" \
             --fuzz-bin-args=-max_total_time=5
 
@@ -1199,6 +1206,15 @@ jobs:
         with:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.fuzz-cache.outputs.cache-primary-key }}
+
+  # Keep the existing required check and propagate failures from either group.
+  fuzz-smoke:
+    name: Fuzz Smoke Test
+    needs: fuzz-group
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.fuzz-group.result }}" = success
 
   # -----------------------------------------------------------
   # X) Benches compile-only job
