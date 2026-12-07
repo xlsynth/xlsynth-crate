@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
@@ -1905,6 +1905,23 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             if !folds.is_empty() {
                 fold_groups.push(folds);
             }
+        }
+        // Folds with the same formal type can supply complementary evidence.
+        // Visit formal groups in argument order, using the map only for lookup.
+        let mut peers = HashMap::<&Type, Vec<&Expr>>::new();
+        for &(pattern, expr, _) in fold_groups.iter().flatten() {
+            peers.entry(pattern).or_default().push(expr);
+        }
+        for folds in &fold_groups {
+            for &(pattern, _, _) in folds {
+                if inferred.needs_witness(pattern)
+                    && let Some(exprs) = peers.remove(pattern)
+                    && let Some(ty) = self.default_fold_result_type(&exprs)?
+                {
+                    inferred.infer(pattern, &ty, self.structs, self.resolver)?;
+                }
+            }
+            inferred.finish_argument();
         }
         for folds in fold_groups {
             for (pattern, expr, prepared) in folds {

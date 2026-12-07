@@ -6104,12 +6104,12 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             Expr::For(fold) if let Some(callback) = fold.callback() => {
                 Ok(callback.accumulator_type.is_some()
                     || callback.result_type.is_some()
-                    || self.fold_result_type(&[expr])?.is_some())
+                    || self.fold_result_has_type(expr)?)
             }
             value @ (Expr::Unary { .. } | Expr::Binary { .. })
                 if has_callback_fold_result(value) =>
             {
-                Ok(self.fold_result_type(&[value])?.is_some())
+                self.fold_result_has_type(value)
             }
             Expr::Range { start, limit, .. } => Ok(self.concrete_element_type(start, widths)?
                 || self.concrete_element_type(limit, widths)?),

@@ -8,7 +8,7 @@ use super::super::{
 };
 use super::{
     BindingInference, Declarations, Refinements, Term,
-    calls::{ImportedTypeLookup, RecordApplication},
+    calls::{DeferredApplications, ImportedTypeLookup, RecordApplication, resolve_nominal_leaves},
     rewrite,
 };
 use crate::ast::{Expr, MatchArm, MatchPattern, ScopedSourceNodes, SourceNode, Type};
@@ -216,6 +216,41 @@ impl<'m> BindingInference<'_, 'm> {
             self.type_probe = None;
         }
         result.ok()
+    }
+
+    /// Verify the entire candidate in the private registry before committing
+    /// the selected carry, including records containing imported fields.
+    pub(super) fn probe_fold_nominals(
+        &mut self,
+        ty: &Type,
+        dependencies: &DeferredApplications,
+    ) -> bool {
+        let Some(probe) = TypeProbe::get_or_insert(
+            &mut self.type_probe,
+            self.functions.as_deref(),
+            self.resolver,
+            self.structs,
+        ) else {
+            return false;
+        };
+        let mut checker = BodyChecker::new(
+            self.decls,
+            &mut probe.resolver,
+            &mut probe.structs,
+            BodyKind::Function,
+        );
+        checker.function_registry = Some(&mut probe.functions);
+        self.decls
+            .with_private_inference(|| {
+                resolve_nominal_leaves(
+                    &mut ty.clone(),
+                    dependencies,
+                    &mut checker,
+                    &mut probe.nominals,
+                    crate::check::MAX_ELABORATION_DEPTH,
+                )
+            })
+            .is_ok()
     }
 
     /// Whether a scalar source node can be checked without reflecting a new

@@ -168,6 +168,42 @@ const_assert!(WIDER == (u16:1, u8:3) && EXPLICIT == u16:0 && DEFAULT == u16:0);
 }
 
 #[test]
+fn literal_fold_iterables_supply_accumulator_types_in_either_sibling_order()
+-> Result<(), Box<dyn Error>> {
+    let open = "fold([u8:1], zero!(), |a, x| a)";
+    let sum = "rfold([1, 2], zero!(), |a, x| a + x)";
+    for (left, right, result) in [(open, sum, 0), (sum, open, 3)] {
+        let source = format!(
+            r#"
+fn first<T: type>(a: T, b: T) -> T {{ a }}
+fn first_bits<N: u32>(a: uN[N], b: uN[N]) -> uN[N] {{ a }}
+const ARRAY = [{left}, {right}];
+const BRANCH = if true {{ {left} }} else {{ {right} }};
+const TYPE = first({left}, {right});
+const WIDTH = first_bits({left}, {right});
+const_assert!(ARRAY[0] == u2:{result} && BRANCH == u2:{result});
+const_assert!(TYPE == u2:{result} && WIDTH == u2:{result});
+const WIDER = first({sum}, u16:0);
+const WIDER_WIDTH = first_bits({sum}, u16:0);
+const_assert!(WIDER == u16:3 && WIDER_WIDTH == u16:3);
+const SHARED = first_bits({sum}, fold([3, 4], zero!(), |a, x| a + x));
+const ENCODED = first_bits({open}, fold([1, 2], zero!(), |a, x| encode(x)));
+const_assert!(SHARED == u3:3 && ENCODED == u1:0);
+"#
+        );
+        check_module(&parse_module(&source)?)?;
+    }
+    for step in ["a", "1", "a + 1"] {
+        let source = format!("const OPEN = [{open}, rfold([1, 2], zero!(), |a, x| {step})];");
+        assert!(
+            check_module(&parse_module(&source)?).is_err(),
+            "accepted {step}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn runtime_folds_emit_counted_loops_and_capture_block_inputs() -> Result<(), Box<dyn Error>> {
     let source = r#"
 #[allow(combinational_block)]
@@ -447,6 +483,67 @@ const_assert!((OPEN.t, OPEN.u) == {expected} && OPEN.n == u4:3);
         assert!(
             check_module(&parse_module(&conflict)?).is_err(),
             "accepted {conflict}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn imported_record_callbacks_infer_the_nominal_carry() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let library = r#"
+pub struct R<N: u32> { word: uN[N] }
+pub fn make<N: u32>(x: uN[N]) -> R<N> { R { word: x } }
+pub fn step<N: u32>(a: R<N>, x: uN[N]) -> R<N> { make(a.word + x) }
+"#;
+    fs::write(dir.path().join("carry.x"), library)?;
+    fs::write(dir.path().join("other.x"), library)?;
+    let options = search_paths(&[dir.path()]);
+    for (step, expected) in [
+        ("|a, x| -> carry::R<8> { carry::make(x) }", 2),
+        ("carry::step<8>", 5),
+        ("|a, x| carry::make(x)", 2),
+    ] {
+        let source = format!(
+            r#"
+use carry;
+const XS = [u8:3, u8:2];
+const INFERRED = fold(XS, zero!(), {step});
+const TYPED = fold(XS, zero!<carry::R<8>>(), {step});
+const_assert!(INFERRED == TYPED && INFERRED.word == u8:{expected});
+"#
+        );
+        check_source_with_options(&source, &options).map_err(|e| format!("{step}: {e}"))?;
+    }
+    let nested = r#"
+use carry;
+struct Box<T: type> { value: T }
+struct Pair<T: type, U: type> { left: T, right: U }
+const MIXED = fold([u8:3], zero!(), |a, x| Pair { left: Box { value: x }, right: carry::make(x) });
+const SIBLINGS = [fold([u8:1], zero!(), |a, x| a), rfold([u8:3], zero!(), |a, x| carry::make(x))];
+const_assert!(MIXED.left.value == u8:3 && MIXED.right.word == u8:3);
+const_assert!(SIBLINGS[u32:0].word == u8:0 && SIBLINGS[u32:1].word == u8:3);
+"#;
+    check_source_with_options(nested, &options)?;
+    let prefix = r#"
+use carry;
+struct Pair<T: type, N: u32> { left: T, right: uN[N] }
+const PREFIX = fold([u8:3], zero!(), |a, x| Pair<carry::R<8>> { left: carry::make(x), right: x });
+const_assert!(PREFIX.left.word == u8:3 && PREFIX.right == u8:3);
+"#;
+    check_source_with_options(prefix, &options)?;
+    for step in [
+        "|a, x| -> carry::R<16> { carry::make(x) }",
+        "|a, x| -> carry::R<8> { other::make(x) }",
+        "|a, x| Pair<carry::R<8>> { left: other::make(x), right: x }",
+        "|a, x| Pair<carry::R<16>> { left: carry::make(x), right: x }",
+    ] {
+        let source = format!(
+            "use carry; use other; struct Pair<T: type, N: u32> {{ left: T, right: uN[N] }} const R = fold([u8:3], zero!(), {step});"
+        );
+        assert!(
+            check_source_with_options(&source, &options).is_err(),
+            "accepted {step}"
         );
     }
     Ok(())

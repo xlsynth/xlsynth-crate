@@ -243,9 +243,15 @@ struct BindingInference<'a, 'm> {
     initial_classes: BTreeMap<usize, Term>,
     contextual_calls: Vec<(*const Expr, Term)>,
     bounds: Vec<(Term, String, Option<*const Expr>)>,
-    /// Sibling fold probes can default aggregate leaves from seed and sibling
-    /// literals. The step and iterable contribute their exact types.
-    fold_sibling_minima: bool,
+    /// Joint and late probes can use iterable literals and aggregate seed
+    /// leaves after exact constraints have been collected.
+    fold_literal_defaults: bool,
+    /// A witness test checks native identities in the private resolver. Only a
+    /// complete carry handed to elaboration needs identities in the live one.
+    fold_import_probe_only: bool,
+    /// Literals that determine a fold's iterable when no exact width is
+    /// available. They can constrain even a scalar carry through the step.
+    fold_iterable_literals: Vec<(Term, String)>,
     origin: Option<*const Expr>,
     partial_bits: Vec<(Term, Option<bool>, Option<usize>)>,
     same_width: Vec<(Term, Term)>,
@@ -586,7 +592,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             initial_classes: BTreeMap::new(),
             contextual_calls: Vec::new(),
             bounds: Vec::new(),
-            fold_sibling_minima: false,
+            fold_literal_defaults: false,
+            fold_import_probe_only: false,
+            fold_iterable_literals: Vec::new(),
             origin: None,
             partial_bits: Vec::new(),
             same_width: Vec::new(),
@@ -706,6 +714,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.fold_result_type_with_prefix(items, None)
     }
 
+    pub(super) fn fold_result_has_type(&mut self, expr: &Expr) -> Result<bool, String> {
+        Ok(self
+            .probe_fold_result_type(
+                &[expr],
+                None,
+                /* include_defaults= */ false,
+                /* probe_only= */ true,
+            )?
+            .is_some())
+    }
+
     /// Share an enclosing struct update's arguments with every sibling whose
     /// result contributes fields to the carry.
     pub(super) fn fold_result_type_with_prefix(
@@ -713,14 +732,36 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         items: &[&Expr],
         prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
     ) -> Result<Option<Type>, String> {
+        self.probe_fold_result_type(items, prefix, items.len() > 1, /* probe_only= */ false)
+    }
+
+    /// Probe after exact sibling evidence is exhausted. Literal iterable
+    /// elements and aggregate seed leaves can then provide their own widths.
+    pub(super) fn default_fold_result_type(
+        &mut self,
+        items: &[&Expr],
+    ) -> Result<Option<Type>, String> {
+        self.probe_fold_result_type(
+            items, None, /* include_defaults= */ true, /* probe_only= */ false,
+        )
+    }
+
+    fn probe_fold_result_type(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
+        include_defaults: bool,
+        probe_only: bool,
+    ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
         let names = items
             .iter()
             .flat_map(|expr| SourceNode::Expression(expr).free_lookup_names())
             .collect();
         let mut infer = self.binding_inference(true, &prior, Some(names));
+        infer.fold_import_probe_only = probe_only;
         let result = infer.fresh();
-        infer.fold_sibling_minima = items.len() > 1;
+        infer.fold_literal_defaults = include_defaults;
         for expr in items {
             let operand = infer.expr(expr, None);
             infer.same(result, operand);
@@ -728,7 +769,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         if let Some((name, arguments)) = prefix {
             infer.constrain_record_prefix(result, name, arguments);
         }
-        if infer.fold_sibling_minima {
+        if include_defaults {
             let minima = 0..infer.bounds.len();
             infer.fold_type(result, minima)
         } else {

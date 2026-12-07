@@ -295,8 +295,16 @@ impl BindingInference<'_, '_> {
             let (array, _) = self.iterable(&fold.iterable);
             self.member(array, Member::Element)
         });
-        if self.fold_sibling_minima {
-            self.bounds.truncate(enclosing_bounds);
+        if self.fold_literal_defaults {
+            if fold.callback().is_some() {
+                self.fold_iterable_literals.extend(
+                    self.bounds
+                        .drain(enclosing_bounds..)
+                        .map(|(term, text, _)| (term, text)),
+                );
+            } else {
+                self.bounds.truncate(enclosing_bounds);
+            }
         }
         let start = self.bounds.len();
         let carry = self.expr(seed, binding);
@@ -321,7 +329,7 @@ impl BindingInference<'_, '_> {
             let body = this.expr(&fold.body, binding);
             this.same(carry, body);
         });
-        if self.fold_sibling_minima {
+        if self.fold_literal_defaults {
             self.bounds.truncate(seed_literals.end);
         }
         CountedResult {

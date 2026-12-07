@@ -3,6 +3,7 @@
 //! Connect a call's argument and result variables through its declared
 //! signature.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -101,6 +102,7 @@ pub(super) struct RecordField<'m> {
 pub(super) struct RecordApplication<'m> {
     pub(super) declaration: &'m StructDef,
     pub(super) arguments: Vec<BoundStructArgument>,
+    pub(super) argument_dependencies: DeferredApplications,
 }
 
 impl<'m> RecordApplication<'m> {
@@ -148,9 +150,127 @@ enum NominalSource {
         arguments: Vec<BoundStructArgument>,
         dependencies: DeferredApplications,
     },
+    FoldRecord {
+        fields: FoldRecordFields,
+        dependencies: DeferredApplications,
+    },
+}
+
+/// Solved field types that specialize a BX constructor in the fold's checker.
+pub(super) struct FoldRecordFields {
+    pub(super) name: String,
+    pub(super) arguments: Vec<BoundStructArgument>,
+    pub(super) fields: Vec<(usize, Type)>,
+}
+
+impl FoldRecordFields {
+    pub(super) fn resolve_in(
+        &self,
+        checker: &mut BodyChecker<'_, '_>,
+        dependencies: &DeferredApplications,
+        resolved: &mut BTreeMap<String, Type>,
+        depth: usize,
+    ) -> Result<Type, String> {
+        let template = checker
+            .structs
+            .template(&self.name)
+            .ok_or_else(|| format!("unknown struct template '{}'", self.name))?;
+        let mut types = Bindings::new(&template.type_params);
+        let arguments =
+            resolve_record_arguments(&self.arguments, dependencies, checker, resolved, depth)?;
+        for (formal, actual) in template.parametric_bindings().zip(arguments.iter()) {
+            if let (StructParametricRef::Type(name), BoundStructArgument::Type(ty)) =
+                (formal, actual)
+            {
+                types.match_input(&Type::Named(name.into()), ty, checker.structs)?;
+            }
+        }
+        let mut values =
+            InferredBindings::for_struct(&template.value_parametrics, self.arguments.len());
+        for (i, ty) in &self.fields {
+            let mut ty = ty.clone();
+            resolve_nominal_leaves(&mut ty, dependencies, checker, resolved, depth)?;
+            let formal = &template.fields[*i].ty;
+            types.infer_source_type(
+                formal,
+                &ty,
+                checker.structs,
+                /* contextual_projection= */ false,
+            )?;
+            values.infer(formal, &ty, checker.structs, checker.resolver)?;
+            values.finish_argument();
+        }
+        checker.specialize_struct(
+            template,
+            StructArguments {
+                explicit: &arguments,
+                inferred_types: Some(&types),
+                inferred_values: Some(&values),
+            },
+            depth,
+        )
+    }
+}
+
+/// Interpret the type arguments of a captured prefix in the same registry as
+/// the record's field types.
+fn resolve_record_arguments<'a>(
+    arguments: &'a [BoundStructArgument],
+    dependencies: &DeferredApplications,
+    checker: &mut BodyChecker<'_, '_>,
+    resolved: &mut BTreeMap<String, Type>,
+    depth: usize,
+) -> Result<Cow<'a, [BoundStructArgument]>, String> {
+    if dependencies.is_empty() {
+        return Ok(Cow::Borrowed(arguments));
+    }
+    let mut arguments = arguments.to_vec();
+    for argument in &mut arguments {
+        if let BoundStructArgument::Type(ty) = argument {
+            resolve_nominal_leaves(ty, dependencies, checker, resolved, depth)?;
+        }
+    }
+    Ok(Cow::Owned(arguments))
+}
+
+/// Replace captured nominal leaves with identities from the checker consuming
+/// the complete inferred type.
+pub(super) fn resolve_nominal_leaves(
+    ty: &mut Type,
+    dependencies: &DeferredApplications,
+    checker: &mut BodyChecker<'_, '_>,
+    resolved: &mut BTreeMap<String, Type>,
+    depth: usize,
+) -> Result<(), String> {
+    let mut pending = vec![ty];
+    while let Some(ty) = pending.pop() {
+        match ty {
+            Type::Named(name) if let Some(app) = dependencies.get(name) => {
+                *ty = app.resolve_in(checker, resolved, depth)?;
+            }
+            Type::Array { element, .. } => pending.push(element),
+            Type::Tuple(fields) => pending.extend(fields),
+            _ => { /* Other leaves already have their concrete identity. */ }
+        }
+    }
+    Ok(())
 }
 
 impl DeferredApplication {
+    pub(super) fn fold_record(
+        alias: String,
+        fields: FoldRecordFields,
+        dependencies: DeferredApplications,
+    ) -> Self {
+        Self {
+            alias,
+            source: NominalSource::FoldRecord {
+                fields,
+                dependencies,
+            },
+        }
+    }
+
     /// Resolve dependencies once in the same checker that interns the
     /// containing record.
     pub(super) fn resolve_in(
@@ -172,30 +292,22 @@ impl DeferredApplication {
             NominalSource::Imported(application) => {
                 application.resolve_in(checker.resolver, checker.structs)?
             }
+            NominalSource::FoldRecord {
+                fields,
+                dependencies,
+            } => fields.resolve_in(checker, dependencies, resolved, remaining)?,
             NominalSource::Record {
                 name,
                 arguments,
                 dependencies,
             } => {
-                for dependency in dependencies.values() {
-                    dependency.resolve_in(checker, resolved, remaining)?;
-                }
-                let mut arguments = arguments.clone();
-                for argument in &mut arguments {
-                    if let BoundStructArgument::Type(ty) = argument {
-                        let mut pending = vec![ty];
-                        while let Some(ty) = pending.pop() {
-                            match ty {
-                                Type::Named(name) if dependencies.contains_key(name) => {
-                                    *ty = resolved[name].clone()
-                                }
-                                Type::Array { element, .. } => pending.push(element),
-                                Type::Tuple(fields) => pending.extend(fields),
-                                _ => { /* Other argument types are already concrete. */ }
-                            }
-                        }
-                    }
-                }
+                let arguments = resolve_record_arguments(
+                    arguments,
+                    dependencies,
+                    checker,
+                    resolved,
+                    remaining,
+                )?;
                 let template = checker
                     .structs
                     .template(name)
@@ -1467,10 +1579,11 @@ impl<'m> BindingInference<'_, 'm> {
             let application = RecordApplication {
                 declaration,
                 arguments,
+                argument_dependencies: dependencies,
             };
-            if dependencies.is_empty() {
+            if application.argument_dependencies.is_empty() || !application.is_bound() {
                 self.record_applications.insert(record.0, application);
-            } else if application.is_bound() {
+            } else {
                 self.deferred_applications.insert(
                     record.0,
                     Rc::new(DeferredApplication {
@@ -1478,7 +1591,7 @@ impl<'m> BindingInference<'_, 'm> {
                         source: NominalSource::Record {
                             name: declaration.name.clone(),
                             arguments: application.arguments,
-                            dependencies,
+                            dependencies: application.argument_dependencies,
                         },
                     }),
                 );
@@ -1559,6 +1672,7 @@ impl<'m> BindingInference<'_, 'm> {
             RecordApplication {
                 declaration,
                 arguments: arguments.to_vec(),
+                argument_dependencies: DeferredApplications::new(),
             },
         );
         self.same(carry, record);
