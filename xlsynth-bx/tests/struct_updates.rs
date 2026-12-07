@@ -529,23 +529,30 @@ fn run(t: bool) -> (u8, bool) {
 #[test]
 fn imported_partial_splat_receives_its_siblings_remaining_arguments() -> Result<(), Box<dyn Error>>
 {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let options = search_paths(&[&fixtures]);
     let source = r#"
-use apfloat;
+use sample_float;
 const EXP = u32:7;
 fn from_constructors(q: bool) -> u23 {
     let x = if q {
-        apfloat::APFloat<8> { ..apfloat::APFloat { sign: 0, bexp: 0, fraction: 1 } }
+        sample_float::APFloat<8> { ..sample_float::APFloat { sign: 0, bexp: 0, fraction: 1 } }
     } else {
-        apfloat::APFloat<8, 23> { ..apfloat::APFloat { sign: 0, bexp: 0, fraction: 2 } }
+        sample_float::APFloat<8, 23> { ..sample_float::APFloat { sign: 0, bexp: 0, fraction: 2 } }
     };
     x.fraction
 }
-fn from_argument(b: apfloat::APFloat<8, 23>) -> u23 {
-    let xs = [apfloat::APFloat<{EXP + u32:1}> { ..apfloat::APFloat { sign: 0, bexp: 0, fraction: 3 } }, b];
+fn from_argument(b: sample_float::APFloat<8, 23>) -> u23 {
+    let xs = [sample_float::APFloat<{EXP + u32:1}> { ..sample_float::APFloat { sign: 0, bexp: 0, fraction: 3 } }, b];
     xs[u32:0].fraction
 }
 "#;
-    let package = compile(source, empty_package("partial"), ResetBehavior::default())?;
+    let package = compile_with_options(
+        source,
+        empty_package("partial"),
+        ResetBehavior::default(),
+        &options,
+    )?;
     let f = package
         .get_fn("from_constructors")
         .ok_or("missing from_constructors")?;
@@ -567,16 +574,17 @@ fn from_argument(b: apfloat::APFloat<8, 23>) -> u23 {
     for prefix in ["7", "{u32:8 - u32:1}"] {
         let source = format!(
             r#"
-use apfloat;
-fn invalid(b: apfloat::APFloat<8, 23>, q: bool) -> u23 {{
+use sample_float;
+fn invalid(b: sample_float::APFloat<8, 23>, q: bool) -> u23 {{
     let x = if q {{
-        apfloat::APFloat<{prefix}> {{ ..apfloat::APFloat {{ sign: 0, bexp: 0, fraction: 1 }} }}
+        sample_float::APFloat<{prefix}> {{ ..sample_float::APFloat {{ sign: 0, bexp: 0, fraction: 1 }} }}
     }} else {{ b }};
     x.fraction
 }}
 "#
         );
-        let error = check_module(&parse_module(&source)?).unwrap_err();
+        let error =
+            xlsynth_bx::check_module_with_options(&parse_module(&source)?, &options).unwrap_err();
         assert!(error.contains("struct splat base type"), "{error}");
     }
     Ok(())
