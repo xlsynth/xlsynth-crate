@@ -17,14 +17,14 @@ use xlsynth_pir::{IrBits, IrValue};
 use crate::BxWarningKind;
 use crate::ast::{
     BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallbackParam, ConstDef,
-    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, ForIterable, ForLoop, Function,
-    InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
-    OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition, SourceSpan,
-    StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef, StructParametricKind,
-    StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap,
-    UsePath, WidthSliceType,
+    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
+    ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
+    MatchPattern, Module, OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition,
+    SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
+    StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
+    UnrollFor, UnrollMap, UsePath, WidthSliceType,
 };
-use crate::ast::{ConstAssert, ScopeStatement};
+use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
 
 /// Bound recursive syntax, including DSLX use trees generated from a BX AST.
 pub(crate) const MAX_SYNTAX_DEPTH: usize = 64;
@@ -962,6 +962,12 @@ struct ParsedExpr {
     spelling: ExprSpelling,
 }
 
+/// A lambda's value binder and optional type written at its declaration.
+struct LambdaParameter {
+    name: String,
+    ty: Option<Type>,
+}
+
 /// Canonical spellings of patterns checked for duplicates in one match.
 #[derive(Default)]
 struct MatchPatternSpellings {
@@ -1309,6 +1315,16 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// Block bodies see forward declarations and imported names. Function
+    /// bodies use the bindings visible at their declaration.
+    fn fold_shadowed(&self, name: &str) -> bool {
+        self.visible_name(name).is_some()
+            || self.has_type_parameter(name)
+            || (self.forward_callables
+                && (self.match_module_names.contains(name)
+                    || self.callable_templates.contains_key(name)))
+    }
+
     /// Restore callable names used to disambiguate syntax when leaving this
     /// scope.
     fn with_name_scope<T>(
@@ -1444,7 +1460,8 @@ impl<'s> Parser<'s> {
         }
     }
 
-    /// Find imports and module names visible to map calls and match patterns.
+    /// Find imports and module names visible to callback builtins and match
+    /// patterns.
     fn scan_module_bindings(
         &mut self,
         mut visit: impl FnMut(UsePath, usize),
@@ -1541,7 +1558,7 @@ impl<'s> Parser<'s> {
         if self
             .tokens
             .iter()
-            .any(|token| matches!(token.text, "<" | "map" | "use" | "match"))
+            .any(|token| matches!(token.text, "<" | "map" | "fold" | "rfold" | "use" | "match"))
         {
             let mut imports = BTreeMap::new();
             self.scan_module_bindings(|mut path, start| {
@@ -2890,6 +2907,7 @@ impl<'s> Parser<'s> {
             || self.has_type_parameter(head)
             || self.is_visible_value(name)
             || crate::check::is_dslx_builtin_value(head)
+            || (matches!(name, "fold" | "rfold") && self.peek(0) == "(")
         {
             return Ok(());
         }
@@ -3899,7 +3917,7 @@ impl<'s> Parser<'s> {
             Expr::For(Box::new(ForLoop {
                 element: head.element,
                 accumulator: head.accumulator,
-                annotation: head.annotation,
+                syntax: ForSyntax::Counted(head.annotation),
                 iterable,
                 body: body.value,
                 seed: seed.value,
@@ -4401,6 +4419,9 @@ impl<'s> Parser<'s> {
             .then(|| self.parsed_angle_arguments())
             .transpose()?;
         if typed_struct_args.is_none() && explicit.is_none() && self.eat("(") {
+            if matches!(name.as_str(), "fold" | "rfold") && !self.fold_shadowed(&name) {
+                return self.fold_call(name == "rfold");
+            }
             if name == "map" && self.peek(0) != ")" {
                 let lambda = self.has_lambda_argument();
                 if lambda || self.dslx_value_grammar() {
@@ -5172,9 +5193,9 @@ impl<'s> Parser<'s> {
         }
         self.expect(",")?;
         let mapped = if let MapCallbackSyntax::ToBits { separator } = callback {
-            self.map_to_bits(target, iterable, separator)?
+            self.grouped_callback(|p| p.map_to_bits(target, iterable, separator))?
         } else if matches!(callback, MapCallbackSyntax::SpecializedFunction) {
-            self.specialized_named_map(target, iterable)?
+            self.grouped_callback(|p| p.specialized_named_map(target, iterable))?
         } else if !lambda {
             let offset = self.tokens[self.pos].start;
             let callback = self.expr()?;
@@ -5182,10 +5203,8 @@ impl<'s> Parser<'s> {
                 return Err(self.error_at(offset, "expected a named map function"));
             };
             self.named_map(target, iterable, callback)?
-        } else if self.value_context == ValueContext::Block {
-            self.block_map_lambda(iterable)?
         } else {
-            self.map_lambda(iterable)?
+            self.callback_operand("map", |p| p.map_lambda(iterable))?
         };
         self.eat(",");
         self.expect(")")?;
@@ -5279,11 +5298,6 @@ impl<'s> Parser<'s> {
         iterable: ParsedExpr,
         separator: usize,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|p| p.map_to_bits(target, iterable, separator))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
         let receiver = if self.pos + 1 == separator {
             ParsedType {
                 value: Type::Named(self.take_identifier(is_value_identifier)?),
@@ -5315,17 +5329,12 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// Parse a grouped or bare specialization of a map callback.
+    /// Parse a named map callback with explicit parametric arguments.
     fn specialized_named_map(
         &mut self,
         target: String,
         iterable: ParsedExpr,
     ) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let map = self.nested(|p| p.specialized_named_map(target, iterable))?;
-            self.expect(")")?;
-            return Ok(map);
-        }
         let callback = self.name_or_qualified_member()?;
         self.eat_turbofish();
         self.expect("<")?;
@@ -5342,10 +5351,35 @@ impl<'s> Parser<'s> {
         )
     }
 
-    /// The module lexer used BX rules here. Re-lex the callback once using
-    /// function rules, including any nested map lambdas, then resume the BX
-    /// token stream at the call's closing parenthesis or trailing comma.
-    fn block_map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
+    /// Each pair of parentheses consumes one level of the parser's nesting
+    /// budget.
+    fn grouped_callback<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if !self.eat("(") {
+            return parse(self);
+        }
+        let callback = self.nested(|p| p.grouped_callback(parse))?;
+        self.expect(")")?;
+        Ok(callback)
+    }
+
+    /// Parse a callback operand, re-lexing inline block lambdas with function
+    /// tokens.
+    fn callback_operand<T>(
+        &mut self,
+        builtin: &str,
+        parse: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.value_context != ValueContext::Block
+            || !self.tokens[self.pos..]
+                .iter()
+                .find(|t| t.text != "(")
+                .is_some_and(|t| matches!(t.text, "|" | "||"))
+        {
+            return self.grouped_callback(parse);
+        }
         let mut depth = 0usize;
         let end = self.tokens[self.pos..]
             .iter()
@@ -5376,18 +5410,18 @@ impl<'s> Parser<'s> {
         let outer_angles = self.saved_angle_tokens.take();
         self.pos = 0;
         self.value_context = ValueContext::BlockLambda;
-        let mapped = self.map_lambda(iterable).and_then(|value| {
+        let parsed = self.grouped_callback(parse).and_then(|value| {
             if self.peek(0).is_empty() {
                 Ok(value)
             } else {
-                Err(self.error("expected end of map lambda"))
+                Err(self.error(&format!("expected end of {builtin} lambda")))
             }
         });
         self.value_context = ValueContext::Block;
         self.tokens = outer_tokens;
         self.saved_angle_tokens = outer_angles;
         self.pos = callback_end;
-        mapped
+        parsed
     }
 
     /// Find the separator after the array without interpreting commas in
@@ -5411,31 +5445,102 @@ impl<'s> Parser<'s> {
         false
     }
 
+    /// Parse the iterable and initial accumulator before entering the callback
+    /// scope.
+    fn fold_call(&mut self, reverse: bool) -> Result<ParsedExpr, String> {
+        let iterable = self.with_value_grammar(|p| p.for_iterable(Braces::Struct))?;
+        self.expect(",")?;
+        let seed = self.with_value_grammar(Self::expr)?;
+        self.expect(",")?;
+        let fold = self.callback_operand(if reverse { "rfold" } else { "fold" }, |p| {
+            p.fold_callback(iterable, seed, reverse)
+        })?;
+        self.eat(",");
+        self.expect(")")?;
+        Ok(fold)
+    }
+
+    /// Lower a binary callback to a counted-loop body with carry-first
+    /// arguments.
+    fn fold_callback(
+        &mut self,
+        iterable: ParsedExpr,
+        seed: ParsedExpr,
+        reverse: bool,
+    ) -> Result<ParsedExpr, String> {
+        let (accumulator, element, result_type, body) = if self.eat("|") {
+            self.with_name_scope(|p| {
+                let accumulator = p.lambda_parameter()?;
+                p.hide_pattern_name(&accumulator.name);
+                p.expect(",")?;
+                let element = p.lambda_parameter()?;
+                if element.name != "_" && element.name == accumulator.name {
+                    return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
+                }
+                p.hide_pattern_name(&element.name);
+                let (result_type, body) = p.lambda_body(None)?;
+                Ok((accumulator, element, result_type, body))
+            })?
+        } else {
+            let name = self.name_or_qualified_member()?;
+            let turbofish = self.eat_turbofish();
+            // These binders cannot be spelled in BX, so explicit parametric
+            // arguments continue to refer to the surrounding lexical scope.
+            let accumulator = LambdaParameter {
+                name: FOLD_ACCUMULATOR_NAME.into(),
+                ty: None,
+            };
+            let element = LambdaParameter {
+                name: FOLD_ELEMENT_NAME.into(),
+                ty: None,
+            };
+            let args = vec![
+                Expr::Name(accumulator.name.clone()),
+                Expr::Name(element.name.clone()),
+            ];
+            let mut height = 0;
+            let call = if turbofish || self.peek(0) == "<" {
+                self.expect("<")?;
+                let parametrics = self.parametric_arguments(&name, &mut height)?;
+                Expr::ParametricCall {
+                    name,
+                    parametrics,
+                    args,
+                }
+            } else {
+                Expr::Call { name, args }
+            };
+            (accumulator, element, None, self.compose(height, call)?)
+        };
+        let (iterable, height) = iterable.into_iterable();
+        self.compose(
+            height.max(seed.height).max(body.height),
+            Expr::For(Box::new(ForLoop {
+                element: BindingPattern::Name(element.name),
+                accumulator: BindingPattern::Name(accumulator.name),
+                syntax: ForSyntax::Callback(FoldCallback {
+                    reverse,
+                    accumulator_type: accumulator.ty,
+                    element_type: element.ty,
+                    result_type,
+                }),
+                iterable,
+                body: body.value,
+                seed: seed.value,
+            })),
+        )
+    }
+
     /// Parse a unary map lambda in DSLX's pure expression grammar. An
     /// explicit return annotation requires a braced body.
     fn map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
-        if self.eat("(") {
-            let mapped = self.nested(|parser| parser.map_lambda(iterable))?;
-            self.expect(")")?;
-            return Ok(mapped);
-        }
         self.expect("|")?;
-        let parameter = self.take_identifier(is_use_identifier)?;
-        let (parameter_type, result_type, body) = self.with_name_scope(|p| {
-            p.bind_local_name(&parameter);
-            let parameter_type = if p.eat(":") { Some(p.ty()?) } else { None };
-            p.eat(",");
-            p.expect("|")?;
-            let result_type = if p.eat("->") { Some(p.ty()?) } else { None };
-            p.hide_pattern_name(&parameter);
-            let body = if p.eat("{") {
-                p.value_scope()?
-            } else if result_type.is_some() {
-                return Err(p.error("lambda with an explicit result type requires a braced body"));
-            } else {
-                p.expr()?
-            };
-            Ok((parameter_type, result_type, body))
+        let (parameter, result_type, body) = self.with_name_scope(|p| {
+            // DSLX's map parameter is visible in its own annotation.
+            p.bind_local_name(p.peek(0));
+            let parameter = p.lambda_parameter()?;
+            let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
+            Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();
         self.compose(
@@ -5443,12 +5548,48 @@ impl<'s> Parser<'s> {
             Expr::Map(Box::new(MapExpr {
                 target: "map".into(),
                 iterable,
-                parameter,
-                parameter_type,
+                parameter: parameter.name,
+                parameter_type: parameter.ty,
                 result_type,
                 body: body.value,
             })),
         )
+    }
+
+    /// Read a lambda parameter's name and annotation in the supplied scope.
+    fn lambda_parameter(&mut self) -> Result<LambdaParameter, String> {
+        let name = self.take_identifier(is_use_identifier)?;
+        let ty = if self.eat(":") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        Ok(LambdaParameter { name, ty })
+    }
+
+    /// Parse a pure lambda body with every parameter shadowing outer callables.
+    fn lambda_body(
+        &mut self,
+        map_parameter: Option<&str>,
+    ) -> Result<(Option<Type>, ParsedExpr), String> {
+        self.eat(",");
+        self.expect("|")?;
+        let result_type = if self.eat("->") {
+            Some(self.ty()?)
+        } else {
+            None
+        };
+        if let Some(parameter) = map_parameter {
+            self.hide_pattern_name(parameter);
+        }
+        let body = if self.eat("{") {
+            self.value_scope()?
+        } else if result_type.is_some() {
+            return Err(self.error("lambda with an explicit result type requires a braced body"));
+        } else {
+            self.expr()?
+        };
+        Ok((result_type, body))
     }
 
     /// Recognize a type formal, module alias or imported name before a literal
@@ -9132,6 +9273,76 @@ block b(clk, xs: u8[2], x: u8) -> u8[2] {
     }
 
     #[test]
+    fn fold_callbacks_preserve_block_and_function_grammars() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+block wrapper(clk, xs: u8[2], x: u16) -> u16 {
+    rfold(xs, if x!=u16:0 { /* BX */ x } else { u16:0 }, ((|a:u16, e,| -> u16 {
+        let v!=e;
+        a | (v! as u16)
+    })),)
+}
+"#,
+        )?;
+        let Expr::For(fold) = &module.blocks[0].output else {
+            panic!("expected a counted loop");
+        };
+        assert_eq!(fold.accumulator, BindingPattern::Name("a".into()));
+        assert_eq!(fold.element, BindingPattern::Name("e".into()));
+        let carry = Type::Bits {
+            signed: false,
+            width: 16,
+        };
+        assert_eq!(
+            fold.syntax,
+            ForSyntax::Callback(FoldCallback {
+                reverse: true,
+                accumulator_type: Some(carry.clone()),
+                element_type: None,
+                result_type: Some(carry),
+            })
+        );
+        assert!(matches!(fold.seed, Expr::If { .. }));
+        assert!(matches!(fold.body, Expr::Scope { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn function_and_forward_block_declarations_can_shadow_fold() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn before(xs:u8[2]) -> u8 { fold(xs, u8:0, |a, x| a + x) }
+block wrapper(clk, a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
+fn fold(a:u8, b:u8, c:u8) -> u8 { a + b + c }
+fn after(a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
+"#,
+        )?;
+        assert!(matches!(&module.functions[0].body, Expr::For(fold) if fold.callback().is_some()));
+        for call in [&module.blocks[0].output, &module.functions[2].body] {
+            assert!(matches!(call, Expr::Call { name, args } if name == "fold"
+                && matches!(args.as_slice(), [Expr::Name(_), Expr::Name(_), Expr::Binary { .. }])));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_lambda_parameters_shadow_names_after_their_own_annotations() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+fn step(a: u32, x: u32) -> u32 { a + x }
+fn sum(xs: u8[1]) -> u8 {
+    fold(xs, u8:0,
+        |fold: uN[fold([u32:8], u32:0, step)],
+         rfold: uN[rfold([u32:8], u32:0, step)]| fold + rfold)
+}
+const_assert!(sum([u8:7]) == u8:7);
+"#,
+        )?;
+        crate::check_module(&module)?;
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_calls_named_map_and_bitwise_or_remain_unambiguous() -> Result<(), String> {
         let module = parse_module(
             r#"
@@ -9437,7 +9648,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         );
         assert!(matches!(&fold.accumulator, BindingPattern::Tuple(fields) if fields.len() == 2));
         assert!(
-            matches!(&fold.annotation, Some((Type::Tuple(items), Type::Tuple(carry))) if items.len() == 3 && carry.len() == 2)
+            matches!(&fold.syntax, ForSyntax::Counted(Some((Type::Tuple(items), Type::Tuple(carry)))) if items.len() == 3 && carry.len() == 2)
         );
         assert!(
             matches!(&fold.iterable, ForIterable::Array(Expr::Field { name, .. }) if name == "1")
@@ -9934,6 +10145,14 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         let source = format!("block b(clk) -> bool {{ {}true }}", "!".repeat(10_000));
         assert!(
             parse_module(&source)
+                .unwrap_err()
+                .contains("syntax nesting exceeds")
+        );
+        let open = "(".repeat(MAX_SYNTAX_DEPTH + 1);
+        let close = ")".repeat(MAX_SYNTAX_DEPTH + 1);
+        let fold = format!("fn f(xs:u8[1]) -> u8 {{ fold(xs, u8:0, {open}|a, x| a + x{close}) }}");
+        assert!(
+            parse_module(&fold)
                 .unwrap_err()
                 .contains("syntax nesting exceeds")
         );

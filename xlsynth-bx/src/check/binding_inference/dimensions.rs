@@ -4,10 +4,15 @@
 //! types.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::rc::Rc;
 
+use super::calls::{
+    DeferredApplication, DeferredApplications, FoldRecordFields, resolve_nominal_leaves,
+};
 use super::{BindingInference, InferredLiteral, Member, Refinements, Term, minima::Minima};
 use crate::ast::{Expr, Type};
-use crate::check::builtin_calls::BuiltinWidth;
+use crate::check::{BodyChecker, BodyKind, builtin_calls::BuiltinWidth};
 use crate::infer_literal::LiteralWidth;
 use crate::typed::bits;
 
@@ -98,14 +103,34 @@ struct Bounds {
 /// Choose the resolver whose nominal identities may appear in a recovered type.
 enum NominalTypeUse<'a> {
     Live,
+    /// Recover a fold's carry, including an open record whose fields have
+    /// acquired their types from the callback.
+    Fold(&'a mut DeferredApplications),
     SourceAnnotation,
     ScalarProbe(&'a mut bool),
     Capture(&'a mut super::calls::DeferredApplications),
 }
 
+/// Set lower bounds on signedness before deriving the matching width for each
+/// literal class. Exact dimensions retain precedence over these defaults.
+fn apply_literal_minima<'a>(
+    sign: &mut Dimension<bool>,
+    width: &mut Dimension<usize>,
+    classes: impl Iterator<Item = (usize, &'a Minima)> + Clone,
+) {
+    for (root, minima) in classes.clone() {
+        sign.require(root, minima.requires_signed());
+    }
+    for (root, minima) in classes {
+        let signed = sign.value(root).unwrap_or(false);
+        width.require(root, minima.width_for(signed));
+    }
+}
+
 impl BindingInference<'_, '_> {
-    /// Propagate exact input widths through builtin calls after all uses have
-    /// unified. Each dependent call is visited once, including nested calls.
+    /// Propagate available input widths through builtin calls after all uses
+    /// have unified. Each dependent call is visited once, including nested
+    /// calls.
     fn propagate_builtin_widths(&mut self, width: &mut Dimension<usize>) -> Result<(), String> {
         let mut dependents: BTreeMap<usize, Vec<(usize, BuiltinWidth)>> = BTreeMap::new();
         for constraint in std::mem::take(&mut self.builtin_widths) {
@@ -118,7 +143,7 @@ impl BindingInference<'_, '_> {
         }
         let mut pending: Vec<_> = dependents
             .keys()
-            .filter_map(|&input| width.fixed.get(&input).map(|&(size, _)| (input, size)))
+            .filter_map(|&input| width.value(input).map(|size| (input, size)))
             .collect();
         while let Some((input, size)) = pending.pop() {
             for (output, builtin) in dependents.remove(&input).unwrap_or_default() {
@@ -201,7 +226,7 @@ impl BindingInference<'_, '_> {
         }
         if let Some(application) = self.deferred_applications.get(&root) {
             match imports {
-                NominalTypeUse::Capture(dependencies) => {
+                NominalTypeUse::Fold(dependencies) | NominalTypeUse::Capture(dependencies) => {
                     dependencies.insert(application.alias.clone(), application.clone());
                     return Some(Type::Named(application.alias.clone()));
                 }
@@ -217,6 +242,11 @@ impl BindingInference<'_, '_> {
                     // resolver.
                 }
             }
+        }
+        if let NominalTypeUse::Fold(dependencies) = imports
+            && self.record_applications.contains_key(&root)
+        {
+            return self.fold_record_type(root, solved, dependencies, depth, remaining);
         }
         if let Some(arity) = self.nodes[root].arity {
             if arity > *remaining {
@@ -241,6 +271,13 @@ impl BindingInference<'_, '_> {
             });
         }
         match solved {
+            Some(_)
+                if matches!(imports, NominalTypeUse::Fold(_))
+                    && let Some(anchor) = self.nodes[root].anchor =>
+            {
+                // Preserve bool inside a nominal argument such as Box<bool>.
+                Some(self.anchors[anchor].1.clone())
+            }
             Some((sign, width)) => Some(Type::Bits {
                 signed: sign.value(root)?,
                 width: width.value(root)?,
@@ -249,18 +286,74 @@ impl BindingInference<'_, '_> {
         }
     }
 
-    pub(super) fn refinements(mut self) -> Result<Refinements, String> {
-        if self.record_work > crate::check::MAX_TYPE_SIZE {
-            return Err(format!(
-                "record field inference exceeds the expansion limit of {}",
-                crate::check::MAX_TYPE_SIZE
+    /// Specialize an open constructor from the field types established across
+    /// the seed and callback, using the ordinary struct parameter binding
+    /// rules.
+    fn fold_record_type(
+        &mut self,
+        root: usize,
+        solved: &mut Option<(&mut Dimension<bool>, &mut Dimension<usize>)>,
+        dependencies: &mut DeferredApplications,
+        depth: usize,
+        remaining: &mut usize,
+    ) -> Option<Type> {
+        // Remove the pending application while traversing its fields so a
+        // cyclic constraint cannot recursively request the same application.
+        let application = self.record_applications.remove(&root)?;
+        let template = application.declaration;
+        let mut record_dependencies = application.argument_dependencies;
+        let mut fields = Vec::new();
+        for (index, field) in template.fields.iter().enumerate() {
+            let member = Member::Field(field.name.clone());
+            if let Some(&term) = self.nodes[root].members.get(&member)
+                && let Some(ty) = self.term_type(
+                    term,
+                    solved,
+                    &mut NominalTypeUse::Fold(&mut record_dependencies),
+                    depth - 1,
+                    remaining,
+                )
+            {
+                fields.push((index, ty));
+            }
+        }
+        let fields = FoldRecordFields {
+            name: template.name.clone(),
+            arguments: application.arguments,
+            fields,
+        };
+        // With a private nominal in this graph, nested BX records must also
+        // be reproducible in whichever resolver checks the complete result.
+        if !self.deferred_applications.is_empty() {
+            let alias = format!("$inferred_fold_record_{root}");
+            let application = Rc::new(DeferredApplication::fold_record(
+                alias.clone(),
+                fields,
+                record_dependencies,
             ));
+            self.deferred_applications
+                .insert(root, Rc::clone(&application));
+            dependencies.insert(alias.clone(), application);
+            return Some(Type::Named(alias));
         }
-        let mut solved = Refinements::default();
-        if self.literals.is_empty() && self.contextual_calls.is_empty() {
-            return Ok(solved);
-        }
-        self.finish_native_probes(&mut solved);
+        let mut checker =
+            BodyChecker::new(self.decls, self.resolver, self.structs, BodyKind::Function);
+        checker.function_registry = self.functions.as_deref_mut();
+        let ty = fields
+            .resolve_in(
+                &mut checker,
+                &record_dependencies,
+                &mut BTreeMap::new(),
+                depth,
+            )
+            .ok()?;
+        self.nodes[root].nominal = Some(ty.clone());
+        Some(ty)
+    }
+
+    /// Solve exact width and signedness evidence before applying literal
+    /// defaults.
+    fn exact_dimensions(&mut self) -> (Dimension<bool>, Dimension<usize>) {
         let mut sign = Dimension::new(self.nodes.len());
         let mut width = Dimension::new(self.nodes.len());
         for (a, b) in std::mem::take(&mut self.same_width) {
@@ -276,8 +369,9 @@ impl BindingInference<'_, '_> {
                 width.fix(i, length);
             }
         }
-        for (term, ty) in std::mem::take(&mut self.anchors) {
-            if let Some((s, w)) = bits(&ty) {
+        for index in 0..self.anchors.len() {
+            let (term, ref ty) = self.anchors[index];
+            if let Some((s, w)) = bits(ty) {
                 let root = self.root(term).0;
                 sign.fix(root, s);
                 width.fix(root, w);
@@ -293,6 +387,94 @@ impl BindingInference<'_, '_> {
             }
         }
 
+        (sign, width)
+    }
+
+    /// Recover the type of an open fold accumulator from exact callback
+    /// constraints.
+    pub(super) fn exact_type(self, term: Term) -> Result<Option<Type>, String> {
+        self.fold_type(term, 0..0)
+    }
+
+    /// Default unconstrained literal leaves only while materializing an
+    /// aggregate seed, after the callback has supplied its exact constraints.
+    pub(super) fn fold_type(
+        mut self,
+        term: Term,
+        seed_literals: Range<usize>,
+    ) -> Result<Option<Type>, String> {
+        let (mut sign, mut width) = self.exact_dimensions();
+        let root = self.root(term).0;
+        let mut minima = BTreeMap::<usize, Minima>::new();
+        for (leaf, text) in std::mem::take(&mut self.fold_iterable_literals) {
+            minima
+                .entry(self.root(leaf).0)
+                .or_default()
+                .include(&LiteralWidth::parse(&text)?);
+        }
+        if self.nodes[root].arity.is_some()
+            || self.nodes[root].members.contains_key(&Member::Element)
+            || self.record_applications.contains_key(&root)
+        {
+            for index in seed_literals {
+                let (leaf, ref text, _) = self.bounds[index];
+                let literal = LiteralWidth::parse(text)?;
+                minima
+                    .entry(self.root(leaf).0)
+                    .or_default()
+                    .include(&literal);
+            }
+        }
+        apply_literal_minima(
+            &mut sign,
+            &mut width,
+            minima.iter().map(|(&root, m)| (root, m)),
+        );
+        self.propagate_builtin_widths(&mut width)?;
+        let mut remaining = crate::check::MAX_TYPE_SIZE;
+        let mut dependencies = DeferredApplications::new();
+        let Some(mut ty) = self.term_type(
+            term,
+            &mut Some((&mut sign, &mut width)),
+            &mut NominalTypeUse::Fold(&mut dependencies),
+            crate::check::MAX_ELABORATION_DEPTH,
+            &mut remaining,
+        ) else {
+            return Ok(None);
+        };
+        if !dependencies.is_empty() {
+            if !self.probe_fold_nominals(&ty, &dependencies) {
+                return Ok(None);
+            }
+            if !self.fold_import_probe_only {
+                let mut checker =
+                    BodyChecker::new(self.decls, self.resolver, self.structs, BodyKind::Function);
+                checker.function_registry = self.functions.as_deref_mut();
+                resolve_nominal_leaves(
+                    &mut ty,
+                    &dependencies,
+                    &mut checker,
+                    &mut BTreeMap::new(),
+                    crate::check::MAX_ELABORATION_DEPTH,
+                )?;
+            }
+        }
+        Ok(Some(ty))
+    }
+
+    pub(super) fn refinements(mut self) -> Result<Refinements, String> {
+        if self.record_work > crate::check::MAX_TYPE_SIZE {
+            return Err(format!(
+                "record field inference exceeds the expansion limit of {}",
+                crate::check::MAX_TYPE_SIZE
+            ));
+        }
+        let mut solved = Refinements::default();
+        if self.literals.is_empty() && self.contextual_calls.is_empty() {
+            return Ok(solved);
+        }
+        self.finish_native_probes(&mut solved);
+        let (mut sign, mut width) = self.exact_dimensions();
         self.propagate_builtin_widths(&mut width)?;
 
         // A generic call may need a later argument or result use to
@@ -334,13 +516,11 @@ impl BindingInference<'_, '_> {
             bounds.different_minima |= minimum != bounds.first_minimum;
             bounds.minima.include(&literal);
         }
-        for (&root, bounds) in &classes {
-            sign.require(root, bounds.minima.requires_signed());
-        }
-        for (&root, bounds) in &classes {
-            let s = sign.value(root).unwrap_or(false);
-            width.require(root, bounds.minima.width_for(s));
-        }
+        apply_literal_minima(
+            &mut sign,
+            &mut width,
+            classes.iter().map(|(&root, b)| (root, &b.minima)),
+        );
         // Propagate exact evidence before falling back to literal minima. A
         // newly selected arm may determine another guard's operand type.
         let mut defaults = BTreeMap::new();

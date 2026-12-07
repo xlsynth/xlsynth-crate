@@ -1581,6 +1581,17 @@ impl<'a, 'defs, 'p, S: BuilderState> LowerBody<'a, 'defs, 'p, S> {
         body.values = captures;
         body.values
             .insert(fold.accumulator.name.clone(), accumulator);
+        let index = if fold.reverse && fold.trip_count > 1 {
+            let last = (fold.trip_count - 1)
+                .try_into()
+                .map_err(|_| BuilderError::WidthOverflow)?;
+            let last = IrValue::make_ubits(index_width, last)
+                .map_err(|e| BuilderError::InvalidOperation(e.to_string()))?;
+            let last = body.builder.literal(last)?;
+            body.builder.sub(last, index)?
+        } else {
+            index
+        };
         let element = match &fold.iterable {
             TypedIterable::Range { start } if start.get_bit_count() == 0 => {
                 body.builder.literal(IrValue::Bits(start.clone()))?

@@ -3,12 +3,19 @@
 use super::conditions::ScalarConstant;
 use super::{BindingInference, InferredLiteral, Member, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, LetBinding, MatchPattern, ScopeStatement, Stmt,
-    Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, LetBinding, MatchPattern,
+    ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::{TypedExpr, TypedExprKind};
+use std::ops::Range;
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
+
+/// A fold's unified carry and the literal constraints contributed by its seed.
+pub(super) struct CountedResult {
+    pub(super) carry: Term,
+    pub(super) seed_literals: Range<usize>,
+}
 
 /// One lexical value and the constexpr evidence available at its declaration.
 pub(super) struct Local {
@@ -271,6 +278,63 @@ impl BindingInference<'_, '_> {
         }
         for (name, local) in bindings {
             self.install_local(name, local);
+        }
+    }
+
+    /// Link the seed and step to the element, using its elaborated type when
+    /// available.
+    pub(super) fn counted_result(
+        &mut self,
+        fold: &ForLoop,
+        seed: &Expr,
+        element: Option<Term>,
+        binding: Option<&str>,
+    ) -> CountedResult {
+        let enclosing_bounds = self.bounds.len();
+        let element = element.unwrap_or_else(|| {
+            let (array, _) = self.iterable(&fold.iterable);
+            self.member(array, Member::Element)
+        });
+        if self.fold_literal_defaults {
+            if fold.callback().is_some() {
+                self.fold_iterable_literals.extend(
+                    self.bounds
+                        .drain(enclosing_bounds..)
+                        .map(|(term, text, _)| (term, text)),
+                );
+            } else {
+                self.bounds.truncate(enclosing_bounds);
+            }
+        }
+        let start = self.bounds.len();
+        let carry = self.expr(seed, binding);
+        let seed_literals = start..self.bounds.len();
+        self.scoped(|this| {
+            if let ForSyntax::Counted(Some((element_ty, carry_ty))) = &fold.syntax {
+                this.require(element, element_ty);
+                this.require(carry, carry_ty);
+            }
+            let callback = fold.callback();
+            if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
+                this.require(carry, ty);
+            }
+            this.pattern(&fold.accumulator, carry, None);
+            if let Some(ty) = callback.and_then(|c| c.element_type.as_ref()) {
+                this.require(element, ty);
+            }
+            this.pattern(&fold.element, element, None);
+            if let Some(ty) = callback.and_then(|c| c.result_type.as_ref()) {
+                this.require(carry, ty);
+            }
+            let body = this.expr(&fold.body, binding);
+            this.same(carry, body);
+        });
+        if self.fold_literal_defaults {
+            self.bounds.truncate(seed_literals.end);
+        }
+        CountedResult {
+            carry,
+            seed_literals,
         }
     }
 
@@ -704,22 +768,7 @@ impl BindingInference<'_, '_> {
                 });
                 self.mapped_array(array, result)
             }
-            Expr::For(fold) => {
-                let (array, _) = self.iterable(&fold.iterable);
-                let elem = self.member(array, Member::Element);
-                let acc = self.expr(&fold.seed, binding);
-                self.scoped(|this| {
-                    if let Some((elem_ty, acc_ty)) = &fold.annotation {
-                        this.require(elem, elem_ty);
-                        this.require(acc, acc_ty);
-                    }
-                    this.pattern(&fold.element, elem, None);
-                    this.pattern(&fold.accumulator, acc, None);
-                    let body = this.expr(&fold.body, binding);
-                    this.same(acc, body);
-                });
-                acc
-            }
+            Expr::For(fold) => self.counted_result(fold, &fold.seed, None, binding).carry,
             Expr::UnrollFor(fold) => {
                 let (array, nonempty) = self.iterable(&fold.iterable);
                 let acc = self.expr(&fold.seed, binding);

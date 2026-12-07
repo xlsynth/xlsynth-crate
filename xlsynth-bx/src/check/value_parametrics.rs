@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use xlsynth_pir::{IrValue, ir_value_utils::ir_bits_to_usize};
@@ -20,10 +20,10 @@ use super::struct_parametrics::{
     BoundStructArgument, StructApplication, StructLiteralError, struct_field_map,
 };
 use super::{
-    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface, K,
-    MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape, WitnessWidths, bits,
-    child_type_budget, compatible, declare, literal_copy_work, minimum_type, resolve_type,
-    source_type_nodes,
+    BodyChecker, BodyKind, CallbackFormal, CallbackTarget, Declarations, FunctionInterface,
+    IterationWitnessContext, K, MAX_ELABORATION_DEPTH, StructTable, TypeResolver, TypeShape,
+    WitnessWidths, bits, child_type_budget, compatible, declare, literal_copy_work, minimum_type,
+    resolve_type, source_type_nodes,
 };
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Function, FunctionParametricRef, Param,
@@ -1537,7 +1537,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         tuple_member: bool,
     ) -> Result<Option<TypedExpr>, String> {
         if !inferred.needs_witness(formal)
-            || self.prepared_map_count(expr).is_some() && !self.has_concrete_element_type(expr)?
+            || self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
+                == Some(false)
         {
             return Ok(None);
         }
@@ -1713,8 +1714,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let mut needs_sibling = true;
         for expr in exprs {
-            let contextual = if self.prepared_map_count(expr).is_some() {
-                !self.has_concrete_element_type(expr)?
+            let contextual = if let Some(witness) =
+                self.iteration_type_witness(expr, IterationWitnessContext::ParametricArgument)?
+            {
+                !witness
             } else {
                 crate::infer_literal::requires_sibling_type(
                     expr,
@@ -1853,8 +1856,8 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         Ok(checked)
     }
 
-    /// A contextual constructor can supply a defaulted value once other data
-    /// or callbacks have determined the types used to evaluate that default.
+    /// Recover remaining dimensions from constructor defaults, then from a
+    /// fold's normally elaborated iterable and seed.
     pub(super) fn infer_contextual_defaults<'p>(
         &mut self,
         inputs: &mut [Input<'_>],
@@ -1872,28 +1875,62 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .get(owner)
             .map(|f| &f.params)
             .or_else(|| self.decls.templates.get(owner).map(|t| &t.block.params));
+        let mut fold_groups = Vec::new();
         for (index, (input, param)) in inputs.iter_mut().zip(params).enumerate() {
+            let mut folds = Vec::new();
             let scope = ConstructorScope {
                 owner,
                 params: owner_params.map_or(&[][..], |params| &params[..=index]),
             };
             input.visit_leaves(&param.ty, &mut |pattern, leaf| {
-                if let Input::Contextual {
-                    expr,
-                    prepared: None,
-                } = leaf
+                if let Input::Contextual { expr, prepared } = leaf
+                    && prepared.is_none()
                 {
-                    self.infer_constructor_default(
-                        pattern,
-                        expr,
-                        scope,
-                        types,
-                        inferred,
-                        MAX_ELABORATION_DEPTH,
-                    )?;
+                    if super::has_callback_fold_result(expr) && inferred.needs_witness(pattern) {
+                        folds.push((pattern, *expr, prepared));
+                    } else {
+                        self.infer_constructor_default(
+                            pattern,
+                            expr,
+                            scope,
+                            types,
+                            inferred,
+                            MAX_ELABORATION_DEPTH,
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
+            inferred.finish_argument();
+            if !folds.is_empty() {
+                fold_groups.push(folds);
+            }
+        }
+        // Folds with the same formal type can supply complementary evidence.
+        // Visit formal groups in argument order, using the map only for lookup.
+        let mut peers = HashMap::<&Type, Vec<&Expr>>::new();
+        for &(pattern, expr, _) in fold_groups.iter().flatten() {
+            peers.entry(pattern).or_default().push(expr);
+        }
+        for folds in &fold_groups {
+            for &(pattern, _, _) in folds {
+                if inferred.needs_witness(pattern)
+                    && let Some(exprs) = peers.remove(pattern)
+                    && let Some(ty) = self.default_fold_result_type(&exprs)?
+                {
+                    inferred.infer(pattern, &ty, self.structs, self.resolver)?;
+                }
+            }
+            inferred.finish_argument();
+        }
+        for folds in fold_groups {
+            for (pattern, expr, prepared) in folds {
+                if inferred.needs_witness(pattern) {
+                    let value = self.expr(expr, None)?;
+                    inferred.infer(pattern, &value.ty, self.structs, self.resolver)?;
+                    *prepared = Some(value);
+                }
+            }
             inferred.finish_argument();
         }
         Ok(())
@@ -2329,13 +2366,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let exprs: Vec<_> = operands.iter().map(|(expr, _)| *expr).collect();
         for expr in &exprs {
+            // Once exact argument and callback evidence is exhausted, check
+            // a fold normally so its iterable and aggregate seed can supply
+            // their ordinary literal widths.
             if super::has_aggregate_literal(expr)
+                || super::has_callback_fold_result(expr)
                 || self.concrete_element_type(expr, WitnessWidths::None)?
                 || aggregate_member && minimum_operand_type(expr, self.common_widths())?.is_some()
             {
-                // Bare scalars need context. Within a constructor the common
-                // minimum can bind the field without elaborating its values.
-                if aggregate_member && let CommonTypeHint::Minimum(ty) = self.common_hint(&exprs)? {
+                // Bare scalars need context. Within a constructor, sibling
+                // evidence can bind the field without elaborating its values.
+                if aggregate_member
+                    && let CommonTypeHint::Inferred(ty) = self.common_hint(&exprs)?
+                {
                     return witnesses.infer_source_type(formal, &ty, self.structs, false);
                 }
                 if let Some(values) =

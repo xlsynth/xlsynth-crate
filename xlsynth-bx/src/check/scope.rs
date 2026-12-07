@@ -3,8 +3,9 @@
 use super::unroll::Shadowed;
 use super::{BodyChecker, CheckedStmtKind, K, TemporaryConstantBindings, Type, TypedExpr};
 use crate::ast::{
-    BinaryOp, BindingPattern, ConstAssert, ConstDef, Expr, ForIterable, LetBinding, MatchArm,
-    MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument, UnrollMap, WidthSliceType,
+    BinaryOp, BindingPattern, ConstAssert, ConstDef, Expr, FoldCallback, ForIterable, ForSyntax,
+    LetBinding, MatchArm, MatchPattern, ScopeStatement, SourceNode, Stmt, StructArgument,
+    UnrollMap, WidthSliceType,
 };
 use crate::infer_literal::{BindingWidths, WidthLookup, binding_widths_using, has_common_bit_type};
 use crate::typed::TEST_DISCARD_PREFIX;
@@ -1032,7 +1033,7 @@ impl BodyChecker<'_, '_> {
         }
         let mut prepared = Cow::Borrowed(expr);
         match expr {
-            Expr::For(fold) if fold.annotation.is_none() => {
+            Expr::For(fold) if fold.takes_type_from_seed() => {
                 let operands = self.with_dslx_value_context(|checker| {
                     checker.prepare_loop_seed(&fold.seed, mode, before_scope, |checker| {
                         checker.validate_loop_binders(&fold.element, &fold.accumulator)?;
@@ -1906,24 +1907,37 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             ForIterable::Array(array) => capture_names(array, aliases),
         }
     }
-    /// Capture the operands that precede the loop scope, then hide aliases
-    /// shadowed by the binders until the caller finishes capturing its body.
-    fn capture_loop_inputs(
+    fn capture_loop_annotation(
         annotation: &mut Option<(Type, Type)>,
-        iterable: &mut ForIterable,
-        seed: &mut Expr,
-        patterns: [&BindingPattern; 2],
         aliases: &mut BTreeMap<String, String>,
-    ) -> Vec<(String, String)> {
+    ) {
         if let Some((element, carry)) = annotation {
             rename_type(element, aliases);
             rename_type(carry, aliases);
         }
+    }
+    /// Capture the operands that precede the loop scope, then hide aliases
+    /// shadowed by the binders until the caller finishes capturing its body.
+    fn capture_loop_inputs(
+        iterable: &mut ForIterable,
+        seed: &mut Expr,
+        [carry, element]: [&BindingPattern; 2],
+        mut callback: Option<&mut FoldCallback>,
+        aliases: &mut BTreeMap<String, String>,
+    ) -> Vec<(String, String)> {
         capture_iterable(iterable, aliases);
         capture_names(seed, aliases);
         let mut hidden = Vec::new();
-        for pattern in patterns {
-            pattern.visit_names(&mut |name| hidden.extend(aliases.remove_entry(name)));
+        if let Some(ty) = callback.as_mut().and_then(|c| c.accumulator_type.as_mut()) {
+            rename_type(ty, aliases);
+        }
+        carry.visit_names(&mut |name| hidden.extend(aliases.remove_entry(name)));
+        if let Some(ty) = callback.as_mut().and_then(|c| c.element_type.as_mut()) {
+            rename_type(ty, aliases);
+        }
+        element.visit_names(&mut |name| hidden.extend(aliases.remove_entry(name)));
+        if let Some(ty) = callback.and_then(|c| c.result_type.as_mut()) {
+            rename_type(ty, aliases);
         }
         hidden
     }
@@ -2152,11 +2166,12 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             capture_names(value, aliases)
         }
         Expr::UnrollFor(fold) => {
+            capture_loop_annotation(&mut fold.annotation, aliases);
             let hidden = capture_loop_inputs(
-                &mut fold.annotation,
                 &mut fold.iterable,
                 &mut fold.seed,
-                [&fold.element, &fold.accumulator],
+                [&fold.accumulator, &fold.element],
+                None,
                 aliases,
             );
             capture_unrolled_body(&mut fold.body, &mut fold.result, aliases, hidden);
@@ -2169,11 +2184,18 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
             capture_unrolled_body(&mut map.body, &mut map.result, aliases, hidden);
         }
         Expr::For(fold) => {
+            let callback = match &mut fold.syntax {
+                ForSyntax::Counted(annotation) => {
+                    capture_loop_annotation(annotation, aliases);
+                    None
+                }
+                ForSyntax::Callback(callback) => Some(callback),
+            };
             let hidden = capture_loop_inputs(
-                &mut fold.annotation,
                 &mut fold.iterable,
                 &mut fold.seed,
-                [&fold.element, &fold.accumulator],
+                [&fold.accumulator, &fold.element],
+                callback,
                 aliases,
             );
             capture_names(&mut fold.body, aliases);

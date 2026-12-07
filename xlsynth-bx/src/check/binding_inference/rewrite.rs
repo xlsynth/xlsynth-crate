@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::Refinements;
 use crate::ast::{
-    BindingPattern, Expr, ForIterable, LetBinding, ScopeStatement, SourceNode, Stmt,
+    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, SourceNode, Stmt,
     StructArgument, StructSplat, Type, WidthSliceType,
 };
 use crate::parser::MAX_SYNTAX_DEPTH;
@@ -380,7 +380,10 @@ macro_rules! annotation_walk {
                                 }
                                 Expr::For(fold) => {
                                     pending.extend([Self::Value(&$($mut)? fold.body), Self::Value(&$($mut)? fold.seed), Self::Iterable(&$($mut)? fold.iterable)]);
-                                    pending.extend(fold.annotation.$iter().flat_map(|(element, accumulator)| [Self::Annotation(element), Self::Annotation(accumulator)]));
+                                    match &$($mut)? fold.syntax {
+                                        ForSyntax::Counted(annotation) => pending.extend(annotation.$iter().flat_map(|(element, accumulator)| [Self::Annotation(element), Self::Annotation(accumulator)])),
+                                        ForSyntax::Callback(callback) => pending.extend(callback.accumulator_type.$iter().chain(callback.element_type.$iter()).chain(callback.result_type.$iter()).map(Self::Annotation)),
+                                    }
                                 }
                                 Expr::UnrollFor(fold) => {
                                     pending.extend([Self::Value(&$($mut)? fold.result), Self::Value(&$($mut)? fold.seed), Self::Iterable(&$($mut)? fold.iterable)]);

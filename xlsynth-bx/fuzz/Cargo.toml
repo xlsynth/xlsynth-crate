@@ -283,6 +283,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_fold"
+path = "fuzz_targets/fuzz_bx_dslx_fold.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_map_lambda"
 path = "fuzz_targets/fuzz_bx_dslx_map_lambda.rs"
 test = false

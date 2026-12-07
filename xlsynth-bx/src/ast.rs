@@ -994,7 +994,7 @@ impl Expr {
     /// seed.
     pub(crate) fn unannotated_loop_seed(&self) -> Option<&Expr> {
         match self {
-            Self::For(fold) if fold.annotation.is_none() => Some(&fold.seed),
+            Self::For(fold) if fold.takes_type_from_seed() => Some(&fold.seed),
             Self::UnrollFor(fold) if fold.annotation.is_none() => Some(&fold.seed),
             _ => None,
         }
@@ -1033,11 +1033,61 @@ pub struct MapExpr {
 pub struct ForLoop {
     pub element: BindingPattern,
     pub accumulator: BindingPattern,
-    pub annotation: Option<(Type, Type)>,
+    pub syntax: ForSyntax,
     pub iterable: ForIterable,
     pub body: Expr,
     pub seed: Expr,
 }
+
+impl ForLoop {
+    /// Whether carry inference may substitute the seed for the loop result.
+    /// Callback folds can additionally obtain a concrete type from their step.
+    pub(crate) fn takes_type_from_seed(&self) -> bool {
+        matches!(self.syntax, ForSyntax::Counted(None))
+    }
+
+    pub(crate) fn callback(&self) -> Option<&FoldCallback> {
+        match &self.syntax {
+            ForSyntax::Counted(_) => None,
+            ForSyntax::Callback(callback) => Some(callback),
+        }
+    }
+}
+
+/// An explicit `for` declares both binder types together. A fold callback
+/// may annotate each parameter and its result independently.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ForSyntax {
+    Counted(Option<(Type, Type)>),
+    Callback(FoldCallback),
+}
+
+impl ForSyntax {
+    /// The declared element and accumulator types, in loop order.
+    pub(crate) fn parameter_types(&self) -> (Option<&Type>, Option<&Type>) {
+        match self {
+            Self::Counted(None) => (None, None),
+            Self::Counted(Some((element, carry))) => (Some(element), Some(carry)),
+            Self::Callback(callback) => (
+                callback.element_type.as_ref(),
+                callback.accumulator_type.as_ref(),
+            ),
+        }
+    }
+}
+
+/// Direction and optional callback annotations from a `fold` or `rfold` call.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct FoldCallback {
+    pub reverse: bool,
+    pub accumulator_type: Option<Type>,
+    pub element_type: Option<Type>,
+    pub result_type: Option<Type>,
+}
+
+/// Hygienic arguments in the generated loop body for a named fold callback.
+pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
+pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
 
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

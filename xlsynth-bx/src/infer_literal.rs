@@ -581,8 +581,19 @@ fn collect_minimum_with_calls(
         Expr::UnrollFor(fold) if fold.annotation.is_none() => {
             return collect_fold_seed(&fold.seed, "unroll_for!", minimum, calls);
         }
-        Expr::For(fold) if fold.annotation.is_none() => {
+        Expr::For(fold) if fold.takes_type_from_seed() => {
             return collect_fold_seed(&fold.seed, "for", minimum, calls);
+        }
+        Expr::For(fold)
+            if let Some(callback) = fold.callback()
+                && callback.accumulator_type.is_none()
+                && callback.result_type.is_none()
+                && matches!(calls, MinimumContext::Siblings(_)) =>
+        {
+            // A callback can constrain its own carry. Until the checker
+            // resolves that step, keep an open seed available to a sibling.
+            let name = if callback.reverse { "rfold" } else { "fold" };
+            return collect_fold_seed(&fold.seed, name, minimum, calls);
         }
         Expr::Name(_) | Expr::Field { .. } | Expr::Index { .. } => {
             if let Some(dslx) = bindings.and_then(|lookup| lookup.dslx_reference(expr)) {
@@ -913,7 +924,7 @@ fn collect_projected_with_calls(
             }
             Ok(!items.is_empty())
         }
-        (Expr::For(fold), Some(_)) if fold.annotation.is_none() => {
+        (Expr::For(fold), Some(_)) if fold.takes_type_from_seed() => {
             collect_projected_with_calls(&fold.seed, path, bindings, minimum, calls)
         }
         (Expr::UnrollFor(fold), Some(_)) if fold.annotation.is_none() => {
@@ -1438,11 +1449,11 @@ pub(crate) fn projected_type_compatible(
     )
 }
 
-/// The expression supplying a group's type, or the minimum type of its
-/// literals.
+/// The expression supplying a group's type, or a type inferred across its
+/// operands.
 #[derive(Debug, PartialEq)]
 pub(crate) enum CommonTypeHint {
-    Minimum(Type),
+    Inferred(Type),
     FromExpr(usize),
 }
 
@@ -1544,6 +1555,16 @@ pub(crate) fn has_concrete_leaf_type(
     )?)
 }
 
+/// Whether a callback's accumulator can determine the result of this scalar
+/// expression, including operands that share its type.
+pub(crate) fn has_callback_fold_result(expr: &Expr) -> bool {
+    has_contextual_result(expr, &|value| match value {
+        Expr::For(fold) => Some(fold.callback().is_some()),
+        Expr::Unary { .. } | Expr::Binary { .. } => None,
+        _ => Some(false),
+    })
+}
+
 /// A result-inferred expression with no literal width must wait for a typed
 /// sibling or the callee's completed signature before it can be checked.
 pub(crate) fn requires_sibling_type(
@@ -1595,7 +1616,7 @@ pub(crate) fn common_type_hint(
         return Ok(CommonTypeHint::FromExpr(i));
     }
     match minimum {
-        Some(minimum) => Ok(CommonTypeHint::Minimum(minimum.inferred_type()?)),
+        Some(minimum) => Ok(CommonTypeHint::Inferred(minimum.inferred_type()?)),
         None if !items.is_empty() => Ok(CommonTypeHint::FromExpr(0)),
         None => Err("cannot infer an empty array's element type".into()),
     }
@@ -1633,7 +1654,7 @@ mod tests {
             assert_eq!(
                 common_type_hint(&[&literal(text), &literal("-1")], None, &|_, _| Ok(false))
                     .unwrap(),
-                CommonTypeHint::Minimum(Type::Bits {
+                CommonTypeHint::Inferred(Type::Bits {
                     signed: true,
                     width
                 }),

@@ -23,8 +23,8 @@ use crate::import_structs::ImportBackend;
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
-    context_operands, has_common_bit_type, has_concrete_leaf_type, minimum_operand_type,
-    minimum_type, projected_type_compatible, unify_inferred_members,
+    context_operands, has_callback_fold_result, has_common_bit_type, has_concrete_leaf_type,
+    minimum_operand_type, minimum_type, projected_type_compatible, unify_inferred_members,
 };
 use crate::parser::{character_or_bool_digits, explicit_width_hint};
 use crate::warnings::WarningCollector;
@@ -245,6 +245,13 @@ enum WitnessWidths {
     Enclosing,
     WithoutNames,
     None,
+}
+
+/// Where an iteration's result can supply type evidence. Parametric arguments
+/// must have their map input prepared, and use ordinary range inference.
+enum IterationWitnessContext {
+    Sibling,
+    ParametricArgument,
 }
 
 /// A match subject and its patterns, checked independently of the result
@@ -6004,7 +6011,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             // The surrounding array type can supply the element type of an
             // empty map or of a body such as `zero!()`.
             Expr::UnrollMap(_) | Expr::Range { .. } => true,
-            Expr::For(fold) if fold.annotation.is_none() => contains(&fold.seed),
+            Expr::For(fold) if fold.takes_type_from_seed() => contains(&fold.seed),
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
+                callback.accumulator_type.is_none() && callback.result_type.is_none()
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. }) => has_callback_fold_result(value),
             Expr::UnrollFor(fold) if fold.annotation.is_none() => contains(&fold.seed),
             Expr::Struct { .. }
             | Expr::AppliedStruct { .. }
@@ -6058,6 +6069,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         self.concrete_element_type(expr, WitnessWidths::Enclosing)
     }
 
+    /// Check whether a map, range, or fold supplies an independent result type.
+    /// Other operands continue through their ordinary literal-width rules.
+    fn iteration_type_witness(
+        &mut self,
+        expr: &Expr,
+        context: IterationWitnessContext,
+    ) -> Result<Option<bool>, String> {
+        let check_iterable = match context {
+            IterationWitnessContext::Sibling => {
+                matches!(expr, Expr::UnrollMap(_) | Expr::Range { .. })
+            }
+            IterationWitnessContext::ParametricArgument => self.prepared_map_count(expr).is_some(),
+        };
+        if check_iterable || has_callback_fold_result(expr) {
+            self.has_concrete_element_type(expr).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Walk the result edges that can supply a common element type. For a map,
     /// inspect its first result with the actual iteration bindings in scope.
     fn concrete_element_type(
@@ -6070,6 +6101,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         match expr {
             Expr::UnrollMap(map) => self.map_element_type_witness(map),
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
+                Ok(callback.accumulator_type.is_some()
+                    || callback.result_type.is_some()
+                    || self.fold_result_has_type(expr)?)
+            }
+            value @ (Expr::Unary { .. } | Expr::Binary { .. })
+                if has_callback_fold_result(value) =>
+            {
+                self.fold_result_has_type(value)
+            }
             Expr::Range { start, limit, .. } => Ok(self.concrete_element_type(start, widths)?
                 || self.concrete_element_type(limit, widths)?),
             Expr::SelectedOperand(value) => self.concrete_element_type(value, widths),
@@ -6145,6 +6186,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     }
 
     fn common_hint(&mut self, items: &[&Expr]) -> Result<CommonTypeHint, String> {
+        self.common_hint_with_prefix(items, None)
+    }
+
+    /// A partially specialized struct update can constrain the type shared by
+    /// folds and other branches of its base expression.
+    fn common_hint_with_prefix(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[struct_parametrics::BoundStructArgument])>,
+    ) -> Result<CommonTypeHint, String> {
         if items
             .iter()
             .any(|item| self.contains_inferred_aggregate(item))
@@ -6157,11 +6208,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
             }
             for (i, item) in items.iter().enumerate() {
-                if matches!(item, Expr::UnrollMap(_) | Expr::Range { .. })
-                    && self.has_concrete_element_type(item)?
+                if self.iteration_type_witness(item, IterationWitnessContext::Sibling)?
+                    == Some(true)
                 {
                     return Ok(CommonTypeHint::FromExpr(i));
                 }
+            }
+            if items.len() > 1
+                && items.iter().any(|item| has_callback_fold_result(item))
+                && let Some(ty) = self.fold_result_type_with_prefix(items, prefix)?
+            {
+                return Ok(CommonTypeHint::Inferred(ty));
             }
         }
         let widths = self
@@ -6414,7 +6471,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             self.common_hint(items)?
         };
         match hint {
-            CommonTypeHint::Minimum(ty) => items
+            CommonTypeHint::Inferred(ty) => items
                 .iter()
                 .map(|item| self.expr(item, Some(&ty)))
                 .collect(),
@@ -6775,7 +6832,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 }
                 Ok((i, anchor))
             }
-            CommonTypeHint::Minimum(ty) => {
+            CommonTypeHint::Inferred(ty) => {
                 let i = items.len() - 1;
                 Ok((i, self.expr_in_group(items[i], Some(&ty))?))
             }

@@ -7,10 +7,10 @@ use super::{
     BUILTIN_PREFIX, Bindings, BodyChecker, CallbackParam, Declarations, ImportResolver,
     ResultContext, StructTable,
 };
-use crate::ast::{Block, Expr, Stmt, Type};
+use crate::ast::{Block, Expr, ForLoop, SourceNode, Stmt, Type};
 use crate::typed::{ConstantFunctions, TypedExprKind};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 mod calls;
@@ -243,6 +243,15 @@ struct BindingInference<'a, 'm> {
     initial_classes: BTreeMap<usize, Term>,
     contextual_calls: Vec<(*const Expr, Term)>,
     bounds: Vec<(Term, String, Option<*const Expr>)>,
+    /// Joint and late probes can use iterable literals and aggregate seed
+    /// leaves after exact constraints have been collected.
+    fold_literal_defaults: bool,
+    /// A witness test checks native identities in the private resolver. Only a
+    /// complete carry handed to elaboration needs identities in the live one.
+    fold_import_probe_only: bool,
+    /// Literals that determine a fold's iterable when no exact width is
+    /// available. They can constrain even a scalar carry through the step.
+    fold_iterable_literals: Vec<(Term, String)>,
     origin: Option<*const Expr>,
     partial_bits: Vec<(Term, Option<bool>, Option<usize>)>,
     same_width: Vec<(Term, Term)>,
@@ -258,8 +267,8 @@ struct BindingInference<'a, 'm> {
     prior_native_witnesses: &'a BTreeMap<*const Expr, crate::dslx_import::TypeWitness>,
     /// Unobserved record fields grouped by type class and source field name.
     record_fields: BTreeMap<usize, BTreeMap<Member, Vec<calls::RecordField<'m>>>>,
-    /// Fully determined record applications awaiting a request for nominal
-    /// identity.
+    /// Known record argument prefixes, extended by field evidence when a fold
+    /// needs the nominal identity of an open constructor.
     record_applications: BTreeMap<usize, calls::RecordApplication<'m>>,
     /// Closed nominal applications with DSLX dependencies, resolved in the
     /// consumer's registry.
@@ -355,8 +364,13 @@ impl BindingInference<'_, '_> {
             if let Some(ty) = self.deferred_applications.remove(&b.0) {
                 self.deferred_applications.entry(a.0).or_insert(ty);
             }
-            if let Some(application) = self.record_applications.remove(&b.0) {
-                self.record_applications.entry(a.0).or_insert(application);
+            if let Some(application) = self.record_applications.remove(&b.0)
+                && self.record_applications.get(&a.0).is_none_or(|existing| {
+                    (application.is_bound(), application.arguments.len())
+                        > (existing.is_bound(), existing.arguments.len())
+                })
+            {
+                self.record_applications.insert(a.0, application);
             }
             if let Some(fields) = self.record_fields.remove(&b.0) {
                 for (member, declarations) in fields {
@@ -549,6 +563,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         &'s mut self,
         uses_scalar_context: bool,
         prior: &'s Refinements,
+        lookup_names: Option<BTreeSet<&str>>,
     ) -> BindingInference<'s, 'm> {
         let unqualified_builtin_map = self.is_builtin_map("map", |_| false).unwrap_or(false);
         let callbacks = self
@@ -577,6 +592,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             initial_classes: BTreeMap::new(),
             contextual_calls: Vec::new(),
             bounds: Vec::new(),
+            fold_literal_defaults: false,
+            fold_import_probe_only: false,
+            fold_iterable_literals: Vec::new(),
             origin: None,
             partial_bits: Vec::new(),
             same_width: Vec::new(),
@@ -605,17 +623,14 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             block_position: self.block_position,
             shadows: Vec::new(),
         };
-        for (name, ty) in &self.values {
+        let mut add_value = |name: &str, ty: &Type, value: Option<&super::TypedExpr>| {
             let term = infer.canonical(ty);
-            let literal = self
-                .function_values
-                .get(name)
-                .and_then(|typed| match &typed.kind {
-                    TypedExprKind::Literal(value) => Some((typed, value)),
-                    _ => None,
-                });
+            let literal = value.and_then(|typed| match &typed.kind {
+                TypedExprKind::Literal(value) => Some((typed, value)),
+                _ => None,
+            });
             infer.names.insert(
-                name.clone(),
+                name.to_owned(),
                 expressions::Local {
                     ty: term,
                     boolean: literal.and_then(|(_, value)| value.to_bool().ok()),
@@ -627,8 +642,139 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     }),
                 },
             );
+        };
+        if let Some(names) = lookup_names {
+            for &name in &names {
+                if let Some(value) = self
+                    .loop_values
+                    .get(name)
+                    .or_else(|| self.function_values.get(name))
+                {
+                    add_value(name, &value.ty, Some(value));
+                } else if let Some(ty) = self.values.get(name) {
+                    add_value(name, ty, None);
+                }
+            }
+            for name in names {
+                if let Some(alias) = self.local_type_aliases.get(name) {
+                    let term = infer.canonical(&alias.ty);
+                    infer.aliases.insert(name.to_owned(), term);
+                }
+            }
+        } else {
+            for (name, ty) in &self.values {
+                add_value(name, ty, self.function_values.get(name));
+            }
         }
         infer
+    }
+
+    /// Combine exact type evidence from the prepared seed, element and callback
+    /// before elaborating an open accumulator.
+    pub(super) fn fold_carry_type(
+        &mut self,
+        fold: &ForLoop,
+        seed: &Expr,
+        element: Option<&Type>,
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
+    ) -> Result<Option<Type>, String> {
+        let prior = Refinements::default();
+        let annotations = fold.callback().into_iter().flat_map(|callback| {
+            callback
+                .element_type
+                .iter()
+                .chain(&callback.accumulator_type)
+                .chain(&callback.result_type)
+        });
+        let names = [
+            SourceNode::Expression(seed),
+            SourceNode::Expression(&fold.body),
+        ]
+        .into_iter()
+        .chain(
+            element
+                .is_none()
+                .then_some(SourceNode::Iterable(&fold.iterable)),
+        )
+        .chain(annotations.map(SourceNode::Annotation))
+        .flat_map(SourceNode::free_lookup_names)
+        .collect();
+        let mut infer = self.binding_inference(true, &prior, Some(names));
+        let element = element.map(|ty| infer.canonical(ty));
+        let result = infer.counted_result(fold, seed, element, None);
+        if let Some((name, arguments)) = prefix {
+            infer.constrain_record_prefix(result.carry, name, arguments);
+        }
+        infer.fold_type(result.carry, result.seed_literals)
+    }
+
+    /// Combine exact result constraints from folds, their seeds and sibling
+    /// operands, including complementary fields of a partially typed tuple.
+    pub(super) fn fold_result_type(&mut self, items: &[&Expr]) -> Result<Option<Type>, String> {
+        self.fold_result_type_with_prefix(items, None)
+    }
+
+    pub(super) fn fold_result_has_type(&mut self, expr: &Expr) -> Result<bool, String> {
+        Ok(self
+            .probe_fold_result_type(
+                &[expr],
+                None,
+                /* include_defaults= */ false,
+                /* probe_only= */ true,
+            )?
+            .is_some())
+    }
+
+    /// Share an enclosing struct update's arguments with every sibling whose
+    /// result contributes fields to the carry.
+    pub(super) fn fold_result_type_with_prefix(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
+    ) -> Result<Option<Type>, String> {
+        self.probe_fold_result_type(items, prefix, items.len() > 1, /* probe_only= */ false)
+    }
+
+    /// Probe after exact sibling evidence is exhausted. Literal iterable
+    /// elements and aggregate seed leaves can then provide their own widths.
+    pub(super) fn default_fold_result_type(
+        &mut self,
+        items: &[&Expr],
+    ) -> Result<Option<Type>, String> {
+        self.probe_fold_result_type(
+            items, None, /* include_defaults= */ true, /* probe_only= */ false,
+        )
+    }
+
+    fn probe_fold_result_type(
+        &mut self,
+        items: &[&Expr],
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
+        include_defaults: bool,
+        probe_only: bool,
+    ) -> Result<Option<Type>, String> {
+        let prior = Refinements::default();
+        let names = items
+            .iter()
+            .flat_map(|expr| SourceNode::Expression(expr).free_lookup_names())
+            .collect();
+        let mut infer = self.binding_inference(true, &prior, Some(names));
+        infer.fold_import_probe_only = probe_only;
+        let result = infer.fresh();
+        infer.fold_literal_defaults = include_defaults;
+        for expr in items {
+            let operand = infer.expr(expr, None);
+            infer.same(result, operand);
+        }
+        if let Some((name, arguments)) = prefix {
+            infer.constrain_record_prefix(result, name, arguments);
+        }
+        if include_defaults {
+            let minima = 0..infer.bounds.len();
+            infer.fold_type(result, minima)
+        } else {
+            infer.exact_type(result)
+        }
     }
 
     /// Retry constexpr selection when a later use determines a selector input's
@@ -648,7 +794,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut constant_budgets = super::ConstantBudgets::default();
         let mut remaining = super::MAX_TYPE_SIZE;
         loop {
-            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior);
+            let mut infer = self.binding_inference(needs.uses_scalar_context, &prior, None);
             infer.constant_functions = constant_functions.take();
             infer.constant_budgets = std::mem::take(&mut constant_budgets);
             infer.statements(statements);
