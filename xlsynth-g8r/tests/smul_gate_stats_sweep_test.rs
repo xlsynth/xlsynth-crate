@@ -118,10 +118,10 @@ fn validate_smul_by_simulation(gate_fn: &GateFn, operand_width: usize, output_wi
         interesting_values(operand_width)
     };
 
+    let mut sim = gate_sim::PreparedGateSim::new(gate_fn);
     for &lhs in &values {
         for &rhs in &values {
-            let got = gate_sim::eval(
-                gate_fn,
+            let got = sim.eval(
                 &[
                     IrBits::make_ubits(operand_width, lhs).unwrap(),
                     IrBits::make_ubits(operand_width, rhs).unwrap(),
