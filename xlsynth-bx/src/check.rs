@@ -6005,7 +6005,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             // empty map or of a body such as `zero!()`.
             Expr::UnrollMap(_) | Expr::Range { .. } => true,
             Expr::For(fold) if fold.takes_type_from_seed() => contains(&fold.seed),
-            Expr::For(fold) if let Some(callback) = &fold.fold_callback => {
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
                 callback.accumulator_type.is_none() && callback.result_type.is_none()
             }
             value @ (Expr::Unary { .. } | Expr::Binary { .. }) => has_callback_fold_result(value),
@@ -6074,7 +6074,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         match expr {
             Expr::UnrollMap(map) => self.map_element_type_witness(map),
-            Expr::For(fold) if let Some(callback) = &fold.fold_callback => {
+            Expr::For(fold) if let Some(callback) = fold.callback() => {
                 Ok(callback.accumulator_type.is_some()
                     || callback.result_type.is_some()
                     || self.fold_result_has_type(expr)?)

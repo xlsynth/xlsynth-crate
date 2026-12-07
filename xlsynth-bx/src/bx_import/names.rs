@@ -8,10 +8,10 @@ use super::{BUILTIN_MAP, Binding, Names, ReferenceKind, ZeroBinding};
 use crate::ast::{
     BindingPattern, BitTypeAttribute, Block, CallParametricKind, CallParametricRef, CallbackParam,
     ConstDef, EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
-    Function, FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm, MatchPattern,
-    Module, Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt, StructArgument,
-    StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt, TestStmtKind, Type,
-    TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
+    ForSyntax, Function, FunctionParametricRef, InvariantDecl, LetBinding, MapExpr, MatchArm,
+    MatchPattern, Module, Param, ParametricBinding, QuickCheckSignature, StageAnnotation, Stmt,
+    StructArgument, StructDef, StructParametricRef, StructSplat, TestDecl, TestKind, TestStmt,
+    TestStmtKind, Type, TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
     align_call_parametrics,
 };
 use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
@@ -1580,40 +1580,44 @@ impl<'a> Scope<'a> {
     /// Resolve loop inputs outside the body and callback annotations in binder
     /// order.
     fn fold(&mut self, fold: &ForLoop) -> Result<ForLoop, String> {
-        let annotation = self.loop_annotation(&fold.annotation)?;
+        let counted_annotation = match &fold.syntax {
+            ForSyntax::Counted(annotation) => self.loop_annotation(annotation)?,
+            ForSyntax::Callback(_) => None,
+        };
         let iterable = self.iterable(&fold.iterable)?;
         let seed = self.expr(&fold.seed)?;
         let element = copy_pattern(&fold.element, 0)?;
         let accumulator = copy_pattern(&fold.accumulator, 0)?;
         let outer_hardware = self.hardware_callees;
-        if fold.fold_callback.is_some() {
-            self.hardware_callees = None;
-        }
-        let (fold_callback, body) = self.nested(|scope| {
-            let callback = if let Some(cb) = &fold.fold_callback {
-                let accumulator_type = scope.optional_type(&cb.accumulator_type)?;
-                scope.bind_pattern(&accumulator);
-                let element_type = scope.optional_type(&cb.element_type)?;
-                scope.bind_pattern(&element);
-                Some(FoldCallback {
-                    reverse: cb.reverse,
-                    accumulator_type,
-                    element_type,
-                    result_type: scope.optional_type(&cb.result_type)?,
-                })
-            } else {
-                scope.bind_pattern(&element);
-                scope.bind_pattern(&accumulator);
-                None
+        let qualified = self.nested(|scope| {
+            let syntax = match &fold.syntax {
+                ForSyntax::Counted(_) => {
+                    scope.bind_pattern(&element);
+                    scope.bind_pattern(&accumulator);
+                    ForSyntax::Counted(counted_annotation)
+                }
+                ForSyntax::Callback(cb) => {
+                    scope.hardware_callees = None;
+                    let accumulator_type = scope.optional_type(&cb.accumulator_type)?;
+                    scope.bind_pattern(&accumulator);
+                    let element_type = scope.optional_type(&cb.element_type)?;
+                    scope.bind_pattern(&element);
+                    ForSyntax::Callback(FoldCallback {
+                        reverse: cb.reverse,
+                        accumulator_type,
+                        element_type,
+                        result_type: scope.optional_type(&cb.result_type)?,
+                    })
+                }
             };
-            Ok((callback, scope.expr(&fold.body)?))
-        })?;
+            Ok((syntax, scope.expr(&fold.body)?))
+        });
         self.hardware_callees = outer_hardware;
+        let (syntax, body) = qualified?;
         Ok(ForLoop {
             element,
             accumulator,
-            annotation,
-            fold_callback,
+            syntax,
             iterable,
             body,
             seed,

@@ -3,8 +3,8 @@
 use super::conditions::ScalarConstant;
 use super::{BindingInference, InferredLiteral, Member, Term};
 use crate::ast::{
-    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, LetBinding, MatchPattern, ScopeStatement,
-    Stmt, Type, UnaryOp, WidthSliceType,
+    BinaryOp, BindingPattern, Expr, ForIterable, ForLoop, ForSyntax, LetBinding, MatchPattern,
+    ScopeStatement, Stmt, Type, UnaryOp, WidthSliceType,
 };
 use crate::infer_literal::has_common_bit_type;
 use crate::typed::{TypedExpr, TypedExprKind};
@@ -283,11 +283,11 @@ impl BindingInference<'_, '_> {
         binding: Option<&str>,
     ) {
         self.scoped(|this| {
-            if let Some((element_ty, carry_ty)) = &fold.annotation {
+            if let ForSyntax::Counted(Some((element_ty, carry_ty))) = &fold.syntax {
                 this.require(element, element_ty);
                 this.require(carry, carry_ty);
             }
-            let callback = fold.fold_callback.as_ref();
+            let callback = fold.callback();
             if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
                 this.require(carry, ty);
             }
@@ -296,11 +296,7 @@ impl BindingInference<'_, '_> {
                 this.require(element, ty);
             }
             this.pattern(&fold.element, element, None);
-            if let Some(ty) = fold
-                .fold_callback
-                .as_ref()
-                .and_then(|c| c.result_type.as_ref())
-            {
+            if let Some(ty) = callback.and_then(|c| c.result_type.as_ref()) {
                 this.require(carry, ty);
             }
             let body = this.expr(&fold.body, binding);

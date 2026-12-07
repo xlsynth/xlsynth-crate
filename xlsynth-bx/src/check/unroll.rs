@@ -4,8 +4,8 @@ use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
-    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, MapExpr, ScopeStatement,
-    StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
+    BindingPattern, CallParametricKind, CallParametricRef, ForIterable, ForSyntax, MapExpr,
+    ScopeStatement, StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
     align_call_parametrics,
 };
 use crate::infer_literal::BindingWidths;
@@ -2362,14 +2362,14 @@ impl BodyChecker<'_, '_> {
             }
             Expr::For(fold) => {
                 self.check_iterable_names(&fold.iterable, locals)?;
-                if let Some((element, carry)) = &fold.annotation {
+                if let ForSyntax::Counted(Some((element, carry))) = &fold.syntax {
                     self.check_type_names(element, locals)?;
                     self.check_type_names(carry, locals)?;
                 }
                 self.check_expr_names(&fold.seed, locals)?;
                 let mut names = locals.nested();
                 self.validate_loop_binders(&fold.element, &fold.accumulator)?;
-                let callback = fold.fold_callback.as_ref();
+                let callback = fold.callback();
                 if let Some(ty) = callback.and_then(|c| c.accumulator_type.as_ref()) {
                     self.check_type_names(ty, &names)?;
                 }

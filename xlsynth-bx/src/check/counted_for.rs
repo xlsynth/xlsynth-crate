@@ -78,26 +78,20 @@ impl BodyChecker<'_, '_> {
         context: CarryContext,
     ) -> Result<TypedExpr, String> {
         self.validate_loop_binders(&fold.element, &fold.accumulator)?;
-        let callback = fold.fold_callback.as_ref();
+        let callback = fold.callback();
+        let (element_annotation, carry_annotation) = fold.syntax.parameter_types();
         // An independent annotation can size a literal iterable. A dimension
         // referencing the first lambda parameter needs the actual carry type.
-        let callback_element = callback.and_then(|c| c.element_type.as_ref());
-        let dependent_element = callback_element.filter(|ty| {
-            matches!(&fold.accumulator, BindingPattern::Name(acc) if
+        let dependent_element = element_annotation.filter(|ty| {
+            callback.is_some()
+                && matches!(&fold.accumulator, BindingPattern::Name(acc) if
                 SourceNode::Annotation(ty).free_lookup_names().any(|name| name == acc))
         });
-        let element_ty = fold
-            .annotation
-            .as_ref()
-            .map(|(e, _)| e)
-            .or(callback_element.filter(|_| dependent_element.is_none()))
+        let element_ty = element_annotation
+            .filter(|_| dependent_element.is_none())
             .map(|ty| self.source_type(ty))
             .transpose()?;
-        let carry_ty = fold
-            .annotation
-            .as_ref()
-            .map(|(_, a)| a)
-            .or_else(|| callback?.accumulator_type.as_ref())
+        let carry_ty = carry_annotation
             .map(|ty| self.source_type(ty))
             .transpose()?;
         let iteration = self.counted_iteration(&fold.iterable, element_ty.as_ref())?;
@@ -367,11 +361,7 @@ impl BodyChecker<'_, '_> {
             if dependent_element.is_none() {
                 self.bind_pattern(&fold.accumulator, name(accumulator), None, &mut saved)?;
             }
-            if let Some(ty) = fold
-                .fold_callback
-                .as_ref()
-                .and_then(|c| c.result_type.as_ref())
-            {
+            if let Some(ty) = fold.callback().and_then(|c| c.result_type.as_ref()) {
                 let result = self.source_type(ty)?;
                 if !compatible(&result, &accumulator.ty) {
                     return Err(format!(

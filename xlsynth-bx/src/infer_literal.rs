@@ -585,7 +585,7 @@ fn collect_minimum_with_calls(
             return collect_fold_seed(&fold.seed, "for", minimum, calls);
         }
         Expr::For(fold)
-            if let Some(callback) = &fold.fold_callback
+            if let Some(callback) = fold.callback()
                 && callback.accumulator_type.is_none()
                 && callback.result_type.is_none()
                 && matches!(calls, MinimumContext::Siblings(_)) =>
@@ -1559,7 +1559,7 @@ pub(crate) fn has_concrete_leaf_type(
 /// expression, including operands that share its type.
 pub(crate) fn has_callback_fold_result(expr: &Expr) -> bool {
     match expr {
-        Expr::For(fold) => fold.fold_callback.is_some(),
+        Expr::For(fold) => fold.callback().is_some(),
         Expr::Unary { value, .. }
         | Expr::Binary {
             op: BinaryOp::Shr | BinaryOp::Shl,

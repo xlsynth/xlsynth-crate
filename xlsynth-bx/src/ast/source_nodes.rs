@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use super::{
-    BindingPattern, Expr, ForIterable, LetBinding, ScopeStatement, Stmt, StructArgument, TestStmt,
-    TestStmtKind, Type, WidthSliceType,
+    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, Stmt, StructArgument,
+    TestStmt, TestStmtKind, Type, WidthSliceType,
 };
 use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
 
@@ -226,22 +226,23 @@ impl<'a> SourceNode<'a> {
                 Expr::For(fold) => {
                     pending.leave_scope();
                     pending.push(Expression(&fold.body));
-                    if let Some(callback) = &fold.fold_callback {
-                        pending.extend(callback.result_type.iter().map(Annotation));
-                        pending.bind_pattern(&fold.element);
-                        pending.extend(callback.element_type.iter().map(Annotation));
-                        pending.bind_pattern(&fold.accumulator);
-                        pending.extend(callback.accumulator_type.iter().map(Annotation));
-                        pending.push(Expression(&fold.seed));
-                        pending.push(Iterable(&fold.iterable));
-                    } else {
-                        pending.push_loop_inputs(
+                    match &fold.syntax {
+                        ForSyntax::Counted(annotation) => pending.push_loop_inputs(
                             &fold.element,
                             &fold.accumulator,
-                            &fold.annotation,
+                            annotation,
                             &fold.iterable,
                             &fold.seed,
-                        );
+                        ),
+                        ForSyntax::Callback(callback) => {
+                            pending.extend(callback.result_type.iter().map(Annotation));
+                            pending.bind_pattern(&fold.element);
+                            pending.extend(callback.element_type.iter().map(Annotation));
+                            pending.bind_pattern(&fold.accumulator);
+                            pending.extend(callback.accumulator_type.iter().map(Annotation));
+                            pending.push(Expression(&fold.seed));
+                            pending.push(Iterable(&fold.iterable));
+                        }
                     }
                 }
                 Expr::Map(map) => {

@@ -17,12 +17,12 @@ use xlsynth_pir::{IrBits, IrValue};
 use crate::BxWarningKind;
 use crate::ast::{
     BinaryOp, BindingPattern, Block, BlockSource, BodyOrigins, BodySpans, CallbackParam, ConstDef,
-    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop, Function,
-    InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm, MatchPattern, Module,
-    OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition, SourceSpan,
-    StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef, StructParametricKind,
-    StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp, UnrollFor, UnrollMap,
-    UsePath, WidthSliceType,
+    EnumDef, EnumMember, Expr, ExternBlock, ExternFn, FoldCallback, ForIterable, ForLoop,
+    ForSyntax, Function, InvariantDecl, InvariantLemma, LetBinding, MapExpr, MatchArm,
+    MatchPattern, Module, OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition,
+    SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
+    StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
+    UnrollFor, UnrollMap, UsePath, WidthSliceType,
 };
 use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
 
@@ -3917,8 +3917,7 @@ impl<'s> Parser<'s> {
             Expr::For(Box::new(ForLoop {
                 element: head.element,
                 accumulator: head.accumulator,
-                annotation: head.annotation,
-                fold_callback: None,
+                syntax: ForSyntax::Counted(head.annotation),
                 iterable,
                 body: body.value,
                 seed: seed.value,
@@ -5521,8 +5520,7 @@ impl<'s> Parser<'s> {
             Expr::For(Box::new(ForLoop {
                 element: BindingPattern::Name(element.name),
                 accumulator: BindingPattern::Name(accumulator.name),
-                annotation: None,
-                fold_callback: Some(FoldCallback {
+                syntax: ForSyntax::Callback(FoldCallback {
                     reverse,
                     accumulator_type: accumulator.ty,
                     element_type: element.ty,
@@ -9302,8 +9300,8 @@ block wrapper(clk, xs: u8[2], x: u16) -> u16 {
             width: 16,
         };
         assert_eq!(
-            fold.fold_callback,
-            Some(FoldCallback {
+            fold.syntax,
+            ForSyntax::Callback(FoldCallback {
                 reverse: true,
                 accumulator_type: Some(carry.clone()),
                 element_type: None,
@@ -9325,9 +9323,7 @@ fn fold(a:u8, b:u8, c:u8) -> u8 { a + b + c }
 fn after(a:u8, b:u8) -> u8 { fold(a, b, (a | b)) }
 "#,
         )?;
-        assert!(
-            matches!(&module.functions[0].body, Expr::For(fold) if fold.fold_callback.is_some())
-        );
+        assert!(matches!(&module.functions[0].body, Expr::For(fold) if fold.callback().is_some()));
         for call in [&module.blocks[0].output, &module.functions[2].body] {
             assert!(matches!(call, Expr::Call { name, args } if name == "fold"
                 && matches!(args.as_slice(), [Expr::Name(_), Expr::Name(_), Expr::Binary { .. }])));
@@ -9641,7 +9637,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
         );
         assert!(matches!(&fold.accumulator, BindingPattern::Tuple(fields) if fields.len() == 2));
         assert!(
-            matches!(&fold.annotation, Some((Type::Tuple(items), Type::Tuple(carry))) if items.len() == 3 && carry.len() == 2)
+            matches!(&fold.syntax, ForSyntax::Counted(Some((Type::Tuple(items), Type::Tuple(carry)))) if items.len() == 3 && carry.len() == 2)
         );
         assert!(
             matches!(&fold.iterable, ForIterable::Array(Expr::Field { name, .. }) if name == "1")

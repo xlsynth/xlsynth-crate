@@ -660,7 +660,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         element: &Type,
     ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
-        let annotations = fold.fold_callback.iter().flat_map(|callback| {
+        let annotations = fold.callback().into_iter().flat_map(|callback| {
             callback
                 .element_type
                 .iter()

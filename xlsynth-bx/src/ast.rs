@@ -1033,8 +1033,7 @@ pub struct MapExpr {
 pub struct ForLoop {
     pub element: BindingPattern,
     pub accumulator: BindingPattern,
-    pub annotation: Option<(Type, Type)>,
-    pub fold_callback: Option<FoldCallback>,
+    pub syntax: ForSyntax,
     pub iterable: ForIterable,
     pub body: Expr,
     pub seed: Expr,
@@ -1044,7 +1043,36 @@ impl ForLoop {
     /// Whether carry inference may substitute the seed for the loop result.
     /// Callback folds can additionally obtain a concrete type from their step.
     pub(crate) fn takes_type_from_seed(&self) -> bool {
-        self.annotation.is_none() && self.fold_callback.is_none()
+        matches!(self.syntax, ForSyntax::Counted(None))
+    }
+
+    pub(crate) fn callback(&self) -> Option<&FoldCallback> {
+        match &self.syntax {
+            ForSyntax::Counted(_) => None,
+            ForSyntax::Callback(callback) => Some(callback),
+        }
+    }
+}
+
+/// An explicit `for` declares both binder types together. A fold callback
+/// may annotate each parameter and its result independently.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ForSyntax {
+    Counted(Option<(Type, Type)>),
+    Callback(FoldCallback),
+}
+
+impl ForSyntax {
+    /// The declared element and accumulator types, in loop order.
+    pub(crate) fn parameter_types(&self) -> (Option<&Type>, Option<&Type>) {
+        match self {
+            Self::Counted(None) => (None, None),
+            Self::Counted(Some((element, carry))) => (Some(element), Some(carry)),
+            Self::Callback(callback) => (
+                callback.element_type.as_ref(),
+                callback.accumulator_type.as_ref(),
+            ),
+        }
     }
 }
 
