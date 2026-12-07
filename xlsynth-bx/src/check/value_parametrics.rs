@@ -2332,7 +2332,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         let exprs: Vec<_> = operands.iter().map(|(expr, _)| *expr).collect();
         for expr in &exprs {
+            // Once exact argument and callback evidence is exhausted, check
+            // a fold normally so its iterable and aggregate seed can supply
+            // their ordinary literal widths.
             if super::has_aggregate_literal(expr)
+                || super::has_callback_fold_result(expr)
                 || self.concrete_element_type(expr, WitnessWidths::None)?
                 || aggregate_member && minimum_operand_type(expr, self.common_widths())?.is_some()
             {

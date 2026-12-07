@@ -101,8 +101,12 @@ impl BodyChecker<'_, '_> {
             CarryContext::Prepared(seed) => Some(&seed.ty),
             CarryContext::StructPrefix { .. } => None,
         });
-        let inferred_carry = if dependent_carry.is_some() && given_carry.is_none() {
-            self.fold_carry_type(fold, &fold.seed, None)?
+        let prefix = match &context {
+            CarryContext::StructPrefix { name, args } if callback.is_some() => Some((*name, *args)),
+            _ => None,
+        };
+        let mut inferred_carry = if dependent_carry.is_some() && given_carry.is_none() {
+            self.fold_carry_type(fold, &fold.seed, None, prefix)?
         } else {
             None
         };
@@ -129,21 +133,26 @@ impl BodyChecker<'_, '_> {
         };
         let deferred_element = element_annotation.filter(|_| element_ty.is_none());
         let iteration = self.counted_iteration(&fold.iterable, element_ty.as_ref())?;
+        // The update can bind a prefix and the callback can bind the rest. If
+        // this leaves the carry open, loop_seed still checks the seed with the
+        // update's prefix.
+        if prefix.is_some() && given_carry.is_none() && inferred_carry.is_none() {
+            inferred_carry = self.fold_carry_type(fold, &fold.seed, Some(&iteration.ty), prefix)?;
+        }
         let seed = self.loop_seed(
             &fold.seed,
-            carry_ty.as_ref(),
+            carry_ty.as_ref().or(inferred_carry.as_ref()),
             context,
             |checker, carry_hint| {
                 if callback.is_none() && carry_hint.is_none() && minimum_type(&fold.seed)?.is_some() {
                     return Err("for needs a typed seed or accumulator for an implicit literal result".into());
                 }
                 checker.with_prepared_value(&fold.seed, |checker, seed| {
-                    let carry_hint = carry_hint.or(inferred_carry.as_ref());
                     let inferred = if callback.is_some() && carry_hint.is_none()
                         && (!checker.has_concrete_element_type(seed)?
                             || checker.contains_inferred_aggregate(seed))
                     {
-                        checker.fold_carry_type(fold, seed, Some(&iteration.ty))?
+                        checker.fold_carry_type(fold, seed, Some(&iteration.ty), None)?
                     } else {
                         None
                     };

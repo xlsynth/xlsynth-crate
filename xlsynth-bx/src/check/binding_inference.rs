@@ -668,6 +668,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         fold: &ForLoop,
         seed: &Expr,
         element: Option<&Type>,
+        prefix: Option<(&str, &[super::struct_parametrics::BoundStructArgument])>,
     ) -> Result<Option<Type>, String> {
         let prior = Refinements::default();
         let annotations = fold.callback().into_iter().flat_map(|callback| {
@@ -693,6 +694,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         let mut infer = self.binding_inference(true, &prior, Some(names));
         let element = element.map(|ty| infer.canonical(ty));
         let result = infer.counted_result(fold, seed, element, None);
+        if let Some((name, arguments)) = prefix {
+            infer.constrain_record_prefix(result.carry, name, arguments);
+        }
         infer.fold_type(result.carry, result.seed_literals)
     }
 

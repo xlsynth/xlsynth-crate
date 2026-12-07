@@ -126,6 +126,26 @@ const_assert!(WRAPPED == [u8:0, u8:4]);
 }
 
 #[test]
+fn generic_calls_use_the_same_fold_type_as_a_bound_result() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+fn id<T: type>(x: T) -> T { x }
+fn first<T: type>(a: T, b: T) -> T { a }
+const VAL = fold([u8:3], (1, zero!()), |a, x| (a.0, x));
+const WRAP = id(fold([u8:3], (1, zero!()), |a, x| (a.0, x)));
+const SUM = id(fold([1, 2], zero!(), |a, x| a + x));
+const RANGE = id(rfold(1..3, zero!(), |a, x| a + x));
+const WIDE = first(fold([u8:3], (1, zero!()), |a, x| (a.0, x)), (u16:2, u8:7));
+const_assert!(WRAP == id(VAL) && WRAP == (u1:1, u8:3));
+const_assert!(SUM == u2:3 && RANGE == u2:3);
+const_assert!(WIDE == (u16:1, u8:3));
+"#;
+    check_module(&parse_module(source)?)?;
+    let ambiguous = "fn id<T: type>(x: T) -> T { x } const BAD = id(fold([u8:3], 1, |a, x| a));";
+    assert!(check_module(&parse_module(ambiguous)?).is_err());
+    Ok(())
+}
+
+#[test]
 fn runtime_folds_emit_counted_loops_and_capture_block_inputs() -> Result<(), Box<dyn Error>> {
     let source = r#"
 #[allow(combinational_block)]
@@ -341,5 +361,39 @@ const_assert!(CONTEXT == [(u16:1, u8:3), (u16:2, u8:1)]);
     check_module(&parse_module(source)?)?;
     let ambiguous = "const R = fold([u8:3], 1, |a, x| a);";
     assert!(check_module(&parse_module(ambiguous)?).is_err());
+    Ok(())
+}
+
+#[test]
+fn fold_splat_bases_combine_struct_prefixes_with_callback_fields() -> Result<(), Box<dyn Error>> {
+    let source = r#"
+struct Tagged<N: u32, T: type> { tag: uN[N], payload: T }
+struct Row<T: type, N: u32> { payload: T, tag: uN[N] }
+const XS = [u8:3];
+const BASE = fold(XS, zero!(), |a, x| Tagged<4> { tag: 1, payload: x });
+const BOUND = Tagged<4> { tag: 2, ..BASE };
+const INLINE = Tagged<4> { tag: 2, ..fold(XS, zero!(), |a, x| Tagged<4> { tag: 1, payload: x }) };
+const OPEN = Tagged<4> { tag: 2, ..rfold(XS, zero!(), |a, x| Tagged { tag: 1, payload: x }) };
+const SEED = Tagged<4> { tag: 2, ..fold(XS, Tagged { tag: 1, payload: u8:3 }, |a, x| a) };
+const TYPE_PREFIX = Row<u16> { payload: 7, ..fold(XS, zero!(), |a, x| Row { payload: 1, tag: x }) };
+const_assert!(BOUND == INLINE && INLINE == OPEN && OPEN == SEED);
+const_assert!(TYPE_PREFIX.tag == u8:3 && TYPE_PREFIX.payload == u16:7);
+"#;
+    check_module(&parse_module(source)?)?;
+    for callback in [
+        "Tagged<5> { tag: 1, payload: x }",
+        "Tagged { tag: u5:1, payload: x }",
+    ] {
+        let conflict = format!(
+            r#"
+struct Tagged<N: u32, T: type> {{ tag: uN[N], payload: T }}
+const R = Tagged<4> {{ tag: 2, ..fold([u8:3], zero!(), |a, x| {callback}) }};
+"#
+        );
+        assert!(
+            check_module(&parse_module(&conflict)?).is_err(),
+            "accepted {callback}"
+        );
+    }
     Ok(())
 }

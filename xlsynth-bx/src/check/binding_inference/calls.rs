@@ -1527,6 +1527,43 @@ impl<'m> BindingInference<'_, 'm> {
         Some(ty)
     }
 
+    /// Add an enclosing struct update's checked arguments to the carry class.
+    /// A constructor in the seed or callback supplies its remaining fields.
+    pub(super) fn constrain_record_prefix(
+        &mut self,
+        carry: Term,
+        name: &str,
+        arguments: &[BoundStructArgument],
+    ) {
+        let Some(declaration) = self.structs.template(name) else {
+            // Imported constructors retain their resolver's nominal identity.
+            return;
+        };
+        let record = self.fresh();
+        for (index, argument) in arguments.iter().enumerate() {
+            let term = self.member(record, Member::RecordArgument(name.into(), index));
+            match argument {
+                BoundStructArgument::Type(ty) => {
+                    let ty = self.canonical(ty);
+                    self.same(term, ty);
+                }
+                BoundStructArgument::Value(value) => self.partial_bits.push((
+                    term,
+                    value.value.to_bool().ok(),
+                    value.value.as_bits().ok().and_then(ir_bits_to_usize),
+                )),
+            }
+        }
+        self.record_applications.insert(
+            record.0,
+            RecordApplication {
+                declaration,
+                arguments: arguments.to_vec(),
+            },
+        );
+        self.same(carry, record);
+    }
+
     /// Expand the requested field for each declaration that supplied its type.
     /// Nested records acquire constraints as their own fields are observed.
     pub(super) fn constrain_record_field(
