@@ -3,12 +3,12 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog_with_register_names};
-use xlsynth_pir::IrValue;
-use xlsynth_pir::block_inline::{
-    HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
+use xlsynth_codegen::{
+    BlockCodegenOptions, MAX_RTL_EXPANSION_NODES, emit_system_verilog_with_register_names,
+    flatten_block_for_codegen,
 };
-use xlsynth_pir::block_invoke_inline::{BlockInvokeInliner, inline_block_invokes_in_package};
+use xlsynth_pir::IrValue;
+use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::ir::{Block, NaryOp, Node, NodePayload, NodeRef, Package, Type};
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_value_utils::{
@@ -62,17 +62,9 @@ pub(super) struct Simulation {
     settled: Option<BTreeMap<String, Value4>>,
 }
 
-/// Resolves helper return fields before connecting ports between instances.
-fn flatten_with_inlined_invokes(package: &Package, top: &str) -> Result<Package, String> {
-    let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let mut package = inline_block_invokes_in_package(hierarchy)?;
-    inline_all_blocks_with_scheduling(&mut package, HierarchySchedule::TupleFields)?;
-    Ok(package)
-}
-
 impl Simulation {
     pub(super) fn new(package: &Package, top: &str) -> Result<Self, String> {
-        let package = flatten_with_inlined_invokes(package, top)?;
+        let package = flatten_block_for_codegen(package, top).map_err(|e| e.to_string())?;
         Self::compile_rtl(Cow::Owned(package), top, None)
     }
 
@@ -80,7 +72,6 @@ impl Simulation {
     pub(super) fn from_flattened(package: &Package, top: &str) -> Result<Self, String> {
         // Only the RTL cross-check unrolls loops and maps. PIR evaluates them
         // directly. Ordinary function inlining does not need this budget.
-        const MAX_UNROLLED_NODES: usize = 65_536;
         let has_loops = package.members.iter().any(|member| {
             member.graph().nodes.iter().any(|node| {
                 matches!(
@@ -91,7 +82,7 @@ impl Simulation {
         });
         let mut inliner = BlockInvokeInliner::new(package)?;
         let block = if has_loops {
-            inliner.inline_block_with_unrolling(top, MAX_UNROLLED_NODES)?
+            inliner.inline_block_with_unrolling(top, MAX_RTL_EXPANSION_NODES)?
         } else {
             inliner.inline_block(top)?
         };
@@ -717,7 +708,7 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
     }
 
     #[test]
-    fn counted_loops_in_dut_helpers_report_the_codegen_limitation() -> Result<(), String> {
+    fn clocked_dut_samples_a_counted_loop_in_a_helper() -> Result<(), ExecutionError> {
         let source = r#"
 fn sum(words: u8[2]) -> u8 {
     for (word, acc) in words { word + acc }(u8:0)
@@ -729,13 +720,41 @@ block sample(clk, words: u8[2]) -> u8 {
 }
 "#;
         let package = compile(source, empty_package("design"), ResetBehavior::default())?;
-        assert_eq!(
-            Simulation::new(&package, "sample").err().as_deref(),
-            Some(
-                "counted_for is not supported in `sample`; unroll loops before block2sv code generation"
-            ),
-        );
+        let mut sim = Simulation::new(&package, "sample")?;
+        let words = IrValue::parse_typed("[bits[8]:4, bits[8]:7]").map_err(|e| e.to_string())?;
+        sim.drive("words", &words)?;
+        sim.tick()?;
+        assert_eq!(sim.output(0)?, IrValue::make_ubits(8, 11).unwrap());
         Ok(())
+    }
+
+    #[test]
+    fn clocked_loop_budget_counts_nested_child_instances() {
+        let package = parse_xls_ir_package(
+            r#"package repeated
+fn step(i: bits[16] id=1, carry: bits[1] id=2) -> bits[1] {
+    ret carry: bits[1] = param(name=carry, id=2)
+}
+block leaf() {
+    seed: bits[1] = literal(value=0, id=3)
+    fold: bits[1] = counted_for(seed, trip_count=8193, stride=1, body=step, id=4)
+}
+block pair() {
+    instantiation a(block=leaf, kind=block)
+    instantiation b(block=leaf, kind=block)
+}
+top block harness() {
+    instantiation left(block=pair, kind=block)
+    instantiation right(block=pair, kind=block)
+}
+"#,
+        )
+        .unwrap();
+        // The flat test circuit contains four copies of the same leaf.
+        assert_eq!(
+            Simulation::new(&package, "harness").err().as_deref(),
+            Some("expanding calls in block 'leaf' exceeds the budget of 16384 additional IR nodes")
+        );
     }
 
     #[test]

@@ -2464,7 +2464,7 @@ top block no_iterations(seed: bits[8], result: bits[8]) {
 }
 
 #[test]
-fn invokes_of_zero_width_counted_loops_are_rejected() {
+fn prepares_invokes_of_zero_width_counted_loops_for_both_layouts() {
     let ir = r#"package nested_counted_loop
 
 fn body(index: bits[2] id=1, carry: bits[0] id=2) -> bits[0] {
@@ -2488,12 +2488,8 @@ top block caller(empty: bits[0], out: bits[0]) {
             layout,
             ..BlockCodegenOptions::default()
         };
-        assert_eq!(
-            emit_system_verilog(&expanded, &options).unwrap_err(),
-            BlockCodegenError::Unsupported(
-                "counted_for is not supported in `caller`; unroll loops before block2sv code generation".to_owned()
-            )
-        );
+        let generated = support::TestRtl::emit(&expanded, &options);
+        xlsynth_test_helpers::assert_valid_sv(&generated);
     }
 }
 

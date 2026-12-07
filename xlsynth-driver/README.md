@@ -754,12 +754,14 @@ xlsynth-driver block2fn \
 Emits an XLS block IR package as synthesizable SystemVerilog using the native
 Rust block emitter. Existing registers, resets, load enables, and hierarchy are
 preserved. Each register must have exactly one write node. Before emission,
-the driver inlines ordinary `invoke` nodes throughout the selected block hierarchy,
-including nested calls. It verifies the expanded IR so combinational loop checks
-see the inputs each function actually uses. The Rust emitter requires callers to
-inline invokes in the blocks they pass for emission. Use an
-explicit external instantiation for a function marked `#[ffi_proto]`. Lower
-`map` operations and unroll `counted_for` loops before emission.
+the driver inlines ordinary `invoke` nodes, unrolls `counted_for` loops, and
+expands `map` operations in emitted modules and their helpers.
+When unrolling is needed, expansion can add up to 65,536 IR nodes across
+those modules, including nodes copied from nested calls. The driver verifies
+the expanded IR so combinational loop checks see the inputs each function
+actually uses. Rust callers can run
+`xlsynth_codegen::inline_invokes_for_codegen` before emission. Use an explicit
+external instantiation for a function marked `#[ffi_proto]`.
 
 For a SystemVerilog module with a block IR behavioral model, use
 `instantiation u(block=model, kind=behavioral_extern_block)`. The RTL module
@@ -4920,8 +4922,8 @@ else branch and writes `1`. XLS block IR represents reset as a single bit.
 
 The block IR package retains the stage and helper function definitions. The stitcher
 recursively expands ordinary calls in the top block. A call to an FFI function
-requires an explicit external instantiation. Expand `map` and unroll `counted_for`
-before rendering stages that use them with `block2sv`.
+requires an explicit external instantiation. `block2sv` expands `map` and
+`counted_for` operations when preparing the stages for RTL.
 
 Tokens occupy no bits in a packed data port or register. To pack an array
 with data bits, the wrapper uses `array_index`, whose result type must be

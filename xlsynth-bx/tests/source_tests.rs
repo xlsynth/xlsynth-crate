@@ -149,13 +149,13 @@ use cells;
 
 #[test]
 fn a_constant_array_factory_can_use_counted_for_inside_a_clocked_fold() -> Result<(), String> {
-    let report = run(r#"
+    let source = r#"
 fn offsets<N: u32>() -> u8[N] {
     for (i, xs) in u32:0..N { update(xs, i, (i as u8) + u8:1) }(zero!<u8[N]>())
 }
 block fold(clk, x: u8) -> u8 {
     reg q: u8 = 0;
-    q := unroll_for! (n, acc) in offsets<3>() { acc * u8:2 + n }(x);
+    q := for (n, acc) in offsets<3>() { acc * u8:2 + n }(x);
     q
 }
 #[test] block trial() {
@@ -165,9 +165,13 @@ block fold(clk, x: u8) -> u8 {
     tick!();
     assert_eq(folded, u8:27);
 }
-"#)?;
-    assert_eq!(report.tests.len(), 1);
-    assert_eq!(report.tests[0].failure, None);
+"#;
+    let structural_fold = source.replace("q := for", "q := unroll_for!");
+    for design in [source, &structural_fold] {
+        let report = run(design)?;
+        assert_eq!(report.tests.len(), 1);
+        assert_eq!(report.tests[0].failure, None);
+    }
     Ok(())
 }
 

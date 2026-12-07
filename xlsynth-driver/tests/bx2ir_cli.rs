@@ -1150,23 +1150,32 @@ fn data_dependent_assertions_and_failures_report_the_original_operation() -> Res
 }
 
 #[test]
-fn imported_dslx_logic_runs_at_the_bx_register_boundary() -> Result<()> {
+fn imported_dslx_counted_loop_runs_at_the_bx_register_boundary() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::create_dir(root.join("empty"))?;
     fs::create_dir(root.join("library"))?;
     fs::write(
         root.join("library/arithmetic.x"),
-        "pub fn increment(x: u8) -> u8 { x + u8:1 }",
+        r#"pub fn fold(x: u8) -> u8 {
+    for (i, acc): (u32, u8) in u32:0..u32:3 { acc * 2 + (i as u8) }(x)
+}"#,
     )?;
     fs::write(
         root.join("design.bx"),
-        r#"use arithmetic::increment;
-fn bump(x: u8) -> u8 { increment(x) }
+        r#"use arithmetic::fold;
+fn reduce(x: u8) -> u8 { fold(x) }
 block registered_sum(clk, x: u8) -> u8 {
     reg q: u8;
-    q := bump(x);
+    q := reduce(x);
     q
+}
+#[test] block reduction() {
+    reg x: u8;
+    let result = registered_sum(x);
+    x := u8:7;
+    tick!();
+    assert_eq(result, u8:60);
 }"#,
     )?;
     let ir = stdout(
@@ -1186,7 +1195,13 @@ block registered_sum(clk, x: u8) -> u8 {
             .iter()
             .all(|node| !matches!(node.payload, NodePayload::Invoke { .. }))
     );
-    let helper = package.get_fn("bump").context("missing BX helper")?;
+    assert!(
+        block
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::CountedFor { trip_count: 3, .. }))
+    );
+    let helper = package.get_fn("reduce").context("missing BX helper")?;
     assert!(
         helper
             .nodes
@@ -1200,7 +1215,7 @@ block registered_sum(clk, x: u8) -> u8 {
     let mut runner = FixtureRunner::new(&module).unwrap();
     let x = runner.port_bindings().input_with_width("x", 8).unwrap();
     let mut previous = None;
-    for (input, expected) in [(7, 8), (255, 0)] {
+    for (input, expected) in [(7, 60), (255, 252)] {
         let edge = runner
             .step_cycle_with_drive(&mut [], |drive| drive.set_u64(&x, input))
             .unwrap();
@@ -1208,6 +1223,13 @@ block registered_sum(clk, x: u8) -> u8 {
         assert_eq!(edge.outputs["out"].to_u64_if_known(), Some(expected));
         previous = Some(expected);
     }
+    assert_eq!(
+        stdout(
+            root,
+            &["bx-test", "design.bx", "--dslx-path", "empty;library"]
+        )?,
+        "test reduction ... ok\n1 passed; 0 failed\n"
+    );
     Ok(())
 }
 
