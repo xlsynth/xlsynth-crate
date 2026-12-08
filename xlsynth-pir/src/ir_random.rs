@@ -1858,14 +1858,15 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         {
             return false;
         }
-        self.can_create_counted_for_body()
+        self.can_create_counted_for_body(generator)
             || !self.reusable_counted_for_bodies(generator).is_empty()
     }
 
-    fn can_create_counted_for_body(&self) -> bool {
+    fn can_create_counted_for_body(&self, generator: &FunctionGenerator<'_>) -> bool {
         self.next_function_index < self.options.max_functions
             && self.options.max_params >= 2
             && self.options.max_nodes >= 2
+            && !generator.signature_eligible_types().is_empty()
     }
 
     fn try_emit_counted_for(
@@ -1874,7 +1875,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         nested_iteration_budget: usize,
     ) -> Result<Option<NodeRef>, GenerationError> {
         let existing = self.reusable_counted_for_bodies(generator);
-        let can_create = self.can_create_counted_for_body();
+        let can_create = self.can_create_counted_for_body(generator);
         if existing.is_empty() && !can_create {
             return Ok(None);
         }
@@ -1905,14 +1906,14 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         nested_iteration_budget: usize,
     ) -> Result<CountedForEmission, GenerationError> {
         let attributes = self.random_new_counted_for_attributes(nested_iteration_budget);
-        let init = generator.choose_any_ref(self.source);
+        let init = generator.choose_signature_eligible_ref(self.source);
         let max_invariant_args = self
             .options
             .max_params
             .min(self.options.max_nodes)
             .saturating_sub(2);
         let invariant_args: Vec<NodeRef> = (0..choose_count(self.source, max_invariant_args + 1))
-            .map(|_| generator.choose_any_ref(self.source))
+            .map(|_| generator.choose_signature_eligible_ref(self.source))
             .collect();
         let mut params = vec![
             Type::Bits(attributes.induction_width),
@@ -2016,7 +2017,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         &mut self,
         generator: &FunctionGenerator<'_>,
     ) -> FunctionSignature {
-        let available_types: Vec<Type> = generator.nodes_by_type.keys().cloned().collect();
+        let available_types = generator.signature_eligible_types();
         let max_params = self
             .options
             .max_params
@@ -2027,7 +2028,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             choose_count(self.source, max_params + 1)
         };
         let params: Vec<Type> = (0..param_count)
-            .map(|_| available_types[choose_count(self.source, available_types.len())].clone())
+            .map(|_| (*available_types[choose_count(self.source, available_types.len())]).clone())
             .collect();
         let return_type = self.random_materializable_return_type(&params);
         FunctionSignature {
@@ -2819,7 +2820,8 @@ impl<'a> FunctionGenerator<'a> {
             RandomOperation::ArrayUpdate => {
                 self.options.allow_arrays && !self.array_update_shapes().is_empty()
             }
-            RandomOperation::Tuple => self.options.allow_tuples,
+            // Even an empty tuple has depth one.
+            RandomOperation::Tuple => self.options.allow_tuples && self.options.max_type_depth > 0,
             RandomOperation::TupleIndex => {
                 self.options.allow_tuples && !self.tuple_types().is_empty()
             }
@@ -3792,8 +3794,15 @@ impl<'a> FunctionGenerator<'a> {
         refs[index]
     }
 
-    fn choose_any_ref<S: EntropySource>(&self, source: &mut S) -> NodeRef {
-        let types: Vec<&Type> = self.nodes_by_type.keys().collect();
+    fn signature_eligible_types(&self) -> Vec<&Type> {
+        self.nodes_by_type
+            .keys()
+            .filter(|ty| validate_signature_type(ty, self.options).is_ok())
+            .collect()
+    }
+
+    fn choose_signature_eligible_ref<S: EntropySource>(&self, source: &mut S) -> NodeRef {
+        let types = self.signature_eligible_types();
         let ty = types[choose_count(source, types.len())];
         self.choose_ref_for_type(source, ty)
     }
@@ -4176,9 +4185,19 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     fn finish(self) -> Result<Fn, GenerationError> {
-        let ret_node_ref = NodeRef {
-            index: self.nodes.len() - 1,
-        };
+        // Effect-only nodes such as `cover` are legal in a body even when
+        // their type is outside the configured signature limits. Preserve
+        // them as effect roots, but return the latest callable value.
+        let ret_node_ref = self
+            .nodes
+            .iter()
+            .rposition(|node| validate_signature_type(&node.ty, self.options).is_ok())
+            .map(|index| NodeRef { index })
+            .ok_or_else(|| {
+                GenerationError::Construction(
+                    "generated function has no signature-eligible return value".to_string(),
+                )
+            })?;
         self.finish_with_return(ret_node_ref)
     }
 

@@ -1482,6 +1482,85 @@ fn random_package_generation_is_bounded_acyclic_and_reaches_configured_maximum()
 }
 
 #[test]
+fn random_function_does_not_emit_tuple_at_zero_type_depth() {
+    let options = RandomFnOptions {
+        max_params: 0,
+        max_nodes: 4,
+        max_bit_width: 1,
+        max_type_depth: 0,
+        enabled_operations: OperationSet::new([RandomOperation::Literal, RandomOperation::Tuple]),
+        ..RandomFnOptions::default()
+    };
+
+    for seed in 0..32 {
+        let generated = generate_fn(
+            &mut RngEntropy::new(Pcg64Mcg::new(seed)),
+            &options,
+            StopPolicy::ExactBodyNodes(2),
+        )
+        .unwrap();
+        validate_generated(&generated.function);
+        assert!(
+            generated
+                .function
+                .nodes
+                .iter()
+                .all(|node| !matches!(node.payload, NodePayload::Tuple(_)))
+        );
+    }
+}
+
+#[test]
+fn random_package_invokes_do_not_use_cover_results_as_signature_types() {
+    let options = RandomFnOptions {
+        max_params: 3,
+        max_nodes: 12,
+        max_bit_width: 1,
+        max_type_depth: 0,
+        allow_events: true,
+        max_functions: 4,
+        max_invokes_per_function: 2,
+        enabled_operations: OperationSet::new([
+            RandomOperation::Literal,
+            RandomOperation::Cover,
+            RandomOperation::Invoke,
+        ]),
+        ..RandomFnOptions::default()
+    };
+    let mut cover_before_invoke_seed = None;
+
+    for seed in 0..128 {
+        let generated = generate_package(
+            &mut RngEntropy::new(Pcg64Mcg::new(seed)),
+            &options,
+            StopPolicy::ExactBodyNodes(8),
+        )
+        .unwrap();
+        verify_package(&generated.package).unwrap();
+        for member in &generated.package.members {
+            let PackageMember::Function(function) = member else {
+                unreachable!("generated packages contain only functions")
+            };
+            let mut saw_cover = false;
+            for node in &function.nodes {
+                match node.payload {
+                    NodePayload::Cover { .. } => saw_cover = true,
+                    NodePayload::Invoke { .. } if saw_cover => {
+                        cover_before_invoke_seed = Some(seed);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    assert!(
+        cover_before_invoke_seed.is_some(),
+        "expected a generated caller with a Cover value available before an Invoke"
+    );
+}
+
+#[test]
 fn package_map_generation_is_opt_in_and_respects_the_call_budget() {
     for allow_map in [false, true] {
         let options = RandomFnOptions {
@@ -1622,6 +1701,54 @@ fn random_package_counted_for_generation_is_bounded_and_covers_forms() {
     assert!(saw_aggregate_carry);
     assert!(saw_zero_width_induction);
     assert!(saw_nested_loop);
+}
+
+#[test]
+fn counted_for_bodies_do_not_use_cover_results_as_signature_types() {
+    let options = RandomFnOptions {
+        max_params: 3,
+        max_nodes: 12,
+        max_bit_width: 1,
+        max_type_depth: 0,
+        allow_events: true,
+        max_functions: 4,
+        max_invokes_per_function: 0,
+        max_counted_fors_per_function: 2,
+        enabled_operations: OperationSet::new([
+            RandomOperation::Literal,
+            RandomOperation::Cover,
+            RandomOperation::CountedFor,
+        ]),
+        ..RandomFnOptions::default()
+    };
+    // This builds a cover result of type (), then attempts to use it as a
+    // counted_for carry or invariant argument. Those values become function
+    // signature types, so the empty tuple is ineligible at depth zero.
+    let generated = generate_package(
+        &mut RngEntropy::new(Pcg64Mcg::new(2)),
+        &options,
+        StopPolicy::ExactBodyNodes(8),
+    )
+    .unwrap();
+    verify_package(&generated.package).unwrap();
+    assert!(generated.package.members.iter().any(|member| {
+        let PackageMember::Function(function) = member else {
+            unreachable!("generated packages contain only functions")
+        };
+        function
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Cover { .. }))
+    }));
+    assert!(generated.package.members.iter().any(|member| {
+        let PackageMember::Function(function) = member else {
+            unreachable!("generated packages contain only functions")
+        };
+        function
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::CountedFor { .. }))
+    }));
 }
 
 #[test]
@@ -1933,6 +2060,38 @@ fn probabilistic_same_signature_pairs_are_valid_and_exactly_matched() {
     }
     assert!(saw_array_signature);
     assert!(saw_tuple_signature);
+}
+
+#[test]
+fn same_signature_pair_does_not_return_cover_at_zero_type_depth() {
+    let options = RandomFnOptions {
+        max_params: 0,
+        max_nodes: 4,
+        max_bit_width: 1,
+        max_type_depth: 0,
+        allow_events: true,
+        enabled_operations: OperationSet::new([RandomOperation::Literal, RandomOperation::Cover]),
+        ..RandomFnOptions::default()
+    };
+    // Seed zero ends the first body with `cover`. The effect stays in the
+    // function, but its depth-one unit type cannot become the shared return
+    // type when max_type_depth is zero.
+    let (first, second) = generate_same_signature_pair(
+        &mut RngEntropy::new(Pcg64Mcg::new(0)),
+        &mut RngEntropy::new(Pcg64Mcg::new(0)),
+        &options,
+        StopPolicy::ExactBodyNodes(2),
+    )
+    .unwrap();
+    assert!(
+        first
+            .function
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Cover { .. }))
+    );
+    assert_eq!(first.function.ret_ty, second.function.ret_ty);
+    assert_ne!(first.function.ret_ty, Type::nil());
 }
 
 #[test]
