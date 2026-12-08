@@ -28,20 +28,19 @@ pub fn ram_addr_decode<D: u32, T: u32, W: u32, ENABLE_DATAPATH: bool = {false}>
     const A = addr_width(TILE_DEPTH);
     const RANGE_COMPARE = T > 1 && TILE_DEPTH > 1 && (D & (D - 1)) != 0;
     let addr = in_addr as u32;
-    let (selected, out_addr) =
-        unroll_for! (tile, (mask, offsets)): (u32, (bits[T], bits[A][T])) in 0..T {
-            let (hit, offset) = if T == 1 {
-                (true, in_addr as bits[A])
-            } else if TILE_DEPTH == 1 {
-                (addr == tile, 0)
-            } else if RANGE_COMPARE {
-                let base = tile * TILE_DEPTH;
-                (base <= addr && addr < base + TILE_DEPTH, (addr - base) as bits[A])
-            } else {
-                ((addr >> A) == tile, in_addr as bits[A])
-            };
-            (bit_slice_update(mask, tile, hit), update(offsets, tile, offset))
-        }((0, zero!<bits[A][T]>()));
+    let (selected, out_addr) = for (tile, (mask, offsets)): (u32, (bits[T], bits[A][T])) in 0..T {
+        let (hit, offset) = if T == 1 {
+            (true, in_addr as bits[A])
+        } else if TILE_DEPTH == 1 {
+            (addr == tile, 0)
+        } else if RANGE_COMPARE {
+            let base = tile * TILE_DEPTH;
+            (base <= addr && addr < base + TILE_DEPTH, (addr - base) as bits[A])
+        } else {
+            ((addr >> A) == tile, in_addr as bits[A])
+        };
+        (bit_slice_update(mask, tile, hit), update(offsets, tile, offset))
+    }((0, zero!<bits[A][T]>()));
 
     // Bedrock's range-comparison path also gates data-valid with address-valid.
     // Its other paths demultiplex the two valid signals independently.

@@ -26,10 +26,9 @@ pub fn select_depth_tile<W: u32, D: u32>(row_valid: bits[D], row_data: bits[W][D
 /// the depth selection.
 pub fn ram_data_rd_join<W: u32, D: u32, C: u32>
     (tile_valid: bits[C][D], tile_data: bits[W / C][C][D]) -> Output<W> {
-    let (row_valid, row_data) =
-        unroll_for! (d, (valids, words)): (u32, (bits[D], bits[W][D])) in 0..D {
-            let row = join_width_tiles<W, C>(tile_valid[d], tile_data[d]);
-            (bit_slice_update(valids, d, row.valid), update(words, d, row.data))
-        }((0, zero!<bits[W][D]>()));
+    let (row_valid, row_data) = for (d, (valids, words)): (u32, (bits[D], bits[W][D])) in 0..D {
+        let row = join_width_tiles<W, C>(tile_valid[d], tile_data[d]);
+        (bit_slice_update(valids, d, row.valid), update(words, d, row.data))
+    }((0, zero!<bits[W][D]>()));
     select_depth_tile<W, D>(row_valid, row_data)
 }

@@ -155,7 +155,7 @@ fn row_mask<M: u32, R: u32>(row: u32) -> bits[M] {
 pub fn hsiao_parity<M: u32, R: u32>(message: bits[M]) -> bits[R] {
     // Every supported matrix has a nonzero first row.
     const_assert!(row_mask<M, R>(0) != 0);
-    unroll_for! (row, parity): (u32, bits[R]) in 0..R {
+    for (row, parity): (u32, bits[R]) in 0..R {
         bit_slice_update(parity, row, xor_reduce(message & row_mask<M, R>(row)))
     }(0)
 }
@@ -164,7 +164,7 @@ pub fn hsiao_parity<M: u32, R: u32>(message: bits[M]) -> bits[R] {
 /// pattern. Rows and pattern bits are both numbered in encoder parity order.
 pub fn matching_message_bits<M: u32, R: u32>(pattern: bits[R]) -> bits[M] {
     const_assert!(row_mask<M, R>(0) != 0);
-    unroll_for! (row, matches): (u32, bits[M]) in 0..R {
+    for (row, matches): (u32, bits[M]) in 0..R {
         let mask = row_mask<M, R>(row);
         matches & if pattern[row+:u1] { mask } else { !mask }
     }(!bits[M]:0)

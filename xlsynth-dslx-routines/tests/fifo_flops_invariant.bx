@@ -14,7 +14,7 @@ fn represents_queue<D: u32, W: u32>(state: State<D, W>, count: u32, words: bits[
                    (state.items as u32) == count && (state.slots as u32) == D - count &&
                    state.empty == (count == 0) && state.full == (count == D);
     let head = if rd < D { rd } else { 0 };
-    unroll_for! (i, ok): (u32, bool) in 0..D {
+    for (i, ok): (u32, bool) in 0..D {
         let addr = head + i;
         let addr = if addr >= D { addr - D } else { addr };
         ok && (i >= count || words[i] == state.mem[addr])
@@ -57,11 +57,11 @@ block fifo_contract<D: u32, W: u32, BYPASS: bool>
     let remove_head = popped && !empty;
     let keep_push = pushed && !(popped && empty);
     let append_at = count - (remove_head as u32);
-    words := unroll_for! (i, next): (u32, bits[W][D]) in 0..D {
+    words := map(0..D, |i| {
         let successor = if i + 1 < D { i + 1 } else { i };
         let word = if remove_head { words[successor] } else { words[i] };
-        update(next, i, if keep_push && i == append_at { push_data } else { word })
-    }(words);
+        if keep_push && i == append_at { push_data } else { word }
+    });
 
     let status = a_out.push_ready == !full && a_out.pop_valid == valid &&
                  a_out.empty == empty && a_out.full == full &&
