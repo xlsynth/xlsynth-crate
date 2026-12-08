@@ -52,10 +52,14 @@ fn wrapper_ir_text(module_name: &str, source: &str) -> String {
 /// Converts, optimizes, and lowers a generated wrapper to g8r gate stats.
 fn gate_stats_for_wrapper(module_name: &str, source: &str, top: &str) -> SummaryStats {
     let ir_text = wrapper_ir_text(module_name, source);
+    gate_stats_for_ir(module_name, &ir_text, top)
+}
+
+/// Optimize each top independently so its stats cover only its reachable logic.
+fn gate_stats_for_ir(module_name: &str, ir_text: &str, top: &str) -> SummaryStats {
     let ir_top = xlsynth::mangle_dslx_name(module_name.trim_end_matches(".x"), top)
         .expect("top should mangle");
-    let ir_package =
-        xlsynth::IrPackage::parse_ir(&ir_text, Some(&ir_top)).expect("IR should parse");
+    let ir_package = xlsynth::IrPackage::parse_ir(ir_text, Some(&ir_top)).expect("IR should parse");
     let optimized_ir_package =
         xlsynth::optimize_ir(&ir_package, &ir_top).expect("IR should optimize");
     let optimized_ir_text = optimized_ir_package.to_string();
@@ -66,24 +70,6 @@ fn gate_stats_for_wrapper(module_name: &str, source: &str, top: &str) -> Summary
     )
     .expect("g8r should lower wrapper IR");
     get_summary_stats(&out.gatify_output.gate_fn)
-}
-
-/// Generates a wrapper that imports and calls a canonical CLZ routine.
-fn clz_wrapper_source(width: u32, routine: &str, group: Option<u32>) -> String {
-    let invocation = match group {
-        Some(group) => format!("clz_variants::{routine}<u32:{width}, u32:{group}>(x)"),
-        None => format!("clz_variants::{routine}(x)"),
-    };
-    format!(
-        r#"import clz_variants;
-
-const N: u32 = u32:{width};
-
-fn top(x: uN[N]) -> uN[N] {{
-  {invocation}
-}}
-"#
-    )
 }
 
 /// Generates a wrapper that imports and calls a canonical add routine.
@@ -358,9 +344,16 @@ fn gather_seq_step_qor_rows() -> Vec<QorRow> {
 
 fn check_clz_qor(routine: &str, cases: [(u32, Option<u32>, usize, usize); 3]) {
     let _ = env_logger::builder().is_test(true).try_init();
+    // Typecheck the standard library once for the entire fixture. Each
+    // measurement starts with a new package and optimizes just its own top.
+    static IR: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| wrapper_ir_text("clz_qor.x", include_str!("clz_qor.x")));
     for (width, group, nodes, depth) in cases {
-        let source = clz_wrapper_source(width, routine, group);
-        let stats = gate_stats_for_wrapper("clz_qor.x", &source, "top");
+        let top = match group {
+            Some(size) => format!("{routine}_{width}_g{size}"),
+            None => format!("{routine}_{width}"),
+        };
+        let stats = gate_stats_for_ir("clz_qor.x", &IR, &top);
         assert_eq!(
             (stats.live_nodes, stats.deepest_path),
             (nodes, depth),

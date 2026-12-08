@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::path::Path;
 use std::process::Command;
 
 use xlsynth_pir::ir_parser::Parser;
@@ -62,15 +63,7 @@ fn dslx_and_codegen_commands_default_priority_fusion_on() {
         include_str!("../../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor/priority_u8.ir"),
     )
     .unwrap();
-    let dslx_path = dir.path().join("priority.x");
-    std::fs::write(
-        &dslx_path,
-        // The explicit shift gives fusion a one-hot result to recognize.
-        r#"import std;
-pub fn main(x: u32) -> u32 { u32:1 << std::clog2(x) }
-"#,
-    )
-    .unwrap();
+    let dslx_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/priority.x");
     let tool_path = std::env::var("XLSYNTH_TOOLS").expect("XLSYNTH_TOOLS must be set");
     let toolchain = dir.path().join("toolchain.toml");
     std::fs::write(
