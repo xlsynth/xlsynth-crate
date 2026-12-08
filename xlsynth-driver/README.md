@@ -698,7 +698,11 @@ For example, `extern block delay(clk, rst, x: u8, y: u8) -> u8;`
 gives the input fields `x` and `y` and output field `out`, all of type
 `BitVec 8`. A struct result exposes the fields in declaration order.
 BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
-`x`. See the [offline interface check](../scripts/bx_contract).
+`x`.
+
+To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
+specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run
+`cargo test -p xlsynth-driver --test bx_contract -- --include-ignored`.
 
 ### `ir-block-to-lean`: Block IR to Lean
 
