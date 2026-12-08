@@ -15,7 +15,7 @@ use xlsynth_pir::{IrFormatPreference, IrValue};
 
 /// Check the final spelling after applying the selected SV naming policy.
 fn check_sv_name(name: &str, kind: &str) -> Result<(), XlsynthError> {
-    xlsynth_vast::check_identifier_keyword(name, kind).map_err(|err| XlsynthError(err.0))
+    xlsynth_vast::check_system_verilog_identifier(name, kind).map_err(|err| XlsynthError(err.0))
 }
 
 /// The suffix used when we typedef logic to a type name.

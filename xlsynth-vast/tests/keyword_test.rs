@@ -127,3 +127,42 @@ fn rejects_reserved_module_and_qualified_type_names() {
     assert!(file.make_extern_package_type("bus_pkg", "reg").is_err());
     assert!(file.emit().is_empty());
 }
+
+#[test]
+fn rejects_malformed_identifiers_and_unchecked_type_paths() {
+    let mut file = VastFile::new(VastFileType::SystemVerilog);
+    let module = file.add_module("top").unwrap();
+    let bit = file.make_scalar_type();
+    let before = file.emit();
+    for name in ["wire ", " reg", "wire/**/", "1wire", r"\wire ", "a.b", ""] {
+        assert!(file.add_module(name).is_err(), "{name:?}");
+        assert!(file.add_reg(module, name, &bit).is_err(), "{name:?}");
+    }
+    for name in [
+        "module",
+        "reg",
+        "pkg::reg",
+        "wire::word_t",
+        "inner::reg",
+        "word_t ",
+    ] {
+        assert!(file.make_extern_type(name).is_err(), "{name:?}");
+        assert!(
+            file.make_extern_package_type("bus", name).is_err(),
+            "{name:?}"
+        );
+    }
+    for scope in ["bus:: wire", "wire::inner", "bus::::inner", "bus::"] {
+        assert!(
+            file.make_extern_package_type(scope, "word_t").is_err(),
+            "{scope:?}"
+        );
+    }
+    assert_eq!(file.emit(), before);
+    file.make_extern_package_type("bus::inner", "word_t")
+        .unwrap();
+    file.make_extern_type("Type$1").unwrap();
+    let mut verilog = VastFile::new(VastFileType::Verilog);
+    verilog.make_extern_type("logic").unwrap();
+    assert!(verilog.make_extern_type("wire").is_err());
+}

@@ -203,7 +203,7 @@ fn integer_types_have_flat_width_without_a_vector_width_expression() {
 #[test]
 fn external_type_width_errors_identify_qualified_and_unqualified_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let local = file.make_extern_type("payload_t");
+    let local = file.make_extern_type("payload_t").unwrap();
     let qualified = file
         .make_extern_package_type("bus_pkg", "payload_t")
         .unwrap();

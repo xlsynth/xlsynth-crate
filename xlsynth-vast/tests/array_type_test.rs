@@ -78,7 +78,7 @@ fn nested_packed_external_types_keep_one_type_separator_and_contiguous_dimension
         let mut file = VastFile::new(dialect);
         let module = file.add_module("external_arrays").unwrap();
 
-        let local = file.make_extern_type("payload_t");
+        let local = file.make_extern_type("payload_t").unwrap();
         let local_inner = file.make_packed_array_type(local, &[3]).unwrap();
         let local_outer = file.make_packed_array_type(local_inner, &[2]).unwrap();
         file.add_input(module, "request", &local_outer).unwrap();
@@ -320,7 +320,7 @@ fn builtin_and_named_external_type_casts_remain_unchanged() {
     let signed_vector = file.make_bit_vector_type(8, true).unwrap();
     let signed_integer = file.make_integer_type(true);
     let unsigned_int = file.make_int_type(false);
-    let local = file.make_extern_type("payload_t");
+    let local = file.make_extern_type("payload_t").unwrap();
     let package = file
         .make_extern_package_type("bus_pkg", "payload_t")
         .unwrap();

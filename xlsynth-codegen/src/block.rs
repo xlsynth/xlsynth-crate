@@ -894,20 +894,18 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
 
     /// Represents an SV type named or declared by a port annotation.
     fn external_data_type(&mut self, name: &str) -> Result<VastDataType, BlockCodegenError> {
-        let Some(parts) = named_type_parts(name) else {
-            return Ok(self.file.make_extern_type(skip_sv_type_trivia(name)));
-        };
+        let text = skip_sv_type_trivia(name);
+        if is_inline_type(text) {
+            return Ok(self.file.make_inline_type(text));
+        }
+        let parts = named_type_parts(text).ok_or_else(|| {
+            BlockCodegenError::InvalidBlock(format!("invalid SystemVerilog type `{name}`"))
+        })?;
         let (ty, scope) = parts.split_last().expect("named type has an identifier");
-        let ty = sv_type_identifier_spelling(ty);
         if scope.is_empty() {
-            Ok(self.file.make_extern_type(&ty))
+            Ok(self.file.make_extern_type(ty)?)
         } else {
-            let package = scope
-                .iter()
-                .map(|part| sv_type_identifier_spelling(part))
-                .collect::<Vec<_>>()
-                .join("::");
-            Ok(self.file.make_extern_package_type(&package, &ty)?)
+            Ok(self.file.make_extern_package_type(&scope.join("::"), ty)?)
         }
     }
 
@@ -1799,41 +1797,51 @@ fn substitute_external_template(
 
 /// Returns the first identifier of a simple or scope-qualified SV type name.
 fn named_type_root(name: &str) -> Option<&str> {
-    let parts = named_type_parts(name)?;
-    let root = parts[0];
-    Some(root.strip_prefix('\\').unwrap_or(root))
+    if is_inline_type(skip_sv_type_trivia(name)) {
+        return None;
+    }
+    named_type_parts(name)?.first().copied()
+}
+
+/// Only explicit built-in type syntax can bypass named type validation.
+fn is_inline_type(text: &str) -> bool {
+    let (head, rest) = split_type_token(text);
+    let rest = skip_sv_type_trivia(rest);
+    match head {
+        "enum" | "struct" | "union" => rest.contains('{') && rest.contains('}'),
+        "logic" | "reg" | "bit" | "byte" | "shortint" | "int" | "longint" | "integer" | "time"
+        | "real" | "shortreal" | "realtime" | "string" | "chandle" | "event" => {
+            let rest = match split_type_token(rest) {
+                ("signed" | "unsigned", tail) => skip_sv_type_trivia(tail),
+                _ => rest,
+            };
+            rest.is_empty() || rest.starts_with('[')
+        }
+        _ => false,
+    }
+}
+
+fn split_type_token(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .unwrap_or(text.len());
+    text.split_at(end)
 }
 
 /// Parses a scope-qualified SV type reference, allowing trivia between tokens.
 fn named_type_parts(mut text: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     loop {
-        text = skip_sv_type_trivia(text);
-        let end = if text.starts_with('\\') {
-            text.find(char::is_whitespace).unwrap_or(text.len())
-        } else {
-            text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
-                .unwrap_or(text.len())
-        };
-        let identifier = &text[..end];
-        if !is_type_identifier(identifier) {
+        let (identifier, rest) = split_type_token(skip_sv_type_trivia(text));
+        if identifier.is_empty() {
             return None;
         }
         parts.push(identifier);
-        text = skip_sv_type_trivia(&text[end..]);
+        text = skip_sv_type_trivia(rest);
         if text.is_empty() {
             return Some(parts);
         }
         text = text.strip_prefix("::")?;
-    }
-}
-
-/// Restores the required whitespace terminator for escaped SV identifiers.
-fn sv_type_identifier_spelling(identifier: &str) -> String {
-    if identifier.starts_with('\\') {
-        format!("{identifier} ")
-    } else {
-        identifier.to_owned()
     }
 }
 
@@ -1864,14 +1872,6 @@ fn skip_sv_type_trivia(mut text: &str) -> &str {
             }
         }
         return text;
-    }
-}
-
-/// Recognizes ordinary and escaped identifiers in an SV type name.
-fn is_type_identifier(name: &str) -> bool {
-    match name.strip_prefix('\\') {
-        Some(escaped) => !escaped.is_empty() && !escaped.chars().any(char::is_whitespace),
-        None => sanitize_identifier(name) == name,
     }
 }
 

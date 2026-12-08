@@ -12,8 +12,8 @@ fn structured_header_preserves_parameter_kinds_types_and_defaults() {
     let leaf = file.add_module("Leaf").unwrap();
     file.add_module_import(leaf, "p", "*").unwrap();
     let int = file.make_int_type(true);
-    let word = file.make_extern_type("word_t");
-    let port_word = file.make_extern_type("T");
+    let word = file.make_extern_type("word_t").unwrap();
+    let port_word = file.make_extern_type("T").unwrap();
     let mode = file.make_unsized_decimal_literal(0);
     let one = file.make_unsized_decimal_literal(1);
     let width = file
@@ -133,7 +133,7 @@ fn structured_imports_and_type_arguments_build_a_parameter_header_and_body() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("Leaf").unwrap();
     file.add_module_import(module, "p", "*").unwrap();
-    let word = file.make_extern_type("word_t");
+    let word = file.make_extern_type("word_t").unwrap();
     let bits = file
         .make_function_call_with_arguments("$bits", &[SvArgument::Type(word)])
         .unwrap();
@@ -141,7 +141,7 @@ fn structured_imports_and_type_arguments_build_a_parameter_header_and_body() {
         .unwrap();
     file.add_output(module, "q", &word).unwrap();
     file.add_member_import(module, "q", "body_t").unwrap();
-    let body = file.make_extern_type("body_t");
+    let body = file.make_extern_type("body_t").unwrap();
     file.add_type_parameter(module, "BodyT", ParameterKind::Parameter, &body)
         .unwrap();
     assert_eq!(
@@ -163,7 +163,7 @@ fn import_without_parameters_can_supply_a_port_type() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("Direct").unwrap();
     file.add_module_import(module, "p", "*").unwrap();
-    let word = file.make_extern_type("word_t");
+    let word = file.make_extern_type("word_t").unwrap();
     file.add_output(module, "q", &word).unwrap();
     assert_eq!(
         file.emit(),
@@ -176,7 +176,7 @@ fn compilation_unit_import_precedes_the_affected_module() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     file.add_file_import("p", "word_t").unwrap();
     let module = file.add_module("UnitImported").unwrap();
-    let word = file.make_extern_type("word_t");
+    let word = file.make_extern_type("word_t").unwrap();
     file.add_output(module, "q", &word).unwrap();
     assert_eq!(
         file.emit(),
@@ -193,7 +193,7 @@ fn declaration_hoisting_does_not_cross_body_imports() {
     file.add_member_import(module, "p", "word_t").unwrap();
     let after = file.make_comment("after import");
     file.add_member_comment(module, after);
-    let word = file.make_extern_type("word_t");
+    let word = file.make_extern_type("word_t").unwrap();
     file.add_wire(module, "value", &word).unwrap();
     file.hoist_module_declarations(module, 0);
     assert_eq!(
@@ -223,7 +223,7 @@ fn declaration_hoisting_does_not_cross_inline_or_macro_statements() {
     file.add_member_inline_statement(module, inline);
     let after_inline = file.make_comment("after inline");
     file.add_member_comment(module, after_inline);
-    let t = file.make_extern_type("T");
+    let t = file.make_extern_type("T").unwrap();
     file.add_logic(module, "typed", &t).unwrap();
 
     let macro_ref = file.make_macro_ref("DECLARE_U");
@@ -231,7 +231,7 @@ fn declaration_hoisting_does_not_cross_inline_or_macro_statements() {
     file.add_member_macro_statement(module, statement);
     let after_macro = file.make_comment("after macro");
     file.add_member_comment(module, after_macro);
-    let u = file.make_extern_type("U");
+    let u = file.make_extern_type("U").unwrap();
     file.add_logic(module, "from_macro", &u).unwrap();
 
     file.hoist_module_declarations(module, 0);

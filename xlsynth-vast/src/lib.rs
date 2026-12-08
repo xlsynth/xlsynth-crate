@@ -39,10 +39,13 @@ static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// Reports whether a name is an unescaped, non-keyword SystemVerilog
 /// identifier.
 pub fn is_system_verilog_simple_identifier(name: &str) -> bool {
+    is_simple_identifier(name) && !is_system_verilog_keyword(name)
+}
+
+fn is_simple_identifier(name: &str) -> bool {
     let mut bytes = name.bytes();
     matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
-        && !is_system_verilog_keyword(name)
 }
 
 /// Reports whether `identifier` is reserved in Verilog or SystemVerilog.
@@ -311,10 +314,22 @@ fn is_verilog_keyword(identifier: &str) -> bool {
     )
 }
 
-/// Reject unescaped keywords before inserting a declaration into its scope.
-/// The keyword set is specified by IEEE Std 1800-2023, Annex B.
-pub fn check_identifier_keyword(name: &str, kind: &str) -> Result<(), VastError> {
-    if is_system_verilog_keyword(name) {
+/// Validates a simple SystemVerilog identifier before emission.
+pub fn check_system_verilog_identifier(name: &str, kind: &str) -> Result<(), VastError> {
+    validate_identifier(name, kind, VastFileType::SystemVerilog)
+}
+
+fn validate_identifier(name: &str, kind: &str, dialect: VastFileType) -> Result<(), VastError> {
+    if !is_simple_identifier(name) {
+        return Err(VastError(format!(
+            "Cannot emit {kind}: invalid identifier `{name}`"
+        )));
+    }
+    let reserved = match dialect {
+        VastFileType::Verilog => is_verilog_keyword(name),
+        VastFileType::SystemVerilog => is_system_verilog_keyword(name),
+    };
+    if reserved {
         return Err(keyword_error(name, kind));
     }
     Ok(())
@@ -536,18 +551,8 @@ impl VastFile {
         }
     }
 
-    fn is_keyword(&self, name: &str) -> bool {
-        match self.file_type {
-            VastFileType::Verilog => is_verilog_keyword(name),
-            VastFileType::SystemVerilog => is_system_verilog_keyword(name),
-        }
-    }
-
-    fn check_identifier_keyword(&self, name: &str, kind: &str) -> Result<(), VastError> {
-        if self.is_keyword(name) {
-            return Err(keyword_error(name, kind));
-        }
-        Ok(())
+    fn check_identifier(&self, name: &str, kind: &str) -> Result<(), VastError> {
+        validate_identifier(name, kind, self.file_type)
     }
 
     /// Enforces the common namespace shared by module ports and declarations.
@@ -557,7 +562,7 @@ impl VastFile {
         name: &str,
         kind: &str,
     ) -> Result<(), VastError> {
-        self.check_identifier_keyword(name, kind)?;
+        self.check_identifier(name, kind)?;
         let module = &self.ast.modules[self.check(module.0)];
         if !module.defined_names.contains(name) {
             return Ok(());
@@ -614,7 +619,7 @@ impl VastFile {
 
     /// Adds a module at the current position in the output file.
     pub fn add_module(&mut self, name: &str) -> Result<VastModule, VastError> {
-        self.check_identifier_keyword(name, "module")?;
+        self.check_identifier(name, "module")?;
         let handle = VastModule(self.id(self.ast.modules.len()));
         self.ast.modules.push(ModuleData {
             name: name.to_owned(),
@@ -875,7 +880,7 @@ impl VastFile {
         name: &str,
         kind: &str,
     ) -> Result<(), VastError> {
-        self.check_identifier_keyword(name, kind)?;
+        self.check_identifier(name, kind)?;
         let function = &self.ast.functions[self.check(function.0)];
         if !function.defined_names.contains(name) {
             return Ok(());
@@ -1118,7 +1123,7 @@ impl VastFile {
             self.check_standalone_type(*default)?;
         }
         self.check_unique_module_name(module, name, parameter_kind_name(kind, true))?;
-        let reference = self.make_extern_type(name);
+        let reference = self.make_extern_type(name)?;
         self.ast.modules[module_index]
             .parameter_ports
             .push(ParameterPortData {
@@ -1660,7 +1665,14 @@ impl VastFile {
     }
 
     /// Creates a user-defined type in the current namespace.
-    pub fn make_extern_type(&mut self, name: &str) -> VastDataType {
+    pub fn make_extern_type(&mut self, name: &str) -> Result<VastDataType, VastError> {
+        self.check_identifier(name, "type")?;
+        Ok(self.make_inline_type(name))
+    }
+
+    /// Inserts trusted type syntax verbatim, e.g. `logic [7:0]` or an anonymous
+    /// enum. Use the checked external type builders for user-defined names.
+    pub fn make_inline_type(&mut self, name: &str) -> VastDataType {
         self.add_data_type(TypeData::Extern {
             package: None,
             name: name.to_owned(),
@@ -1673,10 +1685,13 @@ impl VastFile {
         package: &str,
         name: &str,
     ) -> Result<VastDataType, VastError> {
-        for component in package.split("::") {
-            self.check_identifier_keyword(component, "package")?;
+        // An empty package denotes an explicit global scope (`::T`).
+        if !package.is_empty() {
+            for component in package.split("::") {
+                self.check_identifier(component, "package")?;
+            }
         }
-        self.check_identifier_keyword(name, "type")?;
+        self.check_identifier(name, "type")?;
         Ok(self.add_data_type(TypeData::Extern {
             package: Some(package.to_owned()),
             name: name.to_owned(),
@@ -1948,9 +1963,15 @@ impl VastFile {
         name: &str,
         arguments: impl IntoIterator<Item = SvArgument>,
     ) -> Result<Expr, VastError> {
-        self.check_identifier_keyword(name, "function")?;
         if name.is_empty() {
             return Err(VastError("function call name must not be empty".into()));
+        }
+        if let Some(system_name) = name.strip_prefix('$') {
+            if !is_simple_identifier(system_name) {
+                return Err(VastError(format!("invalid system function: {name}")));
+            }
+        } else {
+            self.check_identifier(name, "function")?;
         }
         let args = self.checked_arguments(arguments)?;
         if !name.starts_with('$')
@@ -2566,8 +2587,8 @@ impl VastFile {
         connection_names: &[&str],
         connection_expressions: &[Option<&Expr>],
     ) -> Result<Instantiation, VastError> {
-        self.check_identifier_keyword(module_name, "module")?;
-        self.check_identifier_keyword(instance_name, "instance")?;
+        self.check_identifier(module_name, "module")?;
+        self.check_identifier(instance_name, "instance")?;
         if parameter_names.len() != parameter_arguments.len() {
             return Err(VastError(
                 "module-instantiation parameter names and values must have equal lengths".into(),
@@ -2581,7 +2602,7 @@ impl VastFile {
         for (kind, names) in [("parameter", parameter_names), ("port", connection_names)] {
             let mut seen = HashSet::with_capacity(names.len());
             for name in names {
-                self.check_identifier_keyword(name, kind)?;
+                self.check_identifier(name, kind)?;
                 if !seen.insert(*name) {
                     return Err(VastError(format!(
                         "duplicate module-instantiation {kind} name: {name}"
@@ -2744,7 +2765,7 @@ impl VastFile {
         let module_index = self.check(module.0);
         self.check_standalone_type(*default)?;
         self.check_unique_module_name(module, name, parameter_kind_name(kind, true))?;
-        let reference = self.make_extern_type(name);
+        let reference = self.make_extern_type(name)?;
         self.push_member(
             module,
             MemberData::TypeParameter {
@@ -3232,7 +3253,7 @@ impl VastFile {
         end: &Expr,
         label: Option<&str>,
     ) -> Result<GenerateLoop, VastError> {
-        self.check_identifier_keyword(name, "genvar")?;
+        self.check_identifier(name, "genvar")?;
         let module_index = self.check(module.0);
         self.check(start.0);
         self.check(end.0);
@@ -3258,9 +3279,9 @@ impl VastFile {
         end: &Expr,
         label: Option<&str>,
     ) -> Result<GenerateLoop, VastError> {
-        self.check_identifier_keyword(name, "genvar")?;
+        self.check_identifier(name, "genvar")?;
         if let Some(label) = label {
-            self.check_identifier_keyword(label, "generate block")?;
+            self.check_identifier(label, "generate block")?;
         }
         let generate = self.make_generate_loop(name, start, end, label);
         self.push_generate_member(parent, MemberData::Generate(generate));
@@ -3313,7 +3334,7 @@ impl VastFile {
         name: &str,
         rhs: &Expr,
     ) -> Result<LocalparamRef, VastError> {
-        self.check_identifier_keyword(name, "localparam")?;
+        self.check_identifier(name, "localparam")?;
         let (reference, member) =
             self.parameter_member(name, rhs, ParameterKind::Localparam, None, false);
         self.push_generate_member(generate, member);
@@ -3328,7 +3349,7 @@ impl VastFile {
         rhs: &Expr,
     ) -> Result<LocalparamRef, VastError> {
         let name = self.ast.defs[self.check(definition.0)].name.clone();
-        self.check_identifier_keyword(&name, "localparam")?;
+        self.check_identifier(&name, "localparam")?;
         let (reference, member) = self.parameter_member(
             &name,
             rhs,

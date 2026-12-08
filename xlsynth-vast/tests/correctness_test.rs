@@ -199,7 +199,7 @@ fn typed_parameter_ports_preserve_builtin_and_user_defined_type_identity() {
     let unsigned_integer = file.make_integer_type(false);
     let signed_int = file.make_int_type(true);
     let unsigned_int = file.make_int_type(false);
-    let local_type = file.make_extern_type("payload_t");
+    let local_type = file.make_extern_type("payload_t").unwrap();
     let package_type = file
         .make_extern_package_type("bus_pkg", "payload_t")
         .unwrap();
@@ -247,7 +247,7 @@ fn builtin_and_external_type_casts_preserve_type_and_signedness() {
     let unsigned_integer = file.make_integer_type(false);
     let signed_int = file.make_int_type(true);
     let unsigned_int = file.make_int_type(false);
-    let local_type = file.make_extern_type("payload_t");
+    let local_type = file.make_extern_type("payload_t").unwrap();
     let package_type = file
         .make_extern_package_type("bus_pkg", "payload_t")
         .unwrap();

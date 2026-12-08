@@ -147,7 +147,7 @@ endmodule
 fn typed_string_parameters_use_the_existing_external_type_representation() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("configured").unwrap();
-    let string_type = file.make_extern_type("string");
+    let string_type = file.make_inline_type("string");
     let label = file.make_string_literal("example");
     let mode = file.make_string_literal("standard");
     let setting = file.make_string_literal("default");

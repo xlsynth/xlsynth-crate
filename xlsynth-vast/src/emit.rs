@@ -1493,7 +1493,7 @@ mod tests {
         let unsigned_integer = file.make_integer_type(false);
         let signed_int = file.make_int_type(true);
         let unsigned_int = file.make_int_type(false);
-        let external = file.make_extern_type("payload_t");
+        let external = file.make_extern_type("payload_t").unwrap();
         let packaged = file.make_extern_package_type("bus_pkg", "word_t").unwrap();
         let packed_external = file.make_packed_array_type(packaged, &[2]).unwrap();
         let value = file.make_unsized_decimal_literal(7);

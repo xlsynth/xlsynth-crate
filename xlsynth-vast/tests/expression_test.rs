@@ -587,7 +587,7 @@ fn upstream_type_cast_module_handles_local_and_package_qualified_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let module = file.add_module("top").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
-    let local = file.make_extern_type("foobar");
+    let local = file.make_extern_type("foobar").unwrap();
     let qualified = file
         .make_extern_package_type("my_pkg", "my_type_t")
         .unwrap();
@@ -956,7 +956,7 @@ endmodule
 fn package_types_and_packed_arrays_suppress_wire_port_keywords() {
     let mut file = VastFile::new(VastFileType::Verilog);
     let module = file.add_module("top").unwrap();
-    let external = file.make_extern_type("color_e");
+    let external = file.make_extern_type("color_e").unwrap();
     let package = file
         .make_extern_package_type("mypack", "mystruct_t")
         .unwrap();

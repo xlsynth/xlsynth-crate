@@ -160,7 +160,7 @@ fn representative_design() -> String {
     let bit = f.make_bit_type();
     let string = f.make_string_type();
     let time = f.make_time_type(false);
-    let cfg_t = f.make_extern_type("cfg_t");
+    let cfg_t = f.make_extern_type("cfg_t").unwrap();
     let eight = f.make_unsized_decimal_literal(8);
     let zero = f.make_unsized_decimal_literal(0);
     let one = f.make_unsized_decimal_literal(1);

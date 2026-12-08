@@ -1214,7 +1214,7 @@ fn test_type_cast_to_unqualified_user_type() {
     let y = file.add_output(module, "y", &u8).unwrap();
 
     // Use an unqualified user type via extern_type.
-    let user_t = file.make_extern_type("my_type_t");
+    let user_t = file.make_extern_type("my_type_t").unwrap();
     let cast = file.make_type_cast(&user_t, &x.to_expr()).unwrap();
     let assign = file.make_continuous_assignment(&y.to_expr(), &cast);
     file.add_member_continuous_assignment(module, assign);
@@ -1569,7 +1569,7 @@ fn tran_terminals_must_be_nets_in_the_primitive_module() {
     let variable_output = file
         .add_logic_output(module, "variable_output", &byte)
         .unwrap();
-    let typedef = file.make_extern_type("byte_t");
+    let typedef = file.make_extern_type("byte_t").unwrap();
     let typed_output = file.add_output(module, "typed_output", &typedef).unwrap();
     let variable_input = file
         .add_logic_input(module, "variable_input", &byte)
