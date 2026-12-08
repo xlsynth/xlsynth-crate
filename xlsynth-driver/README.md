@@ -3891,7 +3891,7 @@ xlsynth-driver ir-fn-lean-check --target-dir target-lean --lean /path/to/lean \
 - `--proof-theorem <NAME>` is the required Lean declaration name, including its namespace, such as `AdderProof.equivalent`.
 - `--reject-native-checks` allows only `propext`, `Classical.choice` and `Quot.sound` throughout the proof's dependencies. By default the verifier also accepts native Boolean checks that replay successfully.
 - `--proof-root <DIR>` resolves Lean module paths and defaults to the directory containing `--proof`.
-- `--proof-source <PATH>` supplies an additional module imported by the proof or its dependencies. Repeat for each additional module.
+- `--proof-source <PATH>` supplies a project module imported by the proof or its dependencies. Repeat for each additional module. The checker supplies the [tactic library](../xlsynth-lean/README.md#using-the-tactic-library) when a proof imports `XlsynthTactics`.
 - `--work-dir <DIR>` keeps the staged proof and compiled modules in an empty directory. The default is temporary.
 - `--output-json <PATH>` records the result, diagnostics and audit status. A successful IR audit includes `native_checks_replayed`, the number of distinct native Boolean checks replayed across the theorem and its dependencies. A successful strict check reports zero. Failed checks omit this field.
 
@@ -3933,7 +3933,7 @@ Flags:
 - `--target-dir <DIR>` – required prepared target directory.
 - `--proof <PATH>` – required file containing a complete Lean term for `Target.Equivalent`, such as `by ...` or a helper theorem name.
 - `--proof-root <DIR>` – root for helper paths; defaults to the body's directory.
-- `--proof-source <PATH>` – Lean helper module under the proof root; every supplied module is imported by the generated wrapper. Repeat as needed.
+- `--proof-source <PATH>` supplies a Lean helper module under the proof root. The generated wrapper imports every supplied module. To use the [tactic library](../xlsynth-lean/README.md#using-the-tactic-library) in the proof body, put `import XlsynthTactics` in a helper.
 - `--lean <PATH>` – required explicit Lean executable.
 - `--work-dir <DIR>` – empty work directory; otherwise a temporary directory is used.
 - `--output-json <PATH>` – write status, version, timing, and diagnostics on success or proof failure. The version is null if its query did not succeed.
