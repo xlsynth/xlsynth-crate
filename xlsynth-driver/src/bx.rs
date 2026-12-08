@@ -14,8 +14,9 @@ use xlsynth_bx::invariant_prover::{
 };
 use xlsynth_bx::{
     BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    compile_source_file, empty_package, prepare_block_assertion_proof, prepare_quickcheck_proofs,
-    prepare_selected_invariant_proofs, run_tests_with_options,
+    compile_source_file, empty_package, prepare_quickcheck_proofs,
+    prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
+    run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -181,6 +182,13 @@ pub fn bx_prove_invariant_command() -> Command {
             .value_name("BLOCK")
             .conflicts_with("invariant")
             .help("Prove the inline assertions of this concrete block and its children, without an invariant harness"),
+    )
+    .arg(
+        Arg::new("assertions")
+            .long("assertions")
+            .requires("top")
+            .value_name("LABEL,...")
+            .help("Check only these comma-separated assertion labels in the selected block and its children"),
     )
     .arg(
         Arg::new("invariant")
@@ -612,6 +620,9 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     };
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
+    let labels = matches
+        .get_one::<String>("assertions")
+        .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
     let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
         if mode == InvariantMode::Bmc {
             return Err(anyhow!("Induct requires --mode induction"));
@@ -646,14 +657,17 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             asynchronous: false,
         };
         let suite = if let Some(top) = top {
-            prepare_block_assertion_proof(
+            prepare_selected_block_assertion_proof(
                 &input.source,
                 input.path,
                 input.package,
                 reset,
                 &input.imports,
                 input.warnings_as_errors,
-                top,
+                xlsynth_bx::BlockAssertionSelection {
+                    top,
+                    labels: labels.as_deref(),
+                },
             )
         } else {
             prepare_selected_invariant_proofs(
@@ -705,7 +719,11 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             } else {
                 "invariant"
             };
-            write_stdout_line(&format!("{kind} {} ... {status}", case.name));
+            let suffix = labels
+                .as_ref()
+                .map(|names| format!(" [{}]", names.join(",")))
+                .unwrap_or_default();
+            write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
             if let Some(message) = diagnostic {
                 eprintln!("{message}");
             }

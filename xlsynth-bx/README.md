@@ -362,6 +362,15 @@ the range for all cycles by induction. Replacing the wraparound update with
 `count := count + u2:1;` gives a counterexample at cycle 3. Replay reports the
 assertion label, source location, initial register values, and input trace.
 
+With `--top`, add `--assertions count_in_range` to check one label. For a
+subset, use a comma-separated list such as
+`--assertions hold_drives_grant,held_masks_priority_update` on the grant holder
+below. Each label selects every matching instance, including child blocks.
+Use the source label (`selected`) even when replay identifies an instance as
+`b__selected`. Empty or unknown labels are errors. Unselected assertions are neither checked
+nor assumed during induction. Omitting the flag checks all assertions, including
+unlabeled ones.
+
 The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
 on reset edges. Registers without a reset value can start with arbitrary bits.

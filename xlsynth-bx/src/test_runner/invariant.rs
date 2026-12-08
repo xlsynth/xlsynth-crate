@@ -168,6 +168,35 @@ pub fn prepare_block_assertion_proof(
     warnings_as_errors: bool,
     top: &str,
 ) -> Result<BxInvariantSuite, String> {
+    prepare_selected_block_assertion_proof(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        BlockAssertionSelection { top, labels: None },
+    )
+}
+
+/// Exact labels select every matching instance in the flattened block.
+pub struct BlockAssertionSelection<'a> {
+    pub top: &'a str,
+    /// None checks all assertions, including unlabeled ones.
+    pub labels: Option<&'a [&'a str]>,
+}
+
+/// Prepare a joint proof of the selected assertions only.
+pub fn prepare_selected_block_assertion_proof(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    selection: BlockAssertionSelection<'_>,
+) -> Result<BxInvariantSuite, String> {
+    let BlockAssertionSelection { top, labels } = selection;
     let (root, imports) = crate::bx_import::read(source, options, false)?;
     let position = root
         .blocks
@@ -179,7 +208,7 @@ pub fn prepare_block_assertion_proof(
     let mut checked = crate::check::check_sources(&root, imports, options)
         .map_err(crate::bx_import::diagnostic)?;
     crate::set_root_path(&mut checked, path);
-    let hardware = Arc::new(crate::lower_module(&checked, package, reset)?);
+    let mut hardware = crate::lower_module(&checked, package, reset)?;
     let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
     let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
         format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
@@ -191,6 +220,30 @@ pub fn prepare_block_assertion_proof(
         params: block.params.clone(),
         lemmas: Vec::new(),
     };
+    // Match source labels before flattening uniquifies repeated child labels.
+    // Only blocks reachable from this top can satisfy a requested label.
+    if let Some(labels) = labels {
+        let selected: BTreeSet<_> = labels.iter().copied().collect();
+        if selected.is_empty() || selected.contains("") {
+            return Err("expected a nonempty assertion label".into());
+        }
+        let mut missing = selected.clone();
+        hardware = xlsynth_pir::block_inline::extract_modeled_block_hierarchy(&hardware, top)?;
+        for member in &mut hardware.members {
+            if let xlsynth_pir::ir::PackageMember::Block(block) = member {
+                xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_matching(&mut block.graph, |label| {
+                    missing.remove(label);
+                    !selected.contains(label)
+                });
+            }
+        }
+        if let Some(label) = missing.first() {
+            return Err(format!(
+                "unknown assertion label '{label}' in block '{top}'"
+            ));
+        }
+    }
+    let hardware = Arc::new(hardware);
     let mut harness = InvariantHarness::from_block(&program, &checked, &hardware, path)?;
     // Ordinary data outputs are not Boolean properties. Keep all register
     // updates and assertion effects, even if no output depends on them.

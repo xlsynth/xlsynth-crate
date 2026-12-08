@@ -604,6 +604,8 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
   at least one assertion. Use a concrete wrapper to specialize a parametric
   block. This option conflicts with `--invariant`. See the
   [inline assertion example](../xlsynth-bx/README.md#proving-inline-block-assertions).
+- `--assertions LABEL,...` requires `--top` and selects all instances of the
+  listed labels. By default all inline assertions are checked.
 - `--invariant NAME` checks the private `#[invariant]` block with that exact
   name. By default the command checks every invariant in the input file.
 - `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the

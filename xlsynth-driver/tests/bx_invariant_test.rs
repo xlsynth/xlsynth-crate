@@ -800,3 +800,139 @@ invariant parity ... INCONCLUSIVE
     );
     Ok(())
 }
+
+#[test]
+fn selected_assertions_filter_proof_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "first");
+    assert!(x == x, "safe");
+    assert!(x, "second");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let value = child(x);
+    value
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let check = |selection: &str, success| {
+            run(
+                dir.path(),
+                source,
+                "bx-prove-invariant",
+                &["--top=wrapper", mode, selection],
+                success,
+            )
+        };
+        let (report, _) = check("--assertions=safe", true)?;
+        assert!(report.contains("wrapper [safe]"), "{report}");
+        let (_, trace) = check("--assertions=safe,second", false)?;
+        assert!(trace.contains("IR assertion 'second' failed"), "{trace}");
+    }
+    for (flag, expected) in [
+        (
+            "--assertions=safe,missing",
+            "unknown assertion label 'missing'",
+        ),
+        ("--assertions=safe,", "nonempty assertion label"),
+    ] {
+        let (_, err) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", flag],
+            false,
+        )?;
+        assert!(err.contains(expected), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_subset_checks_each_selected_label_and_ignores_the_rest() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        for (left, right, failure) in [
+            (true, true, None),
+            (false, true, Some("left")),
+            (true, false, Some("right")),
+        ] {
+            let source = format!(
+                r#"pub block subset(clk, x: bool) -> bool {{
+    assert!(false, "excluded");
+    assert!({left}, "left");
+    assert!({right}, "right");
+    x
+}}"#
+            );
+            let (_, trace) = run(
+                dir.path(),
+                &source,
+                "bx-prove-invariant",
+                &["--top=subset", mode, "--assertions=right,left"],
+                failure.is_none(),
+            )?;
+            if let Some(label) = failure {
+                assert!(
+                    trace.contains(&format!("IR assertion '{label}' failed")),
+                    "{trace}"
+                );
+            }
+            assert!(!trace.contains("excluded"), "{trace}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn selected_label_checks_every_child_instance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block child(clk, x: bool) -> bool {
+    assert!(x, "selected");
+    x
+}
+pub block wrapper(clk, x: bool) -> bool {
+    let a = child(true);
+    let b = child(false);
+    a || b || x
+}"#;
+    for mode in ["--mode=bmc", "--mode=induction"] {
+        let (_, trace) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &["--top=wrapper", mode, "--assertions=selected"],
+            false,
+        )?;
+        assert!(
+            trace.contains("IR assertion 'b__selected' failed"),
+            "{trace}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn selection_requires_reachable_source_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block other(clk, x: bool) -> bool {
+    assert!(x, "unreachable");
+    x
+}
+pub block root(clk, x: bool) -> bool {
+    assert!(false);
+    assert!(true, "safe");
+    x
+}"#;
+    let check =
+        |flags: &[&str], success| run(dir.path(), source, "bx-prove-invariant", flags, success);
+    check(&["--top=root", "--assertions=safe"], true)?;
+    let (_, err) = check(&["--top=root", "--assertions=safe,unreachable"], false)?;
+    assert!(
+        err.contains("unknown assertion label 'unreachable'"),
+        "{err}"
+    );
+    let (_, err) = check(&["--assertions=safe"], false)?;
+    assert!(err.contains("--top <BLOCK>"), "{err}");
+    Ok(())
+}
