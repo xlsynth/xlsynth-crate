@@ -7,7 +7,8 @@ use ram_addr_decoder::addr_width;
 use ram_flops_tile::{Output, ram_flops_tile_step};
 
 // Single-clock br_ram_flops_tile with behavioral read muxes (UseStructuredGates = 0).
-// All write ports share the memory register. Every read port is combinational.
+// All write ports share a flop array with D rows of W bits, one rising-edge flop per bit.
+// Every read port is combinational.
 pub block br_ram_flops_tile
     <D: u32 = {1}, W: u32 = {1}, WP: u32 = {1}, RP: u32 = {1}, PARTIAL: bool = {false},
      WORD_WIDTH: u32 = {W}, BYPASS: bool = {false}, RESET_MEM: bool = {false}>
