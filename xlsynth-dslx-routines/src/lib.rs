@@ -10,6 +10,7 @@ pub const ARB_WEIGHTED_RR_DSLX: &str = include_str!("dslx/arb_weighted_rr.x");
 pub const ARB_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/arb_weighted_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
+pub const DEMUX_BIN_DSLX: &str = include_str!("dslx/demux_bin.x");
 pub const MUX_BIN_DSLX: &str = include_str!("dslx/mux_bin.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
 pub const BIN2ONEHOT_DSLX: &str = include_str!("dslx/bin2onehot.x");
@@ -112,6 +113,10 @@ pub fn priority_encoder_path() -> &'static Path {
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/priority_encoder.x"
     ))
+}
+
+pub fn demux_bin_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/demux_bin.x"))
 }
 
 pub fn mux_bin_path() -> &'static Path {
