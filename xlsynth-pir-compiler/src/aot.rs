@@ -392,6 +392,16 @@ impl<'a> TypedDslxAotPackageBuilder<'a> {
         &self,
         out_dir: &Path,
     ) -> Result<GeneratedTypedDslxAotPackage, CompilerError> {
+        self.build_with_out_dir_and_metadata(out_dir)
+            .map(|(generated, _)| generated)
+    }
+
+    /// Emits the package into `out_dir` and returns the metadata used for its
+    /// wrapper.
+    pub fn build_with_out_dir_and_metadata(
+        &self,
+        out_dir: &Path,
+    ) -> Result<(GeneratedTypedDslxAotPackage, PirAotPackageMetadata), CompilerError> {
         if self.name.is_empty() {
             return Err(CompilerError::InvalidArgument(
                 "AOT package name must not be empty".into(),
@@ -466,14 +476,15 @@ impl<'a> TypedDslxAotPackageBuilder<'a> {
             .cargo_metadata(true)
             .object(&object_file)
             .compile(&package_object_name);
-        Ok(GeneratedTypedDslxAotPackage {
+        let generated = GeneratedTypedDslxAotPackage {
             rust_file,
             object_file,
             entrypoints: ordered_entrypoints
                 .into_iter()
                 .map(|(_, entrypoint_artifact)| entrypoint_artifact)
                 .collect(),
-        })
+        };
+        Ok((generated, metadata))
     }
 }
 

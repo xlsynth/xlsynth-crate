@@ -4,7 +4,6 @@ use std::{fs, path::PathBuf};
 
 use xlsynth_pir_compiler::aot::{
     DslxConvertOptions, TypedDslxAotBuildSpec, TypedDslxAotPackageBuilder,
-    build_pir_aot_package_metadata_from_dslx_specs,
 };
 
 fn main() {
@@ -98,9 +97,14 @@ fn main() {
             type_module_paths: vec![namespaced_doodle_types.as_path()],
         },
     ];
-    let metadata = build_pir_aot_package_metadata_from_dslx_specs(&specs)
-        .expect("native DSLX AOT package metadata generation should succeed");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let mut package_builder = TypedDslxAotPackageBuilder::new("native_dslx_tests");
+    for spec in specs {
+        package_builder = package_builder.add_entrypoint(spec);
+    }
+    let (generated, metadata) = package_builder
+        .build_with_out_dir_and_metadata(&out_dir)
+        .expect("native DSLX AOT package compilation should succeed");
     let metadata_file = out_dir.join("native_dslx_tests_aot_metadata.json");
     fs::write(
         metadata_file,
@@ -109,13 +113,6 @@ fn main() {
             .expect("native DSLX AOT package metadata should serialize"),
     )
     .expect("native DSLX AOT package metadata should write");
-    let mut package_builder = TypedDslxAotPackageBuilder::new("native_dslx_tests");
-    for spec in specs {
-        package_builder = package_builder.add_entrypoint(spec);
-    }
-    let generated = package_builder
-        .build()
-        .expect("native DSLX AOT package compilation should succeed");
     assert!(
         generated.object_file.is_file(),
         "typed DSLX AOT package should emit one native object"
