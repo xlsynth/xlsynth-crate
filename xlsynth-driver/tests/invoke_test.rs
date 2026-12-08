@@ -133,12 +133,22 @@ fn ir_bits_to_msb_string(bits: &IrBits) -> String {
         .collect::<String>()
 }
 
+/// Writes the postprocessor used to copy the input AIG unchanged.
+fn write_identity_postprocessor(root: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let path = root.join("identity.sh");
+    let script = "#!/bin/sh\ncp \"$1\" \"$3\"\n";
+    #[cfg(unix)]
+    xlsynth_test_helpers::write_executable_fixture(&path, script)?;
+    #[cfg(not(unix))]
+    std::fs::write(&path, script)?;
+    Ok(path)
+}
+
 fn run_ir_mcmc_opt_verify_origin_alignment(metric: &str, extra_args: &[&str]) -> serde_json::Value {
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().unwrap();
     let input_path = temp_dir.path().join("sample.ir");
     let output_dir = temp_dir.path().join("out");
-    let postprocess_path = temp_dir.path().join("identity.sh");
     std::fs::write(
         &input_path,
         r#"package sample
@@ -155,14 +165,7 @@ fn main(count: bits[2] id=3) -> bits[2] {
 "#,
     )
     .unwrap();
-    std::fs::write(&postprocess_path, "#!/bin/sh\ncp \"$1\" \"$3\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&postprocess_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&postprocess_path, permissions).unwrap();
-    }
+    let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
 
     let mut command = Command::new(command_path);
     command
@@ -261,7 +264,6 @@ fn test_ir_mcmc_opt_verify_origin_alignment_rejects_toggle_metrics() {
     let temp_dir = tempfile::tempdir().unwrap();
     let input_path = temp_dir.path().join("sample.ir");
     let output_dir = temp_dir.path().join("out");
-    let postprocess_path = temp_dir.path().join("identity.sh");
     std::fs::write(
         &input_path,
         r#"package sample
@@ -272,14 +274,7 @@ top fn main(x: bits[1] id=1) -> bits[1] {
 "#,
     )
     .unwrap();
-    std::fs::write(&postprocess_path, "#!/bin/sh\ncp \"$1\" \"$3\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = std::fs::metadata(&postprocess_path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&postprocess_path, permissions).unwrap();
-    }
+    let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
     let output = Command::new(command_path)
         .arg("ir-mcmc-opt")
         .arg(&input_path)

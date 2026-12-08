@@ -57,6 +57,12 @@ For temporary files or directories in tests, prefer `tempfile` (or an existing
 workspace helper built on it) over ad hoc paths under `std::env::temp_dir()`.
 This avoids parallel-test collisions and makes cleanup automatic.
 
+For Unix tests that generate and execute a fake tool, use
+`xlsynth_test_helpers::write_executable_fixture` when the crate already
+depends on the test helpers. A concurrent fork can retain the script's
+writable descriptor and make an otherwise valid spawn fail with
+`ETXTBSY` (“Text file busy”).
+
 When testing deterministic text output, prefer golden-file tests over substring
 or `contains`-oriented assertions. Golden files make intentional output changes
 reviewable and catch unexpected changes in surrounding structure, ordering, and

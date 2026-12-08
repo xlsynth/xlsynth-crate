@@ -2,12 +2,16 @@
 
 mod assert_valid_sv;
 mod dslx_prover;
+#[cfg(unix)]
+mod executable_fixture;
 pub mod iverilog;
 pub mod rtl_sim;
 mod simulate_sv;
 
 pub use assert_valid_sv::{FlistEntry, assert_valid_sv, assert_valid_sv_flist};
 pub use dslx_prover::{assert_dslx_quickchecks_prove, default_xlsynth_tools_path};
+#[cfg(unix)]
+pub use executable_fixture::write_executable_fixture;
 pub use simulate_sv::{
     simulate_pipeline_single_pulse, simulate_pipeline_single_pulse_custom, simulate_sv_flist,
 };
