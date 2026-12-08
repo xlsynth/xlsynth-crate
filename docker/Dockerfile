@@ -19,6 +19,8 @@ WORKDIR /workspace/xlsynth-crate
 COPY docker/install_tools.sh docker/
 COPY scripts/ci_apt_retry.sh scripts/ci_install_rustup.py scripts/download_and_verify.py scripts/slang_rocky8.sha256 scripts/
 COPY scripts/protoc-29.1-linux-x86_64.zip.sha256 scripts/
+# Allow more time for the image's larger set of system packages.
+ARG CI_APT_DOWNLOAD_TIMEOUT_SECONDS=300
 RUN bash docker/install_tools.sh
 
 FROM tools AS validation

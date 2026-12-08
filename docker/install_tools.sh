@@ -29,9 +29,8 @@ as_root() {
 }
 
 echo "==> Installing system prerequisites"
-# Local image builds can download a larger package set over slower links.
-as_root env CI_APT_DOWNLOAD_TIMEOUT_SECONDS=0 bash scripts/ci_apt_retry.sh update
-as_root env CI_APT_DOWNLOAD_TIMEOUT_SECONDS=0 bash scripts/ci_apt_retry.sh install --no-install-recommends \
+as_root bash scripts/ci_apt_retry.sh update
+as_root bash scripts/ci_apt_retry.sh install --no-install-recommends \
   ca-certificates curl unzip git cmake build-essential python3 python3-requests \
   python3-venv pre-commit pkg-config valgrind iverilog libc++-18-dev libc++abi-18-dev
 
