@@ -333,6 +333,29 @@ fn fifo_staging_buffer_orders_reads_and_bypasses() -> Result<(), Box<dyn Error>>
     )
 }
 
+#[test]
+fn external_ram_fifo_preserves_the_queue_and_accesses_live_rows() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_ctrl_1r1w_invariant",
+        &[
+            "direct",
+            "direct_ram",
+            "registered",
+            "registered_ram",
+            "one_cycle",
+            "one_cycle_ram",
+            "one_cycle_registered",
+            "one_cycle_registered_ram",
+            "two_cycles",
+            "two_cycles_ram",
+            "two_cycles_registered",
+            "two_cycles_registered_ram",
+            "three_cycles_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

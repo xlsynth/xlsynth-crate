@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Reset empties the FIFO while staging payload writes keep their usual enables.
+#![allow(block_reset_signal)]
+
+use fifo_ctrl_1r1w::{State, Output, fifo_ctrl_1r1w_step};
+
+// Expose the before-state for the invariant that relates staging and RAM to a queue.
+pub block fifo_ctrl_1r1w_core
+    <D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, BYPASS: bool, REGISTER_POP: bool>
+    (clk, rst, push_valid: bool, push_data: bits[W], pop_ready: bool,
+     ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    -> (State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, Output<D, W, RAM_DEPTH>) {
+    reg state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>;
+    let (output, next) = fifo_ctrl_1r1w_step<D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
+        state, rst, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
+    state := next;
+    (state, output)
+}
+
+// Single-clock FIFO controller. Connect its requests to an external 1R1W
+// RAM with fixed read latency and a write visible to a read one cycle later.
+pub block br_fifo_ctrl_1r1w
+    <D: u32 = {2}, W: u32 = {1}, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0},
+     BYPASS: bool = {true}, REGISTER_POP: bool = {false}>
+    (clk, rst, push_valid: bool, push_data: bits[W], pop_ready: bool,
+     ram_rd_data_valid: bool, ram_rd_data: bits[W]) -> Output<D, W, RAM_DEPTH> {
+    let (_, output) = fifo_ctrl_1r1w_core<D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
+        push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
+    output
+}
