@@ -5,6 +5,19 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn delay_valid_nr_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests_at_path(
+        xlsynth_dslx_routines::delay_valid_nr_block_path(),
+        &[
+            "bubbles_hold_only_gated_payloads",
+            "zero_stage_bypass",
+            "gated_first_stage",
+            "ungated_first_stage",
+        ],
+    )
+}
+
+#[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_grant_hold_test",
@@ -40,14 +53,27 @@ fn ecc_sed_decoder_captures_a_pending_codeword_on_reset() -> Result<(), Box<dyn 
 /// Runs a clocked BX fixture and checks that every expected test executed.
 fn run_clocked_tests(module: &str, expected: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
-    let source = std::fs::read_to_string(&path)?;
+    run_clocked_tests_at_path(&path, expected)
+}
+
+/// A block can carry its own clocked examples and invariants alongside the
+/// implementation.
+fn run_clocked_tests_at_path(
+    path: &Path,
+    expected: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let module = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or("missing BX module name")?;
+    let source = std::fs::read_to_string(path)?;
     let imports = ImportOptions {
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
     let report = run_tests(
         &source,
-        &path,
+        path,
         empty_package(module),
         ResetBehavior::default(),
         &imports,
