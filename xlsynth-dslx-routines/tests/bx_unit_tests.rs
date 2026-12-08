@@ -37,6 +37,15 @@ fn ecc_sed_decoder_captures_a_pending_codeword_on_reset() -> Result<(), Box<dyn 
     )
 }
 
+#[test]
+fn staging_buffer_preserves_order_when_reservations_wrap() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_clocked_tests(
+        "fifo_staging_buffer_test",
+        &["read_before_two_bypasses", "two_reads_before_bypass"],
+    )
+}
+
 /// Runs a clocked BX fixture and checks that every expected test executed.
 fn run_clocked_tests(module: &str, expected: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
