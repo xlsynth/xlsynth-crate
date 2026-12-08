@@ -956,7 +956,7 @@ impl BlockEmitter<'_, '_> {
         let limit = self.generate_index_literal(count)?;
         Ok(if let Some(parent) = parent {
             self.file
-                .generate_add_generate_loop(parent, &variable, &zero, &limit, Some(&label))
+                .generate_add_generate_loop(parent, &variable, &zero, &limit, Some(&label))?
         } else {
             self.file
                 .add_generate_loop(self.module, &variable, &zero, &limit, Some(&label))?

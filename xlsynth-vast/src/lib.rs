@@ -3247,10 +3247,14 @@ impl VastFile {
         start: &Expr,
         end: &Expr,
         label: Option<&str>,
-    ) -> GenerateLoop {
+    ) -> Result<GenerateLoop, VastError> {
+        self.check_identifier_keyword(name, "genvar")?;
+        if let Some(label) = label {
+            self.check_identifier_keyword(label, "generate block")?;
+        }
         let generate = self.make_generate_loop(name, start, end, label);
         self.push_generate_member(parent, MemberData::Generate(generate));
-        generate
+        Ok(generate)
     }
 
     /// Returns the genvar logic reference belonging to a generate loop.
@@ -3298,11 +3302,12 @@ impl VastFile {
         generate: GenerateLoop,
         name: &str,
         rhs: &Expr,
-    ) -> LocalparamRef {
+    ) -> Result<LocalparamRef, VastError> {
+        self.check_identifier_keyword(name, "localparam")?;
         let (reference, member) =
             self.parameter_member(name, rhs, ParameterKind::Localparam, None, false);
         self.push_generate_member(generate, member);
-        LocalparamRef(reference.0)
+        Ok(LocalparamRef(reference.0))
     }
 
     /// Adds a typed local parameter inside a generate loop.
@@ -3311,8 +3316,9 @@ impl VastFile {
         generate: GenerateLoop,
         definition: &Def,
         rhs: &Expr,
-    ) -> LocalparamRef {
+    ) -> Result<LocalparamRef, VastError> {
         let name = self.ast.defs[self.check(definition.0)].name.clone();
+        self.check_identifier_keyword(&name, "localparam")?;
         let (reference, member) = self.parameter_member(
             &name,
             rhs,
@@ -3321,7 +3327,7 @@ impl VastFile {
             false,
         );
         self.push_generate_member(generate, member);
-        LocalparamRef(reference.0)
+        Ok(LocalparamRef(reference.0))
     }
 
     /// Adds a continuous assignment inside a generate loop.

@@ -691,7 +691,9 @@ fn nested_generate_loops_support_unlabeled_inner_blocks_and_multidimensional_sel
         .add_generate_loop(module, "i", &zero, &four, Some("rows"))
         .unwrap();
     let outer_index = file.generate_genvar(outer).to_expr();
-    let inner = file.generate_add_generate_loop(outer, "j", &zero, &three, None);
+    let inner = file
+        .generate_add_generate_loop(outer, "j", &zero, &three, None)
+        .unwrap();
     let inner_index = file.generate_genvar(inner).to_expr();
     let source_row = file.make_index_expr(&source.to_indexable_expr(), &outer_index);
     let target_row = file.make_index_expr(&target.to_indexable_expr(), &outer_index);
@@ -729,11 +731,13 @@ fn generate_loops_can_contain_typed_localparams_and_all_procedural_block_kinds()
         .unwrap();
 
     let three = plain(&mut file, 3);
-    file.generate_add_localparam(generate, "Depth", &three);
+    file.generate_add_localparam(generate, "Depth", &three)
+        .unwrap();
     let nibble = file.make_bit_vector_type(4, false).unwrap();
     let limit_definition = file.make_def("Limit", DataKind::Logic, &nibble);
     let five = hex(&mut file, "bits[4]:5");
-    file.generate_add_typed_localparam(generate, &limit_definition, &five);
+    file.generate_add_typed_localparam(generate, &limit_definition, &five)
+        .unwrap();
 
     file.generate_add_always_comb(generate)
         .expect("empty generated combinational block");

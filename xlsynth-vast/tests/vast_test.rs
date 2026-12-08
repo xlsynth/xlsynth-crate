@@ -491,7 +491,9 @@ fn test_nested_generate_loops_with_assignment() {
     //   for (genvar j = 1; j < 3; ++j) begin: inner
     let one = file.make_unsized_decimal_literal(1);
     let three = file.make_unsized_decimal_literal(3);
-    let inner = file.generate_add_generate_loop(outer, "j", &one, &three, Some("inner"));
+    let inner = file
+        .generate_add_generate_loop(outer, "j", &one, &three, Some("inner"))
+        .unwrap();
 
     //     assign b = a;
     file.generate_add_continuous_assignment(inner, &b.to_expr(), &a.to_expr());
@@ -549,7 +551,7 @@ fn test_generate_loop_with_localparam_and_empty_always_blocks() {
         .unwrap();
 
     let five = file.make_unsized_decimal_literal(5);
-    file.generate_add_localparam(gen_loop, "LP", &five);
+    file.generate_add_localparam(gen_loop, "LP", &five).unwrap();
 
     file.generate_add_always_comb(gen_loop).unwrap();
     file.generate_add_always_ff(gen_loop, &[]).unwrap();

@@ -93,21 +93,29 @@ fn escaped_names_are_consistent_in_declarations_and_references() {
     let outer = file
         .add_generate_loop(module, "i", &zero, &one, None)
         .unwrap();
-    let inner = file.generate_add_generate_loop(outer, "wire", &zero, &one, Some("case"));
-    let index = file.generate_genvar(inner);
-    assert_eq!(file.logic_ref_name(index), "wire");
+    let before = file.emit();
+    assert!(
+        file.generate_add_generate_loop(outer, "wire", &zero, &one, None)
+            .is_err()
+    );
+    assert!(
+        file.generate_add_generate_loop(outer, "j", &zero, &one, Some("case"))
+            .is_err()
+    );
+    assert!(file.generate_add_localparam(outer, "wire", &zero).is_err());
     let ty = file.make_scalar_type();
     let def = file.make_def("reg", DataKind::Logic, &ty);
-    let param = file.generate_add_typed_localparam(inner, &def, &index.to_expr());
-    let subject = file.make_indexable_expression(&param.to_expr());
-    let selected = file.make_index(&subject, 0);
-    assert_eq!(file.emit_expression(&selected.to_expr()), r"\reg ");
+    assert!(
+        file.generate_add_typed_localparam(outer, &def, &zero)
+            .is_err()
+    );
+    assert_eq!(file.emit(), before);
     let top = file.add_module("top");
     let inst = file
         .make_instantiation("priority", "u_child", &[], &[], &[], &[])
         .unwrap();
     file.add_member_instantiation(top, inst).unwrap();
-    file.generate_add_localparam(inner, "value", &param.to_expr());
+
     assert_eq!(file.emit(), include_str!("goldens/escaped_names.golden.sv"));
 }
 
