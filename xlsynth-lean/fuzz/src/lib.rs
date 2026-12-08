@@ -178,9 +178,11 @@ mod tests {
         use xlsynth_pir::ir_utils::operands;
 
         // Search live paths, since a call with no users cannot affect the
-        // comparison.
-        let mut computed_argument = false;
-        let mut computed_result = false;
+        // comparison. Require both directions in one generated package:
+        // ordinary logic feeds a call, and a non-sink operation transforms a
+        // call-dependent value before it reaches an output or register write.
+        let mut saw_computed_argument = false;
+        let mut saw_computed_result = false;
         for seed in (1..4096).step_by(2) {
             let package = replay_package(seed);
             let block = package.get_top_block().unwrap();
@@ -194,9 +196,20 @@ mod tests {
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            let mut seen = std::collections::HashSet::new();
+            let mut live = std::collections::HashSet::new();
             while let Some(r) = pending.pop() {
-                if !seen.insert(r) {
+                if !live.insert(r) {
+                    continue;
+                }
+                pending.extend(operands(&block.get_node(r).payload));
+            }
+
+            let mut call_dependent = std::collections::HashSet::new();
+            let mut computed_argument = false;
+            let mut computed_result = false;
+            for (index, node) in block.nodes.iter().enumerate() {
+                let r = xlsynth_pir::ir::NodeRef { index };
+                if !live.contains(&r) {
                     continue;
                 }
                 let args = operands(&block.get_node(r).payload);
@@ -204,17 +217,30 @@ mod tests {
                     computed_argument |= args.iter().any(|&arg| {
                         !is_call(arg) && !operands(&block.get_node(arg).payload).is_empty()
                     });
-                } else {
-                    computed_result |= args.iter().copied().any(is_call);
+                    call_dependent.insert(r);
+                    continue;
                 }
-                pending.extend(args);
+                if args
+                    .iter()
+                    .any(|operand| call_dependent.contains(operand))
+                {
+                    call_dependent.insert(r);
+                    if !matches!(
+                        &node.payload,
+                        NodePayload::OutputPort { .. } | NodePayload::RegisterWrite { .. }
+                    ) {
+                        computed_result = true;
+                    }
+                }
             }
+            saw_computed_argument |= computed_argument;
+            saw_computed_result |= computed_result;
             if computed_argument && computed_result {
                 return;
             }
         }
         panic!(
-            "live block calls: computed argument = {computed_argument}, result used by later logic = {computed_result}"
+            "same-package live block calls: computed argument = {saw_computed_argument}, result transformed by later logic = {saw_computed_result}"
         );
     }
 }

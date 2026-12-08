@@ -940,9 +940,10 @@ pub enum BlockPackageOptions<'a> {
     /// Generate a self-contained block. This is the default for borrowed
     /// options.
     CallFree(&'a RandomBlockOptions),
-    /// Include `invoke` among the enabled body operations. Calls are optional.
-    /// The block has its own invoke budget and can call up to `max_functions`
-    /// generated helpers, including their callees.
+    /// Permit ordinary body `invoke` operations when `Invoke` is also in the
+    /// configured operation set. Calls are optional. The block has its own
+    /// invoke budget and can call up to `max_functions` generated helpers,
+    /// including their callees.
     AllowInvokes(&'a RandomBlockOptions),
 }
 

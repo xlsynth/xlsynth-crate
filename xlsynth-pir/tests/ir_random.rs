@@ -374,6 +374,95 @@ fn block_invokes_require_both_opt_in_and_an_enabled_operation() {
 }
 
 #[test]
+fn block_invokes_respect_zero_type_depth() {
+    let options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        min_input_ports: 1,
+        max_input_ports: 1,
+        min_output_ports: 1,
+        max_output_ports: 1,
+        max_registers: 0,
+        function_options: RandomFnOptions {
+            max_bit_width: 1,
+            max_type_depth: 0,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Tuple,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // This used to build () and select it as an argument to a new helper.
+    let bytes: Vec<_> = [0u64, 1, 0, 2, 1, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let generated = generate_block_package(
+        &mut DepletableBytes::new(&bytes),
+        BlockPackageOptions::AllowInvokes(&options),
+        StopPolicy::ExactBodyNodes(2),
+    )
+    .unwrap();
+    validate_generated_block_package(&generated.package);
+    assert!(generated.package.members.len() > 1);
+    let block = generated.package.get_top_block().unwrap();
+    assert!(
+        !block
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Tuple(_)))
+    );
+}
+
+#[test]
+fn block_invokes_do_not_use_cover_results_as_signature_types() {
+    let options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        min_input_ports: 1,
+        max_input_ports: 1,
+        min_output_ports: 1,
+        max_output_ports: 1,
+        max_registers: 0,
+        function_options: RandomFnOptions {
+            max_bit_width: 1,
+            max_type_depth: 0,
+            allow_events: true,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Cover,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // This builds a cover result of type (), then attempts to generate a
+    // helper. The effect-only value may remain in the block, but it is not a
+    // valid function parameter when max_type_depth is zero.
+    let bytes: Vec<_> = [0u64, 1, 0, 2, 1, 1, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let generated = generate_block_package(
+        &mut DepletableBytes::new(&bytes),
+        BlockPackageOptions::AllowInvokes(&options),
+        StopPolicy::ExactBodyNodes(2),
+    )
+    .unwrap();
+    validate_generated_block_package(&generated.package);
+    assert!(generated.package.members.len() > 1);
+    let block = generated.package.get_top_block().unwrap();
+    assert!(
+        block
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Cover { .. }))
+    );
+}
+
+#[test]
 fn calls_share_a_budget_across_the_block_and_can_reuse_helpers() {
     for topology in [
         BlockTopology::Combinational,
