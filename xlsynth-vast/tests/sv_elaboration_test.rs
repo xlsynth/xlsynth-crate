@@ -153,7 +153,7 @@ fn diagnostics(output: &Output) -> String {
 /// checks.
 fn representative_design() -> String {
     let mut f = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = f.add_module("Leaf");
+    let leaf = f.add_module("Leaf").unwrap();
     f.add_module_import(leaf, "p", "*").unwrap();
     let int = f.make_int_type(true);
     let logic = f.make_scalar_type();
@@ -278,14 +278,14 @@ fn representative_design() -> String {
     let has_x = f.make_function_call("$isunknown", &[&cast_raw]).unwrap();
     f.add_localparam(leaf, "CAST_HAS_X", &has_x).unwrap();
 
-    let top = f.add_module("Top");
+    let top = f.add_module("Top").unwrap();
     let q8 = f.make_bit_vector_type(8, false).unwrap();
     let q12 = f.make_bit_vector_type(12, false).unwrap();
     let qa = f.add_wire(top, "qa", &q8).unwrap();
     let qb = f.add_wire(top, "qb", &q12).unwrap();
     let required = f.make_unsized_decimal_literal(42);
     let twelve = f.make_unsized_decimal_literal(12);
-    let qualified_cfg = f.make_extern_package_type("p", "wide_cfg_t");
+    let qualified_cfg = f.make_extern_package_type("p", "wide_cfg_t").unwrap();
     let a = f
         .make_instantiation(
             "Leaf",

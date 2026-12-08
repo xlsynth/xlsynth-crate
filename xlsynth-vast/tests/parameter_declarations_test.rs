@@ -9,7 +9,7 @@ use xlsynth_vast::{
 #[test]
 fn structured_header_preserves_parameter_kinds_types_and_defaults() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let leaf = file.add_module("Leaf");
+    let leaf = file.add_module("Leaf").unwrap();
     file.add_module_import(leaf, "p", "*").unwrap();
     let int = file.make_int_type(true);
     let word = file.make_extern_type("word_t");
@@ -61,7 +61,7 @@ endmodule
 #[test]
 fn type_parameter_overrides_use_typed_arguments() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Assembly");
+    let module = file.add_module("Assembly").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let width = file.make_unsized_decimal_literal(8);
     let instantiation = file
@@ -93,7 +93,7 @@ endmodule
 #[test]
 fn imports_without_parameters_or_ports_get_an_explicit_empty_port_list() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Imported");
+    let module = file.add_module("Imported").unwrap();
     file.add_module_import(module, "p", "*").unwrap();
     file.add_module_import(module, "q", "word_t").unwrap();
     assert_eq!(
@@ -105,7 +105,7 @@ fn imports_without_parameters_or_ports_get_an_explicit_empty_port_list() {
 #[test]
 fn module_import_package_is_an_identifier_not_a_header_fragment() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let before = file.emit();
     let error = file
         .add_module_import(module, "p::*; #(parameter W=4)", "*")
@@ -121,7 +121,7 @@ fn module_import_package_is_an_identifier_not_a_header_fragment() {
 #[test]
 fn body_import_item_is_an_identifier_or_wildcard() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let error = file
         .add_member_import(module, "p", "x; parameter W=4")
         .unwrap_err();
@@ -131,7 +131,7 @@ fn body_import_item_is_an_identifier_or_wildcard() {
 #[test]
 fn structured_imports_and_type_arguments_build_a_parameter_header_and_body() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Leaf");
+    let module = file.add_module("Leaf").unwrap();
     file.add_module_import(module, "p", "*").unwrap();
     let word = file.make_extern_type("word_t");
     let bits = file
@@ -161,7 +161,7 @@ endmodule
 #[test]
 fn import_without_parameters_can_supply_a_port_type() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Direct");
+    let module = file.add_module("Direct").unwrap();
     file.add_module_import(module, "p", "*").unwrap();
     let word = file.make_extern_type("word_t");
     file.add_output(module, "q", &word).unwrap();
@@ -175,7 +175,7 @@ fn import_without_parameters_can_supply_a_port_type() {
 fn compilation_unit_import_precedes_the_affected_module() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     file.add_file_import("p", "word_t").unwrap();
-    let module = file.add_module("UnitImported");
+    let module = file.add_module("UnitImported").unwrap();
     let word = file.make_extern_type("word_t");
     file.add_output(module, "q", &word).unwrap();
     assert_eq!(
@@ -187,7 +187,7 @@ fn compilation_unit_import_precedes_the_affected_module() {
 #[test]
 fn declaration_hoisting_does_not_cross_body_imports() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Body");
+    let module = file.add_module("Body").unwrap();
     let before = file.make_comment("before import");
     file.add_member_comment(module, before);
     file.add_member_import(module, "p", "word_t").unwrap();
@@ -213,7 +213,7 @@ endmodule
 #[test]
 fn declaration_hoisting_does_not_cross_inline_or_macro_statements() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Opaque");
+    let module = file.add_module("Opaque").unwrap();
     let logic = file.make_scalar_type();
     let before = file.make_comment("before inline");
     file.add_member_comment(module, before);
@@ -254,7 +254,7 @@ endmodule
 #[test]
 fn local_parameter_without_a_default_is_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Recovered");
+    let module = file.add_module("Recovered").unwrap();
     let before = file.emit();
     let error = file
         .add_value_parameter_port(module, "W", ParameterKind::Localparam, None, None)
@@ -272,7 +272,7 @@ fn parameter_default_from_another_file_is_rejected() {
     let mut source = VastFile::new(VastFileType::SystemVerilog);
     let default = source.make_unsized_decimal_literal(1);
     let mut destination = VastFile::new(VastFileType::SystemVerilog);
-    let module = destination.add_module("Invalid");
+    let module = destination.add_module("Invalid").unwrap();
     let _ = destination.add_value_parameter_port(
         module,
         "W",
@@ -288,7 +288,7 @@ fn type_parameter_default_from_another_file_is_rejected() {
     let mut source = VastFile::new(VastFileType::SystemVerilog);
     let default = source.make_scalar_type();
     let mut destination = VastFile::new(VastFileType::SystemVerilog);
-    let module = destination.add_module("Invalid");
+    let module = destination.add_module("Invalid").unwrap();
     let _ =
         destination.add_type_parameter_port(module, "T", ParameterKind::Parameter, Some(&default));
 }
@@ -305,7 +305,7 @@ fn type_argument_from_another_file_is_rejected() {
 #[test]
 fn local_type_parameter_without_a_default_is_rejected() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let error = file
         .add_type_parameter_port(module, "T", ParameterKind::Localparam, None)
         .unwrap_err();
@@ -318,14 +318,14 @@ fn body_type_parameter_default_from_another_file_is_rejected() {
     let mut source = VastFile::new(VastFileType::SystemVerilog);
     let default = source.make_scalar_type();
     let mut destination = VastFile::new(VastFileType::SystemVerilog);
-    let module = destination.add_module("Invalid");
+    let module = destination.add_module("Invalid").unwrap();
     let _ = destination.add_type_parameter(module, "T", ParameterKind::Parameter, &default);
 }
 
 #[test]
 fn anonymous_unpacked_type_default_is_rejected_instead_of_becoming_packed() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Invalid");
+    let module = file.add_module("Invalid").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let array = file.make_unpacked_array_type(byte, &[4]).unwrap();
     let error = file
@@ -363,7 +363,7 @@ fn anonymous_unpacked_type_override_requires_a_typedef() {
 #[test]
 fn hoisting_respects_body_parameter_dependencies() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let m = file.add_module("Body");
+    let m = file.add_module("Body").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let eight = file.make_unsized_decimal_literal(8);
     let word = file
@@ -473,7 +473,7 @@ fn parameters_share_the_module_namespace_with_types_ports_and_variables() {
     ] {
         for (first, duplicate) in [(left, right), (right, left)] {
             let mut file = VastFile::new(VastFileType::SystemVerilog);
-            let module = file.add_module("Namespace");
+            let module = file.add_module("Namespace").unwrap();
             let data_type = file.make_scalar_type();
             let value = file.make_unsized_decimal_literal(1);
             first
@@ -507,7 +507,7 @@ fn parameters_share_the_module_namespace_with_types_ports_and_variables() {
 #[test]
 fn generate_loop_genvar_can_shadow_a_module_parameter() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("GenvarScope");
+    let module = file.add_module("GenvarScope").unwrap();
     let zero = file.make_unsized_decimal_literal(0);
     let one = file.make_unsized_decimal_literal(1);
     file.add_parameter_port(module, "i", &zero).unwrap();
@@ -540,7 +540,7 @@ fn explicit_imports_share_the_module_namespace_with_parameters_and_ports() {
         for local in [NamedModuleItem::HeaderValue, NamedModuleItem::Input] {
             for import_first in [true, false] {
                 let mut file = VastFile::new(VastFileType::SystemVerilog);
-                let module = file.add_module("Imports");
+                let module = file.add_module("Imports").unwrap();
                 let scalar = file.make_scalar_type();
                 let value = file.make_unsized_decimal_literal(1);
                 if import_first {
@@ -572,7 +572,7 @@ fn explicit_imports_share_the_module_namespace_with_parameters_and_ports() {
 #[test]
 fn repeated_identical_explicit_imports_are_legal_but_conflicting_packages_are_not() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Imports");
+    let module = file.add_module("Imports").unwrap();
     file.add_module_import(module, "pkg", "P").unwrap();
     file.add_member_import(module, "pkg", "P").unwrap();
     let before = file.emit();
@@ -593,7 +593,7 @@ fn repeated_identical_explicit_imports_are_legal_but_conflicting_packages_are_no
 #[test]
 fn wildcard_imports_do_not_reserve_individual_module_names() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Wildcard");
+    let module = file.add_module("Wildcard").unwrap();
     let value = file.make_unsized_decimal_literal(1);
     file.add_module_import(module, "pkg", "*").unwrap();
     file.add_member_import(module, "other_pkg", "*").unwrap();

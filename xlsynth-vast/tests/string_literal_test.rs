@@ -60,7 +60,7 @@ fn ordinary_unicode_is_preserved_without_byte_or_codepoint_escaping() {
 #[test]
 fn instance_parameter_overrides_accept_quoted_string_values() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("wrapper");
+    let module = file.add_module("wrapper").unwrap();
     let label = file.make_string_literal("ExampleValue");
     let instance = file
         .make_instantiation(
@@ -88,7 +88,7 @@ endmodule
 #[test]
 fn mixed_string_and_numeric_instance_parameters_preserve_insertion_order() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("wrapper");
+    let module = file.add_module("wrapper").unwrap();
     let scalar = file.make_scalar_type();
     let clock = file.add_input(module, "clock", &scalar).unwrap().to_expr();
     let label = file.make_string_literal("example");
@@ -125,7 +125,7 @@ endmodule
 #[test]
 fn untyped_module_ports_body_parameters_and_localparams_accept_strings() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("configured");
+    let module = file.add_module("configured").unwrap();
     let label = file.make_string_literal("example");
     let mode = file.make_string_literal("standard");
     let setting = file.make_string_literal("default");
@@ -146,7 +146,7 @@ endmodule
 #[test]
 fn typed_string_parameters_use_the_existing_external_type_representation() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("configured");
+    let module = file.add_module("configured").unwrap();
     let string_type = file.make_extern_type("string");
     let label = file.make_string_literal("example");
     let mode = file.make_string_literal("standard");

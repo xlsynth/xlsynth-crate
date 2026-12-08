@@ -6,7 +6,7 @@ use xlsynth_vast::{DataKind, Expr, LiteralFormat, VastFile, VastFileType, VastMo
 
 /// Creates three eight-bit operands for upstream-style expression tests.
 fn named_operands(file: &mut VastFile) -> (VastModule, Expr, Expr, Expr) {
-    let module = file.add_module("expressions");
+    let module = file.add_module("expressions").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let a = file.add_wire(module, "a", &byte).unwrap().to_expr();
     let b = file.add_wire(module, "b", &byte).unwrap().to_expr();
@@ -23,7 +23,7 @@ fn assign(file: &mut VastFile, module: VastModule, lhs: &Expr, rhs: &Expr) {
 #[test]
 fn scalar_and_single_bit_vectors_match_upstream_type_properties() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("scalars");
+    let module = file.add_module("scalars").unwrap();
     let scalar = file.make_scalar_type();
     let unsigned = file.make_bit_vector_type(1, false).unwrap();
     let signed = file.make_bit_vector_type(1, true).unwrap();
@@ -54,7 +54,7 @@ endmodule
 #[test]
 fn signed_and_unsigned_vectors_preserve_declared_widths() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("vectors");
+    let module = file.add_module("vectors").unwrap();
     let unsigned = file.make_bit_vector_type(2, false).unwrap();
     let signed = file.make_bit_vector_type(32, true).unwrap();
 
@@ -81,7 +81,7 @@ endmodule
 #[test]
 fn packed_arrays_preserve_element_width_and_total_flat_width() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("packed");
+    let module = file.add_module("packed_arrays").unwrap();
     let element = file.make_bit_vector_type(10, false).unwrap();
     let signed_element = file.make_bit_vector_type(10, true).unwrap();
     let unsigned_array = file.make_packed_array_type(element, &[3, 2]).unwrap();
@@ -102,7 +102,7 @@ fn packed_arrays_preserve_element_width_and_total_flat_width() {
         .unwrap();
     file.add_wire(module, "signed_array", &signed_array)
         .unwrap();
-    let expected = r#"module \packed ;
+    let expected = r#"module packed_arrays;
   wire [2:0][1:0][9:0] unsigned_array;
   wire signed [2:0][1:0][9:0] signed_array;
 endmodule
@@ -114,7 +114,7 @@ endmodule
 fn unpacked_arrays_with_packed_elements_match_both_upstream_dialects() {
     for file_type in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(file_type);
-        let module = file.add_module("arrays");
+        let module = file.add_module("arrays").unwrap();
         let element = file.make_bit_vector_type(4, false).unwrap();
         let packed = file.make_packed_array_type(element, &[42, 7]).unwrap();
         let unpacked = file.make_unpacked_array_type(packed, &[8, 64]).unwrap();
@@ -149,7 +149,7 @@ fn unpacked_arrays_with_packed_elements_match_both_upstream_dialects() {
 #[test]
 fn symbolic_width_expression_matches_upstream_multiplication_example() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("symbolic");
+    let module = file.add_module("symbolic").unwrap();
     let ten = file.make_unsized_decimal_literal(10);
     let five = file.make_unsized_decimal_literal(5);
     let width = file.make_mul(&ten, &five);
@@ -513,7 +513,7 @@ fn nested_array_assignment_patterns_match_upstream_examples() {
 #[test]
 fn upstream_width_cast_module_covers_literal_parameter_and_expression_widths() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let nibble = file.make_bit_vector_type(4, false).unwrap();
     let twelve_bits = file.make_bit_vector_type(12, false).unwrap();
@@ -565,7 +565,7 @@ endmodule
 #[test]
 fn width_cast_identifier_rules_match_upstream_digits_and_dollar_identifiers() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("casts");
+    let module = file.add_module("casts").unwrap();
     let scalar = file.make_scalar_type();
     let value = file.add_input(module, "value", &scalar).unwrap().to_expr();
     let parameter_value = file.make_unsized_decimal_literal(4);
@@ -585,10 +585,12 @@ fn width_cast_identifier_rules_match_upstream_digits_and_dollar_identifiers() {
 #[test]
 fn upstream_type_cast_module_handles_local_and_package_qualified_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let local = file.make_extern_type("foobar");
-    let qualified = file.make_extern_package_type("my_pkg", "my_type_t");
+    let qualified = file
+        .make_extern_package_type("my_pkg", "my_type_t")
+        .unwrap();
     let input = file.add_input(module, "a", &byte).unwrap();
     let out_local = file.add_output(module, "out_foo", &local).unwrap();
     let out_package = file.add_output(module, "out_pkg", &qualified).unwrap();
@@ -615,7 +617,7 @@ endmodule
 fn empty_package_names_preserve_global_scope_type_cast_spelling() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let (_, value, _, _) = named_operands(&mut file);
-    let globally_qualified = file.make_extern_package_type("", "payload_t");
+    let globally_qualified = file.make_extern_package_type("", "payload_t").unwrap();
     let cast = file.make_type_cast(&globally_qualified, &value).unwrap();
 
     assert_eq!(file.emit_expression(&cast), "::payload_t'(a)");
@@ -624,7 +626,7 @@ fn empty_package_names_preserve_global_scope_type_cast_spelling() {
 #[test]
 fn integer_and_int_types_preserve_signedness_and_fixed_flat_width() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("integers");
+    let module = file.add_module("integers").unwrap();
     let signed_integer = file.make_integer_type(true);
     let unsigned_integer = file.make_integer_type(false);
     let signed_int = file.make_int_type(true);
@@ -663,7 +665,7 @@ endmodule
 #[test]
 fn scalar_zero_selects_disappear_while_vectors_retain_their_selects() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("selects");
+    let module = file.add_module("selects").unwrap();
     let scalar = file.make_scalar_type();
     let vector = file.make_bit_vector_type(2, false).unwrap();
     let bit = file.add_input(module, "bit", &scalar).unwrap();
@@ -683,7 +685,7 @@ fn scalar_zero_selects_disappear_while_vectors_retain_their_selects() {
 fn signed_scalar_selects_are_unsigned_and_assignable() {
     for file_type in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(file_type);
-        let module = file.add_module("selects");
+        let module = file.add_module("selects").unwrap();
         let signed = file.make_bit_vector_type(1, true).unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let a = file.add_input(module, "a", &signed).unwrap();
@@ -721,7 +723,7 @@ endmodule
 #[test]
 fn signed_two_state_scalar_selects_are_unsigned() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("selects");
+    let module = file.add_module("selects").unwrap();
     let signed = file.make_two_state_bit_vector_type(1, true).unwrap();
     let a = file.add_input(module, "a", &signed).unwrap();
     let selected = file.make_index(&a.to_indexable_expr(), 0);
@@ -732,7 +734,7 @@ fn signed_two_state_scalar_selects_are_unsigned() {
 #[should_panic(expected = "a scalar signal can only be indexed with zero")]
 fn nested_scalar_selects_still_validate_each_index() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("selects");
+    let module = file.add_module("selects").unwrap();
     let signed = file.make_bit_vector_type(1, true).unwrap();
     let a = file.add_input(module, "a", &signed).unwrap();
     let bit = file.make_index(&a.to_indexable_expr(), 0);
@@ -743,7 +745,7 @@ fn nested_scalar_selects_still_validate_each_index() {
 #[test]
 fn large_constant_indices_switch_representation_at_the_i32_boundary() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("indices");
+    let module = file.add_module("indices").unwrap();
     let vector = file.make_bit_vector_type(8, false).unwrap();
     let signal = file.add_input(module, "signal", &vector).unwrap();
     let small = file.make_index(&signal.to_indexable_expr(), i64::from(i32::MAX));
@@ -774,7 +776,7 @@ fn expression_based_indices_and_slices_keep_arithmetic_expressions() {
     let lo = file.make_sub(&c, &one);
     let index = file.make_mul(&b, &c);
     let subject = {
-        let module = file.add_module("subjects");
+        let module = file.add_module("subjects").unwrap();
         let vector = file.make_bit_vector_type(16, false).unwrap();
         file.add_input(module, "subject", &vector).unwrap()
     };
@@ -796,7 +798,7 @@ fn expression_based_indices_and_slices_keep_arithmetic_expressions() {
 #[test]
 fn packed_multidimensional_slices_match_upstream_assignment_golden() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let two_bits = file.make_bit_vector_type(2, false).unwrap();
     let a_type = file.make_packed_array_type(two_bits, &[3, 5]).unwrap();
     let c_type = file.make_bit_vector_type(3, false).unwrap();
@@ -838,7 +840,7 @@ endmodule
 #[test]
 fn upstream_tick_zero_one_and_unknown_parameters_emit_in_order() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let zero = file.make_unsized_zero_literal();
     let one = file.make_unsized_one_literal();
     let unknown = file.make_unsized_x_literal();
@@ -858,7 +860,7 @@ endmodule
 #[test]
 fn upstream_localparams_cover_plain_decimal_hexadecimal_and_binary() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let decimal = file.make_unsized_decimal_literal(42);
     let hex = file
         .make_literal("bits[32]:0x42", &LiteralFormat::UnsizedHex)
@@ -883,7 +885,7 @@ endmodule
 #[test]
 fn upstream_array_parameter_patterns_preserve_nested_types_and_dimensions() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let scalar = file.make_scalar_type();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let one = file.make_unsized_decimal_literal(1);
@@ -931,7 +933,7 @@ endmodule
 #[test]
 fn parameter_ports_without_io_match_the_upstream_complete_header() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let five = file.make_unsized_decimal_literal(5);
     let seven = file.make_unsized_decimal_literal(7);
@@ -953,9 +955,11 @@ endmodule
 #[test]
 fn package_types_and_packed_arrays_suppress_wire_port_keywords() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let external = file.make_extern_type("color_e");
-    let package = file.make_extern_package_type("mypack", "mystruct_t");
+    let package = file
+        .make_extern_package_type("mypack", "mystruct_t")
+        .unwrap();
     let packed = file.make_packed_array_type(package, &[2, 3, 4]).unwrap();
     file.add_input(module, "color", &external).unwrap();
     file.add_output(module, "payload", &packed).unwrap();
@@ -973,7 +977,7 @@ endmodule
 #[test]
 fn posedge_and_negedge_sensitivity_expressions_emit_exactly() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("edges");
+    let module = file.add_module("edges").unwrap();
     let scalar = file.make_scalar_type();
     let clock = file.add_input(module, "clk", &scalar).unwrap();
     let reset = file.add_input(module, "rst_n", &scalar).unwrap();

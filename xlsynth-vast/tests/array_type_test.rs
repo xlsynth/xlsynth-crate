@@ -12,7 +12,7 @@ fn nested_unpacked_array_wrappers_emit_outer_dimensions_first_in_both_dialects()
         (VastFileType::SystemVerilog, "[4][5][2][3]"),
     ] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("nested_unpacked");
+        let module = file.add_module("nested_unpacked").unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let inner = file.make_unpacked_array_type(byte, &[2, 3]).unwrap();
         let outer = file.make_unpacked_array_type(inner, &[4, 5]).unwrap();
@@ -29,7 +29,7 @@ fn nested_unpacked_array_wrappers_emit_outer_dimensions_first_in_both_dialects()
 fn nested_packed_array_wrappers_emit_outer_dimensions_first_in_both_dialects() {
     for dialect in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("nested_packed");
+        let module = file.add_module("nested_packed").unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let inner = file.make_packed_array_type(byte, &[3]).unwrap();
         let outer = file.make_packed_array_type(inner, &[2]).unwrap();
@@ -47,7 +47,7 @@ endmodule
 fn nested_packed_arrays_preserve_signed_vector_and_scalar_element_types() {
     for dialect in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("signed_arrays");
+        let module = file.add_module("signed_arrays").unwrap();
 
         let signed_byte = file.make_bit_vector_type(8, true).unwrap();
         let byte_inner = file.make_packed_array_type(signed_byte, &[3]).unwrap();
@@ -76,14 +76,16 @@ endmodule
 fn nested_packed_external_types_keep_one_type_separator_and_contiguous_dimensions() {
     for dialect in [VastFileType::Verilog, VastFileType::SystemVerilog] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("external_arrays");
+        let module = file.add_module("external_arrays").unwrap();
 
         let local = file.make_extern_type("payload_t");
         let local_inner = file.make_packed_array_type(local, &[3]).unwrap();
         let local_outer = file.make_packed_array_type(local_inner, &[2]).unwrap();
         file.add_input(module, "request", &local_outer).unwrap();
 
-        let package = file.make_extern_package_type("bus_pkg", "response_t");
+        let package = file
+            .make_extern_package_type("bus_pkg", "response_t")
+            .unwrap();
         let package_inner = file.make_packed_array_type(package, &[5]).unwrap();
         let package_outer = file.make_packed_array_type(package_inner, &[4]).unwrap();
         file.add_output(module, "response", &package_outer).unwrap();
@@ -107,7 +109,7 @@ fn multidimensional_wrappers_keep_packed_and_unpacked_dimensions_outermost_first
         (VastFileType::SystemVerilog, "[7][8][5][6]"),
     ] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("mixed_arrays");
+        let module = file.add_module("mixed_arrays").unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let packed_inner = file.make_packed_array_type(byte, &[2]).unwrap();
         let packed_outer = file.make_packed_array_type(packed_inner, &[3, 4]).unwrap();
@@ -134,7 +136,7 @@ fn nested_array_dimensions_preserve_symbolic_signed_element_widths() {
         (VastFileType::SystemVerilog, "[5][4]"),
     ] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("symbolic_arrays");
+        let module = file.add_module("symbolic_arrays").unwrap();
         let nine = file.make_unsized_decimal_literal(9);
         let width = file.add_parameter_port(module, "WIDTH", &nine).unwrap();
         let element = file
@@ -166,7 +168,7 @@ fn nested_array_indexing_follows_outermost_dimensions_before_inner_dimensions() 
         (VastFileType::SystemVerilog, "[4][5][2][3]"),
     ] {
         let mut file = VastFile::new(dialect);
-        let module = file.add_module("indexed_arrays");
+        let module = file.add_module("indexed_arrays").unwrap();
         let byte = file.make_bit_vector_type(8, false).unwrap();
         let output = file.add_output(module, "out", &byte).unwrap();
         let inner = file.make_unpacked_array_type(byte, &[2, 3]).unwrap();
@@ -216,7 +218,7 @@ fn nested_array_introspection_keeps_element_width_sign_and_total_flattened_width
 #[test]
 fn nested_packed_array_reduction_uses_the_same_outer_first_dimension_order() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("nested_reduction");
+    let module = file.add_module("nested_reduction").unwrap();
     let scalar = file.make_scalar_type();
     let inner = file.make_packed_array_type(scalar, &[3]).unwrap();
     let outer = file.make_packed_array_type(inner, &[2]).unwrap();
@@ -249,7 +251,7 @@ endmodule
 #[test]
 fn indexed_nested_packed_array_reduction_consumes_the_outer_dimension() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("indexed_reduction");
+    let module = file.add_module("indexed_reduction").unwrap();
     let scalar = file.make_scalar_type();
     let inner = file.make_packed_array_type(scalar, &[3]).unwrap();
     let outer = file.make_packed_array_type(inner, &[2]).unwrap();
@@ -268,8 +270,10 @@ fn indexed_nested_packed_array_reduction_consumes_the_outer_dimension() {
 #[test]
 fn nested_packed_external_parameter_ports_keep_outermost_dimension_order() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("parameter_arrays");
-    let package = file.make_extern_package_type("bus_pkg", "payload_t");
+    let module = file.add_module("parameter_arrays").unwrap();
+    let package = file
+        .make_extern_package_type("bus_pkg", "payload_t")
+        .unwrap();
     let inner = file.make_packed_array_type(package, &[3]).unwrap();
     let outer = file.make_packed_array_type(inner, &[2]).unwrap();
     let zero = file.make_unsized_zero_literal();
@@ -288,7 +292,7 @@ endmodule
 #[test]
 fn nested_unpacked_parameter_ports_keep_outermost_dimension_order() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("parameter_arrays");
+    let module = file.add_module("parameter_arrays").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let inner = file.make_unpacked_array_type(byte, &[2]).unwrap();
     let outer = file.make_unpacked_array_type(inner, &[3]).unwrap();
@@ -317,7 +321,9 @@ fn builtin_and_named_external_type_casts_remain_unchanged() {
     let signed_integer = file.make_integer_type(true);
     let unsigned_int = file.make_int_type(false);
     let local = file.make_extern_type("payload_t");
-    let package = file.make_extern_package_type("bus_pkg", "payload_t");
+    let package = file
+        .make_extern_package_type("bus_pkg", "payload_t")
+        .unwrap();
 
     for (data_type, expected) in [
         (scalar, "logic'(7)"),
@@ -335,7 +341,7 @@ fn builtin_and_named_external_type_casts_remain_unchanged() {
 #[test]
 fn rejected_unpacked_scalar_and_vector_casts_leave_the_file_unchanged() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("unchanged_after_invalid_cast");
+    let module = file.add_module("unchanged_after_invalid_cast").unwrap();
     let scalar = file.make_scalar_type();
     file.add_wire(module, "data", &scalar).unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
@@ -357,11 +363,15 @@ fn rejected_unpacked_scalar_and_vector_casts_leave_the_file_unchanged() {
 #[test]
 fn rejected_packed_scalar_vector_nested_and_external_casts_leave_the_file_unchanged() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("unchanged_after_invalid_packed_cast");
+    let module = file
+        .add_module("unchanged_after_invalid_packed_cast")
+        .unwrap();
     let scalar = file.make_scalar_type();
     file.add_wire(module, "data", &scalar).unwrap();
     let signed_byte = file.make_bit_vector_type(8, true).unwrap();
-    let external = file.make_extern_package_type("bus_pkg", "payload_t");
+    let external = file
+        .make_extern_package_type("bus_pkg", "payload_t")
+        .unwrap();
     let packed_scalar = file.make_packed_array_type(scalar, &[2]).unwrap();
     let packed_vector = file.make_packed_array_type(signed_byte, &[3]).unwrap();
     let nested_packed = file.make_packed_array_type(packed_vector, &[4]).unwrap();
@@ -410,7 +420,9 @@ fn packed_array_constructors_reject_unpacked_element_types() {
 #[test]
 fn packed_array_constructors_reject_integer_and_int_elements_without_mutation() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("unchanged_after_invalid_integer_array");
+    let module = file
+        .add_module("unchanged_after_invalid_integer_array")
+        .unwrap();
     let scalar = file.make_scalar_type();
     file.add_wire(module, "data", &scalar).unwrap();
     let signed_integer = file.make_integer_type(true);
@@ -432,7 +444,7 @@ fn packed_array_constructors_reject_integer_and_int_elements_without_mutation() 
 #[test]
 fn integer_and_int_elements_remain_valid_for_unpacked_array_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("integer_arrays");
+    let module = file.add_module("integer_arrays").unwrap();
     let signed_integer = file.make_integer_type(true);
     let unsigned_integer = file.make_integer_type(false);
     let signed_int = file.make_int_type(true);

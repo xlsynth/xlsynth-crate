@@ -205,7 +205,7 @@ pub(crate) fn emit_package(
             &block.name
         };
         validate_external_identifier(module_name, "module")?;
-        let module = file.add_module(module_name);
+        let module = file.add_module(module_name)?;
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
         if source_map.is_some() {
             emitter.sources = Some(SourceEmission {
@@ -886,28 +886,28 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if self.options.emit_sv_types
             && let Some(sv_type) = sv_type
         {
-            Ok(self.external_data_type(sv_type))
+            self.external_data_type(sv_type)
         } else {
             self.value_type(ty)
         }
     }
 
     /// Represents an SV type named or declared by a port annotation.
-    fn external_data_type(&mut self, name: &str) -> VastDataType {
+    fn external_data_type(&mut self, name: &str) -> Result<VastDataType, BlockCodegenError> {
         let Some(parts) = named_type_parts(name) else {
-            return self.file.make_extern_type(skip_sv_type_trivia(name));
+            return Ok(self.file.make_extern_type(skip_sv_type_trivia(name)));
         };
         let (ty, scope) = parts.split_last().expect("named type has an identifier");
         let ty = sv_type_identifier_spelling(ty);
         if scope.is_empty() {
-            self.file.make_extern_type(&ty)
+            Ok(self.file.make_extern_type(&ty))
         } else {
             let package = scope
                 .iter()
                 .map(|part| sv_type_identifier_spelling(part))
                 .collect::<Vec<_>>()
                 .join("::");
-            self.file.make_extern_package_type(&package, &ty)
+            Ok(self.file.make_extern_package_type(&package, &ty)?)
         }
     }
 
@@ -924,7 +924,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if named_type_root(name).is_none() {
             return Ok(value);
         }
-        let ty = self.external_data_type(name);
+        let ty = self.external_data_type(name)?;
         Ok(self.file.make_type_cast(&ty, &value)?)
     }
 
@@ -1373,7 +1373,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     for component in sv_type.split("::") {
                         validate_external_identifier(component, "input cast type")?;
                     }
-                    let data_type = self.external_data_type(sv_type);
+                    let data_type = self.external_data_type(sv_type)?;
                     *expr = self.file.make_type_cast(&data_type, expr)?;
                 }
             }

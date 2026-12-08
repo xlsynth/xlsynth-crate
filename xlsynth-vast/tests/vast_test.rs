@@ -7,7 +7,7 @@ type VastBinOp = fn(&mut VastFile, &Expr, &Expr) -> Expr;
 #[test]
 fn test_vast() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("main");
+    let module = file.add_module("main").unwrap();
     let input_type = file.make_bit_vector_type(32, false).unwrap();
     let output_type = file.make_scalar_type();
     file.add_input(module, "in", &input_type).unwrap();
@@ -26,7 +26,7 @@ endmodule
 #[test]
 fn test_continuous_assignment_of_slice() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let input_type = file.make_bit_vector_type(8, false).unwrap();
     let output_type = file.make_bit_vector_type(4, false).unwrap();
     let input = file.add_input(module, "my_input", &input_type).unwrap();
@@ -51,10 +51,10 @@ fn test_instantiation() {
 
     let data_type = file.make_bit_vector_type(8, false).unwrap();
 
-    let a_module = file.add_module("A");
+    let a_module = file.add_module("A").unwrap();
     file.add_output(a_module, "bus", &data_type).unwrap();
 
-    let b_module = file.add_module("B");
+    let b_module = file.add_module("B").unwrap();
     let bus = file.add_wire(b_module, "bus", &data_type).unwrap();
 
     let param_value = file
@@ -96,7 +96,7 @@ endmodule
 #[test]
 fn test_main_module() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("main");
+    let module = file.add_module("main").unwrap();
     let input_type = file.make_bit_vector_type(32, false).unwrap();
     let output_type = file.make_scalar_type();
     file.add_input(module, "in", &input_type).unwrap();
@@ -115,7 +115,7 @@ endmodule
 #[test]
 fn test_literal() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let wire_data_type = file.make_bit_vector_type(128, false).unwrap();
     let wire = file.add_wire(module, "bus", &wire_data_type).unwrap();
     let literal = file
@@ -140,8 +140,10 @@ endmodule
 #[test]
 fn test_port_with_external_package_struct() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
-    let my_struct = file.make_extern_package_type("mypack", "mystruct_t");
+    let module = file.add_module("my_module").unwrap();
+    let my_struct = file
+        .make_extern_package_type("mypack", "mystruct_t")
+        .unwrap();
     let input_type = file.make_packed_array_type(my_struct, &[2, 3, 4]).unwrap();
     file.add_input(module, "my_input", &input_type).unwrap();
     let want = r#"module my_module(
@@ -157,7 +159,7 @@ endmodule
 #[test]
 fn test_simple_concat() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let input_type = file.make_bit_vector_type(8, false).unwrap();
     let output_type = file.make_bit_vector_type(16, false).unwrap();
     let input = file.add_input(module, "my_input", &input_type).unwrap();
@@ -190,7 +192,7 @@ endmodule
 "#;
 
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let u2 = file.make_bit_vector_type(2, false).unwrap();
     let a_type = file.make_packed_array_type(u2, &[3, 5]).unwrap();
     let b_type = file.make_bit_vector_type(2, false).unwrap();
@@ -224,7 +226,7 @@ endmodule
 #[test]
 fn test_index_then_add_constant_uses_indexable_to_expr() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("idx_add");
+    let module = file.add_module("idx_add").unwrap();
 
     // Create a 3-bit wire `x` and a 1-bit wire `y`.
     let x_data_type = file.make_bit_vector_type(3, false).unwrap();
@@ -259,7 +261,7 @@ endmodule
 #[test]
 fn test_slice_and_index_with_expressions() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let element_type = file.make_bit_vector_type(8, false).unwrap();
     let arr = file.add_wire(module, "arr", &element_type).unwrap();
     let hi_data_type = file.make_bit_vector_type(4, false).unwrap();
@@ -305,7 +307,7 @@ endmodule
 #[test]
 fn test_concat_various_expressions() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let input_data_type = file.make_bit_vector_type(8, false).unwrap();
     let input = file
         .add_input(module, "my_input", &input_data_type)
@@ -334,7 +336,7 @@ endmodule
 #[test]
 fn test_unary_ops() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let input_data_type = file.make_bit_vector_type(8, false).unwrap();
     let input = file
         .add_input(module, "my_input", &input_data_type)
@@ -375,7 +377,7 @@ endmodule
 #[test]
 fn test_binary_ops() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let u8 = file.make_bit_vector_type(8, false).unwrap();
     let u1 = file.make_bit_vector_type(1, false).unwrap();
     let lhs = file.add_input(module, "lhs", &u8).unwrap();
@@ -475,7 +477,7 @@ endmodule
 #[test]
 fn test_nested_generate_loops_with_assignment() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("gen_nested");
+    let module = file.add_module("gen_nested").unwrap();
     let scalar = file.make_scalar_type();
 
     let a = file.add_input(module, "a", &scalar).unwrap();
@@ -516,7 +518,7 @@ endmodule
 #[test]
 fn test_width_cast_basic() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("width_cast");
+    let module = file.add_module("width_cast").unwrap();
     let u16 = file.make_bit_vector_type(16, false).unwrap();
     let u8 = file.make_bit_vector_type(8, false).unwrap();
 
@@ -542,7 +544,7 @@ endmodule
 #[test]
 fn test_generate_loop_with_localparam_and_empty_always_blocks() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("gen_empty_blocks");
+    let module = file.add_module("gen_empty_blocks").unwrap();
 
     let zero = file.make_unsized_decimal_literal(0);
     let two = file.make_unsized_decimal_literal(2);
@@ -571,12 +573,12 @@ endmodule
 #[test]
 fn test_type_cast_basic() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("type_cast");
+    let module = file.add_module("type_cast").unwrap();
     let u8 = file.make_bit_vector_type(8, false).unwrap();
     let x = file.add_input(module, "x", &u8).unwrap();
     let y = file.add_output(module, "y", &u8).unwrap();
 
-    let user_t = file.make_extern_package_type("", "my_type_t");
+    let user_t = file.make_extern_package_type("", "my_type_t").unwrap();
     let cast = file.make_type_cast(&user_t, &x.to_expr()).unwrap();
     let assign = file.make_continuous_assignment(&y.to_expr(), &cast);
     file.add_member_continuous_assignment(module, assign);
@@ -595,7 +597,7 @@ endmodule
 #[test]
 fn test_add_inout_port() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("with_inout");
+    let module = file.add_module("with_inout").unwrap();
     let scalar = file.make_scalar_type();
     file.add_inout(module, "io", &scalar).unwrap();
     let verilog = file.emit();
@@ -611,7 +613,7 @@ endmodule
 #[test]
 fn tran_ties_scalar_and_vector_nets() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("pins");
+    let module = file.add_module("pins").unwrap();
     let scalar = file.make_scalar_type();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let a = file.add_inout(module, "a", &scalar).unwrap();
@@ -640,7 +642,7 @@ endmodule
 #[test]
 fn test_ternary() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let selector_data_type = file.make_bit_vector_type(8, false).unwrap();
     let selector = file
         .add_input(module, "selector", &selector_data_type)
@@ -676,7 +678,7 @@ endmodule
 #[test]
 fn test_replicated_concat_i64() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let a_data_type = file.make_scalar_type();
     let a = file.add_input(module, "a", &a_data_type).unwrap();
     let b_data_type = file.make_scalar_type();
@@ -701,7 +703,7 @@ endmodule
 #[test]
 fn test_replicated_concat_expr() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("my_module");
+    let module = file.add_module("my_module").unwrap();
     let a_data_type = file.make_scalar_type();
     let a = file.add_input(module, "a", &a_data_type).unwrap();
     let b_data_type = file.make_scalar_type();
@@ -729,7 +731,7 @@ endmodule
 #[test]
 fn test_integer_type_port() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("m");
+    let module = file.add_module("m").unwrap();
     let int_t = file.make_integer_type(true);
     file.add_input(module, "i", &int_t).unwrap();
     let verilog = file.emit();
@@ -745,7 +747,7 @@ endmodule
 #[test]
 fn test_module_parameter_and_use_in_assignment() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("P");
+    let module = file.add_module("P").unwrap();
     let lit = file
         .make_literal("bits[32]:4", &LiteralFormat::UnsignedDecimal)
         .unwrap();
@@ -768,7 +770,7 @@ endmodule
 #[test]
 fn test_module_parameter_with_def_integer() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("P2");
+    let module = file.add_module("P2").unwrap();
     let int_t = file.make_integer_type(true);
     let def = file.make_def("N2", DataKind::Integer, &int_t);
     let lit = file
@@ -786,7 +788,7 @@ endmodule
 #[test]
 fn test_module_localparams_various_types() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("LM");
+    let module = file.add_module("LM").unwrap();
 
     // localparam int Foo = 42;
     let forty_two = file.make_unsized_decimal_literal(42);
@@ -839,7 +841,7 @@ endmodule
 #[test]
 fn test_inline_blank_comment_module_members() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("M");
+    let module = file.add_module("M").unwrap();
     let member = file.make_inline_verilog_statement("/* first */");
     file.add_member_inline_statement(module, member);
     let member = file.make_blank_line();
@@ -862,7 +864,7 @@ endmodule
 #[test]
 fn test_sequential_logic_system_verilog() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("test_module");
+    let module = file.add_module("test_module").unwrap();
 
     let scalar_type = file.make_scalar_type();
 
@@ -912,7 +914,7 @@ endmodule
 #[test]
 fn blocking_assignment_emits_system_verilog() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("test_module");
+    let module = file.add_module("test_module").unwrap();
     let scalar_type = file.make_scalar_type();
     let _clk = file.add_input(module, "clk", &scalar_type).unwrap();
     let x = file.add_input(module, "x", &scalar_type).unwrap();
@@ -939,7 +941,7 @@ endmodule
 #[test]
 fn blocking_assignment_emits_verilog() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("test_module");
+    let module = file.add_module("test_module").unwrap();
     let scalar_type = file.make_scalar_type();
     let clk = file.add_input(module, "clk", &scalar_type).unwrap();
     let x = file.add_input(module, "x", &scalar_type).unwrap();
@@ -967,7 +969,7 @@ endmodule
 #[test]
 fn conditional_emits_system_verilog() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("M");
+    let module = file.add_module("M").unwrap();
     let bit = file.make_scalar_type();
     let clk = file.add_input(module, "clk", &bit).unwrap();
     let a = file.add_input(module, "a", &bit).unwrap();
@@ -1007,7 +1009,7 @@ endmodule
 #[test]
 fn conditional_emits_verilog() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("M");
+    let module = file.add_module("M").unwrap();
     let bit = file.make_scalar_type();
     let clk = file.add_input(module, "clk", &bit).unwrap();
     let a = file.add_input(module, "a", &bit).unwrap();
@@ -1047,7 +1049,7 @@ endmodule
 #[test]
 fn case_emits_system_verilog() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("C");
+    let module = file.add_module("C").unwrap();
     let bit = file.make_scalar_type();
     let clk = file.add_logic_input(module, "clk", &bit).unwrap();
     let sel = file.add_logic_input(module, "sel", &bit).unwrap();
@@ -1093,7 +1095,7 @@ endmodule
 #[test]
 fn case_emits_verilog() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("C");
+    let module = file.add_module("C").unwrap();
     let bit = file.make_scalar_type();
     let clk = file.add_input(module, "clk", &bit).unwrap();
     let sel = file.add_input(module, "sel", &bit).unwrap();
@@ -1139,7 +1141,7 @@ endmodule
 #[test]
 fn bit_vector_type_expr_with_parameter_port() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("P");
+    let module = file.add_module("P").unwrap();
     let lit = file
         .make_literal("bits[32]:4", &LiteralFormat::UnsignedDecimal)
         .unwrap();
@@ -1159,7 +1161,7 @@ endmodule
 #[test]
 fn bit_vector_type_expr_with_literal() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("M");
+    let module = file.add_module("M").unwrap();
     let lit = file
         .make_literal("bits[32]:5", &LiteralFormat::UnsignedDecimal)
         .unwrap();
@@ -1176,7 +1178,7 @@ endmodule
 #[test]
 fn module_with_parameters() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("C");
+    let module = file.add_module("C").unwrap();
     let bit = file.make_scalar_type();
     let n_default = file.make_unsized_decimal_literal(42);
     let n = file.add_parameter_port(module, "N", &n_default).unwrap();
@@ -1206,7 +1208,7 @@ endmodule
 #[test]
 fn test_type_cast_to_unqualified_user_type() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("type_cast2");
+    let module = file.add_module("type_cast2").unwrap();
     let u8 = file.make_bit_vector_type(8, false).unwrap();
     let x = file.add_input(module, "x", &u8).unwrap();
     let y = file.add_output(module, "y", &u8).unwrap();
@@ -1231,7 +1233,7 @@ endmodule
 #[test]
 fn test_module_macro_statement_simple() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("macro_mod");
+    let module = file.add_module("macro_mod").unwrap();
 
     // Add a simple macro statement: `MY_MACRO;
     let mref1 = file.make_macro_ref("MY_MACRO1");
@@ -1253,7 +1255,7 @@ endmodule
 #[test]
 fn test_generate_loop_with_inline_and_macro() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("gen_with_macros");
+    let module = file.add_module("gen_with_macros").unwrap();
 
     // for (genvar i = 0; i < 1; ++i) begin : G
     let zero = file.make_unsized_decimal_literal(0);
@@ -1302,7 +1304,7 @@ fn test_file_level_comment_and_blank_line() {
     file.add_comment_text("top-level comment");
     let blank = file.make_blank_line();
     file.add_blank_line(blank);
-    let module = file.add_module("M");
+    let module = file.add_module("M").unwrap();
     let scalar = file.make_scalar_type();
     file.add_wire(module, "w", &scalar).unwrap();
     let verilog = file.emit();
@@ -1318,7 +1320,7 @@ endmodule
 #[test]
 fn test_array_parameters_with_def_and_assignment_pattern() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
 
     // Common scalar type: 1-bit element for several unpacked arrays.
     let scalar = file.make_scalar_type();
@@ -1390,7 +1392,7 @@ endmodule
 #[test]
 fn test_module_level_conditional() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
 
     // parameter A = 1;
     // parameter B = 2;
@@ -1439,7 +1441,7 @@ endmodule
 #[test]
 fn test_generate_loop_conditional_assignments() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
 
     // wire [2:0] out;
     let out_type = file.make_bit_vector_type(3, false).unwrap();
@@ -1501,7 +1503,7 @@ endmodule
 #[test]
 fn test_index_unpacked_array_parameter() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
 
     // parameter P0[2] = '{'0, '1};
     let scalar = file.make_scalar_type();
@@ -1537,7 +1539,7 @@ endmodule
 #[test]
 fn tran_selects_require_compatible_constant_net_terminals() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("pins");
+    let module = file.add_module("pins").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let p = file.add_inout(module, "p", &byte).unwrap();
     let pin = p.to_indexable_expr();
@@ -1557,8 +1559,8 @@ fn tran_selects_require_compatible_constant_net_terminals() {
 #[test]
 fn tran_terminals_must_be_nets_in_the_primitive_module() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("pins");
-    let other = file.add_module("other");
+    let module = file.add_module("pins").unwrap();
+    let other = file.add_module("other").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let pad = file.add_inout(module, "pad", &byte).unwrap();
     let wire = file.add_wire(module, "local_net", &byte).unwrap();

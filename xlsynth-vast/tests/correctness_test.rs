@@ -10,14 +10,14 @@ use xlsynth_vast::{Expr, IndexableExpr, LiteralFormat, VastFile, VastFileType};
 
 /// Adds a named scalar expression belonging to the supplied file.
 fn named_scalar(file: &mut VastFile, name: &str) -> Expr {
-    let module = file.add_module("source");
+    let module = file.add_module("source").unwrap();
     let scalar = file.make_scalar_type();
     file.add_input(module, name, &scalar).unwrap().to_expr()
 }
 
 /// Adds a two-dimensional packed-array input with dimensions `[2][3]`.
 fn packed_array_input(file: &mut VastFile) -> IndexableExpr {
-    let module = file.add_module("array_source");
+    let module = file.add_module("array_source").unwrap();
     let element = file.make_bit_vector_type(8, false).unwrap();
     let array = file.make_packed_array_type(element, &[2, 3]).unwrap();
     file.add_input(module, "array", &array)
@@ -175,7 +175,7 @@ fn constant_width_cast_rejects_negative_widths() {
 #[test]
 fn expression_based_single_bit_vectors_preserve_explicit_ranges() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("explicit_one_bit");
+    let module = file.add_module("explicit_one_bit").unwrap();
     let one = file.make_unsized_decimal_literal(1);
     let vector = file.make_bit_vector_type_expr(&one, false).unwrap();
     file.add_input(module, "data", &vector).unwrap();
@@ -192,7 +192,7 @@ endmodule
 #[test]
 fn typed_parameter_ports_preserve_builtin_and_user_defined_type_identity() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("typed_parameters");
+    let module = file.add_module("typed_parameters").unwrap();
     let scalar = file.make_scalar_type();
     let signed_vector = file.make_bit_vector_type(8, true).unwrap();
     let signed_integer = file.make_integer_type(true);
@@ -200,7 +200,9 @@ fn typed_parameter_ports_preserve_builtin_and_user_defined_type_identity() {
     let signed_int = file.make_int_type(true);
     let unsigned_int = file.make_int_type(false);
     let local_type = file.make_extern_type("payload_t");
-    let package_type = file.make_extern_package_type("bus_pkg", "payload_t");
+    let package_type = file
+        .make_extern_package_type("bus_pkg", "payload_t")
+        .unwrap();
     let one = file.make_unsized_decimal_literal(1);
 
     for (name, data_type) in [
@@ -246,7 +248,9 @@ fn builtin_and_external_type_casts_preserve_type_and_signedness() {
     let signed_int = file.make_int_type(true);
     let unsigned_int = file.make_int_type(false);
     let local_type = file.make_extern_type("payload_t");
-    let package_type = file.make_extern_package_type("bus_pkg", "payload_t");
+    let package_type = file
+        .make_extern_package_type("bus_pkg", "payload_t")
+        .unwrap();
 
     let cases = [
         (scalar, "logic'(value)"),
@@ -270,7 +274,7 @@ fn builtin_and_external_type_casts_preserve_type_and_signedness() {
 #[test]
 fn vector_type_casts_preserve_symbolic_width_expressions() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("symbolic_cast");
+    let module = file.add_module("symbolic_cast").unwrap();
     let default_width = file.make_unsized_decimal_literal(8);
     let width = file
         .add_parameter_port(module, "WIDTH", &default_width)
@@ -305,7 +309,7 @@ fn vector_type_casts_preserve_symbolic_width_expressions() {
 #[test]
 fn register_groups_without_required_resets_return_errors_without_mutation() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("missing_reset");
+    let module = file.add_module("missing_reset").unwrap();
     let scalar = file.make_scalar_type();
     let clock = file.add_input(module, "clock", &scalar).unwrap();
     let data = file.add_input(module, "data", &scalar).unwrap();

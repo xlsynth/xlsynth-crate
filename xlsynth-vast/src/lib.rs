@@ -613,7 +613,8 @@ impl VastFile {
     }
 
     /// Adds a module at the current position in the output file.
-    pub fn add_module(&mut self, name: &str) -> VastModule {
+    pub fn add_module(&mut self, name: &str) -> Result<VastModule, VastError> {
+        self.check_identifier_keyword(name, "module")?;
         let handle = VastModule(self.id(self.ast.modules.len()));
         self.ast.modules.push(ModuleData {
             name: name.to_owned(),
@@ -625,7 +626,7 @@ impl VastFile {
             nets: HashSet::new(),
         });
         self.ast.file_items.push(FileItem::Module(handle));
-        handle
+        Ok(handle)
     }
 
     /// Adds a package import to a module's header scope. Use `"*"` to import
@@ -1667,11 +1668,19 @@ impl VastFile {
     }
 
     /// Creates a package-qualified, user-defined type.
-    pub fn make_extern_package_type(&mut self, package: &str, name: &str) -> VastDataType {
-        self.add_data_type(TypeData::Extern {
+    pub fn make_extern_package_type(
+        &mut self,
+        package: &str,
+        name: &str,
+    ) -> Result<VastDataType, VastError> {
+        for component in package.split("::") {
+            self.check_identifier_keyword(component, "package")?;
+        }
+        self.check_identifier_keyword(name, "type")?;
+        Ok(self.add_data_type(TypeData::Extern {
             package: Some(package.to_owned()),
             name: name.to_owned(),
-        })
+        }))
     }
 
     /// Creates a Verilog `integer` type.
@@ -2268,7 +2277,7 @@ impl VastFile {
     /// use xlsynth_vast::{VastFile, VastFileType};
     ///
     /// let mut file = VastFile::new(VastFileType::SystemVerilog);
-    /// let module = file.add_module("example");
+    /// let module = file.add_module("example").unwrap();
     /// let byte = file.make_bit_vector_type(8, false).unwrap();
     /// let x = file.add_input(module, "x", &byte).unwrap().to_expr();
     /// let signed = file.make_signed_cast(&x);
@@ -2557,6 +2566,7 @@ impl VastFile {
         connection_names: &[&str],
         connection_expressions: &[Option<&Expr>],
     ) -> Result<Instantiation, VastError> {
+        self.check_identifier_keyword(module_name, "module")?;
         self.check_identifier_keyword(instance_name, "instance")?;
         if parameter_names.len() != parameter_arguments.len() {
             return Err(VastError(

@@ -47,7 +47,7 @@ fn keyword_recognition_is_exact_and_case_sensitive() {
 #[test]
 fn rejects_keywords_across_declaration_scopes() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
+    let module = file.add_module("top").unwrap();
     let ty = file.make_bit_vector_type(8, false).unwrap();
     let zero = file.make_unsized_decimal_literal(0);
     let func = file.add_function(module, "compute", &ty).unwrap();
@@ -76,7 +76,7 @@ fn rejects_keywords_across_declaration_scopes() {
 #[test]
 fn verilog_allows_system_verilog_only_names() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("logic");
+    let module = file.add_module("logic").unwrap();
     let ty = file.make_scalar_type();
     file.add_wire(module, "bit", &ty).unwrap();
     assert!(file.add_reg(module, "wire", &ty).is_err());
@@ -84,10 +84,9 @@ fn verilog_allows_system_verilog_only_names() {
 }
 
 #[test]
-fn escaped_names_are_consistent_in_declarations_and_references() {
+fn rejects_keywords_in_generate_scopes() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("priority");
-    assert_eq!(file.module_name(module), "priority");
+    let module = file.add_module("child").unwrap();
     let zero = file.make_unsized_decimal_literal(0);
     let one = file.make_unsized_decimal_literal(1);
     let outer = file
@@ -110,23 +109,21 @@ fn escaped_names_are_consistent_in_declarations_and_references() {
             .is_err()
     );
     assert_eq!(file.emit(), before);
-    let top = file.add_module("top");
-    let inst = file
-        .make_instantiation("priority", "u_child", &[], &[], &[], &[])
-        .unwrap();
-    file.add_member_instantiation(top, inst).unwrap();
-
-    assert_eq!(file.emit(), include_str!("goldens/escaped_names.golden.sv"));
 }
 
 #[test]
-fn escapes_both_identifiers_in_qualified_types() {
+fn rejects_reserved_module_and_qualified_type_names() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("top");
-    let ty = file.make_extern_package_type("package", "reg");
-    file.add_input(module, "data", &ty).unwrap();
-    assert_eq!(
-        file.emit(),
-        include_str!("goldens/qualified_type.golden.sv")
+    assert!(file.add_module("priority").is_err());
+    assert!(
+        file.make_instantiation("priority", "u_child", &[], &[], &[], &[])
+            .is_err()
     );
+    assert!(file.make_extern_package_type("package", "word_t").is_err());
+    assert!(
+        file.make_extern_package_type("bus::wire", "word_t")
+            .is_err()
+    );
+    assert!(file.make_extern_package_type("bus_pkg", "reg").is_err());
+    assert!(file.emit().is_empty());
 }
