@@ -1045,6 +1045,8 @@ jobs:
 
       - name: Build fuzz packages and run each target for 5 seconds
         env:
+          # Spend less time optimizing smoke binaries. Keep the full five-second budget per target.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
           XLSYNTH_TOOLS: /tmp/xlsynth_tools_smoke
           XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
           DSLX_STDLIB_PATH: /tmp/xlsynth_tools_smoke/xls/dslx/stdlib
