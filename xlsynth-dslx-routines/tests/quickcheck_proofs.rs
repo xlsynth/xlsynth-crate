@@ -174,6 +174,14 @@ fn mux_onehot_quickchecks_prove() {
 }
 
 #[test]
+fn bin2onehot_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::bin2onehot_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn onehot2bin_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::onehot2bin_path(),
