@@ -14,6 +14,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = "0.4"
 # Match the other fuzz packages' xlsynth features for shared build reuse.
 xlsynth = { path = "../../xlsynth", version = "0.90.0" }
