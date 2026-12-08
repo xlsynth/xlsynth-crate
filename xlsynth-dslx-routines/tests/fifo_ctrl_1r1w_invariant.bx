@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_ctrl_1r1w_block::fifo_ctrl_1r1w_core;
+use fifo_staging_buffer::delay_stages;
+use fifo_staging_buffer_model::{advance_positions, represents_queue};
+
+// The reference queue appends on push and removes the oldest word on pop.
+// Its staged prefix includes outstanding reads. The suffix is still in RAM.
+// The reference schedule depends only on push_valid and pop_ready.
+block fifo_contract
+    <D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool,
+     S: u32 = {L + 1}, T: u32 = {delay_stages(L)}, DELAY: u32 = {L + (REGISTER_POP as u32)},
+     BOUND: u32 = {if BYPASS { D } else { D + DELAY }}>
+    (clk, push_valid: bool, push_data: u2, pop_ready: bool, idle: u2) -> bool {
+    let direct = L == 0 && !REGISTER_POP;
+    reg count: u32 = 0;
+    reg staged: u32 = 0;
+    reg words: u2[D];
+    reg pending: bits[T] = 0;
+    reg responses: u2[T];
+    reg positions: u32[T];
+    let unread = count - staged;
+    let inflight = for (i, n): (u32, u32) in 0..T { n + (pending[i+:u1] as u32) }(0);
+    let returning = pending[(T - 1)+:u1];
+
+    // With bypass the staged prefix hides RAM latency completely. Without
+    // bypass, all outstanding reads follow the arrived words in the queue.
+    let valid = if BYPASS || direct {
+        count != 0 || (BYPASS && !REGISTER_POP && push_valid)
+    } else {
+        staged > inflight || (!REGISTER_POP && returning)
+    };
+    let push = push_valid && count < D;
+    let pop = valid && pop_ready;
+    let bypass = BYPASS && if direct {
+        count == 0 && pop_ready
+    } else {
+        count < S || (count == S && pop)
+    };
+    let write = push && !bypass;
+    let issue = unread != 0 && (direct || staged < S || pop);
+    // Direct mode rereads the head under backpressure.
+    let advance = issue && (!direct || pop);
+
+    // External RAM model. Read the old row at issue, return it exactly L
+    // cycles later, and discard pending responses on reset. The row contents
+    // start unconstrained. Idle read data can change freely every cycle.
+    reg rd: u32 = 0;
+    reg ram: u2[R];
+    reg written: bits[R] = 0;
+    let response = if L == 0 { issue } else { returning };
+    let data = if !response { idle } else if L == 0 { ram[rd] } else { responses[T - 1] };
+    let dut = fifo_ctrl_1r1w_core<D, 2, R, L, BYPASS, REGISTER_POP>(
+        push_valid, push_data, pop_ready, response, data);
+    let (state, ports) = dut;
+    let wr = ports.ram_wr_addr as u32;
+    rd := if !advance { rd } else if rd + 1 == R { 0 } else { rd + 1 };
+    ram := if ports.ram_wr_valid { update(ram, wr, ports.ram_wr_data) } else { ram };
+    written := if ports.ram_wr_valid { written | (bits[R]:1 << wr) } else { written };
+    pending := if L == 0 { 0 } else { (pending ++ issue) as bits[T] };
+    positions := advance_positions<T>(positions, staged, pop);
+    responses := map(0..T, |i| {
+        let prev = if i == 0 { 0 } else { i - 1 };
+        if i == 0 { ram[rd] } else { responses[prev] }
+    });
+
+    let next = count + (push as u32) - (pop as u32);
+    count := next;
+    staged := if direct { 0 } else {
+        staged + ((issue || (push && bypass)) as u32) - (pop as u32)
+    };
+    words := map(0..D, |i| {
+        let j = if pop && i + 1 < D { i + 1 } else { i };
+        if push && i + 1 == next { push_data } else { words[j] }
+    });
+
+    // Every unread word occupies a distinct row written since reset. The
+    // write address follows the live suffix, including after pointer wrap.
+    let tail = rd + unread;
+    let tail = if tail >= R { tail - R } else { tail };
+    let addresses = rd < R && unread <= R && wr == tail &&
+                    (ports.ram_rd_addr as u32) == rd &&
+                    ports.ram_wr_valid == write && ports.ram_rd_addr_valid == issue &&
+                    ports.ram_wr_data == push_data && (!write || unread < R) &&
+                    (!(write && issue) || wr != rd);
+    let storage = for (i, ok): (u32, bool) in 0..R {
+        let row = rd + i;
+        let row = if row >= R { row - R } else { row };
+        ok && (i >= unread || (written[row+:u1] && ram[row] == words[staged + i]))
+    }(addresses);
+    let stage = if direct { staged == 0 } else {
+        represents_queue<D, 2, L, S, BYPASS, REGISTER_POP>(
+            state.stage, staged, words, pending, responses, positions) &&
+        (!BYPASS || staged == if count < S { count } else { S })
+    };
+
+    // A ready consumer with no further pushes drains in at most D cycles
+    // with bypass, or D + L + REGISTER_POP otherwise. Each pending word
+    // must arrive in time for all younger words to drain by the deadline.
+    reg budget: u32 = BOUND;
+    budget := if push_valid || !pop_ready { BOUND }
+              else if budget != 0 { budget - 1 } else { 0 };
+    let draining = budget <= BOUND && count <= budget &&
+                   (unread == 0 || unread + DELAY <= budget);
+    let timing = for (i, ok): (u32, bool) in 0..T {
+        let due = if L == 0 { 0 } else { DELAY - 1 - i };
+        // Bypass issues a read behind L older words. At most i have left.
+        ok && (!pending[i+:u1] || (count + due <= budget + positions[i] &&
+                                   (!BYPASS || positions[i] + i >= L)))
+    }(draining);
+
+    reg stalled: bool = false;
+    reg held: u2;
+    stalled := ports.pop_valid && !pop_ready;
+    held := ports.pop_data;
+    let stable = !stalled || (ports.pop_valid && ports.pop_data == held);
+
+    let status = ports.empty == (count == 0) && ports.full == (count == D) &&
+                 (ports.items as u32) == count && (ports.slots as u32) == D - count &&
+                 ports.empty_next == (next == 0) && ports.full_next == (next == D) &&
+                 (ports.items_next as u32) == next && (ports.slots_next as u32) == D - next;
+    let head = if count == 0 { push_data } else { words[0] };
+    count <= D && staged <= count && (L != 0 || pending == 0) &&
+    timing && stage && storage && stable && status && ports.push_ready == (count < D) &&
+    ports.pop_valid == valid && (!valid || ports.pop_data == head)
+}
+
+#[invariant]
+block direct(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 2, 0, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block direct_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 4, 0, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 1, 0, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 2, 0, false, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 1, 1, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 3, 1, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 3, 1, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<4, 5, 1, false, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 2, 2, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<4, 4, 2, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 2, 2, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 5, 2, false, true>(push, word, ready, idle);
+    ok
+}
+
+// At latency three the registered bypass ring has three internal lanes
+// and a fourth staging slot in the pop register.
+#[invariant]
+block three_cycles_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<6, 2, 3, true, true>(push, word, ready, idle);
+    ok
+}
