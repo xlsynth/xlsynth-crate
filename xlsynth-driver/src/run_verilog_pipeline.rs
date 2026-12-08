@@ -44,7 +44,7 @@ fn parse_verilog_top_module(verilog: &str) -> anyhow::Result<(String, Vec<PortIn
     let slang_path = find_and_verify_executable(
         "slang",
         "Please ensure slang is installed and available in PATH. \
-         You can download it from https://github.com/xlsynth/slang-rs/releases or install it via your package manager.",
+         You can download it from https://github.com/MikePopoloski/slang/releases or install it via your package manager.",
     )?;
     log::debug!("Found slang at: {:?}", slang_path);
 

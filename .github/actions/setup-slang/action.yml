@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Set up Slang
+description: Install the pinned Linux x86-64 Slang executable for SystemVerilog tests.
+runs:
+  using: composite
+  steps:
+    - name: Cache Slang release archive
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/xlsynth-slang/slang-linux-x86_64.tar.gz
+        key: ${{ runner.os }}-slang-${{ hashFiles('scripts/slang-linux-x86_64.tar.gz.sha256') }}
+
+    - name: Verify and install Slang
+      shell: bash
+      run: |
+        dir="$RUNNER_TEMP/xlsynth-slang"
+        python3 scripts/install_ci_slang.py "$dir"
+        "$dir/slang" --version
+        echo "$dir" >> "$GITHUB_PATH"
+        echo "SLANG_PATH=$dir/slang" >> "$GITHUB_ENV"
