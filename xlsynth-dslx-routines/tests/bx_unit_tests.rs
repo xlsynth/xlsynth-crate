@@ -5,6 +5,14 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "credit_receiver_test",
+        &["registered_credit_survives_new_stall_or_sender_reset"],
+    )
+}
+
+#[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_grant_hold_test",

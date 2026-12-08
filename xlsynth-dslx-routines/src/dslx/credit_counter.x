@@ -4,6 +4,11 @@
 /// and permission to accept the presented decrement.
 pub struct Output<V: u32> { decr_ready: bool, value: bits[V], available: bits[V] }
 
+/// Credits the receiver can release from the replenished pool this cycle.
+pub fn available_after_withhold<V: u32>(replenished: bits[V], withhold: bits[V]) -> bits[V] {
+    if replenished > withhold { replenished - withhold } else { 0 }
+}
+
 /// Bedrock br_credit_counter transition. V and C are the bit widths required
 /// to represent MaxValue and MaxChange respectively. UNIT_DECREMENT selects
 /// MaxDecrement == 1. WITHHOLD and ZERO_INCREMENT correspond to Bedrock's
@@ -25,7 +30,7 @@ pub fn credit_counter_step
     let incoming = if incr_valid { incr as bits[V] } else { 0 };
     let requested = if decr_valid { decr as bits[V] } else { 0 };
     let replenished = value + incoming;
-    let available = if replenished > withhold { replenished - withhold } else { 0 };
+    let available = available_after_withhold(replenished, withhold);
     let decr_ready = if !UNIT_DECREMENT {
         requested <= available
     } else if WITHHOLD {

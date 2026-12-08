@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver_block::br_credit_receiver;
+
+block receiver_contract
+    <N: u32, W: u32, MAX: u32, PUSH: u32, POP: u32, REGISTERED: bool, WITHHOLD: bool,
+     V: u32 = {ceillog2(MAX + 1)}>
+    (clk, rst, sender_reset: bool, stall: bool, valid: bits[N], data: bits[W][N],
+     returned: bits[ceillog2(POP + 1)], initial: bits[V], reserve: bits[V]) -> bool {
+    let ports = br_credit_receiver<N, W, MAX, PUSH, POP, REGISTERED, WITHHOLD>(
+        sender_reset, stall, valid, data, returned, initial, reserve);
+    let reset = rst || sender_reset;
+
+    // Check every port even during reset skew, with arbitrary payloads and
+    // credit inputs. A returned credit can be released in the same cycle.
+    reg balance: bits[V];
+    let pool = balance + (returned as bits[V]);
+    let available = pool - (if reserve < pool { reserve } else { pool });
+    let release = if reset || stall { 0 }
+                  else if PUSH == 1 && !WITHHOLD { ((balance != 0) || (returned != 0)) as bits[V] }
+                  else if (available as u32) > PUSH { PUSH as bits[V] }
+                  else { available };
+    balance := if reset { initial } else { pool - release };
+
+    // Registered credits have already left the pool. They remain visible
+    // even if the current cycle stalls or resets. Only local reset is echoed.
+    reg pending: bits[V] = 0;
+    reg previous_reset: bool = true;
+    pending := if REGISTERED { release } else { 0 };
+    previous_reset := false;
+    let delivery = if REGISTERED { pending } else { release };
+    let echo = if REGISTERED { previous_reset } else { rst };
+    let matches = ports.credit_count == balance && ports.credit_available == available &&
+                  ports.push_receiver_in_reset == echo && (ports.push_credit as bits[V]) == delivery &&
+                  (pending as u32) <= PUSH && (REGISTERED || pending == 0) &&
+                  ports.pop_valid == (if reset { 0 } else { valid }) && ports.pop_data == data;
+
+    // Account for each credit exactly once, including those in the optional
+    // output register. The sender may spend today's delivery and the buffer
+    // may return credit for today's transfers. Widen the arithmetic so any
+    // overflow of a hardware counter would be visible in the ledger.
+    reg capacity: bits[V];
+    reg sender: bits[V] = 0;
+    reg occupied: bits[V] = 0;
+    let sent = for (i, n): (u32, u64) in 0..N { n + (ports.pop_valid[i+:u1] as u64) }(0);
+    let funded = (sender as u64) + (delivery as u64);
+    let filled = (occupied as u64) + sent;
+    let freed = returned as u64;
+    capacity := if rst { initial } else { capacity };
+    sender := if sender_reset { 0 } else { (funded - sent) as bits[V] };
+    occupied := (filled - freed) as bits[V];
+
+    // Local reset starts an epoch with an empty buffer and no sender credits.
+    // Sender-only reset doesn't clear the buffer. Accounting remains coherent
+    // if the buffer drains and the receiver reloads the same capacity.
+    reg coherent: bool;
+    let legal = (returned as u32) <= POP && (reserve as u32) <= MAX &&
+                (WITHHOLD || reserve == 0) && sent <= funded && freed <= filled;
+    coherent := if rst { (initial as u32) <= MAX }
+                else if sender_reset { coherent && filled == freed && initial == capacity }
+                else { coherent && legal };
+    let total = (ports.credit_count as u64) + (pending as u64) +
+                (sender as u64) + (occupied as u64);
+    let safe = (capacity as u32) <= MAX && total == (capacity as u64) &&
+               (reset || !legal || filled <= (capacity as u64) + freed);
+    matches && (!coherent || safe)
+}
+
+#[invariant]
+block unit(clk, rst, sender_reset: bool, stall: bool, valid: u1, data: u1[1],
+           returned: u1, initial: u1, reserve: u1) -> bool {
+    let ok = receiver_contract<1, 1, 1, 1, 1, false, true>(
+        sender_reset, stall, valid, data, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block registered_unit(clk, rst, sender_reset: bool, stall: bool, valid: u2, data: u5[2],
+                      returned: u2, initial: u3, reserve: u3) -> bool {
+    let ok = receiver_contract<2, 5, 5, 1, 3, true, false>(
+        sender_reset, stall, valid, data, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block multiple_flows(clk, rst, sender_reset: bool, stall: bool, valid: u3, data: u4[3],
+                     returned: u3, initial: u3, reserve: u3) -> bool {
+    let ok = receiver_contract<3, 4, 5, 2, 4, false, true>(
+        sender_reset, stall, valid, data, returned, initial, reserve);
+    ok
+}
+
+#[invariant]
+block registered_flows(clk, rst, sender_reset: bool, stall: bool, valid: u3, data: u4[3],
+                       returned: u1, initial: u4, reserve: u4) -> bool {
+    let ok = receiver_contract<3, 4, 8, 4, 1, true, true>(
+        sender_reset, stall, valid, data, returned, initial, reserve);
+    ok
+}
