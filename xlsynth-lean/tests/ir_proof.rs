@@ -318,6 +318,55 @@ fn rejects_a_helper_that_reinterprets_the_generated_goal() {
     );
 }
 
+// Verifies: The tactic follows a wire through a packed word.
+// Catches: Selecting the wrong input or failing strict replay.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn project_bit_checks_exported_wiring() {
+    let lean = PathBuf::from(
+        std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN to the Lean executable"),
+    );
+    let pkg = Parser::new(
+        r#"package wiring
+top fn unpack(flag: bits[1] id=1, data: bits[3] id=2) -> bits[1] {
+  word: bits[4] = concat(flag, data, id=3)
+  ret high: bits[1] = bit_slice(word, start=3, width=1, id=4)
+}
+fn direct(flag: bits[1] id=5, data: bits[3] id=6) -> bits[1] {
+  ret result: bits[1] = identity(flag, id=7)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("target");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, Some("direct"))
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+
+    let module = root.join("ProjectBitExamples.lean");
+    fs::write(&module, include_str!("fixtures/ProjectBitExamples.lean")).unwrap();
+    let sources = LeanIrProofSources {
+        root: root.into(),
+        module,
+        theorem: LeanTheoremName::new("ProjectBitExamples.unpack_flag").unwrap(),
+        modules: vec![],
+    };
+    let checked = run_ir_function_equivalence_proof_with_policy(
+        &lean,
+        &target,
+        &sources,
+        &root.join("work"),
+        LeanIrAxiomPolicy::RejectNativeChecks,
+    )
+    .unwrap();
+    assert_eq!(checked.native_checks_replayed, Some(0));
+    assert!(!root.join("work/XlsynthTactics/KernelRfl.olean").exists());
+}
+
 #[cfg(feature = "lean-tests")]
 #[test]
 fn proves_distinct_graphs_and_agrees_with_the_executable_export() {
