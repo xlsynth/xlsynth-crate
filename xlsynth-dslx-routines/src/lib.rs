@@ -25,6 +25,7 @@ pub const RAM_FLOPS_DSLX: &str = include_str!("dslx/ram_flops.x");
 pub const RAM_FLOPS_BLOCK_BX: &str = include_str!("dslx/ram_flops_block.bx");
 pub const FLOW_MUX_WEIGHTED_RR_DSLX: &str = include_str!("dslx/flow_mux_weighted_rr.x");
 pub const FLOW_MUX_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/flow_mux_weighted_rr_block.bx");
+pub const FLOW_JOIN_SELECT_MULTIHOT_DSLX: &str = include_str!("dslx/flow_join_select_multihot.x");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
 pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
 pub const FLOW_REG_REV_DSLX: &str = include_str!("dslx/flow_reg_rev.x");
@@ -207,6 +208,13 @@ pub fn flow_mux_weighted_rr_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/flow_mux_weighted_rr_block.bx"
+    ))
+}
+
+pub fn flow_join_select_multihot_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_join_select_multihot.x"
     ))
 }
 
