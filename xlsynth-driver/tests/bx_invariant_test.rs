@@ -936,3 +936,36 @@ pub block root(clk, x: bool) -> bool {
     assert!(err.contains("--top <BLOCK>"), "{err}");
     Ok(())
 }
+
+#[test]
+fn excluded_assertion_cannot_strengthen_induction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block counter(clk) -> u2 {
+    reg q: u2 = 0;
+    q := if q == 0 { u2:0 } else { q + u2:1 };
+    assert!(q != u2:3, "in_range");
+    assert!(q == u2:0, "at_zero");
+    q
+}"#;
+    // Only zero is reachable, but without at_zero the induction step admits 2
+    // -> 3.
+    for (selection, success, expected) in [
+        ("--assertions=in_range,at_zero", true, "proved at k=1"),
+        ("--assertions=in_range", false, "INCONCLUSIVE"),
+    ] {
+        let (report, _) = run(
+            dir.path(),
+            source,
+            "bx-prove-invariant",
+            &[
+                "--top=counter",
+                "--mode=induction",
+                "--max-depth=1",
+                selection,
+            ],
+            success,
+        )?;
+        assert!(report.contains(expected), "{report}");
+    }
+    Ok(())
+}
