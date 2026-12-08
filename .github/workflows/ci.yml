@@ -36,6 +36,9 @@ jobs:
       - name: Check out code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
+      - name: Test Ubuntu APT retries
+        run: bash scripts/ci_apt_retry_test.sh
+
       - name: Resolve XLS release tag
         id: resolve-xls-tag-lint
         run: |
@@ -452,16 +455,12 @@ jobs:
   build-and-test-ubuntu-2004-no-slang:
     runs-on: ubuntu-latest
     container: ubuntu:20.04
-    env:
-      # The primary focal mirrors can be very slow from this container lane.
-      # Start on the Azure mirror instead of waiting for failed apt attempts.
-      CI_APT_FALLBACK_ATTEMPT: 1
 
     steps:
       - name: Install Git for checkout
         run: |
-          # The repository's apt helper is unavailable until checkout. Apply
-          # this lane's mirror and retry policy to the bootstrap install too.
+          # Bootstrap Git and CA certificates on Azure. After checkout the
+          # apt helper can switch to the HTTPS archive if Azure is slow.
           sed -i \
             -e 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
             -e 's|http://security.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
