@@ -1548,7 +1548,9 @@ fn random_package_invokes_do_not_use_cover_results_as_signature_types() {
                     NodePayload::Invoke { .. } if saw_cover => {
                         cover_before_invoke_seed = Some(seed);
                     }
-                    _ => {}
+                    _ => {
+                        // Only Cover and a later Invoke matter here.
+                    }
                 }
             }
         }
