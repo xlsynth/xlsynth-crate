@@ -308,6 +308,31 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
     )
 }
 
+#[test]
+fn fifo_staging_buffer_orders_reads_and_bypasses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_staging_buffer_invariant",
+        &[
+            "cut_through",
+            "flow_register",
+            "single_slot",
+            "registered_single_slot",
+            "registered_delayed_slot",
+            "registered_ram_slot",
+            "ring",
+            "ring_ram",
+            "ring_delayed",
+            "ring_registered",
+            "ring_registered_ram",
+            "ring_narrow",
+            "registered_wrap",
+            "registered_wrap_delayed",
+            "default_admission",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

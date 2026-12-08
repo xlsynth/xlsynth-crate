@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Control resets synchronously. Enabled payload writes still occur during reset.
+#![allow(block_reset_signal)]
+
+use fifo_staging_buffer::{State, Output, fifo_staging_buffer_step};
+
+// Expose the before-state to the queue invariant.
+pub block fifo_staging_buffer_core
+    <D: u32, W: u32, LATENCY: u32, S: u32, BYPASS: bool, REGISTER_POP: bool, INCLUSIVE: bool>
+    (clk, rst, total_items: bits[ceillog2(D + 1)], bypass_valid_unstable: bool,
+     bypass_data_unstable: bits[W], ram_rd_addr_ready: bool, ram_rd_data_valid: bool,
+     ram_rd_data: bits[W], pop_ready: bool) -> (State<W, LATENCY, S, REGISTER_POP>, Output<W>) {
+    reg state: State<W, LATENCY, S, REGISTER_POP>;
+    let (output, next) = fifo_staging_buffer_step<D, W, LATENCY, S, BYPASS, REGISTER_POP, INCLUSIVE>(
+        state, rst, total_items, bypass_valid_unstable, bypass_data_unstable,
+        ram_rd_addr_ready, ram_rd_data_valid, ram_rd_data, pop_ready);
+    state := next;
+    (state, output)
+}
+
+// Reserves a slot on each accepted RAM read. S includes the optional pop register.
+pub block br_fifo_staging_buffer
+    <D: u32 = {3}, W: u32 = {1}, LATENCY: u32 = {1}, S: u32 = {LATENCY + 1},
+     BYPASS: bool = {true}, REGISTER_POP: bool = {false}, INCLUSIVE: bool = {true}>
+    (clk, rst, total_items: bits[ceillog2(D + 1)], bypass_valid_unstable: bool,
+     bypass_data_unstable: bits[W], ram_rd_addr_ready: bool, ram_rd_data_valid: bool,
+     ram_rd_data: bits[W], pop_ready: bool) -> Output<W> {
+    let (_, output) = fifo_staging_buffer_core<D, W, LATENCY, S, BYPASS, REGISTER_POP, INCLUSIVE>(
+        total_items, bypass_valid_unstable, bypass_data_unstable, ram_rd_addr_ready,
+        ram_rd_data_valid, ram_rd_data, pop_ready);
+    output
+}

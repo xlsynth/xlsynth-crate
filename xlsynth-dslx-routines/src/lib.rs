@@ -17,6 +17,8 @@ pub const ONEHOT2BIN_DSLX: &str = include_str!("dslx/onehot2bin.x");
 pub const COUNTONES_DSLX: &str = include_str!("dslx/countones.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const FIFO_STAGING_BUFFER_DSLX: &str = include_str!("dslx/fifo_staging_buffer.x");
+pub const FIFO_STAGING_BUFFER_BLOCK_BX: &str = include_str!("dslx/fifo_staging_buffer_block.bx");
 pub const RAM_ADDR_DECODER_DSLX: &str = include_str!("dslx/ram_addr_decoder.x");
 pub const RAM_ADDR_DECODER_BLOCK_BX: &str = include_str!("dslx/ram_addr_decoder_block.bx");
 pub const RAM_DATA_RD_PIPE_DSLX: &str = include_str!("dslx/ram_data_rd_pipe.x");
@@ -156,6 +158,20 @@ pub fn fifo_flops_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/fifo_flops_block.bx"
+    ))
+}
+
+pub fn fifo_staging_buffer_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_staging_buffer.x"
+    ))
+}
+
+pub fn fifo_staging_buffer_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_staging_buffer_block.bx"
     ))
 }
 
