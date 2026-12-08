@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The transition applies synchronous reset only when RESET_MEM is enabled.
+#![allow(block_reset_signal)]
+
+use ram_addr_decoder::addr_width;
+use ram_flops_tile::{Output, ram_flops_tile_step};
+
+// Single-clock br_ram_flops_tile with behavioral read muxes (UseStructuredGates = 0).
+// All write ports share the memory register. Every read port is combinational.
+pub block br_ram_flops_tile
+    <D: u32 = {1}, W: u32 = {1}, WP: u32 = {1}, RP: u32 = {1}, PARTIAL: bool = {false},
+     WORD_WIDTH: u32 = {W}, BYPASS: bool = {false}, RESET_MEM: bool = {false}>
+    (clk, rst, wr_valid: bits[WP], wr_addr: bits[addr_width(D)][WP], wr_data: bits[W][WP],
+     wr_word_en: bits[W / WORD_WIDTH][WP], rd_addr_valid: bits[RP],
+     rd_addr: bits[addr_width(D)][RP]) -> Output<RP, W> {
+    reg mem: bits[W][D];
+    let (output, next) = ram_flops_tile_step<D, W, WP, RP, PARTIAL, WORD_WIDTH, BYPASS, RESET_MEM>(
+        mem, rst, wr_valid, wr_addr, wr_data, wr_word_en, rd_addr_valid, rd_addr);
+    mem := next;
+    output
+}
