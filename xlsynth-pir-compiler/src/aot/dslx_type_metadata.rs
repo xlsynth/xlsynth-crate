@@ -438,13 +438,13 @@ fn const_parametric_expr_bits(
     type_info: &dslx::TypeInfo,
     expr: &dslx::Expr,
 ) -> Result<IrBits, XlsynthError> {
-    let value = if let Ok(value) =
-        dslx::InterpValue::from_string(&expr.to_text()).and_then(|value| value.convert_to_ir())
-    {
-        value
-    } else {
-        type_info.get_const_expr(expr)?.convert_to_ir()?
-    };
+    // Reuse the typechecked value. Parsing even a simple literal as a
+    // standalone DSLX program is expensive. Keep the literal fallback for
+    // expressions whose value is unavailable in this type context.
+    let value = type_info
+        .get_const_expr(expr)
+        .or_else(|error| dslx::InterpValue::from_string(&expr.to_text()).map_err(|_| error))?
+        .convert_to_ir()?;
     bits_from_libxls(&value.to_bits()?).map_err(|error| XlsynthError(error.to_string()))
 }
 
@@ -569,6 +569,46 @@ fn sanitize_type_parametric_value_atom(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parametric_literals_work_outside_their_defining_type_context() -> Result<(), XlsynthError> {
+        let mut imports = dslx::ImportData::default();
+        let defined = dslx::parse_and_typecheck(
+            r#"pub const WIDTH = u32:7;
+             pub struct Pair<A: u32, B: u32> { first: uN[A], second: uN[B], }
+             pub type Example = Pair<WIDTH, u32:23>;"#,
+            "pair.x",
+            "pair",
+            &mut imports,
+        )?;
+        let alias = defined.get_module().get_type_definition_as_type_alias(1)?;
+        let reference = alias
+            .get_type_annotation()
+            .to_type_ref_type_annotation()
+            .unwrap();
+        let width = reference.get_parametric_expr(0).unwrap();
+        let literal = reference.get_parametric_expr(1).unwrap();
+        assert_eq!(
+            const_parametric_expr_bits(&defined.get_type_info(), &width)?,
+            IrBits::make_ubits(32, 7).unwrap()
+        );
+
+        let mut consumer = dslx::ImportData::default();
+        let other = dslx::parse_and_typecheck(
+            "pub const WIDTH = u32:99;",
+            "consumer.x",
+            "consumer",
+            &mut consumer,
+        )?
+        .get_type_info();
+        assert!(other.get_const_expr(&literal).is_err());
+        assert_eq!(
+            const_parametric_expr_bits(&other, &literal)?,
+            IrBits::make_ubits(32, 23).unwrap()
+        );
+        assert!(const_parametric_expr_bits(&other, &width).is_err());
+        Ok(())
+    }
 
     #[test]
     fn native_parametric_suffix_preserves_wide_values_and_signedness() {
