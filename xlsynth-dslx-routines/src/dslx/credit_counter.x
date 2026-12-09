@@ -19,13 +19,12 @@ pub fn available_after_withhold<V: u32>(replenished: bits[V], withhold: bits[V])
 /// Returns outputs for the before-state and the resulting stored value.
 /// Credits arrive before decrement admission. The replenished value is
 /// computed at V bits, then withholding floors the available amount at zero.
-/// The caller is responsible for the configured credit bounds. Synchronous
-/// reset overrides any transfers and samples the current initial_value.
-pub fn credit_counter_step
+/// The caller is responsible for the configured credit bounds.
+pub fn transfer
     <V: u32, C: u32, UNIT_DECREMENT: bool = {C == 1}, WITHHOLD: bool = {true},
      ZERO_INCREMENT: bool = {true}>
-    (value: bits[V], rst: bool, incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C],
-     initial_value: bits[V], withhold: bits[V]) -> (Output<V>, bits[V]) {
+    (value: bits[V], incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C],
+     withhold: bits[V]) -> (Output<V>, bits[V]) {
     const_assert!(C >= 1 && V >= C && (UNIT_DECREMENT || C > 1));
     let incoming = if incr_valid { incr as bits[V] } else { 0 };
     let requested = if decr_valid { decr as bits[V] } else { 0 };
@@ -41,9 +40,7 @@ pub fn credit_counter_step
         value != 0 || incr_valid
     };
     let accept = decr_valid && decr_ready;
-    let next = if rst {
-        initial_value
-    } else if incr_valid || accept {
+    let next = if incr_valid || accept {
         replenished - (if decr_ready { requested } else { 0 })
     } else {
         value

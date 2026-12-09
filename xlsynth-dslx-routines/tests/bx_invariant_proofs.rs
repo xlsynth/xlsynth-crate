@@ -370,6 +370,25 @@ fn external_ram_fifo_preserves_the_queue_and_accesses_live_rows() -> Result<(), 
     )
 }
 
+#[test]
+fn push_credit_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_ctrl_1r1w_push_credit_invariant",
+        &[
+            "direct",
+            "direct_ram",
+            "registered_cut_through",
+            "one_cycle",
+            "one_cycle_ram",
+            "registered_single_slot",
+            "two_cycles_ram",
+            "registered_ring",
+            "registered_ram",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

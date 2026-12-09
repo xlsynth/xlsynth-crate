@@ -7,12 +7,11 @@ import fifo_ctrl_1r1w as fifo;
 fn first_pop<L: u32, B: bool, R: bool>(word: u2, idle: u2, ready: bool) -> bool {
     type State = fifo::State<5, 2, 5, L, R>;
     const DELAY = (if B { 0 } else { 1 + L }) + (R as u32);
-    let (_, init) = fifo::fifo_ctrl_1r1w_step<5, 2, 5, L, B, R>(
-        zero!<State>(), true, false, idle, ready, false, idle);
+    let init = fifo::reset_control(zero!<State>());
     let (_, ok) = for (t, (state, ok)): (u32, (State, bool)) in 0..DELAY + 1 {
         let response = !B && t == 1 + L;
-        let (ports, next) = fifo::fifo_ctrl_1r1w_step<5, 2, 5, L, B, R>(
-            state, false, t == 0, if t == 0 { word } else { idle }, ready, response,
+        let (ports, next) = fifo::transfer<5, 2, 5, L, B, R>(
+            state, t == 0, if t == 0 { word } else { idle }, ready, response,
             if response { word } else { idle });
         let write = t == 0 && (!B || (L == 0 && !R && !ready));
         let ram = ports.ram_wr_valid == write && (!write || ports.ram_wr_data == word) &&
@@ -41,17 +40,21 @@ fn qc_first_pop(word: u2, idle: u2, ready: bool) -> bool {
 fn controls<L: u32, B: bool, R: bool>
     (state: fifo::State<5, 8, 6, L, R>, push: bool, word: u8, ready: bool, response: bool, data: u8,
      idle_push: u8, idle_ram: u8) -> bool {
-    let (ports, next) = fifo::fifo_ctrl_1r1w_step<5, 8, 6, L, B, R>(
-        state, false, push, word, ready, response, data);
-    let (during, reset) =
-        fifo::fifo_ctrl_1r1w_step<5, 8, 6, L, B, R>(state, true, push, word, ready, response, data);
-    let flush = during == ports && reset.rd_addr == 0 && reset.wr_addr == 0 && reset.items == 0 &&
-                reset.slots == 5 && reset.empty && !reset.full && next.stage.mem == reset.stage.mem &&
-                next.stage.output_reg.data == reset.stage.output_reg.data;
+    let (ports, next) = fifo::transfer<5, 8, 6, L, B, R>(state, push, word, ready, response, data);
+    let reset = fifo::reset_control(next);
+    let stage_ok = if L == 0 && !R {
+        next.stage == state.stage && reset.stage == next.stage
+    } else {
+        reset.stage.pop_empty && reset.stage.staged_items == 0 && next.stage.mem == reset.stage.mem &&
+        next.stage.delay.data == reset.stage.delay.data &&
+        next.stage.output_reg.data == reset.stage.output_reg.data
+    };
+    let flush = reset.rd_addr == 0 && reset.wr_addr == 0 && reset.items == 0 && reset.slots == 5 &&
+                reset.empty && !reset.full && stage_ok;
     // A direct asynchronous read uses its address-valid as the data guard.
     let has_data = if L == 0 && !R { ports.ram_rd_addr_valid } else { response };
-    let (other, after) = fifo::fifo_ctrl_1r1w_step<5, 8, 6, L, B, R>(
-        state, false, push, if push { word } else { idle_push }, ready, response,
+    let (other, after) = fifo::transfer<5, 8, 6, L, B, R>(
+        state, push, if push { word } else { idle_push }, ready, response,
         if has_data { data } else { idle_ram });
     let observed = fifo::Output<5, 8, 6> {
         pop_data: if other.pop_valid { other.pop_data } else { ports.pop_data },

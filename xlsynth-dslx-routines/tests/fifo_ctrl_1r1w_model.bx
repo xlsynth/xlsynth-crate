@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_ctrl_1r1w::{State, Output};
+use ram_addr_decoder::addr_width;
+use fifo_staging_buffer::delay_stages;
+use fifo_staging_buffer_model::{advance_positions, represents_queue};
+
+// Independent RAM response, expected interface and queue state for relating
+// every live word to its physical location in either FIFO controller.
+pub struct Queue<D: u32, R: u32, L: u32> {
+    response: bool,
+    data: u2,
+    ports: Output<D, 2, R>,
+    staged: u32,
+    words: u2[D],
+    pending: bits[delay_stages(L)],
+    responses: u2[delay_stages(L)],
+    positions: u32[delay_stages(L)],
+    safe: bool,
+}
+
+// The reference queue appends on push and removes the oldest word on pop.
+// Its staged prefix includes outstanding reads. The suffix is still in RAM.
+// The reference schedule depends only on push_valid and pop_ready.
+pub block fifo_model
+    <D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool,
+     S: u32 = {L + 1}, T: u32 = {delay_stages(L)}, DELAY: u32 = {L + (REGISTER_POP as u32)},
+     BOUND: u32 = {if BYPASS { D } else { D + DELAY }}>
+    (clk, push_valid: bool, push_data: u2, pop_ready: bool, idle: u2, flush: bool) -> Queue<D, R, L> {
+    let direct = L == 0 && !REGISTER_POP;
+    reg count: u32 = 0;
+    reg staged: u32 = 0;
+    reg words: u2[D];
+    reg pending: bits[T] = 0;
+    reg responses: u2[T];
+    reg positions: u32[T];
+    let unread = count - staged;
+    let inflight = for (i, n): (u32, u32) in 0..T { n + (pending[i+:u1] as u32) }(0);
+    let returning = pending[(T - 1)+:u1];
+
+    // With bypass the staged prefix hides RAM latency completely. Without
+    // bypass, all outstanding reads follow the arrived words in the queue.
+    let valid = if BYPASS || direct {
+        count != 0 || (BYPASS && !REGISTER_POP && push_valid)
+    } else {
+        staged > inflight || (!REGISTER_POP && returning)
+    };
+    let push = push_valid && count < D;
+    let pop = valid && pop_ready;
+    let bypass = BYPASS && if direct {
+        count == 0 && pop_ready
+    } else {
+        count < S || (count == S && pop)
+    };
+    let write = push && !bypass;
+    let issue = unread != 0 && (direct || staged < S || pop);
+    // Direct mode rereads the head under backpressure.
+    let advance = issue && (!direct || pop);
+
+    // External RAM model. Read the old row at issue, return it exactly L
+    // cycles later, and discard pending responses on reset. The row contents
+    // start unconstrained. Idle read data can change freely every cycle.
+    reg rd: u32 = 0;
+    reg ram: u2[R];
+    reg written: bits[R] = 0;
+    let response = if L == 0 { issue } else { returning };
+    let data = if !response { idle } else if L == 0 { ram[rd] } else { responses[T - 1] };
+    let tail = rd + unread;
+    let wr = if tail >= R { tail - R } else { tail };
+    rd := if flush { 0 } else if !advance { rd } else if rd + 1 == R { 0 } else { rd + 1 };
+    ram := if write { update(ram, wr, push_data) } else { ram };
+    written := if flush { 0 } else if write { written | (bits[R]:1 << wr) } else { written };
+    pending := if flush || L == 0 { 0 } else { (pending ++ issue) as bits[T] };
+    positions := advance_positions<T>(positions, staged, pop);
+    responses := map(0..T, |i| {
+        let prev = if i == 0 { 0 } else { i - 1 };
+        if i == 0 { ram[rd] } else { responses[prev] }
+    });
+
+    let next = count + (push as u32) - (pop as u32);
+    count := if flush { 0 } else { next };
+    staged := if flush || direct { 0 } else {
+        staged + ((issue || (push && bypass)) as u32) - (pop as u32)
+    };
+    words := map(0..D, |i| {
+        let j = if pop && i + 1 < D { i + 1 } else { i };
+        if push && i + 1 == next { push_data } else { words[j] }
+    });
+
+    // Every unread word occupies a distinct row written since reset. The
+    // write address follows the live suffix, including after pointer wrap.
+    let addresses = rd < R && unread <= R && (!write || unread < R) &&
+                    (!(write && issue) || wr != rd);
+    let storage = for (i, ok): (u32, bool) in 0..R {
+        let row = rd + i;
+        let row = if row >= R { row - R } else { row };
+        ok && (i >= unread || (written[row+:u1] && ram[row] == words[staged + i]))
+    }(addresses);
+
+    // A ready consumer with no further pushes drains in at most D cycles
+    // with bypass, or D + L + REGISTER_POP otherwise. Each pending word
+    // must arrive in time for all younger words to drain by the deadline.
+    reg budget: u32 = BOUND;
+    budget := if flush || push_valid || !pop_ready { BOUND }
+              else if budget != 0 { budget - 1 } else { 0 };
+    let draining = budget <= BOUND && count <= budget &&
+                   (unread == 0 || unread + DELAY <= budget);
+    let timing = for (i, ok): (u32, bool) in 0..T {
+        let due = if L == 0 { 0 } else { DELAY - 1 - i };
+        // Bypass issues a read behind L older words. At most i have left.
+        ok && (!pending[i+:u1] || (count + due <= budget + positions[i] &&
+                                   (!BYPASS || positions[i] + i >= L)))
+    }(draining);
+
+    // A nonempty FIFO must present its head even if ready is intermittent.
+    // Before issue this can take DELAY cycles. Once issued, the oldest
+    // pending read (highest set bit) gives the remaining time to pop_valid.
+    let wait = for (i, remaining): (u32, u32) in 0..T {
+        if pending[i+:u1] { DELAY - 1 - i } else { remaining }
+    }(DELAY);
+    let hidden = count != 0 && !valid;
+    let remaining = if hidden { wait } else { 0 };
+    reg previous_wait: u32 = 0;
+    previous_wait := if flush { 0 } else { remaining };
+    let progress = (!hidden || (remaining > 0 && remaining <= DELAY)) &&
+                   (previous_wait == 0 || remaining < previous_wait);
+
+    let head = if count == 0 { push_data } else { words[0] };
+    reg stalled: bool = false;
+    reg held: u2;
+    stalled := !flush && valid && !pop_ready;
+    held := head;
+    let stable = !stalled || (valid && head == held);
+
+    let ports = Output<D, 2, R> {
+        push_ready: count < D, pop_valid: valid, pop_data: if valid { head } else { 0 },
+        full: count == D, full_next: next == D, empty: count == 0, empty_next: next == 0,
+        items: count as bits[ceillog2(D + 1)], items_next: next as bits[ceillog2(D + 1)],
+        slots: (D - count) as bits[ceillog2(D + 1)], slots_next: (D - next) as bits[ceillog2(D + 1)],
+        ram_wr_valid: write, ram_wr_addr: wr as bits[addr_width(R)], ram_wr_data: push_data,
+        ram_rd_addr_valid: issue, ram_rd_addr: rd as bits[addr_width(R)],
+    };
+    let safe = count <= D && staged <= count && (L != 0 || pending == 0) &&
+               timing && progress && storage && stable && (!direct || staged == 0);
+    Queue<D, R, L> { response, data, ports, staged, words, pending, responses, positions, safe }
+}
+
+// Comparing every request, address and write payload also proves that
+// the RAM driven by the DUT would follow this independent RAM model.
+pub fn matches_queue<D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool>
+    (q: Queue<D, R, L>, state: State<D, 2, R, L, REGISTER_POP>, ports: Output<D, 2, R>) -> bool {
+    let count = q.ports.items as u32;
+    let stage = if L == 0 && !REGISTER_POP { true } else {
+        represents_queue<D, 2, L, {L + 1}, BYPASS, REGISTER_POP>(
+            state.stage, q.staged, q.words, q.pending, q.responses, q.positions) &&
+        (!BYPASS || q.staged == if count < L + 1 { count } else { L + 1 })
+    };
+    let observed = Output<D, 2, R> { pop_data: if ports.pop_valid { ports.pop_data } else { 0 }, ..ports };
+    q.safe && stage && observed == q.ports
+}

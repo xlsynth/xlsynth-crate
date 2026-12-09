@@ -36,22 +36,42 @@ pub struct Output<D: u32, W: u32, RAM_DEPTH: u32> {
     ram_rd_addr: bits[ram_addr_decoder::addr_width(RAM_DEPTH)],
 }
 
-/// Transition for Bedrock's single-clock br_fifo_ctrl_1r1w. Returns the
-/// outputs for the before-state and inputs, then the after-state.
+/// Empties the proposed FIFO after-state, preserving enabled staging payload
+/// updates and all fields of the unused stage in the unstaged configuration.
+pub fn reset_control<D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, REGISTER_POP: bool>
+    (proposed: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>)
+    -> State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP> {
+    let stage = if LATENCY != 0 || REGISTER_POP {
+        fifo_staging_buffer::reset_control(proposed.stage)
+    } else {
+        proposed.stage
+    };
+    State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP> {
+        rd_addr: 0,
+        wr_addr: 0,
+        items: 0,
+        slots: D as bits[ceillog2(D + 1)],
+        empty: true,
+        full: false,
+        stage,
+    }
+}
+
+/// Computes the ports and proposed next state of Bedrock's br_fifo_ctrl_1r1w.
 ///
 /// The RAM accepts every request. A read samples the addressed word on
 /// issue, sees writes from the preceding cycle and returns exactly LATENCY
-/// cycles later. Reset flushes pending responses and empties the FIFO.
-/// It leaves the RAM write interface and staging payload enables active.
+/// cycles later. On reset the caller flushes pending responses and applies
+/// reset_control to the proposed state. The ports and payload enables stay live.
 ///
 /// Full blocks a push even on a pop. With bypass, a push into an empty
 /// FIFO reaches pop in REGISTER_POP cycles. Without bypass it takes
 /// 1 + LATENCY + REGISTER_POP cycles. In that case !empty can precede pop_valid.
-pub fn fifo_ctrl_1r1w_step
+pub fn transfer
     <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
      REGISTER_POP: bool = {false}>
-    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, rst: bool, push_valid: bool,
-     push_data: bits[W], pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, push_valid: bool, push_data: bits[W],
+     pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
     -> (Output<D, W, RAM_DEPTH>, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>) {
     const STAGED = LATENCY != 0 || REGISTER_POP;
     const S = LATENCY + 1;
@@ -61,10 +81,9 @@ pub fn fifo_ctrl_1r1w_step
     type Addr = bits[ram_addr_decoder::addr_width(RAM_DEPTH)];
 
     let (pop_valid, pop_data, bypass_ready, ram_rd_addr_valid, stage) = if STAGED {
-        let (ports, next) = fifo_staging_buffer::fifo_staging_buffer_step<
-            D, W, LATENCY, S, BYPASS, REGISTER_POP>(
-            state.stage, rst, state.items, BYPASS && push_valid,
-            if BYPASS { push_data } else { 0 }, true, ram_rd_data_valid, ram_rd_data, pop_ready);
+        let (ports, next) = fifo_staging_buffer::transfer<D, W, LATENCY, S, BYPASS, REGISTER_POP>(
+            state.stage, state.items, BYPASS && push_valid, if BYPASS { push_data } else { 0 },
+            true, ram_rd_data_valid, ram_rd_data, pop_ready);
         (ports.pop_valid, ports.pop_data, ports.bypass_ready, ports.ram_rd_addr_valid, next)
     } else {
         // A stalled head is reread until popped. An empty push that cannot
@@ -86,7 +105,7 @@ pub fn fifo_ctrl_1r1w_step
 
     // Bedrock wraps the incremented read address and checks the current
     // write address. The distinction matters for unused pointer encodings.
-    let rd_addr = if rst || RAM_DEPTH == 1 {
+    let rd_addr = if RAM_DEPTH == 1 {
         0
     } else if advance_rd {
         let incremented = ram_rd_addr + 1;
@@ -94,7 +113,7 @@ pub fn fifo_ctrl_1r1w_step
     } else {
         ram_rd_addr
     };
-    let wr_addr = if rst || RAM_DEPTH == 1 {
+    let wr_addr = if RAM_DEPTH == 1 {
         0
     } else if ram_wr_valid {
         if ram_wr_addr == last { 0 } else { ram_wr_addr + 1 }
@@ -127,10 +146,10 @@ pub fn fifo_ctrl_1r1w_step
     let next = State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP> {
         rd_addr,
         wr_addr,
-        items: if rst { 0 } else { items_next },
-        slots: if rst { D as Count } else { slots_next },
-        empty: rst || (if push || pop { empty_next } else { state.empty }),
-        full: !rst && (if push || pop { full_next } else { state.full }),
+        items: items_next,
+        slots: slots_next,
+        empty: if push || pop { empty_next } else { state.empty },
+        full: if push || pop { full_next } else { state.full },
         stage,
     };
     (output, next)

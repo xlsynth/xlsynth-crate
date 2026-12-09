@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Reset gates live transfers and samples the initial credit input.
 #![allow(block_reset_signal)]
 
-use credit_receiver::{State, Output, credit_width, credit_receiver_step};
+use credit_receiver::{State, Output, credit_width, transfer};
 
-// Single-clock receiver. REGISTER_PUSH delays only the credit and local
-// reset indication sent to the sender. The payload always passes through.
+// Either reset suppresses pop_valid and new credit releases immediately and
+// reloads credit_count from the current credit_initial input at the edge.
+// Only local rst drives push_receiver_in_reset. REGISTER_PUSH delays this
+// indication and released credits by one cycle, even across a reset.
 pub block br_credit_receiver
     <N: u32 = {1}, W: u32 = {1}, MAX_CREDIT: u32 = {1}, PUSH_MAX: u32 = {1},
      POP_MAX: u32 = {1}, REGISTER_PUSH: bool = {false}, WITHHOLD: bool = {true}>
@@ -15,9 +16,19 @@ pub block br_credit_receiver
      credit_initial: bits[credit_width(MAX_CREDIT)], credit_withhold: bits[credit_width(MAX_CREDIT)])
     -> Output<N, W, MAX_CREDIT, PUSH_MAX> {
     reg state: State<MAX_CREDIT, PUSH_MAX>;
-    let (output, next) = credit_receiver_step<N, W, MAX_CREDIT, PUSH_MAX, POP_MAX, REGISTER_PUSH, WITHHOLD>(
-        state, rst, push_sender_in_reset, push_credit_stall, push_valid, push_data, pop_credit,
-        credit_initial, credit_withhold);
-    state := next;
+    reg previous_reset: bool;
+    previous_reset := rst;
+    let flush = rst || push_sender_in_reset;
+    let (ports, proposed) = transfer<N, W, MAX_CREDIT, PUSH_MAX, POP_MAX, REGISTER_PUSH, WITHHOLD>(
+        state, push_credit_stall || flush, if flush { 0 } else { push_valid }, push_data,
+        pop_credit, credit_withhold);
+    let output = Output<N, W, MAX_CREDIT, PUSH_MAX> {
+        push_receiver_in_reset: if REGISTER_PUSH { previous_reset } else { rst },
+        ..ports
+    };
+    state := State<MAX_CREDIT, PUSH_MAX> {
+        credit_count: if flush { credit_initial } else { proposed.credit_count },
+        ..proposed
+    };
     output
 }

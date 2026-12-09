@@ -2,34 +2,27 @@
 
 import credit_receiver;
 
-/// One transition, including an arbitrary before-state of the push outputs.
+/// One transfer with an arbitrary stored balance and pending credit.
 struct Transaction<N: u32, W: u32, M: u32, P: u32, Q: u32> {
     state: credit_receiver::State<M, P>,
-    rst: bool,
-    sender_reset: bool,
     stall: bool,
     valid: bits[N],
     data: bits[W][N],
     returned: bits[ceillog2(Q + 1)],
-    initial: bits[ceillog2(M + 1)],
     withhold: bits[ceillog2(M + 1)],
 }
 
-/// The before-state, returns and control inputs completely determine both
-/// credit interfaces and the after-state. Each flow's data goes only to its
-/// own pop lane, even when reset or an idle valid bit makes it unobservable.
-/// There are no assumptions on encoded balances, payloads or reset skew.
+/// Check both credit interfaces and the next state for arbitrary encoded
+/// balances. Every pop lane forwards its own payload even when invalid.
 fn matches<N: u32, W: u32, M: u32, P: u32, Q: u32, WITHHOLD: bool>
     (t: Transaction<N, W, M, P, Q>) -> bool {
     type Balance = bits[ceillog2(M + 1)];
     type Wide = bits[ceillog2(M + 1) + 1];
-    let (direct, next) = credit_receiver::credit_receiver_step<N, W, M, P, Q, false, WITHHOLD>(
-        t.state, t.rst, t.sender_reset, t.stall, t.valid, t.data, t.returned, t.initial, t.withhold);
-    let (registered, delayed) = credit_receiver::credit_receiver_step<
-        N, W, M, P, Q, true, WITHHOLD>(
-        t.state, t.rst, t.sender_reset, t.stall, t.valid, t.data, t.returned, t.initial, t.withhold);
-    let reset = t.rst || t.sender_reset;
-    let flows = direct.pop_valid == (if reset { 0 } else { t.valid }) && direct.pop_data == t.data;
+    let (direct, next) = credit_receiver::transfer<N, W, M, P, Q, false, WITHHOLD>(
+        t.state, t.stall, t.valid, t.data, t.returned, t.withhold);
+    let (registered, delayed) = credit_receiver::transfer<N, W, M, P, Q, true, WITHHOLD>(
+        t.state, t.stall, t.valid, t.data, t.returned, t.withhold);
+    let flows = direct.pop_valid == t.valid && direct.pop_data == t.data;
 
     // Returns can fund a release immediately. Partition the replenished
     // balance into reserved and spendable amounts without overflow.
@@ -40,7 +33,7 @@ fn matches<N: u32, W: u32, M: u32, P: u32, Q: u32, WITHHOLD: bool>
                  (reserved as Wide) + (available as Wide) == balance as Wide;
     let sent = direct.push_credit as Balance;
     let limit = P as Balance;
-    let release = if reset || t.stall {
+    let release = if t.stall {
         sent == 0
     } else if P == 1 && !WITHHOLD {
         // Bedrock's unit-release shortcut tests the two sources separately.
@@ -49,21 +42,15 @@ fn matches<N: u32, W: u32, M: u32, P: u32, Q: u32, WITHHOLD: bool>
     } else {
         sent <= limit && sent <= available && (sent == limit || sent == available)
     };
-    let accounted =
-        if reset { next.credit_count == t.initial } else { next.credit_count + sent == balance };
+    let accounted = next.credit_count + sent == balance;
 
-    // Retiming changes only the two push outputs. The receiver reports its
-    // local reset, and a previous release remains visible during a new stall.
-    let expected = credit_receiver::Output<N, W, M, P> {
-        push_receiver_in_reset: t.state.push_receiver_in_reset,
-        push_credit: t.state.push_credit,
-        ..direct
-    };
+    // A pending credit remains visible even during a new stall.
+    let expected =
+        credit_receiver::Output<N, W, M, P> { push_credit: t.state.push_credit, ..direct };
     let retimed = registered == expected && delayed.credit_count == next.credit_count &&
-                  delayed.push_receiver_in_reset == t.rst &&
                   delayed.push_credit == direct.push_credit;
-    flows && funded && release && accounted && retimed && direct.push_receiver_in_reset == t.rst &&
-    !next.push_receiver_in_reset && next.push_credit == 0
+    flows && funded && release && accounted && retimed && !direct.push_receiver_in_reset &&
+    next.push_credit == 0
 }
 
 #[quickcheck(exhaustive)]

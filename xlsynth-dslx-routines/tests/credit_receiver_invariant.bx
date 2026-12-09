@@ -4,6 +4,9 @@
 
 use credit_receiver_block::br_credit_receiver;
 
+// Either reset gates new transfers and reloads the balance from the live initial
+// input at the edge. Only local reset starts a new accounting epoch and is
+// echoed to the sender, with a one-cycle delay when REGISTERED is set.
 block receiver_contract
     <N: u32, W: u32, MAX: u32, PUSH: u32, POP: u32, REGISTERED: bool, WITHHOLD: bool,
      V: u32 = {ceillog2(MAX + 1)}>
