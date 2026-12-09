@@ -6,6 +6,9 @@ use fifo_ctrl_1r1w::Output;
 use fifo_ctrl_1r1w_model::{fifo_model, matches_queue};
 use fifo_ctrl_1r1w_push_credit_block::fifo_ctrl_1r1w_push_credit_core;
 
+// Reads rst to predict which pushes and credit releases reset suppresses
+// this cycle and which allocation the receiver loads at the edge. The
+// sender sees only local reset, even when sender_reset flushes the FIFO.
 block credit_fifo_contract
     <D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool, MAX: u32, REGISTER_PUSH: bool,
      WITHHOLD: bool, V: u32 = {ceillog2(MAX + 1)}>
