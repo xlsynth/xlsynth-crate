@@ -84,7 +84,18 @@ Run two copies with identical reset, controls, and valid input payloads. Give th
 
 Prove that reset establishes equal control state and equal payload wherever a state guard is high. Then prove that each transition preserves that relation and produces equal observable outputs. The after-state check is what catches an invalid input stored today and exposed as valid several cycles later.
 
-The untiled, zero-RAM-latency `br_fifo_flops` port uses this proof with both empty-bypass settings and unregistered pop outputs. Reset empties the queue. Payload words retain their contents unless written, including on a reset edge. The invariant relates every occupied slot in each ring to the same word in an independent ordered queue. That includes the tail words hidden behind a stalled head. It checks every handshake and status output on every cycle, and `pop_data` whenever `pop_valid` is high. [FIFO transition](src/dslx/fifo_flops.x) · [Clocked FIFO invariant](tests/fifo_flops_invariant.bx)
+The single-clock [`br_fifo_flops<D, W, BYPASS, REGISTER_POP>`](src/dslx/fifo_flops_block.bx) uses one flop array with combinational reads. Capacity is always `D >= 2`. A full FIFO rejects a push even on a pop. The table counts cycles from a push into an empty FIFO to the first assertion of `pop_valid`.
+
+| `BYPASS` | `REGISTER_POP` | Flop-array rows | First valid pop |
+|---|---|---|---|
+| true | false (default) | D | Same cycle |
+| false | false | D | 1 cycle later |
+| true | true | D − 1 | 1 cycle later |
+| false | true | D | 2 cycles later |
+
+With registered outputs and no bypass, `empty` can be low a cycle before `pop_valid` goes high. This also happens when a push replaces the last word on a pop. With registered outputs and bypass, the registered head replaces one backing row, leaving a single row at depth two.
+
+Reset empties the queue at the edge. Current handshakes and status projections stay live, and enabled writes to the array and head payload still happen. The [two-copy FIFO invariant](tests/fifo_flops_invariant.bx) relates the registered head and every occupied row to an independent queue. It checks all status and handshake outputs, valid data even during a stall, and that `D` consecutive ready cycles with no pushes drain the FIFO. [DSLX contract](tests/fifo_flops_contract.x) · [Clocked timing tests](tests/fifo_flops_test.bx)
 
 The `br_fifo_staging_buffer` invariant enqueues a RAM word when its read request is accepted. The RAM must return it exactly `LATENCY` cycles later and flush outstanding requests on reset. A bypass accepted in the meantime takes its place behind the read, even when the bypass and response arrive together. The proof checks issue, capacity, pop timing and every valid pop against the queue under arbitrary stalls and idle payloads. `pop_empty` accounts for outstanding reads, so `!pop_empty` can precede `pop_valid`. [Staging transition](src/dslx/fifo_staging_buffer.x) · [Clocked staging invariant](tests/fifo_staging_buffer_invariant.bx)
 
@@ -109,5 +120,7 @@ The gated, one-stage `br_delay_valid` gives a concrete example at the protocol b
 ## Migrating reset-taking DSLX calls
 
 In `credit_counter`, `credit_receiver`, `delay_valid`, `fifo_ctrl_1r1w`, `fifo_staging_buffer`, `flow_reg_fwd`, `flow_reg_rev` and `flow_reg_both`, replace `module::module_step(...)` with `module::transfer(...)`. Remove the reset and credit reload arguments. For example, `flow_reg_fwd::transfer(state, push_valid, push_data, pop_ready)` returns push readiness and the proposed state. The clocked `br_*` interfaces for these eight modules are unchanged. The new `fifo_ctrl_1r1w_push_credit` module uses `transfer` from the outset.
+
+For `fifo_flops`, replace `fifo_flops_step(state, rst, push_valid, push_data, pop_ready)` with `transfer<D, W, BYPASS, REGISTER_POP>(state, push_valid, push_data, pop_ready)`. Apply `reset_control(proposed)` at a reset edge. The [new state](src/dslx/fifo_flops.x) is `State<D, W, R, REGISTER_POP>`, where `R = ram_depth(D, BYPASS, REGISTER_POP)`. Pointers, status and the optional pop stage live in `state.ctrl`. The flop array remains in `state.mem`. Existing `br_fifo_flops<D, W, BYPASS>` block calls keep unregistered pop outputs by default.
 
 If the caller models reset, apply the block's reset policy around the transfer. The [forward register](src/dslx/flow_reg_fwd_block.bx) clears validity while preserving enabled payload updates. The [FIFO controller](src/dslx/fifo_ctrl_1r1w_block.bx) selects `reset_control(proposed)` on reset. The [push-credit controller](src/dslx/fifo_ctrl_1r1w_push_credit_block.bx) also guards pushes and new releases and reloads the credit pool. The receiver state, also exposed by `fifo_ctrl_1r1w_push_credit_core`, no longer contains `push_receiver_in_reset`. The receiver and push-credit FIFO transfers leave that output low. BX drives it from the current or previous local reset.

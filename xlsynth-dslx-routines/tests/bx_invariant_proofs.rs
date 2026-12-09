@@ -353,6 +353,13 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
             "depth2_width5_buffered",
             "depth5_width5_bypass",
             "depth5_width5_buffered",
+            "depth2_width1_bypass_registered",
+            "depth2_width1_buffered_registered",
+            "depth2_width5_bypass_registered",
+            "depth2_width5_buffered_registered",
+            "depth5_width5_bypass_registered",
+            "depth5_width5_buffered_registered",
+            "depth4_width5_bypass_registered",
         ],
         NonZeroUsize::MIN,
     )
