@@ -35,6 +35,69 @@ pub struct Output<D: u32, W: u32, RAM_DEPTH: u32, MAX_CREDIT: u32> {
     ram_rd_addr: bits[ram_addr_decoder::addr_width(RAM_DEPTH)],
 }
 
+/// Normal transfer. The caller gates pushes and stalls new credit releases
+/// when flushing. Pops, RAM reads and payload updates still run.
+pub fn transfer
+    <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
+     REGISTER_POP: bool = {false}, MAX_CREDIT: u32 = {D}, REGISTER_PUSH: bool = {false},
+     WITHHOLD: bool = {true}>
+    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>, push_credit_stall: bool,
+     push_valid: bool, push_data: bits[W], pop_ready: bool,
+     credit_withhold_push: bits[credit_receiver::credit_width(MAX_CREDIT)], ram_rd_data_valid: bool,
+     ram_rd_data: bits[W])
+    -> (
+        Output<D, W, RAM_DEPTH, MAX_CREDIT>,
+        State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>
+    ) {
+    const_assert!(MAX_CREDIT >= D);
+
+    let (ports, fifo) = fifo_ctrl_1r1w::fifo_ctrl_1r1w_step<
+        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
+        state.fifo, false, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
+    let (credit, receiver) = credit_receiver::credit_receiver_step<
+        1, W, MAX_CREDIT, 1, 1, REGISTER_PUSH, WITHHOLD>(
+        state.receiver, false, false, push_credit_stall, push_valid, [push_data],
+        ports.pop_valid && pop_ready, 0, credit_withhold_push);
+    let output = Output<D, W, RAM_DEPTH, MAX_CREDIT> {
+        push_receiver_in_reset: credit.push_receiver_in_reset,
+        push_credit: credit.push_credit,
+        pop_valid: ports.pop_valid,
+        pop_data: ports.pop_data,
+        full: ports.full,
+        full_next: ports.full_next,
+        slots: ports.slots,
+        slots_next: ports.slots_next,
+        empty: ports.empty,
+        empty_next: ports.empty_next,
+        items: ports.items,
+        items_next: ports.items_next,
+        credit_count_push: credit.credit_count,
+        credit_available_push: credit.credit_available,
+        ram_wr_valid: ports.ram_wr_valid,
+        ram_wr_addr: ports.ram_wr_addr,
+        ram_wr_data: ports.ram_wr_data,
+        ram_rd_addr_valid: ports.ram_rd_addr_valid,
+        ram_rd_addr: ports.ram_rd_addr,
+    };
+    (output, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver })
+}
+
+/// Empty the FIFO and reload the credit pool, keeping the proposed payloads.
+pub fn reset_control
+    <D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, REGISTER_POP: bool, MAX_CREDIT: u32>
+    (proposed: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>,
+     initial: bits[credit_receiver::credit_width(MAX_CREDIT)], receiver_in_reset: bool)
+    -> State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> {
+    State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> {
+        fifo: fifo_ctrl_1r1w::reset_control(proposed.fifo),
+        receiver: credit_receiver::State<MAX_CREDIT, 1> {
+            credit_count: initial,
+            push_credit: false,
+            push_receiver_in_reset: receiver_in_reset,
+        },
+    }
+}
+
 /// Transition for Bedrock's br_fifo_ctrl_1r1w_push_credit. Returns the outputs
 /// for the before-state and inputs, then the after-state. Each pop returns one
 /// credit to the receiver, which can release it immediately. The sender must
@@ -60,39 +123,19 @@ pub fn fifo_ctrl_1r1w_push_credit_step
         Output<D, W, RAM_DEPTH, MAX_CREDIT>,
         State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>
     ) {
-    const_assert!(MAX_CREDIT >= D);
-
-    // The receiver forwards data and gates valid by reset alone. Evaluate
-    // that path first so the credit counter can see this cycle's pop.
-    let reset = rst || push_sender_in_reset;
-    let (ports, fifo) = fifo_ctrl_1r1w::fifo_ctrl_1r1w_step<
-        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
-        state.fifo, reset, push_valid && !reset, push_data, pop_ready, ram_rd_data_valid,
-        ram_rd_data);
-    let (credit, receiver) = credit_receiver::credit_receiver_step<
-        1, W, MAX_CREDIT, 1, 1, REGISTER_PUSH, WITHHOLD>(
-        state.receiver, rst, push_sender_in_reset, push_credit_stall, push_valid, [push_data],
-        ports.pop_valid && pop_ready, credit_initial_push, credit_withhold_push);
+    let flush = rst || push_sender_in_reset;
+    let (ports, proposed) = transfer<
+        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP, MAX_CREDIT, REGISTER_PUSH, WITHHOLD>(
+        state, push_credit_stall || flush, push_valid && !flush, push_data, pop_ready,
+        credit_withhold_push, ram_rd_data_valid, ram_rd_data);
     let output = Output<D, W, RAM_DEPTH, MAX_CREDIT> {
-        push_receiver_in_reset: credit.push_receiver_in_reset,
-        push_credit: credit.push_credit,
-        pop_valid: ports.pop_valid,
-        pop_data: ports.pop_data,
-        full: ports.full,
-        full_next: ports.full_next,
-        slots: ports.slots,
-        slots_next: ports.slots_next,
-        empty: ports.empty,
-        empty_next: ports.empty_next,
-        items: ports.items,
-        items_next: ports.items_next,
-        credit_count_push: credit.credit_count,
-        credit_available_push: credit.credit_available,
-        ram_wr_valid: ports.ram_wr_valid,
-        ram_wr_addr: ports.ram_wr_addr,
-        ram_wr_data: ports.ram_wr_data,
-        ram_rd_addr_valid: ports.ram_rd_addr_valid,
-        ram_rd_addr: ports.ram_rd_addr,
+        push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
+        ..ports
     };
-    (output, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver })
+    let next = if flush {
+        reset_control(proposed, credit_initial_push, REGISTER_PUSH && rst)
+    } else {
+        proposed
+    };
+    (output, next)
 }

@@ -3,10 +3,10 @@
 #![allow(block_reset_signal)]
 
 use credit_receiver::credit_width;
-use fifo_ctrl_1r1w_push_credit::{State, Output, fifo_ctrl_1r1w_push_credit_step};
+use fifo_ctrl_1r1w_push_credit::{State, Output, transfer, reset_control};
 
 // Exposes the before-state for the queue and credit conservation proof.
-// The transition reads rst to block pushes and new credit releases immediately
+// The core reads rst to block pushes and new credit releases immediately
 // and to sample credit_initial_push at the reset edge. Either reset does this,
 // but only local rst drives push_receiver_in_reset, optionally a cycle later.
 pub block fifo_ctrl_1r1w_push_credit_core
@@ -17,11 +17,20 @@ pub block fifo_ctrl_1r1w_push_credit_core
      credit_withhold_push: bits[credit_width(MAX_CREDIT)], ram_rd_data_valid: bool, ram_rd_data: bits[W])
     -> (State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>, Output<D, W, RAM_DEPTH, MAX_CREDIT>) {
     reg state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>;
-    let (output, next) = fifo_ctrl_1r1w_push_credit_step<
+    let flush = rst || push_sender_in_reset;
+    let (ports, proposed) = transfer<
         D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP, MAX_CREDIT, REGISTER_PUSH, WITHHOLD>(
-        state, rst, push_sender_in_reset, push_credit_stall, push_valid, push_data, pop_ready,
-        credit_initial_push, credit_withhold_push, ram_rd_data_valid, ram_rd_data);
-    state := next;
+        state, push_credit_stall || flush, push_valid && !flush, push_data, pop_ready,
+        credit_withhold_push, ram_rd_data_valid, ram_rd_data);
+    let output = Output<D, W, RAM_DEPTH, MAX_CREDIT> {
+        push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
+        ..ports
+    };
+    state := if flush {
+        reset_control(proposed, credit_initial_push, REGISTER_PUSH && rst)
+    } else {
+        proposed
+    };
     (state, output)
 }
 

@@ -55,14 +55,30 @@ pub fn fifo_staging_buffer_init<W: u32, LATENCY: u32, S: u32, REGISTER_POP: bool
     }
 }
 
-fn advance<N: u32>(ptr: bits[N], rst: bool, step: bool) -> bits[N] {
-    if rst {
-        1
-    } else if step {
-        (ptr << 1) | (ptr >> (N - 1))
+/// Resets the controls used by this configuration after the normal transition.
+/// Payloads keep their enabled updates and fields for absent registers pass through.
+pub fn reset_control<W: u32, LATENCY: u32, S: u32, REGISTER_POP: bool>
+    (proposed: State<W, LATENCY, S, REGISTER_POP>) -> State<W, LATENCY, S, REGISTER_POP> {
+    const N = S - (REGISTER_POP as u32);
+    type Buffer = State<W, LATENCY, S, REGISTER_POP>;
+    let output_reg = if REGISTER_POP {
+        flow_reg_fwd::State<W> { valid: false, ..proposed.output_reg }
     } else {
-        ptr
+        proposed.output_reg
+    };
+    let next = Buffer { staged_items: 0, pop_empty: true, output_reg, ..proposed };
+    if N == 0 {
+        next
+    } else if N == 1 {
+        Buffer { mem_valid: 0, buffer_bypass: false, inflight: 0, ..next }
+    } else {
+        let delay = delay_valid::State { valid: 0, ..proposed.delay };
+        Buffer { rd_ptr: 1, wr_ptr: 1, maybe_full: false, mem_valid: 0, delay, ..next }
     }
+}
+
+fn advance<N: u32>(ptr: bits[N], step: bool) -> bits[N] {
+    if step { (ptr << 1) | (ptr >> (N - 1)) } else { ptr }
 }
 
 /// Transition for Bedrock's br_fifo_staging_buffer. S counts all staging
@@ -129,7 +145,7 @@ pub fn fifo_staging_buffer_step
         if head_valid { mux_onehot::mux_onehot(state.rd_ptr, state.mem) } else { input_data };
     let (pop_valid, pop_data, output_reg) = if REGISTER_POP {
         let (_, next) =
-            flow_reg_fwd::flow_reg_fwd_step(state.output_reg, rst, valid, data, pop_ready);
+            flow_reg_fwd::flow_reg_fwd_step(state.output_reg, false, valid, data, pop_ready);
         (state.output_reg.valid, state.output_reg.data, next)
     } else {
         (valid, data, state.output_reg)
@@ -139,8 +155,8 @@ pub fn fifo_staging_buffer_step
     let pop = pop_valid && pop_ready;
     let count = state.staged_items + (add as Count) - (pop as Count);
     let next = Buffer {
-        staged_items: if rst { 0 } else { count },
-        pop_empty: rst || if add || pop { count == 0 } else { state.pop_empty },
+        staged_items: count,
+        pop_empty: if add || pop { count == 0 } else { state.pop_empty },
         output_reg,
         ..state
     };
@@ -161,13 +177,9 @@ pub fn fifo_staging_buffer_step
         let word = if ready && !filled { bypass_data } else { input_data };
         Buffer {
             mem: if store { update(state.mem, u32:0, word) } else { state.mem },
-            mem_valid: (!rst && keep) as LaneMask,
-            buffer_bypass: !rst && if store { bypass } else { state.buffer_bypass },
-            inflight: if rst {
-                0
-            } else {
-                state.inflight + (issue as Inflight) - (ram_rd_data_valid as Inflight)
-            },
+            mem_valid: keep as LaneMask,
+            buffer_bypass: if store { bypass } else { state.buffer_bypass },
+            inflight: state.inflight + (issue as Inflight) - (ram_rd_data_valid as Inflight),
             ..next
         }
     } else {
@@ -175,7 +187,7 @@ pub fn fifo_staging_buffer_step
         // alongside the RAM read. Two distinct lanes can be filled together.
         // Without bypass, allocate only if the response needs buffering.
         let (delayed, delay) =
-            delay_valid::delay_valid_step(state.delay, rst, issue, state.wr_ptr);
+            delay_valid::delay_valid_step(state.delay, false, issue, state.wr_ptr);
         let save_bypass = bypass && !(ring_empty && ready);
         let save_response = ram_rd_data_valid && (head_valid || !ready);
         let allocate = if BYPASS { issue || save_bypass } else { save_response };
@@ -201,10 +213,10 @@ pub fn fifo_staging_buffer_step
         }(state.mem);
         Buffer {
             mem,
-            mem_valid: if rst { 0 } else { (state.mem_valid & !consumed) | responses | bypasses },
-            rd_ptr: advance(state.rd_ptr, rst, consume),
-            wr_ptr: advance(state.wr_ptr, rst, allocate),
-            maybe_full: !rst && maybe_full,
+            mem_valid: (state.mem_valid & !consumed) | responses | bypasses,
+            rd_ptr: advance(state.rd_ptr, consume),
+            wr_ptr: advance(state.wr_ptr, allocate),
+            maybe_full,
             delay,
             ..next
         }
@@ -216,5 +228,5 @@ pub fn fifo_staging_buffer_step
         pop_data,
         pop_empty: state.pop_empty,
     };
-    (output, next)
+    (output, if rst { reset_control(next) } else { next })
 }
