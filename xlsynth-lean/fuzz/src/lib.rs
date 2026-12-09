@@ -5,6 +5,7 @@
 //! Both targets draw from the same pure PIR operations and aggregate types.
 //! Blocks can sample a generated function's result on each clock.
 
+use libfuzzer_sys::arbitrary::Unstructured;
 use rand::{RngCore, seq::IteratorRandom};
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_random::{
@@ -79,14 +80,20 @@ enum BlockMode {
 
 impl BlockMode {
     fn from_byte(byte: u8) -> Self {
-        // Preserve the even/odd distinction in existing corpus inputs.
-        const MODES: [BlockMode; 4] = [
-            BlockMode::CallFree,
-            BlockMode::AllowInvokes,
-            BlockMode::CallFree,
-            BlockMode::CompactWithInvokes,
-        ];
-        MODES[usize::from(byte) % MODES.len()]
+        if byte.is_multiple_of(2) {
+            return Self::CallFree;
+        }
+        // Skip the parity bit so odd inputs split evenly between profiles
+        // without consuming any bytes from the block graph.
+        let profile_bits = [byte >> 1];
+        if Unstructured::new(&profile_bits)
+            .ratio(1, 2)
+            .expect("one byte suffices for a two-way choice")
+        {
+            Self::AllowInvokes
+        } else {
+            Self::CompactWithInvokes
+        }
     }
 }
 
@@ -161,13 +168,19 @@ mod tests {
         for byte in 0..=u8::MAX {
             let package = replay_package(u32::from(byte));
             let has_call = package.members.len() > 1;
-            if byte.is_multiple_of(2) {
-                assert!(!has_call);
-            } else if has_call {
-                match BlockMode::from_byte(byte) {
-                    BlockMode::AllowInvokes => saw_full_call = true,
-                    BlockMode::CompactWithInvokes => saw_compact_call = true,
-                    BlockMode::CallFree => unreachable!(),
+            // Pin the original four-byte cycle for corpus replay.
+            match BlockMode::from_byte(byte) {
+                BlockMode::CallFree => {
+                    assert!(byte.is_multiple_of(2));
+                    assert!(!has_call);
+                }
+                BlockMode::AllowInvokes => {
+                    assert_eq!(byte % 4, 1);
+                    saw_full_call |= has_call;
+                }
+                BlockMode::CompactWithInvokes => {
+                    assert_eq!(byte % 4, 3);
+                    saw_compact_call |= has_call;
                 }
             }
         }
