@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_multi_rr_block::br_arb_multi_rr;
+
+#[test]
+block wrap_hold_and_reset() {
+    reg enable: bool;
+    reg request: u5;
+    reg allowed: u2;
+    let out = br_arb_multi_rr<5, 3>(enable, request, allowed);
+    let grants = (out.grant, out.grant_ordered, out.grant_count);
+    tick!(rst: true);
+
+    // Two sparse requests leave the third slot empty. Lane four is next.
+    enable := true;
+    request := 0b01010;
+    allowed := 3;
+    assert_eq(grants, (0b01010, [2, 8, 0], 2));
+    tick!();
+
+    // Neither an idle edge nor a zero budget changes priority.
+    request := 0;
+    assert_eq(grants, (0, [0, 0, 0], 0));
+    tick!();
+    request := 0b11111;
+    allowed := 0;
+    assert_eq(grants, (0, [0, 0, 0], 0));
+    tick!();
+
+    // Disabled updates preserve priority while the live budget changes.
+    enable := false;
+    allowed := 2;
+    assert_eq(grants, (0b10001, [16, 1, 0], 2));
+    tick!();
+    assert_eq(grants, (0b10001, [16, 1, 0], 2));
+    allowed := 3;
+    assert_eq(grants, (0b10011, [16, 1, 2], 3));
+    enable := true;
+    tick!();
+
+    // The last winner was lane one, so lane two now leads. Reset takes
+    // precedence over the enabled grant and gives lane zero first priority.
+    allowed := 1;
+    assert_eq(grants, (0b00100, [4, 0, 0], 1));
+    tick!(rst: true);
+    assert_eq(grants, (0b00001, [1, 0, 0], 1));
+}

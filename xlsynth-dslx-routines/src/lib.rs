@@ -6,6 +6,8 @@ pub const ARB_GRANT_HOLD_DSLX: &str = include_str!("dslx/arb_grant_hold.x");
 pub const ARB_GRANT_HOLD_BLOCK_BX: &str = include_str!("dslx/arb_grant_hold_block.bx");
 pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
 pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
+pub const ARB_MULTI_RR_DSLX: &str = include_str!("dslx/arb_multi_rr.x");
+pub const ARB_MULTI_RR_BLOCK_BX: &str = include_str!("dslx/arb_multi_rr_block.bx");
 pub const ARB_WEIGHTED_RR_DSLX: &str = include_str!("dslx/arb_weighted_rr.x");
 pub const ARB_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/arb_weighted_rr_block.bx");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
@@ -99,6 +101,20 @@ pub fn arb_rr_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/arb_rr_block.bx"
+    ))
+}
+
+pub fn arb_multi_rr_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_multi_rr.x"
+    ))
+}
+
+pub fn arb_multi_rr_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_multi_rr_block.bx"
     ))
 }
 
