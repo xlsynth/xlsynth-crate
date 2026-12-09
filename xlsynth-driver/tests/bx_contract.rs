@@ -148,7 +148,7 @@ extern block delay(clk, rst, job: Work, remote: protocol::Message,
 // Verifies: Imported fields retain their written aliases in Lean.
 // Catches: Confusing two aliases with each other or with bare bits.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn imported_field_aliases_keep_their_written_spelling() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
