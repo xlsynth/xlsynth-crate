@@ -13,6 +13,17 @@ fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Err
 }
 
 #[test]
+fn push_credit_fifo_checks_credit_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_ctrl_1r1w_push_credit_test",
+        &[
+            "full_pop_returns_credit_for_a_later_push",
+            "sender_reset_restarts_queue_and_credit_pool",
+        ],
+    )
+}
+
+#[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_grant_hold_test",

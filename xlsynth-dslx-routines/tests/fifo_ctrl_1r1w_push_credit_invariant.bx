@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use fifo_ctrl_1r1w::Output;
+use fifo_ctrl_1r1w_model::{fifo_model, matches_queue};
+use fifo_ctrl_1r1w_push_credit_block::fifo_ctrl_1r1w_push_credit_core;
+
+block credit_fifo_contract
+    <D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool, MAX: u32, REGISTER_PUSH: bool,
+     WITHHOLD: bool, V: u32 = {ceillog2(MAX + 1)}>
+    (clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2, ready: bool,
+     initial: bits[V], reserve: bits[V], idle: u2) -> bool {
+    // Either reset suppresses incoming pushes and flushes the FIFO and
+    // RAM response pipeline. An existing head can still pop during reset.
+    let reset = rst || sender_reset;
+    let offer = push && !reset;
+    let q = fifo_model<D, R, L, BYPASS, REGISTER_POP>(offer, word, ready, idle, sender_reset);
+    let (state, p) = fifo_ctrl_1r1w_push_credit_core<
+        D, 2, R, L, BYPASS, REGISTER_POP, MAX, REGISTER_PUSH, WITHHOLD>(
+        sender_reset, stall, push, word, ready, initial, reserve, q.response, q.data);
+    let fifo = Output<D, 2, R> {
+        push_ready: !p.full, pop_valid: p.pop_valid, pop_data: p.pop_data,
+        full: p.full, full_next: p.full_next, empty: p.empty, empty_next: p.empty_next,
+        items: p.items, items_next: p.items_next, slots: p.slots, slots_next: p.slots_next,
+        ram_wr_valid: p.ram_wr_valid, ram_wr_addr: p.ram_wr_addr, ram_wr_data: p.ram_wr_data,
+        ram_rd_addr_valid: p.ram_rd_addr_valid, ram_rd_addr: p.ram_rd_addr,
+    };
+    let ordered = matches_queue<D, R, L, BYPASS, REGISTER_POP>(q, state.fifo, fifo);
+
+    // Predict each credit port from the independent queue schedule, even
+    // for out-of-contract input encodings. A pop can fund a release now.
+    reg balance: bits[V];
+    let pop = q.ports.pop_valid && ready;
+    let pool = balance + (pop as bits[V]);
+    let available = pool - (if reserve < pool { reserve } else { pool });
+    let can_release = if WITHHOLD { available != 0 } else { balance != 0 || pop };
+    let release = !reset && !stall && can_release;
+    balance := if reset { initial } else { pool - (release as bits[V]) };
+    reg pending: bool = false;
+    reg previous_reset: bool = true;
+    pending := REGISTER_PUSH && release;
+    previous_reset := false;
+    let delivered = if REGISTER_PUSH { pending } else { release };
+    let echo = if REGISTER_PUSH { previous_reset } else { rst };
+    let credits = p.credit_count_push == balance && p.credit_available_push == available &&
+                  p.push_receiver_in_reset == echo && p.push_credit == delivered &&
+                  (REGISTER_PUSH || !pending);
+
+    // Begin a new allocation on either reset. A sender spends only
+    // previously delivered credits, since a full FIFO cannot accept a
+    // new word on the cycle a pop returns the first credit.
+    reg capacity: bits[V];
+    reg sender: bits[V] = 0;
+    reg funded: bool;
+    capacity := if reset { initial } else { capacity };
+    sender := if reset { 0 } else { sender + (delivered as bits[V]) - (offer as bits[V]) };
+    let legal = (!offer || sender != 0) && (reserve as u32) <= MAX && (WITHHOLD || reserve == 0);
+    funded := if reset { (initial as u32) <= D } else { funded && legal };
+
+    // Each credit is either in the receiver, on its way to the sender,
+    // held by the sender, or backing a live FIFO word. Widen the sum so
+    // that a wrapped counter cannot satisfy conservation.
+    let total = (balance as u64) + (pending as u64) + (sender as u64) + (p.items as u64);
+    let conserved = (capacity as u32) <= D && total == (capacity as u64);
+    let no_drop = !offer || !p.full;
+    // Once drained, an exhausted sender gets a credit now or on the
+    // next cycle if stall and withholding permit release together.
+    let opportunity = !reset && !stall && reserve < capacity && p.empty && sender == 0;
+    let progress = !opportunity || delivered || release;
+    ordered && credits && (!funded || (conserved && (!legal || (no_drop && progress))))
+}
+
+#[invariant]
+block direct(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2, idle: u2) -> bool {
+    let ok = credit_fifo_contract<2, 2, 0, true, false, 2, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block direct_ram(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2, idle: u2) -> bool {
+    let ok = credit_fifo_contract<3, 4, 0, false, false, 3, true, false>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block registered_cut_through(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3, idle: u2) -> bool {
+    let ok = credit_fifo_contract<2, 1, 0, true, true, 5, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u2, reserve: u2, idle: u2) -> bool {
+    let ok = credit_fifo_contract<3, 1, 1, true, false, 3, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_ram(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3, idle: u2) -> bool {
+    let ok = credit_fifo_contract<3, 3, 1, false, false, 5, false, false>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block registered_single_slot(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3, idle: u2) -> bool {
+    let ok = credit_fifo_contract<4, 3, 1, true, true, 7, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_ram(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3, idle: u2) -> bool {
+    let ok = credit_fifo_contract<4, 5, 2, false, true, 6, false, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block registered_ring(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u4, reserve: u4, idle: u2) -> bool {
+    let ok = credit_fifo_contract<5, 2, 2, true, true, 8, true, false>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}
+
+#[invariant]
+block registered_ram(clk, rst, sender_reset: bool, stall: bool, push: bool, word: u2,
+    ready: bool, initial: u3, reserve: u3, idle: u2) -> bool {
+    let ok = credit_fifo_contract<5, 5, 3, false, true, 7, true, true>(
+        sender_reset, stall, push, word, ready, initial, reserve, idle);
+    ok
+}

@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Local and sender resets gate pushes and sample the initial credit input.
+#![allow(block_reset_signal)]
+
+use credit_receiver::credit_width;
+use fifo_ctrl_1r1w_push_credit::{State, Output, fifo_ctrl_1r1w_push_credit_step};
+
+// Expose the before-state for the queue and credit conservation proof.
+pub block fifo_ctrl_1r1w_push_credit_core
+    <D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, BYPASS: bool, REGISTER_POP: bool,
+     MAX_CREDIT: u32, REGISTER_PUSH: bool, WITHHOLD: bool>
+    (clk, rst, push_sender_in_reset: bool, push_credit_stall: bool, push_valid: bool,
+     push_data: bits[W], pop_ready: bool, credit_initial_push: bits[credit_width(MAX_CREDIT)],
+     credit_withhold_push: bits[credit_width(MAX_CREDIT)], ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    -> (State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>, Output<D, W, RAM_DEPTH, MAX_CREDIT>) {
+    reg state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>;
+    let (output, next) = fifo_ctrl_1r1w_push_credit_step<
+        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP, MAX_CREDIT, REGISTER_PUSH, WITHHOLD>(
+        state, rst, push_sender_in_reset, push_credit_stall, push_valid, push_data, pop_ready,
+        credit_initial_push, credit_withhold_push, ram_rd_data_valid, ram_rd_data);
+    state := next;
+    (state, output)
+}
+
+// Credit/valid push and ready/valid pop with a fixed-latency external RAM.
+pub block br_fifo_ctrl_1r1w_push_credit
+    <D: u32 = {2}, W: u32 = {1}, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0},
+     BYPASS: bool = {true}, REGISTER_POP: bool = {false}, MAX_CREDIT: u32 = {D},
+     REGISTER_PUSH: bool = {false}, WITHHOLD: bool = {true}>
+    (clk, rst, push_sender_in_reset: bool, push_credit_stall: bool, push_valid: bool,
+     push_data: bits[W], pop_ready: bool, credit_initial_push: bits[credit_width(MAX_CREDIT)],
+     credit_withhold_push: bits[credit_width(MAX_CREDIT)], ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    -> Output<D, W, RAM_DEPTH, MAX_CREDIT> {
+    let (_, output) = fifo_ctrl_1r1w_push_credit_core<
+        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP, MAX_CREDIT, REGISTER_PUSH, WITHHOLD>(
+        push_sender_in_reset, push_credit_stall, push_valid, push_data, pop_ready,
+        credit_initial_push, credit_withhold_push, ram_rd_data_valid, ram_rd_data);
+    output
+}
