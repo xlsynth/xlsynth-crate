@@ -111,6 +111,7 @@ fn imported_and_local_types_remain_distinct_and_lossless() -> Result<()> {
         root.join("protocol.x"),
         r#"pub enum Phase : u2 { WAIT = 0, DONE = 2 }
 pub struct Packet { phase: Phase, mark: u2 }
+pub type Message = Packet;
 pub enum Wide : sN[129] { NEG = -1, ALSO_NEG = -1 }
 pub enum Empty : u2 {}
 "#,
@@ -123,7 +124,7 @@ enum State : u2 { rec = 0, FINISHED = 2, casesOn = 2 }
 struct Work { phase: Status, mark: u2 }
 type Batch = (Work, Work[2]);
 struct Snapshot { packet: protocol::Packet, batch: Batch }
-extern block delay(clk, rst, job: Work, remote: protocol::Packet,
+extern block delay(clk, rst, job: Work, remote: protocol::Message,
                    wide: protocol::Wide, empty: protocol::Empty, state: State) -> Snapshot;
 "#,
     )?;
