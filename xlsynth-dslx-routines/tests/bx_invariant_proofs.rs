@@ -207,6 +207,15 @@ fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn multi_xfer_reg_fwd_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "multi_xfer_reg_fwd_invariant",
+        &["two_symbols", "three_symbols", "four_symbols"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn forward_flow_register_satisfies_handshake() -> Result<(), Box<dyn Error>> {
     prove_invariants("flow_reg_fwd_invariant", &["handshake"], NonZeroUsize::MIN)
 }
