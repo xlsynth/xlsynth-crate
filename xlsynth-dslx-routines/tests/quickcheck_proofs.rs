@@ -179,6 +179,14 @@ fn flow_fork_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn flow_valve_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_valve_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn weighted_flow_mux_handshake_and_arbitration_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_mux_weighted_rr_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
