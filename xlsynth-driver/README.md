@@ -702,7 +702,7 @@ BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
 
 To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
 specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run
-`cargo test -p xlsynth-driver --test bx_contract -- --include-ignored`.
+`cargo test -p xlsynth-driver --features lean-tests --test bx_contract`.
 
 ### `ir-block-to-lean`: Block IR to Lean
 

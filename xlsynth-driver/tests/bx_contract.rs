@@ -71,7 +71,7 @@ fn public_pins_follow_the_declaration() -> Result<()> {
 }
 
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
