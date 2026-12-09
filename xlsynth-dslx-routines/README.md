@@ -44,6 +44,19 @@ In `br_flow_reg_both`, a reverse stage feeds a forward stage. All three public o
 
 In `br_flow_reg_none`, ready and valid both propagate in the current cycle. When the queue is empty, `pop_data` follows `push_data` even on idle cycles. A valid word passes through immediately if the consumer is ready, or is captured and held if it stalls. A full queue offers the stored word and can accept its replacement on the same cycle that the consumer pops it. Reset empties the queue while the payload register still uses its normal capture enable. The invariant counts accepted pushes and pops and checks that independent idle inputs and uninitialized payloads give the same valid head. [Flow transition](src/dslx/flow_reg_none.x) · [Clocked one-entry queue invariant](tests/flow_reg_none_invariant.bx)
 
+[`br_flow_buffer<D, W, REGISTER_PUSH, REGISTER_POP>`](src/dslx/flow_buffer_block.bx) selects among the flow registers and the bypass FIFO. The defaults are `D = 1`, `W = 1`, `REGISTER_PUSH = (D > 1)` and `REGISTER_POP = true`. Width must be positive. Bedrock’s assertion and coverage switches are omitted.
+
+| Depth | Supported register settings | Implementation |
+|---|---|---|
+| 0 | Both flags ignored | Direct wires, including during reset |
+| 1 | Neither side or either side alone | One flow register |
+| 2 | All four combinations | Two one-entry stages |
+| 3 or more | Registered push, either pop setting | Bypass FIFO with a flop array |
+
+At positive depth, registering push readiness prevents a full buffer from accepting a replacement on the same cycle it pops. With registered pop outputs, a push into an empty buffer becomes visible one cycle later. Otherwise the word is visible immediately. Reset empties the buffer at the edge. At depth zero, a stalled output stays stable only if the producer holds valid and data.
+
+The [queue invariant](tests/flow_buffer_invariant.bx) checks every legal mode at depths zero through five with five-bit words. At positive depths it checks the stage and FIFO cores, where the proof can inspect hidden words. In these cores, independent unreset storage and different payloads on idle or rejected pushes cannot affect a valid output. A stalled head stays valid and stable until a pop or reset. Without a reset, a push offer implies a valid head this cycle or the next. While no new pushes are accepted, at most `D` ready cycles drain the queue, even with intervening stalls. [Clocked timing tests](tests/flow_buffer_test.bx)
+
 In `br_credit_counter`, the stored balance, available credits, and decrement-ready signal are observable every cycle. A reset edge samples `initial_value`, so that input must be known on the edge that establishes the balance. With known controls and `withhold`, the accounting invariant shows that varying `incr` while `incr_valid = 0`, or `decr` while `decr_valid = 0`, leaves both the observations and the next balance unchanged in the binary model. [Credit counter transition](src/dslx/credit_counter.x) · [Clocked accounting invariant](tests/credit_counter_invariant.bx)
 
 In [`br_credit_sender`](src/dslx/credit_sender_block.bx), each `push_ready[i] && push_valid[i]` spends one credit. A single flow can be ready while idle. With multiple flows, only the round-robin winners are ready. Under Bedrock’s default push protocol, each stalled producer holds valid and its word until acceptance. The sender adds `pop_credit` to `credit_count` at the counter width and reserves up to `credit_withhold` before choosing winners. Returns can fund pushes immediately. With one flow and `WITHHOLD = false`, Bedrock tests the two credit sources separately. Outside reset, either nonzero source asserts ready even if their sum wraps to zero in `credit_available`. A handshake in that case violates Bedrock’s `pop_only_avail_credit_a` assertion. Keep the replenished sum representable to avoid this case.
@@ -120,6 +133,8 @@ The gated, one-stage `br_delay_valid` gives a concrete example at the protocol b
 ## Migrating reset-taking DSLX calls
 
 In `credit_counter`, `credit_receiver`, `delay_valid`, `fifo_ctrl_1r1w`, `fifo_staging_buffer`, `flow_reg_fwd`, `flow_reg_rev` and `flow_reg_both`, replace `module::module_step(...)` with `module::transfer(...)`. Remove the reset and credit reload arguments. For example, `flow_reg_fwd::transfer(state, push_valid, push_data, pop_ready)` returns push readiness and the proposed state. The clocked `br_*` interfaces for these eight modules are unchanged. The new `fifo_ctrl_1r1w_push_credit` module uses `transfer` from the outset.
+
+For `flow_reg_none`, replace `flow_reg_none_step(state, rst, push_valid, push_data, pop_ready)` with `transfer(state, push_valid, push_data, pop_ready)`. On a reset edge, clear the proposed `valid` bit and keep the proposed `data`. The BX interface and DSLX state layout are unchanged.
 
 For `fifo_flops`, replace `fifo_flops_step(state, rst, push_valid, push_data, pop_ready)` with `transfer<D, W, BYPASS, REGISTER_POP>(state, push_valid, push_data, pop_ready)`. Apply `reset_control(proposed)` at a reset edge. The [new state](src/dslx/fifo_flops.x) is `State<D, W, R, REGISTER_POP>`, where `R = ram_depth(D, BYPASS, REGISTER_POP)`. Pointers, status and the optional pop stage live in `state.ctrl`. The flop array remains in `state.mem`. Existing `br_fifo_flops<D, W, BYPASS>` block calls keep unregistered pop outputs by default.
 

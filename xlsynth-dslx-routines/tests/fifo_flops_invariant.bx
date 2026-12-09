@@ -5,7 +5,7 @@ use fifo_flops_block::fifo_flops_core;
 
 // The model keeps the oldest word at index zero. Relate every live word to
 // its physical slot so induction includes words hidden behind a stalled head.
-fn represents_queue<D: u32, W: u32, R: u32, REGISTER_POP: bool>
+pub fn represents_queue<D: u32, W: u32, R: u32, REGISTER_POP: bool>
     (state: State<D, W, R, REGISTER_POP>, count: u32, words: bits[W][D], staged: bool) -> bool {
     let ctrl = state.ctrl;
     let stage = ctrl.stage;
