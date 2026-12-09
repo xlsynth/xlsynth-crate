@@ -294,7 +294,7 @@ fn check_link(root: &Path, file: &str, top: &str, ir: &str) -> Result<xlsynth_pi
 // Verifies: A fixed proof follows the declared enum codes on physical pins.
 // Catches: Stale children or equal-width ports bound by position.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn grant_proof_tracks_the_declared_encodings_and_rejects_a_stale_child() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
@@ -496,7 +496,7 @@ pub block apply(clk, x: u8, y: u8) -> u8 {
 // Verifies: One child proof supports multiple parents and register layouts.
 // Catches: Unused children, conflicting externs or unchecked helpers.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn standalone_proof_covers_the_child_and_its_helpers_for_multiple_callers() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
