@@ -2,6 +2,8 @@
 
 import Target
 import Helpers.Lemmas
+-- Exercise transitive library imports during gate proof replay.
+import XlsynthTactics
 
 namespace Helpers.Proof
 

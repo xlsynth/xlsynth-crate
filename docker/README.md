@@ -77,6 +77,10 @@ Rust feature. The separate CI solver matrix covers other solver configurations.
 tests, which check live publication state rather than build correctness. Other
 workspace tests, including the local version-consistency checks, still run.
 
+Each APT index or package download attempt has a five-minute limit. On a slow
+connection, pass `--build-arg CI_APT_DOWNLOAD_TIMEOUT_SECONDS=600` to allow ten
+minutes or use `0` to disable the limit. The timer stops before package installation.
+
 Compilation defaults to four jobs with incremental compilation and debug info
 disabled to reduce memory and disk use. Override compilation/test concurrency with
 `--build-arg BUILD_JOBS=2` on a smaller machine. On ARM hosts, the x86-64 image requires

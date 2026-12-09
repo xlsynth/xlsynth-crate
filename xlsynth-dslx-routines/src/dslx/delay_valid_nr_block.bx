@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use delay_valid::{State, delay_valid_step};
+use delay_valid::{State, transfer};
 use delay_valid_block::Output;
 
 // No register has a reset value. A bubble advances even when its payload holds.
@@ -82,7 +82,7 @@ block bubbles_hold_only_gated_payloads() {
     assert_eq(ungated.out_stages, u24:0x12_56_56);
 }
 
-// Use the resettable DSLX transition with reset tied low as an independent
+// Use the reset-free DSLX transfer as an independent
 // reference. Predict from the actual taps, not an assumed initial value.
 // Only the proof harness takes an initial edge before the first comparison.
 block two_stage_contract<UNGATED: bool>(clk, in_valid: bool, in: u8) -> bool {
@@ -91,7 +91,7 @@ block two_stage_contract<UNGATED: bool>(clk, in_valid: bool, in: u8) -> bool {
         valid: taps.out_valid_stages[1+:u2],
         data: taps.out_stages[8+:u16],
     };
-    let (_, next) = delay_valid_step<8, 2, UNGATED>(state, false, in_valid, in);
+    let (_, next) = transfer<8, 2, UNGATED>(state, in_valid, in);
     reg expected: State<8, 2>;
     expected := next;
     state == expected

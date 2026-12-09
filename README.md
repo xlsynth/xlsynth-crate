@@ -68,6 +68,9 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
   combines XLS passes, PIR rewrites, and g8r cost estimates
 - `xlsynth-vastly`: Verilog/SystemVerilog simulation and VCD comparison utilities;
   library and CLI builds do not require `libxls`
+- [`xlsynth-fuzz-deps`](scripts/fuzz/deps/) is a private crate that aligns Cargo
+  features across standalone fuzz workspaces. This lets Cargo reuse compiled
+  dependencies such as `xlsynth-pir` in CI's shared target directory.
 
 ## External-tool tests
 

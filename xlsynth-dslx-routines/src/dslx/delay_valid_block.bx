@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use delay_valid::{State, delay_valid_step};
+use delay_valid::{State, transfer};
 
 pub struct Output<W: u32, N: u32> {
     out_valid: bool,
@@ -18,8 +18,8 @@ pub block br_delay_valid<N: u32 = {0}, W: u32, FIRST_STAGE_UNGATED: bool = {fals
     reg data: bits[W * N];
     // The valid register handles synchronous reset. Data follows the ordinary
     // transition on every edge, including reset edges.
-    let (ports, next) = delay_valid_step<W, N, FIRST_STAGE_UNGATED>(
-        State<W, N> { valid, data }, false, in_valid, in);
+    let (ports, next) = transfer<W, N, FIRST_STAGE_UNGATED>(
+        State<W, N> { valid, data }, in_valid, in);
     valid := next.valid;
     data := next.data;
     Output<W, N> {

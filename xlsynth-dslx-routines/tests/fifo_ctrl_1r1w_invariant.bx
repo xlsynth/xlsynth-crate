@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_ctrl_1r1w_block::fifo_ctrl_1r1w_core;
+use fifo_ctrl_1r1w_model::{fifo_model, matches_queue};
+
+block fifo_contract<D: u32, R: u32, L: u32, BYPASS: bool, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: u2, pop_ready: bool, idle: u2) -> bool {
+    let q = fifo_model<D, R, L, BYPASS, REGISTER_POP>(push_valid, push_data, pop_ready, idle, false);
+    let (state, ports) = fifo_ctrl_1r1w_core<D, 2, R, L, BYPASS, REGISTER_POP>(
+        push_valid, push_data, pop_ready, q.response, q.data);
+    matches_queue<D, R, L, BYPASS, REGISTER_POP>(q, state, ports)
+}
+
+#[invariant]
+block direct(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 2, 0, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block direct_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 4, 0, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 1, 0, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<2, 2, 0, false, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 1, 1, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<3, 3, 1, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 3, 1, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block one_cycle_registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<4, 5, 1, false, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 2, 2, true, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<4, 4, 2, false, false>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 2, 2, true, true>(push, word, ready, idle);
+    ok
+}
+
+#[invariant]
+block two_cycles_registered_ram(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<5, 5, 2, false, true>(push, word, ready, idle);
+    ok
+}
+
+// At latency three the registered bypass ring has three internal lanes
+// and a fourth staging slot in the pop register.
+#[invariant]
+block three_cycles_registered(clk, rst, push: bool, word: u2, ready: bool, idle: u2) -> bool {
+    let ok = fifo_contract<6, 2, 3, true, true>(push, word, ready, idle);
+    ok
+}

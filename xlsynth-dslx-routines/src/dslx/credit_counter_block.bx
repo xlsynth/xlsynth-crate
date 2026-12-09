@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// A reset edge samples the initial_value port, so reset participates in the
-// transition along with the credit inputs.
 #![allow(block_reset_signal)]
 
-use credit_counter::{Output, credit_counter_step};
+use credit_counter::{Output, transfer};
 
-// Single clocked credit pool with synchronous, active-high reset.
+// The reset edge reloads value from the current initial_value input.
+// All outputs still reflect the stored balance and live inputs during reset.
 pub block br_credit_counter<V: u32 = {1}, C: u32 = {1}, UNIT_DECREMENT: bool = {C == 1},
                             WITHHOLD: bool = {true}, ZERO_INCREMENT: bool = {true}>
     (clk, rst, incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C],
      initial_value: bits[V], withhold: bits[V]) -> Output<V> {
     reg value: bits[V];
-    let (output, next) = credit_counter_step<V, C, UNIT_DECREMENT, WITHHOLD, ZERO_INCREMENT>(
-        value, rst, incr_valid, incr, decr_valid, decr, initial_value, withhold);
-    value := next;
+    let (output, next) = transfer<V, C, UNIT_DECREMENT, WITHHOLD, ZERO_INCREMENT>(
+        value, incr_valid, incr, decr_valid, decr, withhold);
+    value := if rst { initial_value } else { next };
     output
 }

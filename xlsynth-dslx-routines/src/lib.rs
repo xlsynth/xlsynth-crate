@@ -17,12 +17,21 @@ pub const ONEHOT2BIN_DSLX: &str = include_str!("dslx/onehot2bin.x");
 pub const COUNTONES_DSLX: &str = include_str!("dslx/countones.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const FIFO_STAGING_BUFFER_DSLX: &str = include_str!("dslx/fifo_staging_buffer.x");
+pub const FIFO_STAGING_BUFFER_BLOCK_BX: &str = include_str!("dslx/fifo_staging_buffer_block.bx");
+pub const FIFO_CTRL_1R1W_DSLX: &str = include_str!("dslx/fifo_ctrl_1r1w.x");
+pub const FIFO_CTRL_1R1W_BLOCK_BX: &str = include_str!("dslx/fifo_ctrl_1r1w_block.bx");
+pub const FIFO_CTRL_1R1W_PUSH_CREDIT_DSLX: &str = include_str!("dslx/fifo_ctrl_1r1w_push_credit.x");
+pub const FIFO_CTRL_1R1W_PUSH_CREDIT_BLOCK_BX: &str =
+    include_str!("dslx/fifo_ctrl_1r1w_push_credit_block.bx");
 pub const RAM_ADDR_DECODER_DSLX: &str = include_str!("dslx/ram_addr_decoder.x");
 pub const RAM_ADDR_DECODER_BLOCK_BX: &str = include_str!("dslx/ram_addr_decoder_block.bx");
 pub const RAM_DATA_RD_PIPE_DSLX: &str = include_str!("dslx/ram_data_rd_pipe.x");
 pub const RAM_DATA_RD_PIPE_BLOCK_BX: &str = include_str!("dslx/ram_data_rd_pipe_block.bx");
 pub const RAM_FLOPS_DSLX: &str = include_str!("dslx/ram_flops.x");
 pub const RAM_FLOPS_BLOCK_BX: &str = include_str!("dslx/ram_flops_block.bx");
+pub const RAM_FLOPS_TILE_DSLX: &str = include_str!("dslx/ram_flops_tile.x");
+pub const RAM_FLOPS_TILE_BLOCK_BX: &str = include_str!("dslx/ram_flops_tile_block.bx");
 pub const FLOW_MUX_WEIGHTED_RR_DSLX: &str = include_str!("dslx/flow_mux_weighted_rr.x");
 pub const FLOW_MUX_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/flow_mux_weighted_rr_block.bx");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
@@ -58,6 +67,8 @@ pub const COUNTER_INCR_DSLX: &str = include_str!("dslx/counter_incr.x");
 pub const COUNTER_INCR_BLOCK_BX: &str = include_str!("dslx/counter_incr_block.bx");
 pub const CREDIT_COUNTER_DSLX: &str = include_str!("dslx/credit_counter.x");
 pub const CREDIT_COUNTER_BLOCK_BX: &str = include_str!("dslx/credit_counter_block.bx");
+pub const CREDIT_RECEIVER_DSLX: &str = include_str!("dslx/credit_receiver.x");
+pub const CREDIT_RECEIVER_BLOCK_BX: &str = include_str!("dslx/credit_receiver_block.bx");
 
 pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
@@ -158,6 +169,48 @@ pub fn fifo_flops_block_path() -> &'static Path {
     ))
 }
 
+pub fn fifo_staging_buffer_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_staging_buffer.x"
+    ))
+}
+
+pub fn fifo_staging_buffer_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_staging_buffer_block.bx"
+    ))
+}
+
+pub fn fifo_ctrl_1r1w_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_ctrl_1r1w.x"
+    ))
+}
+
+pub fn fifo_ctrl_1r1w_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_ctrl_1r1w_block.bx"
+    ))
+}
+
+pub fn fifo_ctrl_1r1w_push_credit_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_ctrl_1r1w_push_credit.x"
+    ))
+}
+
+pub fn fifo_ctrl_1r1w_push_credit_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_ctrl_1r1w_push_credit_block.bx"
+    ))
+}
+
 pub fn ram_addr_decoder_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -194,6 +247,20 @@ pub fn ram_flops_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/ram_flops_block.bx"
+    ))
+}
+
+pub fn ram_flops_tile_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_flops_tile.x"
+    ))
+}
+
+pub fn ram_flops_tile_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_flops_tile_block.bx"
     ))
 }
 
@@ -436,5 +503,19 @@ pub fn credit_counter_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/credit_counter_block.bx"
+    ))
+}
+
+pub fn credit_receiver_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_receiver.x"
+    ))
+}
+
+pub fn credit_receiver_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_receiver_block.bx"
     ))
 }

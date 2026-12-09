@@ -79,3 +79,5 @@ repos:
     rev: 0.7.17 # Use a version that supports Python 3.8
     hooks:
       - id: mdformat
+        # This formatter rewrites the YAML front matter required for skill discovery.
+        exclude: '^\.agents/skills/[^/]+/SKILL\.md$'

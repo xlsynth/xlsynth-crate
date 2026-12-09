@@ -20,7 +20,7 @@ const XLSYNTH_LEAN: Module = (
     include_bytes!("../lean/XlsynthLean.lean"),
 );
 const EVAL_MAIN: Module = ("EvalMain.lean", include_bytes!("../lean/EvalMain.lean"));
-const IR: Module = (
+pub(crate) const IR: Module = (
     "XlsynthLean/IR.lean",
     include_bytes!("../lean/XlsynthLean/IR.lean"),
 );
