@@ -35,6 +35,11 @@ fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn multi_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("arb_multi_rr_test", &["wrap_hold_and_reset"])
+}
+
+#[test]
 fn weighted_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("arb_weighted_rr_test", &["idle_lane_refill_hold_and_reset"])
 }

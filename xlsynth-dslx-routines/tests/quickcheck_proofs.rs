@@ -145,6 +145,15 @@ fn arb_rr_quickchecks_prove() {
 }
 
 #[test]
+fn arb_multi_rr_grants_match_circular_order() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_multi_rr_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn arb_weighted_rr_grants_and_balances_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_weighted_rr_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_multi_rr::{Output, count_width, transfer};
+use arb_rr::arb_rr_init;
+
+// Expose the one-hot before-state for induction. Reset gives lane zero first
+// priority. The current grants remain combinational during reset.
+pub block arb_multi_rr_core<N: u32, K: u32>
+    (clk, enable_priority_update: bool, request: bits[N], grant_allowed: bits[count_width(K)])
+    -> (bits[N], Output<N, K>) {
+    reg lowest_prio: bits[N] = arb_rr_init<N>();
+    let (outputs, next) = transfer<N, K>(lowest_prio, enable_priority_update, request, grant_allowed);
+    lowest_prio := next;
+    (lowest_prio, outputs)
+}
+
+// Grant up to grant_allowed requests. Disabling priority updates holds the
+// starting lane while all three grant outputs still respond to the inputs.
+pub block br_arb_multi_rr<N: u32 = {2}, K: u32 = {N}>
+    (clk, enable_priority_update: bool, request: bits[N], grant_allowed: bits[count_width(K)])
+    -> Output<N, K> {
+    let (_, outputs) = arb_multi_rr_core<N, K>(enable_priority_update, request, grant_allowed);
+    outputs
+}

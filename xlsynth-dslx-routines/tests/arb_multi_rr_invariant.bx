@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_multi_rr::count_width;
+use arb_multi_rr_block::arb_multi_rr_core;
+use arb_multi_rr_contract::model;
+
+// Exercise every legal budget. Requests and enable can change on every edge.
+// The reference scans from an independent index initialized by the same reset.
+block order_and_service<N: u32, K: u32>
+    (clk, enable: bool, request: bits[N], budget: bits[count_width(K)]) -> bool {
+    let allowed = if (budget as u32) <= K { budget } else { 0 };
+    let (lowest, actual) = arb_multi_rr_core<N, K>(enable, request, allowed);
+    reg previous: u32 = N - 1;
+    let (expected, next) = model<N, K>(previous, enable, request, allowed);
+    previous := next;
+    let matches = previous < N && lowest == (bits[N]:1 << previous) && actual == expected;
+
+    // For each continuous requester, remember rivals served on enabled
+    // edges until its own enabled grant. Pauses preserve this history.
+    reg seen: bits[N][N] = zero!<bits[N][N]>();
+    seen := map(0..N, |i| {
+        if !request[i+:u1] || (enable && actual.grant[i+:u1]) { 0 }
+        else if enable { seen[i] | actual.grant } else { seen[i] }
+    });
+
+    // Already served rivals must trail the waiter in circular order.
+    // Each enabled, positive-budget bypass adds at least one new rival,
+    // so at most N-1 such edges can precede service between resets.
+    let rank = map(0..N, |i| if i > previous { i } else { i + N });
+    for (i, ok): (u32, bool) in 0..N {
+        let behind = for (j, valid): (u32, bool) in 0..N {
+            valid && (!seen[i][j+:u1] || rank[i] < rank[j])
+        }(true);
+        let bypass = enable && allowed != 0 && request[i+:u1] && !actual.grant[i+:u1];
+        ok && behind && (!bypass || (actual.grant != 0 && (seen[i] & actual.grant) == 0))
+    }(matches)
+}
+
+#[invariant]
+block two_requesters(clk, rst, enable: bool, request: u2, budget: u2) -> bool {
+    let ok = order_and_service<2, 2>(enable, request, budget);
+    ok
+}
+
+#[invariant]
+block partial_width(clk, rst, enable: bool, request: u5, budget: u2) -> bool {
+    let ok = order_and_service<5, 3>(enable, request, budget);
+    ok
+}
+
+#[invariant]
+block full_width(clk, rst, enable: bool, request: u4, budget: u3) -> bool {
+    let ok = order_and_service<4, 4>(enable, request, budget);
+    ok
+}

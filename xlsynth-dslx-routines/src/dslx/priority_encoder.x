@@ -24,6 +24,26 @@ pub fn priority_encode<N: u32, K: u32, MSB_FIRST: bool = {false}>(requests: bits
     grants
 }
 
+/// Bedrock's br_enc_priority_dynamic. Starting just after the one-hot lowest_prio,
+/// visit lanes in increasing order, wrapping at N. Slot zero has highest priority.
+/// Each result is one-hot, with zeroes in any unfilled slots.
+pub fn priority_encode_dynamic<N: u32, K: u32>
+    (requests: bits[N], lowest_prio: bits[N]) -> bits[N][K] {
+    const_assert!(N >= 2 && K >= 1 && K <= N);
+    let wrapped = bit_scans::prefix_or_msb(lowest_prio);
+
+    // Lane zero is always in the wrapped group. Put the others first in
+    // the LSB-first encoder, then fold both groups back onto the same lanes.
+    let first = requests & !wrapped;
+    let ordered = (requests & wrapped) ++ first[1:];
+    let winners = priority_encode<{2 * N - 1}, K>(ordered);
+    for (slot, grants): (u32, bits[N][K]) in 0..K {
+        let winner = winners[slot];
+        let lane = winner[(N - 1)+:bits[N]] | ((winner as bits[N]) << 1);
+        update(grants, slot, lane)
+    }(zero!<bits[N][K]>())
+}
+
 /// Checks each grant bit against the number of higher-priority requests.
 fn grants_match_rank<N: u32, K: u32, MSB_FIRST: bool>(requests: bits[N]) -> bool {
     let grants = priority_encode<N, K, MSB_FIRST>(requests);
