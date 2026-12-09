@@ -14,7 +14,13 @@ pub struct Output<W: u32, N: u32> {
     out_stages: bits[W * (N + 1)],
 }
 
-/// Computes the live taps and advances the stages before any reset of validity.
+/// Returns the live taps and next state for br_delay_valid. With N == 0,
+/// the input is the only tap. Each stage takes its predecessor's payload if
+/// the predecessor is valid and otherwise keeps its own. FIRST_STAGE_UNGATED
+/// makes the first stage take in_data on every transition.
+///
+/// The BX block clears validity on reset edges. The payloads still advance
+/// according to the same enables.
 pub fn transfer<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
     (state: State<W, N>, in_valid: bool, in_data: bits[W]) -> (Output<W, N>, State<W, N>) {
     const_assert!(W >= 1);
@@ -37,28 +43,10 @@ pub fn transfer<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
     (output, State<W, N> { valid, data })
 }
 
-/// Standalone DSLX API. The BX delay calls `transfer` and resets its valid register.
-///
-/// Transition function for br_delay_valid. Given the before-state and inputs,
-/// returns the output taps for that state and the after-state.
-///
-/// Each stage takes its predecessor's payload if the predecessor is valid and
-/// otherwise keeps its own. FIRST_STAGE_UNGATED makes the first stage take
-/// in_data on every transition. With rst set, all after-state valid bits clear
-/// and the payloads follow the same update rule. With N == 0, the input is the only tap.
-pub fn delay_valid_step<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
-    (state: State<W, N>, rst: bool, in_valid: bool, in_data: bits[W])
-    -> (Output<W, N>, State<W, N>) {
-    let (output, next) = transfer<W, N, FIRST_STAGE_UNGATED>(state, in_valid, in_data);
-    let valid = if rst { 0 } else { next.valid };
-    (output, State<W, N> { valid, ..next })
-}
-
 /// Checks each tap and the after-state against the predecessor in the before-state.
-/// Reset overrides the valid update and leaves the data enable in effect.
 fn stages_match<W: u32, N: u32, FIRST_STAGE_UNGATED: bool>
-    (state: State<W, N>, rst: bool, in_valid: bool, in_data: bits[W]) -> bool {
-    let (output, next) = delay_valid_step<W, N, FIRST_STAGE_UNGATED>(state, rst, in_valid, in_data);
+    (state: State<W, N>, in_valid: bool, in_data: bits[W]) -> bool {
+    let (output, next) = transfer<W, N, FIRST_STAGE_UNGATED>(state, in_valid, in_data);
     let (last_valid, last_data, matched) =
         for (i, (prev_valid, prev_data, matched)): (u32, (bool, bits[W], bool)) in 0..N {
             let valid = (state.valid >> i) as bool;
@@ -67,7 +55,7 @@ fn stages_match<W: u32, N: u32, FIRST_STAGE_UNGATED: bool>
                 if prev_valid || (FIRST_STAGE_UNGATED && i == 0) { prev_data } else { data };
             let matched = matched && output.out_valid_stages[(i + 1)+:u1] == valid &&
                           output.out_stages[((i + 1) * W)+:bits[W]] == data &&
-                          ((next.valid >> i) as bool) == (!rst && prev_valid) &&
+                          ((next.valid >> i) as bool) == prev_valid &&
                           ((next.data >> (i * W)) as bits[W]) == expected;
             (valid, data, matched)
         }((
@@ -78,20 +66,20 @@ fn stages_match<W: u32, N: u32, FIRST_STAGE_UNGATED: bool>
 }
 
 #[quickcheck(exhaustive)]
-fn qc_bypass(rst: bool, in_valid: bool, in_data: u2) -> bool {
+fn qc_bypass(in_valid: bool, in_data: u2) -> bool {
     let state = zero!<State<2, 0>>();
-    stages_match<2, 0, false>(state, rst, in_valid, in_data) &&
-    stages_match<2, 0, true>(state, rst, in_valid, in_data)
+    stages_match<2, 0, false>(state, in_valid, in_data) &&
+    stages_match<2, 0, true>(state, in_valid, in_data)
 }
 
 #[quickcheck(exhaustive)]
-fn qc_two_stages(state: State<2, 2>, rst: bool, in_valid: bool, in_data: u2) -> bool {
-    stages_match<2, 2, false>(state, rst, in_valid, in_data) &&
-    stages_match<2, 2, true>(state, rst, in_valid, in_data)
+fn qc_two_stages(state: State<2, 2>, in_valid: bool, in_data: u2) -> bool {
+    stages_match<2, 2, false>(state, in_valid, in_data) &&
+    stages_match<2, 2, true>(state, in_valid, in_data)
 }
 
 #[quickcheck]
-fn qc_wide_pipeline(state: State<32, 5>, rst: bool, in_valid: bool, in_data: u32) -> bool {
-    stages_match<32, 5, false>(state, rst, in_valid, in_data) &&
-    stages_match<32, 5, true>(state, rst, in_valid, in_data)
+fn qc_wide_pipeline(state: State<32, 5>, in_valid: bool, in_data: u32) -> bool {
+    stages_match<32, 5, false>(state, in_valid, in_data) &&
+    stages_match<32, 5, true>(state, in_valid, in_data)
 }

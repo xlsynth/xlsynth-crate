@@ -35,8 +35,17 @@ pub struct Output<D: u32, W: u32, RAM_DEPTH: u32, MAX_CREDIT: u32> {
     ram_rd_addr: bits[ram_addr_decoder::addr_width(RAM_DEPTH)],
 }
 
-/// Normal transfer. The caller gates pushes and stalls new credit releases
-/// when flushing. Pops, RAM reads and payload updates still run.
+/// Returns current outputs and proposed state. Each pop replenishes the
+/// credit pool and can fund an immediate release. Each push needs a credit
+/// delivered earlier. A full FIFO rejects a push even when it pops.
+/// WITHHOLD=false requires credit_withhold_push to be zero.
+///
+/// On either reset the BX block gates pushes and stalls new releases. Pops,
+/// read requests and payload updates remain live. BX empties the FIFO and
+/// reloads the pool with an allocation of at most D. The external RAM must
+/// discard pending reads and obey the fixed latency of fifo_ctrl_1r1w.
+/// REGISTER_PUSH delays credit delivery by one cycle. BX fills in the
+/// local reset indication with the same delay. The transfer leaves it low.
 pub fn transfer
     <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
      REGISTER_POP: bool = {false}, MAX_CREDIT: u32 = {D}, REGISTER_PUSH: bool = {false},
@@ -79,48 +88,4 @@ pub fn transfer
         ram_rd_addr: ports.ram_rd_addr,
     };
     (output, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver })
-}
-
-/// Transition for Bedrock's br_fifo_ctrl_1r1w_push_credit. Returns the outputs
-/// for the before-state and inputs, then the after-state. Each pop returns one
-/// credit to the receiver, which can release it immediately. The sender must
-/// have a previously delivered credit to push. A full FIFO rejects a push
-/// even when it pops. A credit stall stops new releases only.
-///
-/// Either reset gates off pushes, empties the FIFO and reloads the credit pool.
-/// Current pops and read requests remain live. The RAM must flush pending reads
-/// on either reset and obey the fixed-latency contract of fifo_ctrl_1r1w.
-/// REGISTER_PUSH delays credit delivery and the local reset indication by one
-/// cycle. The initial allocation must fit D even if MAX_CREDIT is larger.
-/// WITHHOLD=false requires credit_withhold_push to be zero.
-pub fn fifo_ctrl_1r1w_push_credit_step
-    <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
-     REGISTER_POP: bool = {false}, MAX_CREDIT: u32 = {D}, REGISTER_PUSH: bool = {false},
-     WITHHOLD: bool = {true}>
-    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>, rst: bool,
-     push_sender_in_reset: bool, push_credit_stall: bool, push_valid: bool, push_data: bits[W],
-     pop_ready: bool, credit_initial_push: bits[credit_receiver::credit_width(MAX_CREDIT)],
-     credit_withhold_push: bits[credit_receiver::credit_width(MAX_CREDIT)], ram_rd_data_valid: bool,
-     ram_rd_data: bits[W])
-    -> (
-        Output<D, W, RAM_DEPTH, MAX_CREDIT>,
-        State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>
-    ) {
-    let flush = rst || push_sender_in_reset;
-    let (ports, proposed) = transfer<
-        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP, MAX_CREDIT, REGISTER_PUSH, WITHHOLD>(
-        state, push_credit_stall || flush, push_valid && !flush, push_data, pop_ready,
-        credit_withhold_push, ram_rd_data_valid, ram_rd_data);
-    let output = Output<D, W, RAM_DEPTH, MAX_CREDIT> {
-        push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
-        ..ports
-    };
-    let fifo = if flush { fifo_ctrl_1r1w::reset_control(proposed.fifo) } else { proposed.fifo };
-    let receiver = credit_receiver::State<MAX_CREDIT, 1> {
-        credit_count: if flush { credit_initial_push } else { proposed.receiver.credit_count },
-        push_receiver_in_reset: REGISTER_PUSH && rst,
-        ..proposed.receiver
-    };
-    let next = State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver };
-    (output, next)
 }

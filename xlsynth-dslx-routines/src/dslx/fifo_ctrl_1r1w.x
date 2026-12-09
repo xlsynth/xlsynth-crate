@@ -57,7 +57,16 @@ pub fn reset_control<D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, REGISTER_POP:
     }
 }
 
-/// Computes the FIFO ports and proposed next state before any control reset.
+/// Computes the ports and proposed next state of Bedrock's br_fifo_ctrl_1r1w.
+///
+/// The RAM accepts every request. A read samples the addressed word on
+/// issue, sees writes from the preceding cycle and returns exactly LATENCY
+/// cycles later. On reset the caller flushes pending responses and applies
+/// reset_control to the proposed state. The ports and payload enables stay live.
+///
+/// Full blocks a push even on a pop. With bypass, a push into an empty
+/// FIFO reaches pop in REGISTER_POP cycles. Without bypass it takes
+/// 1 + LATENCY + REGISTER_POP cycles. In that case !empty can precede pop_valid.
 pub fn transfer
     <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
      REGISTER_POP: bool = {false}>
@@ -144,26 +153,4 @@ pub fn transfer
         stage,
     };
     (output, next)
-}
-
-/// Transition for Bedrock's single-clock br_fifo_ctrl_1r1w. Returns the
-/// outputs for the before-state and inputs, then the after-state.
-///
-/// The RAM accepts every request. A read samples the addressed word on
-/// issue, sees writes from the preceding cycle and returns exactly LATENCY
-/// cycles later. Reset flushes pending responses and empties the FIFO.
-/// It leaves the RAM write interface and staging payload enables active.
-///
-/// Full blocks a push even on a pop. With bypass, a push into an empty
-/// FIFO reaches pop in REGISTER_POP cycles. Without bypass it takes
-/// 1 + LATENCY + REGISTER_POP cycles. In that case !empty can precede pop_valid.
-pub fn fifo_ctrl_1r1w_step
-    <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
-     REGISTER_POP: bool = {false}>
-    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, rst: bool, push_valid: bool,
-     push_data: bits[W], pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
-    -> (Output<D, W, RAM_DEPTH>, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>) {
-    let (output, proposed) = transfer<D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
-        state, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
-    (output, if rst { reset_control(proposed) } else { proposed })
 }

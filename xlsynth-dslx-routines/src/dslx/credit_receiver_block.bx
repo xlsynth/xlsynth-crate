@@ -16,17 +16,18 @@ pub block br_credit_receiver
      credit_initial: bits[credit_width(MAX_CREDIT)], credit_withhold: bits[credit_width(MAX_CREDIT)])
     -> Output<N, W, MAX_CREDIT, PUSH_MAX> {
     reg state: State<MAX_CREDIT, PUSH_MAX>;
+    reg previous_reset: bool;
+    previous_reset := rst;
     let flush = rst || push_sender_in_reset;
     let (ports, proposed) = transfer<N, W, MAX_CREDIT, PUSH_MAX, POP_MAX, REGISTER_PUSH, WITHHOLD>(
         state, push_credit_stall || flush, if flush { 0 } else { push_valid }, push_data,
         pop_credit, credit_withhold);
     let output = Output<N, W, MAX_CREDIT, PUSH_MAX> {
-        push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
+        push_receiver_in_reset: if REGISTER_PUSH { previous_reset } else { rst },
         ..ports
     };
     state := State<MAX_CREDIT, PUSH_MAX> {
         credit_count: if flush { credit_initial } else { proposed.credit_count },
-        push_receiver_in_reset: REGISTER_PUSH && rst,
         ..proposed
     };
     output

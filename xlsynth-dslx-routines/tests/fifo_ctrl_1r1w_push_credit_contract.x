@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import std;
+import fifo_ctrl_1r1w;
 import fifo_ctrl_1r1w_push_credit as fifo;
 import fifo_staging_buffer as stage;
 
@@ -12,13 +13,10 @@ type RegisteredRing = fifo::State<5, 8, 5, 2, true, 8>;
 
 /// Symbolic inputs for a five-entry FIFO with a wider credit counter.
 struct Inputs {
-    rst: bool,
-    sender_reset: bool,
     stall: bool,
     valid: bool,
     word: u8,
     ready: bool,
-    initial: u4,
     withhold: u4,
     response: bool,
     data: u8,
@@ -27,51 +25,41 @@ struct Inputs {
 fn step<L: u32, B: bool, REG_POP: bool, REG_PUSH: bool, WITHHOLD: bool>
     (state: fifo::State<5, 8, 5, L, REG_POP, 8>, x: Inputs)
     -> (fifo::Output<5, 8, 5, 8>, fifo::State<5, 8, 5, L, REG_POP, 8>) {
-    fifo::fifo_ctrl_1r1w_push_credit_step<5, 8, 5, L, B, REG_POP, 8, REG_PUSH, WITHHOLD>(
-        state, x.rst, x.sender_reset, x.stall, x.valid, x.word, x.ready, x.initial, x.withhold,
-        x.response, x.data)
+    fifo::transfer<5, 8, 5, L, B, REG_POP, 8, REG_PUSH, WITHHOLD>(
+        state, x.stall, x.valid, x.word, x.ready, x.withhold, x.response, x.data)
 }
 
 /// Check both sides of the transfer with no assumptions on inputs or state.
 fn transfers<L: u32, B: bool, REG_POP: bool, REG_PUSH: bool, WITHHOLD: bool>
     (state: fifo::State<5, 8, 5, L, REG_POP, 8>, x: Inputs) -> bool {
     let (ports, next) = step<L, B, REG_POP, REG_PUSH, WITHHOLD>(state, x);
-    let reset = x.rst || x.sender_reset;
     // A full FIFO cannot accept a push even if a pop releases credit now.
-    let push = x.valid && !reset && !state.fifo.full;
+    let push = x.valid && !state.fifo.full;
     let pop = ports.pop_valid && x.ready;
     let items = state.fifo.items + (push as u3) - (pop as u3);
     let slots = state.fifo.slots + (pop as u3) - (push as u3);
     let occupancy = ports.items_next == items && ports.slots_next == slots &&
                     (!ports.ram_wr_valid || push) && ports.ram_wr_data == x.word &&
-                    next.fifo.items == (if reset { 0 } else { items }) &&
-                    next.fifo.slots == (if reset { 5 } else { slots });
+                    next.fifo.items == items && next.fifo.slots == slots;
 
     // Every pop returns one credit. Debit on release, even with delayed delivery.
     let count = state.receiver.credit_count;
     let pool = count + (pop as u4);
     let available = pool - (if x.withhold < pool { x.withhold } else { pool });
     let funded = if WITHHOLD { available != 0 } else { count != 0 || pop };
-    let release = funded && !reset && !x.stall;
+    let release = funded && !x.stall;
     let credits = ports.credit_count_push == count && ports.credit_available_push == available &&
-                  next.receiver.credit_count ==
-                  (if reset { x.initial } else { pool - (release as u4) });
-    let delivery = if REG_PUSH {
-        ports.push_credit == state.receiver.push_credit &&
-        ports.push_receiver_in_reset == state.receiver.push_receiver_in_reset &&
-        next.receiver.push_credit == release && next.receiver.push_receiver_in_reset == x.rst
-    } else {
-        ports.push_credit == release && ports.push_receiver_in_reset == x.rst
-    };
+                  next.receiver.credit_count == pool - (release as u4);
+    let delivery = !ports.push_receiver_in_reset &&
+                   ports.push_credit ==
+                   (if REG_PUSH { state.receiver.push_credit } else { release }) &&
+                   next.receiver.push_credit == (REG_PUSH && release);
 
     // Zero idle payloads and compare all observations and the entire after-state.
     // Direct reads use address-valid as their data guard.
     let live = if L == 0 && !REG_POP { ports.ram_rd_addr_valid } else { x.response };
-    let idle_zeroed = Inputs {
-        word: if x.valid && !reset { x.word } else { 0 },
-        data: if live { x.data } else { 0 },
-        ..x
-    };
+    let idle_zeroed =
+        Inputs { word: if x.valid { x.word } else { 0 }, data: if live { x.data } else { 0 }, ..x };
     let (other, after) = step<L, B, REG_POP, REG_PUSH, WITHHOLD>(state, idle_zeroed);
     let observed = fifo::Output<5, 8, 5, 8> {
         pop_data: if other.pop_valid { other.pop_data } else { ports.pop_data },
@@ -101,14 +89,13 @@ fn qc_ring(state: Ring, x: Inputs) -> bool {
 
 /// Equal active controls and live payloads suffice for identical future observations.
 /// Unused fields and payloads whose valid bits have cleared can differ after reset.
-fn related<L: u32, B: bool, REG_POP: bool>
-    (a: fifo::State<5, 8, 5, L, REG_POP, 8>, b: fifo::State<5, 8, 5, L, REG_POP, 8>) -> bool {
-    let control = a.receiver == b.receiver && a.fifo.rd_addr == b.fifo.rd_addr &&
-                  a.fifo.wr_addr == b.fifo.wr_addr && a.fifo.items == b.fifo.items &&
-                  a.fifo.slots == b.fifo.slots && a.fifo.empty == b.fifo.empty &&
-                  a.fifo.full == b.fifo.full;
-    let u = a.fifo.stage;
-    let v = b.fifo.stage;
+fn fifo_related<L: u32, B: bool, REG_POP: bool>
+    (a: fifo_ctrl_1r1w::State<5, 8, 5, L, REG_POP>, b: fifo_ctrl_1r1w::State<5, 8, 5, L, REG_POP>)
+    -> bool {
+    let control = a.rd_addr == b.rd_addr && a.wr_addr == b.wr_addr && a.items == b.items &&
+                  a.slots == b.slots && a.empty == b.empty && a.full == b.full;
+    let u = a.stage;
+    let v = b.stage;
     let count = u.staged_items == v.staged_items && u.pop_empty == v.pop_empty;
     let pop = !REG_POP ||
               (u.output_reg.valid == v.output_reg.valid &&
@@ -149,32 +136,40 @@ fn related<L: u32, B: bool, REG_POP: bool>
     control && ((L == 0 && !REG_POP) || (count && pop && buffer))
 }
 
-/// Either reset establishes the relation from two independent arbitrary states.
-/// Thereafter each step preserves it and agrees on every port except invalid pop data.
+/// Clearing control establishes the relation even for unrelated proposed FIFO
+/// states. The BX invariant checks that either reset installs a common receiver
+/// state from the live allocation, with no pending credit, and checks the reset indication.
 fn reset_equivalence<L: u32, B: bool, REG_POP: bool, REG_PUSH: bool, WITHHOLD: bool>
     (a: fifo::State<5, 8, 5, L, REG_POP, 8>, b: fifo::State<5, 8, 5, L, REG_POP, 8>, x: Inputs)
     -> bool {
     let (oa, na) = step<L, B, REG_POP, REG_PUSH, WITHHOLD>(a, x);
     let (ob, nb) = step<L, B, REG_POP, REG_PUSH, WITHHOLD>(b, x);
-    let reset = x.rst || x.sender_reset;
-    let after = related<L, B, REG_POP>(na, nb);
+    let before = a.receiver == b.receiver && fifo_related<L, B, REG_POP>(a.fifo, b.fifo);
+    let after = na.receiver == nb.receiver && fifo_related<L, B, REG_POP>(na.fifo, nb.fifo);
 
-    // A bypass ring may use a delayed pointer only for a read issued L cycles ago.
-    // Reset flushes outstanding requests and needs no timing assumption.
+    // BX can keep any proposed staging payload writes when it clears control.
+    let cleared_a = fifo_ctrl_1r1w::reset_control(a.fifo);
+    let cleared_b = fifo_ctrl_1r1w::reset_control(b.fifo);
+    let establishes = fifo_related<L, B, REG_POP>(cleared_a, cleared_b);
+
+    // A bypass ring uses a delayed pointer to store a RAM response.
+    // The valid history records which reads are still pending.
     const RESERVES_LANES = B && stage::lanes(L + 1, REG_POP) >= 2;
     const TAPS = stage::delay_stages(L);
     let reads = a.fifo.stage.delay.valid;
-    let expected = if reset { 0 } else { (reads ++ oa.ram_rd_addr_valid) as bits[TAPS] };
-    let history = !RESERVES_LANES || na.fifo.stage.delay.valid == expected;
-    let due = reads[(TAPS - 1)+:bool];
-    let legal = reset || !RESERVES_LANES || !x.response || due;
+    let expected = (reads ++ oa.ram_rd_addr_valid) as bits[TAPS];
+    let history = !RESERVES_LANES ||
+                  (na.fifo.stage.delay.valid == expected && cleared_a.stage.delay.valid == 0);
+    let legal = !RESERVES_LANES || !x.response || reads[(TAPS - 1)+:bool];
+
+    // Compare current outputs even on a flush with an unsolicited response.
+    // Only retaining the proposed state requires a correctly timed response.
     let observed = fifo::Output<5, 8, 5, 8> {
         pop_data: if ob.pop_valid { ob.pop_data } else { oa.pop_data },
         ..ob
     };
-    let establishes = !reset || after;
-    let preserves = !related<L, B, REG_POP>(a, b) || !legal || (after && oa == observed);
-    history && establishes && preserves
+    let preserves = !before || (oa == observed && (!legal || after));
+    history && establishes && preserves && (!x.stall || !na.receiver.push_credit)
 }
 
 #[quickcheck]

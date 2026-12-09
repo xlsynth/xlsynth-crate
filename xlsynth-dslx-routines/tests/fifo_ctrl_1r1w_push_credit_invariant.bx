@@ -46,7 +46,8 @@ block credit_fifo_contract
     previous_reset := false;
     let delivered = if REGISTER_PUSH { pending } else { release };
     let echo = if REGISTER_PUSH { previous_reset } else { rst };
-    let credits = p.credit_count_push == balance && p.credit_available_push == available &&
+    let credits = state.receiver.credit_count == balance && state.receiver.push_credit == pending &&
+                  p.credit_count_push == balance && p.credit_available_push == available &&
                   p.push_receiver_in_reset == echo && p.push_credit == delivered &&
                   (REGISTER_PUSH || !pending);
 

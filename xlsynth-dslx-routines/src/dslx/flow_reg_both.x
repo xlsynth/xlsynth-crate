@@ -22,18 +22,16 @@ pub struct Output<W: u32> { push_ready: bool, pop_valid: bool, pop_data: bits[W]
 /// for the following cycle. With one resident word, a push and pop can replace it
 /// on the same transition.
 ///
-/// Synchronous reset makes the after-state empty. Each payload register still
+/// The BX block empties the stage on reset edges. Each payload register still
 /// captures a word on its own transfer enable, including on a reset transition.
-pub fn flow_reg_both_step<W: u32>
-    (state: State<W>, rst: bool, push_valid: bool, push_data: bits[W], pop_ready: bool)
+pub fn transfer<W: u32>
+    (state: State<W>, push_valid: bool, push_data: bits[W], pop_ready: bool)
     -> (Output<W>, State<W>) {
     let internal_ready = flow_reg_fwd::push_ready(state.pop_valid, pop_ready);
     let rev = flow_reg_rev::State<W> { push_ready: state.push_ready, data: state.skid_data };
-    let (transfer, rev_next) =
-        flow_reg_rev::flow_reg_rev_step(rev, rst, push_valid, push_data, internal_ready);
+    let (rev_out, rev_next) = flow_reg_rev::transfer(rev, push_valid, push_data, internal_ready);
     let fwd = flow_reg_fwd::State<W> { valid: state.pop_valid, data: state.pop_data };
-    let (_, fwd_next) =
-        flow_reg_fwd::flow_reg_fwd_step(fwd, rst, transfer.pop_valid, transfer.pop_data, pop_ready);
+    let (_, fwd_next) = flow_reg_fwd::transfer(fwd, rev_out.pop_valid, rev_out.pop_data, pop_ready);
     let output = Output<W> {
         push_ready: state.push_ready,
         pop_valid: state.pop_valid,
@@ -52,14 +50,14 @@ pub fn flow_reg_both_step<W: u32>
 /// Also exercise the unreachable encoding with an occupied skid slot and empty
 /// head. Its only word moves to the head, and neither external transfer occurs.
 fn matches_fifo<W: u32>
-    (state: State<W>, rst: bool, push_valid: bool, push_data: bits[W], pop_ready: bool) -> bool {
-    let (output, next) = flow_reg_both_step(state, rst, push_valid, push_data, pop_ready);
+    (state: State<W>, push_valid: bool, push_data: bits[W], pop_ready: bool) -> bool {
+    let (output, next) = transfer(state, push_valid, push_data, pop_ready);
     let skid_valid = !state.push_ready;
     let count = (state.pop_valid as u2) + (skid_valid as u2);
     let popped = state.pop_valid && pop_ready;
     let pushed = state.push_ready && push_valid;
     let retained = count - (popped as u2);
-    let next_count = if rst { 0 } else { retained + (pushed as u2) };
+    let next_count = retained + (pushed as u2);
     let head = if skid_valid && (popped || !state.pop_valid) {
         state.skid_data
     } else if pushed && retained == 0 {
@@ -74,13 +72,12 @@ fn matches_fifo<W: u32>
 }
 
 #[quickcheck(exhaustive)]
-fn qc_flow_reg_both_u2
-    (state: State<2>, rst: bool, push_valid: bool, push_data: u2, pop_ready: bool) -> bool {
-    matches_fifo(state, rst, push_valid, push_data, pop_ready)
+fn qc_flow_reg_both_u2(state: State<2>, push_valid: bool, push_data: u2, pop_ready: bool) -> bool {
+    matches_fifo(state, push_valid, push_data, pop_ready)
 }
 
 #[quickcheck]
 fn qc_flow_reg_both_u32
-    (state: State<32>, rst: bool, push_valid: bool, push_data: u32, pop_ready: bool) -> bool {
-    matches_fifo(state, rst, push_valid, push_data, pop_ready)
+    (state: State<32>, push_valid: bool, push_data: u32, pop_ready: bool) -> bool {
+    matches_fifo(state, push_valid, push_data, pop_ready)
 }
