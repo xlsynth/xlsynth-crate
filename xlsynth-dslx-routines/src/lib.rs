@@ -63,6 +63,8 @@ pub const COUNTER_INCR_DSLX: &str = include_str!("dslx/counter_incr.x");
 pub const COUNTER_INCR_BLOCK_BX: &str = include_str!("dslx/counter_incr_block.bx");
 pub const CREDIT_COUNTER_DSLX: &str = include_str!("dslx/credit_counter.x");
 pub const CREDIT_COUNTER_BLOCK_BX: &str = include_str!("dslx/credit_counter_block.bx");
+pub const CREDIT_RECEIVER_DSLX: &str = include_str!("dslx/credit_receiver.x");
+pub const CREDIT_RECEIVER_BLOCK_BX: &str = include_str!("dslx/credit_receiver_block.bx");
 
 pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
 
@@ -476,5 +478,19 @@ pub fn credit_counter_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/credit_counter_block.bx"
+    ))
+}
+
+pub fn credit_receiver_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_receiver.x"
+    ))
+}
+
+pub fn credit_receiver_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/credit_receiver_block.bx"
     ))
 }

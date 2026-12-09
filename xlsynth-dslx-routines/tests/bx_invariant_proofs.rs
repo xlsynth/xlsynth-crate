@@ -146,6 +146,20 @@ fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "credit_receiver_invariant",
+        &[
+            "unit",
+            "registered_unit",
+            "multiple_flows",
+            "registered_flows",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_reg_none_invariant",
