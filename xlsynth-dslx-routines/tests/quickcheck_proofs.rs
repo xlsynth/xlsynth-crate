@@ -129,6 +129,14 @@ fn fifo_ctrl_1r1w_push_credit_transitions_prove() {
 }
 
 #[test]
+fn arb_fixed_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::arb_fixed_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn arb_grant_hold_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::arb_grant_hold_path(),
