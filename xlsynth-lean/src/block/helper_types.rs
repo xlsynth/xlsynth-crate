@@ -8,7 +8,7 @@
 use super::{
     BlockContext,
     source_types::{
-        EnumMember, HelperSignature, SourceType, StatefulInterface, StructField, TypeDecl,
+        EnumMember, HelperSignature, SourceType, StatefulInterface, StructField, TypeDecl, TypeUse,
         resolve_aliases, source_shape,
     },
 };
@@ -320,6 +320,7 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
 /// referenced declarations first. Unsupported declarations are remembered by
 /// qualified name.
 struct Catalogue<'a> {
+    type_use: TypeUse,
     module_names: Option<&'a ImportNames>,
     /// The linked compilation's entry module supplies cross-module type lookups
     /// even when `context` holds an imported helper's specialization.
@@ -401,11 +402,13 @@ impl ModuleContext {
 }
 
 /// Collect an interface annotation before transparent aliases are erased.
-pub(super) fn imported_struct(
-    source: &xlsynth_bx::LinkedStruct,
+pub(super) fn imported_type(
+    source: &xlsynth_bx::LinkedType,
+    type_use: TypeUse,
     declarations: &mut Vec<TypeDecl>,
 ) -> Result<SourceType> {
     let mut catalogue = Catalogue::new(&source.module, Some(&source.module_names), BTreeSet::new());
+    catalogue.type_use = type_use;
     catalogue.declarations = std::mem::take(declarations);
     let ty = catalogue.annotation_type(&source.annotation)?;
     *declarations = catalogue.declarations;
@@ -427,6 +430,7 @@ impl<'a> Catalogue<'a> {
         };
         Self {
             context: root.clone(),
+            type_use: TypeUse::Readable,
             module_names,
             reachable,
             declarations: Vec::new(),
@@ -620,6 +624,9 @@ impl<'a> Catalogue<'a> {
         } else if ty.is_enum() || ty.is_struct() {
             self.checked_nominal_type(ty)
         } else if let Some((signed, width)) = ty.is_bits_like() {
+            if self.type_use == TypeUse::Contract {
+                return Ok(SourceType::Bits { width });
+            }
             ensure!(
                 !signed,
                 "signed source bits are unsupported by readable Lean"
@@ -768,7 +775,7 @@ impl BridgeBuilder for Catalogue<'_> {
     ) -> Result<(), XlsynthError> {
         let result = (|| -> Result<()> {
             ensure!(
-                !members.is_empty(),
+                self.type_use == TypeUse::Contract || !members.is_empty(),
                 "empty source struct {name} is unsupported"
             );
             let fields = members

@@ -230,9 +230,13 @@ The `bx-extern-to-lean` driver command generates `Interface.lean` from a
 checked BX declaration. It needs no implementation. Give it the logical
 module name, for example `--module-name tx` for a local `GrantKind` enum.
 Use `XLS.tx.GrantKind` in a specification and `XlsCodec.GrantKind.encode`
-to see the bits on the pin. Imported structs and enums keep their defining
-module. A returned struct supplies the output fields in declaration order.
-The clock and reset are separate from the public data pins.
+to see the bits on the pin. Imported BX and DSLX types keep their defining
+module. For example, if `lib` declares `type VlId = u9` and
+`struct Payload { id: VlId }`, Lean emits `XLS.lib.VlId` as an abbreviation
+for `BitVec 9` and uses it for `Payload.id`. When comparing fields, the
+linker treats `VlId` and `u9` as the same type. A returned struct supplies
+the output fields in declaration order. The clock and reset are separate
+from the public data pins.
 
 In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
 Use `true` and `false` in place of `1` and `0` for those fields.

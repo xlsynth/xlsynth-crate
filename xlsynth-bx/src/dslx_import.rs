@@ -23,7 +23,7 @@ use crate::ast::{StructDef, Type, UsePath};
 use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
 use crate::import_structs::{
     DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportBackend, ImportedStructs,
-    UseBinding,
+    TypeCapture, UseBinding,
 };
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
@@ -533,10 +533,9 @@ impl ImportResolver {
         result
     }
 
-    /// Enable or disable annotation capture before checking the BX
-    /// declarations.
-    pub(crate) fn capture_written_types(&mut self, capture: bool) {
-        self.structs.written_types = capture.then(Default::default);
+    /// Select which imported annotations to retain while checking BX.
+    pub(crate) fn capture_written_types(&mut self, capture: TypeCapture) {
+        self.structs.capture = Some(capture);
     }
 
     /// Move the recorded annotations out before consuming the resolver to build
@@ -546,7 +545,7 @@ impl ImportResolver {
     }
 
     /// Resolve a written import and retain its DSLX annotation once the
-    /// concrete struct and the explicit argument values are known.
+    /// concrete type and the explicit argument values are known.
     pub(crate) fn resolve_written_type(
         &mut self,
         written: &Type,
@@ -558,11 +557,14 @@ impl ImportResolver {
             Some(args) => self.resolve_applied(subject, member, args)?,
             None => self.resolve_named(subject, member)?,
         };
-        if self.structs.written_types.is_some()
-            && let Type::Named(instance) = &resolved
-        {
+        let retain = match self.structs.capture {
+            None => false,
+            Some(TypeCapture::Structs) => matches!(resolved, Type::Named(_)),
+            Some(TypeCapture::All) => true,
+        };
+        if retain {
             self.with_imports(|structs, data| {
-                structs.record_written_type(written, instance, subject, member, values, data)
+                structs.record_written_type(written, &resolved, subject, member, values, data)
             })?;
         }
         Ok(resolved)
