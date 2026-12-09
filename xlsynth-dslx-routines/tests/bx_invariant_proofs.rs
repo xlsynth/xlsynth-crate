@@ -146,6 +146,20 @@ fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn credit_sender_spends_on_acceptance_and_delivers_each_word() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "credit_sender_invariant",
+        &[
+            "unit",
+            "registered_unit",
+            "multiple_flows",
+            "registered_flows",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "credit_receiver_invariant",
@@ -154,6 +168,30 @@ fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<
             "registered_unit",
             "multiple_flows",
             "registered_flows",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn flow_buffers_implement_an_ordered_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_buffer_invariant",
+        &[
+            "passthrough",
+            "one_none",
+            "one_fwd",
+            "one_rev",
+            "two_none",
+            "two_fwd",
+            "two_rev",
+            "two_both",
+            "three_bypass",
+            "three_registered",
+            "four_bypass",
+            "four_registered",
+            "five_bypass",
+            "five_registered",
         ],
         NonZeroUsize::MIN,
     )
@@ -339,6 +377,13 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
             "depth2_width5_buffered",
             "depth5_width5_bypass",
             "depth5_width5_buffered",
+            "depth2_width1_bypass_registered",
+            "depth2_width1_buffered_registered",
+            "depth2_width5_bypass_registered",
+            "depth2_width5_buffered_registered",
+            "depth5_width5_bypass_registered",
+            "depth5_width5_buffered_registered",
+            "depth4_width5_bypass_registered",
         ],
         NonZeroUsize::MIN,
     )

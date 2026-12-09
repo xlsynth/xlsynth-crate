@@ -1,36 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use fifo_flops::{Output, State, fifo_flops_step};
+#![allow(block_reset_signal)]
 
-// The clocked core returns its before-state alongside the interface so a BX
-// invariant can relate live words in the ring to an independent queue.
-pub block fifo_flops_core<D: u32, W: u32, BYPASS: bool>
-    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> (State<D, W>, Output<D, W>) {
-    reg rd_addr: bits[ceillog2(D)] = 0;
-    reg wr_addr: bits[ceillog2(D)] = 0;
-    reg items: bits[ceillog2(D + 1)] = 0;
-    reg slots: bits[ceillog2(D + 1)] = D as bits[ceillog2(D + 1)];
-    reg empty: bool = true;
-    reg full: bool = false;
-    reg mem: bits[W][D];
-    // Initializers implement control reset; the memory follows the same
-    // transition on every edge, including a reset edge.
-    let state = State<D, W> { rd_addr, wr_addr, items, slots, empty, full, mem };
-    let (output, next) = fifo_flops_step<D, W, BYPASS>(state, false, push_valid, push_data, pop_ready);
-    rd_addr := next.rd_addr;
-    wr_addr := next.wr_addr;
-    items := next.items;
-    slots := next.slots;
-    empty := next.empty;
-    full := next.full;
-    mem := next.mem;
+use fifo_flops::{Output, State, ram_depth, reset_control, transfer};
+
+// Reset empties the control state at the edge. Read rst to preserve enabled
+// writes to the flop array and pop payload that a whole-state reset would
+// discard. Handshakes and status projections stay live during reset.
+// Expose before-state so induction can relate every live word to the queue.
+pub block fifo_flops_core<D: u32, W: u32, BYPASS: bool, REGISTER_POP: bool = {false}>
+    (clk, rst, push_valid: bool, push_data: bits[W], pop_ready: bool)
+    -> (State<D, W, {ram_depth(D, BYPASS, REGISTER_POP)}, REGISTER_POP>, Output<D, W>) {
+    reg state: State<D, W, {ram_depth(D, BYPASS, REGISTER_POP)}, REGISTER_POP>;
+    let (output, proposed) = transfer<D, W, BYPASS, REGISTER_POP>(
+        state, push_valid, push_data, pop_ready);
+    state := if rst { reset_control(proposed) } else { proposed };
     (state, output)
 }
 
-// Single-clock ready/valid FIFO with one RAM tile, no RAM pipeline stages,
-// and unregistered pop outputs. BYPASS permits empty push-to-pop cut-through.
-pub block br_fifo_flops<D: u32 = {2}, W: u32 = {1}, BYPASS: bool = {true}>
+// One clock, one flop array and no RAM pipeline stages. Bypass and pop
+// registration independently select empty-push latency. Capacity stays D.
+pub block br_fifo_flops<D: u32 = {2}, W: u32 = {1}, BYPASS: bool = {true},
+                        REGISTER_POP: bool = {false}>
     (clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> Output<D, W> {
-    let (_, output) = fifo_flops_core<D, W, BYPASS>(push_valid, push_data, pop_ready);
+    let (_, output) = fifo_flops_core<D, W, BYPASS, REGISTER_POP>(push_valid, push_data, pop_ready);
     output
 }

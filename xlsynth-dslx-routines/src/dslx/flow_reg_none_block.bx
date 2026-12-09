@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use flow_reg_none::{Output, State, flow_reg_none_step};
+use flow_reg_none::{Output, State, transfer};
 
 // Expose occupancy for the queue invariant. With push_valid and pop_ready
 // both high, the two handshake outputs are high at either occupancy.
@@ -9,7 +9,7 @@ pub block flow_reg_none_core<W: u32>(clk, push_valid: bool, push_data: bits[W], 
     reg data: bits[W];
     let state = State<W> { valid, data };
     // The valid register handles synchronous reset. Payload capture uses its usual enable.
-    let (output, next) = flow_reg_none_step(state, false, push_valid, push_data, pop_ready);
+    let (output, next) = transfer(state, push_valid, push_data, pop_ready);
     valid := next.valid;
     data := next.data;
     (valid, output)

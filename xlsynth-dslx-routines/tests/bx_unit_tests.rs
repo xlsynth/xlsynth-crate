@@ -5,6 +5,65 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn flow_buffer_modes_and_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_buffer_test",
+        &[
+            "default_stage",
+            "one_entry_bypass",
+            "two_entry_modes",
+            "fifo_modes",
+        ],
+    )
+}
+
+#[test]
+fn flow_buffer_rejects_unsupported_modes() {
+    let imports = ImportOptions {
+        additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
+        ..Default::default()
+    };
+    for (depth, width, push, pop) in [
+        (0, 0, false, false),
+        (1, 1, true, true),
+        (3, 1, false, false),
+        (3, 1, false, true),
+    ] {
+        let source = format!(
+            r#"use flow_buffer_block::br_flow_buffer;
+block check_mode(clk, data: bits[{width}]) -> bool {{
+    let ports = br_flow_buffer<{depth}, {width}, {push}, {pop}>(true, data, true);
+    ports.push_ready
+}}"#
+        );
+        let Err(error) = xlsynth_bx::check_source_with_options(&source, &imports) else {
+            panic!("accepted unsupported br_flow_buffer<{depth}, {width}, {push}, {pop}>");
+        };
+        assert!(error.contains("const_assert!"), "{error}");
+    }
+}
+
+#[test]
+fn flop_fifo_preserves_capacity_and_pop_timing() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_flops_test",
+        &[
+            "unregistered_reset_write",
+            "registered_bypass_one_row",
+            "registered_buffered_latency",
+        ],
+    )
+}
+
+#[test]
+fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "credit_sender_test",
+        &["ready_without_request", "registered_grants_and_reset"],
+    )
+}
+
+#[test]
 fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_receiver_test",

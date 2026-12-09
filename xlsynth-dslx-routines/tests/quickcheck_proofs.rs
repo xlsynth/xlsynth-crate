@@ -325,6 +325,15 @@ fn delay_valid_quickchecks_prove() {
 }
 
 #[test]
+fn credit_sender_admission_and_accounting_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("credit_sender_contract.x"),
+        &[xlsynth_dslx_routines::dslx_dir(), &tests],
+    );
+}
+
+#[test]
 fn credit_receiver_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/credit_receiver_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

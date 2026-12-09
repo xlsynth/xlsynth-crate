@@ -154,7 +154,7 @@ pub fn transfer
     let pop = pop_valid && pop_ready;
     let count = state.staged_items + (add as Count) - (pop as Count);
     let next = Buffer {
-        staged_items: count,
+        staged_items: if add || pop { count } else { state.staged_items },
         pop_empty: if add || pop { count == 0 } else { state.pop_empty },
         output_reg,
         ..state
