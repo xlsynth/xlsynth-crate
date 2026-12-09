@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-pir"
-version = "0.90.0"
+version = "0.91.0"
 edition = "2024"
 authors = ["Christopher D. Leary <cdleary@gmail.com>"]
 description = "partial XLS IR focused on functions"
@@ -13,9 +13,9 @@ workspace = true
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-xlsynth = { path = "../xlsynth", version = "0.90.0" }
-xlsynth-ir-value = { path = "../xlsynth-ir-value", version = "0.90.0" }
-xlsynth-vast = { path = "../xlsynth-vast", version = "0.90.0" }
+xlsynth = { path = "../xlsynth", version = "0.91.0" }
+xlsynth-ir-value = { path = "../xlsynth-ir-value", version = "0.91.0" }
+xlsynth-vast = { path = "../xlsynth-vast", version = "0.91.0" }
 env_logger = "0.11"
 log = "0.4"
 clap = { version = "4.5.21", features = ["derive"] }
