@@ -7,7 +7,7 @@
 //! themselves so it can turn the same positions back into named fields.
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-use xlsynth_pir::ir;
+use xlsynth_pir::{IrBits, ir};
 
 /// Split a DSLX declaration at its module boundary. A local BX specialization
 /// such as `Wrap<ops::Packet>` only mentions a module inside its arguments.
@@ -19,7 +19,7 @@ pub(super) fn split_dslx_name(name: &str) -> Option<(&str, &str)> {
 /// A source type declaration used by the executable equations and codecs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum TypeDecl {
-    /// An unsigned two-bit enum with distinct named physical encodings.
+    /// An enum retains its physical width even when it has no named values.
     Enum {
         name: String,
         width: usize,
@@ -49,8 +49,9 @@ impl TypeDecl {
 pub(super) struct EnumMember {
     /// DSLX constructor name.
     pub(super) name: String,
-    /// Physical encoding, validated to be distinct and less than four.
-    pub(super) value: u64,
+    /// The full bit pattern, including the sign bit of a signed encoding.
+    /// Several names may denote the same pattern.
+    pub(super) value: IrBits,
 }
 
 /// A source field in declaration order and its nominal or primitive type.
