@@ -41,6 +41,8 @@ pub const FLOW_MUX_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/flow_mux_weig
 pub const FLOW_JOIN_SELECT_MULTIHOT_DSLX: &str = include_str!("dslx/flow_join_select_multihot.x");
 pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
 pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
+pub const MULTI_XFER_REG_FWD_DSLX: &str = include_str!("dslx/multi_xfer_reg_fwd.x");
+pub const MULTI_XFER_REG_FWD_BLOCK_BX: &str = include_str!("dslx/multi_xfer_reg_fwd_block.bx");
 pub const FLOW_REG_REV_DSLX: &str = include_str!("dslx/flow_reg_rev.x");
 pub const FLOW_REG_REV_BLOCK_BX: &str = include_str!("dslx/flow_reg_rev_block.bx");
 pub const FLOW_REG_BOTH_DSLX: &str = include_str!("dslx/flow_reg_both.x");
@@ -329,6 +331,20 @@ pub fn flow_reg_fwd_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/flow_reg_fwd_block.bx"
+    ))
+}
+
+pub fn multi_xfer_reg_fwd_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/multi_xfer_reg_fwd.x"
+    ))
+}
+
+pub fn multi_xfer_reg_fwd_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/multi_xfer_reg_fwd_block.bx"
     ))
 }
 

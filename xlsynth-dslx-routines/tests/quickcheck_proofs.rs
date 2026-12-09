@@ -196,6 +196,15 @@ fn flow_join_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn multi_xfer_reg_fwd_queue_transitions_prove() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/multi_xfer_reg_fwd_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn flow_reg_fwd_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::flow_reg_fwd_path(),

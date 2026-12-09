@@ -5,6 +5,14 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn multi_xfer_reg_fwd_preserves_partial_batches() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "multi_xfer_reg_fwd_test",
+        &["default_full_replacement", "partial_refill"],
+    )
+}
+
+#[test]
 fn flow_buffer_modes_and_defaults() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_buffer_test",
