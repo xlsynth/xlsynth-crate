@@ -102,7 +102,7 @@ fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
 // Verifies: Source types retain their identity and every physical encoding.
 // Catches: Interchangeable records, lost enum names or truncated bits.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn imported_and_local_types_remain_distinct_and_lossless() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
@@ -141,7 +141,7 @@ extern block delay(clk, rst, job: Work, remote: protocol::Message,
 // Verifies: Aliases and projections survive BX output flattening.
 // Catches: Lost names or redundant conversions that prevent reduction.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn bit_aliases_and_reserved_field_names_survive_flattened_outputs() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
@@ -176,7 +176,7 @@ example (x : XLS.tx.Lane) (v : XLS.tx.VlId) (h : x.rec = v) :
 // Verifies: A source type can share the spelling of a derived instance.
 // Catches: Instance collisions that depend on declaration order.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn generated_instances_do_not_take_source_names() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
