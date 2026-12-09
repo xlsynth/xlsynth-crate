@@ -998,13 +998,23 @@ mod tests {
         let root = dir.path();
         write_file(root, Path::new("Entry.lean"), b"import Helper\n").unwrap();
         write_file(root, Path::new("Helper.lean"), b"import XlsynthTactics\n").unwrap();
-        let mut replay = vec!["Entry.lean".into(), "Helper.lean".into()];
+        // One bundled module is also an explicitly supplied proof helper.
+        super::stage_tactics(root, &Default::default()).unwrap();
+        let mut replay = vec![
+            "Entry.lean".into(),
+            "Helper.lean".into(),
+            "XlsynthTactics/KernelRfl.lean".into(),
+        ];
         order_proof_modules(&lean, root, &mut replay, &[]).unwrap();
 
         // A module omitted from replay would be treated as a trusted import.
         assert_eq!(replay[0], Path::new("Entry.lean"));
         for &(module, _) in super::TACTIC_SOURCES {
-            assert!(replay.contains(&PathBuf::from(module)), "missing {module}");
+            let count = replay
+                .iter()
+                .filter(|p| p.as_path() == Path::new(module))
+                .count();
+            assert_eq!(count, 1, "{module} must be replayed exactly once");
         }
         for module in ["IR", "IRProof", "IRDecompose"] {
             assert!(replay.contains(&PathBuf::from(format!("XlsynthLean/{module}.lean"))));
@@ -1018,7 +1028,8 @@ mod tests {
         let generated = Default::default();
         super::stage_tactics(dir.path(), &generated).unwrap();
         let available = super::stage_tactics(dir.path(), &generated).unwrap();
-        assert!(!available.contains(module));
+        // The specification can stage a file without importing it.
+        assert!(available.contains(module));
         let source = b"-- Project-specific version\n";
         super::write_file(dir.path(), module, source).unwrap();
         let error = super::stage_tactics(dir.path(), &generated).unwrap_err();
