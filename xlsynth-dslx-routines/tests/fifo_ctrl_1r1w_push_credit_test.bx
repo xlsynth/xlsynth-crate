@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_ctrl_1r1w_push_credit_block::br_fifo_ctrl_1r1w_push_credit;
+
+#[test]
+block full_pop_returns_credit_for_a_later_push() {
+    reg push: bool;
+    reg word: u1;
+    reg ready: bool;
+    reg response: bool;
+    reg head: u1;
+    let q = br_fifo_ctrl_1r1w_push_credit(false, false, push, word, ready, 2, 0, response, head);
+    push := false;
+    word := 0;
+    ready := false;
+    response := false;
+    head := 0;
+    tick!(rst: true);
+
+    // Collect a credit, then spend it while collecting the second.
+    assert_eq(q.push_credit, true);
+    tick!();
+    push := true;
+    assert_eq((q.push_credit, q.ram_wr_valid, q.ram_wr_addr), (true, true, 0));
+    tick!();
+    word := 1;
+    response := true;
+    assert_eq((q.push_credit, q.ram_wr_valid, q.ram_wr_addr), (false, true, 1));
+    tick!();
+
+    // Even with push asserted, a pop while full cannot write a replacement.
+    // Withdraw the unfunded push before the edge.
+    ready := true;
+    assert_eq((q.full, q.pop_valid, q.pop_data), (true, true, 0));
+    assert_eq((q.push_credit, q.ram_wr_valid, q.items_next), (true, false, 1));
+    push := false;
+    tick!();
+
+    // Now the returned credit can fund a write to the freed row.
+    head := 1;
+    ready := false;
+    push := true;
+    word := 0;
+    assert_eq((q.pop_valid, q.pop_data, q.ram_rd_addr), (true, 1, 1));
+    assert_eq((q.ram_wr_valid, q.ram_wr_addr, q.ram_wr_data), (true, 0, 0));
+    tick!();
+    assert_eq(q.full, true);
+}
+
+// A sender-only reset also empties the attached FIFO. The RAM wrapper must
+// discard the read issued on that edge, and the sender must drop old credits.
+#[test]
+block sender_reset_restarts_queue_and_credit_pool() {
+    reg sender_reset: bool;
+    reg push: bool;
+    reg initial: u3;
+    let q = br_fifo_ctrl_1r1w_push_credit<3, 1, 3, 1, false, false, 4, true>(
+        sender_reset, false, push, 1, true, initial, 0, false, 0);
+    sender_reset := false;
+    push := false;
+    initial := 3;
+    tick!(rst: true);
+    tick!();
+    assert_eq(q.push_credit, true);
+    tick!();
+    push := true;
+    assert_eq(q.ram_wr_valid, true);
+    tick!();
+
+    sender_reset := true;
+    initial := 1;
+    assert_eq((q.push_credit, q.ram_rd_addr_valid, q.ram_wr_valid), (true, true, false));
+    tick!();
+    sender_reset := false;
+    push := false;
+    assert_eq((q.empty, q.pop_valid, q.credit_count_push), (true, false, 1));
+    assert_eq((q.push_receiver_in_reset, q.push_credit), (false, false));
+    tick!();
+    assert_eq((q.push_credit, q.credit_count_push), (true, 0));
+}

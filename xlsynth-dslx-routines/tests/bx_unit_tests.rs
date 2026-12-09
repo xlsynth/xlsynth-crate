@@ -5,6 +5,25 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn credit_receiver_delays_sender_outputs() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "credit_receiver_test",
+        &["registered_credit_survives_new_stall_or_sender_reset"],
+    )
+}
+
+#[test]
+fn push_credit_fifo_checks_credit_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_ctrl_1r1w_push_credit_test",
+        &[
+            "full_pop_returns_credit_for_a_later_push",
+            "sender_reset_restarts_queue_and_credit_pool",
+        ],
+    )
+}
+
+#[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_grant_hold_test",
@@ -34,6 +53,15 @@ fn ecc_sed_decoder_captures_a_pending_codeword_on_reset() -> Result<(), Box<dyn 
     run_clocked_tests(
         "ecc_sed_decoder_test",
         &["reset_flushes_valid_while_the_pending_word_advances"],
+    )
+}
+
+#[test]
+fn staging_buffer_preserves_order_when_reservations_wrap() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_clocked_tests(
+        "fifo_staging_buffer_test",
+        &["read_before_two_bypasses", "two_reads_before_bypass"],
     )
 }
 

@@ -121,6 +121,15 @@ fn ram_flops_preserves_the_last_write_to_each_row() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn ram_flops_tile_preserves_each_initialized_subword() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_flops_tile_invariant",
+        &["single_entry", "full_write", "masked_writes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "credit_counter_invariant",
@@ -131,6 +140,20 @@ fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
             "unit_nonzero_increment",
             "multi_decrement",
             "wide_counter",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "credit_receiver_invariant",
+        &[
+            "unit",
+            "registered_unit",
+            "multiple_flows",
+            "registered_flows",
         ],
         NonZeroUsize::MIN,
     )
@@ -294,6 +317,73 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
             "depth2_width5_buffered",
             "depth5_width5_bypass",
             "depth5_width5_buffered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn fifo_staging_buffer_orders_reads_and_bypasses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_staging_buffer_invariant",
+        &[
+            "cut_through",
+            "flow_register",
+            "single_slot",
+            "registered_single_slot",
+            "registered_delayed_slot",
+            "registered_ram_slot",
+            "ring",
+            "ring_ram",
+            "ring_delayed",
+            "ring_registered",
+            "ring_registered_ram",
+            "ring_narrow",
+            "registered_wrap",
+            "registered_wrap_delayed",
+            "default_admission",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn external_ram_fifo_preserves_the_queue_and_accesses_live_rows() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_ctrl_1r1w_invariant",
+        &[
+            "direct",
+            "direct_ram",
+            "registered",
+            "registered_ram",
+            "one_cycle",
+            "one_cycle_ram",
+            "one_cycle_registered",
+            "one_cycle_registered_ram",
+            "two_cycles",
+            "two_cycles_ram",
+            "two_cycles_registered",
+            "two_cycles_registered_ram",
+            "three_cycles_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn push_credit_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_ctrl_1r1w_push_credit_invariant",
+        &[
+            "direct",
+            "direct_ram",
+            "registered_cut_through",
+            "one_cycle",
+            "one_cycle_ram",
+            "registered_single_slot",
+            "two_cycles_ram",
+            "registered_ring",
+            "registered_ram",
         ],
         NonZeroUsize::MIN,
     )

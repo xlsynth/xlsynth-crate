@@ -487,7 +487,7 @@ theorem Adder.equivalent : Target.Equivalent := by
 ```
 
 Select `Adder.equivalent` with `--proof-theorem` in the driver or `proof_theorem`
-in the Bazel rule. Supply any modules imported by `Adder.lean` as additional
+in the Bazel rule. Supply your project's helper modules as additional
 sources. The driver generates a wrapper that imports `Adder` and references the
 selected theorem by its qualified name. The final verifier uses the original
 compiled target to check the theorem, its defining module, and the wrapper's
@@ -498,6 +498,96 @@ Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
 XLS operations. Using `bv_decide` on remaining goals adds native checks
 for the solver's certificates.
+
+### Using the tactic library
+
+In an `ir-fn-lean-check` proof, import the library alongside the generated
+target. For example, when both exports implement the same passthrough function
+with two inputs, the entire proof can be
+
+```lean
+import Target
+import XlsynthTactics
+
+theorem passthrough_eq : Target.Equivalent := by
+  intro unused values
+  xls_kernel_rfl
+```
+
+One import gives you `xls_kernel_rfl`, `xls_project_bit` and the existing
+IR tactics `xls_unfold`, `ir_bv_normalize` and `xls_cut`. In a standalone
+Lean project, import `XlsynthTactics.KernelRfl` or
+`XlsynthTactics.ProjectBit` individually to skip the IR library.
+
+The installed checker supplies the library offline. List only your own
+helpers as proof sources. The checker follows imports and replays the
+proof modules against the fixed target. If you previously copied a tactic
+into your project, remove the copy. A conflicting copy is an error.
+
+For `g8r-lean-check`, the proof body is a term. Put the import in a helper
+listed with `--proof-source`. The generated wrapper imports that helper.
+
+For an ordinary Lean project, add the [Lake package](lean/lakefile.toml) to
+your `lakefile.toml`. Replace the revision below with the commit used to
+build your driver and use the matching [Lean version](lean/lean-toolchain).
+
+```toml
+[[require]]
+name = "xlsynth_tactics"
+git = { url = "https://github.com/xlsynth/xlsynth-crate.git", subDir = "xlsynth-lean/lean" }
+rev = "<commit>"
+```
+
+For a local checkout, replace `git` and `rev` with
+`path = "../xlsynth-crate/xlsynth-lean/lean"`.
+Run `lake update` and `lake build`. The package supplies the tactics.
+The `Target` module in the example comes from the exported proof target.
+
+To publish another tactic, add its Lean module under
+[`XlsynthTactics/`](lean/XlsynthTactics) and import it from
+[`XlsynthTactics.lean`](lean/XlsynthTactics.lean). Cargo packages the
+directory automatically.
+
+### Checking a large equality by reduction
+
+Try `xls_kernel_rfl` when `rfl` is slow on two large circuit expressions that
+compute the same term by unfolding definitions. It asks the kernel to compare
+the two sides directly, then supplies a reflexivity proof. It requires an
+equality with no unresolved metavariables. A mismatch fails immediately, so
+another tactic can use a hypothesis or rewrite the goal.
+
+```lean
+import XlsynthTactics.KernelRfl
+
+example (a b : BitVec 8) (h : a = b) : a = b := by
+  first | xls_kernel_rfl | exact h
+```
+
+The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
+proof and cases where the tactic leaves the goal for another tactic.
+
+### Following a single bit through a packed word
+
+Use `xls_project_bit` when the left side of an equality reads one bit at a
+known position. It follows that bit through concatenation, slicing, resizing
+and bitwise OR. For example, the first bit above a three-bit tag comes from
+bit zero of the payload, whatever computed the payload.
+
+```lean
+import XlsynthTactics.ProjectBit
+
+example (payload : BitVec 5) (tag : BitVec 3) :
+    (payload ++ tag).getLsbD 3 = payload.getLsbD 0 := by
+  xls_project_bit
+```
+
+Widths, indices and slice offsets on the selected path must reduce to numbers.
+The tactic can leave other operations as symbolic source bits. It checks the
+proof against the goal immediately. If the result needs a hypothesis or more
+simplification, use `first` to try another tactic on failure.
+
+See the [examples](tests/fixtures/ProjectBitExamples.lean) for a whole-word proof and
+a fallback that uses a hypothesis.
 
 ### Factoring a proof at helper calls
 

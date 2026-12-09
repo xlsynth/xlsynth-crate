@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use flow_reg_rev::{Output, State, flow_reg_rev_step};
+use flow_reg_rev::{Output, State, transfer};
 
 // A one-entry skid buffer with registered push_ready and combinational bypass when empty.
 pub block br_flow_reg_rev<W: u32 = {1}>(clk, push_valid: bool, push_data: bits[W], pop_ready: bool) -> Output<W> {
@@ -8,7 +8,7 @@ pub block br_flow_reg_rev<W: u32 = {1}>(clk, push_valid: bool, push_data: bits[W
     reg data: bits[W];
     let state = State<W> { push_ready, data };
     // The ready register handles synchronous reset. The data register can capture on any edge.
-    let (output, next) = flow_reg_rev_step(state, false, push_valid, push_data, pop_ready);
+    let (output, next) = transfer(state, push_valid, push_data, pop_ready);
     push_ready := next.push_ready;
     data := next.data;
     output

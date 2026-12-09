@@ -68,12 +68,18 @@ fn single_bit_columns<W: u32>() -> bool {
 // This lifts each checked unit-vector correction to every transmitted payload.
 // Two different columns have a nonzero, even XOR because each is distinct
 // and odd. Check that every such syndrome passes the received bits through.
-fn channel_matrix<W: u32>(data: bits[W], parity_error: bits[enc::parity_width(W)]) -> bool {
-    const R = enc::parity_width(W);
-    const ROWS = encoder_basis_rows<W>();
-    const VALID_COLUMNS = single_bit_columns<W>();
+//
+// Make the width-only checks derived parameters so DSLX evaluates them
+// before lowering. Otherwise XLS unrolls thousands of constant iterations
+// for each proof. Pack the rows because value parameters must be bits.
+fn channel_matrix
+    <W: u32, R: u32 = {enc::parity_width(W)},
+     PACKED_ROWS: bits[W * R] = {encoder_basis_rows<W>() as bits[W * R]},
+     VALID_COLUMNS: bool = {single_bit_columns<W>()}>
+    (data: bits[W], parity_error: bits[R]) -> bool {
+    let rows = PACKED_ROWS as bits[W][R];
     let expected_parity = for (r, parity): (u32, bits[R]) in 0..R {
-        bit_slice_update(parity, r, xor_reduce(data & ROWS[r]))
+        bit_slice_update(parity, r, xor_reduce(data & rows[r]))
     }(0);
     let encoded = enc::ecc_secded_encode(data);
     let received_parity = encoded.parity ^ parity_error;
