@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use credit_sender_block::br_credit_sender;
+
+#[test]
+block ready_without_request() {
+    reg request: bool;
+    reg returned: bool;
+    let ports = br_credit_sender(request, [true], false, returned, 1, 0);
+    let handshake = (ports.credit_count, ports.push_ready, ports.pop_valid);
+    request := false;
+    returned := false;
+    tick!(rst: true);
+    assert_eq(handshake, (1, true, false));
+    tick!();
+    request := true;
+    assert_eq(handshake, (1, true, true));
+    tick!();
+    assert_eq(handshake, (0, false, false));
+    returned := true;
+    assert_eq(handshake, (0, true, true));
+    assert_eq(ports.pop_data, [true]);
+}
+
+#[test]
+block registered_grants_and_reset() {
+    reg peer: bool;
+    reg initial: u3;
+    reg returned: u2;
+    reg data: u8[3];
+    let ports = br_credit_sender<3, 8, 5, 2, true>(0b111, data, peer, returned, initial, 1);
+    let admission = (ports.credit_count, ports.credit_available, ports.push_ready);
+    let delivery = (ports.pop_sender_in_reset, ports.pop_valid);
+    peer := false;
+    initial := 3;
+    returned := 0;
+    data := [10, 20, 30];
+    tick!(rst: true);
+
+    // Reserve one credit. The two returned credits fund lanes two and zero.
+    assert_eq(delivery, (true, 0));
+    assert_eq(admission, (3, 2, 0b011));
+    tick!();
+    data := [11, 21, 30];
+    returned := 2;
+    assert_eq(delivery, (false, 0b011));
+    assert_eq((ports.pop_data[0], ports.pop_data[1]), (10, 20));
+    assert_eq(admission, (1, 2, 0b101));
+    tick!();
+
+    // Peer reset leaves the pending delivery visible and drops the return.
+    peer := true;
+    initial := 2;
+    assert_eq(admission, (1, 2, 0));
+    assert_eq(delivery, (false, 0b101));
+    assert_eq(ports.pop_data, [11, 20, 30]);
+    tick!();
+    peer := false;
+    returned := 0;
+    assert_eq(delivery, (false, 0));
+    assert_eq(admission, (2, 1, 0b001));
+    tick!();
+
+    // Local reset also restores priority and is reported after the edge.
+    initial := 3;
+    assert_eq(delivery, (false, 0b001));
+    tick!(rst: true);
+    assert_eq(delivery, (true, 0));
+    assert_eq(admission, (3, 2, 0b011));
+}
