@@ -146,6 +146,7 @@ mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
     use xlsynth_pir::ir::NodePayload;
+    use xlsynth_pir::ir_utils::operands;
 
     fn replay_package(seed: u32) -> Package {
         let data = seed.to_le_bytes();
@@ -175,8 +176,6 @@ mod tests {
 
     #[test]
     fn block_calls_compose_with_ordinary_logic() {
-        use xlsynth_pir::ir_utils::operands;
-
         // Search live paths, since a call with no users cannot affect the
         // comparison. Require both directions in one generated package:
         // ordinary logic feeds a call, and a non-sink operation transforms a
@@ -220,10 +219,7 @@ mod tests {
                     call_dependent.insert(r);
                     continue;
                 }
-                if args
-                    .iter()
-                    .any(|operand| call_dependent.contains(operand))
-                {
+                if args.iter().any(|operand| call_dependent.contains(operand)) {
                     call_dependent.insert(r);
                     if !matches!(
                         &node.payload,
