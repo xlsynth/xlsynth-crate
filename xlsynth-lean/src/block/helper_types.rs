@@ -22,7 +22,7 @@ use xlsynth::{
     },
 };
 use xlsynth_bx::ImportNames;
-use xlsynth_pir::{ir, ir_parser::Parser};
+use xlsynth_pir::{ir, ir_parser::Parser, libxls_bridge::bits_from_libxls};
 
 /// Pairs a checked DSLX module with the destination names of its IR functions.
 ///
@@ -163,14 +163,6 @@ pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSig
             }
         }
     }
-}
-
-/// An enum member retains the module that declared the enum.
-fn enum_owner(ty: &dslx::Type) -> Result<(dslx::Module, String)> {
-    let enumeration = ty.get_enum_def()?;
-    ensure!(enumeration.get_member_count() != 0, "empty enum");
-    let module = enumeration.get_member(0).get_value().get_owner_module();
-    Ok((module, enumeration.get_identifier()))
 }
 
 /// Merge the checked DSLX declarations with types already collected for the
@@ -349,6 +341,42 @@ struct ModuleContext {
 }
 
 impl ModuleContext {
+    /// A member expression identifies the declaring module. For an empty enum
+    /// match the native declaration itself in the entry module's import graph.
+    fn enum_owner(&self, ty: &dslx::Type) -> Result<(dslx::Module, String)> {
+        let enumeration = ty.get_enum_def()?;
+        let name = enumeration.get_identifier();
+        if enumeration.get_member_count() != 0 {
+            let module = enumeration.get_member(0).get_value().get_owner_module();
+            return Ok((module, name));
+        }
+
+        let mut pending = vec![self.clone()];
+        let mut visited = BTreeSet::new();
+        let mut owner = None;
+        while let Some(context) = pending.pop() {
+            for i in 0..context.module.get_member_count() {
+                let member = context.module.get_member(i);
+                if let Some(dslx::MatchableModuleMember::EnumDef(candidate)) = member.to_matchable()
+                    && candidate == enumeration
+                {
+                    ensure!(owner.is_none(), "ambiguous owner for empty enum {name}");
+                    owner = Some(context.module.clone());
+                } else if let Some(import) = member.to_import()
+                    && visited.insert(import.get_subject())
+                {
+                    let module = context
+                        .type_info
+                        .get_imported_module(&import)
+                        .context("missing imported module while resolving an empty enum")?;
+                    pending.push(self.declaration_owner(module)?);
+                }
+            }
+        }
+        let module = owner.with_context(|| format!("missing owner for empty enum {name}"))?;
+        Ok((module, name))
+    }
+
     /// Find the type information for a declaration's module from the entry
     /// module.
     ///
@@ -432,17 +460,34 @@ impl<'a> Catalogue<'a> {
 
     /// Collect a referenced declaration on first use and retain its nominal
     /// identity.
-    fn nominal_reference(&mut self, local: &str) -> Result<SourceType> {
+    fn nominal_reference(&mut self, local: &str, ty: &dslx::Type) -> Result<SourceType> {
         let name = self.qualified_name(local);
         if !self.declarations.iter().any(|decl| decl.name() == name)
             && !self.unsupported.contains_key(&name)
         {
-            convert_named_type_definition(
-                &self.context.module.clone(),
-                &self.context.type_info.clone(),
-                local,
-                self,
-            )?;
+            // For an empty enum libxls records its underlying annotation as
+            // bits, so the bridge's metatype lookup would abort. The checked
+            // enum already gives us the width and there are no values to read.
+            if ty.is_enum()
+                && ty.get_enum_def()?.get_member_count() == 0
+                && (0..self.context.module.get_member_count()).any(|i| {
+                    matches!(self.context.module.get_member(i).to_matchable(),
+                        Some(dslx::MatchableModuleMember::EnumDef(decl)) if decl.get_identifier() == local)
+                })
+            {
+                self.add(TypeDecl::Enum {
+                    name: name.clone(),
+                    width: ty.get_total_bit_count()?,
+                    members: Vec::new(),
+                })?;
+            } else {
+                convert_named_type_definition(
+                    &self.context.module.clone(),
+                    &self.context.type_info.clone(),
+                    local,
+                    self,
+                )?;
+            }
         }
         match self.declaration(&name)? {
             TypeDecl::Enum { .. } => Ok(SourceType::Enum { name }),
@@ -539,7 +584,7 @@ impl<'a> Catalogue<'a> {
             }) {
                 self.concrete_record(&record, ty)
             } else {
-                self.nominal_reference(&local)
+                self.nominal_reference(&local, ty)
             };
             self.context = previous;
             result
@@ -548,7 +593,7 @@ impl<'a> Catalogue<'a> {
             .and_then(dslx::TypeDefinition::to_type_alias)
         {
             let name = alias.get_identifier();
-            self.nominal_reference(&name)
+            self.nominal_reference(&name, ty)
         } else if let Some(elements) = annotation.and_then(dslx::TypeAnnotation::tuple_members) {
             let concrete = ty
                 .get_tuple_members()
@@ -679,38 +724,33 @@ impl BridgeBuilder for Catalogue<'_> {
         Ok(())
     }
 
-    /// Collect native-evaluated enum values after checking their two-bit
-    /// encoding.
+    /// Retain the checked bit pattern regardless of the enum's signedness.
     fn add_enum_def(
         &mut self,
         name: &str,
-        signed: bool,
+        _signed: bool,
         width: usize,
         members: &[(String, XlsIrValue)],
     ) -> Result<(), XlsynthError> {
         let result = (|| -> Result<()> {
-            ensure!(
-                !signed && width == 2,
-                "enum {name} must have unsigned two-bit encoding for readable Lean (signed={signed}, width={width})"
-            );
-            let mut encodings = BTreeSet::new();
             let members = members
                 .iter()
                 .map(|(member, value)| {
-                    let value = value
-                        .to_u64()
+                    let bits = value
+                        .to_bits()
                         .with_context(|| format!("evaluated encoding for {name}::{member}"))?;
                     ensure!(
-                        value < 4 && encodings.insert(value),
-                        "enum {name} has a duplicate or out-of-range encoding at {member}: {value}"
+                        bits.get_bit_count() == width,
+                        "expected {width} bits for {name}::{member}, got {}",
+                        bits.get_bit_count()
                     );
                     Ok(EnumMember {
                         name: member.clone(),
-                        value,
+                        value: bits_from_libxls(&bits)
+                            .with_context(|| format!("copying encoding for {name}::{member}"))?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ensure!(!members.is_empty(), "enum {name} has no members");
             self.add(TypeDecl::Enum {
                 name: self.qualified_name(name),
                 width,
@@ -899,7 +939,7 @@ impl Catalogue<'_> {
     fn qualified_type_argument(&self, ty: &dslx::Type, contains_enum: &mut bool) -> Result<String> {
         if ty.is_enum() {
             *contains_enum = true;
-            let (module, local) = enum_owner(ty)?;
+            let (module, local) = self.entry.enum_owner(ty)?;
             let module = module.get_name();
             let qualifier = self
                 .module_names
@@ -1044,8 +1084,6 @@ impl Catalogue<'_> {
     /// Recover a checked struct or enum using its declaring module's qualifier.
     ///
     /// Parametric structs also need their concrete bindings and field types.
-    /// For an enum, the first member's value identifies its module, so an
-    /// empty enum cannot be resolved here.
     fn checked_nominal_type(&mut self, ty: &dslx::Type) -> Result<SourceType> {
         if ty.is_struct() {
             let record = ty.get_struct_def()?;
@@ -1053,12 +1091,12 @@ impl Catalogue<'_> {
                 if record.is_parametric() {
                     catalogue.concrete_record(&record, ty)
                 } else {
-                    catalogue.nominal_reference(&record.get_identifier())
+                    catalogue.nominal_reference(&record.get_identifier(), ty)
                 }
             })
         } else {
-            let (module, name) = enum_owner(ty)?;
-            self.with_declaration_owner(module, |catalogue| catalogue.nominal_reference(&name))
+            let (module, name) = self.entry.enum_owner(ty)?;
+            self.with_declaration_owner(module, |catalogue| catalogue.nominal_reference(&name, ty))
         }
     }
 

@@ -165,6 +165,13 @@ whose constructor names overlap Lean-generated declarations.
 Lean reserves `_root_` for absolute names, so an enum that needs these
 constructor abbreviations cannot also declare a constructor named `_root_`.
 
+An enum with unused bit patterns has one extra constructor. For example,
+if a two-bit enum names only 0 and 3, match `| .«xls:unnamed» bits _ => ...`
+for both 1 and 2. The second argument proves that the bits differ from
+every named encoding. This replaces a separate constructor for each unused
+value. Two names for the same encoding refer to the same Lean value.
+Both conversions round-trip even when the hardware produces an unnamed value.
+
 A register declared as `Slot[2]` exposes a Lean vector of two `Slot` values in
 the state. Inside the block, reads and writes use the physical element type.
 Reading index 2 returns the last slot. Writing index 2 leaves both slots
