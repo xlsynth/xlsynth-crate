@@ -36,7 +36,14 @@ fn rejected(output: Output, reason: &str) {
     );
 }
 
-const INTERFACE: &[&str] = &["bx-extern-to-lean", "api.bx", "--extern", "delay"];
+const INTERFACE: &[&str] = &[
+    "bx-extern-to-lean",
+    "api.bx",
+    "--module-name",
+    "tx",
+    "--extern",
+    "delay",
+];
 
 fn declaration_only(root: &Path) -> Result<String> {
     fs::write(
@@ -46,6 +53,8 @@ fn declaration_only(root: &Path) -> Result<String> {
     stdout(&mut driver(root, INTERFACE))
 }
 
+// Verifies: The standalone interface follows BX pin order and reset policy.
+// Catches: Reordered fields or link options leaking into interface generation.
 #[test]
 fn public_pins_follow_the_declaration() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -70,6 +79,8 @@ fn public_pins_follow_the_declaration() -> Result<()> {
     Ok(())
 }
 
+// Verifies: Lean can use the declaration with no child or caller.
+// Catches: Specifications that accidentally depend on implementation details.
 #[test]
 #[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
@@ -85,5 +96,121 @@ fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
     )?;
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    Ok(())
+}
+
+// Verifies: Source types retain their identity and every physical encoding.
+// Catches: Interchangeable records, lost enum names or truncated bits.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+fn imported_and_local_types_remain_distinct_and_lossless() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("protocol.x"),
+        r#"pub enum Phase : u2 { WAIT = 0, DONE = 2 }
+pub struct Packet { phase: Phase, mark: u2 }
+pub enum Wide : sN[129] { NEG = -1, ALSO_NEG = -1 }
+pub enum Empty : u2 {}
+"#,
+    )?;
+    fs::write(
+        root.join("api.bx"),
+        r#"use protocol;
+enum Status : u2 { WAIT = 0, DONE = 2 }
+enum State : u2 { rec = 0, FINISHED = 2, casesOn = 2 }
+struct Work { phase: Status, mark: u2 }
+type Batch = (Work, Work[2]);
+struct Snapshot { packet: protocol::Packet, batch: Batch }
+extern block delay(clk, rst, job: Work, remote: protocol::Packet,
+                   wide: protocol::Wide, empty: protocol::Empty, state: State) -> Snapshot;
+"#,
+    )?;
+    let interface = stdout(&mut driver(root, INTERFACE))?;
+    let checks = include_str!("fixtures/bx_contract/Imported.lean");
+    fs::write(
+        root.join("Interface.lean"),
+        format!("{interface}\n{checks}"),
+    )?;
+    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    Ok(())
+}
+
+// Verifies: Aliases and projections survive BX output flattening.
+// Catches: Lost names or redundant conversions that prevent reduction.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+fn bit_aliases_and_reserved_field_names_survive_flattened_outputs() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("api.bx"),
+        r#"type VlId = u9;
+struct Lane { rec: VlId, casesOn: u2 }
+type Answer = (VlId, Lane);
+extern block delay(clk, rst, x: Lane) -> Answer;
+"#,
+    )?;
+    let interface = stdout(&mut driver(root, INTERFACE))?;
+    fs::write(
+        root.join("Interface.lean"),
+        format!(
+            r#"{interface}
+open Interface
+example (x : Input) : XLS.tx.VlId := x.x.rec
+example (y : Output) : XLS.tx.VlId := y.out_0
+example (y : Output) : BitVec 2 := y.out_1.casesOn
+example (x : XLS.tx.Lane) (v : XLS.tx.VlId) (h : x.rec = v) :
+    (XlsCodec.Lane.encode x).1 = v := by
+  simp only [XlsCodec.Lane.encode, h]
+"#
+        ),
+    )?;
+    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    Ok(())
+}
+
+// Verifies: A source type can share the spelling of a derived instance.
+// Catches: Instance collisions that depend on declaration order.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+fn generated_instances_do_not_take_source_names() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for declarations in [
+        "struct A { x: u8 }\nstruct instReprA { x: u8 }",
+        "enum A : u2 { OTHER = 1 }\nenum instReprA : u2 { OTHER = 1 }",
+    ] {
+        for inputs in ["a: A, b: instReprA", "b: instReprA, a: A"] {
+            fs::write(
+                root.join("api.bx"),
+                format!("{declarations}\nextern block delay(clk, rst, {inputs}) -> A;"),
+            )?;
+            let mut args = INTERFACE.to_vec();
+            args[3] = "network.tx";
+            let interface = stdout(&mut driver(root, &args))?;
+            let check = if declarations.starts_with("struct") {
+                "example (i : Interface.Input) : BitVec 8 := i.a.x"
+            } else {
+                "example : XLS.network.tx.A := .OTHER"
+            };
+            fs::write(
+                root.join("Interface.lean"),
+                format!(
+                    r#"{interface}
+#synth Repr XLS.network.tx.A
+#synth Repr XLS.network.tx.instReprA
+example (i : Interface.Input) : XLS.network.tx.instReprA := i.b
+#check_failure fun (i : Interface.Input) => (show XLS.network.tx.A from i.b)
+{check}
+"#
+                ),
+            )?;
+            stdout(Command::new(&lean).current_dir(root).arg("Interface.lean"))?;
+        }
+    }
     Ok(())
 }
