@@ -68,6 +68,8 @@ pub fn transfer
     (output, next)
 }
 
+/// Standalone DSLX API. The BX receiver calls `transfer` and handles reset locally.
+///
 /// Transition for Bedrock's br_credit_receiver. Returns the outputs for the
 /// before-state and inputs, then the after-state. The datapath is combinational.
 /// The attached buffer returns pop_credit. The receiver can release those

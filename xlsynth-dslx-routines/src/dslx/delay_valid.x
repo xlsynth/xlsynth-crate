@@ -37,6 +37,8 @@ pub fn transfer<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
     (output, State<W, N> { valid, data })
 }
 
+/// Standalone DSLX API. The BX delay calls `transfer` and resets its valid register.
+///
 /// Transition function for br_delay_valid. Given the before-state and inputs,
 /// returns the output taps for that state and the after-state.
 ///
