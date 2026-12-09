@@ -163,6 +163,14 @@ fn arb_weighted_rr_grants_and_balances_prove() {
 }
 
 #[test]
+fn flow_fork_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::flow_fork_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn flow_fork_select_multihot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::flow_fork_select_multihot_path(),
