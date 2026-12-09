@@ -127,6 +127,33 @@ pub fn extern_to_lean_command() -> Command {
     )
 }
 
+pub fn verify_ir_command() -> Command {
+    let path = |name: &'static str, help: &'static str| {
+        Arg::new(name)
+            .long(name)
+            .required(true)
+            .value_parser(value_parser!(PathBuf))
+            .help(help)
+    };
+    block_contract_args(Command::new("bx-verify-ir").about(
+        "Checks a child package against a BX extern and writes its verified interface as JSON",
+    ))
+    .arg(link_ir_arg().required(true))
+    .arg(path(
+        "spec-dir",
+        "Owner's Lean specification directory containing Spec.lean",
+    ))
+    .arg(path(
+        "proof-dir",
+        "Trusted Lean proof sources including Proof.lean",
+    ))
+    .arg(path(
+        "work-dir",
+        "Fresh directory for the generated models and proof build",
+    ))
+    .arg(path("lean", "Path to the Lean executable"))
+}
+
 fn with_contract(
     matches: &ArgMatches,
     input: BxInput<'_>,
@@ -154,6 +181,37 @@ pub fn extern_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) ->
     with_bx_source(matches, config, None, |input| {
         with_contract(matches, input, |contract, _| {
             write_stdout(&contract.emit_interface()?);
+            Ok(())
+        })
+    })
+}
+
+pub fn verify_ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    with_bx_input(matches, config, |input| {
+        with_contract(matches, input, |contract, package| {
+            let verified = contract.verify_ir(
+                package,
+                block::BlockProof {
+                    lean: matches.get_one::<PathBuf>("lean").expect("required --lean"),
+                    spec_dir: matches
+                        .get_one::<PathBuf>("spec-dir")
+                        .expect("required --spec-dir"),
+                    proof_dir: matches
+                        .get_one::<PathBuf>("proof-dir")
+                        .expect("required --proof-dir"),
+                    work_dir: matches
+                        .get_one::<PathBuf>("work-dir")
+                        .expect("required --work-dir"),
+                },
+            )?;
+            eprintln!(
+                "{}\n{}{}",
+                verified.proof.lean_version, verified.proof.stdout, verified.proof.stderr
+            );
+            if let Some(count) = verified.proof.native_checks_replayed {
+                eprintln!("Verified Proof.satisfies and replayed {count} native checks.");
+            }
+            write_stdout_line(&serde_json::to_string(&verified.contract)?);
             Ok(())
         })
     })
@@ -226,6 +284,16 @@ pub fn bx_test_command() -> Command {
 
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+        .arg(module_name_arg().requires("verified-contract"))
+        .arg(
+            Arg::new("verified-contract")
+                .long("verified-contract")
+                .value_name("FILE")
+                .value_parser(value_parser!(PathBuf))
+                .requires_all(["module-name", "link-ir", "top"])
+                .conflicts_with_all(["source-positions", "source-map-out"])
+                .help("Check the selected hierarchy against bx-verify-ir output. Supply the same child package to both commands"),
+        )
         .arg(
             Arg::new("source-positions")
                 .long("source-positions")
@@ -505,7 +573,47 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     } else {
         None
     };
-    let (package, sources) = compile_input(matches, config, tracking)?;
+    let (package, sources) = if let Some(path) = matches.get_one::<PathBuf>("verified-contract") {
+        let contract: block::ResolvedContract = serde_json::from_slice(
+            &fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+        )
+        .with_context(|| format!("reading verified contract {}", path.display()))?;
+        let package = with_bx_input(matches, config, |input| {
+            let reset = ResetBehavior {
+                active_low: matches.get_flag("reset-active-low"),
+                asynchronous: matches.get_flag("reset-asynchronous"),
+            };
+            if reset.active_low || reset.asynchronous {
+                bail!("verified contracts require synchronous active-high reset");
+            }
+            let mut linked = xlsynth_bx::compile_with_source(
+                &input.source,
+                input.package,
+                reset,
+                &input.imports,
+            )
+            .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
+            select_top(
+                &mut linked.package,
+                matches.get_one::<String>("top").map(String::as_str),
+            )?;
+            report_warnings(
+                input.path,
+                input.warnings_as_errors,
+                linked.checked.warnings(),
+            )?;
+            contract.check_link(
+                &linked,
+                matches
+                    .get_one::<String>("module-name")
+                    .expect("required --module-name"),
+            )?;
+            Ok(linked.package)
+        })?;
+        (package, Vec::new())
+    } else {
+        compile_input(matches, config, tracking)?
+    };
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)

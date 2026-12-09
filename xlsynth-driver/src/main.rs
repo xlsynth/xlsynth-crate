@@ -955,6 +955,7 @@ fn main() {
         .subcommand(bx::bx2ir_command())
         .subcommand(bx::bx_to_lean_command())
         .subcommand(bx::extern_to_lean_command())
+        .subcommand(bx::verify_ir_command())
         .subcommand(bx::bx2gv_command())
         .subcommand(bx::bx_test_command())
         .subcommand(bx::bx_prove_quickcheck_command())
@@ -4191,6 +4192,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         Some(("bx-extern-to-lean", subm)) => {
             if let Err(error) = bx::extern_to_lean(subm, &config) {
                 report_cli_error_and_exit(&format!("{error:#}"), Some("bx-extern-to-lean"), vec![]);
+            }
+        }
+        Some(("bx-verify-ir", subm)) => {
+            if let Err(error) = bx::verify_ir(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-verify-ir"), vec![]);
             }
         }
         Some(("ir-block-to-lean", subm)) => {

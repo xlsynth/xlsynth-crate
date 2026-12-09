@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Public contract. The implementation chooses its own registers.
+extern block delay(clk, rst, x: u8, y: u8) -> u8;
+
+pub block caller(clk, x: u8, y: u8) -> u8 {
+    // The child sees the caller's y on its x pin.
+    let result = delay(y, x);
+    result
+}

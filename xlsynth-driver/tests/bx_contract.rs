@@ -222,3 +222,368 @@ example (i : Interface.Input) : XLS.network.tx.instReprA := i.b
     }
     Ok(())
 }
+
+fn example(root: &Path) -> Result<()> {
+    let source =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../xlsynth-lean/examples/block_contract");
+    fs::create_dir(root.join("spec"))?;
+    fs::create_dir(root.join("proof"))?;
+    for file in [
+        "contract.bx",
+        "caller.bx",
+        "delay.ir",
+        "pair.bx",
+        "spec/Spec.lean",
+        "proof/Proof.lean",
+    ] {
+        fs::copy(source.join(file), root.join(file))?;
+    }
+    Ok(())
+}
+
+fn verify(root: &Path, ir: &str, work: &str, lean: &std::ffi::OsStr) -> Command {
+    let mut command = driver(
+        root,
+        &[
+            "bx-verify-ir",
+            "contract.bx",
+            "--module-name",
+            "tx",
+            "--extern",
+            "delay",
+            "--link-ir",
+            ir,
+            "--spec-dir",
+            "spec",
+            "--proof-dir",
+            "proof",
+            "--clock-reset",
+            "sync_high_v1",
+            "--work-dir",
+            work,
+            "--lean",
+        ],
+    );
+    command.arg(lean);
+    command
+}
+
+const VERIFIED: &[&str] = &[
+    "--module-name",
+    "tx",
+    "--verified-contract",
+    "contract.json",
+];
+const MISMATCH: &str = "does not match the verified contract";
+
+fn link(root: &Path, file: &str, top: &str, ir: &str) -> Command {
+    driver(root, &["bx2ir", file, "--top", top, "--link-ir", ir])
+}
+
+/// Checking the proof's interface must leave ordinary BX lowering unchanged.
+fn check_link(root: &Path, file: &str, top: &str, ir: &str) -> Result<xlsynth_pir::ir::Package> {
+    let mut command = link(root, file, top, ir);
+    let ordinary = stdout(&mut command)?;
+    let verified = stdout(command.args(VERIFIED))?;
+    assert_eq!(verified, ordinary);
+    let package = xlsynth_pir::ir_parser::Parser::new(&verified).parse_and_validate_package()?;
+    assert_eq!(package.get_top_block().context("linked caller")?.name, top);
+    Ok(package)
+}
+
+// Verifies: A fixed proof follows the declared enum codes on physical pins.
+// Catches: Stale children or equal-width ports bound by position.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+fn grant_proof_tracks_the_declared_encodings_and_rejects_a_stale_child() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::create_dir(root.join("spec"))?;
+    fs::create_dir(root.join("proof"))?;
+    fs::write(
+        root.join("spec/Spec.lean"),
+        include_str!("fixtures/bx_contract/GrantSpec.lean"),
+    )?;
+    fs::write(
+        root.join("proof/Proof.lean"),
+        include_str!("fixtures/bx_contract/GrantProof.lean"),
+    )?;
+
+    // The child reverses two equal-shaped input ports. The binding must
+    // match them by name for both choices of the enum codes.
+    for (work, codes, free, dequeue) in [
+        ("original", "FREE = 2, DEQUEUE = 3", 2, 3),
+        ("swapped", "FREE = 3, DEQUEUE = 2", 3, 2),
+    ] {
+        let types = format!(
+            r#"enum GrantKind : u2 {{ IDLE = 0, REWIND = 1, {codes} }}
+struct Grant {{ kind: GrantKind, tag: u2 }}
+struct Request {{ grant: Grant, valid: bool }}
+struct Response {{ chosen: Grant, freed: bool }}
+"#
+        );
+        let contract = format!(
+            "{types}extern block delay(clk, rst, request: Request, fallback: Request) -> Response;\n"
+        );
+        fs::write(root.join("contract.bx"), &contract)?;
+        fs::write(
+            root.join("child.bx"),
+            format!(
+                r#"{types}
+pub block delay(clk, fallback: Request, request: Request) -> Response {{
+    reg freed: bool = false;
+    freed := request.valid && (request.grant.kind == GrantKind::FREE);
+    Response {{ chosen: fallback.grant, freed }}
+}}
+"#
+            ),
+        )?;
+        let interface = stdout(&mut driver(
+            root,
+            &[
+                "bx-extern-to-lean",
+                "contract.bx",
+                "--module-name",
+                "tx",
+                "--extern",
+                "delay",
+            ],
+        ))?;
+        let ir = format!("{work}.ir");
+        fs::write(
+            root.join(&ir),
+            stdout(&mut driver(root, &["bx2ir", "child.bx"]))?,
+        )?;
+        let verified = stdout(&mut verify(root, &ir, work, &lean))?;
+        let generated = root.join(work);
+        assert_eq!(
+            interface,
+            fs::read_to_string(generated.join("Interface.lean"))?
+        );
+
+        // The proof never sees the expected bit patterns.
+        fs::write(
+            generated.join("Pins.lean"),
+            format!(
+                r#"import Target
+example : (Binding.input 0 (Spec.sample .FREE)).request = (({free}, 1, ()), 1, ()) := rfl
+example : (Binding.input 0 (Spec.sample .DEQUEUE)).request = (({dequeue}, 1, ()), 1, ()) := rfl
+"#
+            ),
+        )?;
+        stdout(
+            Command::new(&lean)
+                .current_dir(&generated)
+                .env("LEAN_PATH", &generated)
+                .arg("Pins.lean"),
+        )?;
+
+        fs::write(
+            root.join("caller.bx"),
+            format!(
+                r#"{contract}
+pub block caller(clk, x: Request, y: Request) -> Response {{
+    let result = delay(x, y);
+    result
+}}
+"#
+            ),
+        )?;
+        if work == "swapped" {
+            // Both codes fit in two bits. Ordinary linking accepts this caller
+            // with the original child, but the original contract no longer
+            // fits.
+            let mut stale = link(root, "caller.bx", "caller", "original.ir");
+            stdout(&mut stale)?;
+            rejected(stale.args(VERIFIED).output()?, MISMATCH);
+            rejected(verify(root, "original.ir", "stale", &lean).output()?, "rfl");
+        }
+        fs::write(root.join("contract.json"), verified)?;
+        check_link(root, "caller.bx", "caller", &ir)?;
+    }
+    Ok(())
+}
+
+// Negative test: Reject unsupported IR before invoking Lean.
+#[test]
+fn unsupported_implementations_fail_before_proof_compilation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    example(root)?;
+    let ir = fs::read_to_string(root.join("delay.ir"))?;
+    let unused = std::ffi::OsStr::new("no-lean");
+    let assertion = ir.replace(
+        "  out: ()",
+        r#"  tok: token = literal(value=token, id=11)
+  checked: token = assert(tok, clear, message="unexpected data cycle", label="check", id=12)
+  out: ()"#,
+    );
+    let promise = ir.replace(
+        "  ret selected: bits[8] = identity(a, id=3)",
+        "  arr: bits[8][1] = array(a, id=11)\n  ret selected: bits[8] = array_index(arr, indices=[b], assumed_in_bounds=true, id=3)",
+    );
+    for (invalid, reason) in [
+        (
+            ir.replace("active_low=false", "active_low=true"),
+            "active_low=true",
+        ),
+        (
+            ir.replace("asynchronous=false", "asynchronous=true"),
+            "asynchronous=true",
+        ),
+        (assertion, "do not yet cover assertions"),
+        (promise, "do not yet cover assumed_in_bounds"),
+    ] {
+        fs::write(root.join("invalid.ir"), invalid)?;
+        rejected(verify(root, "invalid.ir", "work", unused).output()?, reason);
+    }
+    Ok(())
+}
+
+/// A second caller can reach the same child through two imported declarations.
+/// Either declaration alone would suffice for physical linking.
+fn check_imported_callers(root: &Path) -> Result<()> {
+    let wrapper = r#"extern block delay(clk, rst, x: u8, y: u8) -> u8;
+pub block apply(clk, x: u8, y: u8) -> u8 {
+    let result = delay(x, y);
+    result
+}
+"#;
+    fs::write(root.join("left.bx"), wrapper)?;
+    fs::write(root.join("right.bx"), wrapper)?;
+    fs::write(
+        root.join("second.bx"),
+        r#"use left;
+use right;
+pub block second(clk, x: u8, y: u8) -> (u8, u8) {
+    let a = left::apply(x, y);
+    let b = right::apply(y, x);
+    (a, b)
+}
+pub block unrelated(clk, x: u8) -> u8 {
+    reg saved: u8 = u8:0;
+    saved := x;
+    saved
+}
+"#,
+    )?;
+    check_link(root, "second.bx", "second", "delay.ir")?;
+
+    // The child is present in the package but unreachable from this top.
+    let mut unrelated = link(root, "second.bx", "unrelated", "delay.ir");
+    stdout(&mut unrelated)?;
+    rejected(unrelated.args(VERIFIED).output()?, "must instantiate");
+
+    // Changing the signedness of one result preserves all physical pins.
+    // Check both orders to catch a linker that checks only the first or last.
+    let signed = r#"extern block delay(clk, rst, x: u8, y: u8) -> s8;
+pub block apply(clk, x: u8, y: u8) -> u8 {
+    let result = delay(x, y);
+    result as u8
+}
+"#;
+    for (left, right) in [(wrapper, signed), (signed, wrapper)] {
+        fs::write(root.join("left.bx"), left)?;
+        fs::write(root.join("right.bx"), right)?;
+        let mut mixed = link(root, "second.bx", "second", "delay.ir");
+        stdout(&mut mixed)?;
+        rejected(mixed.args(VERIFIED).output()?, MISMATCH);
+    }
+    Ok(())
+}
+
+// Verifies: One child proof supports multiple parents and register layouts.
+// Catches: Unused children, conflicting externs or unchecked helpers.
+#[test]
+#[ignore = "requires XLSYNTH_LEAN, exercised in Ubuntu CI"]
+fn standalone_proof_covers_the_child_and_its_helpers_for_multiple_callers() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    example(root)?;
+    fs::write(
+        root.join("pair.ir"),
+        stdout(&mut driver(root, &["bx2ir", "pair.bx"]))?,
+    )?;
+
+    // The same spec and proof work with either private register layout.
+    for (ir, work) in [("pair.ir", "pair"), ("delay.ir", "single")] {
+        let verified = stdout(&mut verify(root, ir, work, &lean))?;
+        fs::write(root.join("contract.json"), verified)?;
+        let linked = check_link(root, "caller.bx", "caller", ir)?;
+        let caller = linked.get_top_block().context("linked caller")?;
+        assert_eq!(caller.instantiations[0].block, "delay");
+        if ir == "delay.ir" {
+            check_imported_callers(root)?;
+            for flag in [
+                "--source-positions",
+                "--source-map-out=map.json",
+                "--reset-active-low",
+                "--reset-asynchronous",
+            ] {
+                let mut command = link(root, "caller.bx", "caller", ir);
+                let reason = if flag.starts_with("--source") {
+                    "--verified-contract"
+                } else {
+                    "active-high reset"
+                };
+                rejected(command.args(VERIFIED).arg(flag).output()?, reason);
+            }
+            assert!(!root.join("map.json").exists());
+            rejected(
+                link(root, "caller.bx", "caller", ir)
+                    .args([
+                        "--module-name",
+                        "bad..root",
+                        "--verified-contract",
+                        "contract.json",
+                    ])
+                    .output()?,
+                "invalid BX module name",
+            );
+        }
+        // BX imports the package through libxls, which can reorder independent
+        // nodes. Use that same serialization for the standalone PIR reader.
+        let source = fs::read_to_string(root.join(ir))?;
+        let package = xlsynth::IrPackage::parse_ir(&source, None)?;
+        fs::write(root.join("candidate.ir"), package.to_string())?;
+        let extracted = stdout(&mut driver(
+            root,
+            &["ir-block-to-lean", "candidate.ir", "--top", "delay"],
+        ))?;
+        assert_eq!(
+            extracted,
+            fs::read_to_string(root.join(work).join("HW.lean"))?
+        );
+    }
+
+    // Changing only the helper still links. The old proof must fail even
+    // with a genuine object from the successful run beside its source.
+    fs::copy(
+        root.join("single/Proof.olean"),
+        root.join("proof/Proof.olean"),
+    )?;
+    let ir = fs::read_to_string(root.join("delay.ir"))?;
+    fs::write(
+        root.join("wrong.ir"),
+        ir.replace("identity(a,", "identity(b,"),
+    )?;
+    stdout(&mut link(root, "caller.bx", "caller", "wrong.ir"))?;
+    rejected(verify(root, "wrong.ir", "changed", &lean).output()?, "rfl");
+
+    fs::write(
+        root.join("proof/Proof.lean"),
+        "import Target\naxiom fake : Target.Satisfies\ntheorem Proof.satisfies : Target.Satisfies := fake\n",
+    )?;
+    rejected(
+        verify(root, "delay.ir", "axiom", &lean).output()?,
+        "unverified axiom",
+    );
+    fs::write(root.join("proof/Spec.lean"), "def Spec.Holds := True\n")?;
+    rejected(
+        verify(root, "delay.ir", "override", &lean).output()?,
+        "collides",
+    );
+    Ok(())
+}
