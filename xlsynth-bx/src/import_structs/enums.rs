@@ -76,8 +76,9 @@ impl ImportedStructs {
                 self.enums.contexts.insert(subject.to_owned(), context);
             }
             let name = export.unwrap_or_else(|| private_name(subject));
-            if let Some(types) = &mut self.written_types {
-                types.record_declaration(&name, subject, &identifier);
+            if self.capture.is_some() {
+                self.written_types
+                    .record_declaration(&name, subject, &identifier);
             }
             (
                 name,

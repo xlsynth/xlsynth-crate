@@ -9,15 +9,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use xlsynth_bx::{
-    CheckedModule, ImportOptions, LinkedStructs, ResetBehavior,
+    CheckedModule, ImportOptions, LinkedStructs, LinkedTypes, ResetBehavior,
     ast::{Module, Stmt, StructArgument, StructDef, Type},
     check::CheckedStmtKind,
 };
 use xlsynth_pir::ir;
 
 use super::source_types::{
-    SourceType, StatefulInterface, StructField, TypeDecl, resolve_aliases, source_shape,
-    split_dslx_name,
+    EnumMember, SourceType, StatefulInterface, StructField, TypeDecl, TypeUse, resolve_aliases,
+    source_shape, split_dslx_name,
 };
 use super::{BlockContext, LeanBlockBundle, project, readable, select_block};
 
@@ -154,14 +154,40 @@ impl<'a> WrittenFields<'a> {
     }
 }
 
-impl CompiledBx {
+/// Pair the written annotation at each use with its concrete checked type.
+/// The same lookup and specialization rules apply before and after lowering.
+pub(super) struct BxTypes<'a> {
+    pub(super) checked: &'a CheckedModule,
+    pub(super) source: &'a Module,
+    pub(super) imports: Option<&'a LinkedTypes>,
+    pub(super) type_use: TypeUse,
+}
+
+impl BxTypes<'_> {
+    pub(super) fn collect(
+        &self,
+        checked: &Type,
+        written: Option<&Type>,
+        declarations: &mut Vec<TypeDecl>,
+    ) -> Result<SourceType> {
+        bx_type(
+            checked,
+            written.map(WrittenType::new),
+            self,
+            declarations,
+            false,
+        )
+    }
+
     /// Follow transparent BX aliases back to the spelling used at their
     /// declaration. Distinct DSLX aliases can share one checked BX layout.
     fn written_type<'a>(&'a self, mut written: WrittenType<'a>) -> WrittenType<'a> {
         while let Type::Named(name) = written.ty {
             if let Some(argument) = written.scope.and_then(|scope| scope.argument(name)) {
                 written = argument;
-            } else if let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name) {
+            } else if self.type_use == TypeUse::Readable
+                && let Some(alias) = self.source.type_aliases.iter().find(|a| a.name == *name)
+            {
                 written = WrittenType::new(&alias.ty);
             } else {
                 break;
@@ -169,7 +195,9 @@ impl CompiledBx {
         }
         written
     }
+}
 
+impl CompiledBx {
     /// Borrow the warnings from checking the BX source that produced this
     /// package.
     ///
@@ -454,6 +482,12 @@ impl CompiledBx {
                 .collect()
         };
         let ports = |port| (graph.port_name(port), graph.port_type(port));
+        let types = BxTypes {
+            checked: &self.checked,
+            source: &self.source,
+            imports: Some(&self.imported_structs),
+            type_use: TypeUse::Readable,
+        };
         let read_type = |kind: &str,
                          name: &str,
                          ty: &Type,
@@ -461,7 +495,7 @@ impl CompiledBx {
                          decls: &mut Vec<TypeDecl>| {
             Ok((
                 name.to_owned(),
-                bx_type(ty, written, self, decls, shared)
+                bx_type(ty, written, &types, decls, shared)
                     .with_context(|| format!("BX {kind} {name}"))?,
             ))
         };
@@ -539,8 +573,8 @@ impl CompiledBx {
             )
         })
         .collect();
-        let written_result = self.written_type(WrittenType::new(&source.result));
-        let outputs = if let Some(ty) = self.import_type(
+        let written_result = types.written_type(WrittenType::new(&source.result));
+        let outputs = if let Some(ty) = types.import_type(
             Some(written_result.ty),
             &checked.result,
             &mut declarations,
@@ -561,7 +595,7 @@ impl CompiledBx {
                 .map(|f| (f.name.clone(), f.source_type.clone()))
                 .collect()
         } else {
-            let fields = self.written_fields(written_result);
+            let fields = types.written_fields(written_result);
             checked
                 .output_ports
                 .iter()
@@ -597,7 +631,9 @@ impl CompiledBx {
             },
         ))
     }
+}
 
+impl BxTypes<'_> {
     /// Use the written annotation where available. A specialization can
     /// instead bind a parameter to a checked native struct. Resolve it
     /// before splitting a struct result into its individual output ports.
@@ -608,10 +644,14 @@ impl CompiledBx {
         declarations: &mut Vec<TypeDecl>,
         shared: bool,
     ) -> Result<Option<SourceType>> {
-        if let Some(import) = written.and_then(|w| self.imported_structs.get(w, ty)) {
-            return super::helper_types::imported_struct(import, declarations).map(Some);
+        let Some(imports) = self.imports else {
+            return Ok(None);
+        };
+        if let Some(import) = written.and_then(|w| imports.get(w, ty)) {
+            return super::helper_types::imported_type(import, self.type_use, declarations)
+                .map(Some);
         }
-        if shared && let Some(import) = self.imported_structs.instance_witness(ty) {
+        if shared && let Some(import) = imports.instance_witness(ty) {
             return super::helper_types::imported_instance(import, declarations).map(Some);
         }
         Ok(None)
@@ -646,7 +686,7 @@ impl CompiledBx {
 fn bx_type(
     ty: &Type,
     written: Option<WrittenType<'_>>,
-    module: &CompiledBx,
+    module: &BxTypes<'_>,
     declarations: &mut Vec<TypeDecl>,
     shared: bool,
 ) -> Result<SourceType> {
@@ -658,7 +698,52 @@ fn bx_type(
     if let Some(ty) = module.import_type(written.map(|w| w.ty), ty, declarations, shared)? {
         return Ok(ty);
     }
+    if module.type_use == TypeUse::Contract
+        && let Some(Type::Named(name)) = written.map(|w| w.ty)
+        && let Some(alias) = module.source.type_aliases.iter().find(|a| a.name == *name)
+    {
+        if !declarations.iter().any(|decl| decl.name() == name) {
+            let target = bx_type(
+                ty,
+                Some(WrittenType::new(&alias.ty)),
+                module,
+                declarations,
+                shared,
+            )?;
+            declarations.push(TypeDecl::Alias {
+                name: name.clone(),
+                target,
+            });
+        }
+        return Ok(SourceType::Alias { name: name.clone() });
+    }
     Ok(match ty {
+        Type::Bits { width, .. } if module.type_use == TypeUse::Contract => {
+            SourceType::Bits { width: *width }
+        }
+        Type::Enum { name, width, .. } if module.type_use == TypeUse::Contract => {
+            if !declarations.iter().any(|decl| decl.name() == name) {
+                let decl = module
+                    .checked
+                    .enums()
+                    .get(name)
+                    .with_context(|| format!("missing checked enum '{name}'"))?;
+                let members = decl
+                    .members
+                    .iter()
+                    .map(|(member, bits)| EnumMember {
+                        name: member.clone(),
+                        value: bits.clone(),
+                    })
+                    .collect();
+                declarations.push(TypeDecl::Enum {
+                    name: name.clone(),
+                    width: *width,
+                    members,
+                });
+            }
+            SourceType::Enum { name: name.clone() }
+        }
         Type::Bool
         | Type::Bits {
             signed: false,

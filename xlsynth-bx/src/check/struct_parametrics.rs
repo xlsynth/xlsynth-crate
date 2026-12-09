@@ -13,7 +13,7 @@ use crate::ast::{
 };
 use crate::builtin::BuiltinOp;
 use crate::bx_import::library_item;
-use crate::import_structs::LinkedStructs;
+use crate::import_structs::LinkedTypes;
 pub(super) use crate::typed::BoundParametricArgument as BoundStructArgument;
 use crate::typed::{BoundParametricValue, TypedExpr, bits};
 
@@ -212,7 +212,7 @@ impl StructName {
     }
 }
 
-impl LinkedStructs {
+impl LinkedTypes {
     /// Render a BX specialization for use across independent compilations.
     ///
     /// The template retains its linker prefix, if any. Every nominal argument

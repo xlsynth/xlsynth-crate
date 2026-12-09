@@ -79,18 +79,25 @@ impl ImportNames {
 /// Source identities retained after checking BX against its DSLX imports.
 #[derive(Default)]
 pub(crate) struct CapturedSources {
-    pub(crate) types: LinkedStructs,
+    pub(crate) types: LinkedTypes,
     pub(crate) names: Option<ImportNames>,
     pub(crate) modules: BTreeSet<String>,
 }
 
-/// Source identities for concrete structs in a linked, checked BX module.
+/// Which imported annotations to retain when checking BX source.
+#[derive(Clone, Copy)]
+pub(crate) enum TypeCapture {
+    Structs,
+    All,
+}
+
+/// Checked DSLX annotations grouped by concrete BX type and written spelling.
 ///
 /// One spelling (such as `words::Word<N>`) can have several concrete instances.
-/// Conversely, distinct aliases can name the same concrete struct.
+/// Conversely, distinct aliases can name the same concrete type.
 #[derive(Default)]
-pub struct LinkedStructs {
-    by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+pub struct LinkedTypes {
+    by_instance: HashMap<Type, BTreeMap<String, crate::LinkedType>>,
     pub(crate) specializations: BTreeMap<String, BxSpecialization>,
     /// A DSLX record or enum can be exposed under an alias from another
     /// module. Keep the declaring name when the checked key differs.
@@ -103,7 +110,7 @@ pub(crate) struct BxSpecialization {
     pub(crate) arguments: Vec<BoundParametricArgument>,
 }
 
-impl LinkedStructs {
+impl LinkedTypes {
     fn record_declaration(&mut self, key: &str, subject: &str, identifier: &str) {
         let declaration = format!("{subject}::{identifier}");
         if key != declaration {
@@ -111,22 +118,19 @@ impl LinkedStructs {
         }
     }
 
-    /// Look up a written BX annotation alongside the type it resolved to.
-    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
-        let Type::Named(name) = checked else {
-            return None;
-        };
-        self.by_instance.get(name)?.get(&written.to_string())
+    /// Look up a written reference to a DSLX type and its checked BX instance.
+    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedType> {
+        self.by_instance.get(checked)?.get(&written.to_string())
     }
 
     /// Obtain a checked witness for a concrete DSLX struct when a generic
     /// parameter has no written import spelling. Use its resolved native
     /// type, since the annotation itself may be one of several aliases.
     pub fn instance_witness(&self, checked: &Type) -> Option<&crate::LinkedStruct> {
-        let Type::Named(name) = checked else {
+        if !matches!(checked, Type::Named(_)) {
             return None;
-        };
-        self.by_instance.get(name)?.values().next()
+        }
+        self.by_instance.get(checked)?.values().next()
     }
 }
 
@@ -153,7 +157,8 @@ pub(crate) struct ImportedStructs {
     /// The canonical BX type, including declaration identities, selects the
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
-    pub(crate) written_types: Option<LinkedStructs>,
+    pub(crate) capture: Option<TypeCapture>,
+    written_types: LinkedTypes,
     named_layouts: BTreeMap<String, usize>,
     /// Concrete receivers whose trait lists require native validation on first
     /// use.
@@ -263,7 +268,8 @@ impl ImportedStructs {
             struct_formal_types: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
-            written_types: None,
+            capture: None,
+            written_types: LinkedTypes::default(),
             reflected_aliases: BTreeMap::new(),
             aggregate_spellings: HashMap::new(),
             value_spellings: HashMap::new(),
@@ -796,7 +802,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     /// of all imports.
     pub(crate) fn take_sources(&mut self) -> CapturedSources {
         CapturedSources {
-            types: self.written_types.take().unwrap_or_default(),
+            types: std::mem::take(&mut self.written_types),
             names: self.files.clone().map(ImportNames),
             modules: self.graph.sources().map(|s| s.subject.clone()).collect(),
         }
@@ -807,19 +813,13 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     pub(crate) fn record_written_type(
         &mut self,
         written: &Type,
-        instance: &str,
+        instance: &Type,
         subject: &str,
         member: &str,
         values: Option<&[BoundParametricValue]>,
         data: &mut ImportData,
     ) -> Result<(), String> {
-        let key = written.to_string();
-        if self
-            .written_types
-            .as_ref()
-            .and_then(|types| types.by_instance.get(instance))
-            .is_some_and(|types| types.contains_key(&key))
-        {
+        if self.written_types.get(written, instance).is_some() {
             return Ok(());
         }
         let spelling = match values {
@@ -834,14 +834,12 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         let module = self.check_probe(&source, &name, data)?;
         let annotation = probe_function(&module)?.get_param(0).get_type_annotation();
         self.written_types
-            .as_mut()
-            .expect("capture enabled")
             .by_instance
-            .entry(instance.to_owned())
+            .entry(instance.clone())
             .or_default()
             .insert(
-                key,
-                crate::LinkedStruct {
+                written.to_string(),
+                crate::LinkedType {
                     module,
                     annotation,
                     module_names: ImportNames(
@@ -1310,10 +1308,9 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 subject.unwrap_or(&owner)
             )
         });
-        if template.is_none()
-            && let Some(types) = &mut self.written_types
-        {
-            types.record_declaration(&name, subject.unwrap_or(&owner), &identifier);
+        if template.is_none() && self.capture.is_some() {
+            self.written_types
+                .record_declaration(&name, subject.unwrap_or(&owner), &identifier);
         }
         let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
