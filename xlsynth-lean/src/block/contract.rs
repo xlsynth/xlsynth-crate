@@ -3,6 +3,11 @@
 //! Generate a Lean interface from a BX extern without an implementation.
 
 mod interface;
+mod link;
+mod verify;
+
+pub use link::ResolvedContract;
+pub use verify::{BlockProof, VerifiedImplementation};
 
 use anyhow::{Context, Result, ensure};
 use xlsynth_bx::{
@@ -10,7 +15,6 @@ use xlsynth_bx::{
     ast::{ExternBlock, Module},
     check::output_ports,
 };
-use xlsynth_pir::ir_utils::is_valid_identifier_name;
 
 use super::{library_notation, raw};
 
@@ -38,19 +42,17 @@ impl<'a> ExternContract<'a> {
         root: &'a str,
         name: &str,
     ) -> Result<Self> {
-        ensure!(
-            root.split('.').all(is_valid_identifier_name),
-            "invalid BX module name '{root}'"
-        );
         let mut matches = module.extern_blocks().iter().filter(|b| b.name == name);
         let decl = matches
             .next()
             .with_context(|| format!("no extern block '{name}'"))?;
-        ensure!(matches.next().is_none(), "ambiguous extern block '{name}'");
-        ensure!(
-            decl.clock.is_some() && decl.reset.is_some(),
-            "block proofs require a clock and synchronous active-high reset"
-        );
+        let canonical = ResolvedContract::new(module, root, decl)?;
+        for other in matches {
+            ensure!(
+                ResolvedContract::new(module, root, other)? == canonical,
+                "conflicting declarations of extern block '{name}'"
+            );
+        }
         Ok(Self {
             module,
             source,
