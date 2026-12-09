@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use fifo_flops::ram_depth;
+use fifo_flops_invariant::represents_queue;
+use flow_buffer_block::{Output, br_flow_buffer, shallow_core, fifo_core};
+
+// Even invalid data passes through. Holding the downstream offer through a
+// stall at depth zero therefore requires the upstream to hold its offer.
+#[invariant]
+block passthrough(clk, rst, push_valid: bool, push_data: u5, pop_ready: bool) -> bool {
+    let wires = Output<5> { push_ready: pop_ready, pop_valid: push_valid, pop_data: push_data };
+    let a = br_flow_buffer<0, 5, false, false>(push_valid, push_data, pop_ready);
+    let b = br_flow_buffer<0, 5, false, true>(push_valid, push_data, pop_ready);
+    let c = br_flow_buffer<0, 5, true, false>(push_valid, push_data, pop_ready);
+    let d = br_flow_buffer<0, 5, true, true>(push_valid, push_data, pop_ready);
+    wires == a && wires == b && wires == c && wires == d
+}
+
+// The head is checked at the ports. Relate all other live words to their
+// physical slots so the proof can advance even from a completely full queue.
+block matches_queue<D: u32, W: u32, REGISTER_PUSH: bool, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: bits[W], pop_ready: bool, count: u32, words: bits[W][D],
+     expected: Output<W>) -> bool {
+    let (state, ports) = const if D <= 2 {
+        shallow_core<D, W, REGISTER_PUSH, REGISTER_POP>(push_valid, push_data, pop_ready)
+    } else {
+        fifo_core<D, W, REGISTER_POP>(push_valid, push_data, pop_ready)
+    };
+    let live = const if D <= 2 {
+        state.head_valid == (count != 0) && state.tail_valid == (count == 2) &&
+        (!state.tail_valid || state.tail_data == words[D - 1])
+    } else {
+        represents_queue<D, W, {ram_depth(D, true, REGISTER_POP)}, REGISTER_POP>(
+            state, count, words, REGISTER_POP && count != 0)
+    };
+    live && ports.push_ready == expected.push_ready && ports.pop_valid == expected.pop_valid &&
+    (!expected.pop_valid || ports.pop_data == expected.pop_data)
+}
+
+// A reset edge empties the queue. Only positions below count are live.
+// The model advances independently of the implementation's ports.
+block queue_contract<D: u32, W: u32, REGISTER_PUSH: bool, REGISTER_POP: bool>
+    (clk, push_valid: bool, push_data: bits[W], other_data: bits[W], pop_ready: bool) -> bool {
+    reg count: u32 = 0;
+    reg words: bits[W][D];
+    let empty = count == 0;
+    let ready = count < D || (!REGISTER_PUSH && pop_ready);
+    let valid = !empty || (!REGISTER_POP && push_valid);
+    let head = if empty { push_data } else { words[0] };
+    let push = push_valid && ready;
+    let pop = valid && pop_ready;
+    count := count + (push as u32) - (pop as u32);
+
+    // Drop a popped head, then append any accepted word that did not bypass.
+    let shift = pop && !empty;
+    let append = push && !(empty && pop);
+    let kept = count - (shift as u32);
+    words := map(0..D, |i| {
+        let next = if shift && i + 1 < D { i + 1 } else { i };
+        if append && kept == i { push_data } else { words[next] }
+    });
+
+    // Independent unreset payloads and independent inputs on idle or
+    // rejected pushes must produce the same controls and valid data.
+    let expected = Output<W> { push_ready: ready, pop_valid: valid, pop_data: head };
+    let first = matches_queue<D, W, REGISTER_PUSH, REGISTER_POP>(
+        push_valid, push_data, pop_ready, count, words, expected);
+    let second = matches_queue<D, W, REGISTER_PUSH, REGISTER_POP>(
+        push_valid, if push { push_data } else { other_data }, pop_ready, count, words, expected);
+
+    // Push valid implies pop valid now or by the next cycle. Stalls keep the same
+    // head even if the producer changes its inputs. Reset cancels both checks.
+    reg pending: bool = false;
+    reg stalled: bool = false;
+    reg previous: bits[W];
+    pending := push_valid && !valid;
+    stalled := valid && !pop_ready;
+    previous := head;
+    let progress = (!pending || valid) && (!stalled || (valid && head == previous));
+
+    // Once pushes stop, D ready cycles drain the queue even with stalls between them.
+    reg budget: u32 = D;
+    budget := if push { D } else if pop_ready && budget != 0 { budget - 1 } else { budget };
+    count <= budget && budget <= D && first && second && progress
+}
+
+#[invariant]
+block one_none(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<1, 5, false, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block one_fwd(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<1, 5, false, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block one_rev(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<1, 5, true, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block two_none(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<2, 5, false, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block two_fwd(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<2, 5, false, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block two_rev(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<2, 5, true, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block two_both(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<2, 5, true, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block three_bypass(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<3, 5, true, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block three_registered(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<3, 5, true, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block four_bypass(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<4, 5, true, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block four_registered(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<4, 5, true, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block five_bypass(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<5, 5, true, false>(push_valid, push_data, other_data, pop_ready);
+    ok
+}
+
+#[invariant]
+block five_registered(clk, rst, push_valid: bool, push_data: u5, other_data: u5, pop_ready: bool) -> bool {
+    let ok = queue_contract<5, 5, true, true>(push_valid, push_data, other_data, pop_ready);
+    ok
+}

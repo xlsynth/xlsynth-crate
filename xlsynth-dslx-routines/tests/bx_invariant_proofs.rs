@@ -174,6 +174,30 @@ fn credit_receiver_conserves_credits_and_forwards_all_flows() -> Result<(), Box<
 }
 
 #[test]
+fn flow_buffers_implement_an_ordered_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_buffer_invariant",
+        &[
+            "passthrough",
+            "one_none",
+            "one_fwd",
+            "one_rev",
+            "two_none",
+            "two_fwd",
+            "two_rev",
+            "two_both",
+            "three_bypass",
+            "three_registered",
+            "four_bypass",
+            "four_registered",
+            "five_bypass",
+            "five_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn bypass_flow_register_preserves_the_queue() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_reg_none_invariant",
