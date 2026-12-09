@@ -95,6 +95,27 @@ In `br_ecc_sed_encoder`, the consumer observes the codeword when `enc_valid` is 
 
 In `br_ecc_sed_decoder`, `dec_valid` guards the received codeword, its low data bits, and both error flags. Odd parity sets both flags, and the decoder forwards the received bits unchanged even when it detects an error. With both registers disabled, the raw outputs follow the live codeword even when `rcv_valid` is low. Each enabled stage adds one cycle and captures its payload when its incoming valid is high. Synchronous reset clears the registered valids. [Parity decoder](src/dslx/ecc_sed_decoder.x) · [Clocked decoder](src/dslx/ecc_sed_decoder_block.bx)
 
+### Allocating and returning IDs
+
+[`br_tracker_freelist<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>`](src/dslx/tracker_freelist_block.bx) tracks `N` IDs with up to `A` allocations and `D` returns per cycle. It requires `N > A >= 1` and `D >= 1`. The defaults are two IDs, one port each way, registered allocation, no preallocated IDs, and no bypass.
+
+- The caller takes the first `min(alloc_receivable, alloc_sendable)` IDs, starting at lane zero. Every offered ID is observable, even during a stall. The [bitmap transition](src/dslx/tracker_freelist.x) selects the lowest eligible IDs first. A registered stage appends them behind any unconsumed IDs. A direct offer can change under backpressure.
+- Each set bit of `dealloc_valid` qualifies one return ID. Valid IDs must be in range, distinct, and owned by the caller at the start of the cycle. Inactive ports can carry arbitrary IDs. With direct allocation and bypass, an ID can be returned and taken in the same cycle and remains owned.
+- A synchronous reset edge restores ownership to the `PREALLOCATED` bitmap and empties the allocation stage and count pipeline. Outputs remain live up to the edge. The single-lane forward register can capture an ID on that edge even though it clears validity. Ignore its ID when `alloc_sendable = 0`. Unused lanes in the other modes are zero after reset.
+
+| `REGISTER_ALLOC` | `BYPASS` | Minimum cycles from return to offer |
+|---|---|---:|
+| false | true | 0 |
+| false | false | 1 |
+| true | true | 1 |
+| true | false | 2 |
+
+`dealloc_count` counts valid return ports after `COUNT_DELAY` cycles. The delay ranges from zero to the latency in the table and defaults to that latency. If the count is used to return credits early, allow another `latency - COUNT_DELAY` cycles before spending those credits.
+
+The [DSLX contract](tests/tracker_freelist_contract.x) checks both bypass settings against an ascending scan. The [BX invariant](tests/tracker_freelist_invariant.bx) checks that every ID is either owned, staged, or free in the bitmap, with no overlap. On legal returns it checks order, uniqueness, and count timing. Returning `k` IDs guarantees at least `min(k, A)` offers at the latency in the table unless reset intervenes. This is a capacity guarantee. Priority and already staged IDs determine which IDs appear.
+
+The [first-cycle regression](tests/tracker_freelist_test.bx) returns a preallocated ID immediately after reset. With registered allocation and bypass, this can exceed [Bedrock’s encoder assertion bound](https://github.com/xlsynth/bedrock-rtl/blob/ce71c1da052f8f1b38cc0d51bffa582f2ec0d563/tracker/rtl/br_tracker_freelist.sv#L182-L201). The bound has no effect on selection. The port accepts the return and preserves both IDs.
+
 ### How to prove the valid-guarded property
 
 Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.

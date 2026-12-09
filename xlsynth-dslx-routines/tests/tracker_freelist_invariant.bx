@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use multi_xfer_reg_fwd::State;
+use multi_xfer_reg_fwd_contract::model;
+use tracker_freelist::{count_width, id_width};
+use tracker_freelist_block::tracker_freelist_core;
+use tracker_freelist_model::{pick, returns, size, taken};
+
+// The owner set changes only on public transfers. The reference queue
+// keeps the unconsumed suffix, then appends the lowest eligible IDs.
+block ownership_and_order
+    <N: u32, A: u32, D: u32, REGISTER_ALLOC: bool, PREALLOCATED: bits[N], BYPASS: bool,
+     COUNT_DELAY: u32>
+    (clk, budget: bits[count_width(A)], valid: bits[D], ids: bits[id_width(N)][D]) -> bool {
+    reg owned: bits[N] = PREALLOCATED;
+    reg queue: State<A, {id_width(N)}> = zero!<State<A, {id_width(N)}>>();
+
+    // Preserve every legal input. An out-of-range or duplicate ID contributes
+    // no new member to the set, so it makes the set smaller than the port count.
+    let requested = returns<N, D>(valid, ids);
+    let legal = (requested & !owned) == 0 && size(requested) == size(valid);
+    let allowed = if legal { valid } else { 0 };
+    let returned = if legal { requested } else { 0 };
+    let (free, ports) = tracker_freelist_core<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>(
+        budget, allowed, ids);
+
+    let staged = if REGISTER_ALLOC { taken<N, A>(queue.count, queue.data) } else { 0 };
+    let unstaged = !(owned | staged);
+    let partition = free == unstaged && (owned & staged) == 0;
+    let eligible = if BYPASS { unstaged | returned } else { unstaged };
+    let (count, candidates) = pick<N, A>(eligible);
+    let (_, next_queue) = model<A, {id_width(N)}>(queue, count, candidates, budget);
+    queue := next_queue;
+    let (expected, order) = if REGISTER_ALLOC { (queue.count, queue.data) }
+                            else { (count, candidates) };
+
+    // Only the empty single-entry forward register has unspecified data.
+    let sendable = ports.alloc_sendable;
+    let matches = sendable == expected &&
+                  ((REGISTER_ALLOC && A == 1 && expected == 0) || ports.alloc_entry_id == order);
+    let offered = taken<N, A>(sendable, ports.alloc_entry_id);
+    let unavailable = if BYPASS && !REGISTER_ALLOC { owned & !returned } else { owned };
+    let safe = size(offered) == (sendable as u32) && (offered & unavailable) == 0;
+    let accepted = if budget < sendable { budget } else { sendable };
+    let allocated = taken<N, A>(accepted, ports.alloc_entry_id);
+    owned := (owned & !returned) | allocated;
+
+    // A previously free ID left after transfers guarantees an offer next cycle.
+    reg pending: bool = false;
+    pending := !and_reduce(owned | allocated);
+    let progress = !pending || sendable != 0;
+
+    // Returning k IDs guarantees at least min(k, A) offers at the cut-through
+    // latency, even when the count is reported earlier. Reset clears this history.
+    reg last: u32 = 0;
+    reg earlier: u32 = 0;
+    let now = size(allowed);
+    last := now;
+    earlier := last;
+    let history = [now, last, earlier];
+    let due = history[(REGISTER_ALLOC as u32) + (!BYPASS as u32)];
+    let timely = (sendable as u32) >= due || (sendable as u32) == A;
+    partition && matches && safe && progress && timely &&
+    (ports.dealloc_count as u32) == history[COUNT_DELAY]
+}
+
+#[invariant]
+block default_single(clk, rst, budget: u1, valid: u1, ids: u1[1]) -> bool {
+    let ok = ownership_and_order<2, 1, 1, true, 0, false, 2>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block single_bypass(clk, rst, budget: u1, valid: u2, ids: u2[2]) -> bool {
+    let ok = ownership_and_order<3, 1, 2, true, 0b101, true, 0>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block single_direct(clk, rst, budget: u1, valid: u2, ids: u2[2]) -> bool {
+    let ok = ownership_and_order<3, 1, 2, false, 0b101, false, 0>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block registered(clk, rst, budget: u2, valid: u3, ids: u3[3]) -> bool {
+    let ok = ownership_and_order<5, 2, 3, true, 0b10101, false, 1>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block registered_early_count(clk, rst, budget: u2, valid: u2, ids: u2[2]) -> bool {
+    let ok = ownership_and_order<4, 3, 2, true, 0, false, 0>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block registered_bypass(clk, rst, budget: u2, valid: u3, ids: u3[3]) -> bool {
+    let ok = ownership_and_order<5, 2, 3, true, 0b10101, true, 1>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block direct(clk, rst, budget: u2, valid: u3, ids: u3[3]) -> bool {
+    let ok = ownership_and_order<5, 2, 3, false, 0b10101, false, 1>(budget, valid, ids);
+    ok
+}
+
+#[invariant]
+block direct_bypass(clk, rst, budget: u2, valid: u4, ids: u2[4]) -> bool {
+    let ok = ownership_and_order<3, 2, 4, false, 0b111, true, 0>(budget, valid, ids);
+    ok
+}
