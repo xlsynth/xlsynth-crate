@@ -51,13 +51,12 @@ pub fn transfer
     ) {
     const_assert!(MAX_CREDIT >= D);
 
-    let (ports, fifo) = fifo_ctrl_1r1w::fifo_ctrl_1r1w_step<
-        D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
-        state.fifo, false, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
-    let (credit, receiver) = credit_receiver::credit_receiver_step<
+    let (ports, fifo) = fifo_ctrl_1r1w::transfer<D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
+        state.fifo, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
+    let (credit, receiver) = credit_receiver::transfer<
         1, W, MAX_CREDIT, 1, 1, REGISTER_PUSH, WITHHOLD>(
-        state.receiver, false, false, push_credit_stall, push_valid, [push_data],
-        ports.pop_valid && pop_ready, 0, credit_withhold_push);
+        state.receiver, push_credit_stall, push_valid, [push_data], ports.pop_valid && pop_ready,
+        credit_withhold_push);
     let output = Output<D, W, RAM_DEPTH, MAX_CREDIT> {
         push_receiver_in_reset: credit.push_receiver_in_reset,
         push_credit: credit.push_credit,
@@ -80,22 +79,6 @@ pub fn transfer
         ram_rd_addr: ports.ram_rd_addr,
     };
     (output, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver })
-}
-
-/// Empty the FIFO and reload the credit pool, keeping the proposed payloads.
-pub fn reset_control
-    <D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, REGISTER_POP: bool, MAX_CREDIT: u32>
-    (proposed: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT>,
-     initial: bits[credit_receiver::credit_width(MAX_CREDIT)], receiver_in_reset: bool)
-    -> State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> {
-    State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> {
-        fifo: fifo_ctrl_1r1w::reset_control(proposed.fifo),
-        receiver: credit_receiver::State<MAX_CREDIT, 1> {
-            credit_count: initial,
-            push_credit: false,
-            push_receiver_in_reset: receiver_in_reset,
-        },
-    }
 }
 
 /// Transition for Bedrock's br_fifo_ctrl_1r1w_push_credit. Returns the outputs
@@ -132,10 +115,12 @@ pub fn fifo_ctrl_1r1w_push_credit_step
         push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
         ..ports
     };
-    let next = if flush {
-        reset_control(proposed, credit_initial_push, REGISTER_PUSH && rst)
-    } else {
-        proposed
+    let fifo = if flush { fifo_ctrl_1r1w::reset_control(proposed.fifo) } else { proposed.fifo };
+    let receiver = credit_receiver::State<MAX_CREDIT, 1> {
+        credit_count: if flush { credit_initial_push } else { proposed.receiver.credit_count },
+        push_receiver_in_reset: REGISTER_PUSH && rst,
+        ..proposed.receiver
     };
+    let next = State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver };
     (output, next)
 }

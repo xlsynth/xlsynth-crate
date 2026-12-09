@@ -14,16 +14,9 @@ pub struct Output<W: u32, N: u32> {
     out_stages: bits[W * (N + 1)],
 }
 
-/// Transition function for br_delay_valid. Given the before-state and inputs,
-/// returns the output taps for that state and the after-state.
-///
-/// Each stage takes its predecessor's payload if the predecessor is valid and
-/// otherwise keeps its own. FIRST_STAGE_UNGATED makes the first stage take
-/// in_data on every transition. With rst set, all after-state valid bits clear
-/// and the payloads follow the same update rule. With N == 0, the input is the only tap.
-pub fn delay_valid_step<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
-    (state: State<W, N>, rst: bool, in_valid: bool, in_data: bits[W])
-    -> (Output<W, N>, State<W, N>) {
+/// Computes the live taps and advances the stages before any reset of validity.
+pub fn transfer<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
+    (state: State<W, N>, in_valid: bool, in_data: bits[W]) -> (Output<W, N>, State<W, N>) {
     const_assert!(W >= 1);
     let out_valid_stages = state.valid ++ in_valid;
     let out_stages = state.data ++ in_data;
@@ -40,8 +33,23 @@ pub fn delay_valid_step<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
             data
         }
     }(state.data);
-    let valid = if rst { 0 } else { out_valid_stages as bits[N] };
+    let valid = out_valid_stages as bits[N];
     (output, State<W, N> { valid, data })
+}
+
+/// Transition function for br_delay_valid. Given the before-state and inputs,
+/// returns the output taps for that state and the after-state.
+///
+/// Each stage takes its predecessor's payload if the predecessor is valid and
+/// otherwise keeps its own. FIRST_STAGE_UNGATED makes the first stage take
+/// in_data on every transition. With rst set, all after-state valid bits clear
+/// and the payloads follow the same update rule. With N == 0, the input is the only tap.
+pub fn delay_valid_step<W: u32, N: u32, FIRST_STAGE_UNGATED: bool = {false}>
+    (state: State<W, N>, rst: bool, in_valid: bool, in_data: bits[W])
+    -> (Output<W, N>, State<W, N>) {
+    let (output, next) = transfer<W, N, FIRST_STAGE_UNGATED>(state, in_valid, in_data);
+    let valid = if rst { 0 } else { next.valid };
+    (output, State<W, N> { valid, ..next })
 }
 
 /// Checks each tap and the after-state against the predecessor in the before-state.

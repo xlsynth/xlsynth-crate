@@ -2,8 +2,10 @@
 
 #![allow(block_reset_signal)]
 
+use credit_receiver;
 use credit_receiver::credit_width;
-use fifo_ctrl_1r1w_push_credit::{State, Output, transfer, reset_control};
+use fifo_ctrl_1r1w::reset_control;
+use fifo_ctrl_1r1w_push_credit::{State, Output, transfer};
 
 // Exposes the before-state for the queue and credit conservation proof.
 // The core reads rst to block pushes and new credit releases immediately
@@ -26,11 +28,13 @@ pub block fifo_ctrl_1r1w_push_credit_core
         push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
         ..ports
     };
-    state := if flush {
-        reset_control(proposed, credit_initial_push, REGISTER_PUSH && rst)
-    } else {
-        proposed
+    let fifo = if flush { reset_control(proposed.fifo) } else { proposed.fifo };
+    let receiver = credit_receiver::State<MAX_CREDIT, 1> {
+        credit_count: if flush { credit_initial_push } else { proposed.receiver.credit_count },
+        push_receiver_in_reset: REGISTER_PUSH && rst,
+        ..proposed.receiver
     };
+    state := State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP, MAX_CREDIT> { fifo, receiver };
     (state, output)
 }
 

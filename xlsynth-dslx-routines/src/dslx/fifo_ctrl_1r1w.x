@@ -57,22 +57,12 @@ pub fn reset_control<D: u32, W: u32, RAM_DEPTH: u32, LATENCY: u32, REGISTER_POP:
     }
 }
 
-/// Transition for Bedrock's single-clock br_fifo_ctrl_1r1w. Returns the
-/// outputs for the before-state and inputs, then the after-state.
-///
-/// The RAM accepts every request. A read samples the addressed word on
-/// issue, sees writes from the preceding cycle and returns exactly LATENCY
-/// cycles later. Reset flushes pending responses and empties the FIFO.
-/// It leaves the RAM write interface and staging payload enables active.
-///
-/// Full blocks a push even on a pop. With bypass, a push into an empty
-/// FIFO reaches pop in REGISTER_POP cycles. Without bypass it takes
-/// 1 + LATENCY + REGISTER_POP cycles. In that case !empty can precede pop_valid.
-pub fn fifo_ctrl_1r1w_step
+/// Computes the FIFO ports and proposed next state before any control reset.
+pub fn transfer
     <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
      REGISTER_POP: bool = {false}>
-    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, rst: bool, push_valid: bool,
-     push_data: bits[W], pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, push_valid: bool, push_data: bits[W],
+     pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
     -> (Output<D, W, RAM_DEPTH>, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>) {
     const STAGED = LATENCY != 0 || REGISTER_POP;
     const S = LATENCY + 1;
@@ -82,10 +72,9 @@ pub fn fifo_ctrl_1r1w_step
     type Addr = bits[ram_addr_decoder::addr_width(RAM_DEPTH)];
 
     let (pop_valid, pop_data, bypass_ready, ram_rd_addr_valid, stage) = if STAGED {
-        let (ports, next) = fifo_staging_buffer::fifo_staging_buffer_step<
-            D, W, LATENCY, S, BYPASS, REGISTER_POP>(
-            state.stage, false, state.items, BYPASS && push_valid,
-            if BYPASS { push_data } else { 0 }, true, ram_rd_data_valid, ram_rd_data, pop_ready);
+        let (ports, next) = fifo_staging_buffer::transfer<D, W, LATENCY, S, BYPASS, REGISTER_POP>(
+            state.stage, state.items, BYPASS && push_valid, if BYPASS { push_data } else { 0 },
+            true, ram_rd_data_valid, ram_rd_data, pop_ready);
         (ports.pop_valid, ports.pop_data, ports.bypass_ready, ports.ram_rd_addr_valid, next)
     } else {
         // A stalled head is reread until popped. An empty push that cannot
@@ -154,5 +143,27 @@ pub fn fifo_ctrl_1r1w_step
         full: if push || pop { full_next } else { state.full },
         stage,
     };
-    (output, if rst { reset_control(next) } else { next })
+    (output, next)
+}
+
+/// Transition for Bedrock's single-clock br_fifo_ctrl_1r1w. Returns the
+/// outputs for the before-state and inputs, then the after-state.
+///
+/// The RAM accepts every request. A read samples the addressed word on
+/// issue, sees writes from the preceding cycle and returns exactly LATENCY
+/// cycles later. Reset flushes pending responses and empties the FIFO.
+/// It leaves the RAM write interface and staging payload enables active.
+///
+/// Full blocks a push even on a pop. With bypass, a push into an empty
+/// FIFO reaches pop in REGISTER_POP cycles. Without bypass it takes
+/// 1 + LATENCY + REGISTER_POP cycles. In that case !empty can precede pop_valid.
+pub fn fifo_ctrl_1r1w_step
+    <D: u32, W: u32, RAM_DEPTH: u32 = {D}, LATENCY: u32 = {0}, BYPASS: bool = {true},
+     REGISTER_POP: bool = {false}>
+    (state: State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>, rst: bool, push_valid: bool,
+     push_data: bits[W], pop_ready: bool, ram_rd_data_valid: bool, ram_rd_data: bits[W])
+    -> (Output<D, W, RAM_DEPTH>, State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP>) {
+    let (output, proposed) = transfer<D, W, RAM_DEPTH, LATENCY, BYPASS, REGISTER_POP>(
+        state, push_valid, push_data, pop_ready, ram_rd_data_valid, ram_rd_data);
+    (output, if rst { reset_control(proposed) } else { proposed })
 }

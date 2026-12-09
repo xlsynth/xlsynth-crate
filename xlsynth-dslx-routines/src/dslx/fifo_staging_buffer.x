@@ -81,16 +81,11 @@ fn advance<N: u32>(ptr: bits[N], step: bool) -> bits[N] {
     if step { (ptr << 1) | (ptr >> (N - 1)) } else { ptr }
 }
 
-/// Transition for Bedrock's br_fifo_staging_buffer. S counts all staging
-/// slots, including the optional pop register. INCLUSIVE selects whether
-/// total_items also counts staged words. The RAM must return each accepted
-/// read exactly LATENCY cycles later and discard pending reads on reset.
-/// Bypass inputs need only be held for the cycle in which they are accepted.
-/// Reset clears the control state while payloads retain their write enables.
-pub fn fifo_staging_buffer_step
+/// Computes the staging ports and proposed next state before any control reset.
+pub fn transfer
     <D: u32, W: u32, LATENCY: u32, S: u32, BYPASS: bool, REGISTER_POP: bool,
      INCLUSIVE: bool = {true}>
-    (state: State<W, LATENCY, S, REGISTER_POP>, rst: bool, total_items: bits[ceillog2(D + 1)],
+    (state: State<W, LATENCY, S, REGISTER_POP>, total_items: bits[ceillog2(D + 1)],
      bypass_valid: bool, bypass_data: bits[W], ram_rd_addr_ready: bool, ram_rd_data_valid: bool,
      ram_rd_data: bits[W], pop_ready: bool) -> (Output<W>, State<W, LATENCY, S, REGISTER_POP>) {
     const_assert!(D > S && W >= 1 && S >= 1 && S <= LATENCY + 1);
@@ -144,8 +139,7 @@ pub fn fifo_staging_buffer_step
     let data =
         if head_valid { mux_onehot::mux_onehot(state.rd_ptr, state.mem) } else { input_data };
     let (pop_valid, pop_data, output_reg) = if REGISTER_POP {
-        let (_, next) =
-            flow_reg_fwd::flow_reg_fwd_step(state.output_reg, false, valid, data, pop_ready);
+        let (_, next) = flow_reg_fwd::transfer(state.output_reg, valid, data, pop_ready);
         (state.output_reg.valid, state.output_reg.data, next)
     } else {
         (valid, data, state.output_reg)
@@ -186,8 +180,7 @@ pub fn fifo_staging_buffer_step
         // With bypass, allocate on issue and delay the allocation pointer
         // alongside the RAM read. Two distinct lanes can be filled together.
         // Without bypass, allocate only if the response needs buffering.
-        let (delayed, delay) =
-            delay_valid::delay_valid_step(state.delay, false, issue, state.wr_ptr);
+        let (delayed, delay) = delay_valid::transfer(state.delay, issue, state.wr_ptr);
         let save_bypass = bypass && !(ring_empty && ready);
         let save_response = ram_rd_data_valid && (head_valid || !ready);
         let allocate = if BYPASS { issue || save_bypass } else { save_response };
@@ -228,5 +221,23 @@ pub fn fifo_staging_buffer_step
         pop_data,
         pop_empty: state.pop_empty,
     };
-    (output, if rst { reset_control(next) } else { next })
+    (output, next)
+}
+
+/// Transition for Bedrock's br_fifo_staging_buffer. S counts all staging
+/// slots, including the optional pop register. INCLUSIVE selects whether
+/// total_items also counts staged words. The RAM must return each accepted
+/// read exactly LATENCY cycles later and discard pending reads on reset.
+/// Bypass inputs need only be held for the cycle in which they are accepted.
+/// Reset clears the control state while payloads retain their write enables.
+pub fn fifo_staging_buffer_step
+    <D: u32, W: u32, LATENCY: u32, S: u32, BYPASS: bool, REGISTER_POP: bool,
+     INCLUSIVE: bool = {true}>
+    (state: State<W, LATENCY, S, REGISTER_POP>, rst: bool, total_items: bits[ceillog2(D + 1)],
+     bypass_valid: bool, bypass_data: bits[W], ram_rd_addr_ready: bool, ram_rd_data_valid: bool,
+     ram_rd_data: bits[W], pop_ready: bool) -> (Output<W>, State<W, LATENCY, S, REGISTER_POP>) {
+    let (output, proposed) = transfer<D, W, LATENCY, S, BYPASS, REGISTER_POP, INCLUSIVE>(
+        state, total_items, bypass_valid, bypass_data, ram_rd_addr_ready, ram_rd_data_valid,
+        ram_rd_data, pop_ready);
+    (output, if rst { reset_control(proposed) } else { proposed })
 }

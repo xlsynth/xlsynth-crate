@@ -23,6 +23,51 @@ pub struct Output<N: u32, W: u32, MAX_CREDIT: u32, PUSH_MAX: u32> {
     credit_available: bits[credit_width(MAX_CREDIT)],
 }
 
+/// Forwards pushes and computes credit releases and the proposed receiver state.
+/// Callers can suppress new transfers by stalling releases and clearing push_valid.
+/// Registered sender outputs still reflect the previous cycle.
+pub fn transfer
+    <N: u32, W: u32, MAX_CREDIT: u32, PUSH_MAX: u32 = {1}, POP_MAX: u32 = {1},
+     REGISTER_PUSH: bool = {false}, WITHHOLD: bool = {true}>
+    (state: State<MAX_CREDIT, PUSH_MAX>, push_credit_stall: bool, push_valid: bits[N],
+     push_data: bits[W][N], pop_credit: bits[credit_width(POP_MAX)],
+     credit_withhold: bits[credit_width(MAX_CREDIT)])
+    -> (Output<N, W, MAX_CREDIT, PUSH_MAX>, State<MAX_CREDIT, PUSH_MAX>) {
+    const_assert!(N >= 1 && W >= 1 && MAX_CREDIT >= N);
+    const_assert!(PUSH_MAX >= 1 && PUSH_MAX <= MAX_CREDIT && POP_MAX >= 1 && POP_MAX <= MAX_CREDIT);
+    const V = credit_width(MAX_CREDIT);
+    const C = credit_width(if PUSH_MAX > POP_MAX { PUSH_MAX } else { POP_MAX });
+    type Push = bits[credit_width(PUSH_MAX)];
+
+    // Unit mode always requests one credit and relies on decr_ready.
+    // Multi-credit mode caps the request at the amount available this cycle.
+    let available = credit_counter::available_after_withhold(
+        state.credit_count + (pop_credit as bits[V]), credit_withhold);
+    let request = if PUSH_MAX == 1 || available >= PUSH_MAX as bits[V] {
+        PUSH_MAX as Push
+    } else {
+        available as Push
+    };
+    let (pool, credit_count) = credit_counter::transfer<V, C, {PUSH_MAX == 1}, WITHHOLD, false>(
+        state.credit_count, pop_credit != 0, pop_credit as bits[C], !push_credit_stall,
+        request as bits[C], credit_withhold);
+    let released = if !push_credit_stall && pool.decr_ready { request } else { 0 };
+    let output = Output<N, W, MAX_CREDIT, PUSH_MAX> {
+        push_receiver_in_reset: REGISTER_PUSH && state.push_receiver_in_reset,
+        push_credit: if REGISTER_PUSH { state.push_credit } else { released },
+        pop_valid: push_valid,
+        pop_data: push_data,
+        credit_count: pool.value,
+        credit_available: pool.available,
+    };
+    let next = State<MAX_CREDIT, PUSH_MAX> {
+        credit_count,
+        push_receiver_in_reset: false,
+        push_credit: if REGISTER_PUSH { released } else { 0 },
+    };
+    (output, next)
+}
+
 /// Transition for Bedrock's br_credit_receiver. Returns the outputs for the
 /// before-state and inputs, then the after-state. The datapath is combinational.
 /// The attached buffer returns pop_credit. The receiver can release those
@@ -44,39 +89,18 @@ pub fn credit_receiver_step
      pop_credit: bits[credit_width(POP_MAX)], credit_initial: bits[credit_width(MAX_CREDIT)],
      credit_withhold: bits[credit_width(MAX_CREDIT)])
     -> (Output<N, W, MAX_CREDIT, PUSH_MAX>, State<MAX_CREDIT, PUSH_MAX>) {
-    const_assert!(N >= 1 && W >= 1 && MAX_CREDIT >= N);
-    const_assert!(PUSH_MAX >= 1 && PUSH_MAX <= MAX_CREDIT && POP_MAX >= 1 && POP_MAX <= MAX_CREDIT);
-    const V = credit_width(MAX_CREDIT);
-    const C = credit_width(if PUSH_MAX > POP_MAX { PUSH_MAX } else { POP_MAX });
-    type Push = bits[credit_width(PUSH_MAX)];
-    let reset = rst || push_sender_in_reset;
-
-    // Unit mode always requests one credit and relies on decr_ready.
-    // Multi-credit mode caps the request at the amount available this cycle.
-    let available = credit_counter::available_after_withhold(
-        state.credit_count + (pop_credit as bits[V]), credit_withhold);
-    let request = if PUSH_MAX == 1 || available >= PUSH_MAX as bits[V] {
-        PUSH_MAX as Push
-    } else {
-        available as Push
-    };
-    let (pool, credit_count) = credit_counter::credit_counter_step<
-        V, C, {PUSH_MAX == 1}, WITHHOLD, false>(
-        state.credit_count, reset, pop_credit != 0, pop_credit as bits[C], !push_credit_stall,
-        request as bits[C], credit_initial, credit_withhold);
-    let released = if !reset && !push_credit_stall && pool.decr_ready { request } else { 0 };
+    let flush = rst || push_sender_in_reset;
+    let (ports, proposed) = transfer<N, W, MAX_CREDIT, PUSH_MAX, POP_MAX, REGISTER_PUSH, WITHHOLD>(
+        state, push_credit_stall || flush, if flush { 0 } else { push_valid }, push_data,
+        pop_credit, credit_withhold);
     let output = Output<N, W, MAX_CREDIT, PUSH_MAX> {
-        push_receiver_in_reset: if REGISTER_PUSH { state.push_receiver_in_reset } else { rst },
-        push_credit: if REGISTER_PUSH { state.push_credit } else { released },
-        pop_valid: if reset { 0 } else { push_valid },
-        pop_data: push_data,
-        credit_count: pool.value,
-        credit_available: pool.available,
+        push_receiver_in_reset: if REGISTER_PUSH { ports.push_receiver_in_reset } else { rst },
+        ..ports
     };
     let next = State<MAX_CREDIT, PUSH_MAX> {
-        credit_count,
+        credit_count: if flush { credit_initial } else { proposed.credit_count },
         push_receiver_in_reset: REGISTER_PUSH && rst,
-        push_credit: if REGISTER_PUSH { released } else { 0 },
+        ..proposed
     };
     (output, next)
 }

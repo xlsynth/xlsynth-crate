@@ -5,7 +5,9 @@ description: Apply when designing or reviewing reset behavior in BX blocks, incl
 
 # Keep reset in the BX block that owns the registers
 
-For mixed BX/DSLX components, prefer a DSLX transition function that computes outputs and proposed next state without reading reset. Let the BX block guard inputs and select register updates as needed. If a shared DSLX function already takes reset, pass the inactive value when BX handles all reset behavior.
+For mixed BX/DSLX components, prefer a DSLX transition function that computes outputs and proposed next state without reading reset. Let the BX block guard inputs and select register updates as needed. Keep the local reset indication in BX, even when it is registered or combined with a parameter.
+
+Trace nested DSLX calls too. When practical, extract a reset-free `transfer` from each shared `*_step` and keep the full transition as a standalone adapter. The [push-credit FIFO](../../../xlsynth-dslx-routines/src/dslx/fifo_ctrl_1r1w_push_credit_block.bx) uses this pattern. If a dependency only exposes a reset-aware step, pass the inactive value once BX handles its reset behavior.
 
 Prefer register initializers for constant reset values. BX infers the physical reset port from initializers and child blocks. Omit `rst` from a wrapper that only needs to wire reset to a child.
 
