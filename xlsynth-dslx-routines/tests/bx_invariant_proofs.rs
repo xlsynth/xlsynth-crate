@@ -465,6 +465,24 @@ fn push_credit_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Bo
     )
 }
 
+#[test]
+fn tracker_freelist_preserves_ownership_order_and_progress() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_freelist_invariant",
+        &[
+            "default_single",
+            "single_bypass",
+            "single_direct",
+            "registered",
+            "registered_early_count",
+            "registered_bypass",
+            "direct",
+            "direct_bypass",
+        ],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

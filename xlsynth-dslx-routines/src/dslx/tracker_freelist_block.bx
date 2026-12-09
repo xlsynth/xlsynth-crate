@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_reg_fwd_block::br_flow_reg_fwd;
+use multi_xfer_reg_fwd_block::br_multi_xfer_reg_fwd;
+use tracker_freelist::{count_width, id_width, latency, next_free, offer};
+
+pub struct Output<N: u32, A: u32, D: u32> {
+    alloc_sendable: bits[count_width(A)],
+    alloc_entry_id: bits[id_width(N)][A],
+    dealloc_count: bits[count_width(D)],
+}
+
+// One or two stages delay the return count independently of allocation.
+block delay_count<W: u32, STAGES: u32>(clk, returned: bits[W]) -> bits[W] {
+    reg history: bits[W * STAGES] = 0;
+    history := (history << W) | (returned as bits[W * STAGES]);
+    (history >> (W * (STAGES - 1))) as bits[W]
+}
+
+// Expose the unstaged free bitmap for the ownership invariant. Reset restores
+// the preallocated set and empties the optional allocation and count stages.
+pub block tracker_freelist_core
+    <N: u32, A: u32, D: u32, REGISTER_ALLOC: bool, PREALLOCATED: bits[N], BYPASS: bool,
+     COUNT_DELAY: u32>
+    (clk, alloc_receivable: bits[count_width(A)], dealloc_valid: bits[D],
+     dealloc_entry_id: bits[id_width(N)][D]) -> (bits[N], Output<N, A, D>) {
+    const_assert!(N > A && A >= 1 && D >= 1);
+    const_assert!(COUNT_DELAY <= latency(REGISTER_ALLOC, BYPASS));
+    reg free: bits[N] = !PREALLOCATED;
+    let candidates = offer<N, A, D, BYPASS>(free, dealloc_valid, dealloc_entry_id);
+    let stage = const match (REGISTER_ALLOC, A) {
+        (false, _) => (),
+        (true, 1) => br_flow_reg_fwd<{id_width(N)}>(
+            candidates.sendable, candidates.ids[0], alloc_receivable),
+        _ => br_multi_xfer_reg_fwd<A, {id_width(N)}>(
+            candidates.sendable, candidates.ids, alloc_receivable),
+    };
+    let (space, alloc_sendable, alloc_entry_id) = const match (REGISTER_ALLOC, A) {
+        (false, _) => (alloc_receivable, candidates.sendable, candidates.ids),
+        (true, 1) => (stage.push_ready, stage.pop_valid, [stage.pop_data]),
+        _ => (stage.push_receivable, stage.pop_sendable, stage.pop_data),
+    };
+    if dealloc_valid != 0 || (space != 0 && candidates.sendable != 0) {
+        free := next_free<N, A, D>(candidates, space);
+    }
+    let dealloc_count = const if COUNT_DELAY == 0 {
+        candidates.returned
+    } else {
+        delay_count<{count_width(D)}, COUNT_DELAY>(candidates.returned)
+    };
+    (free, Output<N, A, D> { alloc_sendable, alloc_entry_id, dealloc_count })
+}
+
+// Allocate the first min(alloc_sendable, alloc_receivable) IDs. Registered
+// offers retain unconsumed IDs in order. Direct offers can change on a return.
+pub block br_tracker_freelist
+    <N: u32 = {2}, A: u32 = {1}, D: u32 = {1}, REGISTER_ALLOC: bool = {true},
+     PREALLOCATED: bits[N] = {0}, BYPASS: bool = {false},
+     COUNT_DELAY: u32 = {latency(REGISTER_ALLOC, BYPASS)}>
+    (clk, alloc_receivable: bits[count_width(A)], dealloc_valid: bits[D],
+     dealloc_entry_id: bits[id_width(N)][D]) -> Output<N, A, D> {
+    let (_, ports) = tracker_freelist_core<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>(
+        alloc_receivable, dealloc_valid, dealloc_entry_id);
+    ports
+}

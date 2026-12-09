@@ -196,6 +196,15 @@ fn flow_join_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn tracker_freelist_selection_and_bitmap_updates_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_freelist_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn multi_xfer_reg_fwd_queue_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/multi_xfer_reg_fwd_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

@@ -5,6 +5,19 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn tracker_freelist_recycles_and_stages_ids() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_freelist_test",
+        &[
+            "default_recycle",
+            "first_cycle_return",
+            "registered_partial_refill",
+            "direct_bypass",
+        ],
+    )
+}
+
+#[test]
 fn multi_xfer_reg_fwd_preserves_partial_batches() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "multi_xfer_reg_fwd_test",
