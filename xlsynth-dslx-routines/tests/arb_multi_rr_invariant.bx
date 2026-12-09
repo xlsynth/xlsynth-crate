@@ -14,13 +14,19 @@ block order_and_service<N: u32, K: u32>
     let (expected, next) = model<N, K>(previous, enable, request, allowed);
     previous := next;
     let matches = previous < N && lowest == (bits[N]:1 << previous) && actual == expected;
+    let fair = bounded_service<N>(previous, enable, request, actual.grant, allowed != 0);
+    matches && fair
+}
 
-    // For each continuous requester, remember rivals served on enabled
-    // edges until its own enabled grant. Pauses preserve this history.
+// For each continuous requester, remember rivals served on enabled edges
+// until its own enabled grant. Pauses preserve this history.
+pub block bounded_service<N: u32>
+    (clk, previous: u32, enable: bool, request: bits[N], grant: bits[N], has_budget: bool)
+    -> bool {
     reg seen: bits[N][N] = zero!<bits[N][N]>();
     seen := map(0..N, |i| {
-        if !request[i+:u1] || (enable && actual.grant[i+:u1]) { 0 }
-        else if enable { seen[i] | actual.grant } else { seen[i] }
+        if !request[i+:u1] || (enable && grant[i+:u1]) { 0 }
+        else if enable { seen[i] | grant } else { seen[i] }
     });
 
     // Already served rivals must trail the waiter in circular order.
@@ -31,9 +37,9 @@ block order_and_service<N: u32, K: u32>
         let behind = for (j, valid): (u32, bool) in 0..N {
             valid && (!seen[i][j+:u1] || rank[i] < rank[j])
         }(true);
-        let bypass = enable && allowed != 0 && request[i+:u1] && !actual.grant[i+:u1];
-        ok && behind && (!bypass || (actual.grant != 0 && (seen[i] & actual.grant) == 0))
-    }(matches)
+        let bypass = enable && has_budget && request[i+:u1] && !grant[i+:u1];
+        ok && behind && (!bypass || (grant != 0 && (seen[i] & grant) == 0))
+    }(true)
 }
 
 #[invariant]
