@@ -143,13 +143,15 @@ pub fn transfer
         ram_rd_addr_valid,
         ram_rd_addr,
     };
+    // Keep the common load enable explicit for the status flops.
+    let active = push || pop;
     let next = State<D, W, RAM_DEPTH, LATENCY, REGISTER_POP> {
         rd_addr,
         wr_addr,
-        items: items_next,
-        slots: slots_next,
-        empty: if push || pop { empty_next } else { state.empty },
-        full: if push || pop { full_next } else { state.full },
+        items: if active { items_next } else { state.items },
+        slots: if active { slots_next } else { state.slots },
+        empty: if active { empty_next } else { state.empty },
+        full: if active { full_next } else { state.full },
         stage,
     };
     (output, next)

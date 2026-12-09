@@ -5,6 +5,18 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn flop_fifo_preserves_capacity_and_pop_timing() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_flops_test",
+        &[
+            "unregistered_reset_write",
+            "registered_bypass_one_row",
+            "registered_buffered_latency",
+        ],
+    )
+}
+
+#[test]
 fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_sender_test",

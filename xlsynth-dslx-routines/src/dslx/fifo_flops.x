@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-/// State of the untiled flop FIFO. The pointers address a circular array of
-/// unreset words. The push and pop interfaces each retain their count and flag.
-pub struct State<D: u32, W: u32> {
-    rd_addr: bits[ceillog2(D)],
-    wr_addr: bits[ceillog2(D)],
-    items: bits[ceillog2(D + 1)],
-    slots: bits[ceillog2(D + 1)],
-    empty: bool,
-    full: bool,
-    mem: bits[W][D],
+import fifo_ctrl_1r1w as fifo;
+
+/// With bypass, the registered head takes the place of one backing row.
+pub fn ram_depth(d: u32, bypass: bool, register_pop: bool) -> u32 {
+    if bypass && register_pop { d - 1 } else { d }
+}
+
+/// Control and optional pop stage, plus an unreset circular flop array.
+pub struct State<D: u32, W: u32, R: u32, REGISTER_POP: bool> {
+    ctrl: fifo::State<D, W, R, 0, REGISTER_POP>,
+    mem: bits[W][R],
 }
 
 /// Ready/valid interfaces and current and projected status. The projections
@@ -28,94 +29,50 @@ pub struct Output<D: u32, W: u32> {
     items_next: bits[ceillog2(D + 1)],
 }
 
-/// Transition for Bedrock's br_fifo_flops with one RAM tile, zero RAM
-/// pipeline stages, and unregistered pop outputs. D is at least two and W
-/// is at least one. Returns the outputs for the before-state and the
-/// after-state for the supplied inputs.
-///
-/// An empty bypassed transfer can leave without touching RAM. A stalled
-/// empty bypass stores the accepted push. Full blocks a push even if a pop
-/// is accepted. Reset restores the control state and keeps the RAM's ordinary
-/// write enable active.
-pub fn fifo_flops_step<D: u32, W: u32, BYPASS: bool = {true}>
-    (state: State<D, W>, rst: bool, push_valid: bool, push_data: bits[W], pop_ready: bool)
-    -> (Output<D, W>, State<D, W>) {
-    const_assert!(D >= 2 && W >= 1);
-    type Count = bits[ceillog2(D + 1)];
-    type Addr = bits[ceillog2(D)];
-    let push_ready = !state.full;
-    let bypass = BYPASS && state.empty;
-    let pop_valid = !state.empty || (bypass && push_valid);
-    let push = push_ready && push_valid;
-    let pop = pop_ready && pop_valid;
-    let write = push && !(bypass && pop_ready);
-    let read = pop && !bypass;
+/// Empty the queue while preserving all enabled payload writes.
+pub fn reset_control<D: u32, W: u32, R: u32, REGISTER_POP: bool>
+    (proposed: State<D, W, R, REGISTER_POP>) -> State<D, W, R, REGISTER_POP> {
+    State<D, W, R, REGISTER_POP> { ctrl: fifo::reset_control(proposed.ctrl), ..proposed }
+}
 
-    // Arbitrary before-states can have unused pointer encodings at
-    // non-power-of-two depths. Invalid reads select word zero and invalid
-    // writes hold the RAM. After reset both pointers stay in range.
-    let rd_index = if (state.rd_addr as u32) < D { state.rd_addr } else { 0 };
-    let pop_data = if bypass { push_data } else { state.mem[rd_index] };
-    let mem = if write && (state.wr_addr as u32) < D {
-        update(state.mem, state.wr_addr, push_data)
+/// Compute interface outputs and proposed state for an untiled br_fifo_flops
+/// with zero RAM latency. Full blocks a push even on a pop. Bypass skips
+/// the array on an empty push when the consumer or pop register can take it.
+/// REGISTER_POP adds one cycle of latency without changing the capacity D.
+pub fn transfer
+    <D: u32, W: u32, BYPASS: bool = {true}, REGISTER_POP: bool = {false},
+     R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}>
+    (state: State<D, W, R, REGISTER_POP>, push_valid: bool, push_data: bits[W], pop_ready: bool)
+    -> (Output<D, W>, State<D, W, R, REGISTER_POP>) {
+    const_assert!(D >= 2 && W >= 1 && R == ram_depth(D, BYPASS, REGISTER_POP));
+
+    // At zero latency the read request is independent of the response.
+    // Obtain it first, then return the addressed before-state word in the
+    // same transfer. Only the second call supplies next state.
+    let (request, _) = fifo::transfer<D, W, R, 0, BYPASS, REGISTER_POP>(
+        state.ctrl, push_valid, push_data, pop_ready, false, 0);
+    let addr = request.ram_rd_addr;
+    // Unused read encodings select row zero. Unused writes leave every row intact.
+    let index = if (addr as u32) < R { addr } else { 0 };
+    let (ports, ctrl) = fifo::transfer<D, W, R, 0, BYPASS, REGISTER_POP>(
+        state.ctrl, push_valid, push_data, pop_ready, request.ram_rd_addr_valid, state.mem[index]);
+    let mem = if ports.ram_wr_valid && (ports.ram_wr_addr as u32) < R {
+        update(state.mem, ports.ram_wr_addr, ports.ram_wr_data)
     } else {
         state.mem
     };
-    let items_next = state.items + (push as Count) - (pop as Count);
-    let slots_next = state.slots + (pop as Count) - (push as Count);
-    let empty_next = items_next == 0;
-    let full_next = slots_next == 0;
-    let last = (D - 1) as Addr;
-    let rd_addr = if rst {
-        0
-    } else if read {
-        // Bedrock's read counter wraps the incremented value; the write
-        // counter below reinitializes when its before-state equals last.
-        let incremented = state.rd_addr + 1;
-        if incremented > last { incremented - (D as Addr) } else { incremented }
-    } else {
-        state.rd_addr
-    };
-    let wr_addr = if rst {
-        0
-    } else if write {
-        if state.wr_addr == last { 0 } else { state.wr_addr + 1 }
-    } else {
-        state.wr_addr
-    };
     let output = Output<D, W> {
-        push_ready,
-        pop_valid,
-        pop_data,
-        full: state.full,
-        full_next,
-        slots: state.slots,
-        slots_next,
-        empty: state.empty,
-        empty_next,
-        items: state.items,
-        items_next,
+        push_ready: ports.push_ready,
+        pop_valid: ports.pop_valid,
+        pop_data: ports.pop_data,
+        full: ports.full,
+        full_next: ports.full_next,
+        slots: ports.slots,
+        slots_next: ports.slots_next,
+        empty: ports.empty,
+        empty_next: ports.empty_next,
+        items: ports.items,
+        items_next: ports.items_next,
     };
-    let next = State<D, W> {
-        rd_addr,
-        wr_addr,
-        items: if rst {
-            0
-        } else if push || pop {
-            items_next
-        } else {
-            state.items
-        },
-        slots: if rst {
-            D as Count
-        } else if push || pop {
-            slots_next
-        } else {
-            state.slots
-        },
-        empty: rst || (if push || pop { empty_next } else { state.empty }),
-        full: !rst && (if push || pop { full_next } else { state.full }),
-        mem,
-    };
-    (output, next)
+    (output, State<D, W, R, REGISTER_POP> { ctrl, mem })
 }
