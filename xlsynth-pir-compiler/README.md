@@ -27,6 +27,21 @@ them. Output reads return owned values. A failed tick preserves the last
 successful outputs, and restoring a snapshot clears them until the next edge.
 Wide operations, materializing typed outputs, and event collection can allocate.
 
+For eligible flat blocks, the JIT groups calls to the same pure function
+when each result feeds only a register write, optionally through a select
+that substitutes zero. For example, if two calls read the previous values
+of registers A and B and write each other's next values, they can run in
+one batch. The instance finishes all batches before advancing the clock.
+A call whose result drives a current output must run in time for that output.
+
+`CompiledBlock::is_scheduled()` reports whether the JIT selected this path.
+It currently requires explicit invokes, whole-word bit-vector arguments
+and results, and two arguments per callee. A vector batch additionally
+requires an unused first argument and a supported set of bit operations.
+Blocks with effects or unsupported wiring use the ordinary cycle compiler.
+The `parallel-mix` benchmarks exercise independent calls with feedback at
+two different lane counts.
+
 Behaviorally modeled external blocks use their models. Opaque external
 instances, asynchronous reset, and unsupported clock or inout configurations
 produce preparation errors. PIR types or operations outside the Cranelift
