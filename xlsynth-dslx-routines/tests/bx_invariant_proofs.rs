@@ -436,6 +436,25 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn push_credit_flop_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_flops_push_credit_invariant",
+        &[
+            "bypass",
+            "bypass_registered_push",
+            "bypass_registered_pop",
+            "bypass_registered_both",
+            "buffered",
+            "buffered_registered_push",
+            "buffered_registered_pop",
+            "buffered_registered_both",
+            "without_withhold",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn fifo_staging_buffer_orders_reads_and_bypasses() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "fifo_staging_buffer_invariant",

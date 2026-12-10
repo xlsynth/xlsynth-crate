@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver::{State, credit_width};
+
+// Read rst to predict immediate release suppression, the dynamic reload at
+// either reset edge and the optionally delayed indication of local reset.
+// The independent queue model supplies the guarded offer, pop and occupancy.
+pub block matches_credits<D: u32, MAX: u32, REGISTER_PUSH: bool, WITHHOLD: bool,
+                          V: u32 = {credit_width(MAX)}>
+    (clk, rst, sender_reset: bool, stall: bool, offer: bool, pop: bool, items: u32,
+     initial: bits[V], reserve: bits[V], receiver: State<MAX, 1>,
+     push_receiver_in_reset: bool, push_credit: bool,
+     credit_count_push: bits[V], credit_available_push: bits[V]) -> bool {
+    let reset = rst || sender_reset;
+    // Predict each credit port from the independent queue schedule, even
+    // for out-of-contract input encodings. A pop can fund a release now.
+    reg balance: bits[V];
+    let pool = balance + (pop as bits[V]);
+    let available = pool - (if reserve < pool { reserve } else { pool });
+    let can_release = if WITHHOLD { available != 0 } else { balance != 0 || pop };
+    let release = !reset && !stall && can_release;
+    balance := if reset { initial } else { pool - (release as bits[V]) };
+    reg pending: bool = false;
+    reg previous_reset: bool = true;
+    pending := REGISTER_PUSH && release;
+    previous_reset := false;
+    let delivered = if REGISTER_PUSH { pending } else { release };
+    let echo = if REGISTER_PUSH { previous_reset } else { rst };
+    let credits = receiver.credit_count == balance && receiver.push_credit == pending &&
+                  credit_count_push == balance && credit_available_push == available &&
+                  push_receiver_in_reset == echo && push_credit == delivered &&
+                  (REGISTER_PUSH || !pending);
+
+    // Begin a new allocation on either reset. A sender spends only
+    // previously delivered credits, since a full FIFO cannot accept a
+    // new word on the cycle a pop returns the first credit.
+    reg capacity: bits[V];
+    reg sender: bits[V] = 0;
+    reg funded: bool;
+    capacity := if reset { initial } else { capacity };
+    sender := if reset { 0 } else { sender + (delivered as bits[V]) - (offer as bits[V]) };
+    let legal = (!offer || sender != 0) && (reserve as u32) <= MAX && (WITHHOLD || reserve == 0);
+    funded := if reset { (initial as u32) <= D } else { funded && legal };
+
+    // Each credit is either in the receiver, on its way to the sender,
+    // held by the sender, or backing a live FIFO word. Widen the sum so
+    // that a wrapped counter cannot satisfy conservation.
+    let total = (balance as u64) + (pending as u64) + (sender as u64) + (items as u64);
+    let conserved = (capacity as u32) <= D && total == (capacity as u64);
+    let no_drop = !offer || items < D;
+    // Once drained, an exhausted sender gets a credit now or on the
+    // next cycle if stall and withholding permit release together.
+    let opportunity = !reset && !stall && reserve < capacity && items == 0 && sender == 0;
+    let progress = !opportunity || delivered || release;
+    credits && (!funded || (conserved && (!legal || (no_drop && progress))))
+}

@@ -29,6 +29,9 @@ pub const ONEHOT2BIN_DSLX: &str = include_str!("dslx/onehot2bin.x");
 pub const COUNTONES_DSLX: &str = include_str!("dslx/countones.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const FIFO_FLOPS_PUSH_CREDIT_DSLX: &str = include_str!("dslx/fifo_flops_push_credit.x");
+pub const FIFO_FLOPS_PUSH_CREDIT_BLOCK_BX: &str =
+    include_str!("dslx/fifo_flops_push_credit_block.bx");
 pub const FIFO_STAGING_BUFFER_DSLX: &str = include_str!("dslx/fifo_staging_buffer.x");
 pub const FIFO_STAGING_BUFFER_BLOCK_BX: &str = include_str!("dslx/fifo_staging_buffer_block.bx");
 pub const FIFO_CTRL_1R1W_DSLX: &str = include_str!("dslx/fifo_ctrl_1r1w.x");
@@ -257,6 +260,20 @@ pub fn onehot2bin_path() -> &'static Path {
 
 pub fn countones_path() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/countones.x"))
+}
+
+pub fn fifo_flops_push_credit_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_push_credit.x"
+    ))
+}
+
+pub fn fifo_flops_push_credit_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_push_credit_block.bx"
+    ))
 }
 
 pub fn fifo_flops_path() -> &'static Path {
