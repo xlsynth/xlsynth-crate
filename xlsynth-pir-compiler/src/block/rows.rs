@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Return the operands of an array update instead of copying the whole array.
+//! Sample array write operands and commit them after the edge succeeds.
+
 use xlsynth_pir::block_eval::PreparedBlock;
 use xlsynth_pir::ir::{Fn, NodePayload as P, NodeRef, Type, Unop};
 
@@ -30,70 +31,67 @@ pub(super) struct Index {
 
 /// Each write owns one result field. Reuse it for the first row's data and
 /// append the remaining operands, keeping output and control indices stable.
-pub(super) fn project(plan: &PreparedBlock, f: &mut Fn) -> Vec<Option<Box<Write>>> {
+pub(super) fn project(plan: &PreparedBlock, cycle: &mut Fn) -> Vec<Option<Box<Write>>> {
+    let f = plan.function();
     let ret = f.ret_node_ref.expect("prepared cycle has a return value");
-    let P::Tuple(mut fields) = f.get_node(ret).payload.clone() else {
+    let P::Tuple(fields) = &mut cycle.get_node_mut(ret).payload else {
         unreachable!("prepared cycle returns a tuple");
     };
     let mut writes = Vec::new();
-    for (reg, slot) in plan.register_write_samples() {
-        let old = f.params[plan.inputs().len() + reg];
+    for (old, slot) in plan.register_write_samples() {
         if !matches!(f.get_node(old).ty, Type::Array(_)) {
             continue;
         }
+        let original = fields[slot];
+        let start = fields.len();
         let mut projection = Projection {
             f,
             old,
-            slot,
-            first_data: None,
-            start: fields.len(),
-            extra: Vec::new(),
-            // Bound expansion when multiple branches share an update chain.
+            fields,
+            data_slot: Some(slot),
+            // Bound expansion when branches share an update chain.
             remaining: 64,
         };
-        let Some(write) = projection.visit(fields[slot]) else {
-            continue;
-        };
-        let Some(data) = projection.first_data else {
-            continue;
-        };
-        if writes.is_empty() {
-            writes.resize_with(fields.len(), || None);
+        let write = projection.visit(original);
+        if let Some(write) = write
+            && projection.data_slot.is_none()
+        {
+            if writes.is_empty() {
+                writes.resize_with(start, || None);
+            }
+            writes[slot] = Some(Box::new(write));
+        } else {
+            // Unsupported branch or no indexed write. Keep the original result.
+            fields[slot] = original;
+            fields.truncate(start);
         }
-        writes[slot] = Some(Box::new(write));
-        fields[slot] = data;
-        fields.extend(projection.extra);
     }
     if !writes.is_empty() {
-        f.ret_ty = Type::Tuple(
+        cycle.ret_ty = Type::Tuple(
             fields
                 .iter()
-                .map(|&n| Box::new(f.get_node(n).ty.clone()))
+                .map(|&n| Box::new(f.get_node_ty(n).clone()))
                 .collect(),
         );
-        f.get_node_mut(ret).ty = f.ret_ty.clone();
-        f.get_node_mut(ret).payload = P::Tuple(fields);
+        cycle.get_node_mut(ret).ty = cycle.ret_ty.clone();
     }
     writes
 }
 
-/// Stage a single candidate locally. An unsupported branch leaves the original
-/// write intact, including any checked array access.
+/// Project one write, borrowing the unmodified graph for all operand lookups.
 struct Projection<'a> {
     f: &'a Fn,
     old: NodeRef,
-    slot: usize,
-    first_data: Option<NodeRef>,
-    start: usize,
-    extra: Vec<NodeRef>,
+    fields: &'a mut Vec<NodeRef>,
+    data_slot: Option<usize>,
     remaining: usize,
 }
 
 impl Projection<'_> {
     fn sample(&mut self, n: NodeRef) -> usize {
-        let field = self.start + self.extra.len();
-        self.extra.push(n);
-        field
+        let slot = self.fields.len();
+        self.fields.push(n);
+        slot
     }
 
     /// Follow the update back to this register or a constant reset image.
@@ -139,11 +137,11 @@ impl Projection<'_> {
                     });
                     ty = &a.element_type;
                 }
-                let data = if self.first_data.is_some() {
-                    self.sample(*value)
+                let data = if let Some(slot) = self.data_slot.take() {
+                    self.fields[slot] = *value;
+                    slot
                 } else {
-                    self.first_data = Some(*value);
-                    self.slot
+                    self.sample(*value)
                 };
                 Write::Update {
                     base,

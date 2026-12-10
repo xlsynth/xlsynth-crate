@@ -525,6 +525,7 @@ fn independent_ram_write_ports_obey_reset_and_native_enable() {
 top block dut(clk: clock, rst_n: bits[1], a: bits[1], b: bits[1], q: bits[7][2]) {
   #![reset(port="rst_n", asynchronous=false, active_low=true)]
   reg mem(bits[7][2], reset_value=[3, 7])
+  reg mirror(bits[7][2])
   rst_n: bits[1] = input_port(name=rst_n, id=1)
   a: bits[1] = input_port(name=a, id=2)
   b: bits[1] = input_port(name=b, id=3)
@@ -535,6 +536,11 @@ top block dut(clk: clock, rst_n: bits[1], a: bits[1], b: bits[1], q: bits[7][2])
   wa: () = register_write(u, register=mem, load_enable=a, reset=rst_n, id=8)
   wb: () = register_write(v, register=mem, load_enable=b, reset=rst_n, id=9)
   q: () = output_port(old, name=q, id=10)
+  // Copying mem into mirror forces fallback after the first arm was projected.
+  before: bits[7][2] = register_read(register=mirror, id=11)
+  row: bits[7][2] = array_update(before, data, indices=[a], id=12)
+  next: bits[7][2] = sel(b, cases=[row, old], id=13)
+  wm: () = register_write(next, register=mirror, id=14)
 }"#;
     let clocks =
         [0, 5, 6, 4, 7, 3, 4, 6].map(|i| [4, 2, 1].map(|m| IrValue::bool(i & m != 0)).to_vec());

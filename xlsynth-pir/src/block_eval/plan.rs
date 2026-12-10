@@ -13,7 +13,7 @@ use super::{
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
-use crate::ir::{Fn, NodePayload, Package, Type};
+use crate::ir::{Fn, NodePayload, NodeRef, Package, Type};
 use crate::ir_eval::{AssertionFailure, AssumptionFailure, CoverCount, TraceMessage};
 use crate::ir_value_utils::zero_ir_value_for_type;
 use crate::ir_verify::verify_package;
@@ -203,14 +203,14 @@ impl PreparedBlock {
             .collect()
     }
 
-    /// Each register and its dedicated write-data field in the cycle tuple.
-    /// Multiple ports on the same register have distinct sample indices.
-    pub fn register_write_samples(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.prepared
-            .updates
+    /// Pair each register's old-value parameter with each of its write-data
+    /// fields in the cycle result. Independent ports have distinct fields.
+    pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
+        let registers = &self.function().params[self.inputs().len()..];
+        registers
             .iter()
-            .enumerate()
-            .flat_map(|(reg, update)| update.writes.iter().map(move |write| (reg, write.data)))
+            .zip(&self.prepared.updates)
+            .flat_map(|(&old, update)| update.writes.iter().map(move |write| (old, write.data)))
     }
 
     /// Resolve all writes using reset and enable bits from the projected

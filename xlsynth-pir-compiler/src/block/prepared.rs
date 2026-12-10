@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
 use std::{mem, ptr};
 
 use xlsynth_pir::IrValue;
@@ -76,7 +77,9 @@ pub struct PreparedBlockInstance<'block> {
     block: &'block CompiledBlock,
     inputs: Vec<NativeValueStorage>,
     registers: Vec<NativeValueStorage>,
-    pending: Vec<BlockRegisterSource<'block>>,
+    // Unconditional writes borrow the compiled plan. Only blocks with
+    // dynamic controls need per-instance storage for their selected sources.
+    sources: Cow<'block, [BlockRegisterSource<'block>]>,
     resets: Vec<Option<NativeValueStorage>>,
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
@@ -132,10 +135,9 @@ impl CompiledBlock {
             block: self,
             inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
             registers: self.native_registers(state)?,
-            pending: if self.fixed_writes.is_some() {
-                Vec::new()
-            } else {
-                vec![BlockRegisterSource::Hold; regs.len()]
+            sources: match &self.fixed_writes {
+                Some(fixed) => Cow::Borrowed(fixed),
+                None => Cow::Owned(vec![BlockRegisterSource::Hold; regs.len()]),
             },
             resets,
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
@@ -284,19 +286,16 @@ impl PreparedBlockInstance<'_> {
             storage: &self.samples,
             fields: self.fields,
         };
-        let sources = if let Some(fixed) = &self.block.fixed_writes {
-            fixed
-        } else {
+        if let Cow::Owned(sources) = &mut self.sources {
             self.block.plan.resolve_writes(
                 |index| samples.scalar(index) != 0,
-                |reg, source| self.pending[reg] = source,
+                |reg, source| sources[reg] = source,
             )?;
-            &self.pending
-        };
+        }
 
         // All old-state reads and conflict checks are complete. A disabled
         // write leaves even a large array in place.
-        for (reg, &source) in sources.iter().enumerate() {
+        for (reg, &source) in self.sources.iter().enumerate() {
             let dest = &mut self.registers[reg];
             match source {
                 BlockRegisterSource::Hold => continue,
@@ -305,7 +304,7 @@ impl PreparedBlockInstance<'_> {
                     dest.words.copy_from_slice(&reset.words);
                 }
                 BlockRegisterSource::Sample(index) => {
-                    if let Some(Some(write)) = self.block.rows.get(index) {
+                    if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
                         write.commit(dest, &samples);
                     } else {
                         samples.copy_to(index, dest, 0);

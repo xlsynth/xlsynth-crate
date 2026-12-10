@@ -2,6 +2,7 @@
 
 //! Specialize combinational wiring in projected block functions.
 
+use crate::IrValue;
 use crate::ir::{Fn, NaryOp, NodePayload as P, NodeRef, Type, Unop};
 use crate::ir_eval::eval_pure_if_supported;
 use crate::ir_utils::{operands, remap_payload_with};
@@ -95,11 +96,11 @@ pub fn simplify_wiring(f: &mut Fn) {
         let payload = remap_payload_with(&f.get_node(n).payload, |(_, r)| alias[r.index]);
         let simplified = match &payload {
             P::DynamicBitSlice { arg, start, width }
-                if let P::Literal(v) = &f.get_node(*start).payload
-                    && let Ok(bits) = v.as_bits()
+                if let P::Literal(IrValue::Bits(bits)) = &f.get_node(*start).payload
                     && let Some(offset) = ir_bits_to_usize(bits)
-                    && let Some(end) = offset.checked_add(*width)
-                    && end <= f.get_node_ty(*arg).bit_count() =>
+                    && offset
+                        .checked_add(*width)
+                        .is_some_and(|end| end <= f.get_node_ty(*arg).bit_count()) =>
             {
                 slice(f, *arg, offset, *width)
             }
