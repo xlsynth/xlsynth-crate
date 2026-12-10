@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay::{initial, transfer};
+
+pub struct Output<W: u32, N: u32> {
+    out: bits[W],
+    out_stages: bits[W * (N + 1)],
+}
+
+// Synchronous reset fills every registered tap with INIT_VALUE. Tap zero
+// always follows the input, including during reset and when N is zero.
+pub block br_delay<N: u32 = {0}, W: u32, INIT_VALUE: bits[W] = {0}>
+    (clk, in: bits[W]) -> Output<W, N> {
+    reg history: bits[W * N] = initial<W, N>(INIT_VALUE);
+    let (taps, next) = transfer<W, N>(history, in);
+    history := next;
+    Output<W, N> { out: taps.out_data, out_stages: taps.out_stages }
+}
+
+// Every edge shifts in a word. Tap i is independent of power-up state
+// after i edges. With N = 0, the live input drives both outputs.
+pub block br_delay_nr<N: u32 = {0}, W: u32>(clk, in: bits[W]) -> Output<W, N> {
+    reg history: bits[W * N];
+    let (taps, next) = transfer<W, N>(history, in);
+    history := next;
+    Output<W, N> { out: taps.out_data, out_stages: taps.out_stages }
+}

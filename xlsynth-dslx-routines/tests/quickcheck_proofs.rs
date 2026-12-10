@@ -425,6 +425,15 @@ fn ecc_sed_decoder_reports_odd_errors_and_forwards_received_data() {
 }
 
 #[test]
+fn delay_taps_match_input_history_and_reset_fill() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/delay_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn delay_valid_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::delay_valid_path(),

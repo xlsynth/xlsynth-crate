@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_block::{br_delay, br_delay_nr};
+
+#[invariant]
+block default_bypass(clk, rst, in: u5) -> bool {
+    let line = br_delay(in);
+    let nr = br_delay_nr(in);
+    line.out == in && line.out_stages == in && nr.out == in && nr.out_stages == in
+}
+
+#[invariant]
+block one_stage(clk, rst, in: bool) -> bool {
+    let line = br_delay<1>(in);
+    let nr = br_delay_nr<1>(in);
+    reg sample: bool = false;
+    reg nr_sample: bool;
+    sample := in;
+    nr_sample := in;
+    line.out == sample && line.out_stages == (sample ++ in) &&
+    nr.out == nr_sample && nr.out_stages == (nr_sample ++ in)
+}
+
+#[invariant]
+block three_stages(clk, rst, in: u5) -> bool {
+    let line = br_delay<3, 5, 0b10110>(in);
+    reg first: u5 = 0b10110;
+    reg second: u5 = 0b10110;
+    reg third: u5 = 0b10110;
+    first := in;
+    second := first;
+    third := second;
+    line.out == third && line.out_stages == (third ++ second ++ first ++ in)
+}
+
+// The harness takes one edge from arbitrary state before checking. Neither
+// the line nor the prediction resets, so even that edge must shift every tap.
+// Iterating this recurrence makes tap i equal the input from i edges ago
+// once i edges have elapsed, regardless of the initial taps.
+#[invariant]
+block three_stages_nr(clk, rst, in: u5) -> bool {
+    let line = br_delay_nr<3>(in);
+    reg expected: u15;
+    expected := line.out_stages[5+:u10] ++ in;
+    line.out_stages == (expected ++ in) && line.out == expected[10+:u5]
+}
