@@ -116,6 +116,19 @@ The [DSLX contract](tests/tracker_freelist_contract.x) checks both bypass settin
 
 The [first-cycle regression](tests/tracker_freelist_test.bx) returns a preallocated ID immediately after reset. With registered allocation and bypass, this can exceed [Bedrock’s encoder assertion bound](https://github.com/xlsynth/bedrock-rtl/blob/ce71c1da052f8f1b38cc0d51bffa582f2ec0d563/tracker/rtl/br_tracker_freelist.sv#L182-L201). The bound has no effect on selection. The port accepts the return and preserves both IDs.
 
+### Queuing IDs in external pointer RAM
+
+[`br_tracker_linked_list_ctrl<D, P, N, L>`](src/dslx/tracker_linked_list_ctrl_block.bx) keeps one FIFO of IDs across `N` interleaved lists. The controller caches list heads and tails. An external RAM stores the links. The defaults are two IDs, one write port, one list, and zero read latency. Legal configurations have `D >= 2`, `1 <= P <= D`, `1 <= N < D`, and `L >= 0`.
+
+- Every asserted `next_tail_valid[p]` appends an ID. There is no push-side ready signal. IDs must be in range, distinct, and absent from the queue **before** this cycle's pop. A freelist feeding this controller must prevent same-cycle reuse of the popped ID.
+- Active ports append in increasing order, skipping holes. Each successive ID goes to the next list. With two lists, appending `[a, b, c, d, e]` builds the chains `a → c → e` and `b → d`. Popping alternates between the lists and returns `a, b, c, d, e` in order.
+- Apply each valid pointer write at the edge. A read samples the successor at issue. Return that value with `ptr_ram_rd_data_valid` exactly `L` cycles later, even if the address has since been reused. At zero latency the response is combinational. Observe RAM addresses and data only under their respective valid bits.
+- `items` counts all queued IDs. A nonempty queue can have `head_valid = 0` while a read is pending. Once valid, the head stays valid and stable until a pop or reset. Interleaving limits the wait for a nonempty queue's head to `max(0, L + 1 - N)` cycles.
+
+Reset empties the lists and restarts both selectors at list zero. For positive latency, flush pending RAM responses at reset so no pre-reset or reset-edge request returns afterward. Current requests stay live through that edge. Pointer registers keep their normal write enables, and the RAM contents need no initialization.
+
+The [DSLX transition](src/dslx/tracker_linked_list_ctrl.x) separates requests from response handling so a combinational RAM can use the live read address. The [DSLX contract](tests/tracker_linked_list_ctrl_contract.x) and [BX invariants](tests/tracker_linked_list_ctrl_invariant.bx) compare against [one ordered queue](tests/tracker_linked_list_ctrl_model.x). They check occupancy, every valid head, every effective RAM operation, and absence of write/write and read/write address conflicts. The [clocked tests](tests/tracker_linked_list_ctrl_test.bx) connect a zero-latency flop array and exercise sparse, chained appends with two-cycle reads.
+
 ### How to prove the valid-guarded property
 
 Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_linked_list_ctrl::{Output, State, addr_width, appends, count_width, front, stages, transfer};
+
+// Expose the before-state to relate the cached pointers and outstanding
+// reads to one logical queue. Reset empties every list and restores list
+// zero as the first to pop and append to. Pointer payloads keep their enables.
+pub block tracker_linked_list_ctrl_core<D: u32, P: u32, N: u32, L: u32>
+    (clk, next_tail_valid: bits[P], next_tail: bits[addr_width(D)][P], head_ready: bool,
+     ptr_ram_rd_data_valid: bool, ptr_ram_rd_data: bits[addr_width(D)])
+    -> (State<D, N, L>, Output<D, P>) {
+    const_assert!(D >= 2 && P >= 1 && P <= D && N >= 1 && N < D);
+    reg counts: bits[count_width(D)][N] = zero!<bits[count_width(D)][N]>();
+    reg empty: bits[N] = !(0 as bits[N]);
+    reg head_valid: bits[N] = 0;
+    reg heads: bits[addr_width(D)][N];
+    reg tails: bits[addr_width(D)][N];
+    reg head_select: bits[N] = 1;
+    reg tail_select: bits[N] = 1;
+    reg pending_valid: bits[stages(L)] = 0;
+    reg pending_select: bits[N * stages(L)];
+    let state = State<D, N, L> {
+        counts, empty, head_valid, heads, tails, head_select, tail_select, pending_valid, pending_select,
+    };
+    // Keep requests independent of the response so a zero-latency RAM
+    // can return data combinationally. Head validity is independent of ready.
+    let h = front<D, N, L>(state);
+    let pop = h.valid && head_ready;
+    let read = pop && h.read_on_pop;
+    let (writes, addrs, batch) = appends<D, P, N, L>(state, next_tail_valid, next_tail);
+    let ports = Output<D, P> {
+        head_valid: h.valid, head: h.id, empty: h.empty, items: h.items,
+        ptr_ram_rd_addr_valid: read, ptr_ram_rd_addr: h.id,
+        ptr_ram_wr_valid: writes, ptr_ram_wr_addr: addrs, ptr_ram_wr_data: next_tail,
+    };
+    let next = transfer<D, N, L>(state, batch, pop, read, ptr_ram_rd_data_valid, ptr_ram_rd_data);
+    counts := next.counts;
+    empty := next.empty;
+    head_valid := next.head_valid;
+    heads := next.heads;
+    tails := next.tails;
+    head_select := next.head_select;
+    if next_tail_valid != 0 {
+        tail_select := next.tail_select;
+    }
+    pending_valid := next.pending_valid;
+    pending_select := next.pending_select;
+    (state, ports)
+}
+
+// One FIFO of D IDs across N interleaved lists. Up to P tails arrive in
+// increasing port order. The external pointer RAM has read latency L.
+pub block br_tracker_linked_list_ctrl<D: u32 = {2}, P: u32 = {1}, N: u32 = {1}, L: u32 = {0}>
+    (clk, next_tail_valid: bits[P], next_tail: bits[addr_width(D)][P], head_ready: bool,
+     ptr_ram_rd_data_valid: bool, ptr_ram_rd_data: bits[addr_width(D)]) -> Output<D, P> {
+    let (_, ports) = tracker_linked_list_ctrl_core<D, P, N, L>(
+        next_tail_valid, next_tail, head_ready, ptr_ram_rd_data_valid, ptr_ram_rd_data);
+    ports
+}

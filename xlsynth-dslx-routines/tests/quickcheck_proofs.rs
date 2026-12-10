@@ -212,6 +212,15 @@ fn flow_join_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn tracker_linked_list_ctrl_queue_transitions_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_linked_list_ctrl_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn tracker_freelist_selection_and_bitmap_updates_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

@@ -18,6 +18,17 @@ fn tracker_freelist_recycles_and_stages_ids() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
+fn tracker_linked_list_ctrl_preserves_append_order() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_linked_list_ctrl_test",
+        &[
+            "default_read_and_replace",
+            "sparse_appends_and_delayed_reads",
+        ],
+    )
+}
+
+#[test]
 fn multi_xfer_reg_fwd_preserves_partial_batches() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "multi_xfer_reg_fwd_test",
