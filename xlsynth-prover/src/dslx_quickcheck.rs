@@ -282,16 +282,9 @@ mod tests {
     #[test_case::test_case("helper", "F "; "padded_symbol")]
     #[test_case::test_case("helper:F", "F"; "function_with_separator")]
     fn invalid_uf_mapping_rejects_direct_and_tactic_quickchecks(function: &str, symbol: &str) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("entry.x");
-        std::fs::write(
-            &path,
-            r#"
-fn helper(x: u1) -> u1 { x }
-#[quickcheck] fn p(x: u1) -> bool { helper(x) == x }
-"#,
-        )
-        .unwrap();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/dslx_quickcheck/invalid_uf_mapping/entry.x");
+
         let request = DslxQuickCheckRequest {
             entry_file: path,
             dslx_stdlib_path: None,

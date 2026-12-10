@@ -10,6 +10,14 @@ use xlsynth_prover::prover::types::{
 };
 use xlsynth_prover::prover::{ExternalProver, Prover, QuickCheckErrorKind};
 
+#[cfg(feature = "has-bitwuzla")]
+fn quickcheck_input(case: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/quickcheck_progress")
+        .join(case)
+        .join("qc.x")
+}
+
 /// Preparation never executes the backend; the caller controls proof order,
 /// retries, and reporting boundaries without callbacks.
 #[cfg(unix)]
@@ -179,20 +187,8 @@ fn quickcheck_preparation_errors_are_fallible() {
 #[cfg(feature = "has-bitwuzla")]
 #[test]
 fn quickcheck_optimization_preserves_assertion_semantics() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("qc.x");
-    std::fs::write(
-        &source,
-        r#"
-fn helper(x: u8) -> bool {
-    if x == u8:0 { fail!("reject_zero", true) } else { true }
-}
-#[quickcheck] fn assertion_failure(x: u8) -> bool { helper(x) }
-#[quickcheck] fn return_failure(x: u8) -> bool { x != u8:0 }
-#[quickcheck] fn passing(x: u8) -> bool { x == x }
-"#,
-    )
-    .unwrap();
+    let source = quickcheck_input("quickcheck_optimization_preserves_assertion_semantics");
+
     let prover = default_prover();
     for optimize in [true, false] {
         for (semantics, filter, expect_failure) in [
@@ -273,13 +269,9 @@ fn helper(x: u8) -> bool {
 #[cfg(feature = "has-bitwuzla")]
 #[test]
 fn quickcheck_filter_and_empty_selection_prepare_only_selected_properties() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("qc.x");
-    std::fs::write(
-        &source,
-        "#[quickcheck] fn selected(x: u8) -> bool { x == x }",
-    )
-    .unwrap();
+    let source =
+        quickcheck_input("quickcheck_filter_and_empty_selection_prepare_only_selected_properties");
+
     for (filter, count) in [("^selected$", 1), ("^missing$", 0)] {
         let prover = default_prover();
         let suite = prover
@@ -304,18 +296,8 @@ fn quickcheck_filter_and_empty_selection_prepare_only_selected_properties() {
 #[cfg(feature = "has-bitwuzla")]
 #[test]
 fn quickcheck_optimization_preserves_assumption_domain() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("qc.x");
-    std::fs::write(
-        &source,
-        r#"
-fn helper(x: u8) -> bool {
-    if x == u8:0 { fail!("reject_zero", false) } else { true }
-}
-#[quickcheck] fn property(x: u8) -> bool { helper(x) }
-"#,
-    )
-    .unwrap();
+    let source = quickcheck_input("quickcheck_optimization_preserves_assumption_domain");
+
     for optimize in [true, false] {
         for (filter, expected) in [
             (Some("^reject_zero$"), true),
@@ -351,16 +333,8 @@ fn helper(x: u8) -> bool {
 #[cfg(feature = "has-bitwuzla")]
 #[test]
 fn quickcheck_library_rejects_optimizing_uf_proofs() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("qc.x");
-    std::fs::write(
-        &source,
-        r#"
-fn helper(x: u8) -> u8 { x }
-#[quickcheck] fn property(x: u8) -> bool { helper(x) == x }
-"#,
-    )
-    .unwrap();
+    let source = quickcheck_input("quickcheck_library_rejects_optimizing_uf_proofs");
+
     let uf_map = HashMap::from([(
         xlsynth::mangle_dslx_name("qc", "helper").unwrap(),
         "F".into(),
