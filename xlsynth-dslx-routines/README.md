@@ -22,6 +22,8 @@ A contract can also specify when it begins, such as “all outputs are known sta
 
 ### What the Bedrock ports illustrate
 
+[`arb_grant_hold_step`](src/dslx/arb_grant_hold.x) no longer takes `rst`. It returns the current grant and priority-update enable together with the proposed next hold. The [BX register](src/dslx/arb_grant_hold_block.bx) clears the hold on a reset edge even when updates are disabled. Neither output is masked before that edge.
+
 In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](src/dslx/delay_valid.x)
 
 In [`br_delay_valid_nr`](src/dslx/delay_valid_nr_block.bx), even the valid bits start uninitialized. Trust registered tap `j` only after `j` rising edges with known input validity and known payload on valid cycles. Driving `in_valid = 0` for `N` edges flushes every valid bit but does not clear the gated payloads. Tap zero needs no warm-up.
@@ -81,7 +83,7 @@ The [receiver invariant](tests/credit_receiver_invariant.bx) checks every port i
 
 In `br_counter`, both the stored `value` and the combinational `value_next` are observable. Reset samples `initial_value` into storage. An increment or decrement with unknown data can affect `value_next` on the reset cycle even when the sampled reset value is known. With known controls, each change operand contributes only when its valid bit is high and the reinit policy permits the change. [Counter transition](src/dslx/counter.x) · [Clocked count invariant](tests/counter_invariant.bx)
 
-In `br_counter_decr`, the register's clock enable is `rst || reinit || decr_valid`. Reset loads `initial_value` into storage without overriding the combinational `value_next`. Unlike the bidirectional counter, the decrement-only block corrects a count only on borrow. For example, with a maximum of six, an idle count of seven before the first reset edge is still visible as seven on both ports. [Decrement transition](src/dslx/counter_decr.x) · [Inline assertions and clocked proofs](src/dslx/counter_decr_block.bx)
+[`counter_decr_step`](src/dslx/counter_decr.x) no longer takes `rst` or returns a separate stored count. Use its `counter::Output` directly. The [BX block](src/dslx/counter_decr_block.bx) enables the register on `rst || reinit || decr_valid`. A reset edge loads the live `initial_value` without overriding the combinational `value_next`. Unlike the bidirectional counter, `br_counter_decr` corrects a count only on borrow. For example, with a maximum of six, an idle count of seven before the first reset edge is still visible as seven on both ports.
 
 In `br_ram_addr_decoder`, tile `i` observes its address under `out_valid[i]` and its write data under `out_data_valid[i]`. A read can assert the address guard alone. At zero stages, the enabled datapath drives the input word on every tile, including idle tiles. With registered stages, reset clears the guards and each payload stage captures only under its own predecessor's guard. The clocked proof tracks the input transaction through the configured delay and checks the tile and payload when each guard is asserted. [Decoder](src/dslx/ram_addr_decoder.x) · [Clocked transaction invariant](tests/ram_addr_decoder_invariant.bx)
 

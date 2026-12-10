@@ -9,11 +9,11 @@ import counter;
 ///
 /// Reinit selects initial_value, optionally applying a valid decrement to it.
 /// Underflow wraps modulo max_value + 1 unless SATURATE selects a floor of zero.
-/// Returns the visible ports and the stored result. Synchronous reset overrides
-/// only storage, not the current count or its combinational projection.
+/// Returns the current count and its combinational projection. The BX block
+/// decides what to store at the edge.
 pub fn counter_decr_step<V: u32, D: u32, REINIT_AND_DECR: bool = {true}, SATURATE: bool = {false}>
-    (max_value: bits[V], value: bits[V], rst: bool, reinit: bool, initial_value: bits[V],
-     decr_valid: bool, decr: bits[D]) -> (counter::Output<V>, bits[V]) {
+    (max_value: bits[V], value: bits[V], reinit: bool, initial_value: bits[V], decr_valid: bool,
+     decr: bits[D]) -> counter::Output<V> {
     const_assert!(D >= 1 && D <= V);
 
     let base = if reinit { initial_value } else { value };
@@ -32,17 +32,13 @@ pub fn counter_decr_step<V: u32, D: u32, REINIT_AND_DECR: bool = {true}, SATURAT
         difference + (max_value + 1)
     };
 
-    // On idle cycles value_next already equals value. The BX block controls
-    // the register enable separately from this synchronous reset data mux.
-    let next = if rst { initial_value } else { value_next };
-    (counter::Output<V> { value, value_next }, next)
+    counter::Output<V> { value, value_next }
 }
 
 // Use a signed reference difference. Even the unused encoding 7 must pass
-// through unchanged when idle. Reset can load a different value than either
-// visible port. Check the register hold separately from the projection.
+// through unchanged when idle. The BX invariants check the stored result.
 fn matches<APPLY: bool, SATURATE: bool>
-    (value: u3, rst: bool, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    (value: u3, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
     let base = if reinit { initial_value } else { value };
     let difference = (base as s4) - (decr as s4);
     let projected = if !decr_valid || (reinit && !APPLY) {
@@ -54,23 +50,16 @@ fn matches<APPLY: bool, SATURATE: bool>
     } else {
         (s4:7 + difference) as u3
     };
-    let stored = if rst {
-        initial_value
-    } else if reinit || decr_valid {
-        projected
-    } else {
-        value
-    };
-    let (ports, after) = counter_decr_step<3, 2, APPLY, SATURATE>(
-        6, value, rst, reinit, initial_value, decr_valid, decr);
-    ports.value == value && ports.value_next == projected && after == stored
+    let ports =
+        counter_decr_step<3, 2, APPLY, SATURATE>(6, value, reinit, initial_value, decr_valid, decr);
+    ports.value == value && ports.value_next == projected
 }
 
 #[quickcheck(exhaustive)]
 fn qc_decrement_modes
-    (value: u3, rst: bool, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
-    matches<true, false>(value, rst, reinit, initial_value, decr_valid, decr) &&
-    matches<false, false>(value, rst, reinit, initial_value, decr_valid, decr) &&
-    matches<true, true>(value, rst, reinit, initial_value, decr_valid, decr) &&
-    matches<false, true>(value, rst, reinit, initial_value, decr_valid, decr)
+    (value: u3, reinit: bool, initial_value: u3, decr_valid: bool, decr: u2) -> bool {
+    matches<true, false>(value, reinit, initial_value, decr_valid, decr) &&
+    matches<false, false>(value, reinit, initial_value, decr_valid, decr) &&
+    matches<true, true>(value, reinit, initial_value, decr_valid, decr) &&
+    matches<false, true>(value, reinit, initial_value, decr_valid, decr)
 }

@@ -5,27 +5,21 @@ pub struct Output<N: u32> {
     grant: bits[N],
 }
 
-/// Returns the outputs from the current hold register and the state after the
-/// rising edge. Synchronous reset clears the hold even when updates are disabled.
+/// Returns the live outputs and proposed next hold. The BX register handles
+/// synchronous reset independently of the update enable.
 pub fn arb_grant_hold_step<N: u32>
-    (hold: bits[N], rst: bool, grant_hold: bits[N], enable_grant_hold_update: bool,
-     grant_from_arb: bits[N]) -> (Output<N>, bits[N]) {
+    (hold: bits[N], grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
+    -> (Output<N>, bits[N]) {
     const_assert!(N >= 1);
     let held = hold != 0;
     let grant = if held { hold } else { grant_from_arb };
-    let next = if rst {
-        bits[N]:0
-    } else if enable_grant_hold_update {
-        grant & grant_hold
-    } else {
-        hold
-    };
+    let next = if enable_grant_hold_update { grant & grant_hold } else { hold };
     (Output<N> { enable_priority_update_to_arb: !held && enable_grant_hold_update, grant }, next)
 }
 
 #[quickcheck(exhaustive)]
-fn qc_held_grant_and_priority(hold: u3, rst: bool, mask: u3, enable: bool, arb: u3) -> bool {
-    let (output, _) = arb_grant_hold_step(hold, rst, mask, enable, arb);
+fn qc_held_grant_and_priority(hold: u3, mask: u3, enable: bool, arb: u3) -> bool {
+    let (output, _) = arb_grant_hold_step(hold, mask, enable, arb);
     if hold != 0 {
         output.grant == hold && !output.enable_priority_update_to_arb
     } else {
@@ -34,11 +28,11 @@ fn qc_held_grant_and_priority(hold: u3, rst: bool, mask: u3, enable: bool, arb: 
 }
 
 #[quickcheck(exhaustive)]
-fn qc_hold_transition(hold: u3, rst: bool, mask: u3, enable: bool, arb: u3) -> bool {
-    let (_, next) = arb_grant_hold_step(hold, rst, mask, enable, arb);
+fn qc_hold_transition(hold: u3, mask: u3, enable: bool, arb: u3) -> bool {
+    let (_, next) = arb_grant_hold_step(hold, mask, enable, arb);
     let expected = for (i, lanes): (u32, u3) in u32:0..u32:3 {
         let selected = if hold == 0 { arb[i+:u1] } else { hold[i+:u1] };
-        let bit = !rst && ((enable && selected && mask[i+:u1]) || (!enable && hold[i+:u1]));
+        let bit = (enable && selected && mask[i+:u1]) || (!enable && hold[i+:u1]);
         bit_slice_update(lanes, i, bit)
     }(u3:0);
     next == expected

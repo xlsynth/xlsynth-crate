@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The transition handles synchronous reset explicitly.
-#![allow(block_reset_signal)]
-
 use arb_grant_hold::{Output, arb_grant_hold_step};
 
 struct GrantHolder<N: u32> {
@@ -14,11 +11,13 @@ struct GrantHolder<N: u32> {
 // Observe the state in the invariant harnesses while keeping the RTL ports
 // identical to Bedrock's at the public entry point.
 block grant_holder<N: u32>
-    (clk, rst, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
+    (clk, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
     -> GrantHolder<N> {
-    reg hold: bits[N];
+    // Reset clears hold at the edge even when disabled. Until then both
+    // outputs still reflect the current hold and the live arbitration inputs.
+    reg hold: bits[N] = 0;
     let (output, next) = arb_grant_hold_step(
-        hold, rst, grant_hold, enable_grant_hold_update, grant_from_arb);
+        hold, grant_hold, enable_grant_hold_update, grant_from_arb);
     if hold != 0 {
         assert!(output.grant == hold, "hold_drives_grant");
         assert!(!output.enable_priority_update_to_arb, "held_masks_priority_update");
@@ -26,7 +25,9 @@ block grant_holder<N: u32>
     if !enable_grant_hold_update {
         assert!(next == hold, "disabled_preserves_hold");
     }
-    hold := next;
+    if enable_grant_hold_update {
+        hold := next;
+    }
     GrantHolder<N> {
         enable_priority_update_to_arb: output.enable_priority_update_to_arb,
         grant: output.grant,
@@ -35,7 +36,7 @@ block grant_holder<N: u32>
 }
 
 pub block br_arb_grant_hold<N: u32 = {2}>
-    (clk, rst, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
+    (clk, grant_hold: bits[N], enable_grant_hold_update: bool, grant_from_arb: bits[N])
     -> Output<N> {
     let state = grant_holder<N>(grant_hold, enable_grant_hold_update, grant_from_arb);
     Output<N> {
@@ -67,10 +68,11 @@ block held_grant_masks_priority_update(clk, rst, mask: u3, enable: bool, arb: u3
 #[invariant]
 block disabled_update_preserves_hold(clk, rst, mask: u3, enable: bool, arb: u3) -> bool {
     let state = grant_holder<3>(mask, enable, arb);
-    reg check_frozen: bool = false;
+    // After every reset edge compare against zero, even if updates were
+    // disabled. After a disabled non-reset edge compare against the old hold.
+    reg check_frozen: bool = true;
     reg previous_hold: u3 = 0;
     check_frozen := !enable;
     previous_hold := state.hold;
-    // The monitor's synchronous reset cancels the check for a reset edge.
     !check_frozen || state.hold == previous_hold
 }
