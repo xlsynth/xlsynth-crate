@@ -13,7 +13,7 @@ use crate::ir::{
     Binop, Block, BlockPort, BlockReset, ExtNaryAddArchitecture, ExtNaryAddTerm, FileTable, Fn,
     MemberType, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Register, Type, Unop,
 };
-use crate::ir_rebase_ids::rebase_fn_ids;
+use crate::ir_rebase_ids::{rebase_block_ids_in_place, rebase_fn_ids};
 use crate::ir_utils::{is_observable_effect_root, operands};
 use crate::math::ceil_log2;
 use crate::random_inputs::generate_uniform_value;
@@ -930,21 +930,54 @@ pub fn generate_block<S: EntropySource>(
     options: &RandomBlockOptions,
     stop_policy: StopPolicy,
 ) -> Result<GeneratedBlock, GenerationError> {
-    options.validate()?;
-    validate_stop_policy(stop_policy)?;
-    BlockGenerator::new(source, options, stop_policy).generate_block("random_block_0".to_string())
+    BlockGenerator::new(source, options.into(), stop_policy)?
+        .generate_block("random_block_0".to_string())
 }
 
-/// Generates a package containing one top block directly from an entropy
-/// source.
-pub fn generate_block_package<S: EntropySource>(
+/// Whether the ordinary block body can call other members of its package.
+#[derive(Debug, Clone, Copy)]
+pub enum BlockPackageOptions<'a> {
+    /// Generate a self-contained block. This is the default for borrowed
+    /// options.
+    CallFree(&'a RandomBlockOptions),
+    /// Permit ordinary body `invoke` operations when `Invoke` is also in the
+    /// configured operation set. Calls are optional. The block has its own
+    /// invoke budget and can call up to `max_functions` generated helpers,
+    /// including their callees.
+    AllowInvokes(&'a RandomBlockOptions),
+}
+
+impl<'a> From<&'a RandomBlockOptions> for BlockPackageOptions<'a> {
+    fn from(options: &'a RandomBlockOptions) -> Self {
+        Self::CallFree(options)
+    }
+}
+
+/// Generates and verifies the top block together with any helpers it calls.
+pub fn generate_block_package<'a, S: EntropySource>(
     source: &mut S,
-    options: &RandomBlockOptions,
+    options: impl Into<BlockPackageOptions<'a>>,
     stop_policy: StopPolicy,
 ) -> Result<GeneratedBlockPackage, GenerationError> {
-    let generated = generate_block(source, options, stop_policy)?;
-    let stats = generated.stats.clone();
-    let package = generated.into_top_package("random_block_package");
+    let mut generator = BlockGenerator::new(source, options.into(), stop_policy)?;
+    let GeneratedBlock { mut block, stats } =
+        generator.generate_block("random_block_0".to_string())?;
+    // Helper IDs are assigned as callees finish. Keep the block's original
+    // IDs when no helpers were generated.
+    rebase_block_ids_in_place(&mut block, generator.package.next_text_id - 1)
+        .map_err(|error| GenerationError::Construction(error.to_string()))?;
+    let mut package = Package {
+        name: "random_block_package".to_string(),
+        file_table: FileTable::new(),
+        members: generator
+            .package
+            .completed_functions
+            .into_iter()
+            .map(|completed| PackageMember::Function(completed.function))
+            .collect(),
+        top: Some((block.name.clone(), MemberType::Block)),
+    };
+    package.members.push(PackageMember::Block(block));
     crate::ir_verify::verify_package(&package)
         .map_err(|error| GenerationError::Construction(error.to_string()))?;
     Ok(GeneratedBlockPackage {
@@ -966,28 +999,55 @@ struct GeneratedRegisterWrite {
 }
 
 struct BlockGenerator<'a, S> {
-    source: &'a mut S,
+    package: PackageGenerator<'a, S>,
     options: &'a RandomBlockOptions,
-    stop_policy: StopPolicy,
+    calls: BodyCalls,
     output_wiring: Vec<u64>,
     register_wiring: Vec<(u64, u64)>,
 }
 
 impl<'a, S: EntropySource> BlockGenerator<'a, S> {
-    fn new(source: &'a mut S, options: &'a RandomBlockOptions, stop_policy: StopPolicy) -> Self {
+    fn new(
+        source: &'a mut S,
+        mode: BlockPackageOptions<'a>,
+        stop_policy: StopPolicy,
+    ) -> Result<Self, GenerationError> {
+        let (options, calls) = match mode {
+            BlockPackageOptions::CallFree(options) => (options, BodyCalls::default()),
+            BlockPackageOptions::AllowInvokes(options) => {
+                let function = &options.function_options;
+                let invokes_left = if function
+                    .enabled_operations
+                    .contains(RandomOperation::Invoke)
+                {
+                    function.max_invokes_per_function
+                } else {
+                    0
+                };
+                (
+                    options,
+                    BodyCalls {
+                        invokes_left,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        options.validate()?;
+        validate_stop_policy(stop_policy)?;
         let output_wiring = (0..options.max_output_ports)
             .map(|_| source.take_u64())
             .collect();
         let register_wiring = (0..options.max_registers)
             .map(|_| (source.take_u64(), source.take_u64()))
             .collect();
-        Self {
-            source,
+        Ok(Self {
+            package: PackageGenerator::new(source, &options.function_options, stop_policy),
             options,
-            stop_policy,
+            calls,
             output_wiring,
             register_wiring,
-        }
+        })
     }
 
     fn generate_block(&mut self, name: String) -> Result<GeneratedBlock, GenerationError> {
@@ -1089,7 +1149,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             self.options.min_input_ports,
             max_input_count,
         ))
@@ -1121,7 +1181,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             minimum_registers,
             max_register_count,
         ))
@@ -1159,7 +1219,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let reset_required = self.options.require_reset_on_all_registers && register_count > 0;
         if register_count == 0
             || !self.options.allow_reset
-            || (!reset_required && self.source.take_u64() & 1 == 0)
+            || (!reset_required && self.package.source.take_u64() & 1 == 0)
         {
             return Ok(None);
         }
@@ -1183,12 +1243,12 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let asynchronous = match self.options.reset_timing {
             RandomBlockResetTiming::Synchronous => false,
             RandomBlockResetTiming::Asynchronous => true,
-            RandomBlockResetTiming::Either => self.source.take_u64() & 1 != 0,
+            RandomBlockResetTiming::Either => self.package.source.take_u64() & 1 != 0,
         };
         block.reset = Some(BlockReset {
             port: reset_ref,
             asynchronous,
-            active_low: self.source.take_u64() & 1 != 0,
+            active_low: self.package.source.take_u64() & 1 != 0,
         });
         Ok(Some(reset_ref))
     }
@@ -1218,7 +1278,8 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             } else {
                 None
             };
-            let reset_value = register_reset_ref.map(|_| generate_uniform_value(self.source, &ty));
+            let reset_value =
+                register_reset_ref.map(|_| generate_uniform_value(self.package.source, &ty));
             block.registers.push(Register {
                 name: name.clone(),
                 ty: ty.clone(),
@@ -1244,11 +1305,11 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
     fn choose_interface_type(&mut self, generator: &FunctionGenerator<'_>) -> Type {
         let existing =
             block_data_types(generator, self.options.allow_zero_width_ports_and_registers);
-        if !existing.is_empty() && self.source.take_u64() % 3 == 0 {
-            existing[choose_count(self.source, existing.len())].clone()
+        if !existing.is_empty() && self.package.source.take_u64() % 3 == 0 {
+            existing[choose_count(self.package.source, existing.len())].clone()
         } else {
             random_block_interface_type(
-                self.source,
+                self.package.source,
                 &self.options.function_options,
                 self.options.allow_zero_width_ports_and_registers,
             )
@@ -1302,13 +1363,17 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             }
             let end = capacity * (stage + 1) / (registers.len() + 1);
             while body_nodes < end && !stopped {
-                if !should_add_node(self.source, self.stop_policy, body_nodes) {
+                if !should_add_node(self.package.source, self.package.stop_policy, body_nodes) {
                     stopped = true;
                     break;
                 }
-                let added = generator.add_random_body_node(
-                    self.source,
-                    operation_budget(self.stop_policy, end - body_nodes, body_nodes),
+                let added = self.package.add_random_body_node(
+                    generator,
+                    &mut self.calls,
+                    self.options
+                        .function_options
+                        .max_nested_counted_for_iterations,
+                    operation_budget(self.package.stop_policy, end - body_nodes, body_nodes),
                 )?;
                 if added == 0 {
                     stopped = true;
@@ -1349,7 +1414,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             return vec![true; register_count];
         }
         let mut enabled: Vec<bool> = (0..register_count)
-            .map(|_| self.source.take_u64() & 1 != 0)
+            .map(|_| self.package.source.take_u64() & 1 != 0)
             .collect();
         if register_count > 1 {
             if enabled.iter().all(|value| *value) {
@@ -1391,11 +1456,19 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         }
 
         while body_nodes < body_capacity
-            && should_add_node(self.source, self.stop_policy, body_nodes)
+            && should_add_node(self.package.source, self.package.stop_policy, body_nodes)
         {
-            let added = generator.add_random_body_node(
-                self.source,
-                operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
+            let added = self.package.add_random_body_node(
+                generator,
+                &mut self.calls,
+                self.options
+                    .function_options
+                    .max_nested_counted_for_iterations,
+                operation_budget(
+                    self.package.stop_policy,
+                    body_capacity - body_nodes,
+                    body_nodes,
+                ),
             )?;
             if added == 0 {
                 break;
@@ -1407,13 +1480,13 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
 
     fn add_random_data_literal(&mut self, generator: &mut FunctionGenerator<'_>) -> NodeRef {
         let ty = random_block_interface_type(
-            self.source,
+            self.package.source,
             &self.options.function_options,
             self.options.allow_zero_width_ports_and_registers,
         );
         generator.add_node(
             ty.clone(),
-            NodePayload::Literal(generate_uniform_value(self.source, &ty)),
+            NodePayload::Literal(generate_uniform_value(self.package.source, &ty)),
             None,
         )
     }
@@ -1449,7 +1522,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             )));
         }
         Ok(choose_between(
-            self.source,
+            self.package.source,
             min_output_count,
             max_output_count,
         ))
@@ -1542,6 +1615,25 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
     }
 }
 
+/// Calls still available in one body. Pipeline stages share the block's budget.
+/// Only function bodies may additionally select maps and counted loops.
+#[derive(Default)]
+struct BodyCalls {
+    invokes_left: usize,
+    counted_fors_left: usize,
+    allow_map: bool,
+}
+
+impl BodyCalls {
+    fn for_function(options: &RandomFnOptions) -> Self {
+        Self {
+            invokes_left: options.max_invokes_per_function,
+            counted_fors_left: options.max_counted_fors_per_function,
+            allow_map: options.allow_map,
+        }
+    }
+}
+
 struct PackageGenerator<'a, S> {
     source: &'a mut S,
     options: &'a RandomFnOptions,
@@ -1614,15 +1706,13 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
 
         let body_capacity = self.options.max_nodes - generator.params.len();
         let mut body_nodes = 0;
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(self.options);
         while body_nodes < body_capacity
             && (body_nodes == 0 || should_add_node(self.source, self.stop_policy, body_nodes))
         {
             let added = self.add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 nested_iteration_budget,
                 operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
             )?;
@@ -1663,15 +1753,13 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
 
         let body_capacity = self.options.max_nodes - required_node_count;
         let mut body_nodes = 0;
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(self.options);
         while body_nodes < body_capacity
             && should_add_node(self.source, self.stop_policy, body_nodes)
         {
             let added = self.add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 nested_iteration_budget,
                 operation_budget(self.stop_policy, body_capacity - body_nodes, body_nodes),
             )?;
@@ -1709,33 +1797,28 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
     fn add_random_body_node(
         &mut self,
         generator: &mut FunctionGenerator<'_>,
-        invoke_count: &mut usize,
-        counted_for_count: &mut usize,
+        calls: &mut BodyCalls,
         nested_iteration_budget: usize,
         budget: usize,
     ) -> Result<usize, GenerationError> {
         let state = generator.begin_budgeted_operation(self.source, budget);
         let mut applicable = generator.applicable_operations();
-        if self.options.allow_map
+        if calls.allow_map
             && self
                 .options
                 .enabled_operations
                 .contains(RandomOperation::Map)
             && self.options.max_params > 0
-            && *invoke_count < self.options.max_invokes_per_function
+            && calls.invokes_left > 0
             && self.next_function_index < self.options.max_functions
             && !generator.array_types().is_empty()
         {
             applicable.push(RandomOperation::Map);
         }
-        if *invoke_count < self.options.max_invokes_per_function
-            && self.can_emit_invoke(generator, nested_iteration_budget)
-        {
+        if calls.invokes_left > 0 && self.can_emit_invoke(generator, nested_iteration_budget) {
             applicable.push(RandomOperation::Invoke);
         }
-        if *counted_for_count < self.options.max_counted_fors_per_function
-            && self.can_emit_counted_for(generator)
-        {
+        if calls.counted_fors_left > 0 && self.can_emit_counted_for(generator) {
             applicable.push(RandomOperation::CountedFor);
         }
         if applicable.is_empty() {
@@ -1747,7 +1830,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         let operation = applicable[choose_count(self.source, applicable.len())];
         if operation == RandomOperation::Map {
             generator.discard_budgeted_operation();
-            *invoke_count += 1;
+            calls.invokes_left -= 1;
             let ty = generator.choose_array_type(self.source);
             let array = generator.choose_ref_for_type(self.source, &ty);
             let element = ty.get_array_element_type();
@@ -1777,7 +1860,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         }
         if operation == RandomOperation::Invoke {
             generator.discard_budgeted_operation();
-            *invoke_count += 1;
+            calls.invokes_left -= 1;
             let before = generator.nodes.len();
             self.try_emit_invoke(generator, nested_iteration_budget)?
                 .expect("invoke was selected only after checking applicability");
@@ -1786,7 +1869,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         }
         if operation == RandomOperation::CountedFor {
             generator.discard_budgeted_operation();
-            *counted_for_count += 1;
+            calls.counted_fors_left -= 1;
             let before = generator.nodes.len();
             self.try_emit_counted_for(generator, nested_iteration_budget)?
                 .expect("counted_for was selected only after checking applicability");
@@ -4375,14 +4458,12 @@ mod tests {
             PackageGenerator::new(&mut entropy, &options, StopPolicy::ExactBodyNodes(1));
         let mut generator = FunctionGenerator::new(&options);
         generator.add_named_param("wide".into(), Type::Bits(32));
-        let mut invoke_count = 0;
-        let mut counted_for_count = 0;
+        let mut calls = BodyCalls::for_function(&options);
 
         let added = package_generator
             .add_random_body_node(
                 &mut generator,
-                &mut invoke_count,
-                &mut counted_for_count,
+                &mut calls,
                 options.max_nested_counted_for_iterations,
                 3,
             )

@@ -5,14 +5,13 @@
 //! Both targets draw from the same pure PIR operations and aggregate types.
 //! Blocks can sample a generated function's result on each clock.
 
-use rand::RngCore;
-use xlsynth_pir::ir::{Package, Type};
+use libfuzzer_sys::arbitrary::Unstructured;
+use rand::{RngCore, seq::IteratorRandom};
+use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_random::{
-    ArrayAssumptionMode, DepletableBytes, OperationSet, RandomBlockOptions, RandomBlockResetTiming,
-    RandomFnOptions, RandomOperation, StopPolicy, generate_block_package, generate_package,
+    ArrayAssumptionMode, BlockPackageOptions, DepletableBytes, OperationSet, RandomBlockOptions,
+    RandomBlockResetTiming, RandomFnOptions, RandomOperation, StopPolicy, generate_block_package,
 };
-use xlsynth_pir::random_inputs::{BitValuePattern, generate_pattern_value};
-use xlsynth_pir::{BlockBuilder, RegisterWriteOptions, ResetBehavior};
 
 /// Configures function generation for comparing pure return values in Lean and
 /// PIR.
@@ -51,13 +50,11 @@ pub fn lean_function_options() -> RandomFnOptions {
     }
 }
 
-/// Configures a single clocked block with synchronous reset on every register.
+/// Configures a sequential block with synchronous reset on every register.
 ///
-/// Ports and registers may have zero width. The block reuses the function
-/// generator's value operations except for `Invoke` and `Map`, which need a
-/// separate callee.
+/// Ports and registers may have zero width. Passing these options directly
+/// to PIR generates a block without calls.
 pub fn lean_block_options() -> RandomBlockOptions {
-    let function = lean_function_options();
     RandomBlockOptions {
         min_input_ports: 1,
         max_input_ports: 3,
@@ -66,27 +63,63 @@ pub fn lean_block_options() -> RandomBlockOptions {
         require_reset_on_all_registers: true,
         reset_timing: RandomBlockResetTiming::Synchronous,
         function_options: RandomFnOptions {
-            max_functions: 1,
-            max_invokes_per_function: 0,
             allow_map: false,
-            enabled_operations: OperationSet::new(
-                function
-                    .enabled_operations
-                    .iter()
-                    .filter(|op| !matches!(op, RandomOperation::Invoke | RandomOperation::Map)),
-            ),
-            ..function
+            ..lean_function_options()
         },
         ..RandomBlockOptions::default()
     }
 }
 
-/// Builds a random sequential block or clocks the result of a random function
-/// package into a register. Both use the same eight-clock differential oracle.
+/// The first byte of a block fuzz input selects which operations are available.
+#[derive(Clone, Copy)]
+enum BlockMode {
+    CallFree,
+    AllowInvokes,
+    CompactWithInvokes,
+}
+
+impl BlockMode {
+    fn from_byte(byte: u8) -> Self {
+        if byte.is_multiple_of(2) {
+            return Self::CallFree;
+        }
+        // Skip the parity bit so odd inputs split evenly between profiles
+        // without consuming any bytes from the block graph.
+        let profile_bits = [byte >> 1];
+        if Unstructured::new(&profile_bits)
+            .ratio(1, 2)
+            .expect("one byte suffices for a two-way choice")
+        {
+            Self::AllowInvokes
+        } else {
+            Self::CompactWithInvokes
+        }
+    }
+}
+
+/// Shorter helpers leave more bytes for subsequent caller operations. A
+/// smaller operation set makes calls more frequent, and narrow values are
+/// more likely to match a register or another operation's operand type.
+fn compact_call_options(options: &mut RandomFnOptions, rng: &mut impl RngCore) {
+    const OTHER_OPERATIONS: usize = 6;
+    let required = [RandomOperation::Literal, RandomOperation::Invoke];
+    let sampled = options
+        .enabled_operations
+        .iter()
+        .filter(|op| !required.contains(op))
+        .choose_multiple(rng, OTHER_OPERATIONS);
+    options.enabled_operations = OperationSet::new(required.into_iter().chain(sampled));
+    options.max_nodes = 16;
+    options.max_bit_width = 8;
+}
+
+/// Generates a sequential block for the eight-clock Lean/PIR comparison.
 pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
-    // The block generator consumes a wiring header before any body operations.
-    // Expand short corpus entries reproducibly so they can exercise both.
-    let mut padded = [0u8; 512];
+    // The wiring header, block body and callees share the byte stream.
+    // Expand short inputs deterministically so a caller can keep building
+    // after generating a helper.
+    const MIN_GRAPH_BYTES: usize = 2048;
+    let mut padded = [0u8; MIN_GRAPH_BYTES];
     let graph = if data.len() < padded.len() {
         padded[..data.len()].copy_from_slice(data);
         rng.fill_bytes(&mut padded[data.len()..]);
@@ -94,118 +127,129 @@ pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
     } else {
         data
     };
-    let (mode, graph) = graph.split_first().expect("padded graph");
+    let (&mode_byte, graph) = graph.split_first().expect("padded graph");
     let mut source = DepletableBytes::new(graph);
-    if mode & 1 == 0 {
-        return generate_block_package(
-            &mut source,
-            &lean_block_options(),
-            StopPolicy::WhenEntropyDepleted,
-        )
-        .expect("bounded block generation")
-        .package;
-    }
-
-    // The block emitter resolves invokes in helpers. It lowers extensions
-    // in the block itself, and does not lower maps or extensions in helpers.
-    let options = RandomFnOptions {
-        allow_map: false,
-        allow_extension_ops: false,
-        ..lean_function_options()
+    let mut options = lean_block_options();
+    let mode = BlockMode::from_byte(mode_byte);
+    let options = match mode {
+        BlockMode::CallFree => BlockPackageOptions::CallFree(&options),
+        BlockMode::AllowInvokes | BlockMode::CompactWithInvokes => {
+            // The Lean block emitter lowers extensions in the block itself,
+            // but not in the functions it calls.
+            options.function_options.allow_extension_ops = false;
+            if matches!(mode, BlockMode::CompactWithInvokes) {
+                compact_call_options(&mut options.function_options, rng);
+            }
+            BlockPackageOptions::AllowInvokes(&options)
+        }
     };
-    let mut package = generate_package(&mut source, &options, StopPolicy::WhenEntropyDepleted)
-        .expect("bounded function generation")
-        .package;
-    let function = package.get_top_fn().expect("generated top function");
-    let mut block = BlockBuilder::new("sample");
-    block.clock_port("clk").unwrap();
-    let reset = block.input_port("rst", Type::Bits(1)).unwrap();
-    block.set_reset(reset, ResetBehavior::default()).unwrap();
-    let args: Vec<_> = function
-        .param_nodes()
-        .map(|p| block.input_port(p.param_name(), p.ty.clone()).unwrap())
-        .collect();
-    let result = block.invoke(function, &args).unwrap();
-    let zero = generate_pattern_value(&function.ret_ty, BitValuePattern::Zero);
-    let reg = block
-        .register("q", function.ret_ty.clone(), Some(zero))
-        .unwrap();
-    let old = block.register_read(reg).unwrap();
-    block.output_port("out", old).unwrap();
-    block
-        .register_write(
-            reg,
-            result,
-            RegisterWriteOptions {
-                reset: Some(reset),
-                load_enable: None,
-            },
-        )
-        .unwrap();
-    block.build_into_package(&mut package).unwrap();
-    package.set_top_block("sample").unwrap();
-    package
+    generate_block_package(&mut source, options, StopPolicy::WhenEntropyDepleted)
+        .expect("bounded block generation")
+        .package
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
-    use xlsynth_ir_value::IrValue;
-    use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
     use xlsynth_pir::ir::NodePayload;
+    use xlsynth_pir::ir_utils::operands;
+
+    fn replay_package(seed: u32) -> Package {
+        let data = seed.to_le_bytes();
+        let mut rng = StdRng::from_seed(*blake3::hash(&data).as_bytes());
+        generate_lean_block(&data, &mut rng)
+    }
 
     #[test]
-    fn nested_invoke_seed_registers_the_leaf_result() {
-        // Replay the four bytes 0b 00 00 00 in fuzz_block_lean_eval.
-        let data = 11u32.to_le_bytes();
-        let mut rng = StdRng::from_seed(*blake3::hash(&data).as_bytes());
-        let package = generate_lean_block(&data, &mut rng);
-        let block = package.get_top_block().unwrap();
-        let write_arg = block
-            .nodes
-            .iter()
-            .find_map(|node| match &node.payload {
-                NodePayload::RegisterWrite { arg, .. } => Some(*arg),
-                _ => None,
-            })
-            .unwrap();
-        let NodePayload::Invoke { to_apply, .. } = &block.get_node(write_arg).payload else {
-            panic!("register must capture a helper call");
-        };
-        let helper = package.get_fn(to_apply).unwrap();
-        assert!(matches!(
-            helper.get_node(helper.ret_node_ref.unwrap()).payload,
-            NodePayload::Invoke { .. }
-        ));
-
-        // The leaf sign-extends p1 from 15 to 48 bits. Changing p1 must
-        // affect the committed register immediately and the output a clock
-        // later.
-        let evaluator = BlockEvaluator::prepare(&package, &block.name).unwrap();
-        let mut state = evaluator
-            .initial_state(RegisterInit::Supplied(vec![
-                IrValue::make_ubits(48, 42).unwrap(),
-            ]))
-            .unwrap();
-        for (p1, previous, expected) in [(0x4001, 42, 0xffff_ffff_c001), (3, 0xffff_ffff_c001, 3)] {
-            let inputs: Vec<_> = block
-                .input_ports()
-                .map(|port| {
-                    if block.port_name(port) == "p1" {
-                        IrValue::make_ubits(15, p1).unwrap()
-                    } else {
-                        generate_pattern_value(block.port_type(port), BitValuePattern::Zero)
-                    }
-                })
-                .collect();
-            let cycle = evaluator.step(&state, &inputs).unwrap();
-            assert_eq!(cycle.outputs, [IrValue::make_ubits(48, previous).unwrap()]);
-            assert_eq!(
-                cycle.next_state.values(),
-                [IrValue::make_ubits(48, expected).unwrap()]
-            );
-            state = cycle.next_state;
+    fn block_profiles_allow_calls_only_on_odd_inputs() {
+        let mut saw_full_call = false;
+        let mut saw_compact_call = false;
+        for byte in 0..=u8::MAX {
+            let package = replay_package(u32::from(byte));
+            let has_call = package.members.len() > 1;
+            // Pin the original four-byte cycle for corpus replay.
+            match BlockMode::from_byte(byte) {
+                BlockMode::CallFree => {
+                    assert!(byte.is_multiple_of(2));
+                    assert!(!has_call);
+                }
+                BlockMode::AllowInvokes => {
+                    assert_eq!(byte % 4, 1);
+                    saw_full_call |= has_call;
+                }
+                BlockMode::CompactWithInvokes => {
+                    assert_eq!(byte % 4, 3);
+                    saw_compact_call |= has_call;
+                }
+            }
         }
+        assert!(saw_full_call && saw_compact_call);
+    }
+
+    #[test]
+    fn block_calls_compose_with_ordinary_logic() {
+        // Search live paths, since a call with no users cannot affect the
+        // comparison. Require both directions in one generated package:
+        // ordinary logic feeds a call, and a non-sink operation transforms a
+        // call-dependent value before it reaches an output or register write.
+        let mut saw_computed_argument = false;
+        let mut saw_computed_result = false;
+        for seed in (1..4096).step_by(2) {
+            let package = replay_package(seed);
+            let block = package.get_top_block().unwrap();
+            let is_call = |r| matches!(block.get_node(r).payload, NodePayload::Invoke { .. });
+            let mut pending = block
+                .nodes
+                .iter()
+                .filter_map(|node| match node.payload {
+                    NodePayload::RegisterWrite { arg, .. }
+                    | NodePayload::OutputPort { arg, .. } => Some(arg),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let mut live = std::collections::HashSet::new();
+            while let Some(r) = pending.pop() {
+                if !live.insert(r) {
+                    continue;
+                }
+                pending.extend(operands(&block.get_node(r).payload));
+            }
+
+            let mut call_dependent = std::collections::HashSet::new();
+            let mut computed_argument = false;
+            let mut computed_result = false;
+            for (index, node) in block.nodes.iter().enumerate() {
+                let r = xlsynth_pir::ir::NodeRef { index };
+                if !live.contains(&r) {
+                    continue;
+                }
+                let args = operands(&block.get_node(r).payload);
+                if is_call(r) {
+                    computed_argument |= args.iter().any(|&arg| {
+                        !is_call(arg) && !operands(&block.get_node(arg).payload).is_empty()
+                    });
+                    call_dependent.insert(r);
+                    continue;
+                }
+                if args.iter().any(|operand| call_dependent.contains(operand)) {
+                    call_dependent.insert(r);
+                    if !matches!(
+                        &node.payload,
+                        NodePayload::OutputPort { .. } | NodePayload::RegisterWrite { .. }
+                    ) {
+                        computed_result = true;
+                    }
+                }
+            }
+            saw_computed_argument |= computed_argument;
+            saw_computed_result |= computed_result;
+            if computed_argument && computed_result {
+                return;
+            }
+        }
+        panic!(
+            "same-package live block calls: computed argument = {saw_computed_argument}, result transformed by later logic = {saw_computed_result}"
+        );
     }
 }

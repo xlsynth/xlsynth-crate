@@ -11,9 +11,9 @@ use xlsynth_pir::ir::{
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_random::{
-    ArrayAssumptionMode, BlockTopology, DepletableBytes, FunctionSignature, GenerationError,
-    OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions, RandomOperation,
-    RngEntropy, StopPolicy, generate_block, generate_block_package, generate_fn,
+    ArrayAssumptionMode, BlockPackageOptions, BlockTopology, DepletableBytes, FunctionSignature,
+    GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions,
+    RandomOperation, RngEntropy, StopPolicy, generate_block, generate_block_package, generate_fn,
     generate_fn_with_signature, generate_package, generate_same_signature_pair,
 };
 use xlsynth_pir::ir_utils::operands;
@@ -329,6 +329,182 @@ fn depleted_entropy_constructs_a_minimal_deterministic_package() {
     let top = first.package.get_top_fn().unwrap();
     assert!(top.params.is_empty());
     assert!(matches!(top.nodes[1].payload, NodePayload::Literal(_)));
+}
+
+#[test]
+fn block_invokes_require_both_opt_in_and_an_enabled_operation() {
+    let mut options = RandomBlockOptions {
+        function_options: RandomFnOptions {
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let generate = |choice: BlockPackageOptions<'_>| {
+        generate_block_package(
+            &mut RngEntropy::new(Pcg64Mcg::new(42)),
+            choice,
+            StopPolicy::ExactBodyNodes(12),
+        )
+        .unwrap()
+        .package
+    };
+    let plain = generate((&options).into());
+    assert_eq!(plain.members.len(), 1);
+    assert!(
+        generate(BlockPackageOptions::AllowInvokes(&options))
+            .members
+            .len()
+            > 1
+    );
+    options.function_options.max_invokes_per_function = 0;
+    assert_eq!(
+        generate(BlockPackageOptions::AllowInvokes(&options)).to_string(),
+        plain.to_string()
+    );
+    options.function_options.max_invokes_per_function = 3;
+    options.function_options.enabled_operations = OperationSet::new([RandomOperation::Literal]);
+    assert_eq!(
+        generate(BlockPackageOptions::AllowInvokes(&options)).to_string(),
+        plain.to_string()
+    );
+}
+
+#[test]
+fn block_invokes_respect_zero_type_depth() {
+    let options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        min_input_ports: 1,
+        max_input_ports: 1,
+        min_output_ports: 1,
+        max_output_ports: 1,
+        max_registers: 0,
+        function_options: RandomFnOptions {
+            max_bit_width: 1,
+            max_type_depth: 0,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Tuple,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // This used to build () and select it as an argument to a new helper.
+    let bytes: Vec<_> = [0u64, 1, 0, 2, 1, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let generated = generate_block_package(
+        &mut DepletableBytes::new(&bytes),
+        BlockPackageOptions::AllowInvokes(&options),
+        StopPolicy::ExactBodyNodes(2),
+    )
+    .unwrap();
+    validate_generated_block_package(&generated.package);
+    assert!(generated.package.members.len() > 1);
+    let block = generated.package.get_top_block().unwrap();
+    assert!(
+        !block
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Tuple(_)))
+    );
+}
+
+#[test]
+fn block_invokes_do_not_use_cover_results_as_signature_types() {
+    let options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        min_input_ports: 1,
+        max_input_ports: 1,
+        min_output_ports: 1,
+        max_output_ports: 1,
+        max_registers: 0,
+        function_options: RandomFnOptions {
+            max_bit_width: 1,
+            max_type_depth: 0,
+            allow_events: true,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Cover,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // This builds a cover result of type (), then attempts to generate a
+    // helper. The effect-only value may remain in the block, but it is not a
+    // valid function parameter when max_type_depth is zero.
+    let bytes: Vec<_> = [0u64, 1, 0, 2, 1, 1, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let generated = generate_block_package(
+        &mut DepletableBytes::new(&bytes),
+        BlockPackageOptions::AllowInvokes(&options),
+        StopPolicy::ExactBodyNodes(2),
+    )
+    .unwrap();
+    validate_generated_block_package(&generated.package);
+    assert!(generated.package.members.len() > 1);
+    let block = generated.package.get_top_block().unwrap();
+    assert!(
+        block
+            .nodes
+            .iter()
+            .any(|node| matches!(node.payload, NodePayload::Cover { .. }))
+    );
+}
+
+#[test]
+fn calls_share_a_budget_across_the_block_and_can_reuse_helpers() {
+    for topology in [
+        BlockTopology::Combinational,
+        BlockTopology::GeneralSequential,
+        BlockTopology::FeedForwardPipeline,
+    ] {
+        let options = RandomBlockOptions {
+            topology,
+            min_input_ports: 1,
+            min_output_ports: 1,
+            function_options: RandomFnOptions {
+                max_functions: 1,
+                max_invokes_per_function: 2,
+                enabled_operations: OperationSet::new([
+                    RandomOperation::Literal,
+                    RandomOperation::Invoke,
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut reused = false;
+        for seed in 0..32 {
+            let generated = generate_block_package(
+                &mut RngEntropy::new(Pcg64Mcg::new(seed)),
+                BlockPackageOptions::AllowInvokes(&options),
+                StopPolicy::ExactBodyNodes(16),
+            )
+            .unwrap();
+            validate_generated_block_package(&generated.package);
+            let block = generated.package.get_top_block().unwrap();
+            let count = block
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+                .count();
+            assert!(count <= 2);
+            assert_eq!(generated.package.members.len(), 1 + usize::from(count > 0));
+            reused |= count == 2;
+        }
+        assert!(reused, "{topology:?} never reused its helper");
+    }
 }
 
 #[test]
