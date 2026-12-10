@@ -71,10 +71,10 @@ pub fn lean_block_options() -> RandomBlockOptions {
 }
 
 /// The first byte of a block fuzz input selects which operations are available.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum BlockMode {
     CallFree,
-    AllowInvokes,
+    FullWithInvokes,
     CompactWithInvokes,
 }
 
@@ -90,7 +90,7 @@ impl BlockMode {
             .ratio(1, 2)
             .expect("one byte suffices for a two-way choice")
         {
-            Self::AllowInvokes
+            Self::FullWithInvokes
         } else {
             Self::CompactWithInvokes
         }
@@ -114,6 +114,9 @@ fn compact_call_options(options: &mut RandomFnOptions, rng: &mut impl RngCore) {
 }
 
 /// Generates a sequential block for the eight-clock Lean/PIR comparison.
+///
+/// Odd inputs request a call with an observable use. Even inputs stay
+/// call-free and retain the full set of block extension operations.
 pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
     // The wiring header, block body and callees share the byte stream.
     // Expand short inputs deterministically so a caller can keep building
@@ -133,14 +136,14 @@ pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
     let mode = BlockMode::from_byte(mode_byte);
     let options = match mode {
         BlockMode::CallFree => BlockPackageOptions::CallFree(&options),
-        BlockMode::AllowInvokes | BlockMode::CompactWithInvokes => {
+        BlockMode::FullWithInvokes | BlockMode::CompactWithInvokes => {
             // The Lean block emitter lowers extensions in the block itself,
             // but not in the functions it calls.
             options.function_options.allow_extension_ops = false;
             if matches!(mode, BlockMode::CompactWithInvokes) {
                 compact_call_options(&mut options.function_options, rng);
             }
-            BlockPackageOptions::AllowInvokes(&options)
+            BlockPackageOptions::RequireObservableInvoke(&options)
         }
     };
     generate_block_package(&mut source, options, StopPolicy::WhenEntropyDepleted)
@@ -152,8 +155,13 @@ pub fn generate_lean_block(data: &[u8], rng: &mut impl RngCore) -> Package {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+    use xlsynth_ir_value::IrValue;
+    use xlsynth_pir::block_eval::{BlockCycleResult, BlockEvaluator, RegisterInit};
     use xlsynth_pir::ir::NodePayload;
     use xlsynth_pir::ir_utils::operands;
+    use xlsynth_pir::ir_value_utils::{
+        ir_value_from_lsb0_bits_with_layout, zero_ir_value_for_type,
+    };
 
     fn replay_package(seed: u32) -> Package {
         let data = seed.to_le_bytes();
@@ -161,10 +169,10 @@ mod tests {
         generate_lean_block(&data, &mut rng)
     }
 
+    // Verifies: Only odd inputs require calls.
+    // Catches: Routing old inputs to the wrong profile.
     #[test]
     fn block_profiles_allow_calls_only_on_odd_inputs() {
-        let mut saw_full_call = false;
-        let mut saw_compact_call = false;
         for byte in 0..=u8::MAX {
             let package = replay_package(u32::from(byte));
             let has_call = package.members.len() > 1;
@@ -174,17 +182,79 @@ mod tests {
                     assert!(byte.is_multiple_of(2));
                     assert!(!has_call);
                 }
-                BlockMode::AllowInvokes => {
+                BlockMode::FullWithInvokes => {
                     assert_eq!(byte % 4, 1);
-                    saw_full_call |= has_call;
+                    assert!(has_call);
                 }
                 BlockMode::CompactWithInvokes => {
                     assert_eq!(byte % 4, 3);
-                    saw_compact_call |= has_call;
+                    assert!(has_call);
                 }
             }
         }
-        assert!(saw_full_call && saw_compact_call);
+    }
+
+    /// Evaluate two non-reset clocks with a forced result for the first call.
+    ///
+    /// Compare all-zero and all-one results. If their traces
+    /// differ, at least one differs from the unmodified result. Two clocks
+    /// expose both a register update and a later read of that register.
+    fn forced_trace(mut package: Package, bit: bool) -> [BlockCycleResult; 2] {
+        let block = package.get_top_block_mut().unwrap();
+        let call = block
+            .graph
+            .nodes
+            .iter_mut()
+            .find(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+            .expect("required invoke");
+        let bits = vec![bit; call.ty.bit_count()];
+        call.payload =
+            NodePayload::Literal(ir_value_from_lsb0_bits_with_layout(&call.ty, &bits).unwrap());
+
+        let block = package.get_top_block().unwrap();
+        let reset = block.reset.as_ref().unwrap();
+        let inputs = block
+            .input_ports()
+            .map(|port| {
+                if port == reset.port {
+                    IrValue::bool(reset.active_low)
+                } else {
+                    zero_ir_value_for_type(block.port_type(port))
+                }
+            })
+            .collect::<Vec<_>>();
+        let eval = BlockEvaluator::prepare(&package, &block.name).unwrap();
+        let state = eval.initial_state(RegisterInit::AllZeros).unwrap();
+        let first = eval.step(&state, &inputs).unwrap();
+        let second = eval.step(&first.next_state, &inputs).unwrap();
+        [first, second]
+    }
+
+    // Verifies: Different call results reach outputs or state in both profiles.
+    // Catches: Dead calls, masked writes and loss of either observation.
+    #[test]
+    fn changing_one_call_reaches_outputs_or_committed_state_in_both_profiles() {
+        for profile in [BlockMode::FullWithInvokes, BlockMode::CompactWithInvokes] {
+            let mut outputs = 0;
+            let mut registers = 0;
+            let mut total = 0;
+            for byte in 0..=u8::MAX {
+                if BlockMode::from_byte(byte) != profile {
+                    continue;
+                }
+                let package = replay_package(u32::from(byte));
+                let zeros = forced_trace(package.clone(), false);
+                let ones = forced_trace(package, true);
+                let mut clocks = zeros.iter().zip(&ones);
+                let output = clocks.clone().any(|(a, b)| a.outputs != b.outputs);
+                let state = clocks.any(|(a, b)| a.next_state.values() != b.next_state.values());
+                assert!(output || state, "masked call on input {byte}");
+                outputs += usize::from(output);
+                registers += usize::from(state);
+                total += 1;
+            }
+            assert!(total > 0 && outputs * 4 >= total && registers * 4 >= total);
+        }
     }
 
     #[test]

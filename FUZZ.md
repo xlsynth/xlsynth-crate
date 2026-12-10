@@ -937,27 +937,30 @@ cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_ca
 
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
-PIR generates sequential blocks with synchronous reset, optional load enables,
-and independently selected outputs and register writes. Values can include
-arrays, tuples, and bit vectors from 0 to 129 bits wide.
+PIR generates sequential blocks with synchronous reset and optional load
+enables. Values can include arrays, tuples, and bit vectors from 0 to
+129 bits wide.
 
 - An **even** first byte keeps the block call-free and permits PIR extensions.
-- An **odd** first byte allows function calls (`invoke`) at arbitrary positions
-  in the block body. The Lean block emitter lowers extensions only in the
-  block itself, so both profiles that allow calls disable extensions.
+- An **odd** first byte requests a function call (`invoke`) whose result
+  reaches an output, a register update, or both. The Lean block emitter
+  lowers extensions only in the block itself, so both call profiles disable
+  extensions.
 
 Odd inputs alternate between the full operation set and a compact profile.
 The compact profile caps blocks and helpers at 16 nodes each and bit vectors
 at 8 bits. It samples six other operations alongside literals and calls.
 This leaves more room for caller logic after a call and makes matching types
-more common. Neither profile prescribes the output or the next state.
+more common.
 
-When calls are enabled, PIR uses the same generator as random functions to
-create a helper or reuse a function with type-compatible arguments in scope.
-Call results enter the pool of available values, so later operations, outputs,
-and register writes can use them. Helpers may invoke other helpers. A block
-may contain zero, one, or several calls. A call need not affect the observed
-trace.
+PIR reserves space for one call among ordinary operations. A selected
+register supplies the required return type and loads on non-reset clocks.
+An output can use the result directly, through intervening operations, or
+by reading the register on a later clock. Other writes can still be gated.
+The shared generator can add more calls, chain them, reuse helpers, or
+leave their results unused. It never evaluates or retries a block to find
+an observable use. Replay an older odd input at its original revision to
+reproduce the same graph.
 
 The fuzz bytes determine the block, initial registers, and eight clocks of
 inputs. The first and fifth clocks assert reset using the generated polarity.
