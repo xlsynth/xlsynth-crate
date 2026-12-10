@@ -289,8 +289,6 @@ fn verify(root: &Path, ir: &str, work: &str, lean: &std::ffi::OsStr) -> Command 
             "spec",
             "--proof-dir",
             "proof",
-            "--clock-reset",
-            "sync_high_v1",
             "--work-dir",
             work,
             "--lean",
@@ -466,6 +464,12 @@ fn unsupported_implementations_fail_before_proof_compilation() -> Result<()> {
     example(root)?;
     let ir = fs::read_to_string(root.join("delay.ir"))?;
     let unused = std::ffi::OsStr::new("no-lean");
+    rejected(
+        verify(root, "delay.ir", "work", unused)
+            .args(["--clock-reset", "sync_high_v1"])
+            .output()?,
+        "unexpected argument '--clock-reset'",
+    );
     let assertion = ir.replace(
         "  out: ()",
         r#"  tok: token = literal(value=token, id=11)
