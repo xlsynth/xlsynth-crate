@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+
 //! Specialize combinational wiring in projected block functions.
-use crate::dce::compute_live_nodes;
+
 use crate::ir::{Fn, NaryOp, NodePayload as P, NodeRef, Type, Unop};
-use crate::ir_eval::{eval_pure_if_supported, evaluation_order};
-use crate::ir_utils::{is_observable_effect_root, operands, remap_payload_with};
+use crate::ir_eval::eval_pure_if_supported;
+use crate::ir_utils::{operands, remap_payload_with};
 use crate::ir_value_utils::ir_bits_to_usize;
 
 /// Evaluate constant expressions such as zero_ext(add(base, stride)).
@@ -34,40 +35,35 @@ fn constant(f: &Fn, n: NodeRef) -> Option<P> {
     eval_pure_if_supported(node, &values).map(P::Literal)
 }
 
-/// Bypass a containing slice, extension or concat field. A slice spanning
-/// fields still uses normal lowering. Bound work on large shared
-/// concatenations.
-fn slice(f: &Fn, mut arg: NodeRef, mut start: usize, width: usize) -> P {
+// Limit both the width of newly flattened concats and the cost of searching
+// a shared concat for each slice.
+const MAX_CONCAT_PARTS: usize = 512;
+
+/// Find the input that contains the entire slice. Concat operands are MSB
+/// first.
+fn slice_source(f: &Fn, arg: NodeRef, mut start: usize, width: usize) -> Option<(NodeRef, usize)> {
     match &f.get_node(arg).payload {
-        P::BitSlice {
-            arg: base,
-            start: lo,
-            ..
-        } => {
-            arg = *base;
-            start += lo;
-        }
-        P::ZeroExt { arg: base, .. } | P::SignExt { arg: base, .. } if matches!(f.get_node(*base).ty,Type::Bits(w) if start+width<=w) => {
-            arg = *base
+        P::BitSlice { arg, start: lo, .. } => Some((*arg, start + lo)),
+        P::ZeroExt { arg, .. } | P::SignExt { arg, .. } => {
+            (start + width <= f.get_node_ty(*arg).bit_count()).then_some((*arg, start))
         }
         P::Nary(NaryOp::Concat, parts) => {
-            let mut lo = 0;
-            for &part in parts.iter().rev().take(512) {
-                let Type::Bits(w) = f.get_node(part).ty else {
-                    break;
-                };
-                if start < lo + w {
-                    if start + width <= lo + w {
-                        arg = part;
-                        start -= lo;
-                    }
-                    break;
+            for &part in parts.iter().rev().take(MAX_CONCAT_PARTS) {
+                let bits = f.get_node_ty(part).bit_count();
+                if start < bits {
+                    return (width <= bits - start).then_some((part, start));
                 }
-                lo += w;
+                start -= bits;
             }
+            None
         }
-        _ => {} // The original slice is already a direct projection.
+        _ => None,
     }
+}
+
+/// A slice covering its entire operand needs no native instruction.
+fn slice(f: &Fn, arg: NodeRef, start: usize, width: usize) -> P {
+    let (arg, start) = slice_source(f, arg, start, width).unwrap_or((arg, start));
     if start == 0 && f.get_node(arg).ty == Type::Bits(width) {
         P::Unop(Unop::Identity, arg)
     } else {
@@ -75,35 +71,35 @@ fn slice(f: &Fn, mut arg: NodeRef, mut start: usize, width: usize) -> P {
     }
 }
 
-/// Simplify an already verified cycle or callee for native block execution.
-/// Preserve event order and node indices. Unused nodes become Nil slots and
-/// the resulting graph is for execution only, not serialization.
+/// Simplify a verified cycle or callee in place, preserving node and event
+/// order.
 pub fn simplify_wiring(f: &mut Fn) {
     let Some(ret) = f.ret_node_ref else { return };
-    let order = evaluation_order(f).collect::<Vec<_>>();
-    // Rewriting a non-topological graph could change the interpreter's
-    // traversal order of otherwise independent events.
-    if !order.is_sorted_by_key(|n| n.index) {
-        return;
-    }
     let mut uses = vec![0usize; f.nodes.len()];
     uses[ret.index] += 1;
-    for node in &f.nodes {
+    for (index, node) in f.nodes.iter().enumerate() {
         for arg in operands(&node.payload) {
+            // A new topological sort could reorder independent events.
+            if arg.index >= index {
+                return;
+            }
             uses[arg.index] += 1;
         }
     }
-    let mut alias: Vec<_> = (0..f.nodes.len()).map(|index| NodeRef { index }).collect();
-    for n in order {
+    let mut alias = f.node_refs();
+    for index in 0..f.nodes.len() {
+        let n = NodeRef { index };
+        if matches!(f.get_node(n).payload, P::Param | P::Literal(_) | P::Nil) {
+            continue;
+        }
         let payload = remap_payload_with(&f.get_node(n).payload, |(_, r)| alias[r.index]);
         let simplified = match &payload {
             P::DynamicBitSlice { arg, start, width }
                 if let P::Literal(v) = &f.get_node(*start).payload
                     && let Ok(bits) = v.as_bits()
                     && let Some(offset) = ir_bits_to_usize(bits)
-                    && let Type::Bits(w) = f.get_node(*arg).ty
-                    && offset <= w
-                    && *width <= w - offset =>
+                    && let Some(end) = offset.checked_add(*width)
+                    && end <= f.get_node_ty(*arg).bit_count() =>
             {
                 slice(f, *arg, offset, *width)
             }
@@ -119,13 +115,12 @@ pub fn simplify_wiring(f: &mut Fn) {
                 P::Unop(Unop::Identity, fields[*index])
             }
             P::Nary(NaryOp::Concat, args) => {
-                // Bound duplication for shared fields and depth for long
-                // chains.
+                // Only duplicate small concats shared by multiple users.
                 let mut flat = vec![];
                 for &arg in args {
                     if let P::Nary(NaryOp::Concat, parts) = &f.get_node(arg).payload
                         && (uses[arg.index] == 1 || parts.len() <= 8)
-                        && flat.len() + parts.len() <= 512
+                        && flat.len() + parts.len() <= MAX_CONCAT_PARTS
                     {
                         flat.extend_from_slice(parts);
                     } else {
@@ -138,6 +133,7 @@ pub fn simplify_wiring(f: &mut Fn) {
         };
         if let P::Unop(Unop::Identity, src) = simplified {
             alias[n.index] = src;
+            continue;
         }
         f.nodes[n.index].replace_payload(simplified);
         if let Some(literal) = constant(f, n) {
@@ -145,24 +141,6 @@ pub fn simplify_wiring(f: &mut Fn) {
         }
     }
     f.ret_node_ref = Some(alias[ret.index]);
-    let live = compute_live_nodes(f, |p| {
-        is_observable_effect_root(p)
-            || matches!(
-                p,
-                P::ArrayIndex {
-                    assumed_in_bounds: true,
-                    ..
-                } | P::ArrayUpdate {
-                    assumed_in_bounds: true,
-                    ..
-                }
-            )
-    });
-    for (node, keep) in f.nodes.iter_mut().zip(live) {
-        if !keep && !matches!(node.payload, P::Param) {
-            node.payload = P::Nil;
-        }
-    }
 }
 
 #[cfg(test)]

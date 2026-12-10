@@ -25,7 +25,6 @@ use crate::random_inputs::generate_uniform_value_with_rng;
 pub struct PreparedBlock {
     pub(super) prepared: Prepared,
     owner: Arc<()>,
-    unconditional_writes: Option<Vec<usize>>,
     origin_by_id: HashMap<usize, usize>,
 }
 
@@ -77,18 +76,7 @@ impl PreparedBlock {
             })
             .map(|(i, node)| (node.text_id, i))
             .collect();
-        // A register without controls has a fixed data source. When all
-        // registers have exactly one such write, no edge can have a conflict.
-        let unconditional_writes = prepared
-            .updates
-            .iter()
-            .map(|update| match update.writes.as_slice() {
-                [write] if update.reset.is_none() && write.enable.is_none() => Some(write.data),
-                _ => None,
-            })
-            .collect();
         Ok(Self {
-            unconditional_writes,
             prepared,
             owner: Arc::new(()),
             origin_by_id,
@@ -199,6 +187,22 @@ impl PreparedBlock {
         }
     }
 
+    /// Precompute write selection when no control bit can change it.
+    /// Multiple writes always go through the ordinary conflict checks.
+    pub fn fixed_write_sources(&self) -> Option<Vec<BlockRegisterSource<'static>>> {
+        self.prepared
+            .updates
+            .iter()
+            .map(|update| match (&update.reset, update.writes.as_slice()) {
+                (None, []) => Some(BlockRegisterSource::Hold),
+                (None, [write]) if write.enable.is_none() => {
+                    Some(BlockRegisterSource::Sample(write.data))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Each register and its dedicated write-data field in the cycle tuple.
     /// Multiple ports on the same register have distinct sample indices.
     pub fn register_write_samples(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -220,12 +224,6 @@ impl PreparedBlock {
         mut sample_bit: impl FnMut(usize) -> bool,
         mut select: impl FnMut(usize, BlockRegisterSource<'a>),
     ) -> Result<(), BlockEvalError> {
-        if let Some(slots) = &self.unconditional_writes {
-            for (reg, &slot) in slots.iter().enumerate() {
-                select(reg, BlockRegisterSource::Sample(slot));
-            }
-            return Ok(());
-        }
         for (index, update) in self.prepared.updates.iter().enumerate() {
             if let Some((sample, active_low, value)) = &update.reset
                 && sample_bit(*sample) != *active_low

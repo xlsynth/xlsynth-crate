@@ -981,12 +981,7 @@ fn plan_reachable_functions<'a>(
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function_param_layouts[function_name].clone();
         let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
-        let order = match schedule {
-            NodeSchedule::PressureAware => reachable_scheduled_order(function)?,
-            NodeSchedule::Interpreter => xlsynth_pir::ir_eval::evaluation_order(function)
-                .filter(|nr| !matches!(function.get_node(*nr).payload, NodePayload::Nil))
-                .collect(),
-        };
+        let order = reachable_scheduled_order(function, schedule)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
@@ -2638,8 +2633,11 @@ fn append_event_metadata(
     Ok(site_ids)
 }
 
-/// Returns the reachable nodes in a pressure-aware topological lowering order.
-fn reachable_scheduled_order(function: &ir::Fn) -> Result<Vec<NodeRef>, CompilerError> {
+/// Keep the same result and event dependencies under either lowering order.
+fn reachable_scheduled_order(
+    function: &ir::Fn,
+    schedule: NodeSchedule,
+) -> Result<Vec<NodeRef>, CompilerError> {
     let return_node = function.ret_node_ref.ok_or_else(|| {
         CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
     })?;
@@ -2680,6 +2678,11 @@ fn reachable_scheduled_order(function: &ir::Fn) -> Result<Vec<NodeRef>, Compiler
             reachable[node_ref.index] = true;
             stack.extend(operands(&function.get_node(node_ref).payload));
         }
+    }
+    if matches!(schedule, NodeSchedule::Interpreter) {
+        return Ok(xlsynth_pir::ir_eval::evaluation_order(function)
+            .filter(|nr| reachable[nr.index])
+            .collect());
     }
     let reachable_count = reachable
         .iter()
@@ -8646,9 +8649,12 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled = reachable_scheduled_order(&function).unwrap();
+        let scheduled = reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap();
         assert_is_topological(&function, &scheduled);
-        assert_eq!(scheduled, reachable_scheduled_order(&function).unwrap());
+        assert_eq!(
+            scheduled,
+            reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap()
+        );
         assert!(
             peak_live_scalar_count(&function, &scheduled)
                 < peak_live_scalar_count(&function, &original),

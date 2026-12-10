@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Sample array write operands and apply them only after a successful edge.
+
+//! Return the operands of an array update instead of copying the whole array.
 use xlsynth_pir::block_eval::PreparedBlock;
 use xlsynth_pir::ir::{Fn, NodePayload as P, NodeRef, Type, Unop};
 
-use crate::{NativeTupleFieldLayout, NativeValueLayout, NativeValueStorage};
+use super::prepared::Samples;
+use crate::{NativeValueLayout, NativeValueStorage};
 
-/// A private result field selects one update tree. Every leaf reads old state,
-/// replaces the array, or applies a write to the result of a preceding write.
+/// How to apply one register write after the cycle has sampled all reads.
 pub(super) enum Write {
     Hold,
     Replace(NativeValueStorage),
@@ -21,38 +22,81 @@ pub(super) enum Write {
     },
 }
 
-/// Field index and extent for a single dimension of a nested array.
+/// Each dimension needs its own bounds check before flattening the address.
 pub(super) struct Index {
     field: usize,
     count: usize,
 }
 
-/// Capture the old value and every index/data/enable dependency explicitly.
-/// Bound expansion of shared update expressions independently of array size.
+/// Each write owns one result field. Reuse it for the first row's data and
+/// append the remaining operands, keeping output and control indices stable.
+pub(super) fn project(plan: &PreparedBlock, f: &mut Fn) -> Vec<Option<Box<Write>>> {
+    let ret = f.ret_node_ref.expect("prepared cycle has a return value");
+    let P::Tuple(mut fields) = f.get_node(ret).payload.clone() else {
+        unreachable!("prepared cycle returns a tuple");
+    };
+    let mut writes = Vec::new();
+    for (reg, slot) in plan.register_write_samples() {
+        let old = f.params[plan.inputs().len() + reg];
+        if !matches!(f.get_node(old).ty, Type::Array(_)) {
+            continue;
+        }
+        let mut projection = Projection {
+            f,
+            old,
+            slot,
+            first_data: None,
+            start: fields.len(),
+            extra: Vec::new(),
+            // Bound expansion when multiple branches share an update chain.
+            remaining: 64,
+        };
+        let Some(write) = projection.visit(fields[slot]) else {
+            continue;
+        };
+        let Some(data) = projection.first_data else {
+            continue;
+        };
+        if writes.is_empty() {
+            writes.resize_with(fields.len(), || None);
+        }
+        writes[slot] = Some(Box::new(write));
+        fields[slot] = data;
+        fields.extend(projection.extra);
+    }
+    if !writes.is_empty() {
+        f.ret_ty = Type::Tuple(
+            fields
+                .iter()
+                .map(|&n| Box::new(f.get_node(n).ty.clone()))
+                .collect(),
+        );
+        f.get_node_mut(ret).ty = f.ret_ty.clone();
+        f.get_node_mut(ret).payload = P::Tuple(fields);
+    }
+    writes
+}
+
+/// Stage a single candidate locally. An unsupported branch leaves the original
+/// write intact, including any checked array access.
 struct Projection<'a> {
     f: &'a Fn,
     old: NodeRef,
-    fields: &'a mut Vec<NodeRef>,
-    first: Option<usize>,
+    slot: usize,
+    first_data: Option<NodeRef>,
+    start: usize,
+    extra: Vec<NodeRef>,
     remaining: usize,
-    updates: usize,
 }
 
 impl Projection<'_> {
     fn sample(&mut self, n: NodeRef) -> usize {
-        // Reuse the private data slot before appending extra operands so the
-        // original selector, event and output field numbers remain valid.
-        if let Some(i) = self.first.take() {
-            self.fields[i] = n;
-            return i;
-        }
-        let i = self.fields.len();
-        self.fields.push(n);
-        i
+        let field = self.start + self.extra.len();
+        self.extra.push(n);
+        field
     }
 
-    /// A disconnected base or a checked update keeps the complete original
-    /// write.
+    /// Follow the update back to this register or a constant reset image.
     fn visit(&mut self, n: NodeRef) -> Option<Write> {
         self.remaining = self.remaining.checked_sub(1)?;
         if n == self.old {
@@ -95,11 +139,16 @@ impl Projection<'_> {
                     });
                     ty = &a.element_type;
                 }
-                self.updates += 1;
+                let data = if self.first_data.is_some() {
+                    self.sample(*value)
+                } else {
+                    self.first_data = Some(*value);
+                    self.slot
+                };
                 Write::Update {
                     base,
                     indices: path,
-                    data: self.sample(*value),
+                    data,
                 }
             }
             _ => return None,
@@ -107,119 +156,32 @@ impl Projection<'_> {
     }
 }
 
-/// Leave external outputs and the indices of every control field unchanged.
-/// Only replace the private data fields of recognized register writes.
-pub(super) fn project(plan: &PreparedBlock, f: &mut Fn) -> Vec<Option<Box<Write>>> {
-    let Some(ret) = f.ret_node_ref else {
-        return vec![];
-    };
-    let P::Tuple(mut fields) = f.get_node(ret).payload.clone() else {
-        return vec![];
-    };
-    let mut writes = Vec::new();
-    if !cfg!(target_endian = "little") {
-        return writes;
-    }
-    for (reg, data) in plan.register_write_samples() {
-        let old = f.params[plan.inputs().len() + reg];
-        if !matches!(f.get_node(old).ty, Type::Array(_)) {
-            continue;
-        }
-        let original = fields[data];
-        let start = fields.len();
-        let mut p = Projection {
-            f,
-            old,
-            fields: &mut fields,
-            first: Some(data),
-            remaining: 64,
-            updates: 0,
-        };
-        if let Some(write) = p.visit(original)
-            && p.updates > 0
-        {
-            if writes.len() <= data {
-                writes.resize_with(data + 1, || None)
-            }
-            writes[data] = Some(Box::new(write));
-        } else {
-            fields[data] = original;
-            fields.truncate(start);
-        }
-    }
-    if !writes.is_empty() {
-        f.ret_ty = Type::Tuple(
-            fields
-                .iter()
-                .map(|&n| Box::new(f.get_node(n).ty.clone()))
-                .collect(),
-        );
-        f.nodes[ret.index].ty = f.ret_ty.clone();
-        f.nodes[ret.index].payload = P::Tuple(fields);
-    }
-    writes
-}
-
 impl Write {
-    /// The caller has finished every old-state read and checked every event
-    /// and write conflict. No operation below this point can fail.
-    pub fn commit(
-        &self,
-        mem: &mut NativeValueStorage,
-        samples: &NativeValueStorage,
-        fields: &[NativeTupleFieldLayout],
-    ) {
-        let scalar = |i: usize| {
-            let field = &fields[i];
-            let mut b = [0u8; 8];
-            // SAFETY: All index and selector fields are at most 64 bits.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    samples.as_ptr().add(field.offset),
-                    b.as_mut_ptr(),
-                    field.layout.byte_count(),
-                )
-            };
-            let layout = field.layout.as_scalar().expect("verified bit index");
-            u64::from_le_bytes(b) & layout.mask()
-        };
-        let (data, element) = match self {
-            Self::Hold => return,
-            Self::Replace(image) => {
-                mem.words.copy_from_slice(&image.words);
-                return;
-            }
+    /// Apply the base first so later writes win and an out-of-bounds update
+    /// preserves the effects of earlier writes.
+    pub(super) fn commit(&self, mem: &mut NativeValueStorage, samples: &Samples<'_>) {
+        match self {
+            Self::Hold => { /* The register already contains its old value. */ }
+            Self::Replace(image) => mem.words.copy_from_slice(&image.words),
             Self::Select { selector, arms } => {
-                return arms[scalar(*selector) as usize].commit(mem, samples, fields);
+                arms[samples.scalar(*selector) as usize].commit(mem, samples);
             }
             Self::Update {
                 base,
                 indices,
                 data,
             } => {
-                base.commit(mem, samples, fields);
+                base.commit(mem, samples);
                 let mut offset = 0;
                 for index in indices {
-                    let i = scalar(index.field);
+                    let i = samples.scalar(index.field);
                     if i >= index.count as u64 {
                         return;
                     }
                     offset = offset * index.count + i as usize;
                 }
-                (*data, offset)
+                samples.copy_to(*data, mem, offset);
             }
-        };
-        let field = &fields[data];
-        let bytes = field.layout.byte_count();
-        // SAFETY: The verified value layout is the indexed element layout.
-        // All indices are bounded, and sample and register storage are
-        // disjoint.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                samples.as_ptr().add(field.offset),
-                mem.as_mut_ptr().add(bytes * element),
-                bytes,
-            )
         }
     }
 }
