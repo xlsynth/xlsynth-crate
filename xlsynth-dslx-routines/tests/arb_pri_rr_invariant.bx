@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_pri_rr::priority_width;
+use arb_pri_rr_block::arb_pri_rr_core;
+use arb_pri_rr_model::{ahead, highest, legal, winner};
+
+// Check the shared cursor and live grant even on disabled and later reset
+// cycles. Only the numeric ordering depends on legal active priorities.
+block order_and_service<N: u32, P: u32>
+    (clk, enable: bool, request: bits[N], priorities: bits[priority_width(P)][N]) -> bool {
+    let (cursor, grant) = arb_pri_rr_core<N, P>(enable, request, priorities);
+    reg previous: bits[N] = bits[N]:1 << (N - 1);
+    let advance = enable && request != 0;
+    if advance { previous := grant; }
+    let valid = legal<N, P>(request, priorities);
+    let candidates = highest<N, P>(request, priorities);
+    let ordered = !valid || grant == winner<N>(previous, candidates);
+    let cursor_ok = cursor == previous && cursor != 0 && (cursor & (cursor - 1)) == 0;
+    let grant_ok = (grant == 0) == (request == 0) && (grant & request) == grant &&
+                   (grant & (grant - 1)) == 0;
+
+    // Pauses preserve history regardless of requests and priorities. An
+    // advancing edge ends a lane's wait if it wins, leaves the highest
+    // group, or any active priority is illegal. Reset clears every count.
+    reg losses: bits[priority_width(N + 1)][N] = zero!<bits[priority_width(N + 1)][N]>();
+    if advance {
+        losses := map(0..N, |i| {
+            if valid && candidates[i+:u1] && !grant[i+:u1] { losses[i] + 1 } else { 0 }
+        });
+    }
+
+    // Each loss removes at least one lane ahead of the waiter. After N-1
+    // losses it leads the search and wins whenever it is in the highest group.
+    for (i, ok): (u32, bool) in 0..N {
+        let count = losses[i] as u32;
+        let due = count == N - 1 && valid && candidates[i+:u1];
+        ok && count + ahead<N>(previous, i) < N && (!due || grant[i+:u1])
+    }(ordered && cursor_ok && grant_ok)
+}
+
+#[invariant]
+block two_requesters(clk, rst, enable: bool, request: u2, priorities: u1[2]) -> bool {
+    let ok = order_and_service<2, 2>(enable, request, priorities);
+    ok
+}
+
+#[invariant]
+block five_requesters(clk, rst, enable: bool, request: u5, priorities: u2[5]) -> bool {
+    let ok = order_and_service<5, 3>(enable, request, priorities);
+    ok
+}
+
+#[invariant]
+block five_priorities(clk, rst, enable: bool, request: u4, priorities: u3[4]) -> bool {
+    let ok = order_and_service<4, 5>(enable, request, priorities);
+    ok
+}

@@ -366,6 +366,15 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn priority_round_robin_bounds_highest_priority_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_pri_rr_invariant",
+        &["two_requesters", "five_requesters", "five_priorities"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn multi_round_robin_tracks_order_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_multi_rr_invariant",
