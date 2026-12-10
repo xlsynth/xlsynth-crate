@@ -836,17 +836,8 @@ impl PirFunctionCompiler {
             )));
         }
         let mut context = ExecutionContext::new_with_options(&self.metadata, options);
-        self.run_ir_values_with_context(args.iter(), &mut context)
-    }
-
-    /// Marshal arguments after the caller has checked their number against the
-    /// signature.
-    fn run_ir_values_with_context<'a>(
-        &self,
-        args: impl Iterator<Item = &'a IrValue>,
-        context: &mut ExecutionContext<'_>,
-    ) -> Result<IrExecutionResult, CompilerError> {
         let inputs = args
+            .iter()
             .zip(&self.param_layouts)
             .map(|(arg, layout)| NativeValueStorage::from_ir_value(layout, arg))
             .collect::<Result<Vec<_>, _>>()?;
@@ -857,7 +848,7 @@ impl PirFunctionCompiler {
         let mut output = NativeValueStorage::zeroed(&self.result_layout);
         // SAFETY: each `NativeValueStorage` owns aligned storage with exactly
         // the corresponding published native layout and lives across the call.
-        unsafe { self.run_native_with_context(&pointers, output.as_mut_ptr(), context)? };
+        unsafe { self.run_native_with_context(&pointers, output.as_mut_ptr(), &mut context)? };
         Ok(IrExecutionResult {
             value: output.to_ir_value(&self.result_layout)?,
             events: context.result(),
