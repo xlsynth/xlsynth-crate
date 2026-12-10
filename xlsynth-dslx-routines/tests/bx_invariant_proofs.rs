@@ -483,6 +483,22 @@ fn tracker_freelist_preserves_ownership_order_and_progress() -> Result<(), Box<d
     )
 }
 
+#[test]
+fn tracker_linked_list_ctrl_preserves_fifo_order_and_ram_links() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_linked_list_ctrl_invariant",
+        &[
+            "default_single",
+            "single_chained",
+            "interleaved_direct",
+            "interleaved_one_cycle",
+            "interleaved_chained",
+            "three_lists",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

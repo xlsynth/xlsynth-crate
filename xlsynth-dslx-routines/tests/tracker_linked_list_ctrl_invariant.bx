@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_linked_list_ctrl::{addr_width, stages};
+use tracker_linked_list_ctrl_block::tracker_linked_list_ctrl_core;
+use tracker_linked_list_ctrl_model::{Queue, legal, matches, remaining, represents, step};
+
+block queue_contract<D: u32, P: u32, N: u32, L: u32>
+    (clk, valid: bits[P], ids: bits[addr_width(D)][P], ready: bool, idle: bits[addr_width(D)]) -> bool {
+    // Reset discards the queue and outstanding requests. The external RAM
+    // starts arbitrary and still sees writes on a later reset edge.
+    reg first: u32 = 0;
+    reg count: u32 = 0;
+    reg entries: bits[addr_width(D)][D];
+    reg ram: bits[addr_width(D)][D];
+    reg pending: bits[stages(L)] = 0;
+    reg positions: u32[stages(L)];
+    reg data: bits[addr_width(D)][stages(L)];
+    let q = Queue<D, N, L> { first, count, ids: entries, ram, pending, positions, data };
+
+    // Preserve all legal inputs, including sparse ports and arbitrary idle
+    // payloads. Neither legal inputs nor RAM responses rely on DUT outputs.
+    let allowed = if legal<D, P, N, L>(q, valid, ids) { valid } else { 0 };
+    let (next, expected, returning, response) = step<D, P, N, L>(q, allowed, ids, ready, idle);
+    first := next.first;
+    count := next.count;
+    entries := next.ids;
+    ram := next.ram;
+    pending := next.pending;
+    positions := next.positions;
+    data := next.data;
+
+    let (state, ports) = tracker_linked_list_ctrl_core<D, P, N, L>(
+        allowed, ids, ready, returning, response);
+    reg stalled: bool = false;
+    reg held: bits[addr_width(D)];
+    stalled := ports.head_valid && !ready;
+    held := ports.head;
+    let stable = !stalled || (ports.head_valid && ports.head == held);
+
+    // Other lists hide up to N - 1 cycles of read latency. Once a nonempty
+    // queue waits for its head, the remaining time decreases every cycle.
+    let wait = remaining<D, N, L>(q);
+    reg previous_wait: u32 = 0;
+    previous_wait := wait;
+    let timely = (wait == 0 || wait + N <= L + 1) &&
+                 (previous_wait == 0 || wait + 1 == previous_wait);
+    represents<D, N, L>(q, state) && matches<D, P>(expected, ports) && stable && timely
+}
+
+#[invariant]
+block default_single(clk, rst, valid: u1, ids: u1[1], ready: bool, idle: u1) -> bool {
+    let ok = queue_contract<2, 1, 1, 0>(valid, ids, ready, idle);
+    ok
+}
+
+#[invariant]
+block single_chained(clk, rst, valid: u3, ids: u2[3], ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<3, 3, 1, 2>(valid, ids, ready, idle);
+    ok
+}
+
+#[invariant]
+block interleaved_direct(clk, rst, valid: u3, ids: u2[3], ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<4, 3, 2, 0>(valid, ids, ready, idle);
+    ok
+}
+
+#[invariant]
+block interleaved_one_cycle(clk, rst, valid: u2, ids: u2[2], ready: bool, idle: u2) -> bool {
+    let ok = queue_contract<4, 2, 2, 1>(valid, ids, ready, idle);
+    ok
+}
+
+#[invariant]
+block interleaved_chained(clk, rst, valid: u4, ids: u3[4], ready: bool, idle: u3) -> bool {
+    let ok = queue_contract<5, 4, 2, 3>(valid, ids, ready, idle);
+    ok
+}
+
+#[invariant]
+block three_lists(clk, rst, valid: u1, ids: u3[1], ready: bool, idle: u3) -> bool {
+    let ok = queue_contract<5, 1, 3, 2>(valid, ids, ready, idle);
+    ok
+}
