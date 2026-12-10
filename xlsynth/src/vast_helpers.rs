@@ -275,7 +275,7 @@ mod tests {
     #[test]
     fn options_free_register_generation_delegates_to_native_helpers() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("delegated_register");
+        let module = file.add_module("delegated_register").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let reset = file.add_input(module, "reset", &scalar).unwrap();
@@ -328,7 +328,7 @@ endmodule
     #[test]
     fn configured_templates_cover_plain_enabled_reset_and_reset_enabled_registers() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("templated_registers");
+        let module = file.add_module("templated_registers").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let reset = file.add_input(module, "reset", &scalar).unwrap();
@@ -415,7 +415,7 @@ endmodule
     #[test]
     fn configured_register_templates_can_be_emitted_inside_generate_loops() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("templated_generate");
+        let module = file.add_module("templated_generate").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();
@@ -461,7 +461,7 @@ endmodule
     #[test]
     fn missing_template_variant_is_rejected_before_any_register_is_emitted() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("partial_templates");
+        let module = file.add_module("partial_templates").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let enable = file.add_input(module, "enable", &scalar).unwrap();
@@ -508,7 +508,7 @@ endmodule
     #[test]
     fn directly_constructed_malformed_templates_are_rejected_without_mutation() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("malformed_templates");
+        let module = file.add_module("malformed_templates").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();
@@ -564,7 +564,7 @@ endmodule
     #[test]
     fn directly_constructed_templates_normalize_placeholder_whitespace() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("normalized_template");
+        let module = file.add_module("normalized_template").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();
@@ -603,7 +603,7 @@ endmodule
     #[test]
     fn missing_reset_returns_an_error_in_native_and_template_adapter_paths() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("missing_reset");
+        let module = file.add_module("missing_reset").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();
@@ -647,7 +647,7 @@ endmodule
         let mut foreign_file = VastFile::new(VastFileType::SystemVerilog);
         let foreign_value = foreign_file.make_unsized_decimal_literal(1);
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("foreign_template");
+        let module = file.add_module("foreign_template").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();

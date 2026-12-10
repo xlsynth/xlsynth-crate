@@ -14933,3 +14933,25 @@ fn main(x: bits[4] id=1) -> bits[4] {
     );
     assert_eq!(stderr, "", "unexpected stderr: {}", stderr);
 }
+
+#[test]
+fn test_dslx2sv_types_rejects_reserved_field_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("some_state.x");
+    std::fs::write(&path, "pub struct SomeState { reg: u32 }").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+        .args(["dslx2sv-types", "--dslx_input_file"])
+        .arg(&path)
+        .args(["--sv_enum_case_naming_policy", "unqualified"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(
+        stderr.contains("`reg` is a reserved SystemVerilog keyword"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

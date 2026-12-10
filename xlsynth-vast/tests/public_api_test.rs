@@ -10,7 +10,7 @@ use xlsynth_vast::{
 #[test]
 fn standalone_file_emits_verilog_without_an_xls_dependency() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("passthrough");
+    let module = file.add_module("passthrough").unwrap();
     let data_type = file.make_bit_vector_type(8, false).unwrap();
     let input = file.add_input(module, "input_data", &data_type).unwrap();
     let output = file.add_output(module, "output_data", &data_type).unwrap();
@@ -30,7 +30,7 @@ endmodule
 #[test]
 fn previously_obtained_port_handles_survive_later_port_insertions() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("stable_ports");
+    let module = file.add_module("stable_ports").unwrap();
     let scalar = file.make_scalar_type();
     let first_logic = file.add_input(module, "first", &scalar).unwrap();
     let first_port = file.module_ports(module)[0];
@@ -85,7 +85,7 @@ fn negative_signed_decimal_literals_have_a_self_determined_operand() {
 #[test]
 fn large_constant_indices_match_the_existing_sized_hex_spelling() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("large_indices");
+    let module = file.add_module("large_indices").unwrap();
     let data_type = file.make_bit_vector_type(8, false).unwrap();
     let signal = file.add_input(module, "signal", &data_type).unwrap();
     let index = file.make_index(&signal.to_indexable_expr(), 2_147_483_648);
@@ -100,7 +100,7 @@ fn large_constant_indices_match_the_existing_sized_hex_spelling() {
 #[should_panic(expected = "bit and part-select indices must be nonnegative")]
 fn negative_constant_indices_are_rejected() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("negative_indices");
+    let module = file.add_module("negative_indices").unwrap();
     let data_type = file.make_bit_vector_type(8, false).unwrap();
     let signal = file.add_input(module, "signal", &data_type).unwrap();
 
@@ -113,7 +113,7 @@ fn handles_cannot_be_used_with_another_file() {
     let mut original_file = VastFile::new(VastFileType::SystemVerilog);
     let foreign_type = original_file.make_scalar_type();
     let mut destination_file = VastFile::new(VastFileType::SystemVerilog);
-    let module = destination_file.add_module("destination");
+    let module = destination_file.add_module("destination").unwrap();
 
     destination_file
         .add_input(module, "invalid", &foreign_type)

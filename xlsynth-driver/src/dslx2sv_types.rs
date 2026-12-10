@@ -27,24 +27,19 @@ pub fn dslx2sv_types(
     search_paths: &[&std::path::Path],
     enum_case_naming_policy: SvEnumCaseNamingPolicy,
     struct_field_ordering_policy: SvStructFieldOrderingPolicy,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     log::info!("dslx2sv_types");
-    let dslx = std::fs::read_to_string(input_file).unwrap();
+    let dslx = std::fs::read_to_string(input_file)?;
 
-    let dslx_stdlib_path = dslx_stdlib_path;
-
-    let additional_search_path_views = search_paths;
-
-    let mut import_data =
-        xlsynth::dslx::ImportData::new(dslx_stdlib_path, additional_search_path_views);
+    let mut import_data = xlsynth::dslx::ImportData::new(dslx_stdlib_path, search_paths);
     let mut builder = xlsynth_codegen::sv_bridge_builder::SvBridgeBuilder::with_policies(
         enum_case_naming_policy,
         struct_field_ordering_policy,
     );
-    xlsynth::dslx_bridge::convert_leaf_module(&mut import_data, &dslx, input_file, &mut builder)
-        .unwrap();
+    xlsynth::dslx_bridge::convert_leaf_module(&mut import_data, &dslx, input_file, &mut builder)?;
     let sv = builder.build();
     println!("{}", sv);
+    Ok(())
 }
 
 /// Handles the `dslx2sv-types` subcommand from the top-level Clap dispatch.
@@ -72,11 +67,14 @@ pub fn handle_dslx2sv_types(matches: &ArgMatches, config: &Option<ToolchainConfi
     let paths = get_dslx_paths(matches, config);
     let dslx_stdlib_path = paths.stdlib_path.as_ref().map(|p| p.as_path());
     let search_views = paths.search_path_views();
-    dslx2sv_types(
+    if let Err(err) = dslx2sv_types(
         input_path,
         dslx_stdlib_path,
         &search_views,
         enum_case_naming_policy,
         struct_field_ordering_policy,
-    );
+    ) {
+        eprintln!("error: {}: {err}", input_path.display());
+        std::process::exit(1);
+    }
 }

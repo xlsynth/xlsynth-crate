@@ -5,7 +5,7 @@ use xlsynth_vast::{VastFile, VastFileType};
 #[test]
 fn four_state_literals_preserve_width_and_unknown_digits() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("Parameters");
+    let module = file.add_module("Parameters").unwrap();
     let value = file.make_four_state_binary_literal("10xZ01Xz").unwrap();
     file.add_parameter_port(module, "VALUE", &value).unwrap();
     assert_eq!(
