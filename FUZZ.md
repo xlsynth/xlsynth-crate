@@ -937,9 +937,18 @@ cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_ca
 
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
-PIR generates sequential blocks with synchronous reset, optional load enables,
-and independently selected outputs and register writes. Values can include
-arrays, tuples, and bit vectors from 0 to 129 bits wide.
+PIR generates sequential blocks with synchronous reset and optional load
+enables. Values can include arrays, tuples, and bit vectors from 0 to 129
+bits wide.
+
+The shared PIR block generator first counts the nodes feeding resets and load
+enables as covered. For each register write and then each output, the high
+bit of its wiring word selects between ordinary random sampling and maximizing
+the number of additional nodes covered. Ties use the remaining bits. This
+policy applies to non-pipeline blocks with up to 1024 node slots before wiring.
+It changes which values are observed without consuming extra fuzz bytes or
+changing the body. Replay older samples at their original revision for
+identical wiring.
 
 - An **even** first byte keeps the block call-free and permits PIR extensions.
 - An **odd** first byte allows function calls (`invoke`) at arbitrary positions
