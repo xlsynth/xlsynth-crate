@@ -93,3 +93,26 @@ Main additional failure modes surfaced:
   dynamic bit updates, encoding operations, or extension operations.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, assumption-violation, trace, or cover callback behavior involving wide data.
+
+## Clocked block compiler vs evaluator
+
+Run from `xlsynth-pir-compiler`.
+
+```sh
+cargo fuzz run --sanitizer none fuzz_pir_block_compiler_eval_equiv
+```
+
+The shared random PIR generator builds bounded sequential blocks with optional
+synchronous resets, load enables, and helper calls. A compact profile favors
+type reuse. The full profile also admits wider values, assertions, traces and
+covers. The first eight bytes seed the stimulus, profile and padding for short
+graphs. Remaining bytes directly control the graph. Each case compares eight
+clocks from identical arbitrary register values. When reset is present, clocks
+zero and four assert it with the generated polarity.
+
+The PIR interpreter, typed Cranelift `step` and prepared native `tick` must
+agree on pre-edge outputs, committed registers, events and runtime failures.
+After a failed edge the instance must preserve its registers and last
+successful outputs. This catches lowering errors, stale scratch data and
+incorrect state commits across clocks. The same oracle runs on directed
+regressions and 128 deterministic seeds in the compiler's integration tests.

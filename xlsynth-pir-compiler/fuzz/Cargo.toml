@@ -14,6 +14,7 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+rand = "0.8"
 xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = "0.4"
 # Match the other fuzz packages' xlsynth features for shared build reuse.
@@ -36,5 +37,11 @@ doc = false
 [[bin]]
 name = "fuzz_pir_function_compiler_wide_eval_equiv"
 path = "fuzz_targets/fuzz_pir_function_compiler_wide_eval_equiv.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_pir_block_compiler_eval_equiv"
+path = "fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs"
 test = false
 doc = false

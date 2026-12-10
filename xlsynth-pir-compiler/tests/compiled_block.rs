@@ -6,67 +6,19 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::ExecutionOptions;
 use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
 
-/// Compare structured errors, including all observations made on a failed edge.
-fn check_error(expected: &BlockEvalError, actual: &CompiledBlockError) {
-    let CompiledBlockError::Evaluation(actual) = actual else {
-        panic!("expected an evaluation failure: {actual:?}");
-    };
-    assert_eq!(
-        std::mem::discriminant(expected),
-        std::mem::discriminant(actual)
-    );
-    assert_eq!(expected.to_string(), actual.to_string());
-    if let (BlockEvalError::Runtime(expected), BlockEvalError::Runtime(actual)) = (expected, actual)
-    {
-        assert_eq!(actual.assertion_failures, expected.assertion_failures);
-        assert_eq!(actual.assumption_failures, expected.assumption_failures);
-        assert_eq!(actual.trace_messages, expected.trace_messages);
-        assert_eq!(actual.cover_counts, expected.cover_counts);
-    }
-}
+#[path = "common/block_equiv.rs"]
+mod block_equiv;
+use block_equiv::check_error;
 
-/// Advance independent states along the same stimulus, retrying failures at the
-/// same edge.
 fn compare_clocks(source: &str, top: &str, init: RegisterInit, clocks: &[Vec<IrValue>]) {
     let package = Parser::new(source).parse_package().unwrap();
-    let interpreter = BlockEvaluator::prepare(&package, top).unwrap();
-    let compiled = CompiledBlock::compile(&package, top).unwrap();
-    assert_eq!(compiled.inputs(), interpreter.inputs());
-    assert_eq!(compiled.outputs(), interpreter.outputs());
-    assert_eq!(compiled.registers(), interpreter.registers());
-    let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
-    let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
-    let mut instance = compiled.prepare_instance(init).unwrap();
-    let mut last_outputs = Vec::new();
-    assert_eq!(compiled_state.values(), oracle_state.values());
-    assert_eq!(instance.snapshot().unwrap().values(), oracle_state.values());
-    for inputs in clocks {
-        let typed = compiled.step(&compiled_state, inputs);
-        let prepared = instance.tick(inputs);
-        match interpreter.step(&oracle_state, inputs) {
-            Ok(expected) => {
-                let typed = typed.unwrap();
-                let events = prepared.unwrap();
-                assert_eq!(typed.outputs, expected.outputs);
-                assert_eq!(typed.trace_messages, expected.trace_messages);
-                assert_eq!(typed.cover_counts, expected.cover_counts);
-                assert_eq!(events.trace_messages, expected.trace_messages);
-                assert_eq!(events.cover_counts, expected.cover_counts);
-                last_outputs = expected.outputs;
-                compiled_state = typed.next_state;
-                oracle_state = expected.next_state;
-            }
-            Err(error) => {
-                check_error(&error, &typed.unwrap_err());
-                check_error(&error, &prepared.unwrap_err());
-            }
-        }
-        // A failed tick keeps every output from the last successful edge.
-        for (index, output) in last_outputs.iter().enumerate() {
-            assert_eq!(&instance.output(index).unwrap(), output);
-        }
-        assert_eq!(compiled_state.values(), oracle_state.values());
-        assert_eq!(instance.snapshot().unwrap().values(), oracle_state.values());
+    block_equiv::compare(&package, top, init, clocks);
+}
+
+#[test]
+fn random_blocks_match_the_interpreter_over_multiple_clocks() {
+    for seed in 0..128u64 {
+        block_equiv::check_random_block(&seed.to_le_bytes());
     }
 }
 

@@ -935,6 +935,13 @@ cd xlsynth-lean/fuzz
 cargo fuzz run --features external-lean --sanitizer none fuzz_dslx_parametric_calls -- -timeout=60 -max_len=11
 ```
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
+
+[Clocked Cranelift differential fuzzing](xlsynth-pir-compiler/fuzz/FUZZ.md#clocked-block-compiler-vs-evaluator)
+compares both native execution APIs with the PIR interpreter over eight clocks
+of a random sequential block. It checks outputs, committed state, events and
+rollback after failed edges to expose lowering and state-update errors.
+
 ### xlsynth-lean/fuzz/fuzz_targets/fuzz_block_lean_eval.rs
 
 PIR generates sequential blocks with synchronous reset, optional load enables,

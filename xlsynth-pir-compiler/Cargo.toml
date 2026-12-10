@@ -28,6 +28,7 @@ xlsynth-pir = { path = "../xlsynth-pir", version = "0.91.0" }
 xlsynth-pir-compiler-runtime = { path = "../xlsynth-pir-compiler-runtime", version = "0.91.0" }
 
 [dev-dependencies]
+rand = "0.8"
 criterion.workspace = true
 
 [lib]
