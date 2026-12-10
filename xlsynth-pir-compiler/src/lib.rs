@@ -490,7 +490,11 @@ impl PirFunctionCompiler {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
         })?;
 
-        let mut builder = JITBuilder::new(default_libcall_names())
+        let flags = match schedule {
+            NodeSchedule::Interpreter => &[("opt_level", "speed")][..],
+            NodeSchedule::PressureAware => &[],
+        };
+        let mut builder = JITBuilder::with_flags(flags, default_libcall_names())
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
         builder.symbol(
             "xlsynth_pir_record_assert",

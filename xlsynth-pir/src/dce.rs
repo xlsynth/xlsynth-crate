@@ -11,7 +11,10 @@ use crate::ir_utils::{
 };
 
 /// Computes nodes required by the return value or an observable effect.
-fn compute_live_nodes(f: &Fn, mut effect_root: impl FnMut(&NodePayload) -> bool) -> Vec<bool> {
+pub(crate) fn compute_live_nodes(
+    f: &Fn,
+    mut effect_root: impl FnMut(&NodePayload) -> bool,
+) -> Vec<bool> {
     let mut live: Vec<bool> = vec![false; f.nodes.len()];
     let mut stack: Vec<NodeRef> = vec![
         f.ret_node_ref
