@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+type Carry = u16;
+fn append(acc: Carry, x: u8) -> Carry { acc * Carry:10 + (x as Carry) }
+pub fn backwards(xs: u8[3]) -> Carry {
+    rfold(xs, zero!(), |a: Carry, x| -> Carry { append(a, x) })
+}
+pub fn fold(a: u8, b: u8, c: u8) -> u8 { a + b + c }

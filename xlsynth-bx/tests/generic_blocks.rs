@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod support;
+mod testdata;
 
 #[path = "generic_blocks/callbacks.rs"]
 mod callbacks;

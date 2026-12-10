@@ -277,9 +277,8 @@ pub fn check_invariant(
 
 #[cfg(test)]
 mod tests {
-    use std::{error::Error, fs, num::NonZeroUsize};
+    use std::{error::Error, num::NonZeroUsize};
 
-    use tempfile::tempdir;
     use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
     use super::{InvariantReport, InvariantResult, NamedInvariantResult, prove_invariant_file};
@@ -287,16 +286,12 @@ mod tests {
 
     #[test]
     fn file_helper_resolves_sibling_import_and_reports_empty_suite() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("sibling.x"),
-            "pub fn identity(x: bool) -> bool { x }",
-        )?;
-        let root = dir.path().join("root.bx");
-        fs::write(
-            &root,
-            "use sibling::identity; fn passthrough(x: bool) -> bool { identity(x) }",
-        )?;
+        let dir = crate::testdata::path(
+            "invariant_prover/file_helper_resolves_sibling_import_and_reports_empty_suite",
+        );
+
+        let root = dir.as_path().join("root.bx");
+
         let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
         let result = prove_invariant_file(
             &root,

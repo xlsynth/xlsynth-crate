@@ -95,29 +95,11 @@ let (p,m) = right::both(x, b);
 #[test]
 fn native_value_parametrics_reconstruct_private_members_of_public_aggregates()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("lib.x"),
-        r#"
-struct Hidden { x:u8 }
-struct Inner { x:u8 }
-pub struct Wrapper { inner:Inner }
-enum Mode:u2 { Off=0, On=1, Full=3 }
-pub type BXConstexprType0 = u3;
-pub type Pair = (Hidden,u8);
-pub type Modes = Mode[2];
-pub type Wrapped = (Wrapper,u8);
-type Binding = (Hidden,u8);
-pub const PAIR = (Hidden { x:u8:19 },u8:7);
-pub const MODES = [Mode::On, Mode::Full];
-pub const WRAPPED = (Wrapper { inner:Inner { x:u8:19 } }, u8:11);
-pub fn first<P:Pair>(x:u8)->u8 { P.0.x + P.1 + x }
-pub fn other<P:Binding>(x:u8)->u8 { P.0.x + P.1 + x }
-pub fn modes<M:Modes>(x:u8)->u8 { (M[0] as u8) + (M[1] as u8) + x }
-pub fn nested<P:Wrapped>(x:u8)->u8 { P.0.inner.x + P.1 + x }
-"#,
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "native_aggregate_aliases/native_value_parametrics_reconstruct_private_members_of_public_aggregates",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let bx = format!(
         "use lib; type UserAlias = lib::BXConstexprType0; fn record<T>(_:T)->T {{ T {{ x:u8:19 }} }} fn mode<T>(_:T)->T {{ u2:1 as T }} {}",
         bx_source(
@@ -146,7 +128,7 @@ let wrapper = zero!<lib::Wrapped>();
     let evaluator = ExpressionEvaluator::compile_block(
         &bx,
         &options,
-        compile_dslx_module(&native, &[directory.path()]),
+        compile_dslx_module(&native, &[directory.as_path()]),
     )?;
     for x in [0, 42, 255] {
         assert_eq!(
@@ -266,18 +248,11 @@ pub fn read_hidden_parametric<N:u32>(p:Hidden,y:u8)->u8 { p.n + y + (N as u8) }
 #[test]
 fn inline_tuple_discovers_its_alias_from_the_specialized_native_formal()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("wire.x"),
-        r#"
-struct Hidden { x:u8 }
-pub struct Wrap { h:Hidden }
-pub type Pair = (Hidden,u8);
-pub fn consume<N:u32>(p:Pair)->u8 { p.0.x + p.1 + (N as u8) }
-pub fn nested<N:u32>(p:(Pair,bool))->u8 { p.0.0.x + p.0.1 + (p.1 as u8) + (N as u8) }
-"#,
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "native_aggregate_aliases/inline_tuple_discovers_its_alias_from_the_specialized_native_formal",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let params = "w:wire::Wrap";
     for body in [
         "wire::consume<2>((w.h, 3))",
@@ -288,7 +263,7 @@ pub fn nested<N:u32>(p:(Pair,bool))->u8 { p.0.0.x + p.0.1 + (p.1 as u8) + (N as 
         let evaluator = ExpressionEvaluator::compile_block(
             &bx,
             &options,
-            compile_dslx_module(&native, &[directory.path()]),
+            compile_dslx_module(&native, &[directory.as_path()]),
         )?;
         for x in [0, 41, 255] {
             let hidden = IrValue::make_tuple(&[IrValue::make_ubits(8, x)?]);

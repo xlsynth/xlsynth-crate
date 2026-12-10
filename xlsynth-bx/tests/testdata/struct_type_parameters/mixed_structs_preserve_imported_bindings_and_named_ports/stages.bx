@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use frames::Frame;
+pub struct Stage<T, N:u32> { frame:Frame<N,T> }
+pub fn stage<T,N:u32>(frame:Frame<N,T>) -> Stage<T,N> { Stage::<T,N> { frame } }

@@ -951,21 +951,14 @@ mod tests {
     #[test]
     fn a_depot_component_longer_than_a_filename_keeps_its_native_symbol()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
+        let dir = crate::testdata::path(
+            "outline_graph/a_depot_component_longer_than_a_filename_keeps_its_native_symbol",
+        );
         let depot = "a".repeat(260);
-        fs::write(
-            dir.path().join("leaf.x"),
-            r#"#![feature(generics)]
-pub enum Flag : u1 { On = 1 }
-enum Mode: u8 { A = 1 }
-fn through<T: type>(x: T, arr: u8[2]) -> u8[2] {
-    map(arr, |i| i + (x as u8))
-}
-pub fn inc(x: u8) -> u8 { through<Mode>(Mode::A, [x, x])[u32:0] }"#,
-        )?;
+
         let uses = crate::parse_module(&format!("use {depot}::leaf;"))?.uses;
         let stdlib = xlsynth::default_dslx_stdlib_path();
-        let paths = [dir.path()];
+        let paths = [dir.as_path()];
         // The probe retains its own name while its type argument refers to a
         // nominal declaration in the compacted module.
         let ordinary = "run_0T__01_m_0__1_f__T1_x";
@@ -1368,18 +1361,12 @@ pub fn make() -> Frame { zero!<Frame>() }
 
     #[test]
     fn import_cycles_are_diagnosed_before_installation() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("bx_outline_cycle_a.x"),
-            "import bx_outline_cycle_b;",
-        )?;
-        fs::write(
-            dir.path().join("bx_outline_cycle_b.x"),
-            "import bx_outline_cycle_a;",
-        )?;
+        let dir =
+            crate::testdata::path("outline_graph/import_cycles_are_diagnosed_before_installation");
+
         let uses = crate::parse_module("use bx_outline_cycle_a;")?.uses;
         let Err(error) =
-            OutlineGraph::load_uses(&uses, xlsynth::default_dslx_stdlib_path(), &[dir.path()])
+            OutlineGraph::load_uses(&uses, xlsynth::default_dslx_stdlib_path(), &[dir.as_path()])
         else {
             panic!("expected cyclic import error")
         };

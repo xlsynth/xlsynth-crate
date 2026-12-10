@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::{error::Error, fs};
@@ -58,12 +60,11 @@ block increment(clk, x: u8) -> u8 {
 #[test]
 fn an_assertion_can_typecheck_an_unused_dslx_call_without_linking_it() -> Result<(), Box<dyn Error>>
 {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("math.x"),
-        "pub fn nonzero(x: u8) -> bool { x != u8:0 }",
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = testdata::path(
+        "function_linking/an_assertion_can_typecheck_an_unused_dslx_call_without_linking_it",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let source = r#"
 use math;
 fn identity(x: u8) -> u8 {
@@ -112,9 +113,10 @@ fn apply(xs: u8[2], other: u8) -> u8[2] {
 
 #[test]
 fn local_functions_resolve_qualified_types_in_source_order() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(dir.path().join("wire.x"), "pub struct T { x: u8 }")?;
-    let options = search_paths(&[dir.path()]);
+    let dir =
+        testdata::path("function_linking/local_functions_resolve_qualified_types_in_source_order");
+
+    let options = search_paths(&[dir.as_path()]);
     for function in [
         "fn probe(x: (wire::T,)) -> u8 { x.0.x }",
         "fn probe(x: u8) -> u8 { let t = wire::T { x }; t.x }",
@@ -144,15 +146,11 @@ fn local_functions_resolve_qualified_types_in_source_order() -> Result<(), Box<d
 
 #[test]
 fn local_function_calls_remain_distinct_from_imports_and_externs() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("math.x"),
-        r#"
-fn offset(x: u8) -> u8 { x + u8:2 }
-pub fn transform(x: u8) -> u8 { offset(x) * u8:3 }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = testdata::path(
+        "function_linking/local_function_calls_remain_distinct_from_imports_and_externs",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let linked = Parser::new(
         r#"package design
 fn invert(x: bits[8] id=1) -> bits[8] { ret not.2: bits[8] = not(x, id=2) }
@@ -229,17 +227,11 @@ block results(clk, x: u8) -> u8 { stage(stage__bx_1(x), x) }
 #[test]
 fn block_typed_zero_preserves_the_intrinsic_with_a_same_named_import() -> Result<(), Box<dyn Error>>
 {
-    let dir = tempdir()?;
-    fs::write(dir.path().join("wire.x"), "pub fn zero!() -> u8 { u8:7 }")?;
-    fs::write(
-        dir.path().join("values.bx"),
-        "pub fn zero!() -> u8 { u8:7 }",
-    )?;
-    fs::write(
-        dir.path().join("lib.bx"),
-        "pub fn cleared() -> u8 { zero!() }",
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = testdata::path(
+        "function_linking/block_typed_zero_preserves_the_intrinsic_with_a_same_named_import",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     for (source, expected) in [
         (
             "use wire::zero!; #[allow(combinational_block)] block probe(clk) -> u8 { zero!<u8>() }",

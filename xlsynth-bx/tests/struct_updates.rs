@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
-use std::{error::Error, fs};
+use std::error::Error;
 use support::search_paths;
 
-use tempfile::tempdir;
 use xlsynth_bx::{
     ResetBehavior, check_module, compile, compile_with_options, empty_package, parse_module,
 };
@@ -233,17 +234,8 @@ pub block capture(clk, take: bool, next_value: u8) -> Snapshot {
 
 #[test]
 fn imported_struct_update_can_capture_a_base_in_map() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("records.bx"),
-        r#"
-pub struct Record<T> { valid: bool, payload: T }
+    let dir = testdata::path("struct_updates/imported_struct_update_can_capture_a_base_in_map");
 
-pub fn with_flags<T>(x: Record<T>, flags: bool[2]) -> Record<T>[2] {
-    map(flags, |valid| Record::<T> { valid, ..x })
-}
-"#,
-    )?;
     let source = r#"
 use records;
 
@@ -252,7 +244,7 @@ pub block sample(clk, x: records::Record<u8>, flags: bool[2]) -> records::Record
     records::with_flags(x, flags)
 }
 "#;
-    let options = search_paths(&[dir.path()]);
+    let options = search_paths(&[dir.as_path()]);
     let package = compile_with_options(
         source,
         empty_package("sample"),
@@ -289,11 +281,9 @@ pub block sample(clk, choose: bool, a: Ports, b: Ports, valid_in: bool @1)
 
 #[test]
 fn imported_struct_splat_accepts_template_and_alias_context() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("records.x"),
-        "pub struct Box<N: u32> { a: uN[N] }\npub type Byte = Box<8>;\n",
-    )?;
+    let dir =
+        testdata::path("struct_updates/imported_struct_splat_accepts_template_and_alias_context");
+
     let source = r#"
 use records;
 use records::Box;
@@ -308,7 +298,7 @@ fn from_sibling(b: records::Byte, q: bool) -> u8 {
     x.a
 }
 "#;
-    let options = search_paths(&[dir.path()]);
+    let options = search_paths(&[dir.as_path()]);
     let package = compile_with_options(
         source,
         empty_package("splat"),
@@ -340,10 +330,7 @@ fn from_sibling(b: records::Byte, q: bool) -> u8 {
             IrValue::parse_typed(expected)?
         );
     }
-    fs::write(
-        dir.path().join("other.x"),
-        "pub struct Box<N: u32> { a: uN[N] }\n",
-    )?;
+
     let distinct = r#"
 use records::Box;
 use other;

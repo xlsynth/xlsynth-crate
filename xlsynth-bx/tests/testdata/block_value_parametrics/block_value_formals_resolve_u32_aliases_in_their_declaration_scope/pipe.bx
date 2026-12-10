@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use shape;
+type Word = shape::Dim;
+#[allow(combinational_block)]
+pub block bump<N: Word>(clk, x:u32) -> u32 { x + N }

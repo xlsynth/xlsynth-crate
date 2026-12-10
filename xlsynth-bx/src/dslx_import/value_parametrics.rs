@@ -699,22 +699,12 @@ mod tests {
     #[test]
     fn explicit_prefix_resolves_native_formals_and_partial_data_signatures()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(dir.path().join("mode.x"), "pub enum Mode:u2 { A=1, B=2 }")?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"#![feature(generics)]
-const EXTRA = u32:2;
-pub fn configure<T:type, N:u32, W:uN[N+EXTRA]>(item:T, items:T[N]) -> T[N] { items }
-pub fn chosen<T:type, V:T>() -> T { V }
-pub fn widths<T:type, N:u32, M:u32={N+u32:1}, U:type=T>(x:uN[M]) -> uN[M] { x }
-struct Count { N:u32, a:u32 }
-pub fn scoped<T:type, N:u32>(a:u8[13], labels:T[Count {N:1, a:1}.N],
-    local:T[if true { let N=u32:1; N } else { u32:1 }], b:uN[array_size(a)]) -> uN[array_size(a)] { b }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/explicit_prefix_resolves_native_formals_and_partial_data_signatures",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver =
@@ -840,18 +830,12 @@ const_assert!(widths<u16>(u8:1, u8[4]:[0, ...], u5:1, u4:1) == u32:2);
     #[test]
     fn empty_array_operands_retain_nominal_elements_under_a_private_tuple_alias()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"
-pub enum Mode:u3 { A=0 }
-pub struct Config<N:u32> { x:uN[N] }
-type Operand = (u8, Config<8>[0], Mode[0]);
-pub fn f<N:u32>(_:Operand)->u32 { N }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/empty_array_operands_retain_nominal_elements_under_a_private_tuple_alias",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
@@ -933,15 +917,12 @@ pub fn f<N:u32>(_:Operand)->u32 { N }
     #[test]
     fn phantom_type_arguments_distinguish_constexpr_calls_and_native_symbols()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"#![feature(generics)]
-pub fn size<T:type, N:u32, U:type>() -> u32 { bit_count<T>() + N + bit_count<U>() }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/phantom_type_arguments_distinguish_constexpr_calls_and_native_symbols",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
@@ -986,17 +967,12 @@ pub fn size<T:type, N:u32, U:type>() -> u32 { bit_count<T>() + N + bit_count<U>(
     #[test]
     fn phantom_concrete_struct_type_argument_uses_native_conversion_guard()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"#![feature(generics)]
-pub struct Tag<N:u32> { value:u8 }
-pub type Item = Tag<8>;
-pub fn flag<T:type>() -> bool { true }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/phantom_concrete_struct_type_argument_uses_native_conversion_guard",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
@@ -1016,13 +992,12 @@ pub fn flag<T:type>() -> bool { true }
 
     #[test]
     fn unsized_operand_cannot_infer_a_missing_native_dimension() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            "pub fn f<K:u32,N:u32>(v:uN[N])->u32 { N }",
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/unsized_operand_cannot_infer_a_missing_native_dimension",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
@@ -1049,20 +1024,12 @@ pub fn flag<T:type>() -> bool { true }
     #[test]
     fn native_invocation_exposes_contextual_widths_and_constexpr_specializations()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"
-const W = u32:80;
-type Word = sN[W];
-pub enum Mode: u2 { A = 0, B = 1 }
-pub struct Config<N: u32> { x: uN[N], modes: Mode[2] }
-type Operand = (u8, Config<8>);
-pub fn inspect<N: u32, K: Word, C: Config<8>, M: Mode>(x: Operand) -> (uN[N], Word, u8, Mode) { (x.0 as uN[N], K, C.x, M) }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "value_parametrics/native_invocation_exposes_contextual_widths_and_constexpr_specializations",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;

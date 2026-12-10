@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::{error::Error, fs, path::Path};
@@ -299,20 +301,15 @@ extern block stage(clk, x: Word<{Size { n: u32:5, ..BASE }.n}>) -> u5;
 
 #[test]
 fn imported_struct_splat_warns_once_across_type_specializations() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let library = dir.path().join("records.bx");
-    fs::write(
-        &library,
-        r#"pub struct Record<T> { data: T }
-pub fn replace<T>(x: Record<T>, data: T) -> Record<T> {
-    Record { data, ..x }
-}"#,
-    )?;
+    let dir =
+        testdata::path("warnings/imported_struct_splat_warns_once_across_type_specializations");
+    let library = dir.as_path().join("records.bx");
+
     let source = r#"use records;
 fn byte(x: records::Record<u8>) -> records::Record<u8> { records::replace(x, u8:1) }
 fn word(x: records::Record<u32>) -> records::Record<u32> { records::replace(x, u32:2) }
 "#;
-    let options = search_paths(&[dir.path()]);
+    let options = search_paths(&[dir.as_path()]);
     let checked = check_source_with_options(source, &options)?;
     let [warning] = checked.warnings() else {
         panic!("unexpected warnings: {:?}", checked.warnings());
@@ -323,7 +320,7 @@ fn word(x: records::Record<u32>) -> records::Record<u32> { records::replace(x, u
     assert_eq!(
         warning.position,
         Some(SourcePosition {
-            line: 3,
+            line: 4,
             column: 20
         })
     );

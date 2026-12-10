@@ -359,10 +359,12 @@ mod tests {
     #[test]
     fn large_imported_array_fields_are_compact_port_types() -> Result<(), Box<dyn std::error::Error>>
     {
-        let dir = tempdir()?;
-        let source = r#"pub struct Word { value: u64 }
-pub struct Frame { bytes: u8[1048576], words: Word[16384] }"#;
-        fs::write(dir.path().join("wide.x"), source)?;
+        let dir =
+            crate::testdata::path("type_graph/large_imported_array_fields_are_compact_port_types");
+        let source = include_str!(
+            "../../tests/testdata/type_graph/large_imported_array_fields_are_compact_port_types/wide.x"
+        );
+
         dslx::parse_and_typecheck(
             source,
             "wide.x",
@@ -374,7 +376,7 @@ block fields(clk, frame: wide::Frame) -> (u8[1048576], wide::Word[16384]) {
     (frame.bytes, frame.words)
 }"#;
         let options = crate::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         crate::check_source_with_rust_imports(bx, &options)?
@@ -491,16 +493,11 @@ block fields(clk, frame: wide::Frame) -> (u8[1048576], wide::Word[16384]) {
     #[test]
     fn rust_graph_resolves_literal_dimensions_and_singleton_tuples()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        let path = dir.path();
-        fs::write(
-            path.join("dep.x"),
-            "type Word = xN[true][u32:0x0_8]; pub type Data = (Word)[u32:0b10];",
-        )?;
-        fs::write(
-            path.join("client.x"),
-            "// ignored /* and \x0c\nimport dep as d; pub type Payload = d::Data;",
-        )?;
+        let dir = crate::testdata::path(
+            "type_graph/rust_graph_resolves_literal_dimensions_and_singleton_tuples",
+        );
+        let path = dir.as_path();
+
         let uses = crate::parse_module("use client::Payload;")?.uses;
         let mut graph = OutlineGraph::load_uses(&uses, path, &[path])?;
         assert_eq!(graph.check_type_graph(), Some(Ok(())));
@@ -521,30 +518,11 @@ block fields(clk, frame: wide::Frame) -> (u8[1048576], wide::Word[16384]) {
     #[test]
     fn exported_aliases_preserve_nominal_identity_and_private_fields()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        let path = dir.path();
-        fs::write(
-            path.join("left.x"),
-            r#"
-struct Hidden { flag: bool }
-struct Inner { item: Hidden }
-pub type Visible = Inner;
-pub struct Packet { inner: Visible, count: s8 }
-"#,
-        )?;
-        fs::write(
-            path.join("right.x"),
-            "pub struct Packet { inner: u1, count: s8 } pub struct Source { port: u8 }",
-        )?;
-        fs::write(
-            path.join("bus.x"),
-            r#"
-import left as l; import right as r;
-pub type Either = (l::Packet, r::Packet)[2];
-pub type Forward = l::Visible;
-pub type Input = r::Source;
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "type_graph/exported_aliases_preserve_nominal_identity_and_private_fields",
+        );
+        let path = dir.as_path();
+
         let uses = crate::parse_module("use bus;")?.uses;
         let mut graph = OutlineGraph::load_uses(&uses, path, &[path])?;
         assert_eq!(graph.check_type_graph(), Some(Ok(())));
@@ -587,12 +565,9 @@ pub type Input = r::Source;
 
     #[test]
     fn field_names_do_not_bind_types() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        let path = dir.path();
-        fs::write(
-            path.join("wire.x"),
-            "type W = s7; pub struct S { W: u8, self: W, _: () }",
-        )?;
+        let dir = crate::testdata::path("type_graph/field_names_do_not_bind_types");
+        let path = dir.as_path();
+
         let uses = crate::parse_module("use wire;")?.uses;
         let mut graph = OutlineGraph::load_uses(&uses, path, &[path])?;
         assert_eq!(graph.check_type_graph(), Some(Ok(())));

@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+const RESERVED = u8:255;
+fn allowed(x: u8) -> bool { x != RESERVED }
+pub block stage<T>(clk, x: T) -> T {
+    reg q: T = zero!<T>();
+    assert!(allowed(q as u8), "reserved_payload");
+    q := x;
+    q
+}

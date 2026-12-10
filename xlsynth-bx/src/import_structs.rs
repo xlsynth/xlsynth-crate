@@ -1432,24 +1432,11 @@ mod tests {
     #[test]
     fn mixed_graphs_resolve_structural_and_nominal_aliases_natively()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        fs::write(
-            root.path().join("sizes.x"),
-            r#"type Hidden = xN[true][129];
-pub type Wide = (Hidden);
-pub type Empty = bits[0][2];
-pub enum u84 : u8 { Z = 0 }"#,
-        )?;
-        fs::write(
-            root.path().join("frame.x"),
-            r#"import sizes as fmt;
-type Row = (fmt::Wide, fmt::Empty, bool, s6);
-pub type Frame = Row[0x2];
-const WIDTH = u32:3;
-pub type Computed = uN[WIDTH];
-pub type Nominal = (fmt::u84, u8);"#,
-        )?;
-        let (mut registry, mut data) = load("use frame;", &[root.path()])?;
+        let root = crate::testdata::path(
+            "import_structs/mixed_graphs_resolve_structural_and_nominal_aliases_natively",
+        );
+
+        let (mut registry, mut data) = load("use frame;", &[root.as_path()])?;
         let expected = Type::array(
             Type::Tuple(vec![
                 Type::Tuple(vec![Type::Bits {
@@ -1709,14 +1696,11 @@ pub const EMPTY: u16[0] = [];
     #[test]
     fn concrete_alias_reuses_its_layout_and_inferred_defaults()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        fs::write(
-            root.path().join("wire.x"),
-            r#"pub struct Tagged<A: u32, B: u32 = {A + A}> { tag: u8 }
-pub type Short = Tagged<u32:3>;
-pub type Full = Tagged<u32:3, u32:6>;"#,
-        )?;
-        let (mut registry, mut data) = load("use wire;", &[root.path()])?;
+        let root = crate::testdata::path(
+            "import_structs/concrete_alias_reuses_its_layout_and_inferred_defaults",
+        );
+
+        let (mut registry, mut data) = load("use wire;", &[root.as_path()])?;
         let expected = "wire::Tagged<u32:3, u32:6>";
         for alias in ["Short", "Full"] {
             assert_eq!(registry.resolve_named("wire", alias, &mut data)?, expected);
@@ -1733,18 +1717,12 @@ pub type Full = Tagged<u32:3, u32:6>;"#,
     #[test]
     fn unsupported_templates_only_affect_references_to_their_instances()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        fs::write(
-            root.path().join("formats.x"),
-            r#"pub struct Format<N: u32> { value: uN[N] }
-pub type Byte = Format<8>;
-pub struct Small<N: u8> { value: u8 }
-pub type NarrowBinding = Small<u8:2>;
-struct Hidden<N: u32> { value: u8 }
-pub type HiddenBinding = Hidden<2>;"#,
-        )?;
+        let root = crate::testdata::path(
+            "import_structs/unsupported_templates_only_affect_references_to_their_instances",
+        );
+
         for unsupported in ["NarrowBinding", "HiddenBinding"] {
-            let (mut registry, mut data) = load("use formats;", &[root.path()])?;
+            let (mut registry, mut data) = load("use formats;", &[root.as_path()])?;
             assert_eq!(
                 registry.resolve_named("formats", "Byte", &mut data)?,
                 "formats::Format<u32:8>"
@@ -1760,15 +1738,10 @@ pub type HiddenBinding = Hidden<2>;"#,
 
     #[test]
     fn attributed_struct_visibility_comes_from_dslx() -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        let source = r#"#[sv_type("hidden\npub struct Decoy")]
-struct Hidden { tag: u8 }
-#[sv_type("pkg::visible_t")]
-pub struct Visible { tag: u8 }
-pub struct Frame { hidden: Hidden, visible: Visible }"#;
-        let path = root.path().join("wire.x");
-        fs::write(&path, source)?;
-        let paths = [root.path()];
+        let root =
+            crate::testdata::path("import_structs/attributed_struct_visibility_comes_from_dslx");
+
+        let paths = [root.as_path()];
         let (mut registry, mut data) = load("use wire;", &paths)?;
         registry.resolve_named("wire", "Frame", &mut data)?;
         let [hidden, visible, _frame] = registry.definitions() else {
@@ -1881,12 +1854,11 @@ pub struct Frame { hidden: Hidden, visible: Visible }"#;
     #[test]
     fn discovery_uses_dslxs_stripped_path_for_a_single_component_import()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        fs::write(
-            root.path().join(".x"),
-            "pub struct Leaf { tag: u8 } pub struct Frame { leaf: Leaf }",
-        )?;
-        let paths = [root.path()];
+        let root = crate::testdata::path(
+            "import_structs/discovery_uses_dslxs_stripped_path_for_a_single_component_import",
+        );
+
+        let paths = [root.as_path()];
         let (mut registry, mut data) = load("use wire;", &paths)?;
         registry.resolve_named("wire", "Frame", &mut data)?;
         let [leaf, _frame] = registry.definitions() else {
@@ -1954,12 +1926,11 @@ pub type Header = Outer;"#,
     #[test]
     fn a_tuple_field_preserves_an_enums_identity_even_if_its_name_looks_like_bits()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempdir()?;
-        fs::write(
-            root.path().join("ambig.x"),
-            "pub enum u84 : u8 { Z = 0 } pub struct Envelope { item: (u84, u8) }",
-        )?;
-        let paths = [root.path()];
+        let root = crate::testdata::path(
+            "import_structs/a_tuple_field_preserves_an_enums_identity_even_if_its_name_looks_like_bits",
+        );
+
+        let paths = [root.as_path()];
         let (mut registry, mut data) = load("use ambig;", &paths)?;
         registry.resolve_named("ambig", "Envelope", &mut data)?;
         assert_eq!(

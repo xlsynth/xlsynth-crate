@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, path::Path};
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, compile, compile_with_options, empty_package, run_tests,
 };
@@ -88,11 +90,10 @@ fn selected_tuple_fields_are_constants_in_values_and_types() -> Result<(), Box<d
 #[test]
 fn selected_literals_receive_context_from_function_formals_and_loop_seeds()
 -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("word.x"),
-        "pub fn last<N:u32>(a:uN[N], b:uN[N])->uN[N] { b }",
-    )?;
+    let dir = testdata::path(
+        "const_match/selected_literals_receive_context_from_function_formals_and_loop_seeds",
+    );
+
     let pkg = compile_with_options(
         r#"
         use word;
@@ -108,7 +109,7 @@ fn selected_literals_receive_context_from_function_formals_and_loop_seeds()
         "#,
         empty_package("design"),
         ResetBehavior::default(),
-        &support::search_paths(&[dir.path()]),
+        &support::search_paths(&[dir.as_path()]),
     )?;
     assert_eq!(
         eval_fn_in_package_value(&pkg, pkg.get_fn("sample").ok_or("missing sample")?, &[]),

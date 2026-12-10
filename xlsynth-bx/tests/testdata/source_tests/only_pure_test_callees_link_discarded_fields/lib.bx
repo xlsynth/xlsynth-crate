@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+extern fn missing(x: u8) -> u8;
+fn observe(x: u8) -> u8 { let (_, kept) = (missing(x), x); kept }
+pub fn keep(x: u8) -> u8 { let (_, kept) = (observe(x), x); kept }
+#[test] fn library_test() { assert_eq(keep(u8:0), u8:0); }

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+struct Payload { data: u8 }
+pub fn pick<T, N: u32>(xs: (Payload, T, uN[N])[1]) -> (T, u8, u32) {
+    let row = xs[u32:0];
+    (row.1, row.0.data, N)
+}

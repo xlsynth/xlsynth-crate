@@ -62,20 +62,19 @@ fn update(x:u16, c:Status) -> (Lanes, Wide, Header, bool) {
 
 #[test]
 fn alias_to_imported_enum_preserves_members_and_identity() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("status.x"),
-        "pub enum Code:u2 { Idle=0, Busy=3 }",
-    )?;
+    let directory = crate::testdata::path(
+        "alias_expressions/alias_to_imported_enum_preserves_members_and_identity",
+    );
+
     let alias = "type Alias = status::Code;";
     let body = "let busy:status::Code = Alias::Busy; match busy { Alias::Busy => true, Alias::Idle => false }";
     let bx = format!("use status; {alias} {}", bx_source("", "bool", body));
     let native = format!("import status; {alias} {}", dslx_source("", "bool", body));
-    let options = search_paths(&[directory.path()]);
+    let options = search_paths(&[directory.as_path()]);
     let evaluator = ExpressionEvaluator::compile_block(
         &bx,
         &options,
-        compile_dslx_module(&native, &[directory.path()]),
+        compile_dslx_module(&native, &[directory.as_path()]),
     )?;
     assert_eq!(evaluator.compare(&[])?, IrValue::bool(true));
     Ok(())
@@ -294,9 +293,10 @@ fn wildcard_and_self_alias_spellings_match_dslx() -> Result<(), Box<dyn Error>> 
             "{source}"
         );
     }
-    let directory = tempdir()?;
-    fs::write(directory.path().join("names.bx"), "pub type self=u8;")?;
-    let options = search_paths(&[directory.path()]);
+    let directory =
+        crate::testdata::path("alias_expressions/wildcard_and_self_alias_spellings_match_dslx");
+
+    let options = search_paths(&[directory.as_path()]);
     assert!(
         check_source_with_options("use names; fn sample(x:names::self)->u8{x}", &options).is_err()
     );

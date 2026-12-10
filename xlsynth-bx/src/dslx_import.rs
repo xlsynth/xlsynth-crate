@@ -1353,25 +1353,12 @@ mod tests {
     #[test]
     fn mixed_struct_bindings_preserve_alias_types_defaults_and_phantom_identity()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("flags.x"),
-            r#"
-type Enabled = bool;
-type Width = u32;
-pub struct Tag<Z: Width, B: Enabled = {Z == u32:4}> { x: u8 }
-pub type DefaultTag = Tag<4>;
-pub struct Frame { tags: DefaultTag[1] }
-pub fn frame() -> Frame { zero!<Frame>() }
-const W = u32:8;
-pub struct SizedTag<W: Width, V: uN[W]> { x: u8 }
-pub type WideTag = SizedTag<32, u32:13>;
-pub fn flag() -> SizedTag<1, true> { zero!<SizedTag<1, true>>() }
-pub struct Unsupported<T: s1> { x: u8 }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/mixed_struct_bindings_preserve_alias_types_defaults_and_phantom_identity",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let uses = crate::parse_module("use flags;")?.uses;
@@ -1445,17 +1432,12 @@ pub struct Unsupported<T: s1> { x: u8 }
     #[test]
     fn applied_structs_share_native_layouts_with_aliases_and_inferred_results()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"
-pub struct Tag<N: u32 = {u32:7}, M: u32 = {N + N}> { value: u8 }
-pub type Seven = Tag<7>;
-pub fn make(x: u8) -> Seven { Seven { value: x } }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/applied_structs_share_native_layouts_with_aliases_and_inferred_results",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let uses = crate::parse_module("use wire;")?.uses;
@@ -1500,21 +1482,12 @@ pub fn make(x: u8) -> Seven { Seven { value: x } }
     #[test]
     fn invalid_applications_validate_the_template_before_probing_and_check_all_bindings()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"#![feature(generics)]
-pub struct Pair<N: u32, M: u32> { x: u8 }
-pub type Alias = Pair<1, 2>;
-pub struct Plain { x: u8 }
-struct Hidden<N: u32> { x: u8 }
-pub fn value() -> u8 { u8:0 }
-pub struct Small<N: u8> { x: u8 }
-pub struct Generic<N: u32, T: type = u8> { x: T }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/invalid_applications_validate_the_template_before_probing_and_check_all_bindings",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let uses = crate::parse_module("use wire;")?.uses;
@@ -1654,13 +1627,12 @@ pub struct Generic<N: u32, T: type = u8> { x: T }
     #[test]
     fn private_native_types_and_functions_are_rejected_at_import_or_qualified_use()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("device.x"),
-            "struct Hidden { x: u8 } fn hidden(x: u8) -> u8 { x }",
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/private_native_types_and_functions_are_rejected_at_import_or_qualified_use",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         for member in ["Hidden", "hidden"] {
@@ -1799,19 +1771,11 @@ pub fn read(h: z_protocol::Header) -> u8 { h.channel }
     #[test]
     fn unrelated_struct_imports_work_with_a_public_declaration_named_self()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(dir.path().join("other.x"), "pub struct self { v: u8 }")?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"import other;
-struct Hidden { v: u8 }
-pub type self = Hidden;
-pub type value_t = Hidden;
-pub fn make(x: u8) -> Hidden { Hidden { v: x } }
-pub fn read(value: Hidden) -> u8 { value.v }
-"#,
-        )?;
-        let paths = [dir.path()];
+        let dir = crate::testdata::path(
+            "dslx_import/unrelated_struct_imports_work_with_a_public_declaration_named_self",
+        );
+
+        let paths = [dir.as_path()];
         let mut native = ImportData::new(None, &paths);
         dslx::parse_and_typecheck(
             "import wire; fn probe(x: u8) -> u8 { let v: wire::value_t = wire::make(x); wire::read(v) }",
@@ -1885,20 +1849,12 @@ pub fn read(value: Hidden) -> u8 { value.tag }
     #[test]
     fn projecting_a_private_field_does_not_probe_an_unrelated_function_use()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(dir.path().join("helper.x"), "pub fn read() -> u8 { u8:42 }")?;
-        fs::write(
-            dir.path().join("factory.x"),
-            r#"#![feature(type_inference_v1)]
-#![feature(use_syntax)]
-use helper::read;
-struct Hidden { tag: u8 }
-pub struct Frame { hidden: Hidden }
-pub fn make() -> Frame { zero!<Frame>() }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/projecting_a_private_field_does_not_probe_an_unrelated_function_use",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let bx = crate::parse_module(
@@ -1965,27 +1921,12 @@ pub fn read(header: Item) -> u8 { header.channel + u8:42 }
     #[test]
     fn register_alias_names_an_opaque_dslx_use_leaf_in_either_order() -> Result<(), Box<dyn Error>>
     {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            "pub struct Header { channel: u8 } pub type Item = Header;",
-        )?;
-        fs::write(
-            dir.path().join("public_api.x"),
-            "import wire; pub type Payload = wire::Header;",
-        )?;
-        fs::write(
-            dir.path().join("factory.x"),
-            r#"#![feature(type_inference_v1)]
-#![feature(use_syntax)]
-use wire::Item;
-pub struct Envelope { header: Item }
-pub fn make() -> Envelope { zero!<Envelope>() }
-pub fn read(value: Item) -> u8 { value.channel }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "dslx_import/register_alias_names_an_opaque_dslx_use_leaf_in_either_order",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let reg = "reg packet: (Payload[1], u8);";
@@ -2051,23 +1992,12 @@ block sample(clk) -> u8 {
 
     #[test]
     fn checked_batch_retains_only_runtime_callees() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
+        let dir = crate::testdata::path("dslx_import/checked_batch_retains_only_runtime_callees");
         // A user dependency can have the name of an ordinary generated module
         // and define a function with the name of the generated probe.
-        fs::write(
-            dir.path().join("bx_batch_0.x"),
-            r#"#[extern_verilog("external_bound {fn} (.out({return}));")]
-fn bound() -> u32 { u32:2 }
-pub fn probe_0(x: u8) -> u8 {
-    for (_i, acc): (u32, u8) in u32:0..bound() { acc + x }(x)
-}"#,
-        )?;
-        fs::write(
-            dir.path().join("wrapper.x"),
-            "import bx_batch_0; pub fn apply(x: u8) -> u8 { bx_batch_0::probe_0(x) }",
-        )?;
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let module =

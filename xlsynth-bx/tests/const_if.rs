@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
-use std::{error::Error, fs};
+use std::error::Error;
 use xlsynth_bx::{ResetBehavior, compile, compile_with_options, empty_package};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{NodePayload, Package};
@@ -167,21 +169,9 @@ fn const_if_with_an_omitted_else_produces_unit_on_the_false_path() -> Result<(),
 #[test]
 fn imported_bx_function_resolves_each_branch_in_its_defining_module() -> Result<(), Box<dyn Error>>
 {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("transform.bx"),
-        r#"
-        const MASK = u8:0xf0;
-        type Byte = u8;
-        fn invert(x: u8) -> u8 { !x }
-        pub fn keep<T: type>(x: T) -> T {
-            const if true { x } else { T::MIN + Byte::Missing + u8::Missing }
-        }
-        pub fn apply<MASKED: bool>(x: u8) -> u8 {
-            const if MASKED { x & MASK } else { invert(x) }
-        }
-    "#,
-    )?;
+    let dir =
+        testdata::path("const_if/imported_bx_function_resolves_each_branch_in_its_defining_module");
+
     let source = r#"
         use transform;
         const MASK = u8:0;
@@ -194,7 +184,7 @@ fn imported_bx_function_resolves_each_branch_in_its_defining_module() -> Result<
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &support::search_paths(&[dir.path()]),
+        &support::search_paths(&[dir.as_path()]),
     )?;
     assert_eq!(
         eval_fn_in_package_value(
@@ -209,16 +199,9 @@ fn imported_bx_function_resolves_each_branch_in_its_defining_module() -> Result<
 
 #[test]
 fn inactive_struct_members_resolve_across_bx_imports() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("packets.bx"),
-        r#"
-        pub struct Packet { x: u8 }
-        struct Private { x: u8 }
-        pub fn keep(x: u8) -> u8 { const if true { x } else { Packet::Missing } }
-    "#,
-    )?;
-    let options = support::search_paths(&[dir.path()]);
+    let dir = testdata::path("const_if/inactive_struct_members_resolve_across_bx_imports");
+
+    let options = support::search_paths(&[dir.as_path()]);
     let compile_source = |source: &str| {
         compile_with_options(
             source,
@@ -348,16 +331,8 @@ fn sample() -> (u16, u16, u16, u16, u16) {{
 
 #[test]
 fn selected_function_argument_infers_an_imported_width() -> Result<(), Box<dyn Error>> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("words.x"),
-        r#"
-pub fn id<N:u32>(x:uN[N])->uN[N] { x }
-pub fn last<U:u32, N:u32>(x:uN[U], a:uN[N], b:uN[N])->uN[N] { b }
-pub fn same<N:u32>(a:uN[N], b:uN[N])->uN[N] { b }
-pub fn word(a:u16)->u16 { a }
-"#,
-    )?;
+    let dir = testdata::path("const_if/selected_function_argument_infers_an_imported_width");
+
     let source = r#"
 use words;
 fn sample() -> (u16, u16, u16, u16, u16) {
@@ -373,7 +348,7 @@ fn sample() -> (u16, u16, u16, u16, u16) {
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &support::search_paths(&[dir.path()]),
+        &support::search_paths(&[dir.as_path()]),
     )?;
     assert_eq!(
         eval_fn_in_package_value(
@@ -389,7 +364,7 @@ fn sample() -> (u16, u16, u16, u16, u16) {
             bare,
             empty_package("design"),
             ResetBehavior::default(),
-            &support::search_paths(&[dir.path()])
+            &support::search_paths(&[dir.as_path()])
         )
         .is_err()
     );

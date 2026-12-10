@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
-use std::{error::Error, fs};
+use std::error::Error;
 use support::search_paths;
 
-use tempfile::tempdir;
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, check_module, check_source_with_options, empty_package,
     lower_module, parse_module,
@@ -120,16 +121,11 @@ fn equal_layouts_keep_distinct_phantom_bindings() -> Result<(), String> {
 #[test]
 fn a_bx_library_resolves_dependent_formals_and_defaults_at_their_declaration()
 -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("lanes.bx"),
-        r#"const WIDTH = u32:4;
-const SIGN = true;
-pub struct Lane<N: u32 = {WIDTH}, K: uN[N] = {uN[N]:3}, S: bool = {SIGN}> {
-    x: xN[S][K as u32],
-}"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = testdata::path(
+        "typed_struct_parametrics/a_bx_library_resolves_dependent_formals_and_defaults_at_their_declaration",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let source = r#"
 use lanes::Lane;
 const WIDTH = u32:6;

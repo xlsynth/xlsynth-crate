@@ -3,8 +3,7 @@
 use super::directed_expr_eval::compile_dslx_module;
 use super::expr_eval::{BlockEvaluator, bx_source};
 use super::support::search_paths;
-use std::{error::Error, fs};
-use tempfile::tempdir;
+use std::error::Error;
 use xlsynth_bx::{
     ResetBehavior, check_module, check_module_with_options, empty_package, lower_module,
     parse_module,
@@ -188,20 +187,11 @@ block sample(clk, xs:(s8,bool)[2]) -> s16[2] { let s = stage(xs); s }
 
 #[test]
 fn imported_callbacks_use_canonical_module_and_concrete_dslx_types() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("math.x"),
-        r#"
-pub fn combine<N:u32>(x:uN[N], y:uN[N]) -> uN[N] { x-y }
-fn private(x:u8, y:u8) -> u8 { x+y }
-pub fn signed_result(x:u8, y:u8) -> s8 { (x+y) as s8 }
-"#,
-    )?;
-    fs::write(
-        dir.path().join("other.x"),
-        "pub fn combine(x:u8, y:u8) -> u8 { x+y }",
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "function_parametrics/imported_callbacks_use_canonical_module_and_concrete_dslx_types",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let bx = r#"
 fn apply<F: fn(u8,u8) -> u8>(x:u8, y:u8) -> u8 { F(x,y) }
 use math;
@@ -221,7 +211,7 @@ fn sample(x:u8, y:u8) -> (u8,u8,u8) { (math::combine(x,y), math::combine(x,y), o
     assert_eq!(targets.len(), 3);
     assert_eq!(targets[0], targets[1]);
     assert_ne!(targets[0], targets[2]);
-    let ir = compile_dslx_module(native, &[dir.path()])?;
+    let ir = compile_dslx_module(native, &[dir.as_path()])?;
     assert_eq!(
         evaluator.compare_ir(
             &ir,
@@ -242,18 +232,11 @@ fn sample(x:u8, y:u8) -> (u8,u8,u8) { (math::combine(x,y), math::combine(x,y), o
 #[test]
 fn imported_callbacks_require_function_declarations_even_in_empty_loops()
 -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("provider.x"),
-        r#"
-pub fn identity(x: u8) -> u8 { x }
-pub const ALIAS = identity;
-pub struct Payload { x: u8 }
-pub fn sink(_x: u8) { () }
-pub fn checked(x: u8) -> u8 { if x == u8:0 { fail!("zero", x) } else { x } }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "function_parametrics/imported_callbacks_require_function_declarations_even_in_empty_loops",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     for trips in [0, 1] {
         for member in ["identity", "ALIAS", "Payload"] {
             let source = format!(

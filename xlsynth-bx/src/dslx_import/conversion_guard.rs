@@ -345,23 +345,14 @@ mod tests {
     #[test]
     fn truncated_native_body_cannot_hide_a_spaced_method_application() -> Result<(), Box<dyn Error>>
     {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("ops.x"),
-            r#"#![feature(generics)]
-pub enum Mode:u2 { A=0 }
-struct Pair<N:u32> { x:uN[N] }
-impl Pair<N> { fn choose<K:u32>(x:Mode)->bool { x==Mode::A } }
-pub fn via<N:u32>(v:uN[N],x:Mode)->bool {
-    let _ = '\x00';
-    type P=Pair<N>;
-    P::choose <u32:1> (x)
-}"#,
-        )?;
+        let dir = crate::testdata::path(
+            "conversion_guard/truncated_native_body_cannot_hide_a_spaced_method_application",
+        );
+
         let (structs, imports) = ImportedStructs::load(
             &parse_module("use ops;")?.uses,
             xlsynth::default_dslx_stdlib_path(),
-            &[dir.path()],
+            &[dir.as_path()],
         )?;
         let checked = structs.check_probe(
             "import ops; fn sample(x:ops::Mode)->bool { ops::via(u2:0,x) }",
@@ -383,37 +374,12 @@ pub fn via<N:u32>(v:uN[N],x:Mode)->bool {
 
     #[test]
     fn ordinary_map_and_sum_constructors_remain_direct() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("events.x"),
-            r#"
-pub enum Event { Idle, Data(u8), }
-pub type Message = Event;
-pub fn map(x: u8) -> u8 { x + u8:1 }
-"#,
-        )?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"
-import events as foreign;
-pub struct Tag<N: u32> { x: u8 }
-pub type Two = Tag<2>;
-enum Event { Idle, Data(u8), }
-type Imported = foreign::Message;
-fn map(x: u8) -> u8 { x + u8:2 }
-pub fn direct(x: Two) -> (u8, u8, u8) {
-    type Local = Imported;
-    let first = Event::Data(map(x.x));
-    let second = Local::Data(foreign::map(x.x));
-    let third = foreign::Event::Data(x.x);
-    (match first { Event::Data(v) => v, _ => u8:0 },
-     match second { Local::Data(v) => v, _ => u8:0 },
-     match third { foreign::Event::Data(v) => v, _ => u8:0 })
-}
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "conversion_guard/ordinary_map_and_sum_constructors_remain_direct",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let source = "use wire; #[allow(combinational_block)] block b(clk, x: wire::Two) -> (u8, u8, u8) { wire::direct(x) }";
@@ -571,44 +537,12 @@ pub fn nested<N: u32>(s: outer::Outer<N>, y: left::Item, z: right::Item) -> (u8,
     #[test]
     fn concrete_struct_imports_check_only_reachable_converter_cases() -> Result<(), Box<dyn Error>>
     {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("wire.x"),
-            r#"#![feature(generics)]
-pub struct Tag<N: u32> { value: u8 }
-pub type Item = Tag<2>;
-fn echo<T: type>(v: T) -> T { v }
-impl Tag<N> {
-    fn through(self: Self) -> u8 { echo(self).value }
-    fn add(self: Self, x: u8) -> u8 { self.value + x }
-    fn callback(x: u8) -> u8 { x }
-}
-pub fn opaque<N: u32>(x: Tag<N>) -> u8 { x.through() }
-pub fn mapped<N: u32>(x: Tag<N>) -> u8 { map([x.value], (Tag<N>::callback))[u32:0] }
-pub fn grouped<N: u32>(x: Tag<N>) -> u8 { (Tag<N>::callback)(x.value) }
-pub fn nominal(x: Item) -> u8 { echo(x).value }
-pub fn tuple_arg(x: Item) -> u8 { echo((x.value, x.value)).0 }
-fn value<N: u32>(x: Tag<N>) -> u8 { x.value }
-fn value__2(x: u8) -> u8 { !x }
-pub fn typed_sibling(x: Item) -> u8 { echo(value__2(x.value)) }
-pub fn collision(x: Item) -> u8 { value(x) + value__2(x.value) }
-struct A { x: u8 }
-impl A { fn same(self) -> u8 { self.x } }
-fn A__same(v: u8) -> u8 { !v }
-pub fn ordinary_collision(v: Item) -> u8 { A { x: v.value }.same() + A__same(v.value) }
-"#,
-        )?;
-        fs::write(
-            dir.path().join("arrays.x"),
-            r#"import std;
-import wire;
-pub fn scalar_and_array(x: wire::Item, y: u8[2][2]) -> u8 {
-    std::enumerate(y[u32:0])[u32:0].1 + x.add(std::enumerate(y)[u32:0].1[u32:0])
-}
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "conversion_guard/concrete_struct_imports_check_only_reachable_converter_cases",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let source = "use wire; use arrays; #[allow(combinational_block)] block b(clk, x: wire::Item, y: u8[2][2]) -> u8 { arrays::scalar_and_array(x, y) }";

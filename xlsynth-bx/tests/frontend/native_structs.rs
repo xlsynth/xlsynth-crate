@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::support::search_paths;
-use std::{error::Error, fs};
+use std::error::Error;
 
-use tempfile::tempdir;
 use xlsynth_bx::{check_module, check_source_with_options, parse_module};
 use xlsynth_pir::IrValue;
 
@@ -286,19 +285,11 @@ fn unused_templates_check_field_and_default_names() -> Result<(), Box<dyn Error>
 #[test]
 fn imported_native_templates_evaluate_arguments_and_defaults_in_their_scopes()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("wire.bx"),
-        r#"
-const BASE = u32:2;
-struct Data<W: u32> { value: uN[W] }
-pub struct Packet<N: u32 = {BASE}, W: u32 = {N + BASE}> { data: Data<W> }
-pub fn default_packet(x: u4) -> Packet<> { Packet<> { data: Data<4> { value: x } } }
-pub fn widened(x: u5) -> Packet<3> { Packet<3> { data: Data<5> { value: x } } }
-pub fn read(p: Packet<3>) -> u5 { p.data.value }
-"#,
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "native_structs/imported_native_templates_evaluate_arguments_and_defaults_in_their_scopes",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let source = r#"
 use wire;
 use wire::Packet;

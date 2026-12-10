@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct BufferOpts { depth: u32, bypass: bool }
+type Options = BufferOpts;
+const DEFAULT = BufferOpts { depth: u32:2, bypass: false };
+
+block hold<T>(clk, data: T, enable: bool) -> T {
+    reg saved: T = zero!<T>();
+    if enable { saved := data; }
+    saved
+}
+#[allow(combinational_block)]
+pub block buffer<OPTS: Options = {DEFAULT}>(clk, data: u8[OPTS.depth], enable: bool) -> u8[OPTS.depth] {
+    let result = const if OPTS.bypass { data } else { hold(data, enable) };
+    result
+}

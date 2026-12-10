@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+pub struct Record<T> { data: T }
+pub fn replace<T>(x: Record<T>, data: T) -> Record<T> {
+    Record { data, ..x }
+}

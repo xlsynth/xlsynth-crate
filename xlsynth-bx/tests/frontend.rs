@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod support;
+mod testdata;
 
 #[path = "frontend/alias_expressions.rs"]
 mod alias_expressions;
@@ -889,11 +890,9 @@ fn register_struct_and_extern_bit_widths_match_dslx_annotations() {
 #[test]
 fn identifiers_outside_the_bit_width_shorthand_range_match_dslx()
 -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
-    std::fs::write(
-        root.path().join("s65.x"),
-        "pub fn u0(a: u8, b: u8) -> u8 { a + b }",
-    )?;
+    let root =
+        testdata::path("frontend/identifiers_outside_the_bit_width_shorthand_range_match_dslx");
+
     let declaration = "struct u84 { s0: u8 }";
     let body = "let s065: u84 = u84 { s0: u65 }; s65::u0(s065.s0, s0)";
     let params = "u65: u8, s0: u8";
@@ -905,11 +904,11 @@ fn identifiers_outside_the_bit_width_shorthand_range_match_dslx()
         "import s65;\n{declaration}\n{}",
         expr_eval::dslx_source(params, "u8", body)
     );
-    let options = search_paths(&[root.path()]);
+    let options = search_paths(&[root.as_path()]);
     let evaluator = ExpressionEvaluator::compile_block(
         &bx,
         &options,
-        compile_dslx_module(&dslx, &[root.path()]),
+        compile_dslx_module(&dslx, &[root.as_path()]),
     )?;
     let result = evaluator.compare(&[IrValue::make_ubits(8, 5)?, IrValue::make_ubits(8, 7)?])?;
     assert_eq!(result, IrValue::make_ubits(8, 12)?);

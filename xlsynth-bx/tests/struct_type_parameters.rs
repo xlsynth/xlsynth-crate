@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::error::Error;
 use std::fmt::Write;
-use std::fs;
 use support::search_paths;
 
-use tempfile::tempdir;
 use xlsynth_bx::{
     ResetBehavior, check_module, compile, compile_with_options, empty_package, parse_module,
 };
@@ -225,18 +225,10 @@ pub block pipeline(clk, a_valid: bool, a: u8, b_valid: bool, tag: u8, word: u16)
 
 #[test]
 fn imported_struct_specializes_with_a_nested_type_argument() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("flow.bx"),
-        r#"
-pub struct FlowOut<T: type> { pop_valid: bool, pop_data: T }
+    let directory = testdata::path(
+        "struct_type_parameters/imported_struct_specializes_with_a_nested_type_argument",
+    );
 
-#[allow(combinational_block)]
-pub block forward<T>(clk, valid: bool, data: T) -> FlowOut<T> {
-    FlowOut::<T> { pop_valid: valid, pop_data: data }
-}
-"#,
-    )?;
     let source = r#"
 use flow;
 struct Packet<U> { words: U }
@@ -251,7 +243,7 @@ pub block pipeline(clk, valid: bool, words: u16[2]) -> flow::FlowOut<Packet<u16[
         source,
         empty_package("flows"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().expect("pipeline is the top");
     let ports: Vec<_> = top
@@ -467,25 +459,10 @@ const RESULT = read([s8:-1,s8:0], [u8:3]);
 
 #[test]
 fn mixed_structs_preserve_imported_bindings_and_named_ports() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("frames.bx"),
-        r#"
-const EXTRA = u32:1;
-pub struct Frame<N:u32, T, M:u32={N + EXTRA}> { payload:T[N], tags:u8[M] }
-pub fn wrap<T, N:u32>(payload:T[N], tags:u8[N+EXTRA]) -> Frame<N,T> {
-    Frame { payload, tags }
-}
-"#,
-    )?;
-    fs::write(
-        directory.path().join("stages.bx"),
-        r#"
-use frames::Frame;
-pub struct Stage<T, N:u32> { frame:Frame<N,T> }
-pub fn stage<T,N:u32>(frame:Frame<N,T>) -> Stage<T,N> { Stage::<T,N> { frame } }
-"#,
-    )?;
+    let directory = testdata::path(
+        "struct_type_parameters/mixed_structs_preserve_imported_bindings_and_named_ports",
+    );
+
     let source = r#"
 use frames;
 use stages;
@@ -502,7 +479,7 @@ pub block pipeline(data_in:Value[2], tags_in:u8[3]) -> frames::Frame<2,Value> {
         source,
         empty_package("pipeline"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().expect("pipeline is the top");
     let outputs: Vec<_> = top

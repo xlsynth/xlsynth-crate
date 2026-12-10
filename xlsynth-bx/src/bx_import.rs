@@ -1140,20 +1140,12 @@ fn later(x: u8) -> u8 { x }
 
     #[test]
     fn test_linking_uses_root_imports_and_preserves_inner_bindings() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("lib.bx"),
-            r#"
-pub type Word = u8;
-pub type Pred = bool;
-pub const VALUE = u8:4;
-pub fn double(x: Word) -> Word { x + x }
-#[test] fn private_test() { assert!(false); }
-#[quickcheck] block private_property(x: bool) -> bool { x }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "bx_import/linking_uses_root_imports_and_preserves_inner_bindings",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let source = r#"
@@ -1213,18 +1205,12 @@ use lib::{Word, Pred, VALUE, double};
 
     #[test]
     fn linked_type_dimensions_follow_their_declaring_modules() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(dir.path().join("sizes.bx"), "pub const N = u32:3;")?;
-        fs::write(
-            dir.path().join("lib.bx"),
-            r#"
-use sizes::N;
-const W = u32:8;
-pub struct Bus { lanes: uN[W][N] }
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "bx_import/linked_type_dimensions_follow_their_declaring_modules",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let (_, imports) = read(
@@ -1339,13 +1325,12 @@ fn root(x:u8)->(u8,u8,u8,u8,u8) {
     #[test]
     fn linking_syntax_only_zero_calls_recovers_the_imported_function_arguments()
     -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("lib.bx"),
-            "pub fn zero!<T>() -> u32 { bit_count<T>() }",
-        )?;
+        let dir = crate::testdata::path(
+            "bx_import/linking_syntax_only_zero_calls_recovers_the_imported_function_arguments",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let source = r#"
@@ -1368,17 +1353,12 @@ fn word_size() -> u32 { zero!<Word>() }
 
     #[test]
     fn native_function_hints_distinguish_calls_and_comparisons() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        fs::write(
-            dir.path().join("math.x"),
-            r#"
-pub fn resize<W: u32, N: u32>(x: uN[W]) -> uN[N] { x as uN[N] }
-pub fn first<A: (u8, bool)[2]>() -> u8 { A[u32:0].0 }
-pub const LIMIT = u8:7;
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "bx_import/native_function_hints_distinguish_calls_and_comparisons",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         let module = parse_source(

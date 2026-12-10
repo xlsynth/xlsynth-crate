@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub type Word = u8;
+pub type Pred = bool;
+pub const VALUE = u8:4;
+pub fn double(x: Word) -> Word { x + x }
+#[test] fn private_test() { assert!(false); }
+#[quickcheck] block private_property(x: bool) -> bool { x }

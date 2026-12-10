@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const W = u32:31;
+const N = u32:7;
+
+pub block storage<W: u32, N: u32>(clk, data: bits[W][N]) -> bits[W][N] {
+    reg q: bits[W][N] = zero!<bits[W][N]>();
+    q := data;
+    q
+}
+
+pub block bank<T, N: u32>(clk, data: T[N]) -> T[N] {
+    reg q: T[N];
+    q := data;
+    q
+}

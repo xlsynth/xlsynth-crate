@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::{error::Error, fs};
@@ -376,11 +378,10 @@ extern block pipe(clk, p: Tag<{rev(u32:0)}>) -> u8;"#;
 
 #[test]
 fn declaration_type_arguments_use_the_resolved_import() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let options = search_paths(&[dir.path()]);
-    let definitions = "pub fn rev(x:u32) -> u32 { u32:7 } pub fn zero!() -> u32 { u32:7 }";
-    fs::write(dir.path().join("native.x"), definitions)?;
-    fs::write(dir.path().join("library.bx"), definitions)?;
+    let dir =
+        testdata::path("declaration_order/declaration_type_arguments_use_the_resolved_import");
+    let options = search_paths(&[dir.as_path()]);
+
     for (name, expr) in [("rev", "rev(u32:0)"), ("zero!", "zero!<u32>()")] {
         for (library, value) in [("native", 0), ("library", 7)] {
             let source = format!(

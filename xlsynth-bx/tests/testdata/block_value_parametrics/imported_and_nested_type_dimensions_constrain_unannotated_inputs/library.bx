@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+fn zero!() -> u32 { u32:4 }
+#[allow(combinational_block)]
+pub block take<N: u32 = {8}, T: type = uN[N + zero!<u32>()]>(x: T) -> bool { true }

@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+        pub struct Packet { x: u8 }
+        struct Private { x: u8 }
+        pub fn keep(x: u8) -> u8 { const if true { x } else { Packet::Missing } }

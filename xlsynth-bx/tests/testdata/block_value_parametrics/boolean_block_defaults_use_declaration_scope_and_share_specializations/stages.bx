@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+type Flag = bool;
+const BASE = u32:2;
+fn offset(split: bool) -> u32 { if split { BASE + u32:3 } else { BASE } }
+#[allow(combinational_block)]
+pub block stage<SPLIT: Flag = {false}, N: u32 = {offset(SPLIT)}>(x: u32) -> u32 {
+    x + N
+}
