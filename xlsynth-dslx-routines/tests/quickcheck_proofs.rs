@@ -270,6 +270,14 @@ fn mux_bin_quickchecks_prove() {
 }
 
 #[test]
+fn mux_bin_array_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_dslx_routines::mux_bin_array_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn mux_onehot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::mux_onehot_path(),

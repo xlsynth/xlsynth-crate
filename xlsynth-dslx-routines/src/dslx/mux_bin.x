@@ -5,7 +5,7 @@ import std;
 /// The Bedrock ports out and out_valid.
 pub struct Output<W: u32> { out_data: bits[W], out_valid: bool }
 
-fn select_width(n: u32) -> u32 { std::max(std::clog2(n), 1) }
+pub fn select_width(n: u32) -> u32 { std::max(std::clog2(n), 1) }
 
 /// Selects a lane by binary index, matching Bedrock RTL's br_mux_bin.
 /// Unused select encodings give zero and clear out_valid. A single lane

@@ -14,6 +14,7 @@ pub const SHIFT_LEFT_DSLX: &str = include_str!("dslx/shift_left.x");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
 pub const MUX_BIN_DSLX: &str = include_str!("dslx/mux_bin.x");
+pub const MUX_BIN_ARRAY_DSLX: &str = include_str!("dslx/mux_bin_array.x");
 pub const MUX_ONEHOT_DSLX: &str = include_str!("dslx/mux_onehot.x");
 pub const DEMUX_ONEHOT_DSLX: &str = include_str!("dslx/demux_onehot.x");
 pub const BIN2ONEHOT_DSLX: &str = include_str!("dslx/bin2onehot.x");
@@ -165,6 +166,13 @@ pub fn priority_encoder_path() -> &'static Path {
 
 pub fn mux_bin_path() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/mux_bin.x"))
+}
+
+pub fn mux_bin_array_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/mux_bin_array.x"
+    ))
 }
 
 pub fn mux_onehot_path() -> &'static Path {
