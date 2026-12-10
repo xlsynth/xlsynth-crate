@@ -428,31 +428,16 @@ mod tests {
 
     #[test]
     fn signature_depth_changes_selection_for_some_inputs() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let root = temp_dir.path();
+        let root = crate::testdata::path(
+            "diverse_samples/signature_depth_changes_selection_for_some_inputs",
+        );
         let a_path = root.join("a.ir");
         let b_path = root.join("b.ir");
 
-        let a_ir = r#"package p
-top fn f(a: bits[8], b: bits[8], c: bits[8]) -> bits[8] {
-  add.4: bits[8] = add(a, b)
-  ret add.5: bits[8] = add(add.4, c)
-}
-"#;
-        let b_ir = r#"package p
-top fn f(a: bits[8], b: bits[8], c: bits[8]) -> bits[8] {
-  add.4: bits[8] = add(a, c)
-  ret add.5: bits[8] = add(add.4, b)
-}
-"#;
-
-        std::fs::write(&a_path, a_ir).unwrap();
-        std::fs::write(&b_path, b_ir).unwrap();
-
-        let selected_d0 =
-            select_ir_diverse_samples_with_signature_depth(root, 0).expect("selection should work");
-        let selected_d2 =
-            select_ir_diverse_samples_with_signature_depth(root, 2).expect("selection should work");
+        let selected_d0 = select_ir_diverse_samples_with_signature_depth(&root, 0)
+            .expect("selection should work");
+        let selected_d2 = select_ir_diverse_samples_with_signature_depth(&root, 2)
+            .expect("selection should work");
 
         let mut d0_paths = selected_d0
             .iter()

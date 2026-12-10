@@ -354,24 +354,10 @@ mod tests {
 
     #[test]
     fn spec_applies_the_timeout_to_enabled_bank_validation() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pipe.x"),
-            r#"import stitch;
-type Bank = stitch::Enable<bool>;
-fn pipe_cycle0(x: bool) -> Bank { Bank { enabled: false, data: x } }
-fn pipe_cycle1(bank: Bank) -> bool { bank.data }
-"#,
-        )
-        .unwrap();
-        let path = dir.path().join("pipe.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "pipe.x"
-dslx_top = "pipe"
-"#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/applies_the_timeout_to_enabled_bank_validation");
+
+        let path = dir.as_path().join("pipe.toml");
+
         let spec = StitchPipelineSpec::load(&path).unwrap();
         let limits = GateFormalOptions::default().with_cadical_timeout(std::time::Duration::ZERO);
         let err = spec.resolve_with_bank_proof_options(limits).err().unwrap();
@@ -416,25 +402,10 @@ dslx_top = "pipe"
 
     #[test]
     fn spec_reuses_stage_order_and_boundaries_across_emitters() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("stages.x"),
-            r#"fn first(x: u8) -> u8 { x + u8:1 }
-fn second(x: u8) -> u8 { !x }
-"#,
-        )
-        .unwrap();
-        let path = dir.path().join("pipeline.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "stages.x"
-stages = ["second", "first"]
-output_module_name = "pipe"
-clock_name = "tick"
-flop_inputs = false
-"#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/reuses_stage_order_and_boundaries_across_emitters");
+
+        let path = dir.as_path().join("pipeline.toml");
+
         let spec = StitchPipelineSpec::load(&path).unwrap();
         let pipe = spec.resolve().unwrap();
         assert_eq!(pipe.name(), "pipe");
@@ -501,21 +472,10 @@ flop_input = false
 
     #[test]
     fn explicit_stages_must_name_concrete_source_functions() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pipe.x"),
-            r#"fn helper<N: u32>(x: uN[N]) -> uN[N] { x }
-fn first(x: u4) -> u4 { helper(x) }"#,
-        )
-        .unwrap();
-        let path = dir.path().join("pipe.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "pipe.x"
-stages = ["first"]
-output_module_name = "pipe""#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/explicit_stages_must_name_concrete_source_functions");
+
+        let path = dir.as_path().join("pipe.toml");
+
         let mut spec = StitchPipelineSpec::load(&path).unwrap();
         let pipeline = spec.resolve().unwrap();
         // XLS emitted this IR function to implement first's call to helper.
@@ -566,23 +526,10 @@ dslx_top = "pipe"
 
     #[test]
     fn nullary_stage_registers_input_valid_when_configured() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pipe.x"),
-            "fn pipe_cycle0() -> bool { true }",
-        )
-        .unwrap();
-        let path = dir.path().join("pipe.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "pipe.x"
-dslx_top = "pipe"
-flop_inputs = true
-flop_outputs = false
-input_valid_signal = "vin"
-output_valid_signal = "vout""#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/nullary_stage_registers_input_valid_when_configured");
+
+        let path = dir.as_path().join("pipe.toml");
+
         let pipeline = StitchPipelineSpec::load(&path).unwrap().resolve().unwrap();
         assert_eq!(pipeline.latency(), 1);
         let gates = pipeline
@@ -597,20 +544,10 @@ output_valid_signal = "vout""#,
 
     #[test]
     fn spec_reports_invalid_import_path_before_calling_libxls() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pipe.x"),
-            "fn pipe_cycle0(x: bool) -> bool { x }",
-        )
-        .unwrap();
-        let path = dir.path().join("pipe.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "pipe.x"
-dslx_top = "pipe"
-dslx_path = ["imports\u0000"]"#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/reports_invalid_import_path_before_calling_libxls");
+
+        let path = dir.as_path().join("pipe.toml");
+
         let spec = StitchPipelineSpec::load(&path).unwrap();
         assert_eq!(
             spec.resolve().err().unwrap().0,
@@ -647,20 +584,10 @@ dslx_top = "pipe""#,
 
     #[test]
     fn spec_rejects_a_system_verilog_keyword_as_the_clock_name() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("pipe.x"),
-            "fn pipe_cycle0(x: bool) -> bool { x }",
-        )
-        .unwrap();
-        let path = dir.path().join("pipe.toml");
-        fs::write(
-            &path,
-            r#"dslx_input_file = "pipe.x"
-dslx_top = "pipe"
-clock_name = "checker""#,
-        )
-        .unwrap();
+        let dir = crate::testdata::path("spec/rejects_a_system_verilog_keyword_as_the_clock_name");
+
+        let path = dir.as_path().join("pipe.toml");
+
         let spec = StitchPipelineSpec::load(&path).unwrap();
         assert_eq!(
             spec.resolve().err().unwrap().0,

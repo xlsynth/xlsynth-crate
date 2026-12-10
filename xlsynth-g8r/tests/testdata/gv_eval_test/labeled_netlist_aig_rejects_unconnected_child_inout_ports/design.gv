@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module child (io, y);
+  inout io;
+  output y;
+  assign y = 1'b0;
+endmodule
+
+module top (y);
+  output y;
+  child u_child (.io(), .y(y));
+endmodule

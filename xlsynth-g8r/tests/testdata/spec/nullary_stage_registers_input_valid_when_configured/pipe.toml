@@ -1,0 +1,6 @@
+dslx_input_file = "pipe.x"
+dslx_top = "pipe"
+flop_inputs = true
+flop_outputs = false
+input_valid_signal = "vin"
+output_valid_signal = "vout"

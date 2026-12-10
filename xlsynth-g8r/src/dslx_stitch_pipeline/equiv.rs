@@ -361,12 +361,9 @@ flop_outputs = false
             .unwrap()
             .resolve()
             .unwrap();
-        let netlist = dir.path().join("pipe.gv");
-        fs::write(
-            &netlist,
-            "module pipe(input x, output out); BUF g(.A(x), .Y(out)); endmodule",
-        )
-        .unwrap();
+        let netlist =
+            crate::testdata::path("equiv/proof_rejects_competing_cell_or_pin_definitions/pipe.gv");
+
         let cell = r#"cells: { name: "BUF"
           pins: { name_string_id: 1 direction: INPUT }
           pins: { name_string_id: 2 direction: OUTPUT function_string_id: 1 }

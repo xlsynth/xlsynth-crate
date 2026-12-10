@@ -198,9 +198,9 @@ fn both_boundaries_reject_inverting_only_libraries_and_fixed_cells() {
 #[cfg(unix)]
 #[test]
 fn direct_identity_maps_without_invoking_abc_or_adding_cells() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     // This executable cannot emit a mapped netlist, so success proves that
     // the wire-only design never invokes ABC's mapping script.
     let context = AbcMappingContext::new(
@@ -446,9 +446,9 @@ fn options_resolve_library_defaults_at_construction() {
 #[cfg(unix)]
 #[test]
 fn explicit_options_map_without_usable_library_defaults() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     let mut context = AbcMappingContext::new(
         AbcToolchain::new(fake_abc("explicit_constraints.py")).unwrap(),
         &[raw],
@@ -495,9 +495,9 @@ fn explicit_options_map_without_usable_library_defaults() {
 #[cfg(unix)]
 #[test]
 fn mapping_validates_explicit_and_modified_constraints() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new("/usr/bin/true").unwrap(),
         &[raw],
@@ -535,9 +535,9 @@ fn mapping_validates_explicit_and_modified_constraints() {
 #[cfg(unix)]
 #[test]
 fn constraint_file_is_written_and_missing_raw_driver_warning_is_fatal() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("raw.lib");
-    std::fs::write(&raw, "library(raw) {}").unwrap();
+    let inputs = crate::testdata::path("abc/raw");
+    let raw = inputs.join("raw.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new(fake_abc("missing_driver.py")).unwrap(),
         &[raw],
@@ -563,9 +563,9 @@ fn constraint_file_is_written_and_missing_raw_driver_warning_is_fatal() {
 #[cfg(unix)]
 #[test]
 fn mapping_invokes_the_override_and_records_the_complete_script() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new(fake_abc("custom_script.py")).unwrap(),
         &[&raw, &raw, &raw],
@@ -679,9 +679,9 @@ fn assembly_escapes_reserved_external_port_names() {
 #[cfg(unix)]
 #[test]
 fn mapping_rejects_all_physical_port_name_collisions_before_abc() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new("/usr/bin/true").unwrap(),
         &[raw],
@@ -730,9 +730,9 @@ fn mapping_rejects_all_physical_port_name_collisions_before_abc() {
 #[cfg(unix)]
 #[test]
 fn zero_width_and_clock_only_designs_need_no_abc_network() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("cells.lib");
-    std::fs::write(&raw, "library(test) {}").unwrap();
+    let inputs = crate::testdata::path("abc/cells");
+    let raw = inputs.join("cells.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new("/usr/bin/true").unwrap(),
         &[raw],
@@ -762,9 +762,9 @@ fn zero_width_and_clock_only_designs_need_no_abc_network() {
 #[cfg(unix)]
 #[test]
 fn zero_exit_without_output_is_an_error_and_timeout_is_typed() {
-    let temp = tempfile::tempdir().unwrap();
-    let raw = temp.path().join("raw.lib");
-    std::fs::write(&raw, "library(raw) {}").unwrap();
+    let inputs = crate::testdata::path("abc/raw");
+    let raw = inputs.join("raw.lib");
+
     let context = AbcMappingContext::new(
         AbcToolchain::new("/usr/bin/true").unwrap(),
         &[&raw],
@@ -781,7 +781,7 @@ fn zero_exit_without_output_is_an_error_and_timeout_is_typed() {
         .err()
         .unwrap();
     let message = error.to_string().replace(
-        temp.path().canonicalize().unwrap().to_str().unwrap(),
+        inputs.canonicalize().unwrap().to_str().unwrap(),
         "<workdir>",
     );
     compare_golden_text(&message, "src/netlist/abc/missing_mapped_v.golden.txt");

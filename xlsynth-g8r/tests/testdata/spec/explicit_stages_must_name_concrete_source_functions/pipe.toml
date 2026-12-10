@@ -1,0 +1,3 @@
+dslx_input_file = "pipe.x"
+stages = ["first"]
+output_module_name = "pipe"

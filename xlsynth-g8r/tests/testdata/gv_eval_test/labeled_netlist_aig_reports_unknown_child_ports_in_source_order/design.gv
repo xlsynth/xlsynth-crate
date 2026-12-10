@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module child (a, y);
+  input a;
+  output y;
+endmodule
+
+module top (a, y);
+  input a;
+  output y;
+  child u_child (.zeta(a), .alpha(a), .a(a), .y(y));
+endmodule

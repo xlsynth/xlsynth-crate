@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use anyhow::Result;
 use xlsynth_g8r::netlist::emit::emit_module_as_netlist_text;
 use xlsynth_g8r::netlist::io::{
@@ -299,16 +301,10 @@ fn proof_gv_reader_rejects_part_selects_opposite_to_the_declaration() -> Result<
 
 #[test]
 fn proof_gv_reader_accepts_ascending_and_singleton_part_selects() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("ascending.gv");
-    std::fs::write(
-        &path,
-        r#"module top(input [1:0] x, output [1:0] y);
-  assign w[0:1] = x[1:0];
-  assign y = {w[0:0], w[1:1]};
-  wire [0:1] w;
-endmodule"#,
-    )?;
+    let path = testdata::path(
+        "netlist_readers_test/proof_gv_reader_accepts_ascending_and_singleton_part_selects/ascending.gv",
+    );
+
     read_gv_for_proof_from_path(&path)?;
     Ok(())
 }
@@ -404,18 +400,10 @@ fn proof_gv_reader_requires_scalar_tran_terminals_before_elaboration() -> Result
 
 #[test]
 fn roundtrip_reader_accepts_implicit_declarations_and_forward_references() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("implicit.gv");
-    let source = r#"module top(input a, output [5:0] y);
-  BUF inst(.A({cell_input}), .Y(cell_output));
-  tran(tran_left, a);
-  tran(a, tran_right);
-  assign {alias_net} = a;
-  assign y = {cell_input, cell_output, tran_left, tran_right, alias_net, later_wire};
-  wire later_wire;
-endmodule
-"#;
-    std::fs::write(&path, source)?;
+    let path = testdata::path(
+        "netlist_readers_test/roundtrip_reader_accepts_implicit_declarations_and_forward_references/implicit.gv",
+    );
+
     read_gv_for_roundtrip_from_path(&path)?;
     Ok(())
 }
@@ -475,21 +463,10 @@ fn proof_gv_reader_rejects_nets_sharing_an_instance_name() -> Result<()> {
 
 #[test]
 fn proof_gv_reader_accepts_matching_non_ansi_port_and_wire_declarations() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("port_nets.gv");
-    std::fs::write(
-        &path,
-        r#"module child(x, y);
-  input [1:0] x;
-  wire [1:0] x;
-  wire [1:0] y;
-  output [1:0] y;
-  assign y = x;
-endmodule
-module top(input [1:0] a, output [1:0] b);
-  child x(.x(a), .y(b));
-endmodule"#,
-    )?;
+    let path = testdata::path(
+        "netlist_readers_test/proof_gv_reader_accepts_matching_non_ansi_port_and_wire_declarations/port_nets.gv",
+    );
+
     read_gv_for_proof_from_path(&path)?;
     Ok(())
 }

@@ -1,0 +1,6 @@
+dslx_input_file = "echo.x"
+stages = ["first", "second"]
+output_module_name = "pipe"
+flop_outputs = false
+input_valid_signal = "present"
+output_valid_signal = "out_valid"

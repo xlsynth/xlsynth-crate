@@ -56,3 +56,7 @@ pub mod techmap;
 pub mod test_utils;
 pub mod transforms;
 pub mod use_count;
+
+#[cfg(test)]
+#[path = "../tests/testdata/mod.rs"]
+mod testdata;

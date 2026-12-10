@@ -352,7 +352,6 @@ fn unpack_value(
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use xlsynth_pir::ir::Type;
 
@@ -360,25 +359,11 @@ mod tests {
 
     #[test]
     fn token_tuple_arguments_cross_registers_as_data_bits() {
-        let directory = tempfile::tempdir().unwrap();
-        fs::write(
-            directory.path().join("echo.x"),
-            r#"fn first(x: (token, u4)) -> (token, u4) { x }
-fn second(x: (token, u4)) -> (token, u4) { x }"#,
-        )
-        .unwrap();
-        let manifest = directory.path().join("echo.toml");
-        fs::write(
-            &manifest,
-            r#"dslx_input_file = "echo.x"
-stages = ["first", "second"]
-output_module_name = "pipe"
-flop_outputs = false
-input_valid_signal = "present"
-output_valid_signal = "out_valid"
-"#,
-        )
-        .unwrap();
+        let directory =
+            crate::testdata::path("block_ir/token_tuple_arguments_cross_registers_as_data_bits");
+
+        let manifest = directory.as_path().join("echo.toml");
+
         let mut spec = StitchPipelineSpec::load(&manifest).unwrap();
         for flop_inputs in [false, true] {
             spec.flop_inputs = flop_inputs;

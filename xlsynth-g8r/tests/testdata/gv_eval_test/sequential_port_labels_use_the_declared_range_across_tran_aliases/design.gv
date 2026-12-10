@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module top(input [2:3] a, output [1:0] y);
+  tran (a[3], y[0]);
+  tran (a[2], y[1]);
+endmodule
