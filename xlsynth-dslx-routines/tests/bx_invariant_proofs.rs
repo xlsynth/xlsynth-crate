@@ -329,6 +329,20 @@ fn grant_holder_inline_assertions_hold_for_bounded_and_unbounded_traces()
 }
 
 #[test]
+fn lru_tracks_order_and_bounds_enabled_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_lru_invariant",
+        &[
+            "single_requester",
+            "two_requesters",
+            "five_requesters",
+            "six_requesters",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_rr_invariant",

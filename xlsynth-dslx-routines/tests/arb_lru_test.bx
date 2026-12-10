@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru_block::br_arb_lru;
+
+#[test]
+block single_requester() {
+    reg enable: bool;
+    reg request: u1;
+    let out = br_arb_lru(enable, request);
+    tick!(rst: true);
+    enable := false;
+    request := 1;
+    assert_eq(out.grant, 1);
+    tick!();
+    enable := true;
+    request := 0;
+    assert_eq(out.grant, 0);
+}
+
+#[test]
+block sparse_requests_hold_and_reset() {
+    reg enable: bool;
+    reg request: u3;
+    let out = br_arb_lru<3>(enable, request);
+    tick!(rst: true);
+
+    // Serving lane one leaves lane zero ahead of lane two.
+    enable := true;
+    request := 0b010;
+    assert_eq(out.grant, 0b010);
+    tick!();
+    request := 0b111;
+    assert_eq(out.grant, 0b001);
+    tick!();
+
+    // The order is now 2, 1, 0. Idle and disabled edges preserve it.
+    request := 0;
+    assert_eq(out.grant, 0);
+    tick!();
+    enable := false;
+    request := 0b011;
+    assert_eq(out.grant, 0b010);
+    tick!();
+    assert_eq(out.grant, 0b010);
+    request := 0b111;
+    assert_eq(out.grant, 0b100);
+
+    // Reset takes precedence over an enabled grant.
+    enable := true;
+    tick!(rst: true);
+    assert_eq(out.grant, 0b001);
+}

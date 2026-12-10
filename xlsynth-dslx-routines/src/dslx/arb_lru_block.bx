@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru::{pair_count, transfer};
+
+pub struct Output<N: u32> { grant: bits[N] }
+
+// Expose the pairwise before-state for induction. Synchronous reset restores
+// lower-index priority at the edge. Grants remain combinational during reset.
+pub block arb_lru_core<N: u32>(clk, enable_priority_update: bool, request: bits[N])
+    -> (bits[pair_count(N)], bits[N]) {
+    reg priority: bits[pair_count(N)] = !(0 as bits[pair_count(N)]);
+    let (grant, next) = transfer<N>(priority, enable_priority_update, request);
+    priority := next;
+    (priority, grant)
+}
+
+// The single-requester specialization has no priority bits and grants its
+// request directly. All sizes share the same clock and reset interface.
+pub block br_arb_lru<N: u32 = {1}>(clk, enable_priority_update: bool, request: bits[N]) -> Output<N> {
+    let (_, grant) = arb_lru_core<N>(enable_priority_update, request);
+    Output<N> { grant }
+}
