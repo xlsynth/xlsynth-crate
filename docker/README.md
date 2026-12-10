@@ -89,7 +89,7 @@ Docker's emulation support; the release binaries used here are not Linux ARM bui
 ## Preparation and reproducibility
 
 The image pins Ubuntu by digest, Rust by nightly date, cargo-nextest/cargo-fuzz by
-version, and the Linux Slang binary by GitHub asset ID plus a checked-in SHA-256.
+version, and the Linux Slang binary by its checked-in SHA-256.
 Full online preparation fetches all Cargo workspaces used by hooks before any
 offline hook runs; build-only fetches only the main workspace needed for its
 offline compilation. XLS artifacts are resolved using
@@ -97,19 +97,21 @@ offline compilation. XLS artifacts are resolved using
 release/platform-specific directory, and supplied through `XLS_DSO_PATH`,
 `DSLX_STDLIB_PATH`, and `LD_LIBRARY_PATH`. No globally installed XLS DSO is needed.
 
-The Slang pin lives in `scripts/slang_rocky8.sha256`. The downloader fetches asset
-ID `220397578` from
-`https://api.github.com/repos/xlsynth/slang-rs/releases/assets/220397578` with
-GitHub's binary-asset `Accept` header and rejects any payload whose complete-file
-hash differs. To update it, choose the intended asset ID, download that exact
-asset without credentials, verify the resulting ELF and SHA-256, then update the
-caller URL and digest together. The current digest,
+Docker and Linux CI download
+[slang-rocky8](https://github.com/xlsynth/slang-rs/releases/download/ci/slang-rocky8)
+directly from the `ci` release to avoid GitHub REST API rate limits. The release
+can change. Before installation, the downloader checks the ELF format and rejects
+any file whose SHA-256 differs from `scripts/slang_rocky8.sha256`. To update
+Slang, verify the intended binary and review the new digest. If the URL changes,
+update the Docker installer and CI workflow together.
+
+The current digest,
 `7f6dbe2d7b8d86adf982675eea428397a22467a3ead7590b5de95b6e3a63aa36`, was
-bootstrapped on 2026-08-27 by matching an unauthenticated asset download against
-`/usr/local/bin/slang` from the already validated `ea1f97d3` image
+established on 2026-08-27 by matching an unauthenticated download of GitHub
+asset `220397578` against `/usr/local/bin/slang` from the validated `ea1f97d3` image
 `cec8471522de8839bcb78c9a1a1c252767b18515a98c844489ca203d5ddd2433`. This
-freezes an existing trusted input; it is not independent source/build provenance,
-and deleting the upstream asset can still make the pin unavailable.
+comparison established byte identity. It did not independently verify how the
+binary was built.
 
 Artifact downloads honor `Retry-After` (seconds or an HTTP date) and
 `X-RateLimit-Reset` when the API quota is exhausted. Other failures use
