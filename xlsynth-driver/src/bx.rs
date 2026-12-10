@@ -111,19 +111,21 @@ fn block_contract_args(command: Command) -> Command {
                 .value_name("BLOCK")
                 .help("Clocked extern block declared in the BX file"),
         )
-        .arg(
-            Arg::new("clock-reset")
-                .long("clock-reset")
-                .value_parser([block::SYNC_HIGH_V1])
-                .default_value(block::SYNC_HIGH_V1)
-                .help("Observe from the cycle after one synchronous high reset edge, then keep reset low"),
-        )
 }
 
 pub fn extern_to_lean_command() -> Command {
     block_contract_args(
         Command::new("bx-extern-to-lean")
             .about("Writes public Lean data pins from a BX extern declaration to stdout"),
+    )
+    .arg(
+        Arg::new("clock-reset")
+            .long("clock-reset")
+            .value_parser([block::SYNC_HIGH_V1])
+            .default_value(block::SYNC_HIGH_V1)
+            .help(
+                "Observe from the cycle after one synchronous high reset edge, then keep reset low",
+            ),
     )
 }
 
@@ -138,6 +140,7 @@ pub fn verify_ir_command() -> Command {
     block_contract_args(Command::new("bx-verify-ir").about(
         "Checks a child package against a BX extern and writes its verified interface as JSON",
     ))
+    .after_help("The child IR must declare a synchronous active-high reset. Observation starts one cycle after the reset edge, with reset held low.")
     .arg(link_ir_arg().required(true))
     .arg(path(
         "spec-dir",

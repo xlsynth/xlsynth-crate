@@ -761,7 +761,11 @@ xlsynth-driver bx2ir caller.bx --top caller --module-name tx \
 ```
 
 The first command checks `Proof.satisfies` against the selected implementation
-and its helpers. Use a fresh work directory and trusted Lean sources. On
+and its helpers. It reads the clock and reset roles from the child IR and
+requires synchronous active-high reset. The proof observes cycle zero after
+one reset edge and holds reset low from then on.
+
+Use a fresh work directory and trusted Lean sources. On
 success the command writes the checked interface as JSON. The proof covers
 the child. In this example the caller supplies `y` to the child's `x` pin,
 so the caller sees the previous `y`. Proving the child alone says nothing
