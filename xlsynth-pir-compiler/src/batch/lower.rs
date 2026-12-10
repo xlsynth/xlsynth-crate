@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SIMD across independent invocations of a pure bit-vector function.
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, Value, condcodes::IntCC, types};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{Linkage, Module, default_libcall_names};
-
-use super::Argument;
-use std::collections::HashMap;
-
-use xlsynth_pir::ir::{Binop as B, Fn, NaryOp as N, NodePayload as P, NodeRef, Type, Unop as U};
 
 mod columns;
-pub(super) type Batch = unsafe extern "C" fn(*const u32, *mut u32);
+
+use std::collections::HashMap;
+
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlags, Value, condcodes::IntCC, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Module};
+use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, NodeRef, Type, Unop};
+
+use super::Argument;
+use crate::{PlannedFunction, comparison};
 
 pub(super) fn width(f: &Fn, n: NodeRef) -> usize {
     match f.get_node(n).ty {
@@ -19,6 +20,7 @@ pub(super) fn width(f: &Fn, n: NodeRef) -> usize {
         _ => 0,
     }
 }
+
 /// Native vectors or a transposed circuit with one bit for each invocation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Mode {
@@ -38,7 +40,8 @@ impl Mode {
 
 /// Validate the entire callee, including unused effects. A parameter used
 /// solely by slices need not fit a lane. Concat results may span many lanes.
-pub(super) fn choose(f: &Fn, count: usize, words: usize) -> Option<Mode> {
+pub(super) fn choose(callee: &PlannedFunction<'_>, count: usize, words: usize) -> Option<Mode> {
+    let f = callee.function;
     let ret = f.ret_node_ref?;
     if matches!(f.get_node(ret).payload, P::Param | P::Nil) {
         return None;
@@ -50,7 +53,7 @@ pub(super) fn choose(f: &Fn, count: usize, words: usize) -> Option<Mode> {
     let mut column_cost = 0;
     let mut require_columns = false;
     let mut multiply = false;
-    for n in f.node_refs() {
+    for &n in &callee.order {
         let node = f.get_node(n);
         if matches!(node.payload, P::Nil | P::Param) {
             continue;
@@ -62,56 +65,41 @@ pub(super) fn choose(f: &Fn, count: usize, words: usize) -> Option<Mode> {
         nodes += 1;
         work += usize::from(!matches!(
             node.payload,
-            P::Literal(..) | P::BitSlice { .. } | P::Nary(N::Concat, _) | P::ZeroExt { .. }
+            P::Literal(..) | P::BitSlice { .. } | P::Nary(NaryOp::Concat, _) | P::ZeroExt { .. }
         ));
         narrow += usize::from(w == 1);
         column_cost += w;
-        if n != ret || !matches!(node.payload, P::Nary(N::Concat, _)) {
+        if n != ret || !matches!(node.payload, P::Nary(NaryOp::Concat, _)) {
             bits = bits.max(w)
         }
-        match &node.payload {
-            P::Literal(_)
-            | P::SignExt { .. }
-            | P::ZeroExt { .. }
-            | P::Unop(..)
-            | P::Binop(
-                B::Add
-                | B::Sub
-                | B::Eq
-                | B::Ne
-                | B::Ult
-                | B::Ule
-                | B::Ugt
-                | B::Uge
-                | B::Slt
-                | B::Sle
-                | B::Sgt
-                | B::Sge,
-                _,
-                _,
-            ) => {}
-            P::Nary(_, terms) if !terms.is_empty() => {}
-            P::BitSlice { .. } => continue,
-            P::Binop(B::Umul | B::Smul, _, _) => {
+        let supported = match &node.payload {
+            P::BitSlice { .. } => continue, // A slice can read part of a wide parameter.
+            P::Literal(_) | P::SignExt { .. } | P::ZeroExt { .. } | P::Unop(..) => true,
+            P::Binop(Binop::Umul | Binop::Smul, _, _) => {
                 multiply = true;
                 column_cost += w * w;
+                true
             }
+            P::Binop(op, _, _) => {
+                matches!(op, Binop::Add | Binop::Sub) || comparison(*op).is_some()
+            }
+            P::Nary(_, terms) => !terms.is_empty(),
             P::Sel {
                 selector,
                 cases,
                 default: None,
-            } if width(f, *selector) == 1 && cases.len() == 2 => {}
-            _ => return None,
+            } => width(f, *selector) == 1 && cases.len() == 2,
+            _ => false,
+        };
+        if !supported {
+            return None;
         }
-        require_columns |= matches!(node.payload, P::Unop(U::Reverse, _));
+        require_columns |= matches!(node.payload, P::Unop(Unop::Reverse, _));
         for op in xlsynth_pir::ir_utils::operands(&node.payload) {
             bits = bits.max(width(f, op))
         }
     }
-    // Moving the inputs and scattering the results costs more than a
-    // handful of scalar operations. Leave small callees on the scalar path.
-    // Count useful operations per word, ignoring wiring. These thresholds
-    // affect profitability only. They are independent of the caller.
+    // Amortize packing over at least three non-wiring operations per word.
     if work < 12 || work < words * 3 {
         return None;
     }
@@ -144,13 +132,14 @@ fn signed(b: &mut FunctionBuilder<'_>, value: Value, w: usize, lane: usize) -> V
 
 /// SIMD lanes have a zero-extended invariant even for non-native bit widths.
 fn emit(
-    f: &Fn,
+    callee: &PlannedFunction<'_>,
     args: &[Argument],
     mode: Mode,
     b: &mut FunctionBuilder<'_>,
     input: Value,
     output: Value,
 ) {
+    let f = callee.function;
     let ret = f.ret_node_ref.expect("eligible batch has a return value");
     let mut values = HashMap::new();
     let mut bases = HashMap::new();
@@ -183,10 +172,10 @@ fn emit(
             values.insert(n, load(b, base));
         }
     }
-    for n in xlsynth_pir::ir_eval::evaluation_order(f) {
+    for &n in &callee.order {
         let node = f.get_node(n);
         if matches!(node.payload, P::Nil | P::Param)
-            || (n == ret && matches!(node.payload, P::Nary(N::Concat, _)))
+            || (n == ret && matches!(node.payload, P::Nary(NaryOp::Concat, _)))
         {
             continue;
         }
@@ -211,12 +200,12 @@ fn emit(
                 }
                 trim(b, x, w)
             }
-            P::ZeroExt { arg, .. } | P::Unop(U::Identity, arg) => v(arg),
+            P::ZeroExt { arg, .. } | P::Unop(Unop::Identity, arg) => v(arg),
             P::SignExt { arg, .. } => {
                 let x = signed(b, v(arg), width(f, *arg), lane);
                 trim(b, x, w)
             }
-            P::Unop(U::XorReduce, arg) => {
+            P::Unop(Unop::XorReduce, arg) => {
                 let mut a = v(arg);
                 let mut shift = 1;
                 while shift < width(f, *arg) {
@@ -226,16 +215,16 @@ fn emit(
                 }
                 trim(b, a, 1)
             }
-            P::Unop(U::Not, arg) => {
+            P::Unop(Unop::Not, arg) => {
                 let m = constant(b, mask(w));
                 b.ins().bxor(v(arg), m)
             }
-            P::Unop(U::Neg, arg) => {
+            P::Unop(Unop::Neg, arg) => {
                 let a = b.ins().isub(zero, v(arg));
                 trim(b, a, w)
             }
-            P::Unop(op @ (U::OrReduce | U::AndReduce), arg) => {
-                let a = if *op == U::OrReduce {
+            P::Unop(op @ (Unop::OrReduce | Unop::AndReduce), arg) => {
+                let a = if *op == Unop::OrReduce {
                     b.ins().icmp(IntCC::NotEqual, v(arg), zero)
                 } else {
                     let m = constant(b, mask(width(f, *arg)));
@@ -244,7 +233,10 @@ fn emit(
                 trim(b, a, 1)
             }
             P::Binop(op, l, r) => {
-                let (l, r) = if matches!(op, B::Smul | B::Slt | B::Sle | B::Sgt | B::Sge) {
+                let (l, r) = if matches!(
+                    op,
+                    Binop::Smul | Binop::Slt | Binop::Sle | Binop::Sgt | Binop::Sge
+                ) {
                     (
                         signed(b, v(l), width(f, *l), lane),
                         signed(b, v(r), width(f, *r), lane),
@@ -253,25 +245,12 @@ fn emit(
                     (v(l), v(r))
                 };
                 let a = match op {
-                    B::Add => b.ins().iadd(l, r),
-                    B::Sub => b.ins().isub(l, r),
-                    B::Umul | B::Smul => b.ins().imul(l, r),
-                    _ => {
-                        let cc = match op {
-                            B::Eq => IntCC::Equal,
-                            B::Ne => IntCC::NotEqual,
-                            B::Slt => IntCC::SignedLessThan,
-                            B::Sle => IntCC::SignedLessThanOrEqual,
-                            B::Sgt => IntCC::SignedGreaterThan,
-                            B::Sge => IntCC::SignedGreaterThanOrEqual,
-                            B::Ult => IntCC::UnsignedLessThan,
-                            B::Ule => IntCC::UnsignedLessThanOrEqual,
-                            B::Ugt => IntCC::UnsignedGreaterThan,
-                            B::Uge => IntCC::UnsignedGreaterThanOrEqual,
-                            _ => unreachable!(),
-                        };
-                        b.ins().icmp(cc, l, r)
-                    }
+                    Binop::Add => b.ins().iadd(l, r),
+                    Binop::Sub => b.ins().isub(l, r),
+                    Binop::Umul | Binop::Smul => b.ins().imul(l, r),
+                    _ => b
+                        .ins()
+                        .icmp(comparison(*op).expect("checked SIMD comparison"), l, r),
                 };
                 trim(b, a, w)
             }
@@ -280,16 +259,16 @@ fn emit(
                 for next in terms.iter().skip(1) {
                     let rhs = v(next);
                     value = match op {
-                        N::Concat => {
+                        NaryOp::Concat => {
                             let a = b.ins().ishl_imm(value, width(f, *next) as i64);
                             b.ins().bor(a, rhs)
                         }
-                        N::And | N::Nand => b.ins().band(value, rhs),
-                        N::Or | N::Nor => b.ins().bor(value, rhs),
-                        N::Xor => b.ins().bxor(value, rhs),
+                        NaryOp::And | NaryOp::Nand => b.ins().band(value, rhs),
+                        NaryOp::Or | NaryOp::Nor => b.ins().bor(value, rhs),
+                        NaryOp::Xor => b.ins().bxor(value, rhs),
                     };
                 }
-                if matches!(op, N::Nand | N::Nor) {
+                if matches!(op, NaryOp::Nand | NaryOp::Nor) {
                     let m = constant(b, mask(w));
                     value = b.ins().bxor(value, m)
                 }
@@ -306,69 +285,66 @@ fn emit(
         values.insert(n, value);
     }
     let fields = match &f.get_node(ret).payload {
-        P::Nary(N::Concat, fields) => fields.as_slice(),
+        P::Nary(NaryOp::Concat, fields) => fields.as_slice(),
         _ => std::slice::from_ref(&ret),
     };
-    let mut accum = zero;
+    // Pack the return from low to high. A field fits in one lane but may
+    // straddle two output lanes. The runner reads full, zero-padded words.
+    let mut packed = vec![zero; width(f, ret).next_multiple_of(64) / lane];
     let mut offset = 0;
     for field in fields.iter().rev() {
-        let shift = offset % lane;
+        let (i, shift) = (offset / lane, offset % lane);
         let word = values[field];
-        let shifted = if shift == 0 {
-            word
-        } else {
-            b.ins().ishl_imm(word, shift as i64)
-        };
-        accum = b.ins().bor(accum, shifted);
         let w = width(f, *field);
-        if shift + w >= lane {
-            b.ins()
-                .store(MemFlags::new(), accum, output, (offset / lane * 16) as i32);
-            accum = if shift + w == lane {
-                zero
-            } else {
-                b.ins().ushr_imm(word, (lane - shift) as i64)
-            };
+        if shift == 0 {
+            packed[i] = word;
+        } else {
+            let low = b.ins().ishl_imm(word, shift as i64);
+            packed[i] = b.ins().bor(packed[i], low);
+            if shift + w > lane {
+                packed[i + 1] = b.ins().ushr_imm(word, (lane - shift) as i64);
+            }
         }
         offset += w;
     }
-    if offset % lane != 0 {
+    for (i, word) in packed.into_iter().enumerate() {
         b.ins()
-            .store(MemFlags::new(), accum, output, (offset / lane * 16) as i32);
+            .store(MemFlags::new(), word, output, (i * 16) as i32);
     }
-    assert_eq!(offset, width(f, ret));
     b.ins().return_(&[]);
 }
 
-/// Compile one of the supported lane layouts. Keep its code alongside the
-/// block.
-pub(super) fn compile(f: &Fn, args: &[Argument], mode: Mode) -> Option<(Batch, JITModule)> {
-    let mut m = JITModule::new(
-        JITBuilder::with_flags(&[("opt_level", "speed")], default_libcall_names()).ok()?,
-    );
-    let mut c = m.make_context();
-    let ty = m.target_config().pointer_type();
-    c.func.signature.params.extend([AbiParam::new(ty); 2]);
-    let entry = m
-        .declare_function("batch", Linkage::Local, &c.func.signature)
+/// Define the vector function in the same module as its caller. Failure to
+/// lower a candidate leaves the scalar calls in place.
+pub(super) fn compile(
+    module: &mut JITModule,
+    callee: &PlannedFunction<'_>,
+    args: &[Argument],
+    mode: Mode,
+) -> Option<FuncId> {
+    let mut context = module.make_context();
+    let pointer = module.target_config().pointer_type();
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(pointer); 2]);
+    let id = module
+        .declare_anonymous_function(&context.func.signature)
         .ok()?;
-    let mut fc = FunctionBuilderContext::new();
-    let mut b = FunctionBuilder::new(&mut c.func, &mut fc);
+    let mut builder_context = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut context.func, &mut builder_context);
     let block = b.create_block();
     b.append_block_params_for_function_params(block);
     b.switch_to_block(block);
     b.seal_block(block);
-    let (x, y) = (b.block_params(block)[0], b.block_params(block)[1]);
-    if mode == Mode::Columns {
-        columns::emit(f, args, &mut b, x, y)
-    } else {
-        emit(f, args, mode, &mut b, x, y)
-    };
+    let input = b.block_params(block)[0];
+    let output = b.block_params(block)[1];
+    match mode {
+        Mode::Columns => columns::emit(callee, args, &mut b, input, output),
+        Mode::Pairs | Mode::Quads => emit(callee, args, mode, &mut b, input, output),
+    }
     b.finalize();
-    m.define_function(entry, &mut c).ok()?;
-    m.finalize_definitions().ok()?;
-    let ptr = m.get_finalized_function(entry);
-    // SAFETY: The native signature is two pointers and no results. Kernel
-    // owns this JITModule throughout all calls.
-    Some((unsafe { std::mem::transmute::<*const u8, Batch>(ptr) }, m))
+    module.define_function(id, &mut context).ok()?;
+    Some(id)
 }

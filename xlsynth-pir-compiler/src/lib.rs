@@ -344,7 +344,8 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
-    _batches: batch::Plan,
+    #[cfg(test)]
+    batched_sites: usize,
     module: Option<JITModule>,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -487,17 +488,7 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let planned = plan_reachable_functions(package, top, schedule)?;
-        let mut scratch_byte_count = planned.scratch_byte_count;
-        let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
-            CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
-        })?;
-        let batches = match (schedule, package) {
-            (NodeSchedule::Interpreter, Some(p)) => {
-                batch::Plan::new(p, top, &top_plan.order, &mut scratch_byte_count)
-            }
-            _ => batch::Plan::default(),
-        };
+        let mut planned = plan_reachable_functions(package, top, schedule)?;
 
         let mut builder = JITBuilder::new(default_libcall_names())
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -562,10 +553,22 @@ impl PirFunctionCompiler {
             function_ids.insert(function_name.clone(), function_id);
         }
         for function_name in &planned.function_names {
-            let plan = &planned.plans[function_name];
-            let top_level = function_name == &top.name;
             let mut context = module.make_context();
             context.func.signature = signature.clone();
+            if batch::SUPPORTED
+                && matches!(schedule, NodeSchedule::Interpreter)
+                && function_name == &top.name
+            {
+                batch::plan(
+                    &mut module,
+                    &mut context.func,
+                    &mut planned.plans,
+                    top,
+                    &mut planned.scratch_byte_count,
+                    &mut planned.scratch_alignment,
+                )?;
+            }
+            let plan = &planned.plans[function_name];
             let runtime_callbacks =
                 declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
             let function_targets =
@@ -576,7 +579,6 @@ impl PirFunctionCompiler {
                 let mut function_builder =
                     FunctionBuilder::new(&mut context.func, &mut function_builder_context);
                 lower_function(
-                    top_level.then_some(&batches),
                     plan.function,
                     &plan.order,
                     &plan.param_layouts,
@@ -599,6 +601,7 @@ impl PirFunctionCompiler {
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
 
+        let top_plan = &planned.plans[&top.name];
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: `entrypoint_ptr` denotes the finalized function just defined
@@ -610,9 +613,15 @@ impl PirFunctionCompiler {
             param_layouts: top_plan.param_layouts.clone(),
             result_layout: top_plan.result_layout.clone(),
             metadata: planned.metadata,
-            scratch_byte_count,
-            _batches: batches,
-            scratch_alignment: planned.scratch_alignment.max(8),
+            scratch_byte_count: planned.scratch_byte_count,
+            scratch_alignment: planned.scratch_alignment,
+            #[cfg(test)]
+            batched_sites: top_plan
+                .scratch_plan
+                .call_sites
+                .values()
+                .filter(|site| site.batch.is_some())
+                .count(),
         })
     }
 
@@ -1236,7 +1245,6 @@ fn define_object_function(
         let mut function_builder =
             FunctionBuilder::new(&mut context.func, &mut function_builder_context);
         lower_function(
-            None,
             plan.function,
             &plan.order,
             &plan.param_layouts,
@@ -1664,6 +1672,7 @@ struct ScratchPlan {
 /// Scratch for the argument pointers and result storage of an invoke or map.
 #[derive(Debug)]
 struct CallScratchPlan {
+    batch: Option<batch::Site>,
     pointer_array_offset: Option<usize>,
     scalar_operand_offsets: Vec<Option<usize>>,
     output_offset: Option<usize>,
@@ -1839,6 +1848,7 @@ impl ScratchPlan {
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
+                    batch: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
                     output_offset,
@@ -2930,7 +2940,6 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
-    batches: Option<&batch::Plan>,
     function: &ir::Fn,
     order: &[NodeRef],
     param_layouts: &[NativeValueLayout],
@@ -2974,19 +2983,6 @@ fn lower_function(
     for node_ref in order {
         let node = function.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
-        if let (Some(plan), NodePayload::Invoke { operands, .. }) = (batches, &node.payload)
-            && let Some(result) = plan.invoke(
-                builder,
-                scratch_pointer,
-                *node_ref,
-                operands,
-                &values,
-                &layout,
-            )?
-        {
-            values[node_ref.index] = Some(result);
-            continue;
-        }
         let value = match &node.payload {
             NodePayload::Param => {
                 let param_index = parameter_indices.get(node_ref).copied().ok_or_else(|| {
@@ -4110,6 +4106,11 @@ fn lower_call(
             function.get_node(node_ref).text_id
         ))
     })?;
+    if let Some(site) = &plan.batch
+        && let NodePayload::Invoke { operands, .. } = &function.get_node(node_ref).payload
+    {
+        return site.emit(builder, scratch_pointer, operands, values, result_layout);
+    }
     let inputs_pointer = plan
         .pointer_array_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
@@ -6005,6 +6006,23 @@ fn lower_nary(
     Ok(mask_value(builder, result, layout))
 }
 
+/// PIR comparisons have the same condition codes for scalar and SIMD values.
+fn comparison(op: Binop) -> Option<IntCC> {
+    Some(match op {
+        Binop::Eq => IntCC::Equal,
+        Binop::Ne => IntCC::NotEqual,
+        Binop::Slt => IntCC::SignedLessThan,
+        Binop::Sle => IntCC::SignedLessThanOrEqual,
+        Binop::Sgt => IntCC::SignedGreaterThan,
+        Binop::Sge => IntCC::SignedGreaterThanOrEqual,
+        Binop::Ult => IntCC::UnsignedLessThan,
+        Binop::Ule => IntCC::UnsignedLessThanOrEqual,
+        Binop::Ugt => IntCC::UnsignedGreaterThan,
+        Binop::Uge => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return None,
+    })
+}
+
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::Fn,
@@ -6034,32 +6052,6 @@ fn lower_binop(
             let rhs_value = resize_signed(builder, rhs_value, rhs_layout, layout);
             builder.ins().imul(lhs_value, rhs_value)
         }
-        Binop::Eq => builder.ins().icmp(IntCC::Equal, lhs_value, rhs_value),
-        Binop::Ne => builder.ins().icmp(IntCC::NotEqual, lhs_value, rhs_value),
-        Binop::Ugt => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, lhs_value, rhs_value),
-        Binop::Uge => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, lhs_value, rhs_value),
-        Binop::Ult => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, lhs_value, rhs_value),
-        Binop::Ule => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, lhs_value, rhs_value),
-        Binop::Sgt | Binop::Sge | Binop::Slt | Binop::Sle => {
-            let lhs_signed = signed_value(builder, lhs_value, lhs_layout);
-            let rhs_signed = signed_value(builder, rhs_value, rhs_layout);
-            let condition = match op {
-                Binop::Sgt => IntCC::SignedGreaterThan,
-                Binop::Sge => IntCC::SignedGreaterThanOrEqual,
-                Binop::Slt => IntCC::SignedLessThan,
-                Binop::Sle => IntCC::SignedLessThanOrEqual,
-                _ => unreachable!("signed comparison branch selected above"),
-            };
-            builder.ins().icmp(condition, lhs_signed, rhs_signed)
-        }
         Binop::Shll => lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op),
         Binop::Shrl | Binop::Shra => {
             lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op)
@@ -6067,7 +6059,16 @@ fn lower_binop(
         Binop::Udiv | Binop::Umod | Binop::Sdiv | Binop::Smod => {
             lower_divmod(builder, lhs_value, rhs_value, lhs_layout, op)
         }
-        _ => return Err(unsupported_node(node)),
+        _ => {
+            let cc = comparison(op).ok_or_else(|| unsupported_node(node))?;
+            if cc == cc.unsigned() {
+                builder.ins().icmp(cc, lhs_value, rhs_value)
+            } else {
+                let lhs = signed_value(builder, lhs_value, lhs_layout);
+                let rhs = signed_value(builder, rhs_value, rhs_layout);
+                builder.ins().icmp(cc, lhs, rhs)
+            }
+        }
     };
     Ok(mask_value(builder, raw, layout))
 }

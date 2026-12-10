@@ -9,40 +9,59 @@ use super::CompiledBlock;
 
 /// Vary each lane and make the second wave consume the first. In a chain
 /// every invoke immediately needs the preceding invoke's result instead.
-fn repeated_calls(w: usize, count: usize, stages: usize, chain: bool) -> String {
-    let mut ir =
-        format!("package parallel\nfn mix(a: bits[{w}] id=1, b: bits[{w}] id=2) -> bits[{w}] {{\n");
+fn repeated_calls(
+    width: usize,
+    field_width: usize,
+    count: usize,
+    stages: usize,
+    chain: bool,
+) -> Result<String, std::fmt::Error> {
+    let mut ir = format!(
+        r#"package parallel
+fn mix(input: bits[{width}] id=1, b: bits[{field_width}] id=2) -> bits[{width}] {{
+  a: bits[{field_width}] = bit_slice(input, start=0, width={field_width}, id=3)
+"#
+    );
     let mut x = "a".to_owned();
-    let mut id = 3;
+    let mut id = 4;
+    let op = if field_width <= 32 { "smul" } else { "sub" };
     for i in 0..stages {
-        let op = if w <= 32 { "smul" } else { "sub" };
-        writeln!(ir, "  cmp{i}: bits[1] = slt({x}, b, id={id})").unwrap();
-        writeln!(ir, "  prod{i}: bits[{w}] = {op}({x}, b, id={})", id + 1).unwrap();
-        writeln!(ir, "  sum{i}: bits[{w}] = add({x}, b, id={})", id + 2).unwrap();
         writeln!(
             ir,
-            "  pick{i}: bits[{w}] = sel(cmp{i}, cases=[prod{i}, sum{i}], id={})",
+            r#"  cmp{i}: bits[1] = slt({x}, b, id={id})
+  prod{i}: bits[{field_width}] = {op}({x}, b, id={})
+  sum{i}: bits[{field_width}] = add({x}, b, id={})
+  pick{i}: bits[{field_width}] = sel(cmp{i}, cases=[prod{i}, sum{i}], id={})"#,
+            id + 1,
+            id + 2,
             id + 3
-        )
-        .unwrap();
+        )?;
         x = format!("pick{i}");
         id += 4;
     }
-    let bits = w * count;
-    writeln!(ir, "  ret r: bits[{w}] = xor({x}, a, id={id})\n}}").unwrap();
+    let bits = width * count;
+    if width == field_width {
+        writeln!(ir, "  ret r: bits[{field_width}] = xor({x}, a, id={id})")?;
+    } else {
+        // Five 13-bit fields cross both 32- and 64-bit boundaries.
+        writeln!(
+            ir,
+            "  ret r: bits[{width}] = concat({x}, a, b, a, {x}, id={id})"
+        )?;
+    }
     writeln!(
         ir,
-        "top block dut(clk: clock, x: bits[{w}], q: bits[{bits}]) {{"
-    )
-    .unwrap();
-    writeln!(ir, "  x: bits[{w}] = input_port(name=x, id={})", id + 1).unwrap();
+        r#"}}
+top block dut(clk: clock, x: bits[{width}], q: bits[{bits}]) {{
+  x: bits[{width}] = input_port(name=x, id={})"#,
+        id + 1
+    )?;
     id += 2;
     let mut last = "x".to_owned();
-    let mut results = Vec::new();
     for prefix in ["a", "b"] {
         for i in 0..count {
             let src = if chain {
-                last.clone()
+                last
             } else if prefix == "a" {
                 "x".to_owned()
             } else {
@@ -51,66 +70,56 @@ fn repeated_calls(w: usize, count: usize, stages: usize, chain: bool) -> String 
             last = format!("{prefix}{i}");
             writeln!(
                 ir,
-                "  k{last}: bits[{w}] = literal(value={}, id={id})",
-                i + 3
-            )
-            .unwrap();
-            writeln!(
-                ir,
-                "  {last}: bits[{w}] = invoke({src}, k{last}, to_apply=mix, id={})",
+                r#"  k{last}: bits[{field_width}] = literal(value={}, id={id})
+  {last}: bits[{width}] = invoke({src}, k{last}, to_apply=mix, id={})"#,
+                i + 3,
                 id + 1
-            )
-            .unwrap();
+            )?;
             id += 2;
-            if prefix == "b" {
-                results.push(last.clone());
-            }
         }
     }
+    let results = (0..count)
+        .map(|i| format!("b{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     writeln!(
         ir,
-        "  all_results: bits[{bits}] = concat({}, id={id})",
-        results.join(", ")
-    )
-    .unwrap();
-    writeln!(
-        ir,
-        "  q: () = output_port(all_results, name=q, id={})\n}}",
+        r#"  all_results: bits[{bits}] = concat({results}, id={id})
+  q: () = output_port(all_results, name=q, id={})
+}}"#,
         id + 1
-    )
-    .unwrap();
-    ir
+    )?;
+    Ok(ir)
 }
 
 #[test]
 fn wave_boundaries_partial_vectors_and_scalar_fallback() {
-    for (w, count, stages, chain, sites) in [
-        (13, 7, 5, false, 14),
-        (61, 5, 5, false, 10),
-        (79, 67, 5, false, 134),
-        (13, 7, 1, false, 0),
-        (13, 7, 5, true, 0),
+    for (width, field_width, count, stages, chain, sites) in [
+        (13, 13, 7, 5, false, 14),
+        (65, 13, 7, 5, false, 14),
+        (61, 61, 5, 5, false, 10),
+        (79, 79, 67, 5, false, 134),
+        (13, 13, 7, 1, false, 0),
+        (13, 13, 7, 5, true, 0),
     ] {
-        let ir = repeated_calls(w, count, stages, chain);
+        let ir = repeated_calls(width, field_width, count, stages, chain).unwrap();
         let package = Parser::new(&ir).parse_package().unwrap();
         let block = CompiledBlock::compile(&package, "dut").unwrap();
-        if cfg!(all(
-            target_pointer_width = "64",
-            target_endian = "little",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )) {
+        if crate::batch::SUPPORTED {
             assert_eq!(
-                block.compiler._batches.site_count(),
-                sites,
-                "{w}-bit, stages={stages}, chained={chain}"
+                block.compiler.batched_sites, sites,
+                "{width}-bit, stages={stages}, chained={chain}"
             );
         }
         let mut instance = block.prepare_instance(RegisterInit::AllZeros).unwrap();
         let oracle = BlockEvaluator::prepare(&package, "dut").unwrap();
         let state = oracle.initial_state(RegisterInit::AllZeros).unwrap();
         for first in ['0', '1'] {
-            let x = IrValue::parse_typed(&format!("bits[{w}]:0b{first}{}", "01".repeat(w / 2)))
-                .unwrap();
+            let x = IrValue::parse_typed(&format!(
+                "bits[{width}]:0b{first}{}",
+                "01".repeat(width / 2)
+            ))
+            .unwrap();
             let inputs = [x];
             let expected = oracle.step(&state, &inputs).unwrap();
             instance.tick(&inputs).unwrap();

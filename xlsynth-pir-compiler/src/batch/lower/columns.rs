@@ -2,39 +2,43 @@
 //! Evaluate a Boolean circuit on 64 independent inputs with one bit per call.
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, condcodes::IntCC, types};
 use cranelift_frontend::FunctionBuilder;
-use xlsynth_pir::ir::{Binop as B, Fn, NaryOp as N, NodePayload as P, NodeRef, Unop as U};
+use xlsynth_pir::ir::{Binop, NaryOp, NodePayload as P, NodeRef, Unop};
 
 use super::{Argument, width};
+use crate::{PlannedFunction, comparison};
 
 /// One Cranelift value per bit position, least significant bit first.
 type Word = Vec<Value>;
-fn sum(
-    b: &mut FunctionBuilder<'_>,
-    l: &[Value],
-    r: &[Value],
-    mut carry: Value,
-    w: usize,
-    z: Value,
-) -> Word {
-    let mut out = Vec::with_capacity(w);
-    for i in 0..w {
-        let a = l.get(i).copied().unwrap_or(z);
-        let d = r.get(i).copied().unwrap_or(z);
-        let p = b.ins().bxor(a, d);
-        out.push(b.ins().bxor(p, carry));
-        if i + 1 < w {
-            let g = b.ins().band(a, d);
-            let h = b.ins().band(p, carry);
-            carry = b.ins().bor(g, h);
+
+/// Add two equally wide words, dropping the final carry.
+fn sum(b: &mut FunctionBuilder<'_>, lhs: &[Value], rhs: &[Value], mut carry: Value) -> Word {
+    debug_assert_eq!(lhs.len(), rhs.len());
+    let mut out = Vec::with_capacity(lhs.len());
+    for (&x, &y) in lhs.iter().zip(rhs) {
+        let propagate = b.ins().bxor(x, y);
+        out.push(b.ins().bxor(propagate, carry));
+        if out.len() < lhs.len() {
+            let generate = b.ins().band(x, y);
+            let pass = b.ins().band(propagate, carry);
+            carry = b.ins().bor(generate, pass);
         }
     }
     out
 }
+
+fn resize(bits: &[Value], width: usize, signed: bool, zero: Value) -> Word {
+    let fill = if signed { bits[bits.len() - 1] } else { zero };
+    let mut word = bits.to_vec();
+    word.resize(width, fill);
+    word
+}
+
 fn invert(b: &mut FunctionBuilder<'_>, v: &[Value]) -> Word {
     v.iter().map(|x| b.ins().bnot(*x)).collect()
 }
+
 /// Scan from low to high. The last differing bit determines the result.
 /// Starting with all ones includes equality.
 fn less(b: &mut FunctionBuilder<'_>, l: &[Value], r: &[Value], mut lt: Value) -> Value {
@@ -44,15 +48,17 @@ fn less(b: &mut FunctionBuilder<'_>, l: &[Value], r: &[Value], mut lt: Value) ->
     }
     lt
 }
+
 /// Slices, concatenation and sign extension become references to existing
 /// wires.
 pub(super) fn emit(
-    f: &Fn,
+    callee: &PlannedFunction<'_>,
     args: &[Argument],
     b: &mut FunctionBuilder<'_>,
     input: Value,
     output: Value,
 ) {
+    let f = callee.function;
     let mut values: HashMap<NodeRef, Word> = HashMap::new();
     let z = b.ins().iconst(types::I64, 0);
     let o = b.ins().iconst(types::I64, -1);
@@ -72,7 +78,7 @@ pub(super) fn emit(
                 .collect(),
         );
     }
-    for n in xlsynth_pir::ir_eval::evaluation_order(f) {
+    for &n in &callee.order {
         let node = f.get_node(n);
         let w = width(f, n);
         let v = |arg: &NodeRef| values[arg].as_slice();
@@ -91,28 +97,20 @@ pub(super) fn emit(
                     .collect()
             }
             P::BitSlice { arg, start, .. } => v(arg)[*start..*start + w].to_vec(),
-            P::Unop(U::Reverse, arg) => v(arg).iter().rev().copied().collect(),
-            P::Unop(U::XorReduce, arg) => {
+            P::Unop(Unop::Reverse, arg) => v(arg).iter().rev().copied().collect(),
+            P::Unop(Unop::XorReduce, arg) => {
                 vec![v(arg).iter().fold(z, |acc, &bit| b.ins().bxor(acc, bit))]
             }
-            P::SignExt { arg, .. } | P::ZeroExt { arg, .. } => {
-                let mut word = v(arg).to_vec();
-                let fill = if matches!(node.payload, P::SignExt { .. }) {
-                    *word.last().unwrap()
-                } else {
-                    z
-                };
-                word.resize(w, fill);
-                word
-            }
-            P::Unop(U::Identity, arg) => v(arg).to_vec(),
-            P::Unop(U::Not, arg) => invert(b, v(arg)),
-            P::Unop(U::Neg, arg) => {
+            P::SignExt { arg, .. } => resize(v(arg), w, true, z),
+            P::ZeroExt { arg, .. } => resize(v(arg), w, false, z),
+            P::Unop(Unop::Identity, arg) => v(arg).to_vec(),
+            P::Unop(Unop::Not, arg) => invert(b, v(arg)),
+            P::Unop(Unop::Neg, arg) => {
                 let rhs = invert(b, v(arg));
-                sum(b, &[], &rhs, o, w, z)
+                sum(b, &vec![z; w], &rhs, o)
             }
-            P::Unop(op @ (U::OrReduce | U::AndReduce), arg) => {
-                let a = if *op == U::OrReduce {
+            P::Unop(op @ (Unop::OrReduce | Unop::AndReduce), arg) => {
+                let a = if *op == Unop::OrReduce {
                     v(arg).iter().fold(z, |a, &x| b.ins().bor(a, x))
                 } else {
                     v(arg).iter().fold(o, |a, &x| b.ins().band(a, x))
@@ -122,59 +120,54 @@ pub(super) fn emit(
             P::Binop(op, l, r) => {
                 let (l, r) = (v(l), v(r));
                 match op {
-                    B::Add => sum(b, l, r, z, w, z),
-                    B::Sub => {
+                    Binop::Add => sum(b, l, r, z),
+                    Binop::Sub => {
                         let rhs = invert(b, r);
-                        sum(b, l, &rhs, o, w, z)
+                        sum(b, l, &rhs, o)
                     }
-                    B::Slt | B::Sle | B::Sgt | B::Sge => {
-                        let (l, r) = if matches!(op, B::Slt | B::Sle) {
-                            (l, r)
-                        } else {
-                            (r, l)
-                        };
-                        let init = if matches!(op, B::Sle | B::Sge) { o } else { z };
-                        let unsigned = less(b, l, r, init);
-                        let different = b.ins().bxor(*l.last().unwrap(), *r.last().unwrap());
-                        vec![b.ins().bxor(unsigned, different)]
-                    }
-                    B::Umul | B::Smul => {
-                        let ext = |v: &[Value]| {
-                            let mut word = v.to_vec();
-                            word.resize(
-                                w,
-                                if *op == B::Smul {
-                                    *v.last().unwrap()
-                                } else {
-                                    z
-                                },
-                            );
-                            word
-                        };
-                        let (l, r) = (ext(l), ext(r));
+                    Binop::Umul | Binop::Smul => {
+                        let signed = *op == Binop::Smul;
+                        let l = resize(l, w, signed, z);
+                        let r = resize(r, w, signed, z);
                         let mut accum = vec![z; w];
-                        for (i, &a) in l.iter().take(w).enumerate() {
+                        for (i, &a) in l.iter().enumerate() {
                             let mut row = vec![z; i];
                             row.extend(r.iter().take(w - i).map(|&x| b.ins().band(a, x)));
-                            accum = sum(b, &accum, &row, z, w, z);
+                            accum = sum(b, &accum, &row, z);
                         }
                         accum
                     }
-                    B::Eq | B::Ne => {
+                    Binop::Eq | Binop::Ne => {
                         let neq = l.iter().zip(r).fold(z, |acc, (&a, &d)| {
                             let neq = b.ins().bxor(a, d);
                             b.ins().bor(acc, neq)
                         });
-                        vec![if *op == B::Eq { b.ins().bnot(neq) } else { neq }]
+                        vec![if *op == Binop::Eq {
+                            b.ins().bnot(neq)
+                        } else {
+                            neq
+                        }]
                     }
-                    B::Ult => vec![less(b, l, r, z)],
-                    B::Ule => vec![less(b, l, r, o)],
-                    B::Ugt => vec![less(b, r, l, z)],
-                    B::Uge => vec![less(b, r, l, o)],
-                    _ => unreachable!(),
+                    _ => {
+                        let cc = comparison(*op).expect("validated comparison");
+                        let (l, r) = if cc.unsigned().without_equal() == IntCC::UnsignedGreaterThan
+                        {
+                            (r, l)
+                        } else {
+                            (l, r)
+                        };
+                        let init = if cc == cc.without_equal() { z } else { o };
+                        let mut result = less(b, l, r, init);
+                        if cc != cc.unsigned() {
+                            // Opposite signs reverse unsigned ordering.
+                            let signs = b.ins().bxor(l[l.len() - 1], r[r.len() - 1]);
+                            result = b.ins().bxor(result, signs);
+                        }
+                        vec![result]
+                    }
                 }
             }
-            P::Nary(N::Concat, terms) => terms
+            P::Nary(NaryOp::Concat, terms) => terms
                 .iter()
                 .rev()
                 .flat_map(|n| v(n).iter().copied())
@@ -184,14 +177,14 @@ pub(super) fn emit(
                 for next in terms.iter().skip(1) {
                     for (a, &rhs) in word.iter_mut().zip(v(next)) {
                         *a = match op {
-                            N::And | N::Nand => b.ins().band(*a, rhs),
-                            N::Or | N::Nor => b.ins().bor(*a, rhs),
-                            N::Xor => b.ins().bxor(*a, rhs),
+                            NaryOp::And | NaryOp::Nand => b.ins().band(*a, rhs),
+                            NaryOp::Or | NaryOp::Nor => b.ins().bor(*a, rhs),
+                            NaryOp::Xor => b.ins().bxor(*a, rhs),
                             _ => unreachable!(),
                         };
                     }
                 }
-                if matches!(op, N::Nand | N::Nor) {
+                if matches!(op, NaryOp::Nand | NaryOp::Nor) {
                     word = invert(b, &word)
                 }
                 word
