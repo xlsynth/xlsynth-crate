@@ -22,6 +22,10 @@ A contract can also specify when it begins, such as “all outputs are known sta
 
 ### What the Bedrock ports illustrate
 
+[`br_delay` and `br_delay_nr`](src/dslx/delay_block.bx) expose every tap without a valid guard. Tap `i` occupies the word starting at bit `i * W` of `out_stages`. Tap zero always follows the live input, and tap `N` drives `out`. With zero stages (the default), both outputs follow the input even during reset.
+
+A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VALUE` (zero by default). On every other edge, each stage samples its predecessor. `br_delay_nr` has no reset and shifts on every edge. After `i` edges its tap `i` is independent of power-up state. The [DSLX contract](tests/delay_contract.x) and [BX invariants](tests/delay_invariant.bx) check these rules for binary values. In four-state simulation, an unknown input word can still travel through either line. All taps are known after `N` consecutive known samples if the live input and any reset control are also known.
+
 In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](src/dslx/delay_valid.x)
 
 In [`br_delay_valid_nr`](src/dslx/delay_valid_nr_block.bx), even the valid bits start uninitialized. Trust registered tap `j` only after `j` rising edges with known input validity and known payload on valid cycles. Driving `in_valid = 0` for `N` edges flushes every valid bit but does not clear the gated payloads. Tap zero needs no warm-up.

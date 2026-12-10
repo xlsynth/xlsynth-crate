@@ -115,6 +115,11 @@ fn push_credit_fifo_checks_credit_and_reset_timing() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn delay_lines_bypass_and_reset_during_traffic() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("delay_test", &["default_bypass", "reset_during_traffic"])
+}
+
+#[test]
 fn delay_valid_nr_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests_at_path(
         xlsynth_dslx_routines::delay_valid_nr_block_path(),

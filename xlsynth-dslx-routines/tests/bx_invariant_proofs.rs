@@ -253,6 +253,20 @@ fn ecc_sed_decoder_pipelines_codewords_and_errors() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "delay_invariant",
+        &[
+            "default_bypass",
+            "one_stage",
+            "three_stages",
+            "three_stages_nr",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",
