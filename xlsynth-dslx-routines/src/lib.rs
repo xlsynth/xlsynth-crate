@@ -14,6 +14,7 @@ pub const ARB_MULTI_RR_BLOCK_BX: &str = include_str!("dslx/arb_multi_rr_block.bx
 pub const ARB_WEIGHTED_RR_DSLX: &str = include_str!("dslx/arb_weighted_rr.x");
 pub const ARB_WEIGHTED_RR_BLOCK_BX: &str = include_str!("dslx/arb_weighted_rr_block.bx");
 pub const SHIFT_LEFT_DSLX: &str = include_str!("dslx/shift_left.x");
+pub const SHIFT_RIGHT_DSLX: &str = include_str!("dslx/shift_right.x");
 pub const BIT_SCANS_DSLX: &str = include_str!("dslx/bit_scans.x");
 pub const PRIORITY_ENCODER_DSLX: &str = include_str!("dslx/priority_encoder.x");
 pub const DEMUX_BIN_DSLX: &str = include_str!("dslx/demux_bin.x");
@@ -171,6 +172,13 @@ pub fn shift_left_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/shift_left.x"
+    ))
+}
+
+pub fn shift_right_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/shift_right.x"
     ))
 }
 
