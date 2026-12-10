@@ -18,7 +18,7 @@ use xlsynth_pir::ir::{Fn, NodePayload, NodeRef};
 use xlsynth_pir::ir_utils::operands;
 
 use crate::{
-    CompilerError, ComputedValue, NativeValueLayout, PlannedFunction, computed_value_for,
+    CallPlan, CompilerError, ComputedValue, NativeValueLayout, PlannedFunction, computed_value_for,
     deferred_value_from_storage, materialize_scalar, pointer_at_offset, reserve_scratch_region,
     store_nonoverlapping_value_to_storage,
 };
@@ -35,7 +35,6 @@ pub(super) const SUPPORTED: bool = cfg!(all(
 struct Argument {
     index: usize,
     word: usize,
-    layout: NativeValueLayout,
 }
 
 /// The vector function and its input/output sizes in 64-bit words per call.
@@ -52,7 +51,7 @@ struct Kernel {
 #[derive(Debug)]
 pub(super) struct Site {
     kernel: Rc<Kernel>,
-    base: usize,
+    pub(super) base: usize,
     row: usize,
     count: usize,
 }
@@ -90,24 +89,24 @@ fn groups<'a>(f: &'a Fn, order: &[NodeRef]) -> BTreeMap<&'a str, Vec<Group>> {
     by_callee
 }
 
-/// Attach batch locations to the existing call sites after scalar scratch
-/// offsets are final. All planning metadata dies with the lowering pass.
+/// Reserve rows only for groups whose vector kernel compiled successfully.
 pub(super) fn plan(
     module: &mut JITModule,
     caller: &mut Function,
-    plans: &mut HashMap<String, PlannedFunction<'_>>,
     top: &Fn,
+    order: &[NodeRef],
+    callees: &HashMap<String, PlannedFunction<'_>>,
     scratch_bytes: &mut usize,
     scratch_alignment: &mut usize,
-) -> Result<(), CompilerError> {
-    for (name, groups) in groups(top, &plans[&top.name].order) {
+) -> Result<HashMap<NodeRef, CallPlan>, CompilerError> {
+    let mut sites = HashMap::new();
+    for (name, groups) in groups(top, order) {
         let largest = groups.iter().map(|g| g.calls.len()).max().unwrap_or(0);
-        let callee = &plans[name];
+        let callee = &callees[name];
         let Some(kernel) = Kernel::compile(module, caller, callee, largest) else {
             continue;
         };
         let kernel = Rc::new(kernel);
-        let top = plans.get_mut(&top.name).expect("planned top");
         for group in groups {
             let count = group.calls.len();
             if count < kernel.mode.minimum() {
@@ -124,21 +123,19 @@ pub(super) fn plan(
                 "batch scratch size overflow",
             )?;
             for (row, node) in group.calls.into_iter().enumerate() {
-                let call = top
-                    .scratch_plan
-                    .call_sites
-                    .get_mut(&node)
-                    .expect("planned invoke");
-                call.batch = Some(Site {
-                    kernel: Rc::clone(&kernel),
-                    base,
-                    row,
-                    count,
-                });
+                sites.insert(
+                    node,
+                    CallPlan::Batch(Site {
+                        kernel: Rc::clone(&kernel),
+                        base,
+                        row,
+                        count,
+                    }),
+                );
             }
         }
     }
-    Ok(())
+    Ok(sites)
 }
 
 impl Kernel {
@@ -178,7 +175,6 @@ impl Kernel {
             args.push(Argument {
                 index,
                 word: inputs,
-                layout: callee.param_layouts[index].clone(),
             });
             inputs = inputs.checked_add(bits.div_ceil(64))?;
         }
@@ -208,14 +204,15 @@ impl Site {
         scratch: Value,
         operands: &[NodeRef],
         values: &[Option<ComputedValue>],
-        layout: &NativeValueLayout,
+        callee: &PlannedFunction<'_>,
     ) -> Result<ComputedValue, CompilerError> {
         let k = &self.kernel;
         for arg in &k.args {
             let offset = self.base + (self.row * k.inputs + arg.word) * 8;
             let dest = pointer_at_offset(b, scratch, offset);
             let v = computed_value_for(values, operands[arg.index])?;
-            if let NativeValueLayout::Scalar(s) = &arg.layout {
+            let layout = &callee.param_layouts[arg.index];
+            if let NativeValueLayout::Scalar(s) = layout {
                 let v = materialize_scalar(b, v)?;
                 let word = if s.clif_type() == types::I64 {
                     v
@@ -224,7 +221,7 @@ impl Site {
                 };
                 b.ins().store(MemFlags::new(), word, dest, 0);
             } else {
-                store_nonoverlapping_value_to_storage(b, dest, v, &arg.layout)?;
+                store_nonoverlapping_value_to_storage(b, dest, v, layout)?;
             }
         }
         if self.row + 1 == self.count {
@@ -247,7 +244,7 @@ impl Site {
         let out = self.base + (self.count * k.inputs + self.row * k.outputs) * 8;
         Ok(deferred_value_from_storage(
             pointer_at_offset(b, scratch, out),
-            layout,
+            &callee.result_layout,
         ))
     }
 }

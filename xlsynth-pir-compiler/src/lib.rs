@@ -375,7 +375,6 @@ struct PlannedFunction<'a> {
 /// Package-reachable lowering work shared by JIT and AOT compilation.
 struct PlannedFunctions<'a> {
     function_names: Vec<String>,
-    function_param_layouts: HashMap<String, Vec<NativeValueLayout>>,
     plans: HashMap<String, PlannedFunction<'a>>,
     metadata: CompiledFunctionMetadata,
     scratch_byte_count: usize,
@@ -488,7 +487,7 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let mut planned = plan_reachable_functions(package, top, schedule)?;
+        let batch_calls = batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter);
 
         let mut builder = JITBuilder::new(default_libcall_names())
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -529,6 +528,11 @@ impl PirFunctionCompiler {
             xlsynth_pir_runtime_wide_mulp as *const u8,
         );
         let mut module = JITModule::new(builder);
+        // Vector calls import their kernels into the top function during
+        // planning.
+        let mut top_context = module.make_context();
+        let batch_jit = batch_calls.then_some((&mut module, &mut top_context.func));
+        let mut planned = plan_reachable_functions(package, top, schedule, batch_jit)?;
         let pointer_type = module.target_config().pointer_type();
         let signature = compiled_function_signature(&mut module, pointer_type);
         let mut function_ids = HashMap::new();
@@ -552,22 +556,14 @@ impl PirFunctionCompiler {
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
         }
+        let mut callee_context = module.make_context();
         for function_name in &planned.function_names {
-            let mut context = module.make_context();
+            let context = if function_name == &top.name {
+                &mut top_context
+            } else {
+                &mut callee_context
+            };
             context.func.signature = signature.clone();
-            if batch::SUPPORTED
-                && matches!(schedule, NodeSchedule::Interpreter)
-                && function_name == &top.name
-            {
-                batch::plan(
-                    &mut module,
-                    &mut context.func,
-                    &mut planned.plans,
-                    top,
-                    &mut planned.scratch_byte_count,
-                    &mut planned.scratch_alignment,
-                )?;
-            }
             let plan = &planned.plans[function_name];
             let runtime_callbacks =
                 declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
@@ -579,12 +575,8 @@ impl PirFunctionCompiler {
                 let mut function_builder =
                     FunctionBuilder::new(&mut context.func, &mut function_builder_context);
                 lower_function(
-                    plan.function,
-                    &plan.order,
-                    &plan.param_layouts,
-                    &plan.scratch_plan,
-                    &plan.event_sites,
-                    &planned.function_param_layouts,
+                    plan,
+                    &planned.plans,
                     &function_targets,
                     runtime_callbacks,
                     pointer_type,
@@ -593,15 +585,15 @@ impl PirFunctionCompiler {
                 function_builder.finalize();
             }
             module
-                .define_function(function_ids[function_name], &mut context)
+                .define_function(function_ids[function_name], context)
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
-            module.clear_context(&mut context);
+            module.clear_context(context);
         }
         module
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
 
-        let top_plan = &planned.plans[&top.name];
+        let top_plan = planned.plans.remove(&top.name).expect("planned top");
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
         // SAFETY: `entrypoint_ptr` denotes the finalized function just defined
@@ -610,8 +602,8 @@ impl PirFunctionCompiler {
         Ok(Self {
             module: Some(module),
             entrypoint,
-            param_layouts: top_plan.param_layouts.clone(),
-            result_layout: top_plan.result_layout.clone(),
+            param_layouts: top_plan.param_layouts,
+            result_layout: top_plan.result_layout,
             metadata: planned.metadata,
             scratch_byte_count: planned.scratch_byte_count,
             scratch_alignment: planned.scratch_alignment,
@@ -620,7 +612,7 @@ impl PirFunctionCompiler {
                 .scratch_plan
                 .call_sites
                 .values()
-                .filter(|site| site.batch.is_some())
+                .filter(|site| matches!(site, CallPlan::Batch(_)))
                 .count(),
         })
     }
@@ -977,26 +969,19 @@ fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
     top: &'a ir::Fn,
     schedule: NodeSchedule,
+    mut batch_jit: Option<(&mut JITModule, &mut cranelift_codegen::ir::Function)>,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let function_names = referenced_function_postorder(package, top)?;
-    let function_param_layouts = function_names
-        .iter()
-        .map(|function_name| {
-            let function = resolve_function(package, top, function_name)?;
-            let param_layouts = function
-                .param_nodes()
-                .map(|param| NativeValueLayout::from_type(&param.ty))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok((function_name.clone(), param_layouts))
-        })
-        .collect::<Result<HashMap<_, _>, CompilerError>>()?;
     let mut scratch_byte_count = 0usize;
     let mut scratch_alignment = 1usize;
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
-        let param_layouts = function_param_layouts[function_name].clone();
+        let param_layouts = function
+            .param_nodes()
+            .map(|param| NativeValueLayout::from_type(&param.ty))
+            .collect::<Result<Vec<_>, _>>()?;
         let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
         let order = match schedule {
             NodeSchedule::PressureAware => reachable_scheduled_order(function)?,
@@ -1007,8 +992,14 @@ fn plan_reachable_functions<'a>(
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
-        let mut scratch_plan =
-            ScratchPlan::for_function(function, &order, &function_param_layouts)?;
+        // Callees are already planned, so loops and batches can borrow their
+        // layouts.
+        let jit = if function_name == &top.name {
+            batch_jit.take()
+        } else {
+            None
+        };
+        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans, jit)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1033,7 +1024,6 @@ fn plan_reachable_functions<'a>(
     }
     Ok(PlannedFunctions {
         function_names,
-        function_param_layouts,
         plans,
         metadata,
         scratch_byte_count,
@@ -1123,6 +1113,7 @@ pub fn compile_aot_package(
                 Some(entrypoint.package),
                 function,
                 NodeSchedule::PressureAware,
+                None,
             )?,
         });
     }
@@ -1193,11 +1184,11 @@ pub fn compile_aot_package(
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     let entrypoints = planned_entrypoints
         .into_iter()
-        .map(|planned_entrypoint| {
+        .map(|mut planned_entrypoint| {
             let top_plan = planned_entrypoint
                 .planned
                 .plans
-                .get(&planned_entrypoint.top_name)
+                .remove(&planned_entrypoint.top_name)
                 .ok_or_else(|| {
                     CompilerError::InvalidFunction(format!(
                         "missing compilation plan for '{}'",
@@ -1206,8 +1197,8 @@ pub fn compile_aot_package(
                 })?;
             Ok(AotEntrypointArtifact {
                 entrypoint_symbol: planned_entrypoint.entrypoint_symbol,
-                param_layouts: top_plan.param_layouts.clone(),
-                result_layout: top_plan.result_layout.clone(),
+                param_layouts: top_plan.param_layouts,
+                result_layout: top_plan.result_layout,
                 metadata: planned_entrypoint.planned.metadata,
                 scratch_byte_count: planned_entrypoint.planned.scratch_byte_count,
                 scratch_alignment: planned_entrypoint.planned.scratch_alignment,
@@ -1245,12 +1236,8 @@ fn define_object_function(
         let mut function_builder =
             FunctionBuilder::new(&mut context.func, &mut function_builder_context);
         lower_function(
-            plan.function,
-            &plan.order,
-            &plan.param_layouts,
-            &plan.scratch_plan,
-            &plan.event_sites,
-            &planned.function_param_layouts,
+            plan,
+            &planned.plans,
             &function_targets,
             runtime_callbacks,
             pointer_type,
@@ -1275,10 +1262,7 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware)?;
-    let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
-    })?;
+    let mut planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware, None)?;
     let isa_builder = host_aot_isa_builder()?;
     let mut flags_builder = settings::builder();
     flags_builder
@@ -1333,11 +1317,14 @@ fn compile_reachable_aot(
         .finish()
         .emit()
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    let top_plan = planned.plans.remove(&top.name).ok_or_else(|| {
+        CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
+    })?;
     Ok(AotArtifact {
         object_code,
         entrypoint_symbol: entrypoint_symbol.to_string(),
-        param_layouts: top_plan.param_layouts.clone(),
-        result_layout: top_plan.result_layout.clone(),
+        param_layouts: top_plan.param_layouts,
+        result_layout: top_plan.result_layout,
         metadata: planned.metadata,
         scratch_byte_count: planned.scratch_byte_count,
         scratch_alignment: planned.scratch_alignment,
@@ -1660,7 +1647,7 @@ struct ScratchPlan {
     in_place_array_updates: HashSet<NodeRef>,
     gate_zero_offset: Option<usize>,
     gate_zero_byte_count: usize,
-    call_sites: HashMap<NodeRef, CallScratchPlan>,
+    call_sites: HashMap<NodeRef, CallPlan>,
     counted_for_sites: HashMap<NodeRef, CountedForScratchPlan>,
     trace_sites: HashMap<NodeRef, TraceScratchPlan>,
     runtime_scalar_offsets: HashMap<NodeRef, usize>,
@@ -1669,10 +1656,16 @@ struct ScratchPlan {
     alignment: usize,
 }
 
+/// A call uses either the scalar ABI or a row in a vector batch.
+#[derive(Debug)]
+enum CallPlan {
+    Scalar(CallScratchPlan),
+    Batch(batch::Site),
+}
+
 /// Scratch for the argument pointers and result storage of an invoke or map.
 #[derive(Debug)]
 struct CallScratchPlan {
-    batch: Option<batch::Site>,
     pointer_array_offset: Option<usize>,
     scalar_operand_offsets: Vec<Option<usize>>,
     output_offset: Option<usize>,
@@ -1718,13 +1711,25 @@ impl ScratchPlan {
     fn for_function(
         function: &ir::Fn,
         order: &[NodeRef],
-        function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+        callees: &HashMap<String, PlannedFunction<'_>>,
+        batch_jit: Option<(&mut JITModule, &mut cranelift_codegen::ir::Function)>,
     ) -> Result<Self, CompilerError> {
         let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
             assign_materialized_scratch_offsets(function, order)?;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
-        let mut call_sites = HashMap::new();
+        let mut call_sites = match batch_jit {
+            Some((module, caller)) => batch::plan(
+                module,
+                caller,
+                function,
+                order,
+                callees,
+                &mut byte_count,
+                &mut alignment,
+            )?,
+            None => HashMap::new(),
+        };
         let mut counted_for_sites = HashMap::new();
         let mut trace_sites = HashMap::new();
         let mut runtime_scalar_offsets = HashMap::new();
@@ -1793,7 +1798,9 @@ impl ScratchPlan {
         }
         for node_ref in order {
             let operands = match &function.get_node(*node_ref).payload {
-                NodePayload::Invoke { operands, .. } => operands.as_slice(),
+                NodePayload::Invoke { operands, .. } if !call_sites.contains_key(node_ref) => {
+                    operands.as_slice()
+                }
                 NodePayload::Map { array, .. } => std::slice::from_ref(array),
                 _ => continue,
             };
@@ -1847,12 +1854,11 @@ impl ScratchPlan {
             };
             call_sites.insert(
                 *node_ref,
-                CallScratchPlan {
-                    batch: None,
+                CallPlan::Scalar(CallScratchPlan {
                     pointer_array_offset,
                     scalar_operand_offsets,
                     output_offset,
-                },
+                }),
             );
         }
         for node_ref in order {
@@ -1864,12 +1870,7 @@ impl ScratchPlan {
             else {
                 continue;
             };
-            let body_param_layouts = function_param_layouts.get(body).ok_or_else(|| {
-                CompilerError::InvalidFunction(format!(
-                    "counted_for body '{body}' has no compiled parameter layouts"
-                ))
-            })?;
-            let induction_layout = body_param_layouts.first().ok_or_else(|| {
+            let induction_layout = callees[body].param_layouts.first().ok_or_else(|| {
                 CompilerError::InvalidFunction(format!(
                     "counted_for body '{body}' has no induction parameter"
                 ))
@@ -1979,7 +1980,14 @@ impl ScratchPlan {
         if let Some(offset) = &mut self.gate_zero_offset {
             rebase(offset)?;
         }
-        for plan in self.call_sites.values_mut() {
+        for call in self.call_sites.values_mut() {
+            let plan = match call {
+                CallPlan::Scalar(plan) => plan,
+                CallPlan::Batch(site) => {
+                    rebase(&mut site.base)?;
+                    continue;
+                }
+            };
             if let Some(offset) = &mut plan.pointer_array_offset {
                 rebase(offset)?;
             }
@@ -2940,17 +2948,16 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
-    function: &ir::Fn,
-    order: &[NodeRef],
-    param_layouts: &[NativeValueLayout],
-    scratch_plan: &ScratchPlan,
-    event_sites: &HashMap<NodeRef, u32>,
-    function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+    plan: &PlannedFunction<'_>,
+    plans: &HashMap<String, PlannedFunction<'_>>,
     function_targets: &HashMap<String, FuncRef>,
     runtime_callbacks: RuntimeCallbacks,
     pointer_type: ClifType,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
+    let function = plan.function;
+    let scratch_plan = &plan.scratch_plan;
+    let event_sites = &plan.event_sites;
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -2980,7 +2987,7 @@ fn lower_function(
         .collect::<HashMap<_, _>>();
     let mut values = vec![None; function.nodes.len()];
 
-    for node_ref in order {
+    for node_ref in &plan.order {
         let node = function.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
         let value = match &node.payload {
@@ -2997,7 +3004,7 @@ fn lower_function(
                     inputs_pointer,
                     (param_index * std::mem::size_of::<*const u8>()) as i32,
                 );
-                load_value_from_storage(builder, param_pointer, &param_layouts[param_index])
+                load_value_from_storage(builder, param_pointer, &plan.param_layouts[param_index])
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3089,7 +3096,7 @@ fn lower_function(
                 builder,
                 function,
                 *node_ref,
-                to_apply,
+                &plans[to_apply],
                 &values,
                 &layout,
                 scratch_pointer,
@@ -3118,7 +3125,7 @@ fn lower_function(
                 scratch_pointer,
                 execution_context,
                 scratch_plan,
-                function_param_layouts,
+                &plans[body].param_layouts[0],
                 function_targets,
                 pointer_type,
             )?,
@@ -4091,7 +4098,7 @@ fn lower_call(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::Fn,
     node_ref: NodeRef,
-    to_apply: &str,
+    callee: &PlannedFunction<'_>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
     scratch_pointer: Value,
@@ -4100,17 +4107,22 @@ fn lower_call(
     function_targets: &HashMap<String, FuncRef>,
     pointer_type: ClifType,
 ) -> Result<ComputedValue, CompilerError> {
+    let to_apply = &callee.function.name;
     let plan = scratch_plan.call_sites.get(&node_ref).ok_or_else(|| {
         CompilerError::InvalidFunction(format!(
             "call node {} has no scratch assignment",
             function.get_node(node_ref).text_id
         ))
     })?;
-    if let Some(site) = &plan.batch
-        && let NodePayload::Invoke { operands, .. } = &function.get_node(node_ref).payload
-    {
-        return site.emit(builder, scratch_pointer, operands, values, result_layout);
-    }
+    let plan = match plan {
+        CallPlan::Scalar(plan) => plan,
+        CallPlan::Batch(site) => {
+            let NodePayload::Invoke { operands, .. } = &function.get_node(node_ref).payload else {
+                unreachable!("only invokes can be batched");
+            };
+            return site.emit(builder, scratch_pointer, operands, values, callee);
+        }
+    };
     let inputs_pointer = plan
         .pointer_array_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
@@ -4125,11 +4137,10 @@ fn lower_call(
     match &function.get_node(node_ref).payload {
         NodePayload::Invoke { operands, .. } => {
             for (index, operand) in operands.iter().enumerate() {
-                let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
                 let pointer = invoke_operand_pointer(
                     builder,
                     computed_value_for(values, *operand)?,
-                    &layout,
+                    &callee.param_layouts[index],
                     plan.scalar_operand_offsets[index],
                     scratch_pointer,
                     pointer_type,
@@ -4245,7 +4256,7 @@ fn lower_counted_for(
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
-    function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+    induction_layout: &NativeValueLayout,
     function_targets: &HashMap<String, FuncRef>,
     pointer_type: ClifType,
 ) -> Result<ComputedValue, CompilerError> {
@@ -4261,12 +4272,6 @@ fn lower_counted_for(
                 function.get_node(node_ref).text_id
             ))
         })?;
-    let body_param_layouts = function_param_layouts.get(body).ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("missing counted_for body layouts for '{body}'"))
-    })?;
-    let induction_layout = body_param_layouts.first().ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("counted_for body '{body}' has no induction input"))
-    })?;
     let inputs_pointer = pointer_at_offset(builder, scratch_pointer, plan.pointer_array_offset);
     let induction_pointer = plan
         .induction_offset

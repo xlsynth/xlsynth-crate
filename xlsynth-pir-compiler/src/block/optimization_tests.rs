@@ -127,3 +127,20 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
         }
     }
 }
+
+#[test]
+fn batched_invokes_only_reserve_their_rows() {
+    if !crate::batch::SUPPORTED {
+        return;
+    }
+    let ir = repeated_calls(13, 13, 7, 5, false).unwrap();
+    let package = Parser::new(&ir).parse_package().unwrap();
+    let block = CompiledBlock::compile(&package, "dut").unwrap();
+    // Two waves of seven calls, each with two inputs and one output.
+    // The final 91-bit concat needs two more words.
+    let words = 2 * 7 * 3 + 2;
+    assert_eq!(
+        block.compiler.scratch_byte_count(),
+        words * size_of::<u64>()
+    );
+}
