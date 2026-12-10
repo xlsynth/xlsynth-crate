@@ -42,10 +42,15 @@ fn advance<N: u32>(select: bits[N]) -> bits[N] { (select << 1) | (select >> (N -
 
 /// Assign active ports to successive lists, skipping holes in the input mask.
 fn assign_ports<N: u32, P: u32>(start: bits[N], valid: bits[P]) -> (bits[N], bits[N][P]) {
-    for (p, state): (u32, (bits[N], bits[N][P])) in 0..P {
+    let (after, ports) = for (p, state): (u32, (bits[N], bits[N][P])) in 0..P {
         let (select, ports) = state;
         if valid[p+:u1] { (advance(select), update(ports, p, select)) } else { state }
-    }((start, zero!<bits[N][P]>()))
+    }((start, zero!<bits[N][P]>()));
+
+    // For two lists, rotating by the append count swaps the selector on odd
+    // counts. Expose the hold on even counts so it can become a flop enable.
+    let two_list_select = if xor_reduce(valid) { advance(start) } else { start };
+    (if N == 2 { two_list_select } else { after }, ports)
 }
 
 /// First and last appended IDs and the predecessor to link from each port.
