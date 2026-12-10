@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+module top(output [7:0] y); (* value = 8'o70 *) assign y = 8'O4_70; endmodule

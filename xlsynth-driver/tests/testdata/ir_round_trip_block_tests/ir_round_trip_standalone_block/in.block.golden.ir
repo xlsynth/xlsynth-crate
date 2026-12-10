@@ -1,0 +1,4 @@
+block myb(a: bits[1], out: bits[1]) {
+  a: bits[1] = input_port(name=a, id=1)
+  out: () = output_port(a, name=out, id=2)
+}

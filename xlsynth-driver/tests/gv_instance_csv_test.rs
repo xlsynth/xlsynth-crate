@@ -2,6 +2,8 @@
 
 //! Tests for the gv-instance-csv driver subcommand.
 
+mod testdata;
+
 use flate2::read::GzDecoder;
 use std::fs::File;
 use std::io::Read;
@@ -18,22 +20,13 @@ fn read_gzipped_csv(path: &std::path::Path) -> String {
 
 #[test]
 fn test_gv_instance_csv_minimal_netlist() {
-    let netlist = r#"
-module test (a, y);
-    input a;
-    output y;
-    NAND2 inst1 (.A(a), .B(a), .Y(y));
-    NOR2 inst2 (.A(a), .B(y), .Y(y));
-endmodule
-"#;
-    let in_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(in_file.path(), netlist).unwrap();
+    let in_file = testdata::path("gv_instance_csv/minimal.gv");
     let out_file = tempfile::NamedTempFile::new().unwrap();
     let exe = env!("CARGO_BIN_EXE_xlsynth-driver");
     let status = Command::new(exe)
         .arg("gv-instance-csv")
         .arg("--input")
-        .arg(in_file.path())
+        .arg(&in_file)
         .arg("--output")
         .arg(out_file.path())
         .status()
@@ -56,29 +49,13 @@ endmodule
 
 #[test]
 fn test_gv_instance_csv_feedthrough_module() {
-    let netlist = r#"
-module feedthrough (in, out);
-    input in;
-    output out;
-    assign out = in;
-endmodule
-
-module top (a, y);
-    input a;
-    output y;
-    wire w;
-    feedthrough u_feed (.in(a), .out(w));
-    NAND2 inst1 (.A(w), .B(a), .Y(y));
-endmodule
-"#;
-    let in_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(in_file.path(), netlist).unwrap();
+    let in_file = testdata::path("gv_instance_csv/feedthrough.gv");
     let out_file = tempfile::NamedTempFile::new().unwrap();
     let exe = env!("CARGO_BIN_EXE_xlsynth-driver");
     let status = Command::new(exe)
         .arg("gv-instance-csv")
         .arg("--input")
-        .arg(in_file.path())
+        .arg(&in_file)
         .arg("--output")
         .arg(out_file.path())
         .status()
@@ -101,30 +78,13 @@ endmodule
 
 #[test]
 fn test_gv_instance_csv_feedthrough_module_bus() {
-    let netlist = r#"
-module feedthrough_bus (in, out);
-    input [1:0] in;
-    output [1:0] out;
-    assign out[0] = in[0];
-    assign out[1] = in[1];
-endmodule
-
-module top_bus (a, y);
-    input [1:0] a;
-    output [1:0] y;
-    wire [1:0] w;
-    feedthrough_bus u_feed (.in(a), .out(w));
-    NAND2 inst1 (.A(w[0]), .B(a[1]), .Y(y[0]));
-endmodule
-"#;
-    let in_file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(in_file.path(), netlist).unwrap();
+    let in_file = testdata::path("gv_instance_csv/feedthrough_bus.gv");
     let out_file = tempfile::NamedTempFile::new().unwrap();
     let exe = env!("CARGO_BIN_EXE_xlsynth-driver");
     let status = Command::new(exe)
         .arg("gv-instance-csv")
         .arg("--input")
-        .arg(in_file.path())
+        .arg(&in_file)
         .arg("--output")
         .arg(out_file.path())
         .status()

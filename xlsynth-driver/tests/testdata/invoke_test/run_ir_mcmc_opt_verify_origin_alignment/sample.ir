@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+fn helper(x: bits[2] id=1) -> bits[2] {
+  ret identity.2: bits[2] = identity(x, id=2)
+}
+
+fn main(count: bits[2] id=3) -> bits[2] {
+  one: bits[2] = literal(value=1, id=4)
+  sh: bits[2] = shll(one, count, id=5)
+  ret mask: bits[2] = sub(sh, one, id=6)
+}

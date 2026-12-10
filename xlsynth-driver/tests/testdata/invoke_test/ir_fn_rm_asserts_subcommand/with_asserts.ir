@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package rm_asserts
+
+top fn main(t: token id=1, x: bits[1] id=2) -> token {
+  one: bits[1] = literal(value=1, id=3)
+  pred: bits[1] = and(x, one, id=4)
+  assert.5: token = assert(t, pred, message="m0", label="L0", id=5)
+  ret assert.6: token = assert(assert.5, pred, message="m1", label="L1", id=6)
+  dead_unrelated: bits[1] = not(x, id=7)
+}

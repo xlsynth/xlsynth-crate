@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[1] {
+  m: bits[8] = umul(x, y, id=3)
+  ret cmp: bits[1] = eq(m, x, id=4)
+}

@@ -2,6 +2,8 @@
 
 #![cfg(unix)]
 
+mod testdata;
+
 use std::ffi::OsStr;
 use std::fmt::Write;
 #[cfg(target_os = "linux")]
@@ -21,25 +23,10 @@ use xlsynth_g8r::netlist::io::read_gv_from_str;
 use xlsynth_g8r::test_utils::{interesting_ir_roundtrip_cases, load_interesting_ir_roundtrip_case};
 use xlsynth_test_helpers::compare_golden_text;
 
-/// Writes the Liberty fixtures and returns the protobuf library.
+/// Converts the Liberty fixture and writes the protobuf library.
 fn fixture(dir: &Path) -> anyhow::Result<Library> {
-    let raw = dir.join("cells.lib");
-    std::fs::write(
-        &raw,
-        r#"library(test) {
-        capacitive_load_unit(1, pf);
-        cell(BUF) { area: 1; pin(A) { direction: input; }
-            pin(Y) { direction: output; function: "A"; } }
-        cell(INV) { area: 1; pin(A) { direction: input; }
-            pin(Y) { direction: output; function: "!A"; } }
-        cell(DFF) { area: 2; pin(D) { direction: input; } pin(CLK) { clock: true; }
-            pin(Q) { direction: output; function: "IQ"; }
-            ff(IQ,IQN) { clocked_on: "CLK"; next_state: "D"; } }
-        cell(DFFN) { area: 3; pin(D) { direction: input; } pin(CLK) { clock: true; }
-            pin(QN) { direction: output; function: "IQN"; }
-            ff(IQ,IQN) { clocked_on: "CLK"; next_state: "D"; } }
-    }"#,
-    )?;
+    let raw = testdata::path("g8r2gv_test/fixture/cells.lib");
+
     let mut library = parse_liberty_files(&[&raw]).map_err(anyhow::Error::msg)?;
     library.reference_buffer_cell = Some("BUF".into());
     library.default_output_load = Some(0.004);
@@ -58,11 +45,11 @@ fn command(dir: &Path, input: &Path) -> Command {
         // These structural fixtures intentionally have no timing tables.
         .arg("--g8r-resize=false")
         .arg("--liberty")
-        .arg(dir.join("cells.lib"))
+        .arg(testdata::path("g8r2gv_test/fixture/cells.lib"))
         .arg("--liberty-proto")
         .arg(dir.join("cells.proto"))
         .arg("--abc-path")
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/fake_abc.py"))
+        .arg(testdata::path("fake_abc.py"))
         .env("NO_COLOR", "1")
         .env_remove("RUST_LOG");
     command

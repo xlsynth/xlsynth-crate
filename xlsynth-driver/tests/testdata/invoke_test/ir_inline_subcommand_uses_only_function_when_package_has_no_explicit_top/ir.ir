@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+fn my_main(x: bits[8] id=10) -> bits[8] {
+  ret not.2: bits[8] = not(x, id=2)
+}

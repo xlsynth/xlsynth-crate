@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 fn run_driver_with_solver(
@@ -86,10 +88,10 @@ fn check_dslx_fn_prove_assertions_success(solver: &str) {
 fn check_dslx_fn_prove_assertions_counterexample_json(solver: &str) {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("sample.x");
+    let dslx_path = testdata::path(
+        "dslx_fn_prove_assertions_test/check_dslx_fn_prove_assertions_counterexample_json/sample.x",
+    );
     let json_path = temp_dir.path().join("assertions.json");
-    let dslx = r#"fn main(x: u32) -> u32 { assert!(x < u32:10, "x_lt_10"); x }"#;
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let output = Command::new(driver)
         .arg("dslx-fn-prove-assertions")
@@ -127,10 +129,10 @@ fn check_dslx_fn_prove_assertions_counterexample_json(solver: &str) {
 fn check_dslx_fn_prove_assertions_keeps_user_double_underscore_inputs(solver: &str) {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("sample.x");
+    let dslx_path = testdata::path(
+        "dslx_fn_prove_assertions_test/check_dslx_fn_prove_assertions_keeps_user_double_underscore_inputs/sample.x",
+    );
     let json_path = temp_dir.path().join("assertions.json");
-    let dslx = r#"fn main(__x: u1) -> u1 { assert!(__x == u1:1, "needs_one"); __x }"#;
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let output = Command::new(driver)
         .arg("dslx-fn-prove-assertions")

@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+package loops
+fn invert(i: bits[2] id=1, acc: bits[8] id=2) -> bits[8] {
+  ret inverted: bits[8] = not(acc, id=3)
+}
+block through_loop(clk: clock, x: bits[8], out: bits[8]) {
+  reg q(bits[8])
+  x: bits[8] = input_port(name=x, id=4)
+  result: bits[8] = counted_for(x, trip_count=2, stride=1, body=invert, id=5)
+  update: () = register_write(result, register=q, id=6)
+  value: bits[8] = register_read(register=q, id=7)
+  out: () = output_port(value, name=out, id=8)
+}

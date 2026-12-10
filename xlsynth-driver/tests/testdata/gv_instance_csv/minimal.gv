@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module test (a, y);
+    input a;
+    output y;
+    NAND2 inst1 (.A(a), .B(a), .Y(y));
+    NOR2 inst2 (.A(a), .B(y), .Y(y));
+endmodule

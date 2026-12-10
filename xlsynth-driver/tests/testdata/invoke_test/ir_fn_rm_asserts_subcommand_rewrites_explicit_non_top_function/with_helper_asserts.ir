@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package rm_asserts
+
+top fn main(t: token id=1, x: bits[1] id=2) -> token {
+  ret assert.3: token = assert(t, x, message="main", label="M", id=3)
+}
+
+fn helper(t: token id=10, x: bits[1] id=11) -> token {
+  ret assert.12: token = assert(t, x, message="helper", label="H", id=12)
+}

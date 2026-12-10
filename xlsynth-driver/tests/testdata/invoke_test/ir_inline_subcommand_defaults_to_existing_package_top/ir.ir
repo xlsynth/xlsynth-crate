@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+fn helper(x: bits[8] id=10) -> bits[8] {
+  ret not.2: bits[8] = not(x, id=2)
+}
+
+top fn my_main(x: bits[8] id=20) -> bits[8] {
+  ret invoke.3: bits[8] = invoke(x, to_apply=helper, id=3)
+}

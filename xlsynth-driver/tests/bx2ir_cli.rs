@@ -3,6 +3,8 @@
 //! Exercise BX source, linked IR, RTL, and mapped netlists at the driver
 //! boundary.
 
+mod testdata;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -121,42 +123,10 @@ block counter_steps() {
 
 #[test]
 fn bx_quickcheck_compares_each_sample_and_reports_four_valued_outcomes() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("counter.bx"),
-        r#"
-enum Op : u3 { Hold = 1, Load = 5 }
-struct Drive { op: Op, data: uN[71] }
-block capture(clk, d: Drive) -> uN[71] {
-    reg q: uN[71] = uN[71]:7;
-    if d.op == Op::Load { q := d.data; }
-    q
-}
-#[quickcheck]
-block checked(trace: Drive[4]) -> bool {
-    reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
-    reg expected: uN[71] = uN[71]:7;
-    let q = capture(d);
-    tick!(rst: true);
-    assert_eq(q, expected);
-    for row in trace {
-        assert!(row.op == Op::Hold || row.op == Op::Load);
-        d := row;
-        if row.op == Op::Load { expected := row.data; }
-        tick!();
-        assert_eq(q, expected);
-    }
-    q == expected
-}
-#[quickcheck]
-block observes_power_up() -> bool {
-    reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
-    let q = capture(d);
-    if q == uN[71]:0 { assert!(true); }
-    true
-}
-"#,
-    )?;
+    let directory = testdata::path(
+        "bx2ir_cli/bx_quickcheck_compares_each_sample_and_reports_four_valued_outcomes",
+    );
+
     for active_low in [false, true] {
         let mut args = vec![
             "bx-test",
@@ -170,7 +140,7 @@ block observes_power_up() -> bool {
         if active_low {
             args.push("--reset-active-low");
         }
-        let result = driver(directory.path(), &args)?;
+        let result = driver(directory.as_path(), &args)?;
         anyhow::ensure!(
             result.status.success(),
             "{}",
@@ -186,23 +156,8 @@ block observes_power_up() -> bool {
 
 #[test]
 fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("replay.bx"),
-        r#"block delay(clk, d: u16) -> u16 {
-    reg q: u16;
-    q := d;
-    q
-}
-#[quickcheck] block fails(d: u16) -> bool {
-    let q = delay(d);
-    assert_eq(d, d);
-    tick!();
-    q != d
-}
-#[test] fn after() { assert!(true); }
-"#,
-    )?;
+    let directory = testdata::path("bx2ir_cli/bx_quickcheck_replays_a_concrete_counterexample");
+
     let args = [
         "bx-test",
         "replay.bx",
@@ -211,10 +166,10 @@ fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
         "--seed",
         "3",
     ];
-    let first = driver(directory.path(), &args)?;
+    let first = driver(directory.as_path(), &args)?;
     assert_eq!(first.status.code(), Some(1));
     assert_eq!(first.stdout, b"quickcheck fails: 1 concrete trials (seed 3)\ntest fails ... FAILED\ntest after ... ok\n1 passed; 1 failed\n");
-    let replay = driver(directory.path(), &args)?;
+    let replay = driver(directory.as_path(), &args)?;
     assert_eq!(first.stderr, replay.stderr);
     compare_golden_text(
         &String::from_utf8(first.stderr)?,
@@ -222,7 +177,7 @@ fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
     );
     let mut cross_check_args = args.to_vec();
     cross_check_args.push("--cross-check-vastly");
-    let from_x = driver(directory.path(), &cross_check_args)?;
+    let from_x = driver(directory.as_path(), &cross_check_args)?;
     assert_eq!(from_x.status.code(), Some(1));
     assert_eq!(from_x.stdout, b"quickcheck fails: 1 concrete trials (seed 3)\n  Vastly from X: 0 true, 1 false, 0 indeterminate\ntest fails ... FAILED\ntest after ... ok\n1 passed; 1 failed\n");
     Ok(())
@@ -230,30 +185,11 @@ fn bx_quickcheck_replays_a_concrete_counterexample() -> Result<()> {
 
 #[test]
 fn bx_test_reports_the_failed_edge_and_continues_with_the_next_test() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("failing.bx"),
-        r#"block capture(clk, d: u8) -> u8 {
-    reg q: u8 = u8:0;
-    q := d;
-    q
-}
+    let directory = testdata::path(
+        "bx2ir_cli/bx_test_reports_the_failed_edge_and_continues_with_the_next_test",
+    );
 
-#[test]
-block wrong_output() {
-    reg drive: u8 = u8:0;
-    let output = capture(drive);
-    tick!(rst: true);
-    drive := u8:42;
-    tick!();
-    assert_eq(output, u8:41);
-}
-
-#[test]
-fn still_runs() { assert!(true); }
-"#,
-    )?;
-    let output = driver(directory.path(), &["bx-test", "failing.bx"])?;
+    let output = driver(directory.as_path(), &["bx-test", "failing.bx"])?;
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(
         String::from_utf8(output.stdout)?,
@@ -268,21 +204,15 @@ fn still_runs() { assert!(true); }
 
 #[test]
 fn bx_test_applies_the_bx_warning_policy() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("warning.bx"),
-        r#"block identity(clk, x: u8) -> u8 { x }
-#[test]
-fn sanity() { assert_eq(u8:1, u8:1); }
-"#,
-    )?;
+    let directory = testdata::path("bx2ir_cli/bx_test_applies_the_bx_warning_policy");
+
     let mut args = vec!["bx-test", "warning.bx"];
-    let strict = driver(directory.path(), &args)?;
+    let strict = driver(directory.as_path(), &args)?;
     assert_eq!(strict.status.code(), Some(1));
     assert!(strict.stdout.is_empty());
 
     args.push("--warnings-as-errors=false");
-    let demoted = driver(directory.path(), &args)?;
+    let demoted = driver(directory.as_path(), &args)?;
     assert!(
         demoted.status.success(),
         "{}",
@@ -430,32 +360,9 @@ pub block adder(a: u8, b: u8) -> Sum {
 
 #[test]
 fn block2sv_and_bx_test_honor_the_rtl_expansion_limit() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    fs::write(
-        root.join("loop.ir"),
-        r#"package loops
-fn invert(i: bits[2] id=1, acc: bits[8] id=2) -> bits[8] {
-  ret inverted: bits[8] = not(acc, id=3)
-}
-block through_loop(clk: clock, x: bits[8], out: bits[8]) {
-  reg q(bits[8])
-  x: bits[8] = input_port(name=x, id=4)
-  result: bits[8] = counted_for(x, trip_count=2, stride=1, body=invert, id=5)
-  update: () = register_write(result, register=q, id=6)
-  value: bits[8] = register_read(register=q, id=7)
-  out: () = output_port(value, name=out, id=8)
-}"#,
-    )?;
-    fs::write(
-        root.join("suite.bx"),
-        r#"extern block through_loop(clk, x: u8) -> u8;
-#[test] block sample() {
-    let output = through_loop(u8:42);
-    tick!();
-    assert_eq(output, u8:42);
-}"#,
-    )?;
+    let directory = testdata::path("bx2ir_cli/block2sv_and_bx_test_honor_the_rtl_expansion_limit");
+    let root = directory.as_path();
+
     // Each of the two iterations adds an index, an invoke, and an inversion.
     let small = "--max-rtl-expansion-nodes=5";
     let sufficient = "--max-rtl-expansion-nodes=6";
@@ -486,7 +393,7 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
     assert_eq!(
         String::from_utf8(rejected.stderr)?,
         format!(
-            "suite.bx:2:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
+            "suite.bx:3:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
         )
     );
     let mut args = bx_args.to_vec();
@@ -1169,21 +1076,13 @@ pub fn apply(x: u8) -> u8 { if x != u8:0 { multiplier::mul(x) } else { x } }"#,
 
 #[test]
 fn implicit_token_diagnostic_handles_nested_tuple_patterns() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("effects.x"),
-        r#"pub fn inner(x: ((u8,), u8)) -> u8 {
-    let ((a,), b) = x;
-    assert!(a == b, "x");
-    a + b
-}
-"#,
+    let directory =
+        testdata::path("bx2ir_cli/implicit_token_diagnostic_handles_nested_tuple_patterns");
+
+    let output = driver(
+        directory.as_path(),
+        &["bx2ir", "pipeline.bx", "--dslx-path=."],
     )?;
-    fs::write(
-        directory.path().join("pipeline.bx"),
-        "use effects; pub block pipeline(clk, x: ((u8,), u8)) -> u8 { effects::inner(x) }",
-    )?;
-    let output = driver(directory.path(), &["bx2ir", "pipeline.bx", "--dslx-path=."])?;
     let error = String::from_utf8(output.stderr)?;
     assert_eq!(output.status.code(), Some(1), "{error}");
     assert!(error.contains("requires an implicit token"), "{error}");
@@ -1407,18 +1306,10 @@ fn __arithmetic__twice(x: bits[8]) -> bits[8] {
 
 #[test]
 fn top_override_and_reset_flags_apply_to_a_standalone_module() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    fs::write(
-        root.join("blocks.bx"),
-        r#"#[allow(combinational_block)]
-pub block passthrough(clk, x: u8) -> u8 { x }
-block delay(clk, x: u8) -> u8 {
-    reg q: u8 = 0;
-    q := x;
-    q
-}"#,
-    )?;
+    let directory =
+        testdata::path("bx2ir_cli/top_override_and_reset_flags_apply_to_a_standalone_module");
+    let root = directory.as_path();
+
     let default_ir = stdout(root, &["bx2ir", "blocks.bx"])?;
     let package = Parser::new(&default_ir).parse_and_verify_package()?;
     assert_eq!(package.top, Some(("passthrough".into(), MemberType::Block)));
@@ -1515,13 +1406,9 @@ block counter(clk, x: u8) -> Outputs {
 
 #[test]
 fn ambiguous_and_missing_top_fail_without_emitting_ir() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path();
-    fs::write(
-        root.join("choices.bx"),
-        r#"block a(clk, x: u8) -> u8 { x }
-block b(clk, x: u8) -> u8 { x + x }"#,
-    )?;
+    let directory = testdata::path("bx2ir_cli/ambiguous_and_missing_top_fail_without_emitting_ir");
+    let root = directory.as_path();
+
     for (arguments, diagnostic) in [
         (vec!["bx2ir", "choices.bx"], "--top"),
         (vec!["bx2ir", "choices.bx", "--top=absent"], "absent"),

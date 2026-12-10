@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+module top (a, b, y);
+  input a;
+  input b;
+  output y;
+  wire a;
+  wire b;
+  wire y;
+  wire n0;
+  NAND2 u0 (.A(a), .B(b), .Y(n0));
+  INV u1 (.A(n0), .Y(y));
+endmodule

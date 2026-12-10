@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn add(a: bits[32], b: bits[32]) -> bits[32] {
+  ret add.1: bits[32] = add(a, b)
+}

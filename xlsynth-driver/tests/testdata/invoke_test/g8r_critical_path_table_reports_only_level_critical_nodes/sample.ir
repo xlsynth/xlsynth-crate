@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
+  add.3: bits[1] = add(a, b, id=3)
+  not.4: bits[1] = not(add.3, id=4)
+  and.5: bits[1] = and(not.4, b, id=5)
+  ret xor.6: bits[1] = xor(and.5, a, id=6)
+}

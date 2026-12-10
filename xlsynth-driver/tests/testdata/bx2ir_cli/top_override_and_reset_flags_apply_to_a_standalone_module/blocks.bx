@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+#[allow(combinational_block)]
+pub block passthrough(clk, x: u8) -> u8 { x }
+block delay(clk, x: u8) -> u8 {
+    reg q: u8 = 0;
+    q := x;
+    q
+}

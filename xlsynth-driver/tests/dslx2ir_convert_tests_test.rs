@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 use test_case::test_case;
 
@@ -15,12 +17,6 @@ fn test_dslx2ir_convert_tests_flag(convert_tests: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Minimal DSLX with a normal function and a #[test] function.
-    let dslx_source = r#"
-fn inc(x: u32) -> u32 { x + u32:1 }
-
-#[test]
-fn my_test() { inc(u32:41); }
-"#;
 
     let temp_dir = tempfile::tempdir().unwrap();
 
@@ -29,9 +25,8 @@ fn my_test() { inc(u32:41); }
     let toolchain_toml = add_tool_path_value("[toolchain]\n");
     std::fs::write(&toolchain_toml_path, toolchain_toml).unwrap();
 
-    // Write the DSLX file.
-    let dslx_path = temp_dir.path().join("mod_under_test.x");
-    std::fs::write(&dslx_path, dslx_source).unwrap();
+    let dslx_path =
+        testdata::path("dslx2ir_convert_tests_test/dslx2ir_convert_tests_flag/mod_under_test.x");
 
     // Invoke the driver.
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
@@ -83,15 +78,15 @@ fn my_test() { inc(u32:41); }
 fn test_dslx2ir_error_on_convert_tests_with_top() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx_source = "fn main(x: u32) -> u32 { x }";
     let temp_dir = tempfile::tempdir().unwrap();
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml = add_tool_path_value("[toolchain]\n");
     std::fs::write(&toolchain_toml_path, toolchain_toml).unwrap();
 
-    let dslx_path = temp_dir.path().join("mod_under_test.x");
-    std::fs::write(&dslx_path, dslx_source).unwrap();
+    let dslx_path = testdata::path(
+        "dslx2ir_convert_tests_test/dslx2ir_error_on_convert_tests_with_top/mod_under_test.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)

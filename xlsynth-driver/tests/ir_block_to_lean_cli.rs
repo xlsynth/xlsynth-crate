@@ -3,6 +3,8 @@
 //! Process-boundary checks for argument handling and output publication.
 //! The library owns block semantics.
 
+mod testdata;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -27,16 +29,18 @@ fn invoke(directory: &Path, arguments: &[&str]) -> Output {
 #[test]
 fn raw_stdout_and_file_match_the_sequential_golden() {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("input.ir"), BLOCK).unwrap();
+    let input =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../xlsynth-lean/tests/fixtures/block_step.ir");
+    let input = input.to_str().unwrap();
     let golden = include_str!("../../xlsynth-lean/tests/fixtures/block_step.lean")
         .strip_prefix("-- SPDX-License-Identifier: Apache-2.0\n\n")
         .unwrap();
-    let stdout = invoke(directory.path(), &["input.ir"]);
+    let stdout = invoke(directory.path(), &[input]);
     assert!(stdout.status.success(), "{:?}", stdout);
     assert!(stdout.stderr.is_empty());
     assert_eq!(String::from_utf8(stdout.stdout).unwrap(), golden);
 
-    let file = invoke(directory.path(), &["input.ir", "--output", "model.lean"]);
+    let file = invoke(directory.path(), &[input, "--output", "model.lean"]);
     assert!(file.status.success(), "{:?}", file);
     assert!(file.stdout.is_empty());
     assert!(file.stderr.is_empty());
@@ -83,15 +87,9 @@ fn raw_top_overrides_the_package_top_and_resolves_ambiguity() {
 // Catches: Routing saved IR through a parser that rejects the PIR extension.
 #[test]
 fn accepts_pir_extension_in_saved_block() {
-    let directory = tempfile::tempdir().unwrap();
-    let ir = "package adder
-top block adder(a: bits[1], carry: bits[1]) {
-  a: bits[1] = input_port(name=a, id=1)
-  c: bits[1] = ext_carry_out(a, a, a, id=2)
-  carry: () = output_port(c, name=carry, id=3)
-}";
-    std::fs::write(directory.path().join("input.ir"), ir).unwrap();
-    let output = invoke(directory.path(), &["input.ir"]);
+    let directory = testdata::path("ir_block_to_lean_cli/accepts_pir_extension_in_saved_block");
+
+    let output = invoke(directory.as_path(), &["input.ir"]);
     assert!(output.status.success(), "{output:?}");
     assert!(
         String::from_utf8(output.stdout)

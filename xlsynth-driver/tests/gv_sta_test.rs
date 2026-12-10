@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 fn make_timing_enabled_inv_liberty_textproto() -> &'static str {
@@ -33,32 +35,11 @@ lut_shapes: {}
 fn gv_sta_uses_selected_module_net_scope_when_names_repeat() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("multi.gv");
+    let netlist_path = testdata::path(
+        "gv_sta_test/gv_sta_uses_selected_module_net_scope_when_names_repeat/multi.gv",
+    );
     let liberty_path = temp_dir.path().join("lib.textproto");
 
-    std::fs::write(
-        &netlist_path,
-        r#"
-module fast (a, y);
-  input a;
-  output y;
-  wire a;
-  wire y;
-  INV u0 ( .A(a), .Y(y) );
-endmodule
-
-module slow (a, y);
-  input a;
-  output y;
-  wire a;
-  wire y;
-  wire n0;
-  INV u0 ( .A(a), .Y(n0) );
-  INV u1 ( .A(n0), .Y(y) );
-endmodule
-"#,
-    )
-    .expect("write netlist");
     std::fs::write(&liberty_path, make_timing_enabled_inv_liberty_textproto())
         .expect("write liberty");
 
@@ -98,30 +79,14 @@ endmodule
 fn gv_sta_affine_wire_capacitance_ff_preserves_pin_and_output_loads() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let dir = tempfile::tempdir().unwrap();
-    let lib = dir.path().join("test.lib");
+    let lib = testdata::path(
+        "gv_sta_test/gv_sta_affine_wire_capacitance_ff_preserves_pin_and_output_loads/test.lib",
+    );
     let proto = dir.path().join("test.proto");
-    let net = dir.path().join("test.v");
-    std::fs::write(
-        &lib,
-        r#"
-library(test) {
- time_unit : "1ns"; capacitive_load_unit(1,pf);
- lu_table_template(t) { variable_1: total_output_net_capacitance; index_1("0,4"); }
- cell(BUF) {
-  area:1;
-  pin(A) { direction:input; capacitance:1; }
-  pin(Y) { direction:output; function:"A";
-   timing() { related_pin:"A"; timing_sense:positive_unate;
-    cell_rise(t) { values("0,4"); } cell_fall(t) { values("0,4"); }
-    rise_transition(t) { values("0,4"); } fall_transition(t) { values("0,4"); }
-   }
-  }
- }
-}
-"#,
-    )
-    .unwrap();
-    std::fs::write(&net, "module m(a,y); input a; output y; wire n; BUF a0(.A(a),.Y(n)); BUF a1(.A(n),.Y(y)); endmodule").unwrap();
+    let net = testdata::path(
+        "gv_sta_test/gv_sta_affine_wire_capacitance_ff_preserves_pin_and_output_loads/test.v",
+    );
+
     let import = Command::new(driver)
         .args(["lib2proto", "--include-timing", "--output"])
         .arg(&proto)

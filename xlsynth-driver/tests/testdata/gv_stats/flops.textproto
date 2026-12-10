@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+format_magic: 5496997758228255311
+default_output_load: 0.005
+units: { time_unit: "1ps" capacitance_unit: "1pf" }
+cells: {
+  name: "DFF"
+  area: 1.0
+  pins: {
+    name_string_id: 1 direction: INPUT capacitance: 0.002
+    timing_arcs: {
+      related_pin_string_id: 2
+      timing_type: TIMING_TYPE_SETUP_RISING
+      tables: { kind: TIMING_TABLE_KIND_RISE_CONSTRAINT shape_id: 2 values: 0.25 }
+      tables: { kind: TIMING_TABLE_KIND_FALL_CONSTRAINT shape_id: 2 values: 0.25 }
+    }
+  }
+  pins: { name_string_id: 2 direction: INPUT is_clocking_pin: true capacitance: 0.0 }
+  pins: {
+    name_string_id: 3 direction: OUTPUT function_string_id: 4
+    timing_arcs: {
+      related_pin_string_id: 2
+      timing_sense: TIMING_SENSE_NON_UNATE
+      timing_type: TIMING_TYPE_RISING_EDGE
+      tables: { kind: TIMING_TABLE_KIND_CELL_RISE shape_id: 1 values: [1.0, 9.0] }
+      tables: { kind: TIMING_TABLE_KIND_CELL_FALL shape_id: 1 values: [1.0, 9.0] }
+      tables: { kind: TIMING_TABLE_KIND_RISE_TRANSITION shape_id: 2 values: 0.1 }
+      tables: { kind: TIMING_TABLE_KIND_FALL_TRANSITION shape_id: 2 values: 0.1 }
+    }
+  }
+  sequential: {
+    state_var: "IQ"
+    next_state: "D"
+    clock_expr: "CLK"
+    kind: SEQUENTIAL_KIND_FF
+  }
+}
+interned_strings: ["D", "CLK", "Q", "IQ"]
+lut_axes: { values: [0.001, 0.009] }
+lu_table_templates: {
+  kind: LUT_TEMPLATE_KIND_TIMING
+  name: "load"
+  variable_1: LUT_VARIABLE_TOTAL_OUTPUT_NET_CAPACITANCE
+  index_1_id: 1
+}
+lut_shapes: { template_id: 1 index_1_id: 1 dimensions: 2 }
+lut_shapes: {}

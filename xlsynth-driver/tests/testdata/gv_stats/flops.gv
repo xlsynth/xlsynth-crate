@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+module top(input a, input clk, output y);
+  wire q;
+  DFF r0(.D(a), .CLK(clk), .Q(q));
+  DFF r1(.D(q), .CLK(clk), .Q(y));
+endmodule

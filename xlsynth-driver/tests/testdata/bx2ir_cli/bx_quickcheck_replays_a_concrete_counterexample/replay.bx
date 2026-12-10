@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+block delay(clk, d: u16) -> u16 {
+    reg q: u16;
+    q := d;
+    q
+}
+#[quickcheck] block fails(d: u16) -> bool {
+    let q = delay(d);
+    assert_eq(d, d);
+    tick!();
+    q != d
+}
+#[test] fn after() { assert!(true); }

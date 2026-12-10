@@ -1,25 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 #[test]
 fn test_dslx_list_fns_jsonl_concrete_and_parametric() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_list_fns_jsonl");
-    let dir = tmp.path();
-
-    let dslx_path = dir.join("list_me.x");
-    let dslx_src = r#"
-pub fn add(a: u32, b: u32) -> u32 {
-    a + b
-}
-
-pub fn id<N: u32 = {32}>(x: bits[N]) -> bits[N] {
-    x
-}
-"#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path =
+        testdata::path("dslx_list_fns_test/dslx_list_fns_jsonl_concrete_and_parametric/list_me.x");
 
     let output = Command::new(driver)
         .arg("dslx-list-fns")
@@ -68,12 +58,8 @@ pub fn id<N: u32 = {32}>(x: bits[N]) -> bits[N] {
 fn test_dslx_list_fns_json_array_format() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_list_fns_json");
-    let dir = tmp.path();
-
-    let dslx_path = dir.join("single_fn.x");
-    let dslx_src = "fn neg(x: s32) -> s32 { -x }";
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path =
+        testdata::path("dslx_list_fns_test/dslx_list_fns_json_array_format/single_fn.x");
 
     let output = Command::new(driver)
         .arg("dslx-list-fns")
@@ -105,22 +91,9 @@ fn test_dslx_list_fns_json_array_format() {
 fn test_dslx_list_fns_excludes_test_and_quickcheck_annotated_functions() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_list_fns_filter_attrs");
-    let dir = tmp.path();
-
-    let dslx_path = dir.join("attrs.x");
-    let dslx_src = r#"
-fn ordinary(x: u8) -> u8 { x }
-
-#[test]
-fn unit_test() {
-    assert_eq(ordinary(u8:1), u8:1)
-}
-
-#[quickcheck]
-fn qc_reflexive(x: u8) -> bool { ordinary(x) == x }
-"#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path = testdata::path(
+        "dslx_list_fns_test/dslx_list_fns_excludes_test_and_quickcheck_annotated_functions/attrs.x",
+    );
 
     let output = Command::new(driver)
         .arg("dslx-list-fns")
@@ -150,13 +123,9 @@ fn qc_reflexive(x: u8) -> bool { ordinary(x) == x }
 fn test_dslx_list_fns_handles_missing_return_type_annotation() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let tmp =
-        xlsynth_test_helpers::make_test_tmpdir("dslx_list_fns_missing_return_type_annotation");
-    let dir = tmp.path();
-
-    let dslx_path = dir.join("inferred_ret.x");
-    let dslx_src = "fn inferred(x: u32) { let _y = x; }";
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path = testdata::path(
+        "dslx_list_fns_test/dslx_list_fns_handles_missing_return_type_annotation/inferred_ret.x",
+    );
 
     let output = Command::new(driver)
         .arg("dslx-list-fns")

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
+  ret out: bits[1] = sel(sel, cases=[a, b], id=4)
+}

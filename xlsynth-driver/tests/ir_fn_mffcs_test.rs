@@ -1,24 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 #[test]
 fn ir_fn_mffcs_emits_ranked_manifest_and_outputs() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let pkg_ir = r#"package p
-
-top fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3) -> bits[8] {
-  add.4: bits[8] = add(a, b, id=4)
-  not.5: bits[8] = not(add.4, id=5)
-  xor.6: bits[8] = xor(add.4, c, id=6)
-  ret add.7: bits[8] = add(not.5, xor.6, id=7)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().expect("create tempdir");
-    let ir_path = temp_dir.path().join("in.ir");
-    std::fs::write(&ir_path, pkg_ir).expect("write package IR");
+    let ir_path =
+        testdata::path("ir_fn_mffcs_test/ir_fn_mffcs_emits_ranked_manifest_and_outputs/in.ir");
+
     let out_dir = temp_dir.path().join("mffcs_out");
 
     let output = Command::new(driver)
@@ -74,21 +67,11 @@ top fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3) -> bits[8] {
 fn ir_fn_mffcs_backfills_when_higher_ranked_cones_are_trivial() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    let pkg_ir = r#"package p
-
-top fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3, d: bits[8] id=4) -> bits[8] {
-  bit_slice.5: bits[4] = bit_slice(a, start=0, width=4, id=5)
-  bit_slice.6: bits[4] = bit_slice(a, start=4, width=4, id=6)
-  concat.7: bits[8] = concat(bit_slice.5, bit_slice.6, id=7)
-  and.8: bits[8] = and(b, c, id=8)
-  or.9: bits[8] = or(and.8, d, id=9)
-  ret xor.10: bits[8] = xor(or.9, a, id=10)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().expect("create tempdir");
-    let ir_path = temp_dir.path().join("in.ir");
-    std::fs::write(&ir_path, pkg_ir).expect("write package IR");
+    let ir_path = testdata::path(
+        "ir_fn_mffcs_test/ir_fn_mffcs_backfills_when_higher_ranked_cones_are_trivial/in.ir",
+    );
+
     let out_dir = temp_dir.path().join("mffcs_out");
 
     let output = Command::new(driver)

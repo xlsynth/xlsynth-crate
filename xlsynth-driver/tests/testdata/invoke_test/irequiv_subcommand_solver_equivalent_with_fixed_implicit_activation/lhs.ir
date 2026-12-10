@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+        package add_then_sub
+        fn my_main(__token: token, __activation: bits[1], x: bits[32]) -> (token, bits[32]) {
+            assert.2: token = assert(__token, __activation, message="activation should be false", label="activation_should_be_false")
+            add.3: bits[32] = add(x, x)
+            sub.4: bits[32] = sub(add.3, x)
+            ret tuple.5: (token, bits[32]) = tuple(assert.2, sub.4)
+        }

@@ -752,26 +752,16 @@ top fn main(x: bits[8] id=3) -> bits[4] {
     fn test_get_function_enum_param_domains_cross_module() {
         use xlsynth::dslx;
 
-        // Temp directory housing the modules.
-        let tmpdir = xlsynth_test_helpers::make_test_tmpdir("xlsynth_driver_dslx_test");
-        let dir = tmpdir.path();
-
-        // imported.x defines an enum whose member uses a local const.
-        let imported_path = dir.join("imported.x");
-        let imported_dslx = r#"
-            const K = u3:5;
-            pub enum ImpE : u3 { Z = 0, P = K }
-        "#;
-        std::fs::write(&imported_path, imported_dslx).expect("write imported.x");
+        let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/common/get_function_enum_param_domains_cross_module");
+        let dir = inputs.as_path();
 
         // main.x imports `imported` and exposes a top that takes the imported
         // enum.
         let main_path = dir.join("main.x");
-        let main_dslx = r#"
-            import imported;
-            pub fn top(x: imported::ImpE) -> u3 { u3:0 }
-        "#;
-        std::fs::write(&main_path, main_dslx).expect("write main.x");
+        let main_dslx = include_str!(
+            "../tests/testdata/common/get_function_enum_param_domains_cross_module/main.x"
+        );
 
         // Parse/typecheck the main module; imported will be resolved via search
         // path.

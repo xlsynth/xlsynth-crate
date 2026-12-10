@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+
+format_magic: 5496997758228255311
+cells: {
+  name: "INV" area: 1.0
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 3 }
+}
+cells: {
+  name: "AND2" area: 1.0
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 4 direction: INPUT }
+  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 5 }
+}
+cells: {
+  name: "AND6" area: 1.0
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 4 direction: INPUT }
+  pins: { name_string_id: 6 direction: INPUT }
+  pins: { name_string_id: 7 direction: INPUT }
+  pins: { name_string_id: 8 direction: INPUT }
+  pins: { name_string_id: 9 direction: INPUT }
+  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 10 }
+}
+interned_strings: ["A", "Y", "!A", "B", "A*B", "C", "D", "E", "F", "A*B*C*D*E*F"]

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package generate_inputs
+
+top fn main(x: bits[8] id=1, y: (bits[1], bits[8], bits[23]) id=2) -> bits[8] {
+  ret identity.3: bits[8] = identity(x, id=3)
+}

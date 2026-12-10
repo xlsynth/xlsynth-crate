@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
+block identity(clk, x: u8) -> u8 { x }
+#[test]
+fn sanity() { assert_eq(u8:1, u8:1); }

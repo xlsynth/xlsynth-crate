@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package add_then_sub
+fn my_main(x: bits[32]) -> bits[32] {
+    umul.2: bits[32] = umul(x, x)
+    ret udiv.3: bits[32] = udiv(umul.2, x)
+}

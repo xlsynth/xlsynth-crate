@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+top fn main(a: bits[8] id=1, b: bits[8] id=2) -> bits[16] {
+  ret umul.3: bits[16] = umul(a, b, id=3)
+}

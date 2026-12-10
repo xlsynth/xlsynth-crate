@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 use xlsynth_pir::ir::PackageMember;
@@ -8,17 +10,9 @@ use xlsynth_pir::ir_parser::Parser;
 #[test]
 fn block2fn_emits_ir_package_with_top_fn() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
-    let block_ir = r#"package test_pkg
 
-top block top(a: bits[8], out: bits[8]) {
-  a: bits[8] = input_port(name=a, id=1)
-  out: () = output_port(a, name=out, id=2)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().expect("create tempdir");
-    let block_ir_path = temp_dir.path().join("in.block.ir");
-    std::fs::write(&block_ir_path, block_ir).expect("write block ir");
+    let block_ir_path =
+        testdata::path("block2fn_test/block2fn_emits_ir_package_with_top_fn/in.block.ir");
 
     let output = Command::new(driver)
         .arg("block2fn")

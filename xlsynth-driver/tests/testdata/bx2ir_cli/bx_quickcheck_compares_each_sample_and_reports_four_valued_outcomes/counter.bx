@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+enum Op : u3 { Hold = 1, Load = 5 }
+struct Drive { op: Op, data: uN[71] }
+block capture(clk, d: Drive) -> uN[71] {
+    reg q: uN[71] = uN[71]:7;
+    if d.op == Op::Load { q := d.data; }
+    q
+}
+#[quickcheck]
+block checked(trace: Drive[4]) -> bool {
+    reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
+    reg expected: uN[71] = uN[71]:7;
+    let q = capture(d);
+    tick!(rst: true);
+    assert_eq(q, expected);
+    for row in trace {
+        assert!(row.op == Op::Hold || row.op == Op::Load);
+        d := row;
+        if row.op == Op::Load { expected := row.data; }
+        tick!();
+        assert_eq(q, expected);
+    }
+    q == expected
+}
+#[quickcheck]
+block observes_power_up() -> bool {
+    reg d: Drive = Drive { op: Op::Hold, data: uN[71]:0 };
+    let q = capture(d);
+    if q == uN[71]:0 { assert!(true); }
+    true
+}

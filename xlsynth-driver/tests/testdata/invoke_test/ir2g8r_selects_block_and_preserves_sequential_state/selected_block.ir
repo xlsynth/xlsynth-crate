@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+package selected_block
+
+top fn decoy(x: bits[1] id=101) -> bits[1] {
+  ret identity.102: bits[1] = identity(x, id=102)
+}
+
+block pipe(clk: clock, data: bits[1], le: bits[1], out: bits[1]) {
+  reg state(bits[1])
+  data: bits[1] = input_port(name=data, id=1)
+  le: bits[1] = input_port(name=le, id=2)
+  state_q: bits[1] = register_read(register=state, id=3)
+  state_d: () = register_write(data, register=state, load_enable=le, id=4)
+  out: () = output_port(state_q, name=out, id=5)
+}

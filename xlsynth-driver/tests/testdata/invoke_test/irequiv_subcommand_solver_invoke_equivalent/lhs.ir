@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package p_invoke
+
+fn g(x: bits[8]) -> bits[8] {
+  ret add.2: bits[8] = add(x, x, id=2)
+}
+
+fn my_main(x: bits[8] id=3) -> bits[8] {
+  ret invoke.4: bits[8] = invoke(x, to_apply=g, id=4)
+}

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::collections::HashSet;
 use std::ffi::OsStr;
 #[cfg(unix)]
@@ -375,7 +377,9 @@ fn nand2_mapping_does_not_require_timing_but_sta_does() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().expect("create temp dir");
     let aig_path = temp_dir.path().join("in.aag");
-    let source_path = temp_dir.path().join("cells.lib");
+    let source_path = testdata::path(
+        "aig_tech_map_and_gv_sta_test/nand2_mapping_does_not_require_timing_but_sta_does/cells.lib",
+    );
     let untimed_path = temp_dir.path().join("untimed.proto");
     let timed_path = temp_dir.path().join("timed.proto");
     let netlist_path = temp_dir.path().join("mapped.gv");
@@ -390,55 +394,6 @@ fn nand2_mapping_does_not_require_timing_but_sta_does() {
     std::fs::write(&aig_path, emit_aiger(&aig, true).unwrap()).unwrap();
     // Only the canonical INV has timing data, and it is incomplete. The
     // higher-drive candidates have none. Mapping should ignore both facts.
-    std::fs::write(
-        &source_path,
-        r#"
-library (test) {
-  time_unit : "1ns";
-  lu_table_template (tmpl) { variable_1 : input_net_transition; index_1 ("0.1"); }
-  cell (INV) {
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "!A";
-      timing () { related_pin : "A"; timing_type : combinational;
-        timing_sense : negative_unate; cell_rise (tmpl) { values ("0.4"); } }
-    }
-  }
-  cell (INVx2) {
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "!A"; }
-  }
-  cell (INVx8) {
-    use_for_size_only : true;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "!A"; }
-  }
-  cell (INVx9) {
-    dont_use : true;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "!A"; }
-  }
-  cell (NAND2) {
-    pin (A) { direction : input; } pin (B) { direction : input; }
-    pin (Y) { direction : output; function : "!(A*B)"; }
-  }
-  cell (NAND2x2) {
-    pin (A) { direction : input; } pin (B) { direction : input; }
-    pin (Y) { direction : output; function : "!(A*B)"; }
-  }
-  cell (NAND2x8) {
-    use_for_size_only : true;
-    pin (A) { direction : input; } pin (B) { direction : input; }
-    pin (Y) { direction : output; function : "!(A*B)"; }
-  }
-  cell (NAND2x9) {
-    dont_use : true;
-    pin (A) { direction : input; } pin (B) { direction : input; }
-    pin (Y) { direction : output; function : "!(A*B)"; }
-  }
-}
-"#,
-    )
-    .unwrap();
 
     for (path, include_timing) in [(&untimed_path, false), (&timed_path, true)] {
         let mut command = Command::new(driver);
@@ -1046,27 +1001,11 @@ fn mapping_reports_are_deterministic_for_both_strategies() {
 fn area_cli_supports_functional_library_stdout_sharing_and_constants() {
     let dir = tempfile::tempdir().unwrap();
     let aig_path = dir.path().join("input.aag");
-    let lib_path = dir.path().join("functional.textproto");
+    let lib_path = testdata::path(
+        "aig_tech_map_and_gv_sta_test/area_cli_supports_functional_library_stdout_sharing_and_constants/functional.textproto",
+    );
     let report_path = dir.path().join("mapping.json");
-    std::fs::write(
-        &lib_path,
-        r#"
-format_magic: 5496997758228255311
-cells: {
-  name: "INV" area: 1.0
-  pins: { name_string_id: 1 direction: INPUT }
-  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 3 }
-}
-cells: {
-  name: "NAND2" area: 2.0
-  pins: { name_string_id: 1 direction: INPUT }
-  pins: { name_string_id: 4 direction: INPUT }
-  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 5 }
-}
-interned_strings: ["A", "Y", "!A", "B", "!(A*B)"]
-"#,
-    )
-    .unwrap();
+
     let mut builder = GateBuilder::new("sharing_demo".into(), GateBuilderOptions::no_opt());
     let a = *builder.add_input("a".into(), 1).get_lsb(0);
     let b = *builder.add_input("b".into(), 1).get_lsb(0);
@@ -1144,37 +1083,11 @@ fn area_cli_rejects_explicit_nand2_policy() {
 fn area_cli_matches_six_input_cells() {
     let dir = tempfile::tempdir().unwrap();
     let aig_path = dir.path().join("input.aag");
-    let lib_path = dir.path().join("functional.textproto");
+    let lib_path = testdata::path(
+        "aig_tech_map_and_gv_sta_test/area_cli_matches_six_input_cells/functional.textproto",
+    );
     let report_path = dir.path().join("mapping.json");
-    std::fs::write(
-        &lib_path,
-        r#"
-format_magic: 5496997758228255311
-cells: {
-  name: "INV" area: 1.0
-  pins: { name_string_id: 1 direction: INPUT }
-  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 3 }
-}
-cells: {
-  name: "AND2" area: 1.0
-  pins: { name_string_id: 1 direction: INPUT }
-  pins: { name_string_id: 4 direction: INPUT }
-  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 5 }
-}
-cells: {
-  name: "AND6" area: 1.0
-  pins: { name_string_id: 1 direction: INPUT }
-  pins: { name_string_id: 4 direction: INPUT }
-  pins: { name_string_id: 6 direction: INPUT }
-  pins: { name_string_id: 7 direction: INPUT }
-  pins: { name_string_id: 8 direction: INPUT }
-  pins: { name_string_id: 9 direction: INPUT }
-  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 10 }
-}
-interned_strings: ["A", "Y", "!A", "B", "A*B", "C", "D", "E", "F", "A*B*C*D*E*F"]
-"#,
-    )
-    .unwrap();
+
     let mut builder = GateBuilder::new("and6_demo".into(), GateBuilderOptions::no_opt());
     let inputs = (0..6)
         .map(|i| *builder.add_input(format!("i{i}"), 1).get_lsb(0))

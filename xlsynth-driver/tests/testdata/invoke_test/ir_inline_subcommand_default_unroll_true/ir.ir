@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+fn g(x: bits[8] id=10) -> bits[8] {
+  ret add.2: bits[8] = add(x, x, id=2)
+}
+
+fn body(i: bits[8] id=20, acc: bits[8] id=21) -> bits[8] {
+  ret add.4: bits[8] = add(i, acc, id=4)
+}
+
+top fn my_main(x: bits[8] id=30) -> bits[8] {
+  invoke.5: bits[8] = invoke(x, to_apply=g, id=5)
+  ret counted_for.6: bits[8] = counted_for(invoke.5, trip_count=3, stride=1, body=body, id=6)
+}

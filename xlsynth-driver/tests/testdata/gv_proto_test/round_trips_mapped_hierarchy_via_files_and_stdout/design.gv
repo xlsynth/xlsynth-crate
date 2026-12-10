@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+`timescale 1ns/1ps module leaf(input [3:0] a, output y); INV gate0(.A(a[2]), .Y(y)); endmodule
+module top(input [1:0] a, output y);
+  wire [3:0] bus;
+  assign bus = {a, 2'H1};
+  (* note = "literal: \" *) // text" *) leaf inst(.a(bus), .y(from_leaf));
+  (* note = "trailing backslash: \\" *) assign y = from_leaf;
+endmodule

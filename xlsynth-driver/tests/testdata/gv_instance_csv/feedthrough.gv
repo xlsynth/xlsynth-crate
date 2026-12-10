@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module feedthrough (in, out);
+    input in;
+    output out;
+    assign out = in;
+endmodule
+
+module top (a, y);
+    input a;
+    output y;
+    wire w;
+    feedthrough u_feed (.in(a), .out(w));
+    NAND2 inst1 (.A(w), .B(a), .Y(y));
+endmodule

@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+dslx_input_file = "pipe.x"
+stages = ["split", "combine"]
+output_module_name = "repacked"
+clock_name = "sample_clk"
+input_valid_signal = "present"
+output_valid_signal = "ready_out"
+reset = "rst"
+reset_active_low = false

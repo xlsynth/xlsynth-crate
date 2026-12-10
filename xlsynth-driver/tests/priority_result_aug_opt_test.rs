@@ -7,30 +7,22 @@ use xlsynth_pir::ir_parser::Parser;
 
 #[test]
 fn aug_opt_priority_fusion_defaults_on_and_preserves_external_amount_sharing() {
-    for (source, activates) in [
-        (
-            include_str!(
-                "../../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor/priority_historical.ir"
-            ),
-            true,
-        ),
-        (
-            include_str!(
-                "../../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor/priority_shared_amount63.ir"
-            ),
-            false,
-        ),
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor");
+    for (name, activates) in [
+        ("priority_historical.ir", true),
+        ("priority_shared_amount63.ir", false),
     ] {
-        let package = Parser::new(source).parse_and_validate_package().unwrap();
+        let file = fixtures.join(name);
+        let source = std::fs::read_to_string(&file).unwrap();
+        let package = Parser::new(&source).parse_and_validate_package().unwrap();
         let top = &package.get_top_fn().unwrap().name;
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), source).unwrap();
         for rounds in [1, 3] {
             let optimize = |flag: Option<bool>| {
                 let mut command = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"));
                 command
                     .arg("ir2opt")
-                    .arg(file.path())
+                    .arg(&file)
                     .arg("--top")
                     .arg(top)
                     .arg("--aug-opt=true")
@@ -57,12 +49,9 @@ fn aug_opt_priority_fusion_defaults_on_and_preserves_external_amount_sharing() {
 #[test]
 fn dslx_and_codegen_commands_default_priority_fusion_on() {
     let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("priority.ir");
-    std::fs::write(
-        &ir_path,
-        include_str!("../../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor/priority_u8.ir"),
-    )
-    .unwrap();
+    let ir_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../xlsynth-aug-opt/tests/fixtures/ir_snippet_qor/priority_u8.ir");
+
     let dslx_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/priority.x");
     let tool_path = std::env::var("XLSYNTH_TOOLS").expect("XLSYNTH_TOOLS must be set");
     let toolchain = dir.path().join("toolchain.toml");
