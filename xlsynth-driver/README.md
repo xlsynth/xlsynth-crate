@@ -526,13 +526,21 @@ tests still run, and the command exits with a nonzero status if any test fails.
   invariant trial. The default is 16.
 - `--seed <U64>` seeds parameter and DUT register generation for each property.
   The default is 0. Rerun with the same seed and trial count to reproduce a failure.
-- `--cross-check-vastly` compares each QuickCheck or invariant sample against generated RTL
-  from identical concrete state and reports an additional four-valued run from
-  unknown DUT register state. By default both run in the PIR interpreter.
-- `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
-  maps, counted loops, and nested calls for each clocked unit test or Vastly
-  cross-check. Repeated hardware instances each count toward the limit. The
-  default is 16,777,216 nodes.
+- `--cross-check-vastly` runs generated RTL alongside Cranelift for
+  `#[test] block` declarations. It compares sampled outputs, committed
+  registers and hardware assertion results. QuickCheck and invariant trials
+  compare PIR samples against RTL and report an additional four-state run.
+  Cross-checking is off by default.
+- `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to
+  expand maps, counted loops and nested calls when preparing RTL for Vastly.
+  Repeated hardware instances each count toward the limit. The default is
+  16,777,216 nodes.
+
+Clocked unit tests use Cranelift by default. Reads after `tick!` see the
+updated state. Tests that may observe uninitialized state also run in Vastly
+to check for unknown bits. A type or operation unsupported by Cranelift
+falls back to Vastly alone unless a cross-check was requested. QuickCheck
+and invariant trials use the PIR interpreter by default.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.

@@ -25,6 +25,14 @@ outputs using `output(index)`. To bind a caller's port order once, use
 `read_output`. Bindings and snapshots belong to the compiled block that made
 them. Output reads return owned values. A failed tick preserves the last
 successful outputs, and restoring a snapshot clears them until the next edge.
+To sample logic after an edge or an input change, call `settle(&inputs)`
+and read `settled_output(index)`. This evaluates the same native cycle into
+scratch storage without committing writes, reporting edge events or replacing
+the last tick's pre-edge outputs. A new evaluation or restore invalidates
+the settled samples. A testbench that masks assertions during reset can use
+`tick_with_assertions_masked` on that edge. Bounds and write conflicts are
+still checked.
+
 Wide operations, materializing typed outputs, and event collection can allocate.
 
 Behaviorally modeled external blocks use their models. Opaque external

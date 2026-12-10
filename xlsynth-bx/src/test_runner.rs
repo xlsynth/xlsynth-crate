@@ -2,6 +2,7 @@
 
 //! Execute test control flow over typed BX expressions and clocked hardware.
 
+mod compiled;
 pub(crate) mod invariant;
 mod invariant_trials;
 #[cfg(test)]
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::Path;
 
-use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, PackageMember};
+use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload, NodeRef, Package, PackageMember};
 use xlsynth_pir::ir_eval::{
     AssumptionFailureKind, FnEvalFailure, FnEvalResult, eval_fn_in_package,
 };
@@ -40,6 +41,7 @@ use simulation::{Observed, Simulation};
 pub struct QuickCheckOptions {
     pub trials: NonZeroUsize,
     pub seed: u64,
+    /// Also compare procedural block tests against generated RTL.
     pub cross_check_vastly: bool,
 }
 
@@ -361,14 +363,9 @@ pub fn run_tests_with_options(
                     ),
                 );
             }
-            let result = run_program(
-                &program,
-                package,
-                reset.active_low,
-                test_options.max_rtl_expansion_nodes,
-            )
-            .err()
-            .map(|f| f.diagnostic(path, &program));
+            let result = run_program(&program, package, reset.active_low, test_options)
+                .err()
+                .map(|f| f.diagnostic(path, &program));
             (
                 program.position,
                 BxTestResult {
@@ -525,8 +522,8 @@ struct TestExpression {
 
 /// Check the values PIR constructs in an evaluation, including intermediates
 /// in invoked functions and bodies of nonempty maps and loops.
-fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), String> {
-    fn check_nodes<'a>(function: &'a Fn, callees: &mut Vec<&'a str>) -> Result<(), String> {
+fn check_evaluation_layouts(package: &Package, function: &NodeGraph) -> Result<(), String> {
+    fn check_nodes<'a>(function: &'a NodeGraph, callees: &mut Vec<&'a str>) -> Result<(), String> {
         for node in &function.nodes {
             crate::typed::check_value_materialization(&node.ty)?;
             if let Some(name) = proof_bounds::executed_callee(node) {
@@ -762,10 +759,9 @@ fn run_program(
     program: &TestProgram,
     package: &Package,
     active_low: bool,
-    max_rtl_expansion_nodes: usize,
+    options: BxTestOptions,
 ) -> Result<(), Failure> {
     let at_declaration = |message| program.at_declaration(message);
-    let mut simulation;
     let harness = match program.kind {
         TestKind::Function => {
             let function = package.get_fn(&program.harness).ok_or_else(|| {
@@ -793,9 +789,7 @@ fn run_program(
             }
         }
         TestKind::Block => {
-            simulation = Simulation::new(package, &program.harness, max_rtl_expansion_nodes)
-                .map_err(at_declaration)?;
-            Harness::Block(&mut simulation)
+            return compiled::run(program, package, active_low, options);
         }
     };
     Execution {

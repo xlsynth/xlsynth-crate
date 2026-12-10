@@ -183,7 +183,7 @@ pub fn bx_test_command() -> Command {
             Arg::new("cross-check-vastly")
                 .long("cross-check-vastly")
                 .action(ArgAction::SetTrue)
-                .help("Compare each QuickCheck or invariant sample to RTL and report a separate run from unknown register state"),
+                .help("Compare clocked unit tests, QuickCheck and invariants with RTL in Vastly. Properties also report a run from unknown register state"),
         )
 }
 

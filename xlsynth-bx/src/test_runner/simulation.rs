@@ -287,6 +287,28 @@ impl Simulation {
         Ok(())
     }
 
+    /// Checks the committed state against one typed native register.
+    pub(super) fn check_register(&self, name: &str, value: &IrValue) -> Result<(), String> {
+        let reg = self
+            .registers
+            .get(name)
+            .ok_or_else(|| format!("missing RTL register '{name}'"))?;
+        if let Some(signal) = &reg.rtl_name {
+            let rtl = self
+                .runner
+                .register_value(signal)
+                .ok_or_else(|| format!("missing RTL signal '{signal}'"))?;
+            let expected = packed_value(value, &reg.ty, rtl.signedness)?;
+            if rtl != &expected {
+                return Err(format!(
+                    "Vastly cross-check mismatch for register '{name}': Cranelift {value}, Vastly {}",
+                    rtl.to_bit_string_msb_first()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Advances every connected instance on the same rising edge.
     pub(super) fn tick(&mut self) -> Result<(), ExecutionError> {
         let edge = self
@@ -581,7 +603,10 @@ pub block sample(clk, rst, data: Payload) -> (Payload, Payload, bool, ()) {
         sim.drive("data", &value)?;
         sim.drive("rst", &IrValue::bool(true))?;
         sim.tick()?;
-        assert_ne!(sim.output(1)?, value);
+        let committed = sim.output(1)?;
+        sim.check_register(&register.name, &committed)?;
+        let mismatch = sim.check_register(&register.name, &value).unwrap_err();
+        assert!(mismatch.contains(&format!("mismatch for register '{}'", register.name)));
         assert_eq!(sim.runner.cycle(), 1);
 
         sim.reset_trial(None)?;

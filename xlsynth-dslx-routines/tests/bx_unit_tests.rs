@@ -2,7 +2,9 @@
 
 use std::path::Path;
 
-use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
+use xlsynth_bx::{
+    ImportOptions, QuickCheckOptions, ResetBehavior, empty_package, run_tests_with_quickcheck,
+};
 
 #[test]
 fn tracker_freelist_recycles_and_stages_ids() -> Result<(), Box<dyn std::error::Error>> {
@@ -203,13 +205,17 @@ fn run_clocked_tests_at_path(
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
-    let report = run_tests(
+    let report = run_tests_with_quickcheck(
         &source,
         path,
         empty_package(module),
         ResetBehavior::default(),
         &imports,
         true,
+        QuickCheckOptions {
+            cross_check_vastly: true,
+            ..Default::default()
+        },
     )?;
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
     assert_eq!(names, expected);

@@ -982,7 +982,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`; each emitted module counts once. Clocked BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. Cranelift executes the loop directly. RTL preparation for `block2sv` and Vastly unrolls it. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -1061,10 +1061,22 @@ Run `xlsynth-driver bx-test counter.bx` to execute the tests declared in
 the second row to `6` makes `counter_steps` fail at that assertion. The
 diagnostic gives its source location, clock edge, and compared values.
 
-Clocked `#[test]` blocks use synchronous reset and the same SystemVerilog lowering as
-`block2sv`. The runner executes procedural `for` statements in a test on
-the host. RTL preparation expands value-producing counted loops and maps
-in the DUT, the test circuit, and their helpers.
+Clocked `#[test]` blocks compile once with Cranelift and use synchronous
+reset. The host runs procedural statements. Hardware assertions sample the
+state before each non-reset edge. A read after `tick!` sees the updated
+registers and the combinational logic downstream of them. A drive between
+edges also updates combinational outputs without advancing the clock.
+
+Pass `--cross-check-vastly` to run generated SystemVerilog alongside
+Cranelift from identical zeroed state. The runner compares each sampled
+value, the registers after each successful edge, and edge assertion results.
+QuickCheck and invariant trials still use the PIR interpreter.
+
+Cranelift uses two-state values. If a sample or a failing hardware assertion
+might depend on uninitialized state, the runner also replays the test in
+Vastly with unknown power-up values. An unknown bit in a sampled value fails
+the test. Types and operations unsupported by Cranelift fall back to Vastly
+alone unless a cross-check was requested, in which case the test fails.
 
 ### Clocked QuickCheck properties
 

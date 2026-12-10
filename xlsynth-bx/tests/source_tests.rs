@@ -574,3 +574,142 @@ type Pred = bool;
     }
     Ok(())
 }
+
+#[test]
+fn reads_settle_after_drives_and_edges_and_preserve_unknown_power_up() -> Result<(), String> {
+    let source = r#"
+block sum(clk, x: u8) -> u8 {
+    reg q: u8 = u8:3;
+    q := x;
+    q + x
+}
+#[test] block settled() {
+    reg x: u8;
+    let y = sum(x);
+    tick!(rst: true);
+    assert_eq(y, u8:3);
+    x := u8:5;
+    assert_eq(y, u8:8);
+    tick!();
+    assert_eq(y, u8:10);
+    x := u8:1;
+    assert_eq(y, u8:6);
+    tick!(rst: true);
+    assert_eq(y, u8:4);
+}
+#[test] block masked() {
+    let y = sum(u8:0);
+    assert_eq(y & u8:0, u8:0);
+    tick!();
+    assert_eq(y, u8:0);
+}
+#[test] block unknown() {
+    let y = sum(u8:0);
+    assert_eq(y, u8:0);
+}
+"#;
+    for cross_check_vastly in [false, true] {
+        for active_low in [false, true] {
+            let report = xlsynth_bx::run_tests_with_quickcheck(
+                source,
+                Path::new("suite.bx"),
+                empty_package("suite"),
+                ResetBehavior {
+                    active_low,
+                    ..Default::default()
+                },
+                &ImportOptions::default(),
+                true,
+                xlsynth_bx::QuickCheckOptions {
+                    cross_check_vastly,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.tests[0].failure, None);
+            assert_eq!(report.tests[1].failure, None);
+            let failure = report.tests[2]
+                .failure
+                .as_ref()
+                .expect("uninitialized sample");
+            assert!(failure.contains("unknown bits"), "{failure}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn linked_assertion_is_masked_during_reset_and_checked_only_on_edges() -> Result<(), String> {
+    let ir = r#"package linked
+block guarded(clk: clock, good: bits[1], out: bits[1]) {
+  good: bits[1] = input_port(name=good, id=1)
+  t: token = after_all(id=2)
+  checked: token = assert(t, good, message="bad value", label="value_ok", id=3)
+  out: () = output_port(good, name=out, id=4)
+}"#;
+    let source = r#"extern block guarded(clk, good: bool) -> bool;
+#[test] block edge() {
+    reg good: bool;
+    let y = guarded(good);
+    tick!(rst: true);
+    assert_eq(y, false);
+    good := true;
+    tick!();
+    good := false;
+    assert_eq(y, false);
+    tick!();
+}"#;
+    for cross_check_vastly in [false, true] {
+        let report = xlsynth_bx::run_tests_with_quickcheck(
+            source,
+            Path::new("suite.bx"),
+            parse_xls_ir_package(ir).map_err(|e| e.to_string())?,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            xlsynth_bx::QuickCheckOptions {
+                cross_check_vastly,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(
+            report.tests[0].failure.as_deref(),
+            Some("suite.bx:11:5: test 'edge' at tick 2: IR assertion 'value_ok' failed: bad value")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn unsupported_native_layout_falls_back_only_without_a_cross_check() -> Result<(), String> {
+    let source = r#"block empty(clk, x: u8[0]) -> u8[0] {
+    reg q: u8[0] = zero!<u8[0]>();
+    q := x;
+    q
+}
+#[test] block empty_steps() {
+    let v = empty(zero!<u8[0]>());
+    tick!(rst: true);
+    assert_eq(v, zero!<u8[0]>());
+}
+"#;
+    assert_eq!(run(source)?.tests[0].failure, None);
+    let report = xlsynth_bx::run_tests_with_quickcheck(
+        source,
+        Path::new("suite.bx"),
+        empty_package("suite"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        xlsynth_bx::QuickCheckOptions {
+            cross_check_vastly: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(
+        report.tests[0].failure.as_deref(),
+        Some(
+            "suite.bx:6:15: test 'empty_steps' at tick 0: compiling BX test with Cranelift: unsupported PIR type: zero-length native C arrays are unsupported"
+        )
+    );
+    Ok(())
+}

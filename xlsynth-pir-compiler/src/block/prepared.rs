@@ -44,6 +44,7 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    settled: bool,
 }
 
 impl CompiledBlock {
@@ -96,6 +97,7 @@ impl CompiledBlock {
             pointers: Vec::with_capacity(compiler.param_layouts().len()),
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            settled: false,
         })
     }
 
@@ -151,7 +153,17 @@ impl CompiledBlock {
 impl PreparedBlockInstance<'_> {
     /// Advances one edge with inputs in the block's declared order.
     pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len())
+        self.tick_in_order(inputs, 0..self.inputs.len(), false)
+    }
+
+    /// Advances an edge on which the caller masks hardware assertions, for
+    /// example during synchronous reset. Bounds and write conflicts still
+    /// reject the edge, and reset pins must still be driven by the caller.
+    pub fn tick_with_assertions_masked(
+        &mut self,
+        inputs: &[IrValue],
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.tick_in_order(inputs, 0..self.inputs.len(), true)
     }
 
     /// Advances one edge with inputs in the order established by the binding.
@@ -166,16 +178,37 @@ impl PreparedBlockInstance<'_> {
             )
             .into());
         }
-        self.tick_in_order(inputs, binding.indices.iter().copied())
+        self.tick_in_order(inputs, binding.indices.iter().copied(), false)
     }
 
-    /// Stages input values, executes into private samples, then commits
-    /// registers and outputs.
-    fn tick_in_order(
+    /// Evaluates combinational outputs against current state without committing
+    /// writes or reporting edge events. Does not replace the last tick's
+    /// outputs.
+    pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
+        self.evaluate(inputs, 0..self.inputs.len())?;
+        self.settled = true;
+        Ok(())
+    }
+
+    /// Reads an output of the last settle. Starting a new evaluation or
+    /// restoring state invalidates these samples.
+    pub fn settled_output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
+        if !self.settled {
+            return Err(CompilerError::InvalidArgument(
+                "block outputs require a successful settle".into(),
+            )
+            .into());
+        }
+        self.load_output(index, &self.samples)
+    }
+
+    /// Runs the cycle function into the scratch result bank.
+    fn evaluate(
         &mut self,
         inputs: &[IrValue],
         order: impl Iterator<Item = usize>,
-    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+    ) -> Result<(), CompiledBlockError> {
+        self.settled = false;
         if inputs.len() != self.inputs.len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
@@ -218,7 +251,23 @@ impl PreparedBlockInstance<'_> {
                 &mut self.context,
             )?;
         }
-        let events = self.block.decode_events(self.context.result())?;
+        Ok(())
+    }
+
+    /// Stages input values, executes into private samples, then commits
+    /// registers and outputs.
+    fn tick_in_order(
+        &mut self,
+        inputs: &[IrValue],
+        order: impl Iterator<Item = usize>,
+        mask_assertions: bool,
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        self.evaluate(inputs, order)?;
+        let mut events = self.context.result();
+        if mask_assertions {
+            events.assertion_failures.clear();
+        }
+        let events = self.block.decode_events(events)?;
         self.block.plan.resolve_writes(
             |index| {
                 let field = &self.fields[index];
@@ -269,24 +318,34 @@ impl PreparedBlockInstance<'_> {
 
     /// Reads an owned, typed output from the last successful edge.
     pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
-        if index >= self.block.plan.outputs().len() {
-            return Err(CompilerError::InvalidArgument(format!(
-                "invalid block output index {index}"
-            ))
-            .into());
-        }
         if !self.has_outputs {
             return Err(CompilerError::InvalidArgument(
                 "block outputs require a successful tick".into(),
             )
             .into());
         }
+        self.load_output(index, &self.last_samples)
+    }
+
+    fn load_output(
+        &self,
+        index: usize,
+        storage: &NativeValueStorage,
+    ) -> Result<IrValue, CompiledBlockError> {
+        if index >= self.block.plan.outputs().len() {
+            return Err(CompilerError::InvalidArgument(format!(
+                "invalid block output index {index}"
+            ))
+            .into());
+        }
         let field = &self.fields[index];
-        // SAFETY: output fields prefix the native result tuple, whose storage
-        // remains intact until the next successful tick or restore.
-        Ok(unsafe {
-            read_ir_value_from_native(self.last_samples.as_ptr().add(field.offset), &field.layout)?
-        })
+        // SAFETY: both result banks use the compiler's verified tuple layout,
+        // with the block outputs first. The selected bank is initialized.
+        Ok(
+            unsafe {
+                read_ir_value_from_native(storage.as_ptr().add(field.offset), &field.layout)?
+            },
+        )
     }
 
     /// Reads an owned output through a port previously bound by this block.
@@ -332,6 +391,7 @@ impl PreparedBlockInstance<'_> {
         }
         mem::swap(&mut self.registers, &mut self.next_registers);
         self.has_outputs = false;
+        self.settled = false;
         Ok(())
     }
 }

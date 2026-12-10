@@ -141,3 +141,32 @@ fn output_and_register_commit_is_atomic_and_restore_discards_old_outputs() {
         expected.next_state.values()
     );
 }
+
+#[test]
+fn settle_observes_current_state_without_writing_or_replacing_edge_outputs() {
+    let package = Parser::new(TWO_REGISTERS)
+        .parse_and_validate_package()
+        .unwrap();
+    let code = CompiledBlock::compile(&package, "dut").unwrap();
+    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let initial = instance.snapshot().unwrap();
+    let data = IrValue::make_ubits(8, 13).unwrap();
+    let mut inputs = [data.clone(), IrValue::bool(true), IrValue::bool(false)];
+    instance.settle(&inputs).unwrap();
+    assert_eq!(instance.settled_output(0).unwrap(), initial.values()[0]);
+    assert!(instance.output(0).is_err());
+    instance.tick(&inputs).unwrap();
+    assert!(instance.settled_output(0).is_err());
+
+    // A write conflict matters only at an edge.
+    inputs[2] = IrValue::bool(true);
+    instance.settle(&inputs).unwrap();
+    assert_eq!(instance.settled_output(0).unwrap(), data);
+    assert_eq!(instance.output(0).unwrap(), initial.values()[0]);
+    assert!(instance.tick(&inputs).is_err());
+    assert!(instance.settled_output(0).is_err());
+    assert_eq!(instance.snapshot().unwrap().values(), [data.clone(), data]);
+    instance.settle(&inputs).unwrap();
+    instance.restore(&initial).unwrap();
+    assert!(instance.settled_output(0).is_err());
+}

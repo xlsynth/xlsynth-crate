@@ -477,6 +477,11 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
     let bx_args = ["bx-test", "suite.bx", "--link-ir=loop.ir"];
     let mut args = bx_args.to_vec();
     args.push(small);
+    assert_eq!(
+        stdout(root, &args)?,
+        "test sample ... ok\n1 passed; 0 failed\n"
+    );
+    args.push("--cross-check-vastly");
     let rejected = driver(root, &args)?;
     assert_eq!(rejected.status.code(), Some(1));
     assert_eq!(
@@ -485,12 +490,10 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
     );
     assert_eq!(
         String::from_utf8(rejected.stderr)?,
-        format!(
-            "suite.bx:2:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
-        )
+        "suite.bx:2:15: test 'sample' at tick 0: expanding calls in block 'bx_test_sample' exceeds the budget of 5 additional IR nodes\nxlsynth-driver: bx-test: BX tests failed\n"
     );
     let mut args = bx_args.to_vec();
-    args.push(sufficient);
+    args.extend([sufficient, "--cross-check-vastly"]);
     assert_eq!(
         stdout(root, &args)?,
         "test sample ... ok\n1 passed; 0 failed\n"
