@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru_block::{arb_lru_core, br_arb_lru};
+use arb_lru_model::{initial, pairs, step, valid, width};
+
+#[invariant]
+block single_requester(clk, rst, enable: bool, request: u1) -> bool {
+    let arbiter = br_arb_lru(enable, request);
+    arbiter.grant == request
+}
+
+// Compare the complete order and live grant, including on disabled edges
+// and later resets. Requests may drop and reassert at any time.
+block order_and_service<N: u32>(clk, enable: bool, request: bits[N]) -> bool {
+    let (priority, grant) = arb_lru_core<N>(enable, request);
+    reg rank: bits[width(N)][N] = initial<N>();
+    let (expected, next) = step<N>(rank, enable, request);
+    rank := next;
+    let matches = valid<N>(rank) && priority == pairs<N>(rank) && grant == expected;
+
+    // Count enabled losses between enabled grants, even across gaps in
+    // requests. Each loss moves a rival behind the lane. Its rank cannot
+    // decrease until it wins or reset restores the initial order.
+    reg losses: bits[width(N)][N] = zero!<bits[width(N)][N]>();
+    if enable {
+        losses := map(0..N, |i| {
+            if grant[i+:u1] { 0 }
+            else if request[i+:u1] { losses[i] + 1 } else { losses[i] }
+        });
+    }
+    for (i, ok): (u32, bool) in 0..N {
+        let due = (losses[i] as u32) == N - 1 && request[i+:u1];
+        ok && losses[i] <= rank[i] && (!due || grant[i+:u1])
+    }(matches)
+}
+
+#[invariant]
+block two_requesters(clk, rst, enable: bool, request: u2) -> bool {
+    let ok = order_and_service<2>(enable, request);
+    ok
+}
+
+#[invariant]
+block five_requesters(clk, rst, enable: bool, request: u5) -> bool {
+    let ok = order_and_service<5>(enable, request);
+    ok
+}
+
+#[invariant]
+block six_requesters(clk, rst, enable: bool, request: u6) -> bool {
+    let ok = order_and_service<6>(enable, request);
+    ok
+}

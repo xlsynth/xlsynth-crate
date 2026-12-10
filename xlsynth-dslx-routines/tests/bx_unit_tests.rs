@@ -139,6 +139,14 @@ fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn lru_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "arb_lru_test",
+        &["single_requester", "sparse_requests_hold_and_reset"],
+    )
+}
+
+#[test]
 fn multi_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("arb_multi_rr_test", &["wrap_hold_and_reset"])
 }
