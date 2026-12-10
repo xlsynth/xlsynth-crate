@@ -4,6 +4,7 @@
 //! functions and synchronous blocks.
 
 pub mod aot;
+mod batch;
 pub mod block;
 
 use std::cmp::Reverse;
@@ -343,6 +344,7 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
+    _batches: batch::Plan,
     module: Option<JITModule>,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -486,11 +488,22 @@ impl PirFunctionCompiler {
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
         let planned = plan_reachable_functions(package, top, schedule)?;
+        let mut scratch_byte_count = planned.scratch_byte_count;
         let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
         })?;
 
-        let mut builder = JITBuilder::new(default_libcall_names())
+        let batches = match (schedule, package) {
+            (NodeSchedule::Interpreter, Some(p)) => {
+                batch::Plan::new(p, top, &top_plan.order, &mut scratch_byte_count)
+            }
+            _ => batch::Plan::default(),
+        };
+        let flags = match schedule {
+            NodeSchedule::Interpreter => &[("opt_level", "speed")][..],
+            NodeSchedule::PressureAware => &[],
+        };
+        let mut builder = JITBuilder::with_flags(flags, default_libcall_names())
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
         builder.symbol(
             "xlsynth_pir_record_assert",
@@ -554,6 +567,7 @@ impl PirFunctionCompiler {
         }
         for function_name in &planned.function_names {
             let plan = &planned.plans[function_name];
+            let top_level = function_name == &top.name;
             let mut context = module.make_context();
             context.func.signature = signature.clone();
             let runtime_callbacks =
@@ -566,6 +580,7 @@ impl PirFunctionCompiler {
                 let mut function_builder =
                     FunctionBuilder::new(&mut context.func, &mut function_builder_context);
                 lower_function(
+                    top_level.then_some(&batches),
                     plan.function,
                     &plan.order,
                     &plan.param_layouts,
@@ -599,8 +614,9 @@ impl PirFunctionCompiler {
             param_layouts: top_plan.param_layouts.clone(),
             result_layout: top_plan.result_layout.clone(),
             metadata: planned.metadata,
-            scratch_byte_count: planned.scratch_byte_count,
-            scratch_alignment: planned.scratch_alignment,
+            scratch_byte_count,
+            _batches: batches,
+            scratch_alignment: planned.scratch_alignment.max(8),
         })
     }
 
@@ -1224,6 +1240,7 @@ fn define_object_function(
         let mut function_builder =
             FunctionBuilder::new(&mut context.func, &mut function_builder_context);
         lower_function(
+            None,
             plan.function,
             &plan.order,
             &plan.param_layouts,
@@ -2917,6 +2934,7 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
+    batches: Option<&batch::Plan>,
     function: &ir::Fn,
     order: &[NodeRef],
     param_layouts: &[NativeValueLayout],
@@ -2960,6 +2978,19 @@ fn lower_function(
     for node_ref in order {
         let node = function.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
+        if let (Some(plan), NodePayload::Invoke { operands, .. }) = (batches, &node.payload)
+            && let Some(result) = plan.invoke(
+                builder,
+                scratch_pointer,
+                *node_ref,
+                operands,
+                &values,
+                &layout,
+            )?
+        {
+            values[node_ref.index] = Some(result);
+            continue;
+        }
         let value = match &node.payload {
             NodePayload::Param => {
                 let param_index = parameter_indices.get(node_ref).copied().ok_or_else(|| {

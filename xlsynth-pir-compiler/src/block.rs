@@ -12,15 +12,17 @@
 //! observers are available through the PIR interpreter.
 
 mod prepared;
+mod rows;
 pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
 
 use thiserror::Error;
 use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::simplify_wiring;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockState, PreparedBlock,
     RegisterInit,
 };
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{Package, PackageMember};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_verify::verify_package;
@@ -60,14 +62,23 @@ impl BlockCompilation {
 
     /// Generates executable code for the previously prepared block and its
     /// callees.
-    pub fn compile(self) -> Result<CompiledBlock, CompiledBlockError> {
+    pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
+        let mut cycle = self.plan.function().clone();
+        let rows = rows::project(&self.plan, &mut cycle);
+        simplify_wiring(&mut cycle);
+        for member in &mut self.package.members {
+            if let PackageMember::Function(f) = member {
+                simplify_wiring(f);
+            }
+        }
         let compiler = PirFunctionCompiler::compile_functions(
             Some(&self.package),
-            self.plan.function(),
+            &cycle,
             NodeSchedule::Interpreter,
         )?;
         Ok(CompiledBlock {
             plan: self.plan,
+            rows,
             compiler,
         })
     }
@@ -77,6 +88,7 @@ impl BlockCompilation {
 pub struct CompiledBlock {
     plan: PreparedBlock,
     compiler: PirFunctionCompiler,
+    rows: Vec<Option<Box<rows::Write>>>,
 }
 
 impl CompiledBlock {
@@ -126,6 +138,23 @@ impl CompiledBlock {
     ) -> Result<BlockCycleResult, CompiledBlockError> {
         self.plan.validate_state(state)?;
         self.plan.validate_inputs(inputs)?;
+        if !self.rows.is_empty() {
+            // The native result contains pending writes. Use the same commit
+            // logic as tick to reconstruct owned state for the step interface.
+            let mut instance = self.prepare_instance_with_options(
+                RegisterInit::Supplied(state.values().to_vec()),
+                options,
+            )?;
+            let events = instance.tick(inputs)?;
+            return Ok(BlockCycleResult {
+                outputs: (0..self.outputs().len())
+                    .map(|i| instance.output(i))
+                    .collect::<Result<_, _>>()?,
+                next_state: instance.snapshot()?,
+                trace_messages: events.trace_messages,
+                cover_counts: events.cover_counts,
+            });
+        }
         let args = inputs.iter().chain(state.values());
         let mut context =
             ExecutionContext::new_in_execution_order(self.compiler.metadata(), options);
@@ -186,3 +215,6 @@ impl CompiledBlock {
             .check_events(assertions, assumptions, traces, covers)?)
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;

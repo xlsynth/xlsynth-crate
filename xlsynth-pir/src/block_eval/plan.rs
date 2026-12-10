@@ -25,6 +25,7 @@ use crate::random_inputs::generate_uniform_value_with_rng;
 pub struct PreparedBlock {
     pub(super) prepared: Prepared,
     owner: Arc<()>,
+    unconditional_writes: Option<Vec<usize>>,
     origin_by_id: HashMap<usize, usize>,
 }
 
@@ -76,7 +77,18 @@ impl PreparedBlock {
             })
             .map(|(i, node)| (node.text_id, i))
             .collect();
+        // A register without controls has a fixed data source. When all
+        // registers have exactly one such write, no edge can have a conflict.
+        let unconditional_writes = prepared
+            .updates
+            .iter()
+            .map(|update| match update.writes.as_slice() {
+                [write] if update.reset.is_none() && write.enable.is_none() => Some(write.data),
+                _ => None,
+            })
+            .collect();
         Ok(Self {
+            unconditional_writes,
             prepared,
             owner: Arc::new(()),
             origin_by_id,
@@ -187,6 +199,16 @@ impl PreparedBlock {
         }
     }
 
+    /// Each register and its dedicated write-data field in the cycle tuple.
+    /// Multiple ports on the same register have distinct sample indices.
+    pub fn register_write_samples(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.prepared
+            .updates
+            .iter()
+            .enumerate()
+            .flat_map(|(reg, update)| update.writes.iter().map(move |write| (reg, write.data)))
+    }
+
     /// Resolve all writes using reset and enable bits from the projected
     /// result.
     ///
@@ -198,6 +220,12 @@ impl PreparedBlock {
         mut sample_bit: impl FnMut(usize) -> bool,
         mut select: impl FnMut(usize, BlockRegisterSource<'a>),
     ) -> Result<(), BlockEvalError> {
+        if let Some(slots) = &self.unconditional_writes {
+            for (reg, &slot) in slots.iter().enumerate() {
+                select(reg, BlockRegisterSource::Sample(slot));
+            }
+            return Ok(());
+        }
         for (index, update) in self.prepared.updates.iter().enumerate() {
             if let Some((sample, active_low, value)) = &update.reset
                 && sample_bit(*sample) != *active_low

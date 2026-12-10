@@ -44,6 +44,7 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    pending: Vec<(usize, &'block super::rows::Write)>,
 }
 
 impl CompiledBlock {
@@ -96,6 +97,7 @@ impl CompiledBlock {
             pointers: Vec::with_capacity(compiler.param_layouts().len()),
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            pending: Vec::with_capacity(if self.rows.is_empty() { 0 } else { regs.len() }),
         })
     }
 
@@ -219,6 +221,7 @@ impl PreparedBlockInstance<'_> {
             )?;
         }
         let events = self.block.decode_events(self.context.result())?;
+        self.pending.clear();
         self.block.plan.resolve_writes(
             |index| {
                 let field = &self.fields[index];
@@ -236,6 +239,11 @@ impl PreparedBlockInstance<'_> {
             |reg, source| {
                 let destination = &mut self.next_registers[reg];
                 match source {
+                    // Defer the swap so that a disabled port can hold a large
+                    // RAM in place even if a later register reports a conflict.
+                    BlockRegisterSource::Hold if !self.block.rows.is_empty() => {
+                        self.pending.push((reg, &super::rows::Write::Hold))
+                    }
                     BlockRegisterSource::Hold => destination
                         .words
                         .copy_from_slice(&self.registers[reg].words),
@@ -246,6 +254,10 @@ impl PreparedBlockInstance<'_> {
                         destination.words.copy_from_slice(&reset.words);
                     }
                     BlockRegisterSource::Sample(index) => {
+                        if let Some(Some(write)) = self.block.rows.get(index) {
+                            self.pending.push((reg, write));
+                            return;
+                        }
                         let field = &self.fields[index];
                         // SAFETY: preparation verifies write data has the
                         // register's type. The sampled field and independently
@@ -261,6 +273,10 @@ impl PreparedBlockInstance<'_> {
                 }
             },
         )?;
+        for &(reg, write) in &self.pending {
+            write.commit(&mut self.registers[reg], &self.samples, self.fields);
+            mem::swap(&mut self.registers[reg], &mut self.next_registers[reg]);
+        }
         mem::swap(&mut self.registers, &mut self.next_registers);
         mem::swap(&mut self.samples, &mut self.last_samples);
         self.has_outputs = true;
