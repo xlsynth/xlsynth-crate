@@ -153,6 +153,15 @@ fn arb_rr_quickchecks_prove() {
 }
 
 #[test]
+fn arb_pri_rr_orders_requests_and_advances_highest_priority_contenders() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("arb_pri_rr_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn arb_lru_preserves_total_order_and_advances_waiting_requesters() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

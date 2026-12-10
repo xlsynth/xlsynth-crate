@@ -144,6 +144,17 @@ fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn priority_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "arb_pri_rr_test",
+        &[
+            "shared_cursor_hold_and_reset",
+            "unused_encoding_matches_bedrock",
+        ],
+    )
+}
+
+#[test]
 fn lru_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_lru_test",
