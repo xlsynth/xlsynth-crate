@@ -693,11 +693,9 @@ block nested(clk, x: Wrap<Byte>) -> (Byte, Wrap<Byte>) {
     // Catches: collapsing two aliases because their checked BX layouts match.
     #[test]
     fn checked_bx_layout_preserves_each_written_dslx_alias() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("ops.x"),
-            "pub struct Packet { data: u8 } pub type First = Packet; pub type Second = Packet;",
-        )?;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/bx/checked_bx_layout_preserves_each_written_dslx_alias");
+
         let compiled = compile_bx(
             "example",
             r#"
@@ -710,7 +708,7 @@ block demo(clk, p: Envelope) -> Pair { p.items[u32:0] }
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![dir.as_path()],
                 ..Default::default()
             },
         )?;
@@ -744,11 +742,9 @@ block demo(clk, p: Envelope) -> Pair { p.items[u32:0] }
     // Catches: losing the DSLX name across nested scopes or mixed arguments.
     #[test]
     fn nested_type_arguments_retain_the_written_import() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("ops.x"),
-            "pub struct Packet<N: u32> { data: uN[N] }",
-        )?;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/bx/nested_type_arguments_retain_the_written_import");
+
         let compiled = compile_bx(
             "example",
             r#"
@@ -760,7 +756,7 @@ block demo(clk, x: Batch<2, ops::Packet<{4 + 4}>>) -> u8 { x.entries[u32:0].item
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![dir.as_path()],
                 ..Default::default()
             },
         )?;

@@ -29,27 +29,26 @@ fn bx_bundle(source: &str) -> LeanBlockBundle {
     .unwrap()
 }
 
+fn test_input(relative: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/block_native")
+        .join(relative)
+}
+
 // Verifies: Imported public records expose their private nested field type.
 // Catches: dropping private types that a public helper needs.
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn imported_packet_keeps_private_field_type() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        r#"
-struct Internal { value: u8 }
-pub struct Packet { inner: Internal }
-pub fn pick(x: Packet) -> u8 { x.inner.value }
-"#,
-    )?;
+    let dir = test_input("imported_packet_keeps_private_field_type");
+
     let mut bundle = compile_bx(
         "design",
         "use ops; block demo(clk, p: ops::Packet) -> u8 { ops::pick(p) }",
         xlsynth_bx::empty_package("example"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?
@@ -101,13 +100,8 @@ fn bx_module_and_struct_names_can_coincide_with_a_lean_declaration() -> Result<(
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn bx_preserves_each_imported_struct_spelling_in_either_port_order() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::create_dir(dir.path().join("left"))?;
-    fs::write(
-        dir.path().join("left/ops.x"),
-        "pub struct Packet { data: u8 } pub type Message = Packet; pub type Data = Packet;
-         pub struct Other { data: u8 }",
-    )?;
+    let inputs = test_input("bx_preserves_each_imported_struct_spelling_in_either_port_order");
+
     // The checked BX type is identical for direct, message and data. Their
     // Lean annotations must still reflect the type named at each source site.
     for params in [
@@ -126,7 +120,7 @@ fn bx_preserves_each_imported_struct_spelling_in_either_port_order() -> Result<(
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &xlsynth_bx::ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![inputs.as_path()],
                 ..Default::default()
             },
         )?
@@ -168,11 +162,8 @@ example (q : State) (x : Input) :
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn shared_wrapper_retains_both_imported_aliases() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        "pub struct Packet { data: u8 } pub type First = Packet; pub type Second = Packet;",
-    )?;
+    let dir = test_input("shared_wrapper_retains_both_imported_aliases");
+
     for params in [
         "a: Wrap<ops::First>, b: Wrap<ops::Second>",
         "b: Wrap<ops::Second>, a: Wrap<ops::First>",
@@ -188,7 +179,7 @@ fn shared_wrapper_retains_both_imported_aliases() -> Result<()> {
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &xlsynth_bx::ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![dir.as_path()],
                 ..Default::default()
             },
         )?
@@ -300,12 +291,8 @@ open XLS.ops
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn imported_parametric_structs_preserve_bx_interface_types() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        "pub struct Packet<N: u32> { zebra: uN[N], apple: uN[N] }
-         pub struct Pair<N: u32> { wide: Packet<N>, narrow: Packet<4> }",
-    )?;
+    let inputs = test_input("imported_parametric_structs_preserve_bx_interface_types");
+
     let compiled = compile_bx(
         "design",
         r#"
@@ -326,7 +313,7 @@ block nested(clk, small: Envelope<4>, large: Envelope<8>) -> ops::Pair<{4 + 4}> 
         xlsynth_bx::empty_package("example"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![inputs.as_path()],
             ..Default::default()
         },
     )?;
@@ -374,16 +361,8 @@ example (q : State) (x : Input) : observe q x = (x.large.item, x.small.item) := 
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn imported_struct_alias_survives_bx_register_and_nested_ports() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        r#"
-pub struct Packet { zebra: u8, apple: u8 }
-pub type Inner = Packet;
-pub type Alias = Inner;
-pub fn id(x: Alias) -> Alias { x }
-"#,
-    )?;
+    let dir = test_input("imported_struct_alias_survives_bx_register_and_nested_ports");
+
     let mut bundle = compile_bx(
         "design",
         r#"
@@ -398,7 +377,7 @@ block hold(clk, src: Envelope) -> (ops::Alias, u8) {
         xlsynth_bx::empty_package("example"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?
@@ -429,14 +408,8 @@ example (q : State) (x : Input) : observe q x = (q.stored, x.src.item.zebra) := 
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn bx_and_imported_dslx_fields_keep_their_source_names() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("field0.x"),
-        r#"
-pub struct Packet { Packet: u8, recOn: u8, valid: bool }
-pub fn read(p: Packet) -> u8 { p.recOn }
-"#,
-    )?;
+    let dir = test_input("bx_and_imported_dslx_fields_keep_their_source_names");
+
     let compiled = compile_bx(
         "design",
         r#"
@@ -452,7 +425,7 @@ block monitor(clk, p: field0::Packet, other: Packet, report: Report) -> Result {
         xlsynth_bx::empty_package("linked_ir"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?;
@@ -486,18 +459,15 @@ example (q : XlsBlock.State) (x : XlsBlock.Input) :
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn selected_bx_block_and_dslx_function_share_a_module() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("common.x"),
-        "pub fn inc(x: u8) -> u8 { x + u8:1 }",
-    )?;
+    let dir = test_input("selected_bx_block_and_dslx_function_share_a_module");
+
     let mut bundle = compile_bx(
         "common",
         "use common; block controller(clk, x: u8) -> u8 { common::inc(x) }",
         xlsynth_bx::empty_package("pkg"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?
@@ -520,8 +490,8 @@ example (q : XlsReadable.State) (x : XlsReadable.Input) :
 #[test]
 #[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn bx_library_record_keeps_its_declaring_module() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("lib.bx"), "pub struct Packet { value: u8 }")?;
+    let dir = test_input("library_record");
+
     let mut bundle = compile_bx(
         "design",
         "use lib; struct Packet { count: u8 }
@@ -529,7 +499,7 @@ fn bx_library_record_keeps_its_declaring_module() -> Result<()> {
         xlsynth_bx::empty_package("pkg"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?
@@ -550,10 +520,10 @@ example (x : XlsReadable.Input) : XLS.design.Packet := x.q
 // Negative test: Reject a BX type and DSLX helper with the same qualified name.
 #[test]
 fn bx_library_record_conflicts_with_a_dslx_declaration_of_the_same_name() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("lib.bx"), "pub struct Packet { value: u8 }")?;
+    let dir = test_input("library_record");
+
     let options = xlsynth_bx::ImportOptions {
-        additional_search_paths: vec![dir.path()],
+        additional_search_paths: vec![dir.as_path()],
         ..Default::default()
     };
     let emit = |function| {
@@ -589,46 +559,8 @@ fn bx_library_record_conflicts_with_a_dslx_declaration_of_the_same_name() -> Res
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn callable_children_keep_their_source_names() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let pkg = dir.path().join("pkg");
-    fs::create_dir_all(pkg.join("a"))?;
-    fs::write(
-        pkg.join("a.x"),
-        "
-        pub fn f(x: u8) -> u8 { x + u8:1 }
-        pub fn arr(x: u8) -> u8[1] { [x] }
-        pub fn plain(x: u8) -> u8 { x }
-    ",
-    )?;
-    fs::write(
-        pkg.join("a/f.x"),
-        "
-        import pkg.a as parent;
-        pub fn eq_1(x: u8) -> u8 { parent::f(x) + u8:2 }
-    ",
-    )?;
-    fs::write(
-        pkg.join("a/arr.x"),
-        "
-        import pkg.a as parent;
-        pub fn _proof_1(x: u8) -> u8[1] { parent::arr(x) }
-    ",
-    )?;
-    fs::write(
-        pkg.join("a/plain.x"),
-        "
-        import pkg.a as parent;
-        pub fn hcongr_one(x: u8) -> u8 { parent::plain(x) }
-        pub fn eq_def(x: u8) -> u8 { x }
-    ",
-    )?;
-    // The selected block is emitted after this child. Its abbreviation
-    // reserves equation names just as a helper definition does.
-    fs::write(
-        pkg.join("a/controller.x"),
-        "pub fn eq_unfold(x: u8) -> u8 { x }",
-    )?;
-    fs::write(pkg.join("_root_.x"), "pub fn id(x: u8) -> u8 { x }")?;
+    let inputs = test_input("callable_children_keep_their_source_names");
+
     let mut bundle = compile_bx(
         "pkg.a",
         "
@@ -641,7 +573,7 @@ fn callable_children_keep_their_source_names() -> Result<()> {
         xlsynth_bx::empty_package("pkg"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![inputs.as_path()],
             ..Default::default()
         },
     )?
@@ -678,15 +610,15 @@ example : (XlsBlock.observe {} {x := 7}).out_0 = 10 := rfl
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn selected_block_can_use_a_helpers_congruence_theorem_name() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("a.x"), "pub fn f(x: u8) -> u8 { x + u8:1 }")?;
+    let dir = test_input("selected_block_can_use_a_helpers_congruence_theorem_name");
+
     let mut bundle = compile_bx(
         "a.f",
         "use a; block hcongr_1(clk, x: u8) -> u8 { a::f(x) }",
         xlsynth_bx::empty_package("pkg"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         },
     )?
@@ -711,11 +643,8 @@ example (q : XlsReadable.State) (x : XlsReadable.Input) :
 // Catches: Reserving unused names or missing an emitted alias target collision.
 #[test]
 fn module_owner_can_be_shared_by_disjoint_bx_and_dslx_declarations() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("bus.x"),
-        "pub struct Packet { data: u8 } pub type Message = Packet;",
-    )?;
+    let dir = test_input("module_owner_can_be_shared_by_disjoint_bx_and_dslx_declarations");
+
     let emit = |source| {
         compile_bx(
             "bus",
@@ -723,7 +652,7 @@ fn module_owner_can_be_shared_by_disjoint_bx_and_dslx_declarations() -> Result<(
             xlsynth_bx::empty_package("linked_ir"),
             Default::default(),
             &xlsynth_bx::ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![dir.as_path()],
                 ..Default::default()
             },
         )?
@@ -852,14 +781,10 @@ fn module_owner_is_shared_by_transitive_imports() -> Result<()> {
 // Negative test: Reject duplicate unused modules on either DSLX import path.
 #[test]
 fn module_owner_cannot_come_from_independent_dslx_inputs() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("common.x"), "pub fn get() -> u8 { u8:3 }")?;
-    fs::write(
-        dir.path().join("wrapper.x"),
-        "import common; pub fn get() -> u8 { common::get() }",
-    )?;
+    let dir = test_input("module_owner_cannot_come_from_independent_dslx_inputs");
+
     let options = xlsynth_bx::ImportOptions {
-        additional_search_paths: vec![dir.path()],
+        additional_search_paths: vec![dir.as_path()],
         ..Default::default()
     };
     for (name, source, import) in [
@@ -870,7 +795,7 @@ fn module_owner_cannot_come_from_independent_dslx_inputs() -> Result<()> {
             "use wrapper::get;",
         ),
     ] {
-        let mut imports = xlsynth::dslx::ImportData::new(None, &[dir.path()]);
+        let mut imports = xlsynth::dslx::ImportData::new(None, &[dir.as_path()]);
         let module =
             xlsynth::dslx::parse_and_typecheck(source, &format!("{name}.x"), name, &mut imports)?;
         let compiled = xlsynth_lean::block::compile_bx_with_dslx(
@@ -1607,17 +1532,8 @@ example (q : State) (x : Input) :
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn nested_helper_calls() {
-    let modules = tempfile::tempdir().unwrap();
-    fs::write(
-        modules.path().join("left_side.x"),
-        r#"
-pub struct Packet { base: u8, delta: u4 }
-pub fn advance(command: Packet) -> Packet {
-    Packet { base: command.base + signex(command.delta, command.base), ..command }
-}
-"#,
-    )
-    .unwrap();
+    let modules = test_input("nested_helper_calls");
+
     let source = r#"
 import left_side as foreign;
 struct Packet { left: u8, right: u4 }
@@ -1642,7 +1558,7 @@ block pipeline(clk, packet: Packet) -> u8 {
     result.0
 }
 "#;
-    let mut bundle = checked_helper_bundle(bx, source, &[modules.path()]).unwrap();
+    let mut bundle = checked_helper_bundle(bx, source, &[modules.as_path()]).unwrap();
     bundle.files.push((
         "CheckCalls.lean".into(),
         r#"
@@ -1998,18 +1914,8 @@ block router(clk, fresh: bool, incoming: u2, a: bool, b: bool, c: bool) -> bool 
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn imported_parametric_helpers_preserve_instances() {
-    let modules = tempfile::tempdir().unwrap();
-    let packets = r#"
-#![feature(generics)]
-pub struct Packet<N: u32> { value: bits[N], enabled: bool }
-pub struct Fallback<N: u32> { value: bits[N], enabled: bool }
-pub fn choose<N: u32>(packet: Packet<N>, fallback: bits[N]) -> Packet<N> {
-    Packet<N> { value: if packet.enabled { packet.value } else { fallback }, ..packet }
-}
-pub fn bias<K: u32>(x: u6) -> u6 { x + (K as u6) }
-pub fn passthrough<T: type>(x: T) -> T { x }
-"#;
-    std::fs::write(modules.path().join("packets.x"), packets).unwrap();
+    let modules = test_input("imported_parametric_helpers_preserve_instances");
+
     let source = r#"
 import packets;
 struct Packet { current: u6 }
@@ -2036,7 +1942,7 @@ block select_values(clk, small: u5, large: u6, fallback: u5) -> u6 {
     result.0
 }
 "#;
-    let mut bundle = checked_helper_bundle(bx, source, &[modules.path()]).unwrap();
+    let mut bundle = checked_helper_bundle(bx, source, &[modules.as_path()]).unwrap();
     bundle.files.push((
         "Check.lean".into(),
         r#"import ReadableCorrespondence
@@ -2493,22 +2399,11 @@ fn checked_nonzero_range() -> xlsynth::dslx::TypecheckedModule {
 #[test]
 #[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
 fn bx_imported_loop_executes_the_renamed_body() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    fs::write(
-        root.path().join("sum.x"),
-        r#"
-struct Row { value: u8 }
-pub fn lanes(xs: u8[3]) -> u8 {
-    let row = for (lane, carry): (u32, Row) in u32:1..u32:3 {
-        Row { value: carry.value + xs[lane] }
-    }(Row { value: u8:0 });
-    row.value
-}
-"#,
-    )?;
+    let root = test_input("bx_imported_loop_executes_the_renamed_body");
+
     let source = "use sum; block rows(clk, xs: u8[3]) -> u8 { sum::lanes(xs) }";
     let imports = xlsynth_bx::ImportOptions {
-        additional_search_paths: vec![root.path()],
+        additional_search_paths: vec![root.as_path()],
         ..Default::default()
     };
     let plain = compile_bx(
