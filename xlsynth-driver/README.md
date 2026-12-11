@@ -3956,6 +3956,8 @@ invoke Lean.
 ### `g8r-lean-check`
 
 Runs a supplied Lean proof body against a directory from `g8r-lean-prepare`.
+See [Writing Lean proofs](../xlsynth-lean/README.md#writing-lean-proofs)
+for guidance on choosing tactics.
 
 ```shell
 xlsynth-driver g8r-lean-check \
