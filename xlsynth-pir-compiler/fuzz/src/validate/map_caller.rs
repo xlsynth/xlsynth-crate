@@ -213,14 +213,14 @@ fn inline_copy(b: &mut FuncCursor, output: Value, results: Value, bytes: i32) {
 
 #[cfg(test)]
 mod tests {
-    use cranelift_codegen::ir::InstructionData;
+    use cranelift_codegen::ir::{ExtFuncData, InstructionData, LibCall, UserExternalName};
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir_compiler::lower_package_to_clif;
 
     use super::*;
 
-    #[test]
-    fn rejects_wrong_count_stride_scratch_and_call_arguments() {
+    /// A short scalar loop with unequal element strides.
+    fn scalar_map() -> PackageClif {
         let package = Parser::new(
             r#"package test
 
@@ -235,7 +235,12 @@ top fn f(xs: bits[17][15] id=3) -> bits[7][15] {
         )
         .parse_and_validate_package()
         .unwrap();
-        let mut code = lower_package_to_clif(&package).unwrap();
+        lower_package_to_clif(&package).unwrap()
+    }
+
+    #[test]
+    fn rejects_wrong_count_stride_scratch_and_call_arguments() {
+        let mut code = scalar_map();
         assert!(matches!(
             check(&code, 15, 17, 7).unwrap(),
             Target::Scalar(..)
@@ -269,6 +274,93 @@ top fn f(xs: bits[17][15] id=3) -> bits[7][15] {
             verify_function(&f, &settings::Flags::new(settings::builder())).unwrap();
             code.functions.insert(code.entry, f);
             assert!(matches!(check(&code, 15, 17, 7), Err(Failure(_))));
+        }
+    }
+
+    /// Exercise the indirect call even on compiler revisions without batching.
+    /// Only the runner address and kernel signature are needed to check the
+    /// caller.
+    #[test]
+    fn batch_caller_checks_runner_kernel_and_stride_order() {
+        let mut code = scalar_map();
+        let original = code.entry_function();
+        let mut caller =
+            Function::with_name_signature(original.name.clone(), original.signature.clone());
+        let word = AbiParam::new(types::I64);
+        let mut sig = Signature::new(caller.signature.call_conv);
+        sig.params = vec![word; 2];
+        let mut kernel = Function::new();
+        kernel.signature = sig.clone();
+        let kernel_id = 10;
+        let name = caller.declare_imported_user_function(UserExternalName {
+            namespace: 0,
+            index: kernel_id,
+        });
+        let kernel_sig = caller.import_signature(sig.clone());
+        let kernel_ref = caller.import_function(ExtFuncData {
+            name: ExternalName::User(name),
+            signature: kernel_sig,
+            colocated: true,
+            patchable: false,
+        });
+        sig.params = vec![word; 6];
+        let run = caller.import_signature(sig.clone());
+        sig.params = vec![word; 3];
+        sig.returns.push(word);
+        let copy_sig = caller.import_signature(sig);
+        let copy = caller.import_function(ExtFuncData {
+            name: ExternalName::LibCall(LibCall::Memmove),
+            signature: copy_sig,
+            colocated: false,
+            patchable: false,
+        });
+
+        // bits[17][73] -> bits[7][73] uses four input bytes and one output byte
+        // per lane.
+        let mut b = FuncCursor::new(&mut caller);
+        let block = b.func.dfg.make_block();
+        b.insert_block(block);
+        let [table, out, scratch, _] =
+            std::array::from_fn(|_| b.func.dfg.append_block_param(block, types::I64));
+        let input = b.ins().load(types::I64, MemFlags::new(), table, 0);
+        let results = b.ins().iadd_imm(scratch, 8);
+        let runner = b.ins().iconst(types::I64, 1234);
+        let entry = b.ins().func_addr(types::I64, kernel_ref);
+        let [count, src, dst] = [73, 4, 1].map(|v| b.ins().iconst(types::I64, v));
+        let call = b
+            .ins()
+            .call_indirect(run, runner, &[entry, input, results, count, src, dst]);
+        let bytes = b.ins().iconst(types::I64, 73);
+        b.ins().call(copy, &[out, results, bytes]);
+        let status = b.ins().iconst(types::I32, 0);
+        b.ins().return_(&[status]);
+
+        code.scratch_bytes = 8 + 73;
+        code.batch_run = Some(1234);
+        code.functions.insert(kernel_id, kernel);
+        code.functions.insert(code.entry, caller.clone());
+        assert!(matches!(
+            check(&code, 73, 17, 7).unwrap(),
+            Target::Batch(10)
+        ));
+
+        let mut address = caller.clone();
+        address
+            .dfg
+            .replace(caller.dfg.value_def(runner).inst().unwrap())
+            .iconst(types::I64, 1235);
+        let mut callee = caller.clone();
+        let other = callee.declare_imported_user_function(UserExternalName {
+            namespace: 0,
+            index: 11,
+        });
+        callee.dfg.ext_funcs[kernel_ref].name = ExternalName::User(other);
+        // The first operand is the indirect call address.
+        caller.dfg.inst_args_mut(call).swap(5, 6);
+        for mutant in [address, callee, caller] {
+            verify_function(&mutant, &settings::Flags::new(settings::builder())).unwrap();
+            code.functions.insert(code.entry, mutant);
+            assert!(matches!(check(&code, 73, 17, 7), Err(Failure(_))));
         }
     }
 }

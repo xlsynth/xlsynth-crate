@@ -12,7 +12,7 @@ use cranelift_codegen::isa::CallConv;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_parser::Parser;
-use xlsynth_pir_compiler::lower_to_clif;
+use xlsynth_pir_compiler::{lower_package_to_clif, lower_to_clif};
 
 use super::{Finding, abi, check};
 
@@ -307,14 +307,17 @@ top fn f(xs: bits[257][65] id=36) -> bits[321][65] {
     let f = package.get_fn("body").unwrap();
     super::prove(f).unwrap();
     let lowering = super::prove_map(&package).unwrap();
-    let code = lower_to_clif(f).unwrap();
-    if code.batch_run.is_some() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+    let package_code = lower_package_to_clif(&package).unwrap();
+    if package_code.batch_run.is_some()
+        && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+    {
         assert_eq!(lowering, super::MapLowering::Batched);
     } else {
         assert_eq!(lowering, super::MapLowering::Scalar);
     }
 
     // Leave the highest result word at its arbitrary initial value.
+    let code = lower_to_clif(f).unwrap();
     let mut clif = code.entry_function().clone();
     let block = clif.layout.entry_block().unwrap();
     let store = clif
