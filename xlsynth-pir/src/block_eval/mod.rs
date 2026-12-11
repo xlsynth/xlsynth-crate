@@ -118,7 +118,7 @@ pub struct BlockCycleResult {
 }
 
 /// Runtime contract failures and other diagnostics from the same evaluation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRuntimeFailure {
     pub assertion_failures: Vec<AssertionFailure>,
     pub assumption_failures: Vec<BlockAssumptionFailure>,
@@ -144,7 +144,7 @@ impl fmt::Display for BlockValueKind {
 
 /// Preparation, interface or evaluation failure. A failed step leaves its input
 /// state intact.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BlockEvalError {
     InvalidPackage(Box<VerifyError>),
     Preparation(String),

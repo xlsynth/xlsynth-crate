@@ -1,4 +1,4 @@
-# PIR Function Compiler vs Evaluator Fuzz Targets
+# PIR Compiler vs Evaluator Fuzz Targets
 
 Target name: `fuzz_pir_function_compiler_eval_equiv`
 
@@ -93,3 +93,26 @@ Main additional failure modes surfaced:
   dynamic bit updates, encoding operations, or extension operations.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.
+
+## `fuzz_pir_block_compiler_eval_equiv`
+
+Run from `xlsynth-pir-compiler`.
+
+```bash
+cargo +nightly fuzz run --sanitizer none fuzz_pir_block_compiler_eval_equiv
+```
+
+This target generates synchronous blocks with feedback or pipeline registers,
+optional helper calls, load enables, resets, and scalar or aggregate values.
+The first eight input bytes seed the initial register values and 32 cycles of
+[mixed input vectors](../../FUZZ.md#shared-concrete-input-sampling). The remaining
+bytes select the topology and generate the package.
+
+Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
+a persistent `PreparedBlockInstance::tick` advance independently. The target
+compares pre-edge outputs, committed registers, traces, and coverage on every
+cycle. It also checks that settling between edges produces the expected
+outputs without changing registers. Failed assertions must produce the same
+diagnostics and leave the last outputs and register state intact. This catches
+incorrect native lowering and register updates even when the affected
+register never reaches an output.
