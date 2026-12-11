@@ -2055,3 +2055,87 @@ fn unused(x: bits[1] id=1) -> bits[1] {
     );
     Ok(())
 }
+
+/// The physical path sees the assembled graph, including generated reset
+/// logic and the state register. Area mapping still leaves resizing off.
+#[test]
+fn bx2gv_places_the_assembled_sequential_netlist() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("pipeline.bx"),
+        "pub block m(clk, a: bool) -> bool { reg q: bool = false; q := !a; q }",
+    )?;
+    fs::write(
+        root.join("cells.lib"),
+        MAPPING_CELLS.replacen(
+            "library(test) {",
+            "library(test) { capacitive_load_unit(1, pf);",
+            1,
+        ),
+    )?;
+    stdout(root, &["lib2proto", "cells.lib", "--output=cells.proto"])?;
+    fs::write(
+        root.join("pins.def"),
+        r#"DESIGN m ;
+UNITS DISTANCE MICRONS 100 ;
+DIEAREA ( 0 0 ) ( 1200 100 ) ;
+ROW R tile 0 0 N DO 12 BY 1 STEP 100 0 ;
+PINS 4 ;
+- a + FIXED ( 0 50 ) W ;
+- out + FIXED ( 1200 50 ) E ;
+- clk + FIXED ( 600 100 ) N ;
+- rst + FIXED ( 600 0 ) S ;
+END PINS
+END DESIGN"#,
+    )?;
+    fs::write(
+        root.join("tech.lef"),
+        "UNITS DATABASE MICRONS 100 ; END UNITS SITE tile SIZE 1 BY 1 ; END tile",
+    )?;
+    let mut lef = String::new();
+    for (name, pins) in [("INV", "A Y"), ("NAND2", "A B Y"), ("DFF", "CLK D Q")] {
+        lef.push_str(&format!(
+            "MACRO {name} CLASS CORE ; SITE tile ; SIZE 1 BY 1 ;\n"
+        ));
+        for pin in pins.split_ascii_whitespace() {
+            lef.push_str(&format!(
+                "PIN {pin} PORT LAYER wire ; RECT 0 0 1 1 ; END END {pin}\n"
+            ));
+        }
+        lef.push_str(&format!("END {name}\n"));
+    }
+    fs::write(root.join("cells.lef"), lef)?;
+    fs::write(root.join("rc.json"), r#"{"capacitance_ff_per_um":0.3}"#)?;
+    let mut args = vec![
+        "bx2gv",
+        "pipeline.bx",
+        "--liberty-proto=cells.proto",
+        "--module-name=m",
+    ];
+    let stock = stdout(root, &args)?;
+    args.extend([
+        "--floorplan-def=pins.def",
+        "--tech-lef=tech.lef",
+        "--cell-lef=cells.lef",
+        "--physical-config=rc.json",
+    ]);
+    assert_eq!(stdout(root, &args)?, stock);
+    assert!(!root.join("placed.def").exists() && !root.join("estimate.spef").exists());
+    let bad = driver(
+        root,
+        &[args.as_slice(), &["--output-spef=./pipeline.bx"]].concat(),
+    )?;
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("aliases input"));
+    args.extend(["--output-def=placed.def", "--output-spef=estimate.spef"]);
+    assert_eq!(stdout(root, &args)?, stock);
+    let placement = fs::read_to_string(root.join("placed.def"))?;
+    let spef = fs::read_to_string(root.join("estimate.spef"))?;
+    for cell in ["DFF", "INV", "NAND2"] {
+        assert!(placement.contains(&format!(" {cell} + PLACED")));
+    }
+    assert!(spef.contains("clk I\n") && spef.contains("rst I\n"));
+    assert!(spef.contains(":Q O *D DFF"));
+    Ok(())
+}

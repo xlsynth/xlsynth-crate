@@ -22,11 +22,12 @@ use xlsynth_g8r::netlist::abc::{
 use xlsynth_g8r::netlist::fanout_opt::FanoutOptimizationOptions;
 use xlsynth_g8r::netlist::io::ParsedNetlist;
 use xlsynth_g8r::netlist::register_mapping::RegisterCellSelection;
-use xlsynth_g8r::netlist::resize::{ResizeOptions, resize_netlist};
+use xlsynth_g8r::netlist::resize::{ResizeOptions, resize_netlist, resize_netlist_physical};
 use xlsynth_g8r::netlist::sequential_mapping::{
     SequentialMappingOptions, map_sequential_to_native_netlist,
 };
 use xlsynth_g8r::netlist::sta::StaOptions;
+use xlsynth_g8r::netlist::sta::physical::Placement;
 use xlsynth_g8r::techmap::delay::DelayMappingOptions;
 use xlsynth_g8r::techmap::postprocess::{CoverStrategy, PostMappingOptions};
 
@@ -36,6 +37,9 @@ use crate::mapped_netlist_output::{
     Format, PendingOutput, ensure_pb_handle_distinct_from_stderr, format_arg, metadata_if_exists,
     output_arg, output_paths_alias, path_aliases_stream, reset_regular_output, write_stdout,
 };
+use crate::physical;
+
+const ABC_OUTPUTS: [&str; 3] = ["diagnostics-out", "abc-stdout-out", "abc-stderr-out"];
 
 /// Defines the CLI for native or ABC combinational mapping and native register
 /// mapping.
@@ -53,7 +57,7 @@ pub(crate) fn add_mapping_args(
     default_strategy: &'static str,
     abc_resize: &'static str,
 ) -> Command {
-    command
+    physical::add_args(command)
         .arg(output_arg())
         .arg(format_arg())
         .arg(Arg::new("mapper").long("mapper").value_name("MAPPER").value_parser(["native", "abc"])
@@ -239,7 +243,7 @@ fn write_abc_sidecars(
     netlist: &NetlistOutput,
     diagnostics: &AbcRunDiagnostics,
 ) -> anyhow::Result<()> {
-    for flag in ["diagnostics-out", "abc-stdout-out", "abc-stderr-out"] {
+    for flag in ABC_OUTPUTS {
         let Some(path) = matches.get_one::<String>(flag).map(Path::new) else {
             continue;
         };
@@ -311,11 +315,9 @@ pub(crate) fn map_design(
             "abc-script",
             "driving-cell",
             "timeout-seconds",
-            "diagnostics-out",
-            "abc-stdout-out",
-            "abc-stderr-out",
         ]
         .into_iter()
+        .chain(ABC_OUTPUTS)
         .find(|flag| matches.value_source(flag) == Some(ValueSource::CommandLine))
     {
         anyhow::bail!("--{flag} requires the ABC mapper (--mapper abc with --liberty)");
@@ -348,6 +350,20 @@ pub(crate) fn map_design(
         !native || needs_timing || matches.get_one::<f64>("output-load-ff").is_none(),
         "--output-load-ff requires timing optimization or the ABC mapper"
     );
+    let inputs = physical::load(
+        matches,
+        output_path,
+        &ABC_OUTPUTS,
+        &[
+            "liberty-proto",
+            "liberty",
+            "abc-script",
+            "abc-path",
+            "g8r_input_file",
+            "input",
+            "link-ir",
+        ],
+    )?;
     let design = crate::g8r_cli::apply_netlist_options(matches, load_design()?)
         .map_err(anyhow::Error::msg)?;
     let library_path = matches.get_one::<String>("liberty-proto").unwrap();
@@ -442,34 +458,50 @@ pub(crate) fn map_design(
             abc_context.library(),
         )
     };
-    if resize {
+    let placement = if resize || inputs.is_some() {
         let ParsedNetlist {
             modules,
             nets,
             interner,
-            ..
         } = &mut mapped;
         let [module] = modules.as_mut_slice() else {
-            anyhow::bail!("expected one assembled module for resizing")
+            anyhow::bail!("expected one assembled module for placement or resizing")
         };
-        resize_netlist(
-            module,
-            nets,
-            interner,
-            library,
-            &ResizeOptions {
-                timing,
-                resize_registers: matches.get_one::<String>("register-cell").is_none(),
-                ..Default::default()
-            },
-        )
-        .context("resizing assembled netlist")?;
-    }
+        let options = ResizeOptions {
+            timing,
+            resize_registers: matches.get_one::<String>("register-cell").is_none(),
+            ..Default::default()
+        };
+        match inputs {
+            Some(inputs) if resize => {
+                let (_, placement) =
+                    resize_netlist_physical(module, nets, interner, library, &options, inputs)
+                        .context("physically resizing assembled netlist")?;
+                Some(placement)
+            }
+            Some(inputs) => Some(
+                Placement::place(module, nets, interner, library, inputs)
+                    .context("placing assembled netlist")?,
+            ),
+            None => {
+                resize_netlist(module, nets, interner, library, &options)
+                    .context("resizing assembled netlist")?;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let bytes = format.encode(&mapped)?;
     let netlist = NetlistOutput::open(output_path, pb_stderr.as_ref())
         .with_context(|| format!("opening mapped netlist '{}'", output_path.display()))?;
     if let Some(diagnostics) = diagnostics {
         write_abc_sidecars(matches, output_path, &netlist, &diagnostics)?;
+    }
+    if let Some(placement) = &placement {
+        physical::export(matches, placement, |path, bytes, flag| {
+            write_sidecar(path, bytes, flag, &netlist)
+        })?;
     }
     netlist
         .write(output_path, &bytes, pb_stderr.as_ref())
