@@ -80,13 +80,16 @@ solution. It does not prove infeasibility.
    targets. Cell areas for spreading come from LEF dimensions.
 1. **Legalization.** Place taller and wider cells first. Search increasing
    Manhattan distance in site coordinates, weighted by row pitch. Check the
-   resulting rows after each insertion.
+   resulting rows after each insertion. Refine the legal placement in one
+   deterministic sweep using the actual pin locations.
 1. **Wire estimation.** Resolve assigns onto the same normalized bits used
    by timing. Compute a Manhattan minimum spanning tree over actual pin
    points on each estimated net, multiply microns by the externally supplied
-   fF/µm, and convert fF to Liberty units. Use dense Prim to find the
-   length. Exclude dangling drivers, ideal inputs and clocks. Deduce clocks
-   from Liberty pin and gate roles.
+   fF/µm, and convert fF to Liberty units. For 3 to 64 terminals use dense
+   Prim. Above 64, use an octant sweep followed by Kruskal. Both compute
+   the same metric. Dangling drivers, ideal inputs and clocks are excluded
+   from timing wire loads. Clock classification comes from Liberty pin and
+   gate roles.
 
 ## Initial placement parameters
 
@@ -103,6 +106,22 @@ taking smaller steps as the targets change.
 At a cut, the solver sorts cells by location and chooses the prefix
 closest in area to the usable capacity share. Ties favor the earlier
 cut. If only one side has capacity, it receives all cells.
+
+## Local refinement
+
+Visit each movable cell once in netlist order. Try a legal mirror at its
+current site, then translations by one site or one cell width horizontally
+and by one row vertically. Check every candidate with the same placement
+rules used for legalization. Fixed cells and ports stay in place.
+
+Score the full Manhattan tree of each distinct non-clock net touching the
+cell. Compare lengths in database units and treat differences within
+floating-point roundoff as ties. Keep the best legal improvement and
+retain the current pose on a tie.
+The score includes primary inputs, so a shorter input connection can outweigh
+a longer cell-driven wire. The reported wire load can therefore increase.
+Only affected wire loads are recomputed after each accepted move.
+`refinement_moves` counts committed translations and in-place mirrors.
 
 ## Reported wire estimates
 
@@ -127,3 +146,6 @@ choices.
 - P. Spindler, U. Schlichtmann and F. M. Johannes, *Abacus: fast legalization
   of standard cell circuits with minimal movement*, ISPD, 2008. Background
   for row legalization. Here the search uses nearest free sites.
+- H. Zhou, N. Shenoy and W. Nicholls, *Efficient minimum spanning tree
+  construction without Delaunay triangulation*, Information Processing
+  Letters, 2002.
