@@ -211,8 +211,7 @@ impl Types<'_> {
             return Ok(SourceType::Alias { name: name.clone() });
         }
         Ok(match checked {
-            // The contract API uses single-bit pins even for BX booleans.
-            Type::Bool => SourceType::Bits { width: 1 },
+            Type::Bool => SourceType::Bool,
             Type::Bits { width, .. } => SourceType::Bits { width: *width },
             Type::Tuple(items) => {
                 let members = items

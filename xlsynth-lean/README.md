@@ -234,6 +234,12 @@ to see the bits on the pin. Imported structs and enums keep their defining
 module. A returned struct supplies the output fields in declaration order.
 The clock and reset are separate from the public data pins.
 
+In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
+Use `true` and `false` in place of `1` and `0` for those fields.
+Numeric `u1` and `s1` fields remain `BitVec 1`, as do imported DSLX
+fields whose checked type records only a one-bit width. All of these
+fields use `BitVec 1` on the raw pins.
+
 `Interface.Input` and `Interface.Output` use the source types. A property
 on the underlying pins can use `Interface.Raw.Input` and
 `Interface.Raw.Output` instead. For example, given a property
