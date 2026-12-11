@@ -593,6 +593,21 @@ fn tracker_reorder_buffer_preserves_response_order_across_id_reuse() -> Result<(
 }
 
 #[test]
+fn tracker_reorder_buffer_flops_preserves_stalled_responses_across_id_reuse()
+-> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_buffer_flops_invariant",
+        &[
+            "default_bypass",
+            "default_registered",
+            "wide_bypass",
+            "wide_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "tracker_sequence_invariant",

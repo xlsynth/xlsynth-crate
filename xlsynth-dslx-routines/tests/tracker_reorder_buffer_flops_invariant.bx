@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use tracker_reorder_buffer_ctrl_1r1w_model::{Queue, legal, represents, reset_queue, step};
+use tracker_reorder_buffer_flops_block::tracker_reorder_buffer_flops_core;
+use tracker_reorder_buffer_flops_contract::{matches, with_mem};
+
+// Reset blocks new reads immediately. Buffered pops, offers and writes
+// remain live. Discard the queue at the edge while checking the updated
+// array, including an enabled completion write during reset.
+block queue_contract<N: u32, I: u32, W: u32, P: bool>
+    (clk, rst, alloc: bool, valid: bool, id: bits[I], data: bits[W], ready: bool) -> bool {
+    reg q: Queue<N, W, 0>;
+    let complete = valid && legal<N, I, W, 0>(q, id);
+    let (state, previous_reset, ports) = tracker_reorder_buffer_flops_core<N, I, W, P>(
+        alloc, complete, id, data, ready);
+
+    // Seed the array check from actual flops even at the first reset edge.
+    // Expected pop data comes from q.words, independent of this snapshot.
+    let before = with_mem<N, W, P>(q, state);
+    let (next, expected, _, _) = step<N, I, W, 0, P>(
+        before, !rst, alloc, complete, id, data, ready, 0);
+    q := if rst { reset_queue<N, W, 0>(next) } else { next };
+    reg after_reset: bool = true;
+    after_reset := false;
+    reg alloc_stalled: bool = false;
+    reg pop_stalled: bool = false;
+    reg held_id: bits[I];
+    reg held_data: bits[W];
+    alloc_stalled := ports.alloc_valid && !alloc;
+    pop_stalled := ports.reordered_resp_pop_valid && !ready;
+    held_id := ports.alloc_entry_id;
+    held_data := ports.reordered_resp_pop_data;
+    let stable = (!alloc_stalled || (ports.alloc_valid && ports.alloc_entry_id == held_id)) &&
+                 (!pop_stalled || (ports.reordered_resp_pop_valid &&
+                                   ports.reordered_resp_pop_data == held_data));
+    let cleared = q.count == 0 && state.ctrl.fifo.receiver.credit_count == 2;
+    previous_reset == after_reset && (!after_reset || cleared) && stable &&
+    q.ram == state.mem && represents<N, W, 0, P>(q, state.ctrl) && matches<N, I, W>(expected, ports)
+}
+
+#[invariant]
+block default_bypass
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u1, ready: bool) -> bool {
+    let ok = queue_contract<2, 1, 1, false>(alloc, valid, id, data, ready);
+    ok
+}
+
+#[invariant]
+block default_registered
+    (clk, rst, alloc: bool, valid: bool, id: u1, data: u1, ready: bool) -> bool {
+    let ok = queue_contract<2, 1, 1, true>(alloc, valid, id, data, ready);
+    ok
+}
+
+#[invariant]
+block wide_bypass
+    (clk, rst, alloc: bool, valid: bool, id: u4, data: u3, ready: bool) -> bool {
+    let ok = queue_contract<3, 4, 3, false>(alloc, valid, id, data, ready);
+    ok
+}
+
+#[invariant]
+block wide_registered
+    (clk, rst, alloc: bool, valid: bool, id: u4, data: u3, ready: bool) -> bool {
+    let ok = queue_contract<3, 4, 3, true>(alloc, valid, id, data, ready);
+    ok
+}

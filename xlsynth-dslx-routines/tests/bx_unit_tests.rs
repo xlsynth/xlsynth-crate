@@ -7,6 +7,14 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn tracker_reorder_buffer_flops_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_buffer_flops_test",
+        &["overwrite_stalled_response"],
+    )
+}
+
+#[test]
 fn tracker_reorder_buffer_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "tracker_reorder_buffer_ctrl_1r1w_test",
