@@ -20,7 +20,11 @@ outside the core. The graph provides all movable cells and all connectivity.
 | Physical configuration | One finite, positive, externally calibrated `capacitance_ff_per_um` scalar. Keep the input outside the source tree. |
 
 The files may be gzip-compressed. Supply technology before cell definitions.
-DEF units must divide the LEF database units.
+DEF units must divide the LEF database units. Row origins and pitches must
+lie on one commensurate grid. Duplicate row coverage counts once, and every
+cell needs a complete tiling of its specified site type. The supported cell
+orientations are N, FS, FN and S. Rectangular macro obstructions and halos
+round outwards onto the site grid.
 
 Routed nets, tracks, movable component coordinates and routing blockages
 do not enter the model. The reader rejects unsupported regions, grouping
@@ -28,4 +32,27 @@ constraints, partial and soft placement blockages. It expects scalar standard
 cell connections and at least one simple RECT per connected physical pin.
 For disjoint pin rectangles, the representative point is the nearest point
 on their union to the center of the aggregate bounds. ORIGIN is applied
-when converting each pin to a point in the cell's coordinate system.
+before reflecting the drawing into the oriented placement box.
+
+### Scope of the legality check
+
+The checker rebuilds every rectangle against the immutable site map. It
+checks row compatibility, orientation, occupancy, excluded regions and the
+supported horizontal spacing constraints. A group of moves is checked
+together, with the original state restored on failure.
+
+The checker takes an implant class, minimum run length and clearance
+for each master. The tests supply these values directly. A run of cells
+in the same class may extend into whitespace. The checker saves a boundary
+between adjacent classes and checks its alignment or clearance against
+boundaries in neighboring rows.
+
+The minimum explicit base-row spacer width
+guards short vacancies. For implant libraries that omit spacers, the
+smallest compatible base-cell width supplies the vacancy guard.
+
+This approximation assumes full lateral implant coverage. It does not
+perform polygon DRC, insert fillers, evaluate arbitrary conditional rule
+properties, resolve edge-specific spacing tables or guarantee routability.
+A placement that satisfies this model still needs independent physical
+verification.
