@@ -23,75 +23,6 @@ mod block_project;
 
 const PAIR: &str = include_str!("fixtures/hierarchy/Pair.ir");
 
-/// Independently enabled outputs share a large inline calculation. Many
-/// copies of one output also stress the child and parent tuple projections.
-#[test]
-fn wide_groups_share_the_common_calculation() -> Result<()> {
-    use std::fmt::Write;
-    let mut ir = String::from("package shared\nblock Logic(x: bits[1], en: bits[1]");
-    for i in 0..34 {
-        write!(ir, ", p{i}: bits[1]")?;
-    }
-    ir.push_str(
-        ") {\n x: bits[1] = input_port(name=x, id=1)\n en: bits[1] = input_port(name=en, id=2)\n",
-    );
-    let mut last = "x".to_owned();
-    for i in 0..176 {
-        let next = format!("v{i}");
-        writeln!(ir, "  {next}: bits[1] = not({last}, id={})", 3 + i)?;
-        last = next;
-    }
-    writeln!(ir, " gated: bits[1] = and({last}, en, id=179)")?;
-    for i in 0..34 {
-        let value = if i == 33 { "gated" } else { &last };
-        writeln!(
-            ir,
-            "  p{i}: () = output_port({value}, name=p{i}, id={})",
-            180 + i
-        )?;
-    }
-    ir.push_str(
-        r#"}
-top block Top(a: bits[1], y: bits[1]) {
-  instantiation stage(block=Logic, kind=block)
-  a: bits[1] = input_port(name=a, id=301)
-  x: () = instantiation_input(a, instantiation=stage, port_name=x, id=302)
-  last: bits[1] = instantiation_output(instantiation=stage, port_name=p32, id=303)
-  enable: () = instantiation_input(last, instantiation=stage, port_name=en, id=304)
-  result: bits[1] = instantiation_output(instantiation=stage, port_name=p33, id=305)
-  y: () = output_port(result, name=y, id=306)
-"#,
-    );
-    // PIR requires a wire even for each unused output port.
-    for i in 0..32 {
-        writeln!(
-            ir,
-            "  unused{i}: bits[1] = instantiation_output(instantiation=stage, port_name=p{i}, id={})",
-            307 + i
-        )?;
-    }
-    ir.push('}');
-    let package = Parser::new(&ir).parse_and_validate_package()?;
-    let models = block::emit_project(&package, package.get_top_block().unwrap())?;
-    let logic = &models.files[0].1;
-    // Count a representative internal wire in the full and early evaluations.
-    assert_eq!(logic.matches("let xls_node_17 :").count(), 2);
-    for (_, model) in &models.files {
-        assert!(!model.contains(&".2".repeat(16)));
-    }
-    let dir = tempfile::tempdir()?;
-    let client = dir.path().join("Check.lean");
-    fs::write(
-        &client,
-        r#"import XlsRaw.Top
-open XlsRaw.Top
-example (q : State) (x : Input) :
-    (Instances.stage.input q x).en = (Instances.stage.output q x).p32 := rfl
-"#,
-    )?;
-    block_project::compile_shared(dir.path(), &models, &client)
-}
-
 /// Each execution carries its own register values. The JIT exposes assertion
 /// messages even on a failing edge, so we can compare subsequent edges too.
 fn compare_trace(
@@ -341,35 +272,109 @@ example : (reset (state 3) pins).next.west.q = 2 ∧
     block_project::compile_project(root.path(), [client])
 }
 
-/// Old child state and actual instance wires must survive physical cuts.
-#[test]
-fn connected_wires_survive_segmented_evaluation() -> Result<()> {
+mod tests {
     use std::fmt::Write;
-    let mut gates = String::new();
-    let mut wire = "a".to_owned();
-    for i in 0..176 {
-        let next = format!("g{i}");
-        writeln!(gates, "  {next}: bits[4] = not({wire}, id={})", 40 + i)?;
-        wire = next;
+
+    use super::{PAIR, Parser, Result, block, block_project, fs};
+
+    /// Independently enabled outputs share a large inline calculation. Many
+    /// copies of one output also stress the child and parent tuple projections.
+    #[test]
+    fn wide_groups_share_the_common_calculation() -> Result<()> {
+        let mut ir = String::from("package shared\nblock Logic(x: bits[1], en: bits[1]");
+        for i in 0..34 {
+            write!(ir, ", p{i}: bits[1]")?;
+        }
+        ir.push_str(
+            ") {\n x: bits[1] = input_port(name=x, id=1)\n en: bits[1] = input_port(name=en, id=2)\n",
+        );
+        let mut last = "x".to_owned();
+        for i in 0..176 {
+            let next = format!("v{i}");
+            writeln!(ir, "  {next}: bits[1] = not({last}, id={})", 3 + i)?;
+            last = next;
+        }
+        writeln!(ir, " gated: bits[1] = and({last}, en, id=179)")?;
+        for i in 0..34 {
+            let value = if i == 33 { "gated" } else { &last };
+            writeln!(
+                ir,
+                "  p{i}: () = output_port({value}, name=p{i}, id={})",
+                180 + i
+            )?;
+        }
+        ir.push_str(
+            r#"}
+top block Top(a: bits[1], y: bits[1]) {
+  instantiation stage(block=Logic, kind=block)
+  a: bits[1] = input_port(name=a, id=301)
+  x: () = instantiation_input(a, instantiation=stage, port_name=x, id=302)
+  last: bits[1] = instantiation_output(instantiation=stage, port_name=p32, id=303)
+  enable: () = instantiation_input(last, instantiation=stage, port_name=en, id=304)
+  result: bits[1] = instantiation_output(instantiation=stage, port_name=p33, id=305)
+  y: () = output_port(result, name=y, id=306)
+"#,
+        );
+        // PIR requires a wire even for each unused output port.
+        for i in 0..32 {
+            writeln!(
+                ir,
+                "  unused{i}: bits[1] = instantiation_output(instantiation=stage, port_name=p{i}, id={})",
+                307 + i
+            )?;
+        }
+        ir.push('}');
+        let package = Parser::new(&ir).parse_and_validate_package()?;
+        let models = block::emit_project(&package, package.get_top_block().unwrap())?;
+        let logic = &models.files[0].1;
+        // Count a representative internal wire in the full and early
+        // evaluations.
+        assert_eq!(logic.matches("let xls_node_17 :").count(), 2);
+        for (_, model) in &models.files {
+            assert!(!model.contains(&".2".repeat(16)));
+        }
+        let dir = tempfile::tempdir()?;
+        let client = dir.path().join("Check.lean");
+        fs::write(
+            &client,
+            r#"import XlsRaw.Top
+open XlsRaw.Top
+example (q : State) (x : Input) :
+    (Instances.stage.input q x).en = (Instances.stage.output q x).p32 := rfl
+"#,
+        )?;
+        block_project::compile_shared(dir.path(), &models, &client)
     }
-    let source = PAIR.replace(
-        "  left: () = output_port(a,",
-        &format!("{gates}  left: () = output_port({wire},"),
-    );
-    let package = Parser::new(&source).parse_and_validate_package()?;
-    let models = block::emit_project(&package, package.get_top_block().unwrap())?;
-    let model = &models.files.last().unwrap().1;
-    assert!(model.contains("def xls_segment_"));
-    assert!(model.contains("namespace Cone"));
-    let root = tempfile::tempdir()?;
-    let client = root.path().join("CheckWires.lean");
-    fs::write(
-        &client,
-        r#"import XlsRaw.Pair
+
+    /// Old child state and actual instance wires must survive physical cuts.
+    #[test]
+    fn connected_wires_survive_segmented_evaluation() -> Result<()> {
+        let mut gates = String::new();
+        let mut wire = "a".to_owned();
+        for i in 0..176 {
+            let next = format!("g{i}");
+            writeln!(gates, "  {next}: bits[4] = not({wire}, id={})", 40 + i)?;
+            wire = next;
+        }
+        let source = PAIR.replace(
+            "  left: () = output_port(a,",
+            &format!("{gates}  left: () = output_port({wire},"),
+        );
+        let package = Parser::new(&source).parse_and_validate_package()?;
+        let models = block::emit_project(&package, package.get_top_block().unwrap())?;
+        let model = &models.files.last().unwrap().1;
+        assert!(model.contains("def xls_segment_"));
+        assert!(model.contains("namespace Cone"));
+        let root = tempfile::tempdir()?;
+        let client = root.path().join("CheckWires.lean");
+        fs::write(
+            &client,
+            r#"import XlsRaw.Pair
 open XlsRaw.Pair
 example (q : State) (x : Input) : (Instances.east.input q x).d =
     (Instances.west.output q x).out := rfl
 "#,
-    )?;
-    block_project::compile_shared(root.path(), &models, &client)
+        )?;
+        block_project::compile_shared(root.path(), &models, &client)
+    }
 }
