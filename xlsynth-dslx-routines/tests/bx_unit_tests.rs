@@ -5,6 +5,14 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn tracker_reorder_retires_in_allocation_order() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_test",
+        &["out_of_order_completion_and_reuse"],
+    )
+}
+
+#[test]
 fn tracker_sequence_wraps_and_retires_in_order() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "tracker_sequence_test",

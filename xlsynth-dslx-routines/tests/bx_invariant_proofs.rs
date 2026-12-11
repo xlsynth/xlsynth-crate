@@ -556,6 +556,24 @@ fn tracker_linked_list_ctrl_preserves_fifo_order_and_ram_links() -> Result<(), B
 }
 
 #[test]
+fn tracker_reorder_preserves_ownership_order_and_cursor_range() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_invariant",
+        &[
+            "default_ring",
+            "odd_ring",
+            "even_ring",
+            "wide_ids",
+            "default_range",
+            "odd_range",
+            "even_range",
+            "wide_range",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "tracker_sequence_invariant",

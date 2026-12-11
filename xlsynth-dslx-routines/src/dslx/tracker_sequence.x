@@ -12,9 +12,9 @@ pub struct Output<N: u32, A: u32, ID_WIDTH: u32> {
     allocated_entry_count: bits[ceillog2(N + 1)],
 }
 
-/// A batch spans at most one wrap. Match Bedrock's intermediate width even
-/// for unused cursor encodings, independently of the output ID width.
-fn advance<N: u32, A: u32>
+/// Advance a cursor modulo N by an offset at most A, where 1 <= A <= N.
+/// Match Bedrock's intermediate width even for unused cursor encodings.
+pub fn advance<N: u32, A: u32>
     (cursor: bits[ceillog2(N)], offset: bits[ceillog2(A + 1)]) -> bits[ceillog2(N)] {
     type Sum = bits[ceillog2(N + A)];
     let sum = (cursor as Sum) + (offset as Sum);

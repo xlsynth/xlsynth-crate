@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_reorder_block::tracker_reorder_core;
+
+// Store accepted IDs and their completion flags by FIFO position. Check
+// offers and counts even on later reset cycles. Reset edges empty the
+// queue, restart the ID sequence and cancel any stalled offers.
+block queue_contract<N: u32, W: u32>
+    (clk, alloc_ready: bool, valid: bool, id: bits[W], retire_ready: bool) -> bool {
+    reg live: bits[W][N];
+    reg done: bool[N];
+    reg used: u32 = 0;
+    reg head: u32 = 0;
+
+    // Preserve all legal requests, including completions behind a stalled
+    // head. The full input ID is unconstrained when valid is low.
+    let unfinished = for (i, found): (u32, bool) in 0..N {
+        found || (i < used && live[i] == id && !done[i])
+    }(false);
+    let request = valid && unfinished;
+    let (state, ports) = tracker_reorder_core<N, W>(alloc_ready, request, id, retire_ready);
+    let take = ports.alloc_valid && alloc_ready;
+    let pop = ports.dealloc_complete_valid && retire_ready;
+    let retained = used - (pop as u32);
+    used := retained + (take as u32);
+    head := (head + (pop as u32)) % N;
+    live := map(0..N, |i| {
+        if i < retained { live[i + (pop as u32)] } else { ports.alloc_entry_id }
+    });
+    done := map(0..N, |i| {
+        let j = i + (pop as u32);
+        i < retained && (done[j] || (request && live[j] == id))
+    });
+
+    // No offer may reuse even the ID retiring on this edge. To make the
+    // proof inductive, relate all queued completions to the pending bits.
+    let ordered = for (i, ok): (u32, bool) in 0..N {
+        ok && (i >= used || (live[i] == ((head + i) % N) as bits[W] &&
+                             (!ports.alloc_valid || ports.alloc_entry_id != live[i])))
+    }(true);
+    let pending = for (i, mask): (u32, bits[N]) in 0..N {
+        if i < used && done[i] { mask | (bits[N]:1 << live[i]) } else { mask }
+    }(bits[N]:0);
+    let counts = (ports.allocated_entry_count as u32) == used &&
+                 (ports.free_entry_count as u32) == N - used;
+    let offers = ports.alloc_valid == (used < N) &&
+                 ports.alloc_entry_id == ((head + used) % N) as bits[W] &&
+                 ports.dealloc_complete_valid == (used != 0 && done[0]) &&
+                 ports.dealloc_complete_entry_id == head as bits[W];
+
+    reg alloc_stalled: bool = false;
+    reg retire_stalled: bool = false;
+    reg alloc_held: bits[W];
+    reg retire_held: bits[W];
+    alloc_stalled := ports.alloc_valid && !alloc_ready;
+    retire_stalled := ports.dealloc_complete_valid && !retire_ready;
+    alloc_held := ports.alloc_entry_id;
+    retire_held := ports.dealloc_complete_entry_id;
+    let stable = (!alloc_stalled || (ports.alloc_valid && ports.alloc_entry_id == alloc_held)) &&
+                 (!retire_stalled || (ports.dealloc_complete_valid &&
+                                      ports.dealloc_complete_entry_id == retire_held));
+    head < N && used <= N && ordered && state.pending == pending && counts && offers && stable
+}
+
+// Even illegal requests cannot take the pending bitmap read out of range.
+block cursor_range<N: u32, W: u32>
+    (clk, alloc_ready: bool, valid: bool, id: bits[W], retire_ready: bool) -> bool {
+    let (state, ports) = tracker_reorder_core<N, W>(alloc_ready, valid, id, retire_ready);
+    (state.retire_id as u32) < N && ports.dealloc_complete_entry_id == state.retire_id as bits[W]
+}
+
+#[invariant]
+block default_ring(clk, rst, alloc_ready: bool, valid: bool, id: u1, retire_ready: bool) -> bool {
+    let ok = queue_contract<2, 1>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block odd_ring(clk, rst, alloc_ready: bool, valid: bool, id: u2, retire_ready: bool) -> bool {
+    let ok = queue_contract<3, 2>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block even_ring(clk, rst, alloc_ready: bool, valid: bool, id: u2, retire_ready: bool) -> bool {
+    let ok = queue_contract<4, 2>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block wide_ids(clk, rst, alloc_ready: bool, valid: bool, id: u8, retire_ready: bool) -> bool {
+    let ok = queue_contract<5, 8>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block default_range(clk, rst, alloc_ready: bool, valid: bool, id: u1, retire_ready: bool) -> bool {
+    let ok = cursor_range<2, 1>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block odd_range(clk, rst, alloc_ready: bool, valid: bool, id: u2, retire_ready: bool) -> bool {
+    let ok = cursor_range<3, 2>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block even_range(clk, rst, alloc_ready: bool, valid: bool, id: u2, retire_ready: bool) -> bool {
+    let ok = cursor_range<4, 2>(alloc_ready, valid, id, retire_ready);
+    ok
+}
+
+#[invariant]
+block wide_range(clk, rst, alloc_ready: bool, valid: bool, id: u8, retire_ready: bool) -> bool {
+    let ok = cursor_range<5, 8>(alloc_ready, valid, id, retire_ready);
+    ok
+}
