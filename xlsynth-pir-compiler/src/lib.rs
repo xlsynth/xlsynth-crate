@@ -4,6 +4,7 @@
 //! functions and synchronous blocks.
 
 pub mod aot;
+mod batch;
 pub mod block;
 
 use std::cmp::Reverse;
@@ -343,6 +344,8 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
+    #[cfg(test)]
+    batched_sites: usize,
     module: Option<JITModule>,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -485,6 +488,22 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
+        // Form maps before planning so they use the ordinary array layouts
+        // and the same lowering as maps already present in the input.
+        let mapped = match package {
+            Some(pkg) if batch::SUPPORTED => {
+                xlsynth_pir::ir_form_maps::form_maps(pkg, &top.name, batch::LANES, batch::eligible)
+                    .map_err(CompilerError::InvalidFunction)?
+            }
+            _ => None,
+        };
+        let (package, top) = if let Some(pkg) = &mapped {
+            xlsynth_pir::ir_verify::verify_package(pkg)
+                .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+            (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry"))
+        } else {
+            (package, top)
+        };
         let planned = plan_reachable_functions(package, top, schedule)?;
         let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
@@ -552,6 +571,8 @@ impl PirFunctionCompiler {
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
         }
+        #[cfg(test)]
+        let mut batched_sites = 0;
         for function_name in &planned.function_names {
             let plan = &planned.plans[function_name];
             let mut context = module.make_context();
@@ -561,6 +582,11 @@ impl PirFunctionCompiler {
             let function_targets =
                 declare_function_targets(&mut module, &mut context.func, &function_ids);
 
+            let maps = batch::compile_maps(&mut module, &mut context.func, plan, &planned.plans);
+            #[cfg(test)]
+            {
+                batched_sites += maps.values().map(|m| m.count).sum::<usize>();
+            }
             let mut function_builder_context = FunctionBuilderContext::new();
             {
                 let mut function_builder =
@@ -573,6 +599,7 @@ impl PirFunctionCompiler {
                     &plan.event_sites,
                     &planned.function_param_layouts,
                     &function_targets,
+                    &maps,
                     runtime_callbacks,
                     pointer_type,
                     &mut function_builder,
@@ -594,6 +621,8 @@ impl PirFunctionCompiler {
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
+            #[cfg(test)]
+            batched_sites,
             module: Some(module),
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
@@ -1231,6 +1260,9 @@ fn define_object_function(
             &plan.event_sites,
             &planned.function_param_layouts,
             &function_targets,
+            // AOT objects cannot embed the address of the JIT process's
+            // run() helper. An empty kernel table keeps maps scalar here.
+            &HashMap::new(),
             runtime_callbacks,
             pointer_type,
             &mut function_builder,
@@ -2924,6 +2956,7 @@ fn lower_function(
     event_sites: &HashMap<NodeRef, u32>,
     function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
     function_targets: &HashMap<String, FuncRef>,
+    maps: &HashMap<NodeRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
     pointer_type: ClifType,
     builder: &mut FunctionBuilder<'_>,
@@ -3067,6 +3100,7 @@ fn lower_function(
                 function,
                 *node_ref,
                 to_apply,
+                maps.get(node_ref),
                 &values,
                 &layout,
                 scratch_pointer,
@@ -4069,6 +4103,7 @@ fn lower_call(
     function: &ir::Fn,
     node_ref: NodeRef,
     to_apply: &str,
+    kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
     scratch_pointer: Value,
@@ -4147,6 +4182,12 @@ fn lower_call(
                 scratch_pointer,
                 pointer_type,
             )?;
+            if let Some(kernel) = kernel {
+                // The kernel writes the same contiguous array as the loop
+                // below. Consumers still use the ordinary map result layout.
+                kernel.emit(builder, array_pointer, output_pointer);
+                return Ok(ComputedValue::Address(output_pointer));
+            }
             // Keep a single native call site regardless of array length. The
             // callee still runs for every zero-sized element to preserve
             // events.
@@ -5978,6 +6019,23 @@ fn lower_nary(
     Ok(mask_value(builder, result, layout))
 }
 
+/// Share comparison semantics between the scalar and bit-sliced emitters.
+fn comparison(op: Binop) -> Option<IntCC> {
+    Some(match op {
+        Binop::Eq => IntCC::Equal,
+        Binop::Ne => IntCC::NotEqual,
+        Binop::Slt => IntCC::SignedLessThan,
+        Binop::Sle => IntCC::SignedLessThanOrEqual,
+        Binop::Sgt => IntCC::SignedGreaterThan,
+        Binop::Sge => IntCC::SignedGreaterThanOrEqual,
+        Binop::Ult => IntCC::UnsignedLessThan,
+        Binop::Ule => IntCC::UnsignedLessThanOrEqual,
+        Binop::Ugt => IntCC::UnsignedGreaterThan,
+        Binop::Uge => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return None,
+    })
+}
+
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::Fn,
@@ -6007,32 +6065,6 @@ fn lower_binop(
             let rhs_value = resize_signed(builder, rhs_value, rhs_layout, layout);
             builder.ins().imul(lhs_value, rhs_value)
         }
-        Binop::Eq => builder.ins().icmp(IntCC::Equal, lhs_value, rhs_value),
-        Binop::Ne => builder.ins().icmp(IntCC::NotEqual, lhs_value, rhs_value),
-        Binop::Ugt => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, lhs_value, rhs_value),
-        Binop::Uge => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, lhs_value, rhs_value),
-        Binop::Ult => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, lhs_value, rhs_value),
-        Binop::Ule => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, lhs_value, rhs_value),
-        Binop::Sgt | Binop::Sge | Binop::Slt | Binop::Sle => {
-            let lhs_signed = signed_value(builder, lhs_value, lhs_layout);
-            let rhs_signed = signed_value(builder, rhs_value, rhs_layout);
-            let condition = match op {
-                Binop::Sgt => IntCC::SignedGreaterThan,
-                Binop::Sge => IntCC::SignedGreaterThanOrEqual,
-                Binop::Slt => IntCC::SignedLessThan,
-                Binop::Sle => IntCC::SignedLessThanOrEqual,
-                _ => unreachable!("signed comparison branch selected above"),
-            };
-            builder.ins().icmp(condition, lhs_signed, rhs_signed)
-        }
         Binop::Shll => lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op),
         Binop::Shrl | Binop::Shra => {
             lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op)
@@ -6040,7 +6072,19 @@ fn lower_binop(
         Binop::Udiv | Binop::Umod | Binop::Sdiv | Binop::Smod => {
             lower_divmod(builder, lhs_value, rhs_value, lhs_layout, op)
         }
-        _ => return Err(unsupported_node(node)),
+        _ => {
+            let cc = comparison(op).ok_or_else(|| unsupported_node(node))?;
+            // Equality and unsigned comparisons can use the stored bits.
+            // Signed comparisons need the PIR sign bit extended through
+            // the native carrier, e.g. from bit 12 to bit 15 for bits[13].
+            if cc == cc.unsigned() {
+                builder.ins().icmp(cc, lhs_value, rhs_value)
+            } else {
+                let lhs = signed_value(builder, lhs_value, lhs_layout);
+                let rhs = signed_value(builder, rhs_value, rhs_layout);
+                builder.ins().icmp(cc, lhs, rhs)
+            }
+        }
     };
     Ok(mask_value(builder, raw, layout))
 }

@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Evaluate 64 elements of an ordinary PIR map in parallel. The original
+//! scalar map loop handles small arrays and unsupported bodies.
+
+mod columns;
+
+use std::collections::HashMap;
+
+use crate::{PlannedFunction, comparison};
+use cranelift_codegen::ir::{AbiParam, FuncRef, Function, InstBuilder, Signature, Value, types};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Module};
+use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, NodeRef, Type};
+
+pub(super) const SUPPORTED: bool = cfg!(all(
+    target_pointer_width = "64",
+    target_endian = "little",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+));
+pub(super) const LANES: usize = 64;
+const MAX_WORDS: usize = 64;
+
+/// Limit both packing cost and code growth. Multipliers expand quadratically.
+pub(super) fn eligible(f: &Fn) -> bool {
+    let &[param] = f.params.as_slice() else {
+        return false;
+    };
+    let (Type::Bits(input @ 1..=4096), Type::Bits(output @ 1..=4096)) =
+        (f.get_node_ty(param), &f.ret_ty)
+    else {
+        return false;
+    };
+    // For each limb, run() holds one u64 per lane in a 64 × 64 bit
+    // tile. Count input and output tiles separately since both must
+    // fit in the stack buffer at the same time.
+    let words = input.div_ceil(64) + output.div_ceil(64);
+    if !SUPPORTED || f.ffi_proto().is_some() || words > MAX_WORDS {
+        return false;
+    }
+    // Estimate code size in bit operations and the potential savings
+    // in scalar operations. A wide multiply expands into many partial
+    // products but still replaces just one multiply per lane.
+    let mut cost = 0usize;
+    let mut work = 0;
+    for node in &f.nodes {
+        if matches!(node.payload, P::Nil | P::Param) {
+            continue;
+        }
+        let Type::Bits(w @ 1..=4096) = node.ty else {
+            return false;
+        };
+        cost += w;
+        if cost > 100_000 {
+            return false;
+        }
+        match &node.payload {
+            P::Literal(_) | P::BitSlice { .. } | P::Nary(NaryOp::Concat, _) | P::ZeroExt { .. } => {
+                continue;
+            }
+            P::Binop(Binop::Umul | Binop::Smul, ..) => {
+                cost += w * w;
+                work += 1;
+            }
+            P::Sel {
+                selector,
+                cases,
+                default: None,
+            } if *f.get_node_ty(*selector) == Type::Bits(1) && cases.len() == 2 => work += 1,
+            P::SignExt { .. } | P::Unop(..) | P::Binop(Binop::Add | Binop::Sub, ..) => work += 1,
+            P::Binop(op, ..) if comparison(*op).is_some() => work += 1,
+            P::Nary(_, terms) if !terms.is_empty() => work += 1,
+            _ => return false,
+        }
+    }
+    // The work cutoffs are heuristics. Even a narrow map pays a fixed
+    // call overhead, and each extra limb needs another transpose.
+    cost <= 100_000 && work >= 12 && work >= words * 3
+}
+
+/// The JIT entry consumes transposed words. Strides are the scalar map ABI.
+pub(super) struct Kernel {
+    entry: FuncRef,
+    pub(super) count: usize,
+    input: usize,
+    output: usize,
+}
+
+/// A map already owns contiguous input and output storage. Its caller needs
+/// no new scratch slots or changes to scalar invoke lifetimes.
+pub(super) fn compile_maps(
+    module: &mut JITModule,
+    caller: &mut Function,
+    plan: &PlannedFunction<'_>,
+    callees: &HashMap<String, PlannedFunction<'_>>,
+) -> HashMap<NodeRef, Kernel> {
+    let mut maps = HashMap::new();
+    let mut entries = HashMap::new();
+    for &node in &plan.order {
+        let P::Map { to_apply, .. } = &plan.function.get_node(node).payload else {
+            continue;
+        };
+        let Type::Array(ty) = plan.function.get_node_ty(node) else {
+            continue;
+        };
+        let count = ty.element_count;
+        if count < LANES {
+            continue;
+        }
+        let callee = &callees[to_apply];
+        // A FuncRef belongs to this caller. Maps here can reuse the
+        // same compiled body even when their array lengths differ,
+        // because run() handles the element count outside the kernel.
+        let Some(entry) = *entries.entry(to_apply).or_insert_with(|| {
+            if !eligible(callee.function) {
+                return None;
+            }
+            let id = compile(module, callee)?;
+            Some(module.declare_func_in_func(id, caller))
+        }) else {
+            continue;
+        };
+        let input = callee.param_layouts[0].byte_count();
+        let output = callee.result_layout.byte_count();
+        maps.insert(
+            node,
+            Kernel {
+                entry,
+                count,
+                input,
+                output,
+            },
+        );
+    }
+    maps
+}
+
+impl Kernel {
+    pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, input: Value, output: Value) {
+        // The caller invokes run() once for the whole array. Its first
+        // argument is the JIT function that evaluates one group of 64.
+        // The pointers and usize arguments all fit I64 on supported hosts.
+        let mut sig = Signature::new(b.func.signature.call_conv);
+        sig.params = vec![AbiParam::new(types::I64); 6];
+        let sig = b.import_signature(sig);
+        let target = b.ins().iconst(types::I64, run as *const () as i64);
+        let entry = b.ins().func_addr(types::I64, self.entry);
+        let [count, src, dst] =
+            [self.count, self.input, self.output].map(|v| b.ins().iconst(types::I64, v as i64));
+        b.ins()
+            .call_indirect(sig, target, &[entry, input, output, count, src, dst]);
+    }
+}
+
+/// The JIT passes distinct contiguous bit-vector arrays with native byte
+/// strides. The last group writes only the elements belonging to the array.
+unsafe extern "C" fn run(
+    entry: unsafe extern "C" fn(*const u64, *mut u64),
+    input: *const u8,
+    output: *mut u8,
+    count: usize,
+    src: usize,
+    dst: usize,
+) {
+    let mut lanes = [[0u64; LANES]; MAX_WORDS];
+    let (x, y) = lanes[..src.div_ceil(8) + dst.div_ceil(8)].split_at_mut(src.div_ceil(8));
+    for base in (0..count).step_by(LANES) {
+        // With 67 elements, the second group only loads rows 0..3.
+        // The other rows can keep stale bits because the kernel never
+        // mixes lanes and we only store the three live results.
+        let live = (count - base).min(LANES);
+        for (k, word) in x.iter_mut().enumerate() {
+            for (i, d) in word[..live].iter_mut().enumerate() {
+                // SAFETY: every full limb is in bounds. Scalar carriers under
+                // eight bytes use their exact stride and have no padding.
+                let ptr = unsafe { input.add((base + i) * src + k * 8) };
+                *d = unsafe {
+                    match src {
+                        1 => u64::from(*ptr),
+                        2 => u64::from(ptr.cast::<u16>().read_unaligned()),
+                        4 => u64::from(ptr.cast::<u32>().read_unaligned()),
+                        _ => ptr.cast::<u64>().read_unaligned(),
+                    }
+                };
+            }
+            // Before the transpose, word[i] holds limb k of element base+i.
+            // Afterward, bit i of word[j] holds bit 64*k+j of that element.
+            transpose(word);
+        }
+        // SAFETY: eligible bounds the buffer and the kernel writes all
+        // output words. Calls have no cross-lane dependencies or effects.
+        unsafe { entry(x.as_ptr().cast(), y.as_mut_ptr().cast()) }
+        for (k, word) in y.iter_mut().enumerate() {
+            transpose(word);
+            for (i, &value) in word[..live].iter().enumerate() {
+                // SAFETY: the native result is a scalar or whole u64 limbs.
+                let ptr = unsafe { output.add((base + i) * dst + k * 8) };
+                unsafe {
+                    match dst {
+                        1 => *ptr = value as u8,
+                        2 => ptr.cast::<u16>().write_unaligned(value as u16),
+                        4 => ptr.cast::<u32>().write_unaligned(value as u32),
+                        _ => ptr.cast::<u64>().write_unaligned(value),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exchange the row and column index one bit at a time. Self-inverse.
+#[inline(never)]
+fn transpose(words: &mut [u64; 64]) {
+    fn stage<const S: usize>(words: &mut [u64; 64]) {
+        const fn lo(s: usize) -> u64 {
+            // Select the low half of each 2*s-bit field. For s=2,
+            // dividing all ones by 5 gives 0x3333... (0011 repeated).
+            u64::MAX / ((1u64 << s) + 1)
+        }
+        for base in (0..64).step_by(S * 2) {
+            for i in base..base + S {
+                // At S=1, exchange the odd bits of the first row with the
+                // even bits of the second. Each subsequent stage doubles
+                // the field width and the distance between paired rows.
+                let delta = ((words[i] >> S) ^ words[i + S]) & lo(S);
+                words[i] ^= delta << S;
+                words[i + S] ^= delta;
+            }
+        }
+    }
+    stage::<1>(words);
+    stage::<2>(words);
+    stage::<4>(words);
+    stage::<8>(words);
+    stage::<16>(words);
+    stage::<32>(words);
+}
+
+/// Define the vector function in the same module as its caller. Failure to
+/// lower a candidate leaves the scalar calls in place.
+fn compile(module: &mut JITModule, callee: &PlannedFunction<'_>) -> Option<FuncId> {
+    let mut context = module.make_context();
+    let pointer = module.target_config().pointer_type();
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(pointer); 2]);
+    let id = module
+        .declare_anonymous_function(&context.func.signature)
+        .ok()?;
+    let mut builder_context = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut context.func, &mut builder_context);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    b.seal_block(block);
+    let input = b.block_params(block)[0];
+    let output = b.block_params(block)[1];
+    columns::emit(callee, &mut b, input, output);
+    b.finalize();
+    module.define_function(id, &mut context).ok()?;
+    Some(id)
+}
