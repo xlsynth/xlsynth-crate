@@ -59,9 +59,13 @@ shift guard and narrowing a shift count before the bounds check.
   Its lowering, step/tick wrappers and state commit are outside this proof,
   as are event delivery, asynchronous reset, Cranelift optimization and
   machine code.
-- The host ABI is little-endian 64-bit System V with disjoint, valid,
-  aligned allocations. CLIF receives an input pointer table, output,
-  scratch and context. Input carriers have zero high padding bits.
+- The validator requires a little-endian 64-bit host. It expects
+  `apple_aarch64` on arm64 macOS and `system_v` elsewhere. Both conventions
+  expose four pointers in declaration order and an `i32` status in CLIF.
+  The pointers refer to the input pointer table, output, scratch and
+  context. The model assumes disjoint, valid, aligned allocations and
+  the same scalar carrier layout on both ABIs. Input carriers have zero
+  high padding bits.
   Output bytes start arbitrary. Scalar padding bits must end zero. C
   struct alignment gaps and tail padding have no XLS value and are not
   observed. The ABI model derives offsets and access bounds from the PIR

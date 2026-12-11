@@ -8,12 +8,13 @@ use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
     Function, Inst, InstBuilder, InstructionData, MemFlags, Opcode, types,
 };
+use cranelift_codegen::isa::CallConv;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::lower_to_clif;
 
-use super::{Finding, check};
+use super::{Finding, abi, check};
 
 /// Exercises both free operands and a fixed count with x in {0, 1}. For
 /// the fixed count, the only possible counterexample has x = 1.
@@ -54,6 +55,26 @@ fn expect_counterexample(function: &ir::Fn, clif: &Function) {
         Err(Finding::Failure(msg)) if msg.starts_with("counterexample") => eprintln!("{msg}"),
         other => panic!("expected a solver counterexample, got {other:?}"),
     }
+}
+
+#[test]
+fn entry_requires_the_native_calling_convention_and_signature() {
+    let [function, _] = shift_samples(32, 32, 32);
+    let mut clif = lower_to_clif(&function).unwrap();
+    let sig = &mut clif.signature;
+    abi::entry(sig).unwrap();
+
+    let native = sig.call_conv;
+    sig.call_conv = match native {
+        CallConv::AppleAarch64 => CallConv::SystemV,
+        CallConv::SystemV => CallConv::AppleAarch64,
+        other => panic!("unexpected native calling convention {other}"),
+    };
+    assert!(matches!(abi::entry(sig), Err(Finding::Unsupported(_))));
+
+    sig.call_conv = native;
+    sig.returns[0].value_type = types::I64;
+    assert!(matches!(abi::entry(sig), Err(Finding::Failure(_))));
 }
 
 #[test]

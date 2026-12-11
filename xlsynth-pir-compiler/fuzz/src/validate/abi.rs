@@ -32,10 +32,21 @@ fn bounds() -> Finding {
 
 /// Entry arguments in declaration order. Scratch and context are inaccessible.
 pub(super) fn entry(sig: &Signature) -> Result<[Value; 4], Finding> {
-    if !cfg!(all(target_endian = "little", target_pointer_width = "64"))
-        || sig.call_conv != CallConv::SystemV
-    {
-        return Err(Unsupported("expected little-endian 64-bit System V".into()));
+    if !cfg!(all(target_endian = "little", target_pointer_width = "64")) {
+        return Err(Unsupported("expected a little-endian 64-bit host".into()));
+    }
+    // CLIF exposes the four pointers in declaration order before machine
+    // register assignment. Both ABIs use the same scalar carrier layout.
+    let expected = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        CallConv::AppleAarch64
+    } else {
+        CallConv::SystemV
+    };
+    if sig.call_conv != expected {
+        return Err(Unsupported(format!(
+            "expected {expected} calling convention, got {}",
+            sig.call_conv
+        )));
     }
     if sig.params != [AbiParam::new(types::I64); 4] || sig.returns != [AbiParam::new(types::I32)] {
         return Err(Failure("incorrect CLIF signature".into()));
