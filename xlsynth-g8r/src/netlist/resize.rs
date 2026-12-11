@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded, topology-preserving timing improvement followed by area recovery.
-//! Uses the same Liberty model as `gv-stats`; no placement, hold or clock-tree
-//! timing is implied. Buffer insertion, pin swapping and logic remapping are
-//! deliberately separate transformations.
+//! Uses the same Liberty model as `gv-stats`, optionally with a legal placement
+//! and estimated wire capacitance. No hold or clock-tree timing is implied.
+//! Buffer insertion, pin swapping and logic remapping are deliberately separate
+//! transformations.
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use serde::Serialize;
 use string_interner::{StringInterner, backend::StringBackend, symbol::SymbolU32};
 
@@ -18,9 +19,10 @@ use crate::netlist::parse::{Net, NetlistModule};
 use crate::netlist::sta::StaOptions;
 pub use crate::netlist::sta::incremental::{BoundaryDelays, measure_boundary_delays};
 use crate::netlist::sta::incremental::{
-    IncrementalSta, STA_VERIFICATION_TOLERANCE, TIMING_COMPARISON_TOLERANCE, TrialOutcome,
-    measure_boundary_delays_with_library,
+    IncrementalSta, STA_VERIFICATION_TOLERANCE, TIMING_COMPARISON_TOLERANCE, TrialOptions,
+    TrialOutcome, measure_boundary_delays_with_library,
 };
+use crate::netlist::sta::physical::{PhysicalInputs, Placement};
 
 mod timing;
 use timing::{ResizeTimingPolicy, TimingTieBreak};
@@ -484,7 +486,7 @@ impl ResizeSearch<'_> {
         // full allowance regardless of how much work timing consumed.
         let work_limit = phase.work_limit(self.work_limits, start_work);
         let mut timing_candidates = Vec::new();
-        'rounds: for _ in 0..rounds {
+        'rounds: for round in 0..rounds {
             let sites = self.candidate_sites(phase, sta);
             let mut accepted = 0;
             for i in sites {
@@ -563,6 +565,33 @@ impl ResizeSearch<'_> {
                 stats.stop_reason = ResizeStopReason::NoImprovement;
                 break;
             }
+            // One global sweep between timing rounds, subject to the
+            // existing timing budget and the same electrical veto. Never
+            // spend recovery visits or change cell masters in the sweep.
+            if round == 0
+                && rounds > 1
+                && matches!(phase, SearchPhase::Timing)
+                && sta.placement().is_some()
+                && sta.propagated_instances() < work_limit
+            {
+                let before = sta.score();
+                let tie = sta.secondary(self.objective);
+                let options = TrialOptions {
+                    cell_budget: work_limit - sta.propagated_instances(),
+                    limits: Some(before),
+                };
+                match sta.trial_refinement(options, |trial, affected| {
+                    Ok(timing::electrical_ok(trial, affected)
+                        && self.accept_timing(trial, before, tie, self.area))
+                }) {
+                    Ok(work) if work.outcome == TrialOutcome::PropagationLimit => {
+                        stats.stop_reason = ResizeStopReason::PropagationLimit;
+                        break;
+                    }
+                    Err(error) => log::debug!("Skipping placement refinement: {error:#}"),
+                    Ok(_) => { /* Continue resizing after an accepted or rejected sweep. */ }
+                }
+            }
         }
         stats.propagated_instances = sta.propagated_instances() - start_work;
         stats
@@ -595,6 +624,46 @@ pub(crate) fn resize_netlist_with_remaining_budget(
     library: &Library,
     options: &mut ResizeOptions,
 ) -> Result<ResizeReport> {
+    resize_core(module, nets, interner, library, options, None).map(|(report, _)| report)
+}
+
+/// Place the post-map graph and keep its physical state synchronized with
+/// both phases of the stock resize search. Exporting the returned placement
+/// is optional and cannot affect candidate selection.
+pub fn resize_netlist_physical(
+    module: &mut NetlistModule,
+    nets: &[Net],
+    interner: &mut StringInterner<StringBackend<SymbolU32>>,
+    library: &Library,
+    options: &ResizeOptions,
+    inputs: PhysicalInputs,
+) -> Result<(ResizeReport, Placement)> {
+    ensure!(
+        options.timing.wire_load == Default::default(),
+        "floorplan and affine wire loads cannot be combined"
+    );
+    let placement = Placement::place(module, nets, interner, library, inputs)?;
+    let (report, placement) = resize_core(
+        module,
+        nets,
+        interner,
+        library,
+        &mut options.clone(),
+        Some(placement),
+    )?;
+    Ok((report, placement.expect("physical session")))
+}
+
+/// Shared search policy. The physical path contributes feasibility and wire
+/// estimates only. The original timing, area and work limits are unchanged.
+fn resize_core(
+    module: &mut NetlistModule,
+    nets: &[Net],
+    interner: &mut StringInterner<StringBackend<SymbolU32>>,
+    library: &Library,
+    options: &mut ResizeOptions,
+    placement: Option<Placement>,
+) -> Result<(ResizeReport, Option<Placement>)> {
     if !options.max_area_growth.is_finite() || options.max_area_growth < 0.0 {
         return Err(anyhow!("max_area_growth must be finite and nonnegative"));
     }
@@ -603,13 +672,27 @@ pub(crate) fn resize_netlist_with_remaining_budget(
         return Err(anyhow!("candidate limits must be positive"));
     }
     let families = CellFamilies::new(library);
-    let mut sta = IncrementalSta::new(module, nets, interner, library, options.timing)?;
+    if let Some(physical) = &placement {
+        physical.check_alternatives(library, options.resize_registers, |i| {
+            families.alternatives(i)
+        })?;
+    }
+    let mut sta = IncrementalSta::new_with_placement(
+        module,
+        nets,
+        interner,
+        library,
+        options.timing,
+        placement,
+    )?;
     let initial_delay = sta.score();
-    let initial_area: f64 = sta
-        .cell_indices()
-        .iter()
-        .map(|i| library.cells[*i].area)
-        .sum();
+    let area = |sta: &IncrementalSta<'_>| {
+        sta.cell_indices()
+            .iter()
+            .map(|&i| library.cells[i].area)
+            .sum::<f64>()
+    };
+    let initial_area = area(&sta);
     if !initial_area.is_finite()
         || sta
             .cell_indices()
@@ -637,11 +720,7 @@ pub(crate) fn resize_netlist_with_remaining_budget(
     let upsized_delay = sta.score();
     search.timing_checkpoint = upsized_delay;
     // Re-anchor at the phase boundary to avoid incremental cancellation error.
-    let upsized_area = sta
-        .cell_indices()
-        .iter()
-        .map(|i| library.cells[*i].area)
-        .sum();
+    let upsized_area = area(&sta);
     search.area = upsized_area;
     let downsize = search.run_phase(SearchPhase::AreaRecovery, &mut sta);
     // Preparation failures spend no visits. Once search completes, charge
@@ -655,26 +734,26 @@ pub(crate) fn resize_netlist_with_remaining_budget(
     let budget_exhausted = upsize.stop_reason == ResizeStopReason::PropagationLimit
         || downsize.stop_reason == ResizeStopReason::PropagationLimit;
     let incremental_delay = sta.score();
-    let final_area: f64 = sta
-        .cell_indices()
-        .iter()
-        .map(|i| library.cells[*i].area)
-        .sum();
+    let final_area = area(&sta);
     if !final_area.is_finite() || final_area > area_limit + AREA_COMPARISON_TOLERANCE {
         return Err(anyhow!("final resizing exceeds the area allowance"));
     }
-    let cells = sta.cell_indices().to_vec();
-    let prepared = sta.into_prepared_library();
+    if let Some(physical) = sta.placement() {
+        physical.verify_cells(sta.cell_indices())?;
+        physical.verify()?;
+    }
     let mut candidate = module.clone();
-    for (instance, cell) in candidate.instances.iter_mut().zip(cells) {
+    for (instance, &cell) in candidate.instances.iter_mut().zip(sta.cell_indices()) {
         instance.type_name = interner.get_or_intern(&library.cells[cell].name);
     }
+    let (prepared, placement) = sta.into_parts();
     let final_delay = measure_boundary_delays_with_library(
         &candidate,
         nets,
         interner,
         &prepared,
         options.timing,
+        placement.as_ref(),
     )?;
     verify_timing(incremental_delay, final_delay)?;
     if !final_delay.within(upsized_delay) {
@@ -683,7 +762,7 @@ pub(crate) fn resize_netlist_with_remaining_budget(
         ));
     }
     *module = candidate;
-    Ok(ResizeReport {
+    let report = ResizeReport {
         initial_area,
         upsized_area,
         final_area,
@@ -694,7 +773,8 @@ pub(crate) fn resize_netlist_with_remaining_budget(
         downsize,
         work_limits,
         budget_exhausted,
-    })
+    };
+    Ok((report, placement))
 }
 
 /// Compares independent timing paths without turning rounding tolerance into a

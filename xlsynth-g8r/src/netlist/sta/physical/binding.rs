@@ -322,6 +322,8 @@ pub(super) fn bind_netlist(
         wire_caps: vec![0.; wires.len()],
         wires,
         layout,
+        infeasible_trials: 0,
+        committed_neighbor_moves: 0,
         refinement_moves: 0,
     })
 }

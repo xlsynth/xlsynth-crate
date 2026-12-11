@@ -4,10 +4,18 @@ use super::def::Orient;
 use super::grid::Pose;
 use super::layout::MoveMode;
 use super::*;
+use crate::liberty_model::PinDirection;
 use crate::liberty_proto::LibraryUnits;
 use crate::netlist::io::{ParsedNetlist, read_gv_from_str};
-use crate::netlist::resize::tests::library;
-use anyhow::Result;
+use crate::netlist::resize::{
+    ResizeOptions, ResizeReport, resize_netlist, resize_netlist_physical, tests::library,
+};
+use crate::netlist::sta::incremental::{
+    BoundaryDelays, IncrementalSta, TimingEdit, TimingMutation, TrialOptions, TrialOutcome,
+    measure_boundary_delays_with_library,
+};
+use crate::netlist::sta::{PreparedStaLibrary, StaOptions, WireLoadModel};
+use anyhow::{Context, Result, bail};
 
 mod layout;
 mod readers;
@@ -128,18 +136,208 @@ fn overlapped_rows_and_wire_only_loads() -> Result<()> {
     Ok(())
 }
 
+/// Run physical resizing on the single module in a test netlist.
+fn resize(
+    parsed: &mut ParsedNetlist,
+    lib: &Library,
+    options: &ResizeOptions,
+    physical: PhysicalInputs,
+) -> Result<(ResizeReport, Placement)> {
+    resize_netlist_physical(
+        &mut parsed.modules[0],
+        &parsed.nets,
+        &mut parsed.interner,
+        lib,
+        options,
+        physical,
+    )
+}
+
+#[test]
+fn physical_resize_checkpoints_full_sta() -> Result<()> {
+    let (mut parsed, lib) = fixture()?;
+    let opts = ResizeOptions {
+        max_area_growth: 5.,
+        ..Default::default()
+    };
+    let (report, placement) = resize(&mut parsed, &lib, &opts, inputs(DEF, 1.)?)?;
+    assert!(report.upsize.accepted > 0);
+    assert!(report.final_delay.input_to_output < report.initial_delay.input_to_output);
+    placement.verify()?;
+    Ok(())
+}
+
 fn cell_id(lib: &Library, name: &str) -> usize {
     lib.cells.iter().position(|c| c.name == name).unwrap()
+}
+
+/// Place two independent output drivers side by side. Growing the left
+/// driver requires moving the other driver's unrelated output wire.
+fn neighbors() -> Result<(ParsedNetlist, Library, Placement)> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str(
+        "module m(input a,output y,output z); BUF1 l(.A(a),.Y(y)); BUF1 r(.A(a),.Y(z)); endmodule",
+    )?;
+    let def = DEF.replace("PINS 2", "PINS 3").replace(
+        "END PINS",
+        "- z + NET other + FIXED ( 900 100 ) N ; END PINS",
+    );
+    let mut design = place(&parsed, &lib, inputs(&def, 10.)?)?;
+    set_neighbors(&mut design, &lib, Orient::N)?;
+    Ok((parsed, lib, design))
+}
+
+/// Keep the same two sites when reversing the drivers for a sweep.
+fn set_neighbors(design: &mut Placement, lib: &Library, orient: Orient) -> Result<()> {
+    let left = Pose {
+        x: 2,
+        y: 0,
+        orient,
+        cell: cell_id(lib, "BUF1"),
+    };
+    let right = Pose { x: 3, ..left };
+    design
+        .attempt(&[(0, left), (1, right)], MoveMode::Relocate)
+        .context("placing neighboring output drivers")?;
+    design.refresh_all()?;
+    design.verify()
+}
+
+/// A single visit interrupts propagation through the two changed drivers.
+const ONE_VISIT: TrialOptions = TrialOptions {
+    cell_budget: 1,
+    limits: None,
+};
+
+/// Start one timing session for the entire sequence of trial edits.
+fn incremental_sta<'lib>(
+    parsed: &ParsedNetlist,
+    lib: &'lib Library,
+    options: StaOptions,
+    design: Placement,
+) -> Result<IncrementalSta<'lib>> {
+    IncrementalSta::new_with_placement(
+        &parsed.modules[0],
+        &parsed.nets,
+        &parsed.interner,
+        lib,
+        options,
+        Some(design),
+    )
+}
+
+/// Recompute timing independently using the committed wire loads.
+fn full_sta(
+    parsed: &ParsedNetlist,
+    lib: &Library,
+    options: StaOptions,
+    design: &Placement,
+) -> Result<BoundaryDelays> {
+    measure_boundary_delays_with_library(
+        &parsed.modules[0],
+        &parsed.nets,
+        &parsed.interner,
+        &PreparedStaLibrary::new(lib)?,
+        options,
+        Some(design),
+    )
+}
+
+#[test]
+fn neighbor_shift_reject_error_limit_and_commit_match_full_sta() -> Result<()> {
+    let (mut parsed, lib, design) = neighbors()?;
+    let old_layout = design.layout.clone();
+    let old_caps = design.wire_caps.clone();
+    let old_spef = design.estimated_spef()?;
+    let alt = cell_id(&lib, "BUF4");
+    let opts = StaOptions {
+        module_output_load: 0.2,
+        ..Default::default()
+    };
+    let mut sta = incremental_sta(&parsed, &lib, opts, design)?;
+    let old = sta.score();
+    let check_restored = |sta: &IncrementalSta<'_>| -> Result<()> {
+        let design = sta.placement().unwrap();
+        assert_eq!(sta.score(), old);
+        assert_eq!(design.layout, old_layout);
+        assert_eq!(design.wire_caps, old_caps);
+        assert_eq!(design.estimated_spef()?, old_spef);
+        assert_eq!(design.report().committed_neighbor_moves, 0);
+        design.verify_cells(sta.cell_indices())?;
+        design.verify()
+    };
+    let edit = TimingEdit {
+        new_bits: 0,
+        mutations: vec![TimingMutation::Resize {
+            instance: 0,
+            cell: alt,
+        }],
+    };
+    let result = sta.trial_edit(&edit, ONE_VISIT, |_, _| panic!("over budget"))?;
+    assert_eq!(result.outcome, TrialOutcome::PropagationLimit);
+    assert_eq!(sta.propagated_instances(), 1);
+    check_restored(&sta)?;
+    let trial = sta.trial_edit(&edit, TrialOptions::default(), |_, _| bail!("test veto"));
+    assert_eq!(trial.unwrap_err().to_string(), "test veto");
+    check_restored(&sta)?;
+    let result = sta.trial_edit(&edit, TrialOptions::default(), |_, affected| {
+        assert!(affected.contains(&0) && affected.contains(&1));
+        Ok(false)
+    })?;
+    assert_eq!(result.outcome, TrialOutcome::Rejected);
+    check_restored(&sta)?;
+    let result = sta.trial_edit(&edit, TrialOptions::default(), |_, _| Ok(true))?;
+    assert_eq!(result.outcome, TrialOutcome::Accepted);
+    let design = sta.placement().unwrap();
+    assert_eq!(design.layout.poses[1].x, 4);
+    assert_eq!(design.report().committed_neighbor_moves, 1);
+    assert_eq!(
+        design
+            .wire_caps
+            .iter()
+            .zip(&old_caps)
+            .filter(|(a, b)| a != b)
+            .count(),
+        2
+    );
+    design.verify()?;
+    design.verify_cells(sta.cell_indices())?;
+    parsed.modules[0].instances[0].type_name = parsed.interner.get_or_intern("BUF4");
+    let full = full_sta(&parsed, &lib, opts, design)?;
+    assert_eq!(sta.score(), full);
+    Ok(())
+}
+
+#[test]
+fn same_footprint_substitution_moves_output_pin() -> Result<()> {
+    let (_, lib, mut placement) = neighbors()?;
+    let base = placement.layout.clone();
+    let before = placement.wire_caps.clone();
+    let edit = placement.try_resize(0, cell_id(&lib, "BUF2"))?.unwrap();
+    assert_eq!(placement.layout.owner, base.owner);
+    assert_eq!(edit.bits().count(), 1);
+    assert_ne!(placement.wire_caps, before);
+    placement.verify()?;
+    placement.rollback(edit);
+    assert_eq!(placement.layout, base);
+    assert_eq!(placement.wire_caps, before);
+    Ok(())
 }
 
 #[test]
 fn fixed_instances_halos_blockages_and_infeasibility() -> Result<()> {
     let (parsed, lib) = fixture()?;
     let restricted = restricted_floorplan();
-    let placed = place(&parsed, &lib, inputs(&restricted, 0.5)?)?;
+    let mut placed = place(&parsed, &lib, inputs(&restricted, 0.5)?)?;
     assert_eq!(placed.report().available_sites, 1);
     assert_eq!(placed.report().fixed_instances, 1);
     assert_eq!(placed.layout.poses[1].x, 1);
+    let before = placed.layout.clone();
+    let alt = cell_id(&lib, "BUF4");
+    assert!(placed.try_resize(0, alt)?.is_none());
+    assert!(placed.try_resize(1, alt)?.is_none());
+    assert_eq!(placed.layout, before);
+    assert_eq!(placed.report().infeasible_trials, 2);
     placed.verify()?;
     assert_eq!(
         placed.placement_def(),
@@ -247,8 +445,8 @@ fn cell_inputs_accept_direct_and_assigned_constants() -> Result<()> {
 }
 
 #[test]
-fn binding_errors_are_explicit() -> Result<()> {
-    let (parsed, lib) = fixture()?;
+fn binding_errors_are_explicit_and_affine_loads_do_not_stack() -> Result<()> {
+    let (mut parsed, lib) = fixture()?;
     let wrong = DEF.replace("DESIGN m", "DESIGN other");
     assert!(
         place(&parsed, &lib, inputs(&wrong, 0.25)?)
@@ -263,6 +461,20 @@ fn binding_errors_are_explicit() -> Result<()> {
             .to_string()
             .contains("assigned DEF pin y")
     );
+    let lef = cells().replace("BUF2", "other");
+    let missing = PhysicalInputs::parse(DEF, TECH, &[&lef], wire_config(1.))?;
+    let original = parsed.modules[0].clone();
+    let error = resize(&mut parsed, &lib, &ResizeOptions::default(), missing).unwrap_err();
+    assert!(error.to_string().contains("resize alternative BUF2"));
+    assert_eq!(parsed.modules[0], original);
+    let mut opts = ResizeOptions::default();
+    opts.timing.wire_load = WireLoadModel {
+        constant_capacitance: 1.,
+        capacitance_per_sink: 0.,
+    };
+    let error = resize(&mut parsed, &lib, &opts, inputs(DEF, 1.)?).unwrap_err();
+    assert!(error.to_string().contains("cannot be combined"));
+    assert_eq!(parsed.modules[0], original);
     Ok(())
 }
 
@@ -421,6 +633,39 @@ fn mirrored_pins_include_the_cell_origin() -> Result<()> {
 }
 
 #[test]
+fn equal_size_implant_switch_cannot_split_an_undersized_run() -> Result<()> {
+    let (parsed, lib) = fixture()?;
+    let tech = TECH.replace(
+        "END LIBRARY",
+        r#"
+LAYER red TYPE IMPLANT ; WIDTH 2 ; SPACING 1 ;
+PROPERTY LEF58_WIDTH "WIDTH 1.5 ZEROPRL ;" ;
+END red
+LAYER blue TYPE IMPLANT ; WIDTH 2 ; END blue
+END LIBRARY"#,
+    );
+    let lef = cells()
+        .replace("END BUF1", "OBS LAYER red ; RECT 0 0 1 2 ; END END BUF1")
+        .replace("END BUF2", "OBS LAYER blue ; RECT 0 0 1 2 ; END END BUF2");
+    let def = DEF.replace(
+        "END DESIGN",
+        r#"BLOCKAGES 1 ;
+- PLACEMENT RECT ( 200 0 ) ( 800 200 ) RECT ( 0 200 ) ( 800 400 ) ;
+END BLOCKAGES END DESIGN"#,
+    );
+    let inp = PhysicalInputs::parse(&def, &tech, &[&lef], wire_config(0.5))?;
+    let mut placement = place(&parsed, &lib, inp)?;
+    assert_eq!(placement.shape(cell_id(&lib, "BUF1")).clearance, 2);
+    let before = placement.layout.clone();
+    let caps = placement.wire_caps.clone();
+    assert!(placement.try_resize(0, cell_id(&lib, "BUF2"))?.is_none());
+    assert_eq!(placement.layout, before);
+    assert_eq!(placement.wire_caps, caps);
+    placement.verify()?;
+    Ok(())
+}
+
+#[test]
 fn no_clock_or_primary_input_wire_load_and_tall_cell_on_overlay() -> Result<()> {
     let (_, lib) = fixture()?;
     let parsed = read_gv_from_str(
@@ -462,5 +707,104 @@ fn no_clock_or_primary_input_wire_load_and_tall_cell_on_overlay() -> Result<()> 
         }
     }
     assert!(placed.estimated_spef()?.contains("*D_NET clk 0\n"));
+    Ok(())
+}
+
+#[test]
+fn global_sweep_restores_or_commits_all_moved_cells_and_loads() -> Result<()> {
+    let (parsed, lib, mut design) = neighbors()?;
+    // Deliberately point both drivers away from their output ports.
+    // The sweep can strictly reduce both incident wire lengths.
+    set_neighbors(&mut design, &lib, Orient::Fn)?;
+    let start_moves = design.report().refinement_moves;
+    let before = design.layout.clone();
+    let caps = design.wire_caps.clone();
+    let opts = StaOptions::default();
+    let mut sta = incremental_sta(&parsed, &lib, opts, design)?;
+    let score = sta.score();
+    let limited = sta.trial_refinement(ONE_VISIT, |_, _| panic!("over budget"))?;
+    assert_eq!(limited.outcome, TrialOutcome::PropagationLimit);
+    assert_eq!(limited.propagated_instances, 1);
+    assert_eq!(sta.score(), score);
+    assert_eq!(sta.placement().unwrap().layout, before);
+    assert_eq!(sta.placement().unwrap().wire_caps, caps);
+    let work = sta.trial_refinement(TrialOptions::default(), |_, affected| {
+        assert!(affected.contains(&0) && affected.contains(&1));
+        Ok(false)
+    })?;
+    assert_eq!(work.touched_nets, 2);
+    assert_eq!(work.propagated_instances, 2);
+    assert_eq!(work.outcome, TrialOutcome::Rejected);
+    assert_eq!(sta.score(), score);
+    let design = sta.placement().unwrap();
+    assert_eq!(design.layout, before);
+    assert_eq!(design.wire_caps, caps);
+    assert_eq!(design.report().refinement_moves, start_moves);
+    design.verify()?;
+    let work = sta.trial_refinement(TrialOptions::default(), |_, _| Ok(true))?;
+    assert_eq!(work.outcome, TrialOutcome::Accepted);
+    assert_eq!(work.propagated_instances, 2);
+    let design = sta.placement().unwrap();
+    assert_eq!(design.report().refinement_moves, start_moves + 2);
+    assert!(design.wire_caps.iter().sum::<f64>() < caps.iter().sum::<f64>());
+    design.verify()?;
+    let full = full_sta(&parsed, &lib, opts, design)?;
+    assert_eq!(sta.score(), full);
+    Ok(())
+}
+
+/// A replacement that just fits the external capacitance limit stops
+/// fitting once the wire to the output port is included. Exercise the
+/// production resize policy, including its cached electrical veto.
+#[test]
+fn wire_load_can_veto_an_otherwise_improving_replacement() -> Result<()> {
+    let (_, mut lib) = fixture()?;
+    let netlist = "module m(input a, output y); BUF1 l(.A(a),.Y(y)); endmodule";
+    let options = ResizeOptions {
+        max_area_growth: 5.0,
+        max_downsize_rounds: 0,
+        timing: StaOptions {
+            module_output_load: 0.2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run = |lib: &Library, options: &ResizeOptions| {
+        let mut parsed = read_gv_from_str(netlist)?;
+        resize(&mut parsed, lib, options, inputs(DEF, 10.)?)
+    };
+    let (unrestricted, _) = run(&lib, &options)?;
+    assert!(unrestricted.upsize.accepted > 0);
+    let no_growth = ResizeOptions {
+        max_area_growth: 0.0,
+        ..options.clone()
+    };
+    let (limited, original) = run(&lib, &no_growth)?;
+    assert_eq!(limited.upsize.accepted, 0);
+    for cell in &mut lib.cells {
+        if matches!(cell.name.as_str(), "BUF2" | "BUF4") {
+            let y = cell
+                .pins
+                .iter_mut()
+                .find(|p| p.direction == PinDirection::Output as i32)
+                .unwrap();
+            y.max_capacitance = Some(0.201);
+        }
+    }
+    let (vetoed, placement) = run(&lib, &options)?;
+    assert!(vetoed.upsize.trials > 0);
+    assert_eq!(vetoed.upsize.accepted, 0);
+    assert_eq!(vetoed.initial_delay, vetoed.final_delay);
+    assert_eq!(placement.placement_def(), original.placement_def());
+    assert_eq!(placement.estimated_spef()?, original.estimated_spef()?);
+    let mut stock = read_gv_from_str(netlist)?;
+    let report = resize_netlist(
+        &mut stock.modules[0],
+        &stock.nets,
+        &mut stock.interner,
+        &lib,
+        &options,
+    )?;
+    assert!(report.upsize.accepted > 0);
     Ok(())
 }
