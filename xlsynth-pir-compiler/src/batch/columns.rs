@@ -14,6 +14,9 @@ type Word = Vec<Value>;
 /// Add two equally wide words, dropping the final carry.
 fn sum(b: &mut FunctionBuilder<'_>, lhs: &[Value], rhs: &[Value], mut carry: Value) -> Word {
     debug_assert_eq!(lhs.len(), rhs.len());
+    // Bit i in every column belongs to call i. A native integer add
+    // would carry into a neighboring call. Propagate each carry to the
+    // same lane in the next column instead.
     let mut out = Vec::with_capacity(lhs.len());
     for (&x, &y) in lhs.iter().zip(rhs) {
         let propagate = b.ins().bxor(x, y);
@@ -43,6 +46,8 @@ fn invert(b: &mut FunctionBuilder<'_>, v: &[Value]) -> Word {
 fn less(b: &mut FunctionBuilder<'_>, l: &[Value], r: &[Value], mut lt: Value) -> Value {
     for (&a, &d) in l.iter().zip(r) {
         let diff = b.ins().bxor(a, d);
+        // Where the bits differ, lhs is smaller exactly when rhs is 1.
+        // Equal bits leave the comparison of lower bits intact.
         lt = b.ins().bitselect(diff, d, lt);
     }
     lt
@@ -58,6 +63,8 @@ pub(super) fn emit(
 ) {
     let f = callee.function;
     let mut values: HashMap<NodeRef, Word> = HashMap::new();
+    // Broadcast one PIR bit to every lane. A one in all 64 calls is
+    // the all-ones mask, so it also supplies the +1 in two's complement.
     let z = b.ins().iconst(types::I64, 0);
     let o = b.ins().iconst(types::I64, -1);
     {
@@ -120,6 +127,9 @@ pub(super) fn emit(
                         sum(b, l, &rhs, o)
                     }
                     Binop::Umul | Binop::Smul => {
+                        // Only the low w bits of the product survive. Once both
+                        // operands have been extended or truncated to w bits,
+                        // signed and unsigned products agree modulo 2^w.
                         let signed = *op == Binop::Smul;
                         let l = resize(l, w, signed, z);
                         let r = resize(r, w, signed, z);
@@ -143,6 +153,9 @@ pub(super) fn emit(
                         }]
                     }
                     _ => {
+                        // Use the same low-to-high scan for all orderings.
+                        // Swap operands for > and >=. The initial result only
+                        // survives in lanes where every bit compared equal.
                         let cc = comparison(*op).expect("validated comparison");
                         let (l, r) = if cc.unsigned().without_equal() == IntCC::UnsignedGreaterThan
                         {
@@ -186,6 +199,8 @@ pub(super) fn emit(
             P::Sel {
                 selector, cases, ..
             } => {
+                // One selector bit per call lets different lanes take
+                // different cases in the same bitselect.
                 let m = v(selector)[0];
                 v(&cases[0])
                     .iter()
@@ -203,6 +218,9 @@ pub(super) fn emit(
         b.ins().store(MemFlags::new(), val, output, (i * 8) as i32);
     }
     let w = f.get_node_ty(ret).bit_count();
+    // run() transposes complete tiles back into scalar storage. Clear
+    // the unused columns so a 13-bit result has zeroes in bits 13..16
+    // of its u16 carrier, even when we reuse the output buffer.
     for i in w..w.next_multiple_of(64) {
         b.ins().store(MemFlags::new(), z, output, (i * 8) as i32);
     }

@@ -31,10 +31,16 @@ pub(super) fn eligible(f: &Fn) -> bool {
     else {
         return false;
     };
+    // For each limb, run() holds one u64 per lane in a 64 × 64 bit
+    // tile. Count input and output tiles separately since both must
+    // fit in the stack buffer at the same time.
     let words = input.div_ceil(64) + output.div_ceil(64);
     if !SUPPORTED || f.ffi_proto().is_some() || words > MAX_WORDS {
         return false;
     }
+    // Estimate code size in bit operations and the potential savings
+    // in scalar operations. A wide multiply expands into many partial
+    // products but still replaces just one multiply per lane.
     let mut cost = 0usize;
     let mut work = 0;
     for node in &f.nodes {
@@ -67,6 +73,8 @@ pub(super) fn eligible(f: &Fn) -> bool {
             _ => return false,
         }
     }
+    // The work cutoffs are heuristics. Even a narrow map pays a fixed
+    // call overhead, and each extra limb needs another transpose.
     cost <= 100_000 && work >= 12 && work >= words * 3
 }
 
@@ -100,6 +108,9 @@ pub(super) fn compile_maps(
             continue;
         }
         let callee = &callees[to_apply];
+        // A FuncRef belongs to this caller. Maps here can reuse the
+        // same compiled body even when their array lengths differ,
+        // because run() handles the element count outside the kernel.
         let Some(entry) = *entries.entry(to_apply).or_insert_with(|| {
             if !eligible(callee.function) {
                 return None;
@@ -126,6 +137,9 @@ pub(super) fn compile_maps(
 
 impl Kernel {
     pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, input: Value, output: Value) {
+        // The caller invokes run() once for the whole array. Its first
+        // argument is the JIT function that evaluates one group of 64.
+        // The pointers and usize arguments all fit I64 on supported hosts.
         let mut sig = Signature::new(b.func.signature.call_conv);
         sig.params = vec![AbiParam::new(types::I64); 6];
         let sig = b.import_signature(sig);
@@ -151,6 +165,9 @@ unsafe extern "C" fn run(
     let mut lanes = [[0u64; LANES]; MAX_WORDS];
     let (x, y) = lanes[..src.div_ceil(8) + dst.div_ceil(8)].split_at_mut(src.div_ceil(8));
     for base in (0..count).step_by(LANES) {
+        // With 67 elements, the second group only loads rows 0..3.
+        // The other rows can keep stale bits because the kernel never
+        // mixes lanes and we only store the three live results.
         let live = (count - base).min(LANES);
         for (k, word) in x.iter_mut().enumerate() {
             for (i, d) in word[..live].iter_mut().enumerate() {
@@ -166,6 +183,8 @@ unsafe extern "C" fn run(
                     }
                 };
             }
+            // Before the transpose, word[i] holds limb k of element base+i.
+            // Afterward, bit i of word[j] holds bit 64*k+j of that element.
             transpose(word);
         }
         // SAFETY: eligible bounds the buffer and the kernel writes all
@@ -194,10 +213,15 @@ unsafe extern "C" fn run(
 fn transpose(words: &mut [u64; 64]) {
     fn stage<const S: usize>(words: &mut [u64; 64]) {
         const fn lo(s: usize) -> u64 {
+            // Select the low half of each 2*s-bit field. For s=2,
+            // dividing all ones by 5 gives 0x3333... (0011 repeated).
             u64::MAX / ((1u64 << s) + 1)
         }
         for base in (0..64).step_by(S * 2) {
             for i in base..base + S {
+                // At S=1, exchange the odd bits of the first row with the
+                // even bits of the second. Each subsequent stage doubles
+                // the field width and the distance between paired rows.
                 let delta = ((words[i] >> S) ^ words[i + S]) & lo(S);
                 words[i] ^= delta << S;
                 words[i + S] ^= delta;

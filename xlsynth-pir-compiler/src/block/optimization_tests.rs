@@ -95,6 +95,9 @@ top block dut(clk: clock, x: bits[{width}], q: bits[{bits}]) {{
 
 #[test]
 fn wave_boundaries_partial_vectors_and_scalar_fallback() {
+    // Count original calls handled by kernels across both groups. Two
+    // 67-element maps cover 134 calls, including both three-element tails.
+    // Checking the count catches accidental fallback to the scalar loop.
     for (width, field_width, count, stages, chain, sites) in [
         (13, 13, 7, 5, false, 0),
         (13, 13, 67, 5, false, 134),

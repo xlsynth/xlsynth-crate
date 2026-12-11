@@ -34,6 +34,8 @@ top fn main(x: bits[13] id=6, y: bits[13] id=7, u: bits[7] id=8, v: bits[7] id=9
   ret out: bits[26] = concat(c,d,id=15)
 }"#;
     let package = Parser::new(before).parse_and_validate_package().unwrap();
+    // Use a threshold of two to expose the dependency in four calls.
+    // The map producing a and b must finish before the one producing c and d.
     let mut package = form_maps(&package, "main", 2, |_| true).unwrap().unwrap();
     assert_eq!(map_count(&package), 2);
     verify_package(&package).unwrap();
@@ -54,6 +56,8 @@ top fn main(x: bits[13] id=6, y: bits[13] id=7, u: bits[7] id=8, v: bits[7] id=9
             }
         })
         .unwrap();
+    // Swapping two rows keeps the IR well typed but sends b to c and
+    // a to d. The prover should find inputs that expose the mix-up.
     first.swap(0, 1);
     verify_package(&package).unwrap();
     assert!(matches!(

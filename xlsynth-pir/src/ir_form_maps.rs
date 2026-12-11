@@ -21,6 +21,8 @@ struct Group {
 
 /// Partition the schedule at the earliest consumer of any outstanding result.
 fn groups(f: &Fn, order: &[NodeRef]) -> BTreeMap<String, Vec<Group>> {
+    // Walking backward leaves the earliest reader in each slot. A value
+    // with no readers in the graph can wait until the end of the schedule.
     let mut first_use = vec![order.len(); f.nodes.len()];
     for (i, &n) in order.iter().enumerate().rev() {
         for a in operands(&f.get_node(n).payload) {
@@ -33,6 +35,9 @@ fn groups(f: &Fn, order: &[NodeRef]) -> BTreeMap<String, Vec<Group>> {
             continue;
         };
         let list = groups.entry(to_apply.clone()).or_default();
+        // We emit the map at the last call in the group. In the sequence
+        // a = f(x), b = f(y), c = f(a), we can delay a until b. The call
+        // at c reads a, so it starts a new group when i == first_use.
         if list.last().is_none_or(|g| i >= g.first_use) {
             list.push(Group {
                 calls: vec![],
@@ -63,6 +68,9 @@ struct UnaryBody {
 /// Specialize a pure helper to map's unary signature. Drop unused inputs and
 /// pack multiple live bit vectors into one element, first argument low.
 fn unary(f: &Fn) -> Result<Option<UnaryBody>, String> {
+    // Delaying even an unused call can change which failure we report
+    // first. A bad in-bounds promise can raise an event, and a nested
+    // call or loop can hide effects in another function.
     if f.ffi_proto().is_some()
         || f.nodes.iter().any(|n| {
             is_observable_effect_root(&n.payload)
@@ -81,6 +89,8 @@ fn unary(f: &Fn) -> Result<Option<UnaryBody>, String> {
         return Ok(None);
     }
     let mut body = dce::remove_dead_nodes(f);
+    // DCE preserves the original signature. Only pack arguments the body
+    // still reads, including a parameter returned directly by the callee.
     let mut used = vec![false; body.nodes.len()];
     used[body.ret_node_ref.expect("verified function").index] = true;
     for n in &body.nodes {
@@ -118,6 +128,9 @@ fn unary(f: &Fn) -> Result<Option<UnaryBody>, String> {
             text_id: 0,
             pos: None,
         });
+        // For f(x: u13, b: u7), the caller packs b ++ x. Reusing the
+        // parameter nodes as slices keeps every existing use of x and b
+        // wired to the right field of the new input.
         let mut start = 0;
         for p in std::mem::replace(&mut body.params, vec![packed]) {
             let width = body.get_node_ty(p).bit_count();
@@ -184,6 +197,9 @@ pub fn form_maps(
             continue;
         }
         let element = body.get_node_ty(body.params[0]).clone();
+        // An existing unary function already has the signature map needs.
+        // For other signatures, keep the original for scalar call sites
+        // and share one packed helper across all groups of this callee.
         if f.params.len() > 1 {
             body.name = format!("{name}__map");
             while !taken.insert(body.name.clone()) {
@@ -230,6 +246,9 @@ pub fn form_maps(
             nodes.push(node);
             continue;
         }
+        // Skip earlier calls in the group. The last call has all the
+        // inputs, and the first-use check guarantees that no intervening
+        // node has tried to read any of their aliases.
         let Some(m) = maps.remove(&n.index) else {
             continue;
         };
@@ -249,6 +268,8 @@ pub fn form_maps(
             let P::Invoke { operands, .. } = &old[call.index].payload else {
                 unreachable!()
             };
+            // Concat puts its first operand at the high end. Reverse the
+            // fields so unary() finds the first live argument at bit 0.
             let fields: Vec<_> = m
                 .args
                 .iter()
@@ -277,6 +298,8 @@ pub fn form_maps(
                 to_apply: m.name,
             },
         )?;
+        // Each old call becomes a read of its own row. The largest index
+        // is element_count - 1, so 64 calls need only six index bits.
         let w = (usize::BITS - (element_count - 1).leading_zeros()) as usize;
         for (i, call) in m.calls.iter().enumerate() {
             let idx = add(

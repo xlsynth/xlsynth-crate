@@ -1260,6 +1260,8 @@ fn define_object_function(
             &plan.event_sites,
             &planned.function_param_layouts,
             &function_targets,
+            // AOT objects cannot embed the address of the JIT process's
+            // run() helper. An empty kernel table keeps maps scalar here.
             &HashMap::new(),
             runtime_callbacks,
             pointer_type,
@@ -4181,6 +4183,8 @@ fn lower_call(
                 pointer_type,
             )?;
             if let Some(kernel) = kernel {
+                // The kernel writes the same contiguous array as the loop
+                // below. Consumers still use the ordinary map result layout.
                 kernel.emit(builder, array_pointer, output_pointer);
                 return Ok(ComputedValue::Address(output_pointer));
             }
@@ -6070,6 +6074,9 @@ fn lower_binop(
         }
         _ => {
             let cc = comparison(op).ok_or_else(|| unsupported_node(node))?;
+            // Equality and unsigned comparisons can use the stored bits.
+            // Signed comparisons need the PIR sign bit extended through
+            // the native carrier, e.g. from bit 12 to bit 15 for bits[13].
             if cc == cc.unsigned() {
                 builder.ins().icmp(cc, lhs_value, rhs_value)
             } else {
