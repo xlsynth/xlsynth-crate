@@ -8,6 +8,8 @@
 #![cfg(feature = "has-bitwuzla")]
 
 mod map;
+#[cfg(test)]
+mod map_cases;
 mod operand_widths;
 pub mod validate;
 
@@ -21,12 +23,12 @@ use serde::Serialize;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::{NodeGraph, NodePayload};
 use xlsynth_pir::ir_random::{
-    DepletableBytes, GeneratedBlock, GeneratedFn, GeneratedFnStats, GenerationError, OperationSet,
-    RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions, RandomOperation as Op, StopPolicy,
-    generate_block, generate_fn,
+    DepletableBytes, GeneratedBlock, GeneratedFn, GeneratedFnStats, GeneratedPackage,
+    GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions,
+    RandomOperation as Op, StopPolicy, generate_block, generate_fn,
 };
 
-use validate::{Finding, prove};
+use validate::{Finding, MapRequirement, prove};
 
 /// Largest sampled width for standalone functions, blocks and the shift matrix.
 pub const MAX_BIT_WIDTH: usize = 64;
@@ -131,30 +133,52 @@ impl Coverage {
         self.record_outcome(result)
     }
 
-    /// Proves a package from a little-endian seed. Short inputs are padded
-    /// with zeroes and bytes beyond the first eight are ignored.
+    /// Proves a generated map, requiring a batch kernel whenever the compiler
+    /// and host support it.
     pub fn check_map(&mut self, data: &[u8]) -> Result<(), Finding> {
+        self.check_map_with_requirement(data, MapRequirement::BatchedIfAvailable)
+    }
+
+    /// Proves a generated map and fails on scalar fallback on any host.
+    pub fn check_batched_map(&mut self, data: &[u8]) -> Result<(), Finding> {
+        self.check_map_with_requirement(data, MapRequirement::Batched)
+    }
+
+    /// Decodes a little-endian seed, padding short inputs with zeroes and
+    /// ignoring bytes beyond the first eight.
+    fn check_map_with_requirement(
+        &mut self,
+        data: &[u8],
+        requirement: MapRequirement,
+    ) -> Result<(), Finding> {
         let mut seed = [0; 8];
         let len = data.len().min(seed.len());
         seed[..len].copy_from_slice(&data[..len]);
         let result = map::generate(u64::from_le_bytes(seed))
             .map_err(|e| Finding::Failure(e.to_string()))
-            .and_then(|generated| {
-                match validate::prove_map(&generated.package)? {
-                    validate::MapLowering::Scalar => self.proved_scalar_maps += 1,
-                    validate::MapLowering::Batched => self.proved_batched_maps += 1,
-                }
-                for (member, stats) in generated
-                    .package
-                    .members
-                    .iter()
-                    .zip(generated.function_stats)
-                {
-                    self.record(member.graph(), stats);
-                }
-                Ok(())
-            });
+            .and_then(|generated| self.prove_generated_map(generated, requirement));
         self.record_outcome(result)
+    }
+
+    /// Credits the caller and callee only after the required lowering proves.
+    fn prove_generated_map(
+        &mut self,
+        generated: GeneratedPackage,
+        requirement: MapRequirement,
+    ) -> Result<(), Finding> {
+        match validate::prove_map_with_requirement(&generated.package, requirement)? {
+            validate::MapLowering::Scalar => self.proved_scalar_maps += 1,
+            validate::MapLowering::Batched => self.proved_batched_maps += 1,
+        }
+        for (member, stats) in generated
+            .package
+            .members
+            .iter()
+            .zip(generated.function_stats)
+        {
+            self.record(member.graph(), stats);
+        }
+        Ok(())
     }
 
     /// Counts unsuccessful attempts separately from proved graph coverage.
@@ -221,8 +245,9 @@ impl Coverage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xlsynth_pir::ir::Type;
     use xlsynth_pir::ir_parser::Parser;
-    use xlsynth_pir::ir_random::gather_block_stats;
+    use xlsynth_pir::ir_random::{gather_block_stats, generate_map_package};
 
     #[test]
     fn shift_widths_come_from_live_source_operands_in_order() {
@@ -259,17 +284,49 @@ top block shifts(a: bits[5], b: bits[16], out: bits[5]) {
     }
 
     #[test]
-    fn prove_map_seeds() {
+    fn scalar_map_cannot_contribute_to_required_batch_coverage() {
+        // A one-element identity map is too small for batch lowering.
+        let generated = generate_map_package(
+            &mut DepletableBytes::new(&[]),
+            &options(),
+            StopPolicy::ExactBodyNodes(0),
+            Type::Bits(8),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            validate::prove_map(&generated.package).unwrap(),
+            validate::MapLowering::Scalar
+        );
         let mut coverage = Coverage::default();
-        for seed in 0_u64..8 {
+        assert!(matches!(
+            coverage.prove_generated_map(generated, MapRequirement::Batched),
+            Err(Finding::Failure(_))
+        ));
+        assert_eq!(coverage.proved_scalar_maps, 0);
+        assert_eq!(coverage.proved_batched_maps, 0);
+        assert!(coverage.proved_live_operations.is_empty());
+    }
+
+    #[test]
+    fn prove_map_seeds() {
+        const SEEDS: u64 = 128;
+        let mut coverage = Coverage::default();
+        for seed in 0..SEEDS {
             coverage.check_map(&seed.to_le_bytes()).unwrap();
         }
         assert_eq!(
             coverage.proved_scalar_maps + coverage.proved_batched_maps,
-            8
+            SEEDS
         );
-        assert_eq!(coverage.proved_live_operations["map"], 8);
-        assert!(!coverage.proved_live_widths.is_empty());
+        assert_eq!(coverage.proved_live_operations["map"], SEEDS as usize);
+        for op in map::OPERATIONS {
+            assert!(
+                coverage.proved_live_operations.contains_key(op.name()),
+                "{op:?}"
+            );
+        }
+        assert!(coverage.proved_live_widths.contains(&512));
     }
 
     #[test]

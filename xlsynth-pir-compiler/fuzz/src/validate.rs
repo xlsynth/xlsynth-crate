@@ -75,9 +75,25 @@ pub enum MapLowering {
     Batched,
 }
 
+/// Which implementations a map proof may accept.
+pub(crate) enum MapRequirement {
+    Any,
+    BatchedIfAvailable,
+    Batched,
+}
+
 /// Proves a directly returned map by composition. Check the entire caller
 /// and prove the referenced CLIF body for arbitrary values of each element.
 pub fn prove_map(package: &ir::Package) -> Result<MapLowering, Finding> {
+    prove_map_with_requirement(package, MapRequirement::Any)
+}
+
+/// Enforces the requested lowering on the verified caller before proving its
+/// body.
+pub(crate) fn prove_map_with_requirement(
+    package: &ir::Package,
+    requirement: MapRequirement,
+) -> Result<MapLowering, Finding> {
     let code = lower_package_to_clif(package).map_err(|e| Failure(e.to_string()))?;
     let top = package
         .get_top_fn()
@@ -113,6 +129,19 @@ pub fn prove_map(package: &ir::Package) -> Result<MapLowering, Finding> {
     }
     match map_caller::check(&code, input.element_count, *src, *dst)? {
         map_caller::Target::Scalar(id, scratch) => {
+            let require_batch = match requirement {
+                MapRequirement::Any => false,
+                MapRequirement::BatchedIfAvailable => {
+                    code.batch_run.is_some()
+                        && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+                }
+                MapRequirement::Batched => true,
+            };
+            if require_batch {
+                return Err(Failure(
+                    "expected a batched map, found a scalar caller".into(),
+                ));
+            }
             check(f, &code.functions[&id], scratch)?;
             Ok(MapLowering::Scalar)
         }

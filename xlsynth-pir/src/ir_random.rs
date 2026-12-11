@@ -254,6 +254,7 @@ impl RandomOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationSet {
     enabled: BTreeSet<RandomOperation>,
+    binary_selects: bool,
 }
 
 impl OperationSet {
@@ -261,12 +262,21 @@ impl OperationSet {
     pub fn new(operations: impl IntoIterator<Item = RandomOperation>) -> Self {
         Self {
             enabled: operations.into_iter().collect(),
+            binary_selects: false,
         }
     }
 
     /// Creates a set containing every operation implemented by this generator.
     pub fn all_supported() -> Self {
         Self::new(RandomOperation::all_supported().iter().copied())
+    }
+
+    /// Restricts `sel` to a one-bit selector, two cases and no default.
+    /// Other selection operators and the set of enabled operations are
+    /// unchanged.
+    pub fn with_binary_selects(mut self) -> Self {
+        self.binary_selects = true;
+        self
     }
 
     /// Returns whether an operation is permitted.
@@ -3454,6 +3464,7 @@ impl<'a> FunctionGenerator<'a> {
                     .ok()
                     .and_then(|width| 1usize.checked_shl(width));
                 let case_count = match operation {
+                    RandomOperation::Sel if self.options.enabled_operations.binary_selects => 2,
                     RandomOperation::Sel => {
                         let maximum = complete_case_count
                             .unwrap_or(MAX_RANDOM_SEL_CASES)
@@ -3864,12 +3875,14 @@ impl<'a> FunctionGenerator<'a> {
         self.bits_types()
             .into_iter()
             .filter(|width| {
-                operation == RandomOperation::Sel
-                    || *width
-                        <= self
-                            .options
-                            .max_bit_width
-                            .min(MAX_RANDOM_PRIORITY_SEL_CASES)
+                if operation == RandomOperation::Sel {
+                    return !self.options.enabled_operations.binary_selects || *width == 1;
+                }
+                *width
+                    <= self
+                        .options
+                        .max_bit_width
+                        .min(MAX_RANDOM_PRIORITY_SEL_CASES)
             })
             .collect()
     }

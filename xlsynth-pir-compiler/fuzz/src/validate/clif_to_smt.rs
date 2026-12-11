@@ -152,6 +152,9 @@ fn execute_body(
             (Opcode::Load, [addr]) => {
                 memory.load(s, addr, data.load_store_offset().unwrap(), width)?
             }
+            (Opcode::Select, [Value::Bits(c), x, y]) if !matches!(x, Value::Bits(_)) => {
+                memory.select_address(s.is_zero(c), y, x)?
+            }
             (Opcode::IaddImm, [addr]) if !matches!(addr, Value::Bits(_)) => {
                 let InstructionData::BinaryImm64 { imm, .. } = data else {
                     return Err(unsupported());

@@ -78,7 +78,9 @@ shift guard and narrowing a shift count before the bounds check.
   signature independently of the lowering. It permits whole scalar or
   wide limb loads and bounded output accesses at static offsets. Scratch
   accesses must fit the allocation reported by the compiler. Every scratch
-  byte read must have been written by the same function. The straight-line
+  byte read must have been written by the same function. For loads through
+  a selected address, the model checks both alternatives at load time.
+  Stores through selected addresses are unsupported. The straight-line
   executor models constant-size `memmove` by reading the full source before
   any write. It rejects other calls, context accesses, branches and
   potentially trapping arithmetic.
@@ -137,10 +139,20 @@ the inputs replayed, not every input tried during the campaign.
 ### Direct maps
 
 `fuzz_pir_map_clif_equiv` generates a top function that returns a `map`
-of its sole array parameter. It samples 64 through 128 elements and
-bitvector widths from 1 through 128. Input and result widths can differ.
-The validator also accepts wider elements. The batch runner has room for
-64 input and output limbs combined, each 64 bits wide.
+of its sole array parameter. Lengths range from 64 to 128 elements.
+Width profiles start at 1 bit and cap at 16, 128, 256 or 512 bits.
+Input and result widths can differ. The [generator](src/map.rs) samples
+all 32 operation kinds in the bit-sliced emitter. It draws another body
+if too few operations count toward the batching threshold. Selects use
+one selector bit and two cases. Multiply operands are at most 8 bits to
+keep the proofs tractable. The 16-bit profile also samples unequal
+operand widths and truncated or widened products up to 16 bits.
+
+Each seed samples one program. A successful proof covers every legal input
+array for that program. [Directed tests](src/map_cases.rs) make every
+enabled operation observable in one map and exercise the full 64-limb
+buffer limit in another, with a 4,096-bit intermediate. Replaying a
+seed after changing generator options can produce a different program.
 
 The [caller check](src/validate/map_caller.rs) requires the complete typed
 CLIF to match a template derived from the PIR signature and captured
@@ -150,10 +162,11 @@ returns the correct padded value for every input element. Its scratch
 accesses must stay outside the caller's argument table and results.
 Each iteration therefore preserves the results of earlier iterations.
 
-The compiler in this tree emits scalar maps. To validate batched maps,
-the compiler must also capture the bit-sliced kernel and the Rust runner's
-address. In that kernel, each bit of an `i64` belongs to a different
-element. The [batch check](src/validate/batch_proof.rs) requires uniform
+For a batched map, the compiler must capture the bit-sliced kernel and the
+Rust runner's address. The runner supports up to 64 limbs per element
+across input and output, each limb 64 bits wide. In the kernel, each bit
+of an `i64` belongs to a different element.
+The [batch check](src/validate/batch_proof.rs) requires uniform
 constants, aligned whole-word transfers and ISLE expressions that act
 identically and independently on every bit. Proving lane zero, including
 result padding, with the other lanes unconstrained then covers all 64 lanes.
@@ -168,6 +181,11 @@ input as an eight-byte little-endian seed, padding short inputs with zeros
 and ignoring extra bytes. Only complete proofs contribute to
 `proved_scalar_maps`, `proved_batched_maps` and live operations in both
 the caller and callee.
+
+Fuzzing and replay require a batched caller on x86-64 and AArch64 when
+the compiler exposes the batch runner. Otherwise they accept scalar maps.
+The compiler in this tree emits scalar maps. Add `--require-batched` to
+`--maps` to fail on scalar fallback regardless of compiler or host support.
 
 ```sh
 cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- --maps --seed 0 --count 100 --save-dir /path/to/maps
