@@ -48,7 +48,7 @@ const INTERFACE: &[&str] = &[
 fn declaration_only(root: &Path) -> Result<String> {
     fs::write(
         root.join("api.bx"),
-        "struct Result { second: u8, first: u8 }\nextern block delay(clk, rst, x: u8, y: u8) -> Result;",
+        "struct Result { second: bool, first: u1 }\nextern block delay(clk, rst, x: u1, y: bool) -> Result;",
     )?;
     stdout(&mut driver(root, INTERFACE))
 }
@@ -80,7 +80,7 @@ fn public_pins_follow_the_declaration() -> Result<()> {
 }
 
 // Verifies: Lean can use the declaration with no child or caller.
-// Catches: Specifications that accidentally depend on implementation details.
+// Catches: Losing the bool/u1 distinction or changing either pin's encoding.
 #[test]
 #[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
@@ -90,8 +90,14 @@ fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
     fs::write(
         root.join("Interface.lean"),
         format!(
-            "{interface}\nexample (i : Interface.Input) : Interface.Output :=
-  {{ second := i.y, first := i.x }}\n"
+            r#"{interface}
+open Interface
+example (i : Input) : Output := {{ second := i.y, first := i.x }}
+example (i : Input) : Bool := i.y
+example (i : Input) : BitVec 1 := i.x
+example : encodeInput {{ x := 0, y := true }} = {{ x := 0, y := 1 }} := rfl
+example : decodeOutput {{ second := 0, first := 1 }} = {{ second := false, first := 1 }} := rfl
+"#
         ),
     )?;
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
@@ -110,7 +116,7 @@ fn imported_and_local_types_remain_distinct_and_lossless() -> Result<()> {
     fs::write(
         root.join("protocol.x"),
         r#"pub enum Phase : u2 { WAIT = 0, DONE = 2 }
-pub struct Packet { phase: Phase, mark: u2 }
+pub struct Packet { phase: Phase, mark: bool }
 pub type Message = Packet;
 pub enum Wide : sN[129] { NEG = -1, ALSO_NEG = -1 }
 pub enum Empty : u2 {}
@@ -121,11 +127,12 @@ pub enum Empty : u2 {}
         r#"use protocol;
 enum Status : u2 { WAIT = 0, DONE = 2 }
 enum State : u2 { rec = 0, FINISHED = 2, casesOn = 2 }
-struct Work { phase: Status, mark: u2 }
+type Flag = bool;
+struct Work { phase: Status, mark: Flag }
 type Batch = (Work, Work[2]);
 struct Snapshot { packet: protocol::Packet, batch: Batch }
 extern block delay(clk, rst, job: Work, remote: protocol::Message,
-                   wide: protocol::Wide, empty: protocol::Empty, state: State) -> Snapshot;
+                   wide: protocol::Wide, empty: protocol::Empty, state: State, delta: s1) -> Snapshot;
 "#,
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;

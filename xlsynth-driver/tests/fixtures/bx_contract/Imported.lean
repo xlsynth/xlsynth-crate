@@ -6,6 +6,10 @@ open Interface
 example (i : Input) : XLS.tx.Work := i.job
 example (i : Input) : XLS.protocol.Packet := i.remote
 example (o : Output) : XLS.tx.Batch := o.batch
+-- BX retains the Boolean annotation. The imported DSLX field has only a bit width.
+example (i : Input) : Bool := i.job.mark
+example (i : Input) : BitVec 1 := i.remote.mark
+example (i : Input) : BitVec 1 := i.delta
 example (i : Input) : Output :=
   { packet := { i.remote with phase := .DONE },
     batch := (i.job, #v[i.job, { phase := .WAIT, mark := i.job.mark }]) }

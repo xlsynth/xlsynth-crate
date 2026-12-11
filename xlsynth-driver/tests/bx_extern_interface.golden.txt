@@ -21,8 +21,8 @@ namespace XLS.«tx»
 -- Source struct tx::Result { second, first }
 structure «Result» where
   Constructors.mk ::
-  «second» : L.BitVec 8
-  «first» : L.BitVec 8
+  «second» : L.Bool
+  «first» : L.BitVec 1
 
 end XLS.«tx»
 
@@ -49,17 +49,17 @@ theorem one_bit_cases (b : L.BitVec 1) : b = 0 ∨ b = 1 := by
 
 namespace «Result»
 
-def encode (x : _root_.XLS.«tx».«Result») : (L.BitVec 8 × L.BitVec 8 × L.Unit) :=
-  (x.«second», (x.«first», ()))
+def encode (x : _root_.XLS.«tx».«Result») : (L.BitVec 1 × L.BitVec 1 × L.Unit) :=
+  ((XlsCodec.encodeBool (x.«second»)), (x.«first», ()))
 
-def decode (x : (L.BitVec 8 × L.BitVec 8 × L.Unit)) : _root_.XLS.«tx».«Result» :=
-  { «second» := (x).1, «first» := (x).2.1 }
+def decode (x : (L.BitVec 1 × L.BitVec 1 × L.Unit)) : _root_.XLS.«tx».«Result» :=
+  { «second» := (XlsCodec.decodeBool ((x).1)), «first» := (x).2.1 }
 
 @[simp] theorem decode_encode (x : _root_.XLS.«tx».«Result») : decode (encode x) = x := by
   cases x
   simp [decode, encode]
 
-@[simp] theorem encode_decode (x : (L.BitVec 8 × L.BitVec 8 × L.Unit)) : encode (decode x) = x := by
+@[simp] theorem encode_decode (x : (L.BitVec 1 × L.BitVec 1 × L.Unit)) : encode (decode x) = x := by
   rcases x with ⟨value0, ⟨value1, ⟨⟩⟩⟩
   simp [decode, encode]
 
@@ -72,14 +72,14 @@ namespace Raw
 
 structure Input where
   Constructors.mk ::
-  «x» : L.BitVec 8
-  «y» : L.BitVec 8
+  «x» : L.BitVec 1
+  «y» : L.BitVec 1
   deriving L.Repr
 
 structure Output where
   Constructors.mk ::
-  «second» : L.BitVec 8
-  «first» : L.BitVec 8
+  «second» : L.BitVec 1
+  «first» : L.BitVec 1
   deriving L.Repr
 
 end Raw
@@ -88,15 +88,15 @@ attribute [local simp] L.Function.comp_def
 
 structure Input where
   Constructors.mk ::
-  «x» : L.BitVec 8
-  «y» : L.BitVec 8
+  «x» : L.BitVec 1
+  «y» : L.Bool
   deriving L.Repr
 
 def encodeInput (x : Input) : Raw.Input :=
-  { «x» := x.«x», «y» := x.«y» }
+  { «x» := x.«x», «y» := (XlsCodec.encodeBool (x.«y»)) }
 
 def decodeInput (x : Raw.Input) : Input :=
-  { «x» := x.«x», «y» := x.«y» }
+  { «x» := x.«x», «y» := (XlsCodec.decodeBool (x.«y»)) }
 
 @[simp] theorem decode_encodeInput (x : Input) : decodeInput (encodeInput x) = x := by
   simp [decodeInput, encodeInput]
@@ -107,10 +107,10 @@ def decodeInput (x : Raw.Input) : Input :=
 abbrev Output := XLS.«tx».«Result»
 
 def encodeOutput (x : Output) : Raw.Output :=
-  { «second» := x.«second», «first» := x.«first» }
+  { «second» := (XlsCodec.encodeBool (x.«second»)), «first» := x.«first» }
 
 def decodeOutput (x : Raw.Output) : Output :=
-  { «second» := x.«second», «first» := x.«first» }
+  { «second» := (XlsCodec.decodeBool (x.«second»)), «first» := x.«first» }
 
 @[simp] theorem decode_encodeOutput (x : Output) : decodeOutput (encodeOutput x) = x := by
   simp [decodeOutput, encodeOutput]

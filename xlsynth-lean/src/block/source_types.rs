@@ -66,13 +66,12 @@ pub(super) struct StructField {
 /// A primitive type or nominal reference retained in the source catalogue.
 ///
 /// Nominal references remain distinct even when their hardware widths coincide.
-/// DSLX's unsigned one-bit type, including `bool`, uses the Boolean variant.
+/// A BX contract distinguishes a checked Boolean from a numeric one-bit value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SourceType {
     /// An unsigned one-bit value rendered as Lean `Bool`.
     Bool,
-    /// Unsigned physical bits; collection uses this for widths greater than
-    /// one.
+    /// A numeric value rendered as a Lean bit vector of the given width.
     Bits { width: usize },
     /// Positional source tuple; its members retain their written types.
     Tuple { members: Vec<SourceType> },
