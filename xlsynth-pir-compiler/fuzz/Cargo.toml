@@ -71,7 +71,8 @@ test = false
 doc = false
 
 [[bin]]
-name = "fuzz_pir_map_compiler_eval_equiv"
-path = "fuzz_targets/fuzz_pir_map_compiler_eval_equiv.rs"
+name = "fuzz_pir_map_clif_equiv"
+path = "fuzz_targets/fuzz_pir_map_clif_equiv.rs"
+required-features = ["has-bitwuzla"]
 test = false
 doc = false

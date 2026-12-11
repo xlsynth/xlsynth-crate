@@ -7,6 +7,7 @@
 
 #![cfg(feature = "has-bitwuzla")]
 
+mod map;
 mod operand_widths;
 pub mod validate;
 
@@ -27,7 +28,7 @@ use xlsynth_pir::ir_random::{
 
 use validate::{Finding, prove};
 
-/// Largest PIR bit width in this campaign's generation and coverage domain.
+/// Largest sampled width for standalone functions, blocks and the shift matrix.
 pub const MAX_BIT_WIDTH: usize = 64;
 
 /// Restricts generation to pure, scalar operations handled by both encoders.
@@ -101,6 +102,8 @@ pub fn generate_sample(data: &[u8]) -> Result<Sample, GenerationError> {
 #[derive(Default, Serialize)]
 pub struct Coverage {
     proved_functions: u64,
+    proved_scalar_maps: u64,
+    proved_batched_maps: u64,
     proved_transitions: u64,
     proved_reset_writes: u64,
     proved_enabled_writes: u64,
@@ -125,6 +128,37 @@ impl Coverage {
         let result = generate_sample(data)
             .map_err(|e| Finding::Failure(e.to_string()))
             .and_then(|sample| self.prove_sample(sample));
+        self.record_outcome(result)
+    }
+
+    /// Proves a package from a little-endian seed. Short inputs are padded
+    /// with zeroes and bytes beyond the first eight are ignored.
+    pub fn check_map(&mut self, data: &[u8]) -> Result<(), Finding> {
+        let mut seed = [0; 8];
+        let len = data.len().min(seed.len());
+        seed[..len].copy_from_slice(&data[..len]);
+        let result = map::generate(u64::from_le_bytes(seed))
+            .map_err(|e| Finding::Failure(e.to_string()))
+            .and_then(|generated| {
+                match validate::prove_map(&generated.package)? {
+                    validate::MapLowering::Scalar => self.proved_scalar_maps += 1,
+                    validate::MapLowering::Batched => self.proved_batched_maps += 1,
+                }
+                for (member, stats) in generated
+                    .package
+                    .members
+                    .iter()
+                    .zip(generated.function_stats)
+                {
+                    self.record(member.graph(), stats);
+                }
+                Ok(())
+            });
+        self.record_outcome(result)
+    }
+
+    /// Counts unsuccessful attempts separately from proved graph coverage.
+    fn record_outcome(&mut self, result: Result<(), Finding>) -> Result<(), Finding> {
         if let Err(finding) = &result {
             match finding {
                 Finding::Unsupported(_) => self.unsupported += 1,
@@ -222,6 +256,20 @@ top block shifts(a: bits[5], b: bits[16], out: bits[5]) {
             json["proved_live_operand_widths"]["shra"],
             serde_json::json!([{"operand_widths": [5, 16], "nodes": 1}])
         );
+    }
+
+    #[test]
+    fn prove_map_seeds() {
+        let mut coverage = Coverage::default();
+        for seed in 0_u64..8 {
+            coverage.check_map(&seed.to_le_bytes()).unwrap();
+        }
+        assert_eq!(
+            coverage.proved_scalar_maps + coverage.proved_batched_maps,
+            8
+        );
+        assert_eq!(coverage.proved_live_operations["map"], 8);
+        assert!(!coverage.proved_live_widths.is_empty());
     }
 
     #[test]

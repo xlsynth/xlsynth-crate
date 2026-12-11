@@ -8,7 +8,7 @@ pub mod aot;
 pub mod block;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ptr;
 
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -487,16 +487,11 @@ impl PirFunctionCompiler {
         Self::compile_functions(Some(package), function, NodeSchedule::PressureAware)
     }
 
-    fn compile_functions(
-        package: Option<&ir::Package>,
+    /// Declares runtime symbols and reachable functions for host JIT lowering.
+    fn jit_module(
+        planned: &PlannedFunctions<'_>,
         top: &ir::Fn,
-        schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
-        let planned = plan_reachable_functions(package, top, schedule)?;
-        let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
-            CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
-        })?;
-
+    ) -> Result<(JITModule, BTreeMap<String, FuncId>), CompilerError> {
         let mut builder = JITBuilder::new(default_libcall_names())
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
         builder.symbol(
@@ -538,7 +533,7 @@ impl PirFunctionCompiler {
         let mut module = JITModule::new(builder);
         let pointer_type = module.target_config().pointer_type();
         let signature = compiled_function_signature(&mut module, pointer_type);
-        let mut function_ids = HashMap::new();
+        let mut function_ids = BTreeMap::new();
         for (index, function_name) in planned.function_names.iter().enumerate() {
             let is_top = function_name == &top.name;
             let symbol = if is_top {
@@ -559,6 +554,20 @@ impl PirFunctionCompiler {
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
         }
+        Ok((module, function_ids))
+    }
+
+    fn compile_functions(
+        package: Option<&ir::Package>,
+        top: &ir::Fn,
+        schedule: NodeSchedule,
+    ) -> Result<Self, CompilerError> {
+        let planned = plan_reachable_functions(package, top, schedule)?;
+        let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
+            CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
+        })?;
+
+        let (mut module, function_ids) = Self::jit_module(&planned, top)?;
         define_planned_functions(&mut module, &planned, &function_ids)?;
         module
             .finalize_definitions()
@@ -850,7 +859,7 @@ fn compiled_function_signature<M: Module>(module: &mut M, pointer_type: ClifType
 fn declare_function_targets<M: Module>(
     module: &mut M,
     function: &mut cranelift_codegen::ir::Function,
-    function_ids: &HashMap<String, FuncId>,
+    function_ids: &BTreeMap<String, FuncId>,
 ) -> HashMap<String, FuncRef> {
     function_ids
         .iter()
@@ -996,20 +1005,59 @@ fn plan_reachable_functions<'a>(
     })
 }
 
-/// Returns the finalized host CLIF for a standalone function before
-/// optimization, using the same schedule and ABI as JIT and AOT compilation.
-pub fn lower_to_clif(function: &ir::Fn) -> Result<cranelift_codegen::ir::Function, CompilerError> {
+/// Captures a standalone function through the host JIT lowering path.
+pub fn lower_to_clif(function: &ir::Fn) -> Result<PackageClif, CompilerError> {
     verify_standalone_function(function)?;
-    let planned = plan_reachable_functions(None, function, NodeSchedule::PressureAware)?;
-    let symbol = "xlsynth_pir_entry";
-    let mut module = host_object_module(symbol)?;
-    let pointer_type = module.target_config().pointer_type();
-    let signature = compiled_function_signature(&mut module, pointer_type);
-    let id = module
-        .declare_function(symbol, Linkage::Export, &signature)
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let ids = HashMap::from([(function.name.clone(), id)]);
-    Ok(lower_planned_function(&mut module, &planned, &function.name, &ids)?.func)
+    capture_clif(None, function)
+}
+
+/// Finalized, unoptimized host CLIF for a package's top function and callees.
+#[derive(Debug)]
+pub struct PackageClif {
+    /// Module function ID of the selected top.
+    pub entry: u32,
+    /// Generated bodies keyed by the index of their namespace-zero external
+    /// name. Imported runtime functions have no body here.
+    pub functions: BTreeMap<u32, cranelift_codegen::ir::Function>,
+    /// Size in bytes of the scratch buffer passed to the top function.
+    pub scratch_bytes: usize,
+    /// Process address of the trusted 64-lane pack/call/unpack routine, if
+    /// present.
+    pub batch_run: Option<u64>,
+}
+
+impl PackageClif {
+    /// Returns the top body from this capture.
+    pub fn entry_function(&self) -> &cranelift_codegen::ir::Function {
+        &self.functions[&self.entry]
+    }
+}
+
+/// Captures the CLIF produced by package JIT lowering without executing it.
+pub fn lower_package_to_clif(package: &ir::Package) -> Result<PackageClif, CompilerError> {
+    xlsynth_pir::ir_verify::verify_package(package)
+        .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+    let top = package.get_top_fn().ok_or_else(|| {
+        CompilerError::InvalidFunction("package has no top-level function".into())
+    })?;
+    capture_clif(Some(package), top)
+}
+
+/// Uses the JIT's declarations, scratch plan and lowering for every body.
+fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageClif, CompilerError> {
+    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware)?;
+    let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top)?;
+    let mut functions = BTreeMap::new();
+    for name in &planned.function_names {
+        let context = lower_planned_function(&mut module, &planned, name, &ids)?;
+        functions.insert(ids[name].as_u32(), context.func);
+    }
+    Ok(PackageClif {
+        entry: ids[&top.name].as_u32(),
+        functions,
+        scratch_bytes: planned.scratch_byte_count,
+        batch_run: None,
+    })
 }
 
 /// Compiles one PIR function into a relocatable native object for the host
@@ -1100,7 +1148,7 @@ pub fn compile_aot_package(
 
     let mut all_function_ids = Vec::with_capacity(planned_entrypoints.len());
     for planned_entrypoint in &planned_entrypoints {
-        let mut function_ids = HashMap::new();
+        let mut function_ids = BTreeMap::new();
         for (index, function_name) in planned_entrypoint.planned.function_names.iter().enumerate() {
             let is_top = function_name == &planned_entrypoint.top_name;
             let symbol = if is_top {
@@ -1175,7 +1223,7 @@ fn lower_planned_function<M: Module>(
     module: &mut M,
     planned: &PlannedFunctions<'_>,
     function_name: &str,
-    function_ids: &HashMap<String, FuncId>,
+    function_ids: &BTreeMap<String, FuncId>,
 ) -> Result<cranelift_codegen::Context, CompilerError> {
     let plan = &planned.plans[function_name];
     let mut context = module.make_context();
@@ -1211,7 +1259,7 @@ fn lower_planned_function<M: Module>(
 fn define_planned_functions<M: Module>(
     module: &mut M,
     planned: &PlannedFunctions<'_>,
-    function_ids: &HashMap<String, FuncId>,
+    function_ids: &BTreeMap<String, FuncId>,
 ) -> Result<(), CompilerError> {
     for name in &planned.function_names {
         let mut context = lower_planned_function(module, planned, name, function_ids)?;
@@ -1241,7 +1289,7 @@ fn compile_reachable_aot(
     let pointer_type = module.target_config().pointer_type();
     let signature = compiled_function_signature(&mut module, pointer_type);
 
-    let mut function_ids = HashMap::new();
+    let mut function_ids = BTreeMap::new();
     for (index, function_name) in planned.function_names.iter().enumerate() {
         let is_top = function_name == &top.name;
         let symbol = if is_top {
@@ -8577,6 +8625,60 @@ mod tests {
     }
 
     #[test]
+    fn package_clif_links_reachable_bodies_before_optimization() {
+        let package = Parser::new(
+            r#"package test
+
+fn unused(x: bits[17] id=1) -> bits[17] {
+  ret y: bits[17] = not(x, id=2)
+}
+
+fn diff(x: bits[17] id=3) -> bits[17] {
+  ret y: bits[17] = sub(x, x, id=4)
+}
+
+top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
+  ret ys: bits[17][3] = map(xs, to_apply=diff, id=6)
+}
+"#,
+        )
+        .parse_and_validate_package()
+        .unwrap();
+        let clif = lower_package_to_clif(&package).unwrap();
+        let jit = PirFunctionCompiler::compile_package(&package).unwrap();
+        assert_eq!(clif.scratch_bytes, jit.scratch_byte_count);
+        assert_eq!(clif.functions.len(), 2);
+        let caller = &clif.functions[&clif.entry];
+        let callee_id = caller
+            .layout
+            .blocks()
+            .flat_map(|block| caller.layout.block_insts(block))
+            .find_map(|inst| {
+                let cranelift_codegen::ir::InstructionData::Call { func_ref, .. } =
+                    caller.dfg.insts[inst]
+                else {
+                    return None;
+                };
+                let ExternalName::User(name) = caller.dfg.ext_funcs[func_ref].name else {
+                    return None;
+                };
+                let target = &caller.params.user_named_funcs()[name];
+                assert_eq!(target.namespace, 0);
+                Some(target.index)
+            })
+            .unwrap();
+        assert_ne!(callee_id, clif.entry);
+        let callee = &clif.functions[&callee_id];
+        let block = callee.layout.entry_block().unwrap();
+        assert!(
+            callee
+                .layout
+                .block_insts(block)
+                .any(|inst| callee.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Isub)
+        );
+    }
+
+    #[test]
     fn finalized_clif_preserves_unoptimized_instructions() {
         let function = parse_function(
             r#"package test
@@ -8586,8 +8688,9 @@ fn f(x: bits[17] id=1) -> bits[17] {
 }
 "#,
         );
-        let clif = lower_to_clif(&function).unwrap();
-        cranelift_codegen::verify_function(&clif, &settings::Flags::new(settings::builder()))
+        let code = lower_to_clif(&function).unwrap();
+        let clif = code.entry_function();
+        cranelift_codegen::verify_function(clif, &settings::Flags::new(settings::builder()))
             .unwrap();
         let block = clif.layout.entry_block().unwrap();
         // Cranelift can fold x - x to zero during optimization.

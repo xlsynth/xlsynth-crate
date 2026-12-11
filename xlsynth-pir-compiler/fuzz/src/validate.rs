@@ -6,19 +6,22 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 
 use cranelift_codegen::ir::Function;
 use xlsynth_pir::ir::{self, NodePayload, Type};
 use xlsynth_pir::ir_utils::is_observable_effect_root;
-use xlsynth_pir_compiler::lower_to_clif;
+use xlsynth_pir_compiler::{lower_package_to_clif, lower_to_clif};
 use xlsynth_prover::prover::translate::{get_fn_inputs, ir_to_smt};
 use xlsynth_prover::prover::types::{ProverFn, UfRegistry};
 use xlsynth_prover::solver::bitwuzla::{Bitwuzla, BitwuzlaOptions};
 use xlsynth_prover::solver::{BitVec, Response, Solver};
 
 mod abi;
+mod batch_proof;
 mod clif_to_smt;
 mod isle_to_smt;
+mod map_caller;
 
 #[cfg(test)]
 mod tests;
@@ -53,16 +56,71 @@ pub fn prove(f: &ir::Fn) -> Result<(), Finding> {
             Failure(message)
         }
     })?;
-    check(f, &clif)
+    check(f, clif.entry_function(), 0..clif.scratch_bytes)
 }
 
 /// Also accepts typed CLIF mutants so tests exercise the same proof path.
-fn check(f: &ir::Fn, clif: &Function) -> Result<(), Finding> {
-    compare(f, clif).map_err(|mut finding| {
+fn check(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Finding> {
+    compare(f, clif, scratch).map_err(|mut finding| {
         let (Unsupported(msg) | Unknown(msg) | Failure(msg)) = &mut finding;
         msg.push_str(&format!("\nPIR:\n{f}\nCLIF:\n{}", clif.display()));
         finding
     })
+}
+
+/// Implementation reached from the verified map caller.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MapLowering {
+    Scalar,
+    Batched,
+}
+
+/// Proves a directly returned map by composition. Check the entire caller
+/// and prove the referenced CLIF body for arbitrary values of each element.
+pub fn prove_map(package: &ir::Package) -> Result<MapLowering, Finding> {
+    let code = lower_package_to_clif(package).map_err(|e| Failure(e.to_string()))?;
+    let top = package
+        .get_top_fn()
+        .ok_or_else(|| Unsupported("missing top".into()))?;
+    let Some(result) = top.ret_node_ref else {
+        return Err(Unsupported("missing map result".into()));
+    };
+    let NodePayload::Map { array, to_apply } = &top.get_node(result).payload else {
+        return Err(Unsupported("expected a returned map".into()));
+    };
+    // A single parameter and returned map, plus the layout's Nil slot.
+    if top.params != [*array] || top.nodes.len() != 3 || top.ffi_proto().is_some() {
+        return Err(Unsupported(
+            "expected a direct map of the only parameter".into(),
+        ));
+    }
+    let f = package
+        .get_fn(to_apply)
+        .ok_or_else(|| Failure("missing map body".into()))?;
+    let Type::Array(input) = top.get_node_ty(*array) else {
+        return Err(Failure("expected an array".into()));
+    };
+    let (Type::Bits(src @ 1..), Type::Bits(dst @ 1..)) = (input.element_type.as_ref(), &f.ret_ty)
+    else {
+        return Err(Unsupported("expected bitvector elements".into()));
+    };
+    if f.params.len() != 1
+        || f.get_node_ty(f.params[0]) != input.element_type.as_ref()
+        || top.ret_ty != Type::new_array(f.ret_ty.clone(), input.element_count)
+        || f.ffi_proto().is_some()
+    {
+        return Err(Unsupported("incompatible map signature".into()));
+    }
+    match map_caller::check(&code, input.element_count, *src, *dst)? {
+        map_caller::Target::Scalar(id, scratch) => {
+            check(f, &code.functions[&id], scratch)?;
+            Ok(MapLowering::Scalar)
+        }
+        map_caller::Target::Batch(id) => {
+            batch_proof::check(f, &code.functions[&id])?;
+            Ok(MapLowering::Batched)
+        }
+    }
 }
 
 /// The whole source graph must be pure. The prover walks even dead nodes.
@@ -76,7 +134,7 @@ fn check_source(f: &ir::Fn) -> Result<(), Finding> {
             continue;
         }
         let name = n.payload.get_operator();
-        if !matches!(n.ty, Type::Bits(1..=64))
+        if !matches!(n.ty, Type::Bits(1..))
             || n.payload.is_extension_op()
             || is_observable_effect_root(&n.payload)
         {
@@ -89,66 +147,80 @@ fn check_source(f: &ir::Fn) -> Result<(), Finding> {
     Ok(())
 }
 
-/// Compares the final status and every scalar carrier, including its high bits.
-fn compare(f: &ir::Fn, clif: &Function) -> Result<(), Finding> {
-    check_source(f)?;
-    // Match the PIR fuzzers' limits and isolate each program's assertions.
+/// Isolates each program and bounds solver resource use.
+fn solver() -> Result<Smt, Finding> {
     let mut options = BitwuzlaOptions::new();
     options.set_time_limit_per(10_000).set_memory_limit(512);
-    let mut s = Bitwuzla::new(&options)?;
-    let params = get_fn_inputs(&mut s, ProverFn::new(f, None), None)?;
+    Ok(Bitwuzla::new(&options)?)
+}
+
+/// Encodes a pure PIR function with free symbolic arguments.
+fn encode(s: &mut Smt, f: &ir::Fn) -> Result<(Vec<Bv>, Bv), Finding> {
+    check_source(f)?;
+    let params = get_fn_inputs(s, ProverFn::new(f, None), None)?;
     let registry = UfRegistry {
         ufs: HashMap::new(),
     };
-    let source = ir_to_smt(&mut s, &params, &HashMap::new(), &registry);
+    let source = ir_to_smt(s, &params, &HashMap::new(), &registry);
     if !source.assertions.is_empty() {
         return Err(Unsupported("PIR assertions".into()));
     }
 
-    let args: Vec<_> = source.inputs.iter().map(|p| p.bitvec.clone()).collect();
-    let mut memory = abi::Memory::new(&mut s, &args, &f.ret_ty)?;
+    Ok((
+        source.inputs.iter().map(|p| p.bitvec.clone()).collect(),
+        source.output.bitvec.clone(),
+    ))
+}
+
+/// Compares the final status and every scalar carrier, including its high bits.
+fn compare(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Finding> {
+    let mut s = solver()?;
+    let (args, result) = encode(&mut s, f)?;
+    let mut memory = abi::Memory::new(&mut s, &args, &f.ret_ty)?.with_scratch(scratch)?;
     let status = clif_to_smt::execute(&mut s, clif, &mut memory)?;
-    let observations = memory.observations(&mut s, &source.output.bitvec);
+    let observations = memory.observations(&mut s, &result);
     let success = s.zero(32);
-    let mut mismatch = s.ne(&status, &success);
+    let mut differs = s.ne(&status, &success);
     for (expected, actual) in &observations {
-        let differs = s.ne(actual, expected);
-        mismatch = s.or(&mismatch, &differs);
+        let unequal = s.ne(actual, expected);
+        differs = s.or(&differs, &unequal);
     }
 
+    if !mismatch(&mut s, &differs)? {
+        return Ok(());
+    }
+    let mut model = |b: &Bv| s.get_value(b, &Type::Bits(b.get_width()));
+    let mut msg = String::from("counterexample");
+    for (param, input) in f.param_nodes().zip(&args) {
+        msg.push_str(&format!("\n{} = {}", param.param_name(), model(input)?));
+    }
+    msg.push_str(&format!(
+        "\noutput_before = {}\nstatus = {}",
+        model(&memory.initial)?,
+        model(&status)?
+    ));
+    for (i, (expected, actual)) in observations.iter().enumerate() {
+        msg.push_str(&format!(
+            "\nfield[{i}] expected {}, actual {}",
+            model(expected)?,
+            model(actual)?
+        ));
+    }
+    Err(Failure(msg))
+}
+
+/// Only an unsatisfiable mismatch over a nonempty domain proves equivalence.
+fn mismatch(s: &mut Smt, differs: &Bv) -> Result<bool, Finding> {
     // No path constraints or input restrictions. Explicitly reject vacuity.
     match s.check()? {
         Response::Sat => (),
         Response::Unsat => return Err(Failure("empty input domain".into())),
         Response::Unknown => return Err(Unknown("input domain check inconclusive".into())),
     }
-    s.assert(&mismatch)?;
+    s.assert(differs)?;
     match s.check()? {
-        Response::Unsat => Ok(()),
+        Response::Unsat => Ok(false),
         Response::Unknown => Err(Unknown("equivalence check inconclusive".into())),
-        Response::Sat => {
-            let mut model = |b: &Bv| s.get_value(b, &Type::Bits(b.get_width()));
-            let mut msg = String::from("counterexample");
-            for (param, input) in f.param_nodes().zip(&source.inputs) {
-                msg.push_str(&format!(
-                    "\n{} = {}",
-                    param.param_name(),
-                    model(&input.bitvec)?
-                ));
-            }
-            msg.push_str(&format!(
-                "\noutput_before = {}\nstatus = {}",
-                model(&memory.initial)?,
-                model(&status)?
-            ));
-            for (i, (expected, actual)) in observations.iter().enumerate() {
-                msg.push_str(&format!(
-                    "\nfield[{i}] expected {}, actual {}",
-                    model(expected)?,
-                    model(actual)?
-                ));
-            }
-            Err(Failure(msg))
-        }
+        Response::Sat => Ok(true),
     }
 }

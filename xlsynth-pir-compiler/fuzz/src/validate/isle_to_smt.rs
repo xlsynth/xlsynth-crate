@@ -169,6 +169,42 @@ impl<T: Clone> Env<'_, T> {
     }
 }
 
+/// Extracts the single functional result shared by both instruction checks.
+fn result_expr(spec: &Spec) -> Option<&Expr> {
+    let [
+        Expr::Op {
+            op: Op::Eq, args, ..
+        },
+    ] = spec.provides.as_slice()
+    else {
+        return None;
+    };
+    let [Expr::Var { var, .. }, value] = args.as_slice() else {
+        return None;
+    };
+    if var.0 != "result" {
+        return None;
+    }
+    Some(value)
+}
+
+/// Every result bit of such a spec is the same Boolean function of the
+/// operand bits at that position. Translation checks the requirements.
+pub(super) fn is_pointwise(term: &str) -> bool {
+    fn bitwise(expr: &Expr) -> bool {
+        match expr {
+            Expr::Var { .. } => true,
+            Expr::Op {
+                op: Op::BVAnd | Op::BVOr | Op::BVXor | Op::BVNot,
+                args,
+                ..
+            } => args.iter().all(bitwise),
+            _ => false,
+        }
+    }
+    SPECS.get(term).and_then(result_expr).is_some_and(bitwise)
+}
+
 /// Binds a scalar spec's arguments and evaluates its result, or rejects the
 /// spec if its requirements or expression are outside the supported subset.
 pub(super) fn translate<S: Solver>(
@@ -199,20 +235,6 @@ pub(super) fn translate<S: Solver>(
             return None;
         }
     }
-    let [
-        Expr::Op {
-            op: Op::Eq, args, ..
-        },
-    ] = spec.provides.as_slice()
-    else {
-        return None;
-    };
-    let [Expr::Var { var, .. }, value] = args.as_slice() else {
-        return None;
-    };
-    if var.0 != "result" {
-        return None;
-    }
-    let result = env.bits(s, value)?;
+    let result = env.bits(s, result_expr(spec)?)?;
     (result.get_width() == width).then_some(result)
 }
