@@ -119,13 +119,14 @@ mod tests {
 
     #[test]
     fn overlaps_count_once_and_random_choices_cover_ancestors() {
-        let [x, a, b, c, d] = std::array::from_fn(|index| NodeRef { index });
+        let [x, a, b, c, d, e] = std::array::from_fn(|index| NodeRef { index });
         let nodes = [
             node(NodePayload::Param),
             node(NodePayload::Unop(Unop::Not, x)),
             node(NodePayload::Binop(Binop::Add, a, a)),
             node(NodePayload::Unop(Unop::Neg, x)),
             node(NodePayload::Unop(Unop::Not, c)),
+            node(NodePayload::Binop(Binop::Add, a, c)),
         ];
         let mut coverage = FanInCoverage::new(&nodes).unwrap();
         // Both b and d initially cover three unique nodes despite b using a
@@ -135,6 +136,8 @@ mod tests {
         assert_eq!(coverage.choose_uncovered(&[b, d], PREFER_UNCOVERED | 1), d);
         let candidates = [a, b, d];
         assert_eq!(choose_source(&candidates, 0, Some(&mut coverage)), a);
+        // Picking a covers x and a. Only c and the sum e are new.
+        assert_eq!(coverage.score(e), 2);
         assert_eq!(
             choose_source(&candidates, PREFER_UNCOVERED, Some(&mut coverage)),
             d
