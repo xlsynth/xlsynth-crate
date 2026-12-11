@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Native compilation and in-memory execution for the supported subset of PIR
-//! functions and synchronous blocks.
+//! Lowers PIR functions and synchronous block logic to Cranelift IR for
+//! native execution. JIT and ahead-of-time compilation share the lowering
+//! and the storage layout used to pass values to generated code.
 
 pub mod aot;
 pub mod block;
@@ -446,14 +447,20 @@ pub struct AotPackageArtifact {
     pub entrypoints: Vec<AotEntrypointArtifact>,
 }
 
+/// Checks the layout and typing required by each standalone lowering entry
+/// point.
+fn verify_standalone_function(function: &ir::Fn) -> Result<(), CompilerError> {
+    function
+        .check_pir_layout_invariants()
+        .map_err(CompilerError::InvalidFunction)?;
+    xlsynth_pir::ir_verify::verify_function(function)
+        .map_err(|e| CompilerError::InvalidFunction(e.to_string()))
+}
+
 impl PirFunctionCompiler {
     /// Compiles the reachable portion of a PIR function into native host code.
     pub fn compile(function: &ir::Fn) -> Result<Self, CompilerError> {
-        function
-            .check_pir_layout_invariants()
-            .map_err(CompilerError::InvalidFunction)?;
-        xlsynth_pir::ir_verify::verify_function(function)
-            .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+        verify_standalone_function(function)?;
         Self::compile_functions(None, function, NodeSchedule::PressureAware)
     }
 
@@ -552,38 +559,7 @@ impl PirFunctionCompiler {
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
         }
-        for function_name in &planned.function_names {
-            let plan = &planned.plans[function_name];
-            let mut context = module.make_context();
-            context.func.signature = signature.clone();
-            let runtime_callbacks =
-                declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
-            let function_targets =
-                declare_function_targets(&mut module, &mut context.func, &function_ids);
-
-            let mut function_builder_context = FunctionBuilderContext::new();
-            {
-                let mut function_builder =
-                    FunctionBuilder::new(&mut context.func, &mut function_builder_context);
-                lower_function(
-                    plan.function,
-                    &plan.order,
-                    &plan.param_layouts,
-                    &plan.scratch_plan,
-                    &plan.event_sites,
-                    &planned.function_param_layouts,
-                    &function_targets,
-                    runtime_callbacks,
-                    pointer_type,
-                    &mut function_builder,
-                )?;
-                function_builder.finalize();
-            }
-            module
-                .define_function(function_ids[function_name], &mut context)
-                .map_err(|error| CompilerError::Backend(error.to_string()))?;
-            module.clear_context(&mut context);
-        }
+        define_planned_functions(&mut module, &planned, &function_ids)?;
         module
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -1020,6 +996,22 @@ fn plan_reachable_functions<'a>(
     })
 }
 
+/// Returns the finalized host CLIF for a standalone function before
+/// optimization, using the same schedule and ABI as JIT and AOT compilation.
+pub fn lower_to_clif(function: &ir::Fn) -> Result<cranelift_codegen::ir::Function, CompilerError> {
+    verify_standalone_function(function)?;
+    let planned = plan_reachable_functions(None, function, NodeSchedule::PressureAware)?;
+    let symbol = "xlsynth_pir_entry";
+    let mut module = host_object_module(symbol)?;
+    let pointer_type = module.target_config().pointer_type();
+    let signature = compiled_function_signature(&mut module, pointer_type);
+    let id = module
+        .declare_function(symbol, Linkage::Export, &signature)
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    let ids = HashMap::from([(function.name.clone(), id)]);
+    Ok(lower_planned_function(&mut module, &planned, &function.name, &ids)?.func)
+}
+
 /// Compiles one PIR function into a relocatable native object for the host
 /// target.
 ///
@@ -1030,11 +1022,7 @@ pub fn compile_aot(
     function: &ir::Fn,
     entrypoint_symbol: &str,
 ) -> Result<AotArtifact, CompilerError> {
-    function
-        .check_pir_layout_invariants()
-        .map_err(CompilerError::InvalidFunction)?;
-    xlsynth_pir::ir_verify::verify_function(function)
-        .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+    verify_standalone_function(function)?;
     compile_reachable_aot(None, function, entrypoint_symbol)
 }
 
@@ -1106,20 +1094,7 @@ pub fn compile_aot_package(
         });
     }
 
-    let isa_builder = host_aot_isa_builder()?;
-    let mut flags_builder = settings::builder();
-    flags_builder
-        .enable("is_pic")
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    flags_builder
-        .set("opt_level", "speed")
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flags_builder))
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let object_builder = ObjectBuilder::new(isa, object_name, default_libcall_names())
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let mut module = ObjectModule::new(object_builder);
+    let mut module = host_object_module(object_name)?;
     let pointer_type = module.target_config().pointer_type();
     let signature = compiled_function_signature(&mut module, pointer_type);
 
@@ -1153,17 +1128,7 @@ pub fn compile_aot_package(
     }
 
     for (planned_entrypoint, function_ids) in planned_entrypoints.iter().zip(&all_function_ids) {
-        for function_name in &planned_entrypoint.planned.function_names {
-            define_object_function(
-                &mut module,
-                pointer_type,
-                &signature,
-                function_ids[function_name],
-                &planned_entrypoint.planned,
-                function_name,
-                function_ids,
-            )?;
-        }
+        define_planned_functions(&mut module, &planned_entrypoint.planned, function_ids)?;
     }
 
     let object_code = module
@@ -1205,18 +1170,20 @@ struct PlannedAotEntrypoint<'a> {
     planned: PlannedFunctions<'a>,
 }
 
-fn define_object_function(
-    module: &mut ObjectModule,
-    pointer_type: ClifType,
-    signature: &Signature,
-    function_id: FuncId,
+/// Builds the typed function consumed by JIT and AOT code generation.
+fn lower_planned_function<M: Module>(
+    module: &mut M,
     planned: &PlannedFunctions<'_>,
     function_name: &str,
     function_ids: &HashMap<String, FuncId>,
-) -> Result<(), CompilerError> {
+) -> Result<cranelift_codegen::Context, CompilerError> {
     let plan = &planned.plans[function_name];
     let mut context = module.make_context();
-    context.func.signature = signature.clone();
+    let pointer_type = module.target_config().pointer_type();
+    let declaration = module
+        .declarations()
+        .get_function_decl(function_ids[function_name]);
+    context.func.signature = declaration.signature.clone();
     let runtime_callbacks = declare_runtime_callbacks(module, &mut context.func, pointer_type)?;
     let function_targets = declare_function_targets(module, &mut context.func, function_ids);
     let mut function_builder_context = FunctionBuilderContext::new();
@@ -1237,10 +1204,22 @@ fn define_object_function(
         )?;
         function_builder.finalize();
     }
-    module
-        .define_function(function_id, &mut context)
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    module.clear_context(&mut context);
+    Ok(context)
+}
+
+/// Submits the finalized functions to Cranelift for code generation.
+fn define_planned_functions<M: Module>(
+    module: &mut M,
+    planned: &PlannedFunctions<'_>,
+    function_ids: &HashMap<String, FuncId>,
+) -> Result<(), CompilerError> {
+    for name in &planned.function_names {
+        let mut context = lower_planned_function(module, planned, name, function_ids)?;
+        module
+            .define_function(function_ids[name], &mut context)
+            .map_err(|error| CompilerError::Backend(error.to_string()))?;
+        module.clear_context(&mut context);
+    }
     Ok(())
 }
 
@@ -1258,20 +1237,7 @@ fn compile_reachable_aot(
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
-    let isa_builder = host_aot_isa_builder()?;
-    let mut flags_builder = settings::builder();
-    flags_builder
-        .enable("is_pic")
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    flags_builder
-        .set("opt_level", "speed")
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flags_builder))
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let object_builder = ObjectBuilder::new(isa, entrypoint_symbol, default_libcall_names())
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let mut module = ObjectModule::new(object_builder);
+    let mut module = host_object_module(entrypoint_symbol)?;
     let pointer_type = module.target_config().pointer_type();
     let signature = compiled_function_signature(&mut module, pointer_type);
 
@@ -1297,17 +1263,7 @@ fn compile_reachable_aot(
         function_ids.insert(function_name.clone(), function_id);
     }
 
-    for function_name in &planned.function_names {
-        define_object_function(
-            &mut module,
-            pointer_type,
-            &signature,
-            function_ids[function_name],
-            &planned,
-            function_name,
-            &function_ids,
-        )?;
-    }
+    define_planned_functions(&mut module, &planned, &function_ids)?;
     let object_code = module
         .finish()
         .emit()
@@ -1321,6 +1277,24 @@ fn compile_reachable_aot(
         scratch_byte_count: planned.scratch_byte_count,
         scratch_alignment: planned.scratch_alignment,
     })
+}
+
+/// Creates a host module with the AOT calling convention and codegen settings.
+fn host_object_module(object_name: &str) -> Result<ObjectModule, CompilerError> {
+    let isa_builder = host_aot_isa_builder()?;
+    let mut flags_builder = settings::builder();
+    flags_builder
+        .enable("is_pic")
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    flags_builder
+        .set("opt_level", "speed")
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flags_builder))
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    let object_builder = ObjectBuilder::new(isa, object_name, default_libcall_names())
+        .map_err(|error| CompilerError::Backend(error.to_string()))?;
+    Ok(ObjectModule::new(object_builder))
 }
 
 fn host_aot_isa_builder() -> Result<isa::Builder, CompilerError> {
@@ -8600,6 +8574,27 @@ mod tests {
             }
         }
         peak
+    }
+
+    #[test]
+    fn finalized_clif_preserves_unoptimized_instructions() {
+        let function = parse_function(
+            r#"package test
+
+fn f(x: bits[17] id=1) -> bits[17] {
+  ret diff: bits[17] = sub(x, x, id=2)
+}
+"#,
+        );
+        let clif = lower_to_clif(&function).unwrap();
+        cranelift_codegen::verify_function(&clif, &settings::Flags::new(settings::builder()))
+            .unwrap();
+        let block = clif.layout.entry_block().unwrap();
+        // Cranelift can fold x - x to zero during optimization.
+        assert!(clif.layout.block_insts(block).any(|inst| {
+            clif.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Isub
+                && clif.dfg.value_type(clif.dfg.first_result(inst)) == types::I32
+        }));
     }
 
     #[test]

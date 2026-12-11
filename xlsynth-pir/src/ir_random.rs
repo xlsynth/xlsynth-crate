@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Direct construction of random, typed PIR functions.
+//! Builds random, typed PIR functions and blocks and measures their live
+//! operation coverage.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
@@ -604,13 +605,15 @@ impl Display for GenerationError {
 
 impl Error for GenerationError {}
 
-/// Coverage-relevant measurements for one generated function.
+/// Coverage-relevant measurements for one generated function or block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedFnStats {
     pub emitted_node_count: usize,
     pub live_node_count: usize,
     pub emitted_operations: BTreeMap<String, usize>,
     pub live_operations: BTreeMap<String, usize>,
+    /// Nodes counted in `live_operations`, in the original graph's node order.
+    pub live_operation_refs: Vec<NodeRef>,
     pub emitted_bits_widths: BTreeSet<usize>,
     pub live_bits_widths: BTreeSet<usize>,
 }
@@ -4348,6 +4351,7 @@ fn gather_stats_with_roots(
         live_node_count: 0,
         emitted_operations: BTreeMap::new(),
         live_operations: BTreeMap::new(),
+        live_operation_refs: Vec::new(),
         emitted_bits_widths: BTreeSet::new(),
         live_bits_widths: BTreeSet::new(),
     };
@@ -4372,6 +4376,7 @@ fn gather_stats_with_roots(
             .or_default() += 1;
         if is_live {
             *stats.live_operations.entry(operator).or_default() += 1;
+            stats.live_operation_refs.push(NodeRef { index });
         }
     }
     stats
@@ -4396,6 +4401,20 @@ fn record_bits_widths(ty: &Type, widths: &mut BTreeSet<usize>) {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn live_operation_refs_exclude_params_and_dead_nodes_in_graph_order() {
+        let options = RandomFnOptions::default();
+        let mut generator = FunctionGenerator::new(&options);
+        let ty = Type::Bits(8);
+        let x = generator.add_named_param("x".into(), ty.clone());
+        let live_not = generator.add_node(ty.clone(), NodePayload::Unop(Unop::Not, x), None);
+        generator.add_node(ty.clone(), NodePayload::Unop(Unop::Neg, x), None);
+        let sum = generator.add_node(ty, NodePayload::Binop(Binop::Add, live_not, x), None);
+        let function = generator.finish_with_return(sum).unwrap();
+
+        assert_eq!(gather_stats(&function).live_operation_refs, [live_not, sum]);
+    }
 
     #[test]
     fn balanced_widths_cover_every_width_and_respect_limits() {

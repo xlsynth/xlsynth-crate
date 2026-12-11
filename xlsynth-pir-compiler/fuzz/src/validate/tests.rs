@@ -1,0 +1,263 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks the validator by mutating finalized CLIF while keeping the PIR
+//! reference fixed. The controls distinguish a genuine counterexample from
+//! an instruction or memory access the checker must reject.
+
+use cranelift_codegen::cursor::{Cursor, FuncCursor};
+use cranelift_codegen::ir::{
+    Function, Inst, InstBuilder, InstructionData, MemFlags, Opcode, types,
+};
+use xlsynth_pir::block_transition::lower_block_transition;
+use xlsynth_pir::ir;
+use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_compiler::lower_to_clif;
+
+use super::{Finding, check};
+
+/// Exercises both free operands and a fixed count with x in {0, 1}. For
+/// the fixed count, the only possible counterexample has x = 1.
+fn shift_samples(width: usize, count_width: usize, count: usize) -> [ir::Fn; 2] {
+    let text = format!(
+        r#"package shifts
+
+fn free(x: bits[{width}] id=1, n: bits[{count_width}] id=2) -> bits[{width}] {{
+  ret result: bits[{width}] = shll(x, n, id=3)
+}}
+
+fn directed(b: bits[1] id=4) -> bits[{width}] {{
+  x: bits[{width}] = zero_ext(b, new_bit_count={width}, id=5)
+  n: bits[{count_width}] = literal(value={count}, id=6)
+  ret result: bits[{width}] = shll(x, n, id=7)
+}}
+"#
+    );
+    let package = Parser::new(&text).parse_and_validate_package().unwrap();
+    ["free", "directed"].map(|name| package.get_fn(name).unwrap().clone())
+}
+
+/// Locates the one instruction that implements the operation under test.
+fn unique_inst(clif: &Function, opcode: Opcode) -> Inst {
+    let block = clif.layout.entry_block().unwrap();
+    let mut matches = clif
+        .layout
+        .block_insts(block)
+        .filter(|&inst| clif.dfg.insts[inst].opcode() == opcode);
+    let inst = matches.next().expect("mutation site");
+    assert!(matches.next().is_none(), "ambiguous mutation site");
+    inst
+}
+
+/// A malformed mutant or an unsupported instruction cannot pass a SAT control.
+fn expect_counterexample(function: &ir::Fn, clif: &Function) {
+    match check(function, clif) {
+        Err(Finding::Failure(msg)) if msg.starts_with("counterexample") => eprintln!("{msg}"),
+        other => panic!("expected a solver counterexample, got {other:?}"),
+    }
+}
+
+#[test]
+fn removing_shift_guard_exposes_native_modulo_count() {
+    for function in shift_samples(32, 32, 32) {
+        let mut clif = lower_to_clif(&function).unwrap();
+        check(&function, &clif).unwrap();
+        let guard = unique_inst(&clif, Opcode::Select);
+        let shift = unique_inst(&clif, Opcode::Ishl);
+        let shifted = clif.dfg.first_result(shift);
+        assert_eq!(clif.dfg.inst_args(guard)[2], shifted);
+        // Replace the select with an identity on the native shift result.
+        clif.dfg.replace(guard).bor_imm(shifted, 0);
+        expect_counterexample(&function, &clif);
+    }
+}
+
+#[test]
+fn truncating_shift_count_before_comparison_loses_high_bits() {
+    for function in shift_samples(5, 16, 256) {
+        let mut clif = lower_to_clif(&function).unwrap();
+        check(&function, &clif).unwrap();
+        let cmp = unique_inst(&clif, Opcode::IcmpImm);
+        let count = clif.dfg.inst_args(cmp)[0];
+        assert_eq!(clif.dfg.value_type(count), types::I16);
+        let low = FuncCursor::new(&mut clif)
+            .at_inst(cmp)
+            .ins()
+            .ireduce(types::I8, count);
+        clif.dfg.inst_args_mut(cmp)[0] = low;
+        expect_counterexample(&function, &clif);
+    }
+}
+
+#[test]
+fn unused_potentially_trapping_instruction_is_unsupported() {
+    let [function, _] = shift_samples(32, 32, 32);
+    let mut clif = lower_to_clif(&function).unwrap();
+    check(&function, &clif).unwrap();
+    let shift = unique_inst(&clif, Opcode::Ishl);
+    let x = clif.dfg.inst_args(shift)[0];
+    // Even though nobody uses the quotient, x = 0 could trap.
+    FuncCursor::new(&mut clif).at_inst(shift).ins().udiv(x, x);
+    match check(&function, &clif) {
+        Err(Finding::Unsupported(msg)) => assert!(msg.contains("udiv"), "{msg}"),
+        other => panic!("expected unsupported udiv, got {other:?}"),
+    }
+}
+
+#[test]
+fn unchanged_sampled_output_does_not_hide_wrong_next_register_value() {
+    let package = Parser::new(
+        r#"package enabled
+top block enabled(clk: clock, rst: bits[1], en: bits[1], d: bits[5], out: bits[5]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg r(bits[5], reset_value=7)
+  rst: bits[1] = input_port(name=rst, id=1)
+  en: bits[1] = input_port(name=en, id=2)
+  d: bits[5] = input_port(name=d, id=3)
+  q: bits[5] = register_read(register=r, id=4)
+  w: () = register_write(d, register=r, load_enable=en, reset=rst, id=5)
+  out: () = output_port(q, name=out, id=6)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let function = lower_block_transition(&package, "enabled")
+        .unwrap()
+        .function;
+    let mut clif = lower_to_clif(&function).unwrap();
+    check(&function, &clif).unwrap();
+    let block = clif.layout.entry_block().unwrap();
+    // The two byte stores materialize (output, next state), followed by
+    // a whole-tuple copy. Keep the output and always hold the old state.
+    let stores: Vec<_> = clif
+        .layout
+        .block_insts(block)
+        .filter(|&inst| {
+            clif.dfg.insts[inst].opcode() == Opcode::Store
+                && clif.dfg.value_type(clif.dfg.inst_args(inst)[0]) == types::I8
+        })
+        .collect();
+    assert_eq!(stores.len(), 2);
+    let old = clif.dfg.inst_args(stores[0])[0];
+    clif.dfg.inst_args_mut(stores[1])[0] = old;
+    expect_counterexample(&function, &clif);
+}
+
+#[test]
+fn matching_low_bits_are_insufficient_if_status_or_padding_is_wrong() {
+    let [function, _] = shift_samples(5, 16, 256);
+    let original = lower_to_clif(&function).unwrap();
+    check(&function, &original).unwrap();
+
+    let mut clif = original.clone();
+    let ret = unique_inst(&clif, Opcode::Return);
+    let failed = FuncCursor::new(&mut clif)
+        .at_inst(ret)
+        .ins()
+        .iconst(types::I32, 1);
+    clif.dfg.inst_args_mut(ret)[0] = failed;
+    expect_counterexample(&function, &clif);
+
+    let mut clif = original;
+    let store = unique_inst(&clif, Opcode::Store);
+    let carrier = clif.dfg.inst_args(store)[0];
+    let dirty = FuncCursor::new(&mut clif)
+        .at_inst(store)
+        .ins()
+        .bor_imm(carrier, 1 << 5);
+    clif.dfg.inst_args_mut(store)[0] = dirty;
+    expect_counterexample(&function, &clif);
+}
+
+#[test]
+fn output_store_crossing_buffer_end_is_rejected() {
+    let [function, _] = shift_samples(32, 32, 32);
+    let mut clif = lower_to_clif(&function).unwrap();
+    check(&function, &clif).unwrap();
+    let store = unique_inst(&clif, Opcode::Store);
+    let InstructionData::Store { offset, .. } = &mut clif.dfg.insts[store] else {
+        panic!("expected an offset store");
+    };
+    // Start inside the result buffer, but end one byte past it.
+    *offset = 1.into();
+    match check(&function, &clif) {
+        Err(Finding::Failure(msg)) => assert!(msg.contains("out of bounds"), "{msg}"),
+        other => panic!("expected out of bounds error, got {other:?}"),
+    }
+}
+
+#[test]
+fn wrong_input_table_slot_or_missing_result_store_is_observable() {
+    let [function, _] = shift_samples(32, 32, 32);
+    let original = lower_to_clif(&function).unwrap();
+    check(&function, &original).unwrap();
+
+    let mut clif = original.clone();
+    let block = clif.layout.entry_block().unwrap();
+    let table = clif.dfg.block_params(block)[0];
+    let load = clif
+        .layout
+        .block_insts(block)
+        .find(|&inst| {
+            matches!(clif.dfg.insts[inst], InstructionData::Load {arg, offset, ..}
+            if arg == table && i64::from(offset) == 8)
+        })
+        .unwrap();
+    let InstructionData::Load { offset, .. } = &mut clif.dfg.insts[load] else {
+        unreachable!();
+    };
+    *offset = 0.into();
+    expect_counterexample(&function, &clif);
+
+    let mut missing_store = original;
+    let store = unique_inst(&missing_store, Opcode::Store);
+    missing_store.layout.remove_inst(store);
+    expect_counterexample(&function, &missing_store);
+}
+
+#[test]
+fn empty_result_cannot_prove() {
+    let package = Parser::new(
+        r#"package empty
+fn empty(x: bits[4] id=1) -> () {
+  ret result: () = tuple(id=2)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let result = super::prove(package.get_fn("empty").unwrap());
+    assert!(matches!(result, Err(Finding::Unsupported(_))), "{result:?}");
+}
+
+#[test]
+fn mixed_carriers_follow_c_layout_and_little_endian_byte_order() {
+    let package = Parser::new(
+        r#"package layout
+fn fields(x: bits[1] id=1) -> (bits[1], bits[17], bits[1]) {
+  k: bits[17] = literal(value=66051, id=2)
+  ret t: (bits[1], bits[17], bits[1]) = tuple(x, k, x, id=3)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("fields").unwrap();
+    let mut clif = lower_to_clif(f).unwrap();
+    check(f, &clif).unwrap();
+    let ret = unique_inst(&clif, Opcode::Return);
+    let out = clif.dfg.block_params(clif.layout.entry_block().unwrap())[1];
+    let mut cursor = FuncCursor::new(&mut clif).at_inst(ret);
+    // C fields start at bytes 0, 4 and 8. Set both kinds of alignment
+    // padding and write 0x00010203 to the middle carrier one byte at a time.
+    for (offset, byte) in [(1, 99), (11, 99), (4, 3), (5, 2), (6, 1), (7, 0)] {
+        let v = cursor.ins().iconst(types::I8, byte);
+        cursor.ins().store(MemFlags::new(), v, out, offset);
+    }
+    check(f, &clif).unwrap();
+    // Byte 7 belongs to the carrier and must stay zero.
+    let mut cursor = FuncCursor::new(&mut clif).at_inst(ret);
+    let dirty = cursor.ins().iconst(types::I8, 1);
+    cursor.ins().store(MemFlags::new(), dirty, out, 7);
+    expect_counterexample(f, &clif);
+}

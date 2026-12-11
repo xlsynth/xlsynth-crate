@@ -75,6 +75,15 @@ Fuzz runs use four workers by default. CI retains its `-max_total_time=5` overri
 campaigns. Optional external-tool targets still require explicit selection and
 their runtime prerequisites.
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
+
+Generates scalar PIR functions and synchronous block transition functions.
+Z3 searches for any legal inputs or current register values for which the
+finalized, pre-optimization Cranelift IR returns a different result, next
+state or status. This can expose incorrect shift guards, width conversions
+and ABI accesses. See the [proof scope and replay commands](xlsynth-pir-compiler/fuzz/FUZZ.md#symbolic-translation-validation).
+The target requires `z3` on `PATH`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_expr_eval_equiv.rs
 
 Generates typed expressions in the common BX and DSLX syntax, including
