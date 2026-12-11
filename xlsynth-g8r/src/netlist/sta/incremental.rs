@@ -3,14 +3,16 @@
 //! Transactional timing for cell substitution and bounded topology edits. Full
 //! and incremental analyses share the output, Liberty-table and setup kernels.
 
+use super::physical::{Placement, add_wire_load};
 use super::{
     CoverageConstantPropagation, EdgeLoadCapacitance, EdgeTiming, InstanceCoverageInputs,
     InstanceTimingInputs, NetEndpoint, PinBitSource, PreparedStaLibrary, SignalTiming,
-    SignalTimingSet, StaOptions, StaTimingType, TimingEvaluationContext,
-    TimingQueryDiagnosticCounts, analyze_assign_sources, canonicalize_pin_bit_source,
-    combinational_output_pin_evaluation_order, effective_input_capacitance_by_edge,
-    evaluate_instance_outputs, evaluate_register_setup_capture_arrival,
-    is_sequential_boundary_cell, register_output_pin_order, resolve_symbol, resolve_timing_sources,
+    SignalTimingSet, StaAnalysisMode, StaOptions, StaTimingType, TimingEvaluationContext,
+    TimingQueryDiagnosticCounts, analyze_assign_sources, analyze_max_arrival_proto_with_mode,
+    canonicalize_pin_bit_source, combinational_output_pin_evaluation_order,
+    effective_input_capacitance_by_edge, evaluate_instance_outputs,
+    evaluate_register_setup_capture_arrival, is_sequential_boundary_cell,
+    register_output_pin_order, resolve_symbol, resolve_timing_sources,
     validate_constraint_tables_once, validate_instance_functional_timing_coverage,
 };
 use crate::liberty::Library;
@@ -20,6 +22,7 @@ use crate::netlist::electrical::{PinLimits, input_fanout_load};
 use crate::netlist::normalized::{BitSource, NormalizedBitIndex, NormalizedNetlistModule};
 use crate::netlist::parse::{Net, NetlistModule, PortDirection};
 use anyhow::{Result, anyhow, ensure};
+use rustc_hash::FxHashSet;
 use serde::Serialize;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -50,53 +53,53 @@ pub fn measure_boundary_delays(
     options: StaOptions,
 ) -> Result<BoundaryDelays> {
     let prepared = PreparedStaLibrary::new(library)?;
-    measure_boundary_delays_with_library(module, nets, interner, &prepared, options)
+    measure_boundary_delays_with_library(module, nets, interner, &prepared, options, None)
 }
 
-/// Measures launch classes using one reusable prepared library.
+/// Reuse the prepared library for full STA, with any physical loads indexed
+/// by resolved normalized bit in Liberty units.
 pub(crate) fn measure_boundary_delays_with_library(
     module: &NetlistModule,
     nets: &[Net],
     interner: &StringInterner<StringBackend<SymbolU32>>,
     prepared: &PreparedStaLibrary<'_>,
     options: StaOptions,
+    placement: Option<&Placement>,
 ) -> Result<BoundaryDelays> {
-    let library = prepared.library;
-    let by_name: HashMap<_, _> = library
-        .cells
-        .iter()
-        .map(|cell| (cell.name.as_str(), cell))
-        .collect();
-    let mut registers = Vec::new();
+    let wire_caps = placement.map(Placement::caps);
+    let mut registers = FxHashSet::default();
     for (i, instance) in module.instances.iter().enumerate() {
         let name = interner
             .resolve(instance.type_name)
             .ok_or_else(|| anyhow!("unknown cell symbol"))?;
-        let cell = by_name
-            .get(name)
+        let cell = prepared
+            .cell_index(name)
             .ok_or_else(|| anyhow!("unknown cell {name}"))?;
-        if is_sequential_boundary_cell(cell) {
-            registers.push(i);
+        if is_sequential_boundary_cell(&prepared.library.cells[cell]) {
+            registers.insert(i);
         }
     }
+    let analyze = |mode| {
+        analyze_max_arrival_proto_with_mode(
+            module, nets, interner, prepared, options, mode, None, wire_caps,
+        )
+    };
     if registers.is_empty() {
-        let report = prepared.analyze_combinational_max_arrival(module, nets, interner, options)?;
+        let report = analyze(StaAnalysisMode::CombinationalOnly)?;
         return Ok(BoundaryDelays {
             input_to_output: report.worst_output_arrival,
             ..BoundaryDelays::default()
         });
     }
-    let input = prepared.analyze_register_boundary_max_arrival(
-        module,
-        nets,
-        interner,
-        options,
-        true,
-        &[],
-    )?;
-    let register = prepared.analyze_register_boundary_max_arrival(
-        module, nets, interner, options, false, &registers,
-    )?;
+    let no_registers = Default::default();
+    let input = analyze(StaAnalysisMode::RegisterBoundaries {
+        launch_primary_inputs: true,
+        launch_register_instances: &no_registers,
+    })?;
+    let register = analyze(StaAnalysisMode::RegisterBoundaries {
+        launch_primary_inputs: false,
+        launch_register_instances: &registers,
+    })?;
     Ok(BoundaryDelays {
         input_to_output: input.worst_output_arrival,
         input_to_register: input.worst_register_input_arrival,
@@ -267,6 +270,7 @@ pub struct IncrementalSta<'lib> {
     external_load_counts: Vec<usize>,
     module_output_load: f64,
     wire_load: super::WireLoadModel,
+    placement: Option<Box<Placement>>,
     consumers: Vec<Vec<usize>>,
     positions: Vec<usize>,
     topological: Vec<usize>,
@@ -288,9 +292,9 @@ pub struct IncrementalSta<'lib> {
 }
 
 impl<'lib> IncrementalSta<'lib> {
-    /// Retains prepared Liberty metadata for the final full timing check.
-    pub(crate) fn into_prepared_library(self) -> Arc<PreparedStaLibrary<'lib>> {
-        self.lib
+    /// Release the incremental state before the independent full timing check.
+    pub(crate) fn into_parts(self) -> (Arc<PreparedStaLibrary<'lib>>, Option<Placement>) {
+        (self.lib, self.placement.map(|p| *p))
     }
 
     /// Exposes the retained session to coverage-reuse regression tests.
@@ -308,6 +312,22 @@ impl<'lib> IncrementalSta<'lib> {
         library: &'lib Library,
         options: StaOptions,
     ) -> Result<Self> {
+        Self::new_with_placement(module, nets, interner, library, options, None)
+    }
+
+    /// Establish all loads before the independent initial full STA.
+    pub(crate) fn new_with_placement(
+        module: &NetlistModule,
+        nets: &[Net],
+        interner: &StringInterner<StringBackend<SymbolU32>>,
+        library: &'lib Library,
+        options: StaOptions,
+        placement: Option<Placement>,
+    ) -> Result<Self> {
+        ensure!(
+            placement.is_none() || options.wire_load == Default::default(),
+            "floorplan and affine wire loads cannot be combined"
+        );
         Self::new_mode(
             module,
             nets,
@@ -316,7 +336,12 @@ impl<'lib> IncrementalSta<'lib> {
             options,
             true,
             None,
+            placement.map(Box::new),
         )
+    }
+
+    pub(crate) fn placement(&self) -> Option<&Placement> {
+        self.placement.as_deref()
     }
 
     /// Constructs an explicitly combinational session. Unused output arcs do
@@ -335,6 +360,7 @@ impl<'lib> IncrementalSta<'lib> {
             Arc::new(PreparedStaLibrary::new(library)?),
             options,
             false,
+            None,
             None,
         )
     }
@@ -363,6 +389,7 @@ impl<'lib> IncrementalSta<'lib> {
                 input_to_output: report.worst_output_arrival,
                 ..BoundaryDelays::default()
             }),
+            None,
         )
     }
 
@@ -374,6 +401,7 @@ impl<'lib> IncrementalSta<'lib> {
         options: StaOptions,
         register_boundaries: bool,
         validated: Option<BoundaryDelays>,
+        placement: Option<Box<Placement>>,
     ) -> Result<Self> {
         options.wire_load.validate()?;
         let library = lib.library;
@@ -468,7 +496,14 @@ impl<'lib> IncrementalSta<'lib> {
         let reference = if let Some(validated) = validated {
             validated
         } else if register_boundaries {
-            measure_boundary_delays_with_library(module, nets, interner, &lib, options)?
+            measure_boundary_delays_with_library(
+                module,
+                nets,
+                interner,
+                &lib,
+                options,
+                placement.as_deref(),
+            )?
         } else {
             BoundaryDelays {
                 input_to_output: lib
@@ -642,6 +677,7 @@ impl<'lib> IncrementalSta<'lib> {
             external_load_counts,
             module_output_load: options.module_output_load,
             wire_load: options.wire_load,
+            placement,
             consumers,
             positions,
             topological,
@@ -823,6 +859,9 @@ impl<'lib> IncrementalSta<'lib> {
                 self.loads[bit.index()].len(),
                 self.external_load_counts[bit.index()] != 0,
             )?;
+            if let Some(physical) = &self.placement {
+                add_wire_load(&mut cap, physical.caps()[bit.index()])?;
+            }
         }
         Ok(cap)
     }

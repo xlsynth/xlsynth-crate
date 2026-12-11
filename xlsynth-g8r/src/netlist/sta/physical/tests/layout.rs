@@ -136,6 +136,8 @@ fn two_rows(min_run: usize) -> Result<Placement> {
         wire_caps: Vec::new(),
         design: input.fp.design,
         refinement_moves: 0,
+        infeasible_trials: 0,
+        committed_neighbor_moves: 0,
 
         grid,
         shapes,

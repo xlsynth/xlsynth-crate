@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::netlist::electrical::RiseFall;
+use crate::netlist::sta::physical::PhysicalUndo;
 use anyhow::ensure;
 use std::collections::BTreeMap;
 
@@ -114,6 +115,7 @@ struct TransactionUndo {
     ranks: Option<Vec<usize>>,
     traversal_dirty: bool,
     timing: Undo,
+    physical: Vec<PhysicalUndo>,
 }
 
 /// Connectivity and electrical state for one touched canonical net.
@@ -138,6 +140,7 @@ impl TransactionUndo {
             ranks: None,
             traversal_dirty: s.traversal_dirty,
             timing: Undo::default(),
+            physical: Vec::new(),
         }
     }
 
@@ -211,6 +214,12 @@ impl TransactionUndo {
         s.coverage_values.truncate(self.bits);
         for timing in &mut s.timing {
             timing.truncate(self.bits);
+        }
+        // Successive moves can touch the same row or wire.
+        if let Some(placement) = s.placement.as_deref_mut() {
+            for delta in self.physical.into_iter().rev() {
+                placement.rollback(delta);
+            }
         }
     }
 }
@@ -881,7 +890,6 @@ impl IncrementalSta<'_> {
         }
         work.reordered_instances = self.update_topology_order(undo)?;
         self.traversal_dirty |= self.instance_count() != undo.instances || undo.ranks.is_some();
-        work.touched_nets = undo.nets.len();
         // Electrical fanout can change without a capacitance/timing change.
         // Invalidate touched drivers without needlessly scheduling retiming.
         let mut affected = changed.clone();
@@ -957,8 +965,14 @@ impl IncrementalSta<'_> {
         cell: usize,
         undo: &mut TransactionUndo,
         work: &mut TrialResult,
-    ) -> Result<EditPlan> {
+    ) -> Result<Option<EditPlan>> {
         let old_cell = self.validate_resize(i, cell)?;
+        if let Some(placement) = self.placement.as_deref_mut() {
+            let Some(delta) = placement.try_resize(i, cell)? else {
+                return Ok(None);
+            };
+            undo.physical.push(delta);
+        }
         let constants_may_change = self.changes_coverage_constants(i, old_cell, cell);
         undo.changed.insert(
             i,
@@ -985,22 +999,22 @@ impl IncrementalSta<'_> {
             .collect();
         let mut plan = self.prepare_loads(changed_loads, Some(i), undo)?;
         work.rebuilt_instances = 1;
-        work.touched_nets = undo.nets.len();
         plan.endpoints.extend(self.capture_endpoint[i]);
         if constants_may_change {
             plan.coverage = CoverageUpdate::Rescan;
         }
-        Ok(plan)
+        Ok(Some(plan))
     }
 
     /// Refresh both the replaced pins and all independently moved wires.
     /// A displaced neighbor can invalidate a driver outside the resize cone.
     fn prepare_loads(
         &mut self,
-        changed_loads: BTreeSet<NormalizedBitIndex>,
+        mut changed_loads: BTreeSet<NormalizedBitIndex>,
         resized: Option<usize>,
         undo: &mut TransactionUndo,
     ) -> Result<EditPlan> {
+        changed_loads.extend(undo.physical.iter().flat_map(PhysicalUndo::bits));
         let mut queue: BTreeSet<_> = resized
             .into_iter()
             .map(|i| (self.positions[i], i))
@@ -1041,17 +1055,69 @@ impl IncrementalSta<'_> {
         options: TrialOptions,
         accept: impl FnOnce(&Self, &BTreeSet<usize>) -> Result<bool>,
     ) -> Result<TrialResult> {
+        self.transaction(Some(edit), options, accept)
+    }
+
+    /// A phase-boundary placement sweep shares propagation, limits, rollback
+    /// and electrical guards with ordinary resize trials.
+    pub(crate) fn trial_refinement(
+        &mut self,
+        options: TrialOptions,
+        accept: impl FnOnce(&Self, &BTreeSet<usize>) -> Result<bool>,
+    ) -> Result<TrialResult> {
+        self.transaction(None, options, accept)
+    }
+
+    /// A trial without a netlist edit refines the placement. Return no plan
+    /// when a resize cannot fit or the sweep leaves the placement unchanged.
+    fn prepare_trial(
+        &mut self,
+        edit: Option<&TimingEdit>,
+        undo: &mut TransactionUndo,
+        work: &mut TrialResult,
+    ) -> Result<Option<EditPlan>> {
+        let Some(edit) = edit else {
+            let placement = self
+                .placement
+                .as_deref_mut()
+                .ok_or_else(|| anyhow!("missing placement"))?;
+            undo.physical = placement.refinement()?;
+            if undo.physical.is_empty() {
+                return Ok(None);
+            }
+            return self.prepare_loads(BTreeSet::new(), None, undo).map(Some);
+        };
+        match edit.mutations.as_slice() {
+            [TimingMutation::Resize { instance, cell }] if edit.new_bits == 0 => {
+                self.prepare_resize(*instance, *cell, undo, work)
+            }
+            _ => {
+                ensure!(
+                    self.placement.is_none(),
+                    "physical timing requires fixed connectivity"
+                );
+                self.prepare_topology(edit, undo, work).map(Some)
+            }
+        }
+    }
+
+    /// Charge all trial kinds to the same budget and roll back every
+    /// journaled change unless the caller accepts the complete result.
+    fn transaction(
+        &mut self,
+        edit: Option<&TimingEdit>,
+        options: TrialOptions,
+        accept: impl FnOnce(&Self, &BTreeSet<usize>) -> Result<bool>,
+    ) -> Result<TrialResult> {
         let mut undo = TransactionUndo::new(self);
         let start_work = self.propagated;
         let limit = start_work.saturating_add(options.cell_budget);
         let mut work = TrialResult::default();
         let result = (|| -> Result<TrialOutcome> {
-            let plan = match edit.mutations.as_slice() {
-                [TimingMutation::Resize { instance, cell }] if edit.new_bits == 0 => {
-                    self.prepare_resize(*instance, *cell, &mut undo, &mut work)?
-                }
-                _ => self.prepare_topology(edit, &mut undo, &mut work)?,
+            let Some(plan) = self.prepare_trial(edit, &mut undo, &mut work)? else {
+                return Ok(TrialOutcome::Rejected);
             };
+            work.touched_nets = undo.nets.len();
             let EditPlan {
                 queue,
                 mut affected,
@@ -1168,6 +1234,13 @@ impl IncrementalSta<'_> {
         })();
         if !matches!(result, Ok(TrialOutcome::Accepted)) {
             undo.restore(self);
+        } else if let Some(placement) = self.placement.as_deref_mut() {
+            if edit.is_none() {
+                placement.commit_refinement(undo.physical.len());
+            }
+            for delta in undo.physical {
+                placement.commit(delta);
+            }
         }
         work.outcome = result?;
         Ok(work)
