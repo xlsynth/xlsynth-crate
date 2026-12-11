@@ -13,7 +13,7 @@ use xlsynth_pir::ir_builder::{BlockOutputLowering, OutputDependencies};
 mod signals;
 
 use super::{CallTargets, Segments, identifier, lean_type, source_record_value};
-use crate::block::{BlockContext, library_notation, raw_module};
+use crate::block::{BlockContext, library_notation, raw_module, runs};
 
 /// Anonymous assertion IDs are package-global. Use stable block-local indices.
 pub(crate) fn assertion_field(graph: &Block, r: NodeRef) -> Result<String> {
@@ -429,6 +429,7 @@ theorem assertions_eq (q : State) (x : Input) :
 
 "#
             )?;
+            runs::write_instance_run(out, &child, field);
             writeln!(out, "end Instances.{name}\n")?;
         }
         Ok(())

@@ -13,6 +13,20 @@ def run (step : σ → ι → σ) (initial : σ) (xs : Nat → ι) : Nat → σ
   | 0 => initial
   | t + 1 => step (run step initial xs t) (xs t)
 
+/-- If a state projection respects one edge, it respects every finite run.
+The projected input may depend on the entire pre-edge state, including feedback. -/
+theorem run_project (step : σ → ι → σ) (childStep : τ → κ → τ)
+    (project : σ → τ) (input : σ → ι → κ)
+    (edge : ∀ q x, project (step q x) = childStep (project q) (input q x))
+    (initial : σ) (xs : Nat → ι) (t : Nat) :
+    project (run step initial xs t) =
+      run childStep (project initial) (fun n => input (run step initial xs n) (xs n)) t := by
+  induction t with
+  | zero => rfl
+  | succ t ih =>
+    exact (edge (run step initial xs t) (xs t)).trans
+      (congrArg (fun q => childStep q (input (run step initial xs t) (xs t))) ih)
+
 /-- The LSB-first bit layout used at the evaluator boundary and by aggregate one-hot select. -/
 class Packed (α : Type) where
   width : Nat

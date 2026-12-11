@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+
+block Reg(clk, en: bool, data: bool) -> bool {
+    reg cell: bool = false;
+    if en {
+        assert!(data != cell, "changed_on_write");
+        cell := data;
+    }
+    cell
+}
