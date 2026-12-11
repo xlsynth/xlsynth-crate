@@ -122,6 +122,102 @@ block Pair(clk, a: u8, b: bool) -> (u8, bool) {
     Ok(())
 }
 
+/// Compile a child with a nominal register type before its parents exist.
+/// The second compilation links the child under a different IR symbol.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_block_preserves_shared_nominal_state_and_arbitrary_encodings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("status.x"),
+        r#"
+pub enum Tag : u2 { Ready = 0, Waiting = 2 }
+pub struct Status { tag: Tag }
+"#,
+    )?;
+    let storage = r#"
+use status;
+pub struct Packet { data: u8, info: status::Status }
+fn payload(src: Packet) -> u8 { src.data }
+pub block Saved(clk, src: Packet) -> u8 {
+    reg old: Packet;
+    old := src;
+    payload(old)
+}
+"#;
+    let saved = export(root, "storage", storage, "Saved")?;
+    let proof = root.join("SavedProof.lean");
+    fs::write(
+        &proof,
+        r#"
+import XlsTyped.Saved
+open XlsTyped.Saved
+theorem saved_write (q : State) (x : Input) : (step q x).old = x.src := rfl
+"#,
+    )?;
+    block_project::compile_shared(root, &saved, &proof)?;
+    let changed = storage.replace("{ src.data }", "{ !src.data }");
+    let conflict = export(root, "storage", &changed, "Saved")?
+        .write_shared(root)
+        .unwrap_err();
+    assert!(
+        conflict.to_string().contains("XlsRaw/Saved.lean"),
+        "{conflict:#}"
+    );
+
+    fs::write(root.join("storage.bx"), storage)?;
+    let parent = export(
+        root,
+        "design",
+        r#"
+use storage;
+block Middle(clk, src: storage::Packet) -> u8 {
+    let first = storage::Saved(src);
+    first
+}
+block Parent(clk, src: storage::Packet) -> u8 {
+    let mid = Middle(src);
+    mid
+}
+"#,
+        "Parent",
+    )?;
+    let client = root.join("Client.lean");
+    fs::write(
+        &client,
+        r#"
+import SavedProof
+import XlsTyped.Parent
+open XlsTyped.Parent
+
+abbrev initial : State :=
+  { mid := { first := { old := { data := 42, info := { tag := .encoding3 } } } } }
+
+example : (decodeState (encodeState initial)).mid.first.old.info.tag = .encoding3 := by
+  rw [decode_encode_state]
+example : (encodeState initial).mid.first.old.2.1.1 = (3 : BitVec 2) := rfl
+
+example (q : State) (x : Input) :
+    (step q x).mid.first.old =
+      (XlsTyped.Middle.Instances.first.input q.mid (Instances.mid.input q x)).src := by
+  rw [Instances.mid.step_eq, XlsTyped.Middle.Instances.first.step_eq, saved_write]
+
+example (q : State) (xs : Nat → Input) (t : Nat) :
+    (XlsRaw.Parent.trace (encodeState q) (fun n => encodeInput (xs n)) t).mid.first =
+      XlsTyped.Saved.encodeState (trace q xs t).mid.first := by
+  change (rawTrace (encodeState q) (fun n => encodeInput (xs n)) t).mid.first = _
+  rw [← encoded_trace, Instances.mid.encoded_state, XlsTyped.Middle.Instances.first.encoded_state]
+
+example (q : XlsRaw.Parent.State) (xs : Nat → XlsRaw.Parent.Input) (t : Nat) :
+    (trace (decodeState q) (fun n => decodeInput (xs n)) t).mid.first =
+      XlsTyped.Saved.decodeState (XlsRaw.Parent.trace q xs t).mid.first := by
+  rw [← decoded_trace, Instances.mid.decoded_state, XlsTyped.Middle.Instances.first.decoded_state]
+"#,
+    )?;
+    block_project::compile_shared(root, &parent, &client)
+}
+
 /// Check source identity even without Lean; also elaborate every generated
 /// declaration and the importing client in the Lean-enabled suite.
 fn check_import(root: &Path, bundle: &LeanBlockBundle, top: &str) -> Result<()> {

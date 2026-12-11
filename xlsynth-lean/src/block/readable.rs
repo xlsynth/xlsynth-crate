@@ -456,18 +456,14 @@ abbrev rawTrace (initial : {raw}.State) (input : L.Nat → {raw}.Input) : L.Nat 
 /-- The initial physical state is arbitrary, including every undeclared enum encoding. -/
 theorem encoded_trace (initial : State) (input : L.Nat → Input) (t : L.Nat) :
     encodeState (trace initial input t) =
-      rawTrace (encodeState initial) (fun n => encodeInput (input n)) t := by
-  induction t with
-  | zero => rfl
-  | succ t ih =>
-    exact L.Eq.trans (encoded_step _ _) (L.congrArg (fun q => {raw}.step q (encodeInput (input t))) ih)
+      rawTrace (encodeState initial) (fun n => encodeInput (input n)) t :=
+  _root_.XlsynthLean.IR.run_project step {raw}.step
+    encodeState (fun _ => encodeInput) encoded_step initial input t
 theorem decoded_trace (initial : {raw}.State) (input : L.Nat → {raw}.Input) (t : L.Nat) :
     decodeState (rawTrace initial input t) =
-      trace (decodeState initial) (fun n => decodeInput (input n)) t := by
-  induction t with
-  | zero => rfl
-  | succ t ih =>
-    exact L.Eq.trans (decoded_step _ _) (L.congrArg (fun q => step q (decodeInput (input t))) ih)
+      trace (decodeState initial) (fun n => decodeInput (input n)) t :=
+  _root_.XlsynthLean.IR.run_project {raw}.step step
+    decodeState (fun _ => decodeInput) decoded_step initial input t
 theorem trace_output (initial : State) (input : L.Nat → Input) (t : L.Nat) :
     encodeOutput (observe (trace initial input t) (input t)) =
       {raw}.observe (rawTrace (encodeState initial) (fun n => encodeInput (input n)) t)
