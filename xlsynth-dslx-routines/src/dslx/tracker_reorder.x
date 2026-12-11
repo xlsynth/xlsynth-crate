@@ -20,6 +20,12 @@ pub struct Output<N: u32, ID_WIDTH: u32> {
     allocated_entry_count: bits[ceillog2(N + 1)],
 }
 
+/// Whether the oldest ID has completed, independent of retirement readiness.
+/// An unused cursor encoding reads false and is unreachable after reset.
+pub fn head_complete<N: u32>(state: State<N>) -> bool {
+    (state.pending >> state.retire_id) as bool
+}
+
 /// Mark a previously allocated, unfinished ID complete on dealloc_valid.
 /// Only the oldest live ID can retire, and only once its pending bit was
 /// set on an earlier transition. Retirement frees the ID for later reuse.
@@ -28,9 +34,7 @@ pub fn transfer<N: u32, ID_WIDTH: u32 = {ceillog2(N)}>
      dealloc_complete_ready: bool) -> (Output<N, ID_WIDTH>, State<N>) {
     const_assert!(N >= 2 && ID_WIDTH >= ceillog2(N));
 
-    // An out-of-range cursor reads false in DSLX. Reset and every subsequent
-    // transition keep it in range, even for illegal completion requests.
-    let complete = (state.pending >> state.retire_id) as bool;
+    let complete = head_complete(state);
     let retire = complete && dealloc_complete_ready;
     let (alloc, seq) =
         tracker_sequence::transfer<N, 1, ID_WIDTH>(state.seq, alloc_ready, retire, 1);

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exposes DSLX and BX library sources as embedded text and import paths.
+
 use std::path::Path;
 
 pub const ARB_FIXED_DSLX: &str = include_str!("dslx/arb_fixed.x");
@@ -61,6 +63,10 @@ pub const TRACKER_SEQUENCE_DSLX: &str = include_str!("dslx/tracker_sequence.x");
 pub const TRACKER_SEQUENCE_BLOCK_BX: &str = include_str!("dslx/tracker_sequence_block.bx");
 pub const TRACKER_REORDER_DSLX: &str = include_str!("dslx/tracker_reorder.x");
 pub const TRACKER_REORDER_BLOCK_BX: &str = include_str!("dslx/tracker_reorder_block.bx");
+pub const TRACKER_REORDER_BUFFER_CTRL_1R1W_DSLX: &str =
+    include_str!("dslx/tracker_reorder_buffer_ctrl_1r1w.x");
+pub const TRACKER_REORDER_BUFFER_CTRL_1R1W_BLOCK_BX: &str =
+    include_str!("dslx/tracker_reorder_buffer_ctrl_1r1w_block.bx");
 pub const TRACKER_FREELIST_DSLX: &str = include_str!("dslx/tracker_freelist.x");
 pub const TRACKER_FREELIST_BLOCK_BX: &str = include_str!("dslx/tracker_freelist_block.bx");
 pub const TRACKER_LINKED_LIST_CTRL_DSLX: &str = include_str!("dslx/tracker_linked_list_ctrl.x");
@@ -478,6 +484,20 @@ pub fn tracker_reorder_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/tracker_reorder_block.bx"
+    ))
+}
+
+pub fn tracker_reorder_buffer_ctrl_1r1w_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_reorder_buffer_ctrl_1r1w.x"
+    ))
+}
+
+pub fn tracker_reorder_buffer_ctrl_1r1w_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_reorder_buffer_ctrl_1r1w_block.bx"
     ))
 }
 

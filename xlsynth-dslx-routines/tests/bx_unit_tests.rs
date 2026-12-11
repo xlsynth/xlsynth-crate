@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Runs clocked BX examples against the library blocks.
+
 use std::path::Path;
 
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
+
+#[test]
+fn tracker_reorder_buffer_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_buffer_ctrl_1r1w_test",
+        &["overwrite_reused_ids_while_stalled"],
+    )
+}
 
 #[test]
 fn tracker_reorder_retires_in_allocation_order() -> Result<(), Box<dyn std::error::Error>> {
