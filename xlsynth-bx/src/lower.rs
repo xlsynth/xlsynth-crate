@@ -504,6 +504,8 @@ impl CheckedModule {
             return Err(format!("no extern block '{}'", block.name));
         }
         let mut layouts = Layouts::new(&self.structs);
+        // BX externs have no bidirectional pins.
+        check_data_ports(block, "inout", &[], block.inout_ports(), &mut layouts)?;
         for declaration in declarations {
             self.check_block_ports(declaration, block, &mut layouts, reset_behavior)?;
         }
@@ -1946,6 +1948,30 @@ mod tests {
 
     use super::{EmptyArrayExpansion, lower_checked_module};
     use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
+
+    #[test]
+    fn extern_interface_rejects_an_unused_bidirectional_pin() {
+        let source = parse_module("extern block leaf(x: u8) -> u8;").unwrap();
+        let module = check_module(&source).unwrap();
+        let ir = r#"package pins
+
+top block leaf(x: bits[8], out: bits[8], pad: bits[1]) {
+  ext_inout_net bus(bits[1])
+  x: bits[8] = input_port(name=x, id=1)
+  out: () = output_port(x, name=out, id=2)
+  pad: () = ext_inout_port(name=pad, net=bus, id=3)
+}
+"#;
+        let package = xlsynth_pir::ir_parser::Parser::new(ir)
+            .parse_package()
+            .unwrap();
+        xlsynth_pir::ir_verify::verify_package(&package).unwrap();
+        let block = package.get_top_block().unwrap();
+        let error = module
+            .check_extern_block(block, ResetBehavior::default())
+            .unwrap_err();
+        assert!(error.contains("undeclared data inout 'pad'"), "{error}");
+    }
 
     // Verifies: Empty arrays share one expansion budget per lowering scope.
     // Catches: Resetting per expansion or charging separate scopes together.
