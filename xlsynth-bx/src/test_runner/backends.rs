@@ -63,9 +63,21 @@ impl BxTestOptions {
 
 /// A simulator that can be restarted from concrete register values.
 pub(super) trait ConcreteCircuit: ClockedHarness {
+    /// Return the backend name used in cross-check diagnostics.
     fn name(&self) -> &'static str;
+
+    /// Start a trial by loading `state` without advancing the clock. Clear
+    /// cached samples, zero the data inputs, and deassert hardware reset.
+    /// `state` must contain exactly the flattened block's registers, keyed by
+    /// PIR name, with each value matching its register's declared type.
     fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String>;
+
+    /// Snapshot committed register values by flattened PIR name for comparison
+    /// after a successful tick. Return an error if any value is unknown.
     fn registers(&self) -> Result<BTreeMap<String, IrValue>, String>;
+
+    /// Borrow the Vastly simulator for a separate trial with unknown initial
+    /// register values. Other backends return `None`.
     fn rtl(&mut self) -> Option<&mut Simulation> {
         None
     }
