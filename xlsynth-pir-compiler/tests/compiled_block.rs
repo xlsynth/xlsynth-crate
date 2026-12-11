@@ -471,3 +471,78 @@ top block flip(x: bits[1], y: bits[1]) {
     let clocks = [true, false].map(|x| vec![IrValue::bool(x)]);
     compare_clocks(ir, "flip", RegisterInit::AllZeros, &clocks);
 }
+
+#[test]
+fn nested_ram_samples_old_data_and_rolls_back_on_late_conflict() {
+    let ir = r#"package nested
+top block dut(clk: clock, i: bits[2], j: bits[2], data: bits[8], mask: bits[8], a: bits[1], b: bits[1], clear: bits[1], q: bits[8][3][2]) {
+  reg mem(bits[8][3][2])
+  reg guard(bits[8])
+  i: bits[2] = input_port(name=i, id=1)
+  j: bits[2] = input_port(name=j, id=2)
+  data: bits[8] = input_port(name=data, id=3)
+  mask: bits[8] = input_port(name=mask, id=4)
+  a: bits[1] = input_port(name=a, id=5)
+  b: bits[1] = input_port(name=b, id=6)
+  clear: bits[1] = input_port(name=clear, id=7)
+  old: bits[8][3][2] = register_read(register=mem, id=8)
+  guard_old: bits[8] = register_read(register=guard, id=24)
+  rd: bits[8] = array_index(old, indices=[i, j], id=9)
+  inverse: bits[8] = not(mask, id=10)
+  keep: bits[8] = and(rd, inverse, id=11)
+  set_bits: bits[8] = and(data, mask, id=12)
+  merged: bits[8] = or(keep, set_bits, id=13)
+  first: bits[8][3][2] = array_update(old, merged, indices=[i, j], id=14)
+  one: bits[2] = literal(value=1, id=15)
+  second: bits[8][3][2] = array_update(first, data, indices=[one, j], id=16)
+  enabled: bits[8][3][2] = sel(a, cases=[old, second], id=17)
+  image: bits[8][3][2] = literal(value=[[1, 2, 3], [4, 5, 6]], id=18)
+  next: bits[8][3][2] = sel(clear, cases=[enabled, image], id=19)
+  wm: () = register_write(next, register=mem, id=20)
+  wa: () = register_write(data, register=guard, load_enable=a, id=21)
+  wb: () = register_write(rd, register=guard, load_enable=b, id=22)
+  q: () = output_port(old, name=q, id=23)
+}"#;
+    let clocks = (0u64..128)
+        .map(|i| {
+            vec![
+                IrValue::make_ubits(2, i & 3).unwrap(),
+                IrValue::make_ubits(2, (i >> 2) & 3).unwrap(),
+                IrValue::make_ubits(8, (i * 43) & 255).unwrap(),
+                IrValue::make_ubits(8, (i * 71) & 255).unwrap(),
+                IrValue::bool(i & 16 != 0),
+                IrValue::bool(i & 32 != 0),
+                IrValue::bool(i % 23 == 0),
+            ]
+        })
+        .collect::<Vec<_>>();
+    compare_clocks(ir, "dut", RegisterInit::Random { seed: 13 }, &clocks);
+}
+
+#[test]
+fn independent_ram_write_ports_obey_reset_and_native_enable() {
+    let ir = r#"package ports
+top block dut(clk: clock, rst_n: bits[1], a: bits[1], b: bits[1], q: bits[7][2]) {
+  #![reset(port="rst_n", asynchronous=false, active_low=true)]
+  reg mem(bits[7][2], reset_value=[3, 7])
+  reg mirror(bits[7][2])
+  rst_n: bits[1] = input_port(name=rst_n, id=1)
+  a: bits[1] = input_port(name=a, id=2)
+  b: bits[1] = input_port(name=b, id=3)
+  old: bits[7][2] = register_read(register=mem, id=4)
+  data: bits[7] = literal(value=111, id=5)
+  u: bits[7][2] = array_update(old, data, indices=[a], id=6)
+  v: bits[7][2] = array_update(old, data, indices=[a], id=7)
+  wa: () = register_write(u, register=mem, load_enable=a, reset=rst_n, id=8)
+  wb: () = register_write(v, register=mem, load_enable=b, reset=rst_n, id=9)
+  q: () = output_port(old, name=q, id=10)
+  // Copying mem into mirror forces fallback after the first arm was projected.
+  before: bits[7][2] = register_read(register=mirror, id=11)
+  row: bits[7][2] = array_update(before, data, indices=[a], id=12)
+  next: bits[7][2] = sel(b, cases=[row, old], id=13)
+  wm: () = register_write(next, register=mirror, id=14)
+}"#;
+    let clocks =
+        [0, 5, 6, 4, 7, 3, 4, 6].map(|i| [4, 2, 1].map(|m| IrValue::bool(i & m != 0)).to_vec());
+    compare_clocks(ir, "dut", RegisterInit::AllZeros, &clocks);
+}

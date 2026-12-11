@@ -12,13 +12,14 @@
 //! observers are available through the PIR interpreter.
 
 mod prepared;
+mod rows;
 pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
 
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockState, PreparedBlock,
-    RegisterInit,
+    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockRegisterSource,
+    BlockState, PreparedBlock, RegisterInit, simplify_wiring,
 };
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval;
@@ -26,8 +27,8 @@ use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_verify::verify_package;
 
 use crate::{
-    AssumptionFailureKind, CompilerError, ExecutionContext, ExecutionOptions, ExecutionResult,
-    NodeSchedule, PirFunctionCompiler,
+    AssumptionFailureKind, CompilerError, ExecutionOptions, ExecutionResult, NodeSchedule,
+    PirFunctionCompiler,
 };
 
 /// An error preparing or evaluating a block, or compiling or calling native
@@ -60,14 +61,22 @@ impl BlockCompilation {
 
     /// Generates executable code for the previously prepared block and its
     /// callees.
-    pub fn compile(self) -> Result<CompiledBlock, CompiledBlockError> {
+    pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
+        let cycle = self
+            .package
+            .get_top_fn_mut()
+            .expect("prepared cycle function");
+        let rows = rows::project(&self.plan, cycle);
+        self.package.for_each_fn_mut(simplify_wiring);
         let compiler = PirFunctionCompiler::compile_functions(
             Some(&self.package),
-            self.plan.function(),
+            self.package.get_top_fn().expect("prepared cycle function"),
             NodeSchedule::Interpreter,
         )?;
         Ok(CompiledBlock {
+            fixed_writes: self.plan.fixed_write_sources(),
             plan: self.plan,
+            rows,
             compiler,
         })
     }
@@ -77,6 +86,8 @@ impl BlockCompilation {
 pub struct CompiledBlock {
     plan: PreparedBlock,
     compiler: PirFunctionCompiler,
+    rows: Vec<Option<Box<rows::Write>>>,
+    fixed_writes: Option<Vec<BlockRegisterSource<'static>>>,
 }
 
 impl CompiledBlock {
@@ -125,15 +136,16 @@ impl CompiledBlock {
         options: ExecutionOptions,
     ) -> Result<BlockCycleResult, CompiledBlockError> {
         self.plan.validate_state(state)?;
-        self.plan.validate_inputs(inputs)?;
-        let args = inputs.iter().chain(state.values());
-        let mut context =
-            ExecutionContext::new_in_execution_order(self.compiler.metadata(), options);
-        let result = self
-            .compiler
-            .run_ir_values_with_context(args, &mut context)?;
-        let events = self.decode_events(result.events)?;
-        Ok(self.plan.finish_cycle(state, result.value, events)?)
+        let mut instance = self.instance_from_state(state, options)?;
+        let events = instance.tick(inputs)?;
+        Ok(BlockCycleResult {
+            outputs: (0..self.outputs().len())
+                .map(|i| instance.output(i))
+                .collect::<Result<_, _>>()?,
+            next_state: instance.snapshot()?,
+            trace_messages: events.trace_messages,
+            cover_counts: events.cover_counts,
+        })
     }
 
     /// Translates native diagnostics into the shared PIR block result.
