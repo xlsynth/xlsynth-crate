@@ -3,6 +3,7 @@
 //! File and in-memory inputs for floorplan-driven synthesis.
 
 use super::def::Floorplan;
+use super::grid::Grid;
 use super::lef::Geometry;
 use anyhow::{Context, Result, ensure};
 use flate2::read::MultiGzDecoder;
@@ -22,6 +23,7 @@ pub struct PhysicalConfig {
 pub struct PhysicalInputs {
     pub(super) fp: Floorplan,
     pub(super) geometry: Geometry,
+    pub(super) grid: Grid,
     pub(super) ff_per_um: f64,
 }
 
@@ -73,9 +75,11 @@ impl PhysicalInputs {
             "technology LEF must specify DATABASE MICRONS"
         );
         ensure!(!geometry.masters.is_empty(), "no cell LEF macros");
+        let grid = Grid::new(&fp, &geometry)?;
         Ok(Self {
             fp,
             geometry,
+            grid,
             ff_per_um,
         })
     }
