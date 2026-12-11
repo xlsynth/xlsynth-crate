@@ -6,6 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
+mod fan_in;
+
+use self::fan_in::{FanInCoverage, choose_source};
 use crate::{IrBits, IrValue};
 use rand::RngCore;
 
@@ -925,6 +928,9 @@ pub fn generate_package<S: EntropySource>(
 /// Reserves all output/next-state/load-enable words before generating any body
 /// nodes. With `DepletableBytes`, this is a fixed, zero-padded wiring header of
 /// `options.wiring_header_byte_count()` bytes, independent of the body stream.
+/// For non-pipeline blocks with at most 1024 node slots before wiring, a set
+/// high bit in a next-state or output word requests the source covering the
+/// most additional nodes. A clear bit retains ordinary random selection.
 pub fn generate_block<S: EntropySource>(
     source: &mut S,
     options: &RandomBlockOptions,
@@ -1080,15 +1086,45 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         };
 
         let output_count = self.choose_output_count(&generator, register_count)?;
-        let output_refs = self.choose_output_refs(&generator, output_count)?;
+        let wants_coverage = self.options.topology != BlockTopology::FeedForwardPipeline
+            && self.output_wiring[..output_count]
+                .iter()
+                .copied()
+                .chain(
+                    self.register_wiring[..register_count]
+                        .iter()
+                        .map(|&(next, _)| next),
+                )
+                .any(fan_in::prefer_uncovered);
+        let mut coverage = if wants_coverage {
+            FanInCoverage::new(&generator.nodes)
+        } else {
+            None
+        };
         let register_writes = if let Some(writes) = staged_writes {
             writes
         } else {
+            // Register controls are fixed before scoring any data sources.
+            let enables: Vec<_> = (0..register_count)
+                .map(|i| self.maybe_choose_load_enable_ref(&generator, self.register_wiring[i].1))
+                .collect();
+            if let Some(coverage) = &mut coverage {
+                for control in registers
+                    .iter()
+                    .filter_map(|r| r.reset_ref)
+                    .chain(enables.iter().copied().flatten())
+                {
+                    coverage.cover(control);
+                }
+            }
             let mut writes = Vec::with_capacity(registers.len());
-            for (index, register) in registers.iter().enumerate() {
-                let (next_choice, enable_choice) = self.register_wiring[index];
-                let next_ref = self.choose_register_next_ref(&generator, register, next_choice)?;
-                let load_enable = self.maybe_choose_load_enable_ref(&generator, enable_choice);
+            for (index, (register, load_enable)) in registers.iter().zip(enables).enumerate() {
+                let next_ref = self.choose_register_next_ref(
+                    &generator,
+                    register,
+                    self.register_wiring[index].0,
+                    coverage.as_mut(),
+                )?;
                 writes.push(GeneratedRegisterWrite {
                     next_ref,
                     load_enable,
@@ -1097,6 +1133,8 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             writes
         };
 
+        // Wire type-constrained register data before the more flexible outputs.
+        let output_refs = self.choose_output_refs(&generator, output_count, coverage.as_mut())?;
         for (register, write) in registers.iter().zip(register_writes) {
             generator.add_node(
                 Type::nil(),
@@ -1384,7 +1422,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             if let Some(register) = registers.get(stage) {
                 let (next, enable) = self.register_wiring[stage];
                 writes.push(GeneratedRegisterWrite {
-                    next_ref: self.choose_register_next_ref(generator, register, next)?,
+                    next_ref: self.choose_register_next_ref(generator, register, next, None)?,
                     load_enable: self.maybe_choose_load_enable_ref(generator, enable),
                 });
             }
@@ -1532,6 +1570,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         &mut self,
         generator: &FunctionGenerator<'_>,
         output_count: usize,
+        mut coverage: Option<&mut FanInCoverage>,
     ) -> Result<Vec<NodeRef>, GenerationError> {
         if output_count == 0 {
             return Ok(Vec::new());
@@ -1557,7 +1596,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             .collect();
         Ok(self.output_wiring[..output_count]
             .iter()
-            .map(|choice| candidates[(*choice % candidates.len() as u64) as usize])
+            .map(|&choice| choose_source(&candidates, choice, coverage.as_deref_mut()))
             .collect())
     }
 
@@ -1566,6 +1605,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         generator: &FunctionGenerator<'_>,
         register: &GeneratedRegisterState,
         choice: u64,
+        coverage: Option<&mut FanInCoverage>,
     ) -> Result<NodeRef, GenerationError> {
         let refs = generator.nodes_by_type.get(&register.ty).ok_or_else(|| {
             GenerationError::Construction(format!(
@@ -1573,7 +1613,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
                 register.name
             ))
         })?;
-        Ok(refs[(choice % refs.len() as u64) as usize])
+        Ok(choose_source(refs, choice, coverage))
     }
 
     fn maybe_choose_load_enable_ref(

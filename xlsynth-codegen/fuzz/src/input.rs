@@ -16,9 +16,8 @@ use crate::semantics::Trace;
 use crate::{block_options, generate};
 
 pub const FORMAT_VERSION: u8 = 1;
-// Graph-resident block ports change emitted IR and node-budget accounting;
-// the byte-level reproducer format itself is unchanged.
-pub const GENERATOR_VERSION: u32 = 4;
+// Fan-in scoring changes how the same bytes wire a block.
+pub const GENERATOR_VERSION: u32 = 5;
 pub const HEADER_BYTES: usize = 48;
 const MAGIC: &[u8; 4] = b"XBCF";
 

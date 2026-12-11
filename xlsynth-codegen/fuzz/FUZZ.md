@@ -69,14 +69,24 @@ the generated block uses fewer outputs/registers. Missing header bytes are
 zero-padded; inputs shorter than the header have an empty body stream.
 
 The remaining bytes choose input/register types, reset metadata, body nodes,
-and actual output/register counts. After body construction, each reserved
-word selects an existing eligible node modulo the candidate count. Next-state
-choices are type-compatible with their register; load-enable choices select
-no enable or an existing `bits[1]` node. Output types follow their selected
-nodes. Header-only mutations change connectivity but never body nodes. Dead
-nodes are allowed and nothing forces operations to become observable.
-Corpus bytes are reproducible with the same generator version/options; the
-header format changes how older corpora decode.
+and actual output/register counts. Next-state choices must match the register
+type. Load-enable choices select no enable or an existing `bits[1]` node.
+Output types follow their selected nodes. Header-only mutations change
+connectivity but never body nodes.
+
+For non-pipeline blocks with up to 1,024 node slots before wiring, generator
+version 5 starts by marking reset and load-enable sources and their dependencies
+as covered. It then picks register data sources followed by output sources.
+With the high bit of a next-state or output word set, it picks the source that
+adds the most uncovered nodes and breaks ties with the remaining bits. Otherwise
+it uses the word modulo the candidate count. Either pick covers the source and
+its dependencies. A covered node need not affect the result. Pipelines and
+larger blocks keep their previous wiring rules.
+
+The `XBCF` byte format remains at version 1. Replaying the same bytes or seed
+with a different generator version can change the circuit and, for graph-only
+inputs, the stimulus seed. To reproduce an older case, use its original
+generator revision and options. A saved `case.ir` also preserves the circuit.
 
 The stimulus region can mutate independently of graph and wiring. Each input
 vector and initial-state vector uses the shared mixed sampler described in
