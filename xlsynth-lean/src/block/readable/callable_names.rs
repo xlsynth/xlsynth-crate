@@ -12,6 +12,9 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::block::source_type_emission::names::{
+    declaration_identifier, declaring_name, module_identifier,
+};
 
 /// Stores the Lean paths used to define and reference helpers and the block,
 /// along with the public aliases that expose their source names when needed.
@@ -98,7 +101,7 @@ impl<'a> CallableNames<'a> {
             |module: &str, local: &str, has_body: bool, aliases: &mut String| -> Result<String> {
                 let child = children.get(&(module, local));
                 let role = if has_body { "function" } else { "block" };
-                let local = source_names::declaration_identifier(module, local, role)?;
+                let local = declaration_identifier(module, local, role)?;
                 let module = module_identifier(module)?;
                 let backing = format!("{module}.«xls:implementation».{local}");
                 match child {
