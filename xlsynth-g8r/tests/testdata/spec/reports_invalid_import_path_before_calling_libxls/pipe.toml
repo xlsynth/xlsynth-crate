@@ -1,0 +1,3 @@
+dslx_input_file = "pipe.x"
+dslx_top = "pipe"
+dslx_path = ["imports\u0000"]

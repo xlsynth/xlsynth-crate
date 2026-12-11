@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module fast (a, y);
+  input a;
+  output y;
+  wire a;
+  wire y;
+  INV u0 ( .A(a), .Y(y) );
+endmodule
+
+module slow (a, y);
+  input a;
+  output y;
+  wire a;
+  wire y;
+  wire n0;
+  INV u0 ( .A(a), .Y(n0) );
+  INV u1 ( .A(n0), .Y(y) );
+endmodule

@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+format_magic: 5496997758228255311
+interned_strings: ["A", "Y", "D", "Q", "CLK", "EN", "IQ"]
+cells: {
+  name: "BUF"
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 2 direction: OUTPUT function_string_id: 1 }
+}
+cells: {
+  name: "LATCH"
+  pins: { name_string_id: 3 direction: INPUT }
+  pins: { name_string_id: 4 direction: OUTPUT function_string_id: 7 }
+  pins: { name_string_id: 6 direction: INPUT is_clocking_pin: true }
+  sequential: { state_var: "IQ" next_state: "D" clock_expr: "EN" kind: SEQUENTIAL_KIND_LATCH }
+}
+cells: {
+  name: "REG"
+  pins: { name_string_id: 3 direction: INPUT }
+  pins: { name_string_id: 4 direction: OUTPUT function_string_id: 7 }
+  pins: { name_string_id: 5 direction: INPUT is_clocking_pin: true }
+  sequential: { state_var: "IQ" next_state: "D" clock_expr: "CLK" kind: SEQUENTIAL_KIND_FF }
+}

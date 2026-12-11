@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::support::search_paths;
-use std::{error::Error, fs};
-use tempfile::tempdir;
+use std::error::Error;
 use xlsynth_bx::{
     ResetBehavior, check_module, check_source_with_options, compile, empty_package, parse_module,
 };
@@ -243,15 +242,9 @@ block sample(xs: u8[3], start: u16, bias: u8) -> (u16,u16) {
 
 #[test]
 fn later_lambda_annotations_can_use_earlier_parameters() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("rows.bx"),
-        r#"
-pub fn last_row(rows: u8[2][2], acc: u8[3]) -> u8[2] {
-    fold(rows, zero!(), |acc: u8[2], x: u8[array_size(acc)]| -> u8[array_size(x)] { x })
-}
-"#,
-    )?;
+    let dir =
+        crate::testdata::path("array_folds/later_lambda_annotations_can_use_earlier_parameters");
+
     let source = r#"
 use rows;
 const_assert!(rows::last_row([[u8:1, u8:2], [u8:3, u8:4]], zero!()) == [u8:3, u8:4]);
@@ -263,7 +256,7 @@ const_assert!(FROM_ANNOTATION == [u16:3, u16:4]);
 const RANGE = rfold(1..4, zero!<u8[8]>(), |acc, x: uN[array_size(acc)]| u8[8]:[x, ...]);
 const_assert!(RANGE[0] == u8:1);
 "#;
-    check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    check_source_with_options(source, &search_paths(&[dir.as_path()]))?;
     // The carry's shape is statically known even when its contents change per
     // step.
     let value_dependent = "const BAD = fold([1], u32:8, |acc, x: uN[acc]| acc);";
@@ -299,27 +292,11 @@ block probe(clk, xs: u8[0]) -> u8 { fold(xs, u8:0, |acc, x| child(acc + x)) }
 
 #[test]
 fn bx_libraries_preserve_callback_scope_and_custom_fold_functions() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("digits.bx"),
-        r#"
-type Carry = u16;
-fn append(acc: Carry, x: u8) -> Carry { acc * Carry:10 + (x as Carry) }
-pub fn backwards(xs: u8[3]) -> Carry {
-    rfold(xs, zero!(), |a: Carry, x| -> Carry { append(a, x) })
-}
-pub fn fold(a: u8, b: u8, c: u8) -> u8 { a + b + c }
-"#,
-    )?;
-    fs::write(
-        dir.path().join("math.x"),
-        r#"
-pub fn append_digit(acc: u16, digit: u8) -> u16 { acc * u16:10 + (digit as u16) }
-pub fn add_digit<N: u32>(acc: uN[N], digit: u8) -> uN[N] { acc + (digit as uN[N]) }
-pub fn add<N: u32>(acc: uN[N], digit: uN[N]) -> uN[N] { acc + digit }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "array_folds/bx_libraries_preserve_callback_scope_and_custom_fold_functions",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let source = r#"
 use digits;
 use math;
@@ -490,15 +467,10 @@ const_assert!((OPEN.t, OPEN.u) == {expected} && OPEN.n == u4:3);
 
 #[test]
 fn imported_record_callbacks_infer_the_nominal_carry() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let library = r#"
-pub struct R<N: u32> { word: uN[N] }
-pub fn make<N: u32>(x: uN[N]) -> R<N> { R { word: x } }
-pub fn step<N: u32>(a: R<N>, x: uN[N]) -> R<N> { make(a.word + x) }
-"#;
-    fs::write(dir.path().join("carry.x"), library)?;
-    fs::write(dir.path().join("other.x"), library)?;
-    let options = search_paths(&[dir.path()]);
+    let dir =
+        crate::testdata::path("array_folds/imported_record_callbacks_infer_the_nominal_carry");
+
+    let options = search_paths(&[dir.as_path()]);
     for (step, expected) in [
         ("|a, x| -> carry::R<8> { carry::make(x) }", 2),
         ("carry::step<8>", 5),

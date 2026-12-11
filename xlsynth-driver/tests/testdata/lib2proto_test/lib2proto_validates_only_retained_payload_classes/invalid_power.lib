@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+library (invalid_power) {
+  cell (INV) {
+    area : 1.0;
+    pin (A) {
+      direction : input;
+      internal_power () {
+        related_pg_pin : VDD;
+      }
+    }
+    pin (Y) { direction : output; function : "!A"; }
+  }
+}

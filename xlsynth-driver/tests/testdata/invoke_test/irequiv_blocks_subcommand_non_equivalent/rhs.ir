@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+package rhs_pkg
+
+block sub_block(a: bits[32], b: bits[32], out: bits[32]) {
+  a: bits[32] = input_port(name=a, id=1)
+  b: bits[32] = input_port(name=b, id=2)
+  sub.3: bits[32] = sub(a, b, id=3)
+  out: () = output_port(sub.3, name=out, id=4)
+}

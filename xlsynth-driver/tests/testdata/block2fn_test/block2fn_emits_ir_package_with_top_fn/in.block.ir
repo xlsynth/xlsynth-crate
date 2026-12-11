@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package test_pkg
+
+top block top(a: bits[8], out: bits[8]) {
+  a: bits[8] = input_port(name=a, id=1)
+  out: () = output_port(a, name=out, id=2)
+}

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::error::Error;
@@ -157,12 +159,11 @@ fn specializing_a_block_checks_the_types_of_forwarded_struct_arguments()
 #[test]
 fn unused_block_checks_fixed_types_of_omitted_dslx_struct_arguments() -> Result<(), Box<dyn Error>>
 {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("words.x"),
-        "pub struct Tag<N: u32, Flag: bool = {N != u32:0}, X: u8 = {u8:2}> { data: uN[N] }",
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = testdata::path(
+        "block_value_parametrics/unused_block_checks_fixed_types_of_omitted_dslx_struct_arguments",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     for (width, context) in [("N", ""), ("32", "words::Tag<u32:32>: ")] {
         let source = format!(
             "use words; block stage<N: u32>(clk, x: words::Tag<{width}>) -> bool {{ true }}"
@@ -179,17 +180,11 @@ fn unused_block_checks_fixed_types_of_omitted_dslx_struct_arguments() -> Result<
 
 #[test]
 fn unused_block_checks_dslx_struct_types_through_default_chains() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("words.x"),
-        r#"
-const BASE = u32:3;
-fn width(v: u32) -> u32 { v + u32:5 }
-pub struct Known<N: u32, V: u32 = {BASE}, W: u32 = {width(V)}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
-pub struct Dependent<N: u32, V: u32 = {N}, W: u32 = {width(V)}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
-"#,
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = testdata::path(
+        "block_value_parametrics/unused_block_checks_dslx_struct_types_through_default_chains",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let source = "use words; block stage<N: u32>(clk, x: words::Known<N>) -> bool { true }";
     assert_eq!(
         check_module_with_options(&parse_module(source)?, &options).unwrap_err(),
@@ -394,27 +389,10 @@ pub block top(clk, x: Stamp<u8, u8:1, 8>) -> u8 {
 
 #[test]
 fn imported_delay_specializes_by_depth_and_matches_dslx_cycles() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("stages.bx"),
-        r#"
-const FIRST = u32:1;
-fn end_of_delay(n: u32) -> u32 { FIRST + n }
+    let directory = testdata::path(
+        "block_value_parametrics/imported_delay_specializes_by_depth_and_matches_dslx_cycles",
+    );
 
-block stage<T>(clk, data: T) -> T {
-    reg q: T = zero!<T>();
-    q := data;
-    q
-}
-
-pub block delay<T, N: u32>(clk, data: T) -> T {
-    unroll_for! (_, prev): (u32, T) in FIRST..end_of_delay(N) {
-        let next = stage(prev);
-        next
-    }(data)
-}
-"#,
-    )?;
     let source = r#"
 use stages::delay;
 const DEPTH = u32:3;
@@ -431,7 +409,7 @@ pub block pipeline(clk, x: u8, y: u8) -> (u8, u8, u8, u8) {
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().expect("pipeline is the top");
     let [bypass, short, deep, other] = top.instantiations.as_slice() else {
@@ -512,26 +490,10 @@ fn step(rst: bool, x: u8, y: u8, prev: (u8[1], u8[3], u8[3])) -> (u8[1], u8[3], 
 #[test]
 fn record_block_options_specialize_array_ports_and_register_behavior() -> Result<(), Box<dyn Error>>
 {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("buffers.bx"),
-        r#"
-pub struct BufferOpts { depth: u32, bypass: bool }
-type Options = BufferOpts;
-const DEFAULT = BufferOpts { depth: u32:2, bypass: false };
+    let directory = testdata::path(
+        "block_value_parametrics/record_block_options_specialize_array_ports_and_register_behavior",
+    );
 
-block hold<T>(clk, data: T, enable: bool) -> T {
-    reg saved: T = zero!<T>();
-    if enable { saved := data; }
-    saved
-}
-#[allow(combinational_block)]
-pub block buffer<OPTS: Options = {DEFAULT}>(clk, data: u8[OPTS.depth], enable: bool) -> u8[OPTS.depth] {
-    let result = const if OPTS.bypass { data } else { hold(data, enable) };
-    result
-}
-"#,
-    )?;
     let source = r#"
 use buffers::BufferOpts;
 use buffers::buffer;
@@ -550,7 +512,7 @@ pub block circuit(clk, a: u8[2], b: u8[3], enable: bool) -> (u8[2], u8[2], u8[2]
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().ok_or("missing circuit")?;
     let [implicit, explicit, direct, wide] = top.instantiations.as_slice() else {
@@ -884,22 +846,11 @@ pub block circuit() -> (u16,u16,u16,u8,(bool,u8),(bool,u8)) {
 #[test]
 fn enum_block_parametrics_keep_definition_scope_and_caller_identity() -> Result<(), Box<dyn Error>>
 {
-    let directory = tempdir()?;
-    let options = search_paths(&[directory.path()]);
-    fs::write(
-        directory.path().join("settings.bx"),
-        r#"
-pub enum Phase: u8 { Cold = 2, Hot = 7 }
-type Mode = Phase;
-const DEFAULT = Phase::Cold;
-#[allow(combinational_block)]
-block configured<T, INIT: T>(x: T) -> T { INIT }
-pub block stage<P: Mode = {DEFAULT}>(x: Phase) -> Phase {
-    let q = configured<P>(x);
-    q
-}
-"#,
-    )?;
+    let directory = testdata::path(
+        "block_value_parametrics/enum_block_parametrics_keep_definition_scope_and_caller_identity",
+    );
+    let options = search_paths(&[directory.as_path()]);
+
     let source = r#"
 use settings;
 enum Phase: u8 { Hot = 7 }
@@ -1003,19 +954,11 @@ pub block circuit(x: u4, y: u12) -> (u8, s6) {
 #[test]
 fn block_value_formals_resolve_u32_aliases_in_their_declaration_scope() -> Result<(), Box<dyn Error>>
 {
-    let directory = tempdir()?;
-    let options = search_paths(&[directory.path()]);
-    fs::write(directory.path().join("shape.bx"), "pub type Dim = u32;")?;
-    fs::write(directory.path().join("native.x"), "pub type Count = u32;")?;
-    fs::write(
-        directory.path().join("pipe.bx"),
-        r#"
-use shape;
-type Word = shape::Dim;
-#[allow(combinational_block)]
-pub block bump<N: Word>(clk, x:u32) -> u32 { x + N }
-"#,
-    )?;
+    let directory = testdata::path(
+        "block_value_parametrics/block_value_formals_resolve_u32_aliases_in_their_declaration_scope",
+    );
+    let options = search_paths(&[directory.as_path()]);
+
     let source = r#"
 use pipe;
 use native::Count;
@@ -1173,19 +1116,10 @@ pub block circuit(clk, x: {ty}) -> ({ty}, {ty}, {ty}, {ty}) {{
 #[test]
 fn boolean_block_defaults_use_declaration_scope_and_share_specializations()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("stages.bx"),
-        r#"
-type Flag = bool;
-const BASE = u32:2;
-fn offset(split: bool) -> u32 { if split { BASE + u32:3 } else { BASE } }
-#[allow(combinational_block)]
-pub block stage<SPLIT: Flag = {false}, N: u32 = {offset(SPLIT)}>(x: u32) -> u32 {
-    x + N
-}
-"#,
-    )?;
+    let directory = testdata::path(
+        "block_value_parametrics/boolean_block_defaults_use_declaration_scope_and_share_specializations",
+    );
+
     let source = r#"
 use stages::stage;
 pub block circuit(x: u32) -> (u32, u32, u32, u32) {
@@ -1201,7 +1135,7 @@ pub block circuit(x: u32) -> (u32, u32, u32, u32) {
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().ok_or("missing circuit")?;
     let [a, b, c, d] = top.instantiations.as_slice() else {
@@ -1325,11 +1259,10 @@ pub block circuit(x: u8) -> (u16, u16, u16) {
 
 #[test]
 fn overridden_block_default_omits_its_native_helper_from_ir() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("config.x"),
-        "pub fn split() -> bool { false }",
-    )?;
+    let directory = testdata::path(
+        "block_value_parametrics/overridden_block_default_omits_its_native_helper_from_ir",
+    );
+
     let source = r#"
 use config;
 #[allow(combinational_block)]
@@ -1340,7 +1273,7 @@ pub block pipeline(x: bool) -> bool { let q = stage<true>(x); q }
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     assert!(package.get_fn("__config__split").is_none());
     Ok(())
@@ -1552,20 +1485,11 @@ pub block circuit(p: (u8[7], u32)) -> bool {
 #[test]
 fn imported_and_nested_type_dimensions_constrain_unannotated_inputs() -> Result<(), Box<dyn Error>>
 {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("wire.x"),
-        "pub type Word = u12; pub const LANES = u32:4; pub fn count(n: u32) -> u32 { n }",
-    )?;
-    fs::write(
-        directory.path().join("library.bx"),
-        r#"
-fn zero!() -> u32 { u32:4 }
-#[allow(combinational_block)]
-pub block take<N: u32 = {8}, T: type = uN[N + zero!<u32>()]>(x: T) -> bool { true }
-"#,
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = testdata::path(
+        "block_value_parametrics/imported_and_nested_type_dimensions_constrain_unannotated_inputs",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let source = r#"
 use wire;
 use library;
@@ -1750,15 +1674,10 @@ pub block pipeline(clk, configured: u32) -> u32 {
 
 #[test]
 fn imported_block_value_formals_preserve_qualified_extern_calls() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("stages.bx"),
-        r#"
-extern fn chip::step(x: u8) -> u8;
-#[allow(combinational_block)]
-pub block stage<chip: u32>(clk, x: u8) -> u8 { chip::step(x) + (chip as u8) }
-"#,
-    )?;
+    let directory = testdata::path(
+        "block_value_parametrics/imported_block_value_formals_preserve_qualified_extern_calls",
+    );
+
     let module = parse_module(
         r#"
 use stages::stage;
@@ -1768,32 +1687,14 @@ pub block pipeline(clk, x: u8) -> u8 {
 }
 "#,
     )?;
-    check_module_with_options(&module, &search_paths(&[directory.path()]))?;
+    check_module_with_options(&module, &search_paths(&[directory.as_path()]))?;
     Ok(())
 }
 
 #[test]
 fn block_value_parametrics_determine_port_and_register_shapes() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("banks.bx"),
-        r#"
-const W = u32:31;
-const N = u32:7;
+    let directory = testdata::path("block_value_parametrics/determine_port_and_register_shapes");
 
-pub block storage<W: u32, N: u32>(clk, data: bits[W][N]) -> bits[W][N] {
-    reg q: bits[W][N] = zero!<bits[W][N]>();
-    q := data;
-    q
-}
-
-pub block bank<T, N: u32>(clk, data: T[N]) -> T[N] {
-    reg q: T[N];
-    q := data;
-    q
-}
-"#,
-    )?;
     let source = r#"
 use banks;
 const W = u32:5;
@@ -1810,7 +1711,7 @@ pub block circuit(clk, small: u5[3], large: u13[2]) -> (u5[3], u13[2], u13[2]) {
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let top = package.get_top_block().ok_or("missing circuit")?;
     let [small, large, bank] = top.instantiations.as_slice() else {
@@ -2168,22 +2069,10 @@ fn specializing_a_port_checks_the_type_of_its_size_or_signedness() -> Result<(),
 #[test]
 fn block_port_dimension_expressions_specialize_in_the_declaring_module()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("banks.bx"),
-        r#"
-const N = u32:32;
-const PAD = u32:2;
-fn slots(n: u32) -> u32 { n + PAD }
-struct Words<T, Tag: u32> { words: T }
+    let directory = testdata::path(
+        "block_value_parametrics/block_port_dimension_expressions_specialize_in_the_declaring_module",
+    );
 
-pub block bank<N: u32>(clk, data: uN[ceillog2(N)][slots(N)]) -> Words<bits[ceillog2(N)][N + PAD], 7> {
-    reg q: bits[ceillog2(N)][N + PAD];
-    q := data;
-    Words { words: q }
-}
-"#,
-    )?;
     let source = r#"
 use banks::bank;
 const N = u32:8;
@@ -2201,7 +2090,7 @@ pub block circuit(clk, empty_bits: uN[0][3], small: u3[10], large: u4[11]) -> (u
         source,
         empty_package("design"),
         ResetBehavior::default(),
-        &search_paths(&[directory.path()]),
+        &search_paths(&[directory.as_path()]),
     )?;
     let circuit = package.get_top_block().ok_or("missing circuit")?;
     let [empty_bits, small, large] = circuit.instantiations.as_slice() else {

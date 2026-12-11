@@ -1,0 +1,5 @@
+dslx_input_file = "stages.x"
+stages = ["second", "first"]
+output_module_name = "pipe"
+clock_name = "tick"
+flop_inputs = false

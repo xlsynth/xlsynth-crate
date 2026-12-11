@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+top fn main() -> bits[1] {
+  ret literal.1: bits[1] = literal(value=0, id=1)
+}

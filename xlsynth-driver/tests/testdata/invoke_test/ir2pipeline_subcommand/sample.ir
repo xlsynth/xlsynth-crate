@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+top fn my_main(x: bits[32] id=1) -> bits[32] {
+  ret x: bits[32] = param(name=x, id=1)
+}

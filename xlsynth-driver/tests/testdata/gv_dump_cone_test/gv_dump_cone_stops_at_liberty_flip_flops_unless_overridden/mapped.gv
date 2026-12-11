@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module top (a, en, clk, y);
+  input a;
+  input en;
+  input clk;
+  output y;
+  wire n0;
+  wire n1;
+  wire n2;
+  wire n3;
+  BUF start (.A(a), .Y(n0));
+  LATCH latch0 (.D(n0), .EN(en), .Q(n1));
+  REG ff0 (.D(n1), .CLK(clk), .Q(n2));
+  BUF after_ff (.A(n2), .Y(n3));
+  LATCH latch1 (.D(n3), .EN(en), .Q(y));
+endmodule

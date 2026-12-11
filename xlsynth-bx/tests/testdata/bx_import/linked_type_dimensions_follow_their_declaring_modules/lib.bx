@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use sizes::N;
+const W = u32:8;
+pub struct Bus { lanes: uN[W][N] }

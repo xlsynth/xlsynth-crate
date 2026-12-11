@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+library(test) {
+        capacitive_load_unit(1, pf);
+        cell(BUF) { area: 1; pin(A) { direction: input; }
+            pin(Y) { direction: output; function: "A"; } }
+        cell(INV) { area: 1; pin(A) { direction: input; }
+            pin(Y) { direction: output; function: "!A"; } }
+        cell(DFF) { area: 2; pin(D) { direction: input; } pin(CLK) { clock: true; }
+            pin(Q) { direction: output; function: "IQ"; }
+            ff(IQ,IQN) { clocked_on: "CLK"; next_state: "D"; } }
+        cell(DFFN) { area: 3; pin(D) { direction: input; } pin(CLK) { clock: true; }
+            pin(QN) { direction: output; function: "IQN"; }
+            ff(IQ,IQN) { clocked_on: "CLK"; next_state: "D"; } }
+    }

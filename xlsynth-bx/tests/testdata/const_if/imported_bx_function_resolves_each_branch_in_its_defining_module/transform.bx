@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+        const MASK = u8:0xf0;
+        type Byte = u8;
+        fn invert(x: u8) -> u8 { !x }
+        pub fn keep<T: type>(x: T) -> T {
+            const if true { x } else { T::MIN + Byte::Missing + u8::Missing }
+        }
+        pub fn apply<MASKED: bool>(x: u8) -> u8 {
+            const if MASKED { x & MASK } else { invert(x) }
+        }

@@ -311,3 +311,7 @@ pub fn compile_with_source(
         imported_modules: sources.modules,
     })
 }
+
+#[cfg(test)]
+#[path = "../tests/testdata/mod.rs"]
+mod testdata;

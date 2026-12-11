@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 mod support;
 
 use std::{error::Error, fs, path::Path};
@@ -272,15 +274,9 @@ fn discarded_runtime_captures_do_not_change_constant_range_bounds() -> Result<()
 
 #[test]
 fn only_pure_test_callees_link_discarded_fields() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("lib.bx"),
-        r#"extern fn missing(x: u8) -> u8;
-fn observe(x: u8) -> u8 { let (_, kept) = (missing(x), x); kept }
-pub fn keep(x: u8) -> u8 { let (_, kept) = (observe(x), x); kept }
-#[test] fn library_test() { assert_eq(keep(u8:0), u8:0); }"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = testdata::path("source_tests/only_pure_test_callees_link_discarded_fields");
+
+    let options = search_paths(&[dir.as_path()]);
     let source = r#"use lib::keep;
 fn unused(x: u8) -> u8 { keep(x) }
 #[test] block clocked() { assert_eq(keep(u8:3), u8:3); }
@@ -549,9 +545,9 @@ fn quickcheck_checks_parameter_types_and_trailing_predicates_only_in_test_mode()
 
 #[test]
 fn quickcheck_accepts_local_and_imported_predicate_type_aliases() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(dir.path().join("types.bx"), "pub type Flag = bool;")?;
-    fs::write(dir.path().join("native.x"), "pub type Flag = bool;")?;
+    let dir =
+        testdata::path("source_tests/quickcheck_accepts_local_and_imported_predicate_type_aliases");
+
     let source = r#"
 use types;
 use native;
@@ -565,7 +561,7 @@ type Pred = bool;
         Path::new("suite.bx"),
         empty_package("suite"),
         ResetBehavior::default(),
-        &search_paths(&[dir.path()]),
+        &search_paths(&[dir.as_path()]),
         true,
     )?;
     assert_eq!(report.tests.len(), 3);

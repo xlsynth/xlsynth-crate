@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn f(a: bits[2] id=1, b: bits[3] id=2) -> (bits[3], bits[2]) {
+  a_ext: bits[3] = zero_ext(a, new_bit_count=3, id=3)
+  b_low: bits[2] = bit_slice(b, start=0, width=2, id=4)
+  sum: bits[3] = add(a_ext, b, id=5)
+  xored: bits[2] = xor(a, b_low, id=6)
+  ret tuple.7: (bits[3], bits[2]) = tuple(sum, xored, id=7)
+}

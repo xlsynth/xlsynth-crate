@@ -1,0 +1,9 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+library (test) {
+  cell (INV) {
+    area: 1;
+    pin (A) { direction: input; }
+    pin (Y) { direction: output; function: "!A"; }
+  }
+}

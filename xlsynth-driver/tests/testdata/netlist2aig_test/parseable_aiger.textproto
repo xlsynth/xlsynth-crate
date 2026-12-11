@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+format_magic: 5496997758228255311
+cells: {
+  name: "INV"
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 3 direction: OUTPUT function_string_id: 4 }
+  area: 1.0
+}
+cells: {
+  name: "AND2"
+  pins: { name_string_id: 1 direction: INPUT }
+  pins: { name_string_id: 2 direction: INPUT }
+  pins: { name_string_id: 3 direction: OUTPUT function_string_id: 5 }
+  area: 1.0
+}
+interned_strings: ["A", "B", "Y", "(!A)", "(A & B)"]

@@ -2,6 +2,8 @@
 
 //! Removed typechecker selection is rejected before conversion or proving.
 
+mod testdata;
+
 use std::process::{Command, Output};
 use test_case::test_case;
 use xlsynth_driver::prover_config::{ProverPlan, ToDriverCommand};
@@ -97,8 +99,10 @@ fn type_inference_v2_toml_rejects_before_conversion(value: &str) {
 #[test]
 fn type_inference_v2_absent_config_preserves_conversion() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("identity.x");
-    std::fs::write(&source, "fn identity(x: u32) -> u32 { x }").unwrap();
+    let source = testdata::path(
+        "obsolete_type_inference_test/type_inference_v2_absent_config_preserves_conversion/identity.x",
+    );
+
     let config = dir.path().join("explicit-toolchain.toml");
     std::fs::write(&config, "[toolchain.dslx]\nwarnings_as_errors = true\n").unwrap();
     let mut outputs = Vec::new();
@@ -213,8 +217,10 @@ fn type_inference_v2_json_rejects_before_proving(value: &str) {
 #[test]
 fn type_inference_v2_absent_plan_runs_proof() {
     let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("identity.x");
-    std::fs::write(&source, "fn identity(x: u32) -> u32 { x }").unwrap();
+    let source = testdata::path(
+        "obsolete_type_inference_test/type_inference_v2_absent_config_preserves_conversion/identity.x",
+    );
+
     let config = dir.path().join("plan.json");
     let plan = serde_json::json!({
         "kind": "dslx-equiv", "lhs_dslx_file": source, "rhs_dslx_file": source,

@@ -1,0 +1,5 @@
+block b(a: bits[1], out0: bits[1], out1: bits[1]) {
+  a: bits[1] = input_port(name=a, id=10)
+  out0: () = output_port(a, name=out0, id=20)
+  out1: () = output_port(a, name=out1, id=21)
+}

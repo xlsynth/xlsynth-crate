@@ -218,9 +218,10 @@ mod tests {
 
     #[test]
     fn neither_proof_path_accepts_nul_in_a_top_name_or_binding() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("entry.x");
-        std::fs::write(&path, "fn main<N: u32>(x: u32) -> u32 { x + N }").unwrap();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/files/neither_proof_path_accepts_nul_in_a_top_name_or_binding");
+        let path = dir.as_path().join("entry.x");
+
         let side = |top| DslxEquivFile {
             path: &path,
             top,
@@ -340,27 +341,15 @@ pub fn main<N: u32>(x: u8) -> u8 {{ {name}(x) + (N as u8) }}
     #[cfg(feature = "has-bitwuzla")]
     #[test]
     fn external_converter_uses_specialized_sources_and_search_paths() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "tests/testdata/files/external_converter_uses_specialized_sources_and_search_paths",
+        );
         let tools = std::env::var_os("XLSYNTH_TOOLS")
             .expect("XLSYNTH_TOOLS is required for toolchain tests");
-        let deps = dir.path().join("deps");
-        std::fs::create_dir(&deps).unwrap();
-        std::fs::write(
-            deps.join("arithmetic.x"),
-            "pub fn bump(x: u32) -> u32 { x + u32:1 }",
-        )
-        .unwrap();
-        let lhs = dir.path().join("parametric.x");
-        let rhs = dir.path().join("fixed.x");
-        std::fs::write(
-            &lhs,
-            r#"
-import arithmetic;
-pub fn main<N: u32>(x: u32) -> u32 { arithmetic::bump(x) + N }
-"#,
-        )
-        .unwrap();
-        std::fs::write(&rhs, "pub fn main(x: u32) -> u32 { x + u32:5 }").unwrap();
+        let deps = dir.join("deps");
+
+        let lhs = dir.join("parametric.x");
+        let rhs = dir.join("fixed.x");
 
         let request = DslxEquivFiles {
             lhs: DslxEquivFile {
@@ -379,7 +368,7 @@ pub fn main<N: u32>(x: u32) -> u32 { arithmetic::bump(x) + N }
             options: LecProofOptions::default(),
             solver: Some(SolverChoice::Bitwuzla),
             dslx_stdlib_path: None,
-            additional_search_paths: vec![dir.path().to_owned(), deps],
+            additional_search_paths: vec![dir, deps],
         };
         let result = request.prove(Some(Path::new(&tools)), None, None);
         assert_eq!(result.conclusion.status, ProofStatus::Proved, "{result:?}");

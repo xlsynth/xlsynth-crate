@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module top (a, y);
+  input a;
+  output y;
+  top recurse (.a(a), .y(y));
+endmodule

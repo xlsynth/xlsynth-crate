@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+package p
+
+top fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3, d: bits[8] id=4) -> bits[8] {
+  bit_slice.5: bits[4] = bit_slice(a, start=0, width=4, id=5)
+  bit_slice.6: bits[4] = bit_slice(a, start=4, width=4, id=6)
+  concat.7: bits[8] = concat(bit_slice.5, bit_slice.6, id=7)
+  and.8: bits[8] = and(b, c, id=8)
+  or.9: bits[8] = or(and.8, d, id=9)
+  ret xor.10: bits[8] = xor(or.9, a, id=10)
+}

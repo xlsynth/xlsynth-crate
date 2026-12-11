@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+library (test) {
+  nom_voltage : 0.7;
+  time_unit : "1ns";
+  capacitive_load_unit (1, pf);
+  voltage_unit : "1V";
+  lu_table_template (timing_tmpl) {
+    variable_1 : input_net_transition;
+    index_1 ("0.1");
+  }
+  power_lut_template (power_tmpl) {
+    variable_1 : input_transition_time;
+    index_1 ("0.1");
+  }
+  cell (INV) {
+    area : 1.0;
+    pin (A) {
+      direction : input;
+      capacitance : 0.1;
+      internal_power () {
+        related_pg_pin : VDD;
+        rise_power (power_tmpl) {
+          values ("0.2");
+        }
+        fall_power (power_tmpl) {
+          values ("0.3");
+        }
+      }
+    }
+    pin (Y) {
+      direction : output;
+      function : "!A";
+      timing () {
+        related_pin : "A";
+        timing_sense : negative_unate;
+        timing_type : combinational;
+        cell_rise (timing_tmpl) {
+          values ("0.4");
+        }
+      }
+    }
+  }
+}

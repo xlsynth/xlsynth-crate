@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const N = u32:32;
+const PAD = u32:2;
+fn slots(n: u32) -> u32 { n + PAD }
+struct Words<T, Tag: u32> { words: T }
+
+pub block bank<N: u32>(clk, data: uN[ceillog2(N)][slots(N)]) -> Words<bits[ceillog2(N)][N + PAD], 7> {
+    reg q: bits[ceillog2(N)][N + PAD];
+    q := data;
+    Words { words: q }
+}

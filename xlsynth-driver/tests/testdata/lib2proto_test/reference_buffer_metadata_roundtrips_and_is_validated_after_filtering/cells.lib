@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+library(test) {
+        capacitive_load_unit(1, pf);
+        cell(BUF) { area: 1; pin(A) { direction: input; capacitance: 0.0005; }
+            pin(Y) { direction: output; function: "A"; } }
+        cell(INV) { area: 1; pin(A) { direction: input; capacitance: 0.0005; }
+            pin(Y) { direction: output; function: "!A"; } }
+    }

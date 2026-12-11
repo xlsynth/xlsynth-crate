@@ -73,15 +73,11 @@ fn simulate_chain(
 
 #[test]
 fn imported_widen_and_square_match_a_hand_specialized_pipeline() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("math.x"),
-        r#"
-pub fn widen(x:u8) -> u16 { x as u16 }
-pub fn square(x:u16) -> u32 { let wide = x as u32; wide * wide }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "callbacks/imported_widen_and_square_match_a_hand_specialized_pipeline",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let generic = r#"
 pub block chain(clk, valid: bool, data: u8) -> (bool, u32) {
     let widened = advance<math::widen>((valid, data));
@@ -234,17 +230,8 @@ block sample(clk, a:u8, b:u16)->(u8,u8,u8,u16) {{
 
 #[test]
 fn imported_callback_results_retain_nominal_identity() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("payload.x"),
-        r#"
-pub struct A { value:u8 }
-pub struct B { value:u8 }
-pub fn wrap(x:u8)->A { A { value:x } }
-pub fn unpack(x:A)->u8 { x.value }
-pub fn other(x:B)->u8 { x.value }
-"#,
-    )?;
+    let dir = crate::testdata::path("callbacks/imported_callback_results_retain_nominal_identity");
+
     let source = format!(
         r#"
 use payload;
@@ -256,7 +243,7 @@ block sample(clk,x:u8)->u8 {{
 }}
 "#
     );
-    let options = search_paths(&[dir.path()]);
+    let options = search_paths(&[dir.as_path()]);
     let package = compile_with_options(
         &source,
         empty_package("nominal"),
@@ -370,15 +357,13 @@ block wrapper<I,O,H:fn(I)->O>(clk,x:I)->O {
 block sample(clk,x:u8)->u16 { let child=wrapper<widen>(x); child }
 "#;
     assert!(check_module(&parse_module(shadowed)?).is_err());
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("math.x"),
-        "fn private_fn(x:u8)->u16 { x as u16 }",
-    )?;
+    let dir =
+        crate::testdata::path("callbacks/reject_unresolved_inputs_conflicts_and_dynamic_targets");
+
     let private = format!(
         "use math; {TRANSFORM} block sample(clk,x:u8)->u16 {{ let child=transform<math::private_fn>(x); child }}"
     );
-    let options = search_paths(&[dir.path()]);
+    let options = search_paths(&[dir.as_path()]);
     assert!(check_module_with_options(&parse_module(&private)?, &options).is_err());
     Ok(())
 }

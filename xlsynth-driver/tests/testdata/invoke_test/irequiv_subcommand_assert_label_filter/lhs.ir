@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+package p
+fn my_main(__token: token, a: bits[1]) -> bits[1] {
+  assert.10: token = assert(__token, a, message="rf", label="red", id=10)
+  not.11: bits[1] = not(a, id=11)
+  assert.12: token = assert(assert.10, not.11, message="gf", label="green", id=12)
+  ret literal.20: bits[1] = literal(value=1, id=20)
+}

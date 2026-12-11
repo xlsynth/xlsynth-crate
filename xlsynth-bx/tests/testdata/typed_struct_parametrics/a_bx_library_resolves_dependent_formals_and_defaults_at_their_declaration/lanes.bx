@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+const WIDTH = u32:4;
+const SIGN = true;
+pub struct Lane<N: u32 = {WIDTH}, K: uN[N] = {uN[N]:3}, S: bool = {SIGN}> {
+    x: xN[S][K as u32],
+}

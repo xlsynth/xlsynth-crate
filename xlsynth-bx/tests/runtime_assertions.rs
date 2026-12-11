@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{error::Error, fs, num::NonZeroUsize, path::Path};
-use tempfile::tempdir;
+mod testdata;
+
+use std::{error::Error, num::NonZeroUsize, path::Path};
 use xlsynth_bx::{
     ImportOptions, QuickCheckOptions, ResetBehavior, compile, empty_package,
     run_tests_with_quickcheck,
@@ -98,18 +99,10 @@ fn block_ir_masks_assertions_during_its_own_physical_reset() -> Result<(), Box<d
 
 #[test]
 fn imported_child_assertions_sample_before_each_unmasked_test_edge() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("lib.bx"),
-        r#"const RESERVED = u8:255;
-fn allowed(x: u8) -> bool { x != RESERVED }
-pub block stage<T>(clk, x: T) -> T {
-    reg q: T = zero!<T>();
-    assert!(allowed(q as u8), "reserved_payload");
-    q := x;
-    q
-}"#,
-    )?;
+    let dir = testdata::path(
+        "runtime_assertions/imported_child_assertions_sample_before_each_unmasked_test_edge",
+    );
+
     let source = r#"use lib::stage;
 #[test] block unit() {
     reg x: u8;
@@ -140,7 +133,7 @@ pub block stage<T>(clk, x: T) -> T {
                 active_low,
             },
             &ImportOptions {
-                additional_search_paths: vec![dir.path()],
+                additional_search_paths: vec![dir.as_path()],
                 ..Default::default()
             },
             true,
@@ -154,7 +147,7 @@ pub block stage<T>(clk, x: T) -> T {
         assert_eq!(
             report.tests[0].failure.as_deref(),
             Some(
-                "checks.bx:12:5: test 'unit' at tick 4: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:5:5"
+                "checks.bx:12:5: test 'unit' at tick 4: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:6:5"
             )
         );
         assert_eq!(
@@ -163,7 +156,7 @@ pub block stage<T>(clk, x: T) -> T {
                 .as_deref()
                 .and_then(|s| s.lines().next()),
             Some(
-                "checks.bx:18:5: test 'property' at tick 2: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:5:5"
+                "checks.bx:18:5: test 'property' at tick 2: IR assertion 'reserved_payload' failed: assertion failed at lib.bx:6:5"
             )
         );
         let four_valued = report.tests[1]

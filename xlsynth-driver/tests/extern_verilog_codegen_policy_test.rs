@@ -1,28 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 #[cfg(unix)]
 use xlsynth_test_helpers::write_executable_fixture;
-
-const IR_WITH_VERILOG_FFI: &str = r#"package extern_verilog_policy
-
-#[ffi_proto("""code_template: "assign {return} = {x};"
-""")]
-fn verilog_passthrough(x: bits[8] id=1) -> bits[8] {
-  ret x: bits[8] = param(name=x, id=1)
-}
-
-top fn main(x: bits[8] id=2) -> bits[8] {
-  ret x: bits[8] = param(name=x, id=2)
-}
-"#;
-
-fn write_ir_input(temp_dir: &tempfile::TempDir) -> std::path::PathBuf {
-    let ir_path = temp_dir.path().join("extern_verilog.ir");
-    std::fs::write(&ir_path, IR_WITH_VERILOG_FFI).expect("write IR input");
-    ir_path
-}
 
 fn write_toolchain_config(
     temp_dir: &tempfile::TempDir,
@@ -60,7 +43,7 @@ fn assert_extern_verilog_rejected(output: std::process::Output, subcommand: &str
 #[test]
 fn ir2pipeline_rejects_verilog_ffi_ir_when_disabled() {
     let temp_dir = tempfile::tempdir().expect("make temp dir");
-    let ir_path = write_ir_input(&temp_dir);
+    let ir_path = testdata::path("extern_verilog.ir");
     let toolchain_path = write_toolchain_config(&temp_dir, temp_dir.path());
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -83,7 +66,7 @@ fn ir2pipeline_rejects_verilog_ffi_ir_when_disabled() {
 #[test]
 fn ir2combo_rejects_verilog_ffi_ir_when_disabled() {
     let temp_dir = tempfile::tempdir().expect("make temp dir");
-    let ir_path = write_ir_input(&temp_dir);
+    let ir_path = testdata::path("extern_verilog.ir");
     let toolchain_path = write_toolchain_config(&temp_dir, temp_dir.path());
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -115,9 +98,11 @@ fn dslx2pipeline_rejects_generated_verilog_ffi_ir_when_disabled() {
     write_executable_fixture(&fake_tools.join("opt_main"), "#!/bin/sh\ncat \"$1\"\n")
         .expect("write opt_main fixture");
 
-    let emitted_ir_path = write_ir_input(&temp_dir);
-    let dslx_path = temp_dir.path().join("input.x");
-    std::fs::write(&dslx_path, "fn main(x: u8) -> u8 { x }\n").expect("write DSLX input");
+    let emitted_ir_path = testdata::path("extern_verilog.ir");
+    let dslx_path = testdata::path(
+        "extern_verilog_codegen_policy_test/dslx2pipeline_rejects_generated_verilog_ffi_ir_when_disabled/input.x",
+    );
+
     let toolchain_path = write_toolchain_config(&temp_dir, &fake_tools);
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 

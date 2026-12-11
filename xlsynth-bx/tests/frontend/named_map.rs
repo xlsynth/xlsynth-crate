@@ -5,8 +5,7 @@ use super::directed_expr_eval::{
 };
 use super::expr_eval::BlockEvaluator;
 use super::support::search_paths;
-use std::{error::Error, fs};
-use tempfile::tempdir;
+use std::error::Error;
 use xlsynth_bx::ast::Expr;
 use xlsynth_bx::{
     ResetBehavior, check_module, check_module_with_options, check_source_with_options, compile,
@@ -172,9 +171,10 @@ block sample(clk, xs: u8[2]) -> (u8[2], u8[2]) { (map(xs, flip), map(xs, |x| x))
 
 #[test]
 fn declaration_order_checks_the_selected_map_arguments() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(dir.path().join("enums.x"), "pub enum map : u8 { A = 0 }")?;
-    let options = search_paths(&[dir.path()]);
+    let dir =
+        crate::testdata::path("named_map/declaration_order_checks_the_selected_map_arguments");
+
+    let options = search_paths(&[dir.as_path()]);
     let mut module = parse_module(
         r#"
 block sample(clk, xs: u8[2]) -> u8[2] { map(xs, rev) }
@@ -225,11 +225,8 @@ use enums::map;
 
 #[test]
 fn bx_library_keeps_its_named_map_builtin_binding() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("lanes.bx"),
-        "pub fn flip(xs: u8[2]) -> u8[2] { map(xs, rev) }",
-    )?;
+    let root = crate::testdata::path("named_map/bx_library_keeps_its_named_map_builtin_binding");
+
     let bx = r#"
 use lanes;
 fn rev(x: u8) -> u8 { x + u8:1 }
@@ -238,7 +235,7 @@ block sample(clk, xs: u8[2]) -> (u8[2], u8[2]) {
     (lanes::flip(xs), map(xs, rev))
 }
 "#;
-    let options = search_paths(&[root.path()]);
+    let options = search_paths(&[root.as_path()]);
     let package = compile_with_options(
         bx,
         empty_package("test"),
@@ -259,24 +256,15 @@ block sample(clk, xs: u8[2]) -> (u8[2], u8[2]) {
 
 #[test]
 fn direct_and_named_map_builtins_precede_a_later_imported_type() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    let declaration = "pub enum rev : u1 { ZERO = 0 }";
-    fs::write(root.path().join("types.bx"), declaration)?;
-    fs::write(root.path().join("enums.x"), declaration)?;
-    fs::write(
-        root.path().join("structs.x"),
-        "pub struct rev { value: u8 }",
-    )?;
-    fs::write(root.path().join("aliases.x"), "pub type rev = u8;")?;
-    fs::write(
-        root.path().join("functions.x"),
-        "pub fn rev(x: u8) -> u8 { x + u8:1 }",
-    )?;
+    let root = crate::testdata::path(
+        "named_map/direct_and_named_map_builtins_precede_a_later_imported_type",
+    );
+
     let block = r#"
 #[allow(combinational_block)]
 block sample(clk, xs: u8[2]) -> (u8, u8[2]) { (rev(xs[u32:0]), map(xs, rev)) }
 "#;
-    let options = search_paths(&[root.path()]);
+    let options = search_paths(&[root.as_path()]);
     for (module, expected) in [
         ("types", "(bits[8]:128, [bits[8]:128, bits[8]:1])"),
         ("enums", "(bits[8]:128, [bits[8]:128, bits[8]:1])"),
@@ -307,12 +295,12 @@ block sample(clk, xs: u8[2]) -> (u8, u8[2]) { (rev(xs[u32:0]), map(xs, rev)) }
             let native = format!(
                 "#![feature(use_syntax)]\nuse {module}::{{rev}};\nfn sample(xs: u8[2]) -> u8 {{ {body} }}"
             );
-            assert!(compile_dslx_module(&native, &[root.path()]).is_err());
+            assert!(compile_dslx_module(&native, &[root.as_path()]).is_err());
         }
         let native = format!(
             "#![feature(use_syntax)]\nfn sample(xs: u8[2]) -> (u8, u8[2]) {{ (rev(xs[u32:0]), map(xs, rev)) }}\nuse {module}::{{rev}};"
         );
-        compile_dslx_module(&native, &[root.path()])?;
+        compile_dslx_module(&native, &[root.as_path()])?;
     }
     Ok(())
 }
@@ -480,21 +468,8 @@ fn sample(xs:u8[2])->(u16[2], u16[2]) { (map(xs, add1), map(xs, double)) }
 
 #[test]
 fn bx_library_maps_to_bx_and_inferred_dslx_functions() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("math.x"),
-        r#"
-pub fn inc<N:u32>(x:uN[N])->uN[N] { x + uN[N]:1 }
-"#,
-    )?;
-    fs::write(
-        root.path().join("lanes.bx"),
-        r#"
-use math;
-pub fn high(x:u8)->bool { x >= u8:128 }
-pub fn bumps(xs:u8[2])->u8[2] { map(xs, math::inc) }
-"#,
-    )?;
+    let root = crate::testdata::path("named_map/bx_library_maps_to_bx_and_inferred_dslx_functions");
+
     let bx = r#"
 use lanes;
 use lanes::bumps;
@@ -503,7 +478,7 @@ use math::inc;
 block sample(clk, a:u8[2], b:u16[2])->(bool[2], u8[2], u16[2]) {
     (map(a, lanes::high), bumps(a), map(b, inc))
 }"#;
-    let opts = search_paths(&[root.path()]);
+    let opts = search_paths(&[root.as_path()]);
     let package = compile_with_options(bx, empty_package("test"), ResetBehavior::default(), &opts)?;
     xlsynth::IrPackage::parse_ir(&package.to_string(), None)?;
     let sample = combinational_block_to_fn(package.get_block("sample").ok_or("missing sample")?)?;
@@ -538,12 +513,10 @@ fn sext(x: bits[8] id=1) -> bits[16] {
     )
     .parse_and_verify_package()?;
     // A BX library triggers source qualification before type checking.
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("helpers.bx"),
-        "pub fn identity(x:bool)->bool { x }",
-    )?;
-    let opts = search_paths(&[root.path()]);
+    let root =
+        crate::testdata::path("named_map/named_extern_map_checks_and_uses_the_linked_ir_signature");
+
+    let opts = search_paths(&[root.as_path()]);
     for source in [bx.to_owned(), format!("use helpers;\n{bx}")] {
         let package =
             compile_with_options(&source, linked.clone(), ResetBehavior::default(), &opts)?;
@@ -608,10 +581,13 @@ block sample(clk, xs:u8[2], index:u1)->u8 { map(before(xs), index) }
 
 #[test]
 fn a_user_defined_map_receives_a_range_as_an_ordinary_array() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let options = search_paths(&[dir.path()]);
-    let definition = "pub fn map(xs: u8[2], index: u1) -> u8 { xs[index] }";
-    fs::write(dir.path().join("ops.x"), definition)?;
+    let dir =
+        crate::testdata::path("named_map/a_user_defined_map_receives_a_range_as_an_ordinary_array");
+    let options = search_paths(&[dir.as_path()]);
+    let definition = include_str!(
+        "../testdata/named_map/a_user_defined_map_receives_a_range_as_an_ordinary_array/ops.x"
+    );
+
     let block = "#[allow(combinational_block)] block sample(clk, index: u1) -> u8 { map(u8:4..=u8:5, !index) }";
     for program in [
         format!("{definition}\n{block}"),
@@ -749,19 +725,14 @@ fn folded(xs:u8[2])->u8[2] {{ unroll_for! (_, a) in u8:0..u8:0 {{ {call} }}(xs) 
 
 #[test]
 fn named_map_rejects_an_import_requiring_an_implicit_token() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("effects.x"),
-        r#"
-pub fn checked(x:u8)->u8 { assert!(x != u8:0, "zero"); x }
-"#,
-    )?;
+    let root = crate::testdata::path("named_map/rejects_an_import_requiring_an_implicit_token");
+
     let bx = r#"
 use effects;
 #[allow(combinational_block)]
 block sample(clk, xs:u8[2])->u8[2] { map(xs, effects::checked) }
 "#;
-    let opts = search_paths(&[root.path()]);
+    let opts = search_paths(&[root.as_path()]);
     let error = compile_with_options(bx, empty_package("test"), ResetBehavior::default(), &opts)
         .unwrap_err();
     assert!(

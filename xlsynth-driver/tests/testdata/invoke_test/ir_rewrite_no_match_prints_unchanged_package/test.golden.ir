@@ -1,0 +1,5 @@
+package test
+
+top fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
+  ret add.10: bits[8] = add(x, y, id=10)
+}

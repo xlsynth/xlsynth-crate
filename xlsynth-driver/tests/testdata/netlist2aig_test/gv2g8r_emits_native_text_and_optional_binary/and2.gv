@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+module top(input a, input b, output y); AND2 gate(.A(a), .B(b), .Y(y)); endmodule

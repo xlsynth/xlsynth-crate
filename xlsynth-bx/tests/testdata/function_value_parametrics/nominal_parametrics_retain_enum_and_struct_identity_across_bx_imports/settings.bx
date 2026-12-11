@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub enum Phase:u8 { Warm=1, Hot=2 }
+pub struct Config { gain:u8 }
+pub fn code<P:Phase={Phase::Warm}>() -> u8 { P as u8 }
+pub fn gain<C:Config={Config {gain:u8:3}}>() -> u8 { C.gain }

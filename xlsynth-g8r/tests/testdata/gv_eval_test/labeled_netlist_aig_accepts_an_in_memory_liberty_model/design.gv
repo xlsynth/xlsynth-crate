@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+module top (a, y);
+  input a;
+  output y;
+  INV u_inv (.A(a), .Y(y));
+endmodule

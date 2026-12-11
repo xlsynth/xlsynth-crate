@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+module top (a, clk, y);
+  input a;
+  input clk;
+  output y;
+  wire a;
+  wire clk;
+  wire y;
+  wire d0;
+  wire q0;
+  wire d1;
+  wire q1;
+  INV in_logic (.A(a), .Y(d0));
+  DFF r0 (.D(d0), .CLK(clk), .Q(q0));
+  INV stage_logic (.A(q0), .Y(d1));
+  DFF r1 (.D(d1), .CLK(clk), .Q(q1));
+  INV out_logic (.A(q1), .Y(y));
+endmodule

@@ -494,9 +494,9 @@ sleep 10
     #[cfg(unix)]
     #[test]
     fn mapping_context_rejects_empty_cell_libraries() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("empty.lib");
-        std::fs::write(&path, "library(empty) {}").unwrap();
+        let directory = crate::testdata::path("yosys/mapping_context_rejects_empty_cell_libraries");
+        let path = directory.as_path().join("empty.lib");
+
         let environment =
             YosysEnvironment::new("/usr/bin/true", YosysLibertyFileSet::new(&[path]).unwrap())
                 .unwrap();
@@ -558,11 +558,9 @@ sleep 10
 
     #[test]
     fn liberty_file_set_preserves_files_in_order() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let first = source_dir.path().join("first.lib");
-        let second = source_dir.path().join("second.lib");
-        std::fs::write(&first, "library (first) {}\n").unwrap();
-        std::fs::write(&second, "library (second) {}\n").unwrap();
+        let source_dir = crate::testdata::path("yosys/pair");
+        let first = source_dir.as_path().join("first.lib");
+        let second = source_dir.as_path().join("second.lib");
 
         let set = YosysLibertyFileSet::new(&[&first, &second]).unwrap();
         assert_eq!(
@@ -659,11 +657,10 @@ sleep 10
 
     #[test]
     fn liberty_file_set_parses_comma_separated_paths() {
-        let source_dir = tempfile::tempdir().unwrap();
-        let first = source_dir.path().join("first.lib");
-        let second = source_dir.path().join("second.lib");
-        std::fs::write(&first, "library (first) {}\n").unwrap();
-        std::fs::write(&second, "library (second) {}\n").unwrap();
+        let source_dir = crate::testdata::path("yosys/pair");
+        let first = source_dir.as_path().join("first.lib");
+        let second = source_dir.as_path().join("second.lib");
+
         let raw_paths = format!("{}, {}", first.display(), second.display());
 
         let set = YosysLibertyFileSet::from_comma_separated_paths(&raw_paths).unwrap();
@@ -715,8 +712,10 @@ sleep 10
     #[test]
     fn environment_rejects_a_missing_programmatic_yosys_path() {
         let source_dir = tempfile::tempdir().unwrap();
-        let liberty_path = source_dir.path().join("cells.lib");
-        std::fs::write(&liberty_path, "library (cells) {}\n").unwrap();
+        let liberty_path = crate::testdata::path(
+            "yosys/environment_rejects_a_missing_programmatic_yosys_path/cells.lib",
+        );
+
         let liberty_files = YosysLibertyFileSet::new(&[&liberty_path]).unwrap();
         let yosys_path = source_dir.path().join("missing-yosys");
 

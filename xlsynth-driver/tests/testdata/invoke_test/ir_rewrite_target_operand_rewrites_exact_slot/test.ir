@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+top fn main(x: bits[8] id=1) -> bits[8] {
+  zero: bits[8] = literal(value=0, id=10)
+  ret add.20: bits[8] = add(x, zero, id=20)
+}

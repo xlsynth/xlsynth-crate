@@ -2,17 +2,14 @@
 
 //! End-to-end gate template coverage for DSLX pipeline stitching.
 
+mod testdata;
+
 use std::collections::BTreeMap;
 use std::process::{Command, Output};
 
 use test_case::test_case;
 use xlsynth_test_helpers::compare_golden_sv;
 use xlsynth_vastly::{Signedness, Value4, compile_combo_module, eval_combo, plan_combo_eval};
-
-const DSLX: &str = r#"
-fn foo_cycle0(x: u8) -> u8 { gate!(x != u8:0, x + u8:1) }
-fn foo_cycle1(x: u8) -> u8 { gate!(x != u8:0, x + u8:2) }
-"#;
 
 // Quotes, a backslash and a newline exercise the protobuf text string boundary.
 const GATE_FORMAT: &str = r#"/* "custom\gate" */
@@ -26,8 +23,7 @@ fn run_stitch(
     system_verilog: bool,
 ) -> Output {
     let temp = tempfile::tempdir().unwrap();
-    let dslx_path = temp.path().join("foo.x");
-    std::fs::write(&dslx_path, DSLX).unwrap();
+    let dslx_path = testdata::path("stitch_gate_format/foo.x");
     let mut command = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"));
     // Always supply a config so ambient toolchain settings cannot affect the
     // test.

@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const EXTRA = u32:1;
+pub struct Frame<N:u32, T, M:u32={N + EXTRA}> { payload:T[N], tags:u8[M] }
+pub fn wrap<T, N:u32>(payload:T[N], tags:u8[N+EXTRA]) -> Frame<N,T> {
+    Frame { payload, tags }
+}

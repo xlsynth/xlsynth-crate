@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn f(a: bits[8] id=1) -> bits[8] {
+  one: bits[8] = literal(value=1, id=2)
+  add.3: bits[8] = add(a, one, id=3)
+  not.4: bits[8] = not(add.3, id=4)
+  two: bits[8] = literal(value=2, id=5)
+  not.9: bits[8] = not(two, id=9)
+  ret add.6: bits[8] = add(not.4, not.9, id=6)
+}

@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+package ambiguous_member
+
+fn helper(x: bits[1] id=101) -> bits[1] {
+  ret identity.102: bits[1] = identity(x, id=102)
+}
+
+block pipe(data: bits[1], out: bits[1]) {
+  data: bits[1] = input_port(name=data, id=1)
+  out: () = output_port(data, name=out, id=2)
+}

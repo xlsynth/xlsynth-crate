@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+module pipe(input x, output out); BUF g(.A(x), .Y(out)); endmodule

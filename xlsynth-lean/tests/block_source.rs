@@ -15,12 +15,9 @@ mod lean_bundle;
 
 #[test]
 fn readable_export_preserves_imported_block_identity() {
-    let library = tempfile::tempdir().unwrap();
-    std::fs::write(
-        library.path().join("lib.bx"),
-        "pub block counter(clk) -> u8 { reg n: u8 = 1; n := n + u8:1; n }",
-    )
-    .unwrap();
+    let library = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/block_source/readable_export_preserves_imported_block_identity");
+
     let parent = "use lib; pub block parent(clk) -> u8 { let y = lib::counter(); y }";
     let local = "block _bx_lib_counter(clk, value: bool) -> bool { value }";
     let compile = |source: &str| {
@@ -30,7 +27,7 @@ fn readable_export_preserves_imported_block_identity() {
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &xlsynth_bx::ImportOptions {
-                additional_search_paths: vec![library.path()],
+                additional_search_paths: vec![library.as_path()],
                 ..Default::default()
             },
         )
@@ -115,12 +112,9 @@ block show(clk, value: Packet) -> (Packet,) { (value,) }
 // Catches: Leaking linker names or accepting a duplicate library declaration.
 #[test]
 fn readable_interface_uses_linked_bx_library_structs() {
-    let library = tempfile::tempdir().unwrap();
-    std::fs::write(
-        library.path().join("lib.bx"),
-        "struct Word { value: u8 } pub struct Packet { payload: Word }",
-    )
-    .unwrap();
+    let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/block_source/readable_interface_uses_linked_bx_library_structs");
+
     let emit = |module_name| {
         compile_bx(
             module_name,
@@ -129,7 +123,7 @@ fn readable_interface_uses_linked_bx_library_structs() {
             xlsynth_bx::empty_package("example"),
             Default::default(),
             &xlsynth_bx::ImportOptions {
-                additional_search_paths: vec![library.path()],
+                additional_search_paths: vec![inputs.as_path()],
                 ..Default::default()
             },
         )
@@ -301,17 +295,9 @@ block accumulate(clk, value: u8) -> u6 {
 // indexed slot annotated with the wrong type.
 #[test]
 fn checked_array_helper_uses_physical_locals() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("slots.x"),
-        "pub struct Write { data: u8 }
-         pub struct Slot { write: Write }
-         pub fn read(slots: Slot[2], index: u8) -> (Slot, u8) {
-             let slot = slots[index];
-             (slot, slot.write.data)
-         }",
-    )
-    .unwrap();
+    let inputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/block_source/checked_array_helper_uses_physical_locals");
+
     let compiled = compile_bx(
         "design",
         "use slots;
@@ -321,7 +307,7 @@ fn checked_array_helper_uses_physical_locals() {
         xlsynth_bx::empty_package("example"),
         Default::default(),
         &xlsynth_bx::ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![inputs.as_path()],
             ..Default::default()
         },
     )

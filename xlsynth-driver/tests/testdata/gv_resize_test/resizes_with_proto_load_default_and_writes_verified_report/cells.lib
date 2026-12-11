@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+library(test) {
+        cell(BUF1) { area: 1; pin(A) { direction: input; capacitance: 1; }
+            pin(Y) { direction: output; function: "A";
+                timing() { related_pin: "A"; timing_sense: positive_unate;
+                    cell_rise(scalar) { values("2"); } cell_fall(scalar) { values("2"); }
+                    rise_transition(scalar) { values("1"); } fall_transition(scalar) { values("1"); } } } }
+        cell(BUF2) { area: 2; pin(A) { direction: input; capacitance: 2; }
+            pin(Y) { direction: output; function: "A";
+                timing() { related_pin: "A"; timing_sense: positive_unate;
+                    cell_rise(scalar) { values("1"); } cell_fall(scalar) { values("1"); }
+                    rise_transition(scalar) { values("1"); } fall_transition(scalar) { values("1"); } } } }
+    }

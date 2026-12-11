@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+struct Word { value: u8 } pub struct Packet { payload: Word }

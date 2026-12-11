@@ -505,12 +505,10 @@ mod tests {
 
     #[test]
     fn proves_simple_identity_modules() {
-        let tmpdir = tempfile::tempdir().expect("temp dir");
-        let lhs_path = tmpdir.path().join("lhs.x");
-        let rhs_path = tmpdir.path().join("rhs.x");
-        let dslx = "pub fn f(x: u32) -> u32 { x }";
-        std::fs::write(&lhs_path, dslx).expect("write lhs");
-        std::fs::write(&rhs_path, dslx).expect("write rhs");
+        let tmpdir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/dslx_equiv/proves_simple_identity_modules");
+        let lhs_path = tmpdir.as_path().join("lhs.x");
+        let rhs_path = tmpdir.as_path().join("rhs.x");
 
         let lhs_source = std::fs::read_to_string(&lhs_path).expect("lhs text");
         let rhs_source = std::fs::read_to_string(&rhs_path).expect("rhs text");

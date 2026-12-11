@@ -32,6 +32,12 @@ use test_case::test_case;
 use pretty_assertions::assert_eq;
 use xlsynth_test_helpers::{compare_golden_sv, compare_golden_text};
 
+fn fixture(relative: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/invoke_test")
+        .join(relative)
+}
+
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 
@@ -147,24 +153,9 @@ fn write_identity_postprocessor(root: &std::path::Path) -> std::io::Result<std::
 fn run_ir_mcmc_opt_verify_origin_alignment(metric: &str, extra_args: &[&str]) -> serde_json::Value {
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().unwrap();
-    let input_path = temp_dir.path().join("sample.ir");
+    let input_path = fixture("run_ir_mcmc_opt_verify_origin_alignment/sample.ir");
     let output_dir = temp_dir.path().join("out");
-    std::fs::write(
-        &input_path,
-        r#"package sample
 
-fn helper(x: bits[2] id=1) -> bits[2] {
-  ret identity.2: bits[2] = identity(x, id=2)
-}
-
-fn main(count: bits[2] id=3) -> bits[2] {
-  one: bits[2] = literal(value=1, id=4)
-  sh: bits[2] = shll(one, count, id=5)
-  ret mask: bits[2] = sub(sh, one, id=6)
-}
-"#,
-    )
-    .unwrap();
     let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
 
     let mut command = Command::new(command_path);
@@ -262,18 +253,10 @@ fn test_ir_mcmc_opt_verify_origin_alignment_keeps_graph_metric_enabled() {
 fn test_ir_mcmc_opt_verify_origin_alignment_rejects_toggle_metrics() {
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let temp_dir = tempfile::tempdir().unwrap();
-    let input_path = temp_dir.path().join("sample.ir");
+    let input_path =
+        fixture("ir_mcmc_opt_verify_origin_alignment_rejects_toggle_metrics/sample.ir");
     let output_dir = temp_dir.path().join("out");
-    std::fs::write(
-        &input_path,
-        r#"package sample
 
-top fn main(x: bits[1] id=1) -> bits[1] {
-  ret identity.2: bits[1] = identity(x, id=2)
-}
-"#,
-    )
-    .unwrap();
     let postprocess_path = write_identity_postprocessor(temp_dir.path()).unwrap();
     let output = Command::new(command_path)
         .arg("ir-mcmc-opt")
@@ -543,10 +526,8 @@ fn test_dslx_stitch_pipeline_cycle_numbering_must_start_at_zero() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Only defines `foo_cycle1` – numbering does not start at 0.
-    let dslx = "fn foo_cycle1(x: u32) -> u32 { x }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("dslx_stitch_pipeline_cycle_numbering_must_start_at_zero/foo.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -573,13 +554,9 @@ fn test_irequiv_subcommand_assert_label_filter() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let lhs_ir = "package p\nfn my_main(__token: token, a: bits[1]) -> bits[1] {\n  assert.10: token = assert(__token, a, message=\"rf\", label=\"red\", id=10)\n  not.11: bits[1] = not(a, id=11)\n  assert.12: token = assert(assert.10, not.11, message=\"gf\", label=\"green\", id=12)\n  ret literal.20: bits[1] = literal(value=1, id=20)\n}";
-    let rhs_ir = "package p\nfn my_main(__token: token, a: bits[1]) -> bits[1] {\n  literal.101: bits[1] = literal(value=1, id=101)\n  assert.102: token = assert(__token, literal.101, message=\"bf\", label=\"blue\", id=102)\n  assert.103: token = assert(assert.102, literal.101, message=\"yf\", label=\"yellow\", id=103)\n  ret literal.104: bits[1] = literal(value=1, id=104)\n}";
+    let lhs_path = fixture("irequiv_subcommand_assert_label_filter/lhs.ir");
 
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+    let rhs_path = fixture("irequiv_subcommand_assert_label_filter/rhs.ir");
 
     // Toolchain config
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -661,10 +638,7 @@ fn test_irequiv_subcommand_assert_label_filter() {
 fn test_dslx_show_function() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"fn f(a: u32, b: u8) -> u32 { a + (b as u32) }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("f.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_function/f.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -689,10 +663,7 @@ fn test_dslx_show_function() {
 fn test_dslx_show_enum() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"enum E : u8 { A = 0, B = 10 }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("e.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_enum/e.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -717,13 +688,7 @@ fn test_dslx_show_enum() {
 fn test_dslx_show_struct() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"struct S {
-    a: u32,
-    b: u8,
-}"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("s.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_struct/s.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -893,10 +858,7 @@ pub fn inc(x: u8) -> u8 { x + u8:1 }
 fn test_dslx_show_type_alias() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"type Alias = u8;"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("a.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_type_alias/a.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let out = std::process::Command::new(driver)
@@ -924,10 +886,7 @@ fn test_dslx_show_type_alias() {
 fn test_dslx_show_constant() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"const TEN = u8:10;"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("c.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_constant/c.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let out = std::process::Command::new(driver)
@@ -955,10 +914,7 @@ fn test_dslx_show_constant() {
 fn test_dslx_show_quickcheck() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"#[quickcheck] fn qc(x: u8) -> bool { x == x }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("q.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_quickcheck/q.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -983,10 +939,7 @@ fn test_dslx_show_quickcheck() {
 fn test_dslx_show_quickcheck_exhaustive() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"#[quickcheck(exhaustive)] fn qc_exh(x: u1) -> bool { x == x }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("q_exh.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_quickcheck_exhaustive/q_exh.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -1011,10 +964,7 @@ fn test_dslx_show_quickcheck_exhaustive() {
 fn test_dslx_show_quickcheck_count() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"#[quickcheck(test_count=7)] fn qc_cnt(x: u8) -> bool { x == x }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("q_cnt.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_show_quickcheck_count/q_cnt.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(driver)
@@ -1040,11 +990,9 @@ fn test_dslx_show_quickcheck_count() {
 fn test_ir2gates_adder_mapping_flag() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn main(a: u8, b: u8) -> u8 { a + b }";
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2gates_adder_mapping_flag/main.x");
     let ir_path = temp_dir.path().join("main.ir");
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -1100,10 +1048,7 @@ fn test_ir2gates_adder_mapping_flag() {
 fn test_dslx2ir_no_top_required_when_no_opt() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "\nfn foo(x: u32) -> u32 { x + u32:1 }\nfn bar(y: u32) -> u32 { y + u32:2 }\n";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2ir_no_top_required_when_no_opt/foo.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1179,11 +1124,8 @@ top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
 #[test_case(true; "with_tool_path")]
 #[test_case(false; "without_tool_path")]
 fn test_dslx2sv_types_subcommand(use_tool_path: bool) {
-    let dslx = "enum OpType : u2 { READ = 0, WRITE = 1 }";
-    // Make a temporary file to hold the DSLX code.
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2sv_types_subcommand/my_module.x");
 
     // Run the dslx2sv subcommand.
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
@@ -1228,22 +1170,7 @@ fn test_dslx2sv_types_subcommand(use_tool_path: bool) {
 /// Verifies the CLI exports scalar, struct, and indexed struct-array constants.
 #[test]
 fn test_dslx2sv_types_subcommand_aggregate_constants() {
-    let dslx = r#"
-struct Sample {
-    channel: u8,
-    value: u8,
-}
-
-const FORMAT_VERSION = u8:3;
-const DEFAULT_SAMPLE = Sample { channel: 16, value: 7 };
-const SAMPLES = [
-    Sample { channel: 16, value: 7 },
-    Sample { channel: 4, value: 8 },
-];
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2sv_types_subcommand_aggregate_constants/my_module.x");
 
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("dslx2sv-types")
@@ -1292,23 +1219,9 @@ localparam sample_t [1:0] Samples = '{
 /// Verifies emitted struct constants match the actual XLS-generated module ABI.
 #[test]
 fn test_dslx2sv_types_struct_constants_match_generated_pipeline_inputs() {
-    let dslx = r#"
-struct Sample {
-    channel: u8,
-    value: u16,
-}
+    let dslx_path =
+        fixture("dslx2sv_types_struct_constants_match_generated_pipeline_inputs/sample.x");
 
-const EXPECTED_SAMPLE = Sample { channel: 0x12, value: 0x3456 };
-const SAMPLES = [
-    Sample { channel: 0x12, value: 0x3456 },
-    Sample { channel: 0xab, value: 0xcdef },
-];
-
-pub fn consume(sample: Sample) -> u24 { sample.channel ++ sample.value }
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("sample.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
     let dslx_path = dslx_path.to_str().unwrap();
 
     let sv_types = String::from_utf8(run_driver_success(&[
@@ -1414,10 +1327,7 @@ endmodule
 // still emits unqualified case names.
 #[test]
 fn test_dslx2sv_types_subcommand_enum_qualified_policy() {
-    let dslx = "enum OpType : u2 { READ = 0, WRITE = 1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2sv_types_subcommand/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1452,15 +1362,8 @@ fn test_dslx2sv_types_subcommand_enum_qualified_policy() {
 // changes the default packed-struct member layout.
 #[test]
 fn test_dslx2sv_types_subcommand_struct_ordering_defaults_to_as_declared() {
-    let dslx = r#"
-struct MyStruct {
-    first: u8,
-    second: u16,
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path =
+        fixture("dslx2sv_types_subcommand_struct_ordering_defaults_to_as_declared/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1495,15 +1398,8 @@ struct MyStruct {
 // still emits the default packed layout.
 #[test]
 fn test_dslx2sv_types_subcommand_struct_ordering_reversed() {
-    let dslx = r#"
-struct MyStruct {
-    first: u8,
-    second: u16,
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path =
+        fixture("dslx2sv_types_subcommand_struct_ordering_defaults_to_as_declared/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1538,10 +1434,7 @@ struct MyStruct {
 // CLI error instead of silently choosing a default.
 #[test]
 fn test_dslx2sv_types_requires_sv_enum_case_naming_policy_flag() {
-    let dslx = "enum OpType : u2 { READ = 0, WRITE = 1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2sv_types_subcommand/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1566,10 +1459,8 @@ fn test_dslx2sv_types_requires_sv_enum_case_naming_policy_flag() {
 // CLI validation with a helpful allowed-values error.
 #[test]
 fn test_dslx2sv_types_rejects_invalid_sv_struct_field_ordering_flag_value() {
-    let dslx = "struct MyStruct { first: u8, second: u16 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path =
+        fixture("dslx2sv_types_rejects_invalid_sv_struct_field_ordering_flag_value/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1599,10 +1490,7 @@ fn test_dslx2sv_types_rejects_invalid_sv_struct_field_ordering_flag_value() {
 // validation with a helpful allowed-values error.
 #[test]
 fn test_dslx2sv_types_rejects_invalid_sv_enum_case_naming_policy_flag_value() {
-    let dslx = "enum OpType : u2 { READ = 0, WRITE = 1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2sv_types_subcommand/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1632,19 +1520,8 @@ fn test_dslx2sv_types_rejects_invalid_sv_enum_case_naming_policy_flag_value() {
 // conversion flows.
 #[test]
 fn test_dslx2sv_types_with_std_clog2() {
-    let dslx = "import std;
+    let dslx_path = fixture("dslx2sv_types_with_std_clog2/my_module.x");
 
-const COUNT = u32:24;
-const WIDTH = std::clog2(COUNT);
-
-struct MyStruct {
-    data: bits[WIDTH],
-}
-";
-    // Make a temporary file to hold the DSLX code.
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
     // Run the dslx2sv subcommand.
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1746,21 +1623,7 @@ dslx_stdlib_path = "{}"
 
 #[test]
 fn test_dslx2pipeline_with_update_of_1d_array() {
-    let dslx = "import std;
-
-struct MyStruct {
-    some_bool: bool,
-    data: u32,
-}
-
-fn main(x: MyStruct[4]) -> MyStruct[4] {
-    update(x, u32:1, MyStruct{some_bool: false, data: u32:42})
-}
-";
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2pipeline_with_update_of_1d_array/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -1804,17 +1667,9 @@ fn main(x: MyStruct[4]) -> MyStruct[4] {
 fn test_dslx2pipeline_with_redundant_match_arm(use_tool_path: bool) {
     let _ = env_logger::try_init();
     log::info!("test_dslx2pipeline_with_redundant_match_arm");
-    let dslx = "fn main(x: bool) -> u32 {
-        match x {
-            true => u32:42,
-            false => u32:64,
-            _ => u32:128,
-        }
-    }";
 
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2pipeline_with_redundant_match_arm/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -1875,16 +1730,8 @@ fn test_dslx2pipeline_with_unused_binding(use_tool_path: bool) {
     let _ = env_logger::try_init();
     log::info!("test_dslx2pipeline_with_unused_binding");
 
-    let dslx = "fn main() -> u32 {
-    let x = u32:42;  // unused_definition
-    for (i, accum) in u32:0..u32:0 {  // empty_range_literal
-        accum
-    }(u32:64)
-}";
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2pipeline_with_unused_binding/my_module.x");
 
     let toolchain_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml = "[toolchain]\n";
@@ -1981,13 +1828,7 @@ fn test_dslx2pipeline_with_reset_signal() {
     let _ = env_logger::try_init();
     log::info!("test_dslx2pipeline_with_reset_signal");
 
-    let dslx = "fn main(x: u32) -> u32 {
-        x + u32:1
-    }";
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2pipeline_with_reset_signal/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -2035,10 +1876,8 @@ fn test_dslx2pipeline_with_reset_signal() {
 #[test_case(false; "no_reset_datapath")]
 fn test_dslx2pipeline_reset_data_path(reset_dp: bool) {
     let _ = env_logger::try_init();
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("dslx2pipeline_reset_data_path/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -2086,16 +1925,7 @@ fn test_dslx2pipeline_reset_data_path(reset_dp: bool) {
 fn test_ir2opt_subcommand(use_tool_path: bool) {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        "package sample
-fn my_main(x: bits[32]) -> bits[32] {
-    literal.3: bits[32] = literal(value=0, id=3)
-    ret add.4: bits[32] = add(literal.3, x, id=4)
-}",
-    )
-    .unwrap();
+    let ir_path = fixture("ir2opt_subcommand/ir.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -2136,24 +1966,8 @@ top fn my_main(x: bits[32] id=5) -> bits[32] {
 
 #[test]
 fn test_ir2opt_aug_opt_constant_shift_choices() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("shift.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package shift_choices
+    let ir_path = fixture("ir2opt_aug_opt_constant_shift_choices/shift.ir");
 
-top fn main(x: bits[4] id=1, en: bits[1] id=2, p: bits[1] id=3, q: bits[1] id=4) -> bits[4] {
-  one_bit: bits[1] = literal(value=1, id=5)
-  pair: bits[2] = concat(one_bit, q, id=6)
-  one: bits[2] = literal(value=1, id=7)
-  chosen: bits[2] = sel(p, cases=[pair, one], id=8)
-  mask: bits[2] = sign_ext(en, new_bit_count=2, id=9)
-  amount: bits[2] = and(chosen, mask, id=10)
-  ret result: bits[4] = shll(x, amount, id=11)
-}
-"#,
-    )
-    .unwrap();
     let stdout = run_driver_success(&[
         "ir2opt",
         ir_path.to_str().unwrap(),
@@ -2169,27 +1983,8 @@ top fn main(x: bits[4] id=1, en: bits[1] id=2, p: bits[1] id=3, q: bits[1] id=4)
 
 #[test]
 fn test_ir2opt_aug_opt_split_adder_recovery() {
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("split.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package split_adder
+    let ir_path = fixture("ir2opt_aug_opt_split_adder_recovery/split.ir");
 
-top fn main(x: bits[5] id=1, y: bits[5] id=2) -> bits[5] {
-  xlo: bits[1] = bit_slice(x, start=0, width=1, id=3)
-  ylo: bits[1] = bit_slice(y, start=0, width=1, id=4)
-  xhi: bits[4] = bit_slice(x, start=1, width=4, id=5)
-  yhi: bits[4] = bit_slice(y, start=1, width=4, id=6)
-  carry: bits[1] = and(xlo, ylo, id=7)
-  extended: bits[4] = zero_ext(carry, new_bit_count=4, id=8)
-  partial: bits[4] = add(xhi, yhi, id=9)
-  high: bits[4] = add(partial, extended, id=10)
-  low: bits[1] = xor(xlo, ylo, id=11)
-  ret result: bits[5] = concat(high, low, id=12)
-}
-"#,
-    )
-    .unwrap();
     for (flag, golden) in [
         (None, "tests/test_ir2opt_split_adder_recovered.golden.ir"),
         (
@@ -2218,25 +2013,7 @@ top fn main(x: bits[5] id=1, y: bits[5] id=2) -> bits[5] {
 fn test_ir_inline_subcommand_default_unroll_true() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package sample
-
-fn g(x: bits[8] id=10) -> bits[8] {
-  ret add.2: bits[8] = add(x, x, id=2)
-}
-
-fn body(i: bits[8] id=20, acc: bits[8] id=21) -> bits[8] {
-  ret add.4: bits[8] = add(i, acc, id=4)
-}
-
-top fn my_main(x: bits[8] id=30) -> bits[8] {
-  invoke.5: bits[8] = invoke(x, to_apply=g, id=5)
-  ret counted_for.6: bits[8] = counted_for(invoke.5, trip_count=3, stride=1, body=body, id=6)
-}"#,
-    )
-    .unwrap();
+    let ir_path = fixture("ir_inline_subcommand_default_unroll_true/ir.ir");
 
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
     std::fs::write(&toolchain_toml, add_tool_path_value("[toolchain]\n")).unwrap();
@@ -2288,20 +2065,7 @@ top fn my_main(x: bits[8] id=30) -> bits[8] {
 fn test_ir_inline_subcommand_defaults_to_existing_package_top() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package sample
-
-fn helper(x: bits[8] id=10) -> bits[8] {
-  ret not.2: bits[8] = not(x, id=2)
-}
-
-top fn my_main(x: bits[8] id=20) -> bits[8] {
-  ret invoke.3: bits[8] = invoke(x, to_apply=helper, id=3)
-}"#,
-    )
-    .unwrap();
+    let ir_path = fixture("ir_inline_subcommand_defaults_to_existing_package_top/ir.ir");
 
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
     std::fs::write(&toolchain_toml, add_tool_path_value("[toolchain]\n")).unwrap();
@@ -2338,16 +2102,8 @@ top fn my_main(x: bits[8] id=20) -> bits[8] {
 fn test_ir_inline_subcommand_uses_only_function_when_package_has_no_explicit_top() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package sample
-
-fn my_main(x: bits[8] id=10) -> bits[8] {
-  ret not.2: bits[8] = not(x, id=2)
-}"#,
-    )
-    .unwrap();
+    let ir_path =
+        fixture("ir_inline_subcommand_uses_only_function_when_package_has_no_explicit_top/ir.ir");
 
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
     std::fs::write(&toolchain_toml, add_tool_path_value("[toolchain]\n")).unwrap();
@@ -2380,20 +2136,9 @@ fn test_ir_inline_subcommand_requires_top_when_package_has_multiple_functions_an
 {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package sample
-
-fn helper(x: bits[8] id=10) -> bits[8] {
-  ret not.2: bits[8] = not(x, id=2)
-}
-
-fn my_main(x: bits[8] id=20) -> bits[8] {
-  ret invoke.3: bits[8] = invoke(x, to_apply=helper, id=3)
-}"#,
-    )
-    .unwrap();
+    let ir_path = fixture(
+        "ir_inline_subcommand_requires_top_when_package_has_multiple_functions_and_no_explicit_top/ir.ir",
+    );
 
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
     std::fs::write(&toolchain_toml, add_tool_path_value("[toolchain]\n")).unwrap();
@@ -2423,25 +2168,7 @@ fn my_main(x: bits[8] id=20) -> bits[8] {
 fn test_ir_inline_subcommand_unroll_false_keeps_counted_for_body() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ir.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package sample
-
-fn g(x: bits[8] id=10) -> bits[8] {
-  ret add.2: bits[8] = add(x, x, id=2)
-}
-
-fn body(i: bits[8] id=20, acc: bits[8] id=21) -> bits[8] {
-  ret add.4: bits[8] = add(i, acc, id=4)
-}
-
-top fn my_main(x: bits[8] id=30) -> bits[8] {
-  invoke.5: bits[8] = invoke(x, to_apply=g, id=5)
-  ret counted_for.6: bits[8] = counted_for(invoke.5, trip_count=3, stride=1, body=body, id=6)
-}"#,
-    )
-    .unwrap();
+    let ir_path = fixture("ir_inline_subcommand_default_unroll_true/ir.ir");
 
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
     std::fs::write(&toolchain_toml, add_tool_path_value("[toolchain]\n")).unwrap();
@@ -2498,29 +2225,10 @@ top fn my_main(x: bits[8] id=30) -> bits[8] {
 fn test_dslx2pipeline_with_dslx_path_two_entries(use_tool_path: bool) {
     let temp_dir = tempfile::tempdir().unwrap();
 
-    // Make dir `a` and `b` in the temp dir.
-    let a_dir = temp_dir.path().join("a");
-    std::fs::create_dir(&a_dir).unwrap();
-    let b_dir = temp_dir.path().join("b");
-    std::fs::create_dir(&b_dir).unwrap();
-
-    // Make a file `a/a.x` and `b/b.x` in the temp dir with constants `A` and
-    // `B` respectively.
-    let a_path = a_dir.join("a.x");
-    std::fs::write(&a_path, "pub const A: u32 = u32:42;").unwrap();
-    let b_path = b_dir.join("b.x");
-    std::fs::write(&b_path, "pub const B: u32 = u32:64;").unwrap();
-
-    // Write out the main file that just imports `a` and `b` and adds a::A +
-    // b::B.
-    let main_path = temp_dir.path().join("main.x");
-    std::fs::write(
-        &main_path,
-        "import a;
-import b;
-fn main() -> u32 { a::A + b::B }",
-    )
-    .unwrap();
+    let inputs = fixture("dslx2pipeline_with_dslx_path_two_entries");
+    let a_dir = inputs.join("a");
+    let b_dir = inputs.join("b");
+    let main_path = inputs.join("main.x");
 
     // Run the dslx2pipeline command with the DSLX_PATH set to `a:b` via the
     // toolchain config.
@@ -2577,20 +2285,10 @@ dslx_path = ["{}", "{}"]
 fn test_irequiv_subcommand_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub
-fn my_main(x: bits[32]) -> bits[32] {
-    add.2: bits[32] = add(x, x)
-    ret sub.3: bits[32] = sub(add.2, x)
-}";
-    let rhs_ir = "package identity
-fn my_main(x: bits[32]) -> bits[32] {
-    ret identity.2: bits[32] = identity(x)
-}";
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_equivalent/lhs.ir");
+
+    let rhs_path = fixture("irequiv_subcommand_equivalent/rhs.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -2623,20 +2321,10 @@ fn my_main(x: bits[32]) -> bits[32] {
 fn test_irequiv_subcommand_non_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub
-fn my_main(x: bits[32]) -> bits[32] {
-    umul.2: bits[32] = umul(x, x)
-    ret udiv.3: bits[32] = udiv(umul.2, x)
-}";
-    let rhs_ir = "package identity
-fn my_main(x: bits[32]) -> bits[32] {
-    ret identity.2: bits[32] = identity(x)
-}";
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_non_equivalent/lhs.ir");
+
+    let rhs_path = fixture("irequiv_subcommand_non_equivalent/rhs.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -2679,19 +2367,9 @@ fn test_irequiv_blocks_subcommand_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let block = r#"package test_pkg
+    let lhs_path = fixture("irequiv_blocks_subcommand_equivalent/lhs.ir");
 
-block my_block(a: bits[32], b: bits[32], out: bits[32]) {
-  a: bits[32] = input_port(name=a, id=1)
-  b: bits[32] = input_port(name=b, id=2)
-  add.3: bits[32] = add(a, b, id=3)
-  out: () = output_port(add.3, name=out, id=4)
-}
-"#;
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, block).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, block).unwrap();
+    let rhs_path = fixture("irequiv_blocks_subcommand_equivalent/rhs.ir");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = "[toolchain]\n".to_string();
@@ -2735,28 +2413,9 @@ fn test_irequiv_blocks_subcommand_non_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let lhs_block = r#"package lhs_pkg
+    let lhs_path = fixture("irequiv_blocks_subcommand_non_equivalent/lhs.ir");
 
-block add_block(a: bits[32], b: bits[32], out: bits[32]) {
-  a: bits[32] = input_port(name=a, id=1)
-  b: bits[32] = input_port(name=b, id=2)
-  add.3: bits[32] = add(a, b, id=3)
-  out: () = output_port(add.3, name=out, id=4)
-}
-"#;
-    let rhs_block = r#"package rhs_pkg
-
-block sub_block(a: bits[32], b: bits[32], out: bits[32]) {
-  a: bits[32] = input_port(name=a, id=1)
-  b: bits[32] = input_port(name=b, id=2)
-  sub.3: bits[32] = sub(a, b, id=3)
-  out: () = output_port(sub.3, name=out, id=4)
-}
-"#;
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_block).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_block).unwrap();
+    let rhs_path = fixture("irequiv_blocks_subcommand_non_equivalent/rhs.ir");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = "[toolchain]\n".to_string();
@@ -2803,14 +2462,10 @@ fn test_ir2gates_determinism() {
     // Use 4-bit operands instead of full 32-bit values so that the
     // gate-level representation is significantly smaller. This keeps the
     // FRAIG optimization step in `ir2gates` from dominating the test runtime.
-    let dslx = "fn main(a: u4, b: u4) -> u4 { a + b * (a ^ b) }";
 
-    // Make a temporary directory and files.
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("determinism_test.x");
+    let dslx_path = fixture("ir2gates_determinism/determinism_test.x");
     let ir_path = temp_dir.path().join("determinism_test.ir");
-
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -2980,18 +2635,7 @@ dslx_stdlib_path = "{}"
 
 #[test]
 fn test_ir_annotate_ranges_smoke() {
-    let ir_text = r#"package sample
-
-top fn main(x: bits[4] id=1, y: bits[4] id=2) -> bits[4] {
-  literal.3: bits[4] = literal(value=0xf, id=3)
-  add.4: bits[4] = add(x, y, id=4)
-  ret and.5: bits[4] = and(add.4, literal.3, id=5)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_annotate_ranges_smoke/input.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -3016,20 +2660,7 @@ top fn main(x: bits[4] id=1, y: bits[4] id=2) -> bits[4] {
 
 #[test]
 fn test_ir_fn_node_count() {
-    let ir_text = r#"package sample
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret x: bits[8] = param(name=x, id=1)
-}
-
-fn helper(x: bits[8] id=2, y: bits[8] id=3) -> bits[8] {
-  ret add.4: bits[8] = add(x, y, id=4)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_fn_node_count/input.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3072,17 +2703,9 @@ fn helper(x: bits[8] id=2, y: bits[8] id=3) -> bits[8] {
 
 #[test]
 fn test_ir_fn_autocov_writes_irvals_corpus() {
-    let ir_text = r#"package sample
-
-top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
-  ret out: bits[1] = sel(sel, cases=[a, b], id=4)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
+    let ir_path = fixture("ir_fn_autocov_writes_irvals_corpus/input.ir");
     let corpus_path = temp_dir.path().join("interesting.irvals");
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -3133,17 +2756,9 @@ top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
 
 #[test]
 fn test_ir_fn_autocov_stops_at_max_corpus_len_during_structured_seed() {
-    let ir_text = r#"package sample
-
-top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
-  ret out: bits[1] = sel(sel, cases=[a, b], id=4)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
+    let ir_path = fixture("ir_fn_autocov_writes_irvals_corpus/input.ir");
     let corpus_path = temp_dir.path().join("interesting.irvals");
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -3192,17 +2807,10 @@ top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
 
 #[test]
 fn test_ir_fn_autocov_replay_counts_toward_max_corpus_len() {
-    let ir_text = r#"package sample
-
-top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
-  ret out: bits[1] = sel(sel, cases=[a, b], id=4)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
+    let ir_path = fixture("ir_fn_autocov_writes_irvals_corpus/input.ir");
     let corpus_path = temp_dir.path().join("interesting.irvals");
-    std::fs::write(&ir_path, ir_text).unwrap();
+
     std::fs::write(
         &corpus_path,
         "(bits[1]:0x0, bits[1]:0x0, bits[1]:0x0)\n(bits[1]:0x1, bits[1]:0x1, bits[1]:0x1)\n",
@@ -3253,17 +2861,10 @@ top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
 
 #[test]
 fn test_ir_fn_autocov_preserves_named_irvals_corpus() {
-    let ir_text = r#"package sample
-
-top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
-  ret out: bits[1] = sel(sel, cases=[a, b], id=4)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
+    let ir_path = fixture("ir_fn_autocov_writes_irvals_corpus/input.ir");
     let corpus_path = temp_dir.path().join("interesting.irvals");
-    std::fs::write(&ir_path, ir_text).unwrap();
+
     std::fs::write(
         &corpus_path,
         "{b: bits[1]:0, sel: bits[1]:0, a: bits[1]:0}\n",
@@ -3313,20 +2914,7 @@ top fn main(sel: bits[1] id=1, a: bits[1] id=2, b: bits[1] id=3) -> bits[1] {
 
 #[test]
 fn test_ir_fn_to_json() {
-    let ir_text = r#"package sample
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret x: bits[8] = param(name=x, id=1)
-}
-
-fn helper(x: bits[8] id=2, y: bits[8] id=3) -> bits[8] {
-  ret add.4: bits[8] = add(x, y, id=4)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_fn_node_count/input.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3396,16 +2984,7 @@ fn helper(x: bits[8] id=2, y: bits[8] id=3) -> bits[8] {
 
 #[test]
 fn test_xls_ir_fn_to_z3_smtlib() {
-    let ir_text = r#"package sample
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret add.2: bits[8] = add(x, x, id=2)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("xls_ir_fn_to_z3_smtlib/input.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -3440,28 +3019,11 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 
 #[test]
 fn test_ir_fn_structural_hash() {
-    let ir_text = r#"package sample
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret add.3: bits[8] = add(x, x, id=3)
-}
-
-fn helper(y: bits[8] id=22) -> bits[8] {
-  ret add.99: bits[8] = add(y, y, id=99)
-}
-
-fn different(z: bits[8] id=100) -> bits[8] {
-  ret sub.7: bits[8] = sub(z, z, id=7)
-}
-"#;
-
     fn is_hex_64(s: &str) -> bool {
         s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
     }
 
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_fn_structural_hash/input.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3545,17 +3107,11 @@ fn different(z: bits[8] id=100) -> bits[8] {
 #[test]
 fn test_dslx_add_sub_opt_ir2gates_pipeline() {
     let _ = env_logger::try_init();
-    let dslx = "
-import std;
-const UNUSED = std::popcount(u3:0b111);
-fn f(x: u8) -> u8 { x + x - x }
-#[test] fn test_my_add() { assert_eq(f(u8::MAX), u8::MAX); }
-#[quickcheck] fn quickcheck_my_add(x: u8) -> bool { f(x) == x }
-";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("f.x");
+    let dslx_path = fixture("dslx_add_sub_opt_ir2gates_pipeline/f.x");
     let ir_path = temp_dir.path().join("f.opt.ir");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
     // Step 1: dslx2ir
@@ -3654,11 +3210,10 @@ fn f(x: u8) -> u8 { x + x - x }
 #[test]
 fn test_ir2gates_quiet_json_output() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let dslx = "fn main(a: u32, b: u32) -> u32 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2gates_quiet_json_output/main.x");
     let ir_path = temp_dir.path().join("main.ir");
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3732,11 +3287,10 @@ fn test_ir2gates_quiet_json_output() {
 #[test]
 fn test_ir2gates_quiet_json_output_no_toggle() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let dslx = "fn main(a: u32, b: u32) -> u32 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2gates_quiet_json_output/main.x");
     let ir_path = temp_dir.path().join("main.ir");
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3798,11 +3352,10 @@ fn test_ir2gates_quiet_json_output_no_toggle() {
 #[test]
 fn test_ir2gates_quiet_json_output_independent_op_stats() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let dslx = "fn main(a: u32, b: u32) -> u32 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2gates_quiet_json_output/main.x");
     let ir_path = temp_dir.path().join("main.ir");
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3906,16 +3459,7 @@ fn test_ir2gates_quiet_json_output_independent_op_stats() {
 fn test_ir2gates_mul_adder_mapping_override_affects_umul_depth() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package sample
-
-top fn main(a: bits[8] id=1, b: bits[8] id=2) -> bits[16] {
-  ret umul.3: bits[16] = umul(a, b, id=3)
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("main.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir2gates_mul_adder_mapping_override_affects_umul_depth/main.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -3976,12 +3520,11 @@ top fn main(a: bits[8] id=1, b: bits[8] id=2) -> bits[16] {
 #[test]
 fn test_ir2gates_output_json_file() {
     let _ = env_logger::builder().is_test(true).try_init();
-    let dslx = "fn main(a: u32, b: u32) -> u32 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2gates_quiet_json_output/main.x");
     let ir_path = temp_dir.path().join("main.ir");
     let json_path = temp_dir.path().join("stats.json");
-    std::fs::write(&dslx_path, dslx).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -4022,24 +3565,12 @@ fn test_ir2gates_output_json_file() {
 fn test_ir2gates_prepared_ir_default_enables_prio_encode_rewrite() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("main.ir");
+    let ir_path = fixture("ir2gates_prepared_ir_default_enables_prio_encode_rewrite/main.ir");
     let prepared_path = temp_dir.path().join("prepared.ir");
     let prepared_disabled_path = temp_dir.path().join("prepared_disabled.ir");
 
     // `encode(one_hot(x))` should rewrite to `ext_prio_encode(x, ...)` by
     // default in prep_for_gatify.
-    let ir_text = r#"package p
-
-fn helper(x: bits[1] id=10) -> bits[1] {
-  ret not.11: bits[1] = not(x, id=11)
-}
-
-top fn main(x: bits[32] id=1) -> bits[5] {
-  one_hot.2: bits[33] = one_hot(x, lsb_prio=false, id=2)
-  encode.3: bits[6] = encode(one_hot.2, id=3)
-  ret bit_slice.4: bits[5] = bit_slice(encode.3, start=0, width=5, id=4)
-}"#;
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -4128,13 +3659,10 @@ top fn main(x: bits[32] id=1) -> bits[5] {
 fn test_irequiv_subcommand_solver_equivalent(solver: &str) {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_ir = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_solver_equivalent/lhs.ir");
+
+    let rhs_path = fixture("irequiv_subcommand_solver_equivalent/rhs.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -4178,29 +3706,10 @@ fn test_irequiv_subcommand_solver_invoke_equivalent(solver: &str) {
     let temp_dir = tempfile::tempdir().unwrap();
 
     // LHS uses invoke to call callee `g`; RHS inlines the add.
-    let lhs_ir = r#"package p_invoke
 
-fn g(x: bits[8]) -> bits[8] {
-  ret add.2: bits[8] = add(x, x, id=2)
-}
+    let lhs_path = fixture("irequiv_subcommand_solver_invoke_equivalent/lhs.ir");
 
-fn my_main(x: bits[8] id=3) -> bits[8] {
-  ret invoke.4: bits[8] = invoke(x, to_apply=g, id=4)
-}
-"#;
-
-    let rhs_ir = r#"package p_inline
-
-fn my_main(x: bits[8]) -> bits[8] {
-  ret add.2: bits[8] = add(x, x, id=2)
-}
-"#;
-
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+    let rhs_path = fixture("irequiv_subcommand_solver_invoke_equivalent/rhs.ir");
 
     // Toolchain file so driver can run external tools when needed (not used
     // here but consistent with other tests).
@@ -4254,26 +3763,12 @@ fn test_irequiv_subcommand_solver_invoke_equivalent_param(solver: &str) {
 fn test_irequiv_subcommand_solver_equivalent_with_fixed_implicit_activation(solver: &str) {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = r#"
-        package add_then_sub
-        fn my_main(__token: token, __activation: bits[1], x: bits[32]) -> (token, bits[32]) {
-            assert.2: token = assert(__token, __activation, message="activation should be false", label="activation_should_be_false")
-            add.3: bits[32] = add(x, x)
-            sub.4: bits[32] = sub(add.3, x)
-            ret tuple.5: (token, bits[32]) = tuple(assert.2, sub.4)
-        }
-    "#;
-    let rhs_ir = r#"
-        package identity
-        fn my_main(x: bits[32]) -> bits[32] {
-            ret identity.2: bits[32] = identity(x)
-        }
-    "#;
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path =
+        fixture("irequiv_subcommand_solver_equivalent_with_fixed_implicit_activation/lhs.ir");
+
+    let rhs_path =
+        fixture("irequiv_subcommand_solver_equivalent_with_fixed_implicit_activation/rhs.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -4320,13 +3815,10 @@ fn test_irequiv_subcommand_solver_equivalent_with_fixed_implicit_activation(solv
 fn test_irequiv_subcommand_solver_different_top_entry_points(solver: &str) {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub\nfn lhs_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_ir = "package identity\nfn rhs_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    // Write the IR files to the temp directory.
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_solver_different_top_entry_points/lhs.ir");
+
+    let rhs_path = fixture("irequiv_subcommand_solver_different_top_entry_points/rhs.ir");
 
     // Write out toolchain configuration.
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -4361,15 +3853,8 @@ fn test_irequiv_subcommand_solver_output_bits_strategy(solver: &str) {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let lhs_dslx = r#"import std;
-pub fn main(x: u8, y: u8) -> (u8, u8) { (x / y, x % y) }"#;
-    let rhs_dslx = r#"import std;
-pub fn main(x: u8, y: u8) -> (u8, u8) { if y == u8:0 { (all_ones!<u8>(), zero!<u8>()) } else { std::iterative_div_mod<u32:8, u32:8>(x, y) } }"#;
-
-    let lhs_x = temp_dir.path().join("lhs.x");
-    let rhs_x = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_x, lhs_dslx).unwrap();
-    std::fs::write(&rhs_x, rhs_dslx).unwrap();
+    let lhs_x = fixture("irequiv_subcommand_solver_output_bits_strategy/lhs.x");
+    let rhs_x = fixture("irequiv_subcommand_solver_output_bits_strategy/rhs.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -4451,12 +3936,8 @@ pub fn main(x: u8, y: u8) -> (u8, u8) { if y == u8:0 { (all_ones!<u8>(), zero!<u
 #[test]
 fn test_ir_strip_pos_data_subcommand() {
     let _ = env_logger::try_init();
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("with_pos.ir");
 
-    let ir = "package pos_pkg\nfile_number 0 \"foo.x\"\n\n\
-top fn main() -> bits[32] {\n  ret literal.1: bits[32] = literal(value=1, id=1, pos=[(0,0,0)])\n}\n";
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture("ir_strip_pos_data_subcommand/with_pos.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -4480,22 +3961,8 @@ top fn main() -> bits[32] {\n  ret literal.1: bits[32] = literal(value=1, id=1)\
 #[test]
 fn test_ir_fn_rm_asserts_subcommand() {
     let _ = env_logger::try_init();
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("with_asserts.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package rm_asserts
 
-top fn main(t: token id=1, x: bits[1] id=2) -> token {
-  one: bits[1] = literal(value=1, id=3)
-  pred: bits[1] = and(x, one, id=4)
-  assert.5: token = assert(t, pred, message="m0", label="L0", id=5)
-  ret assert.6: token = assert(assert.5, pred, message="m1", label="L1", id=6)
-  dead_unrelated: bits[1] = not(x, id=7)
-}
-"#,
-    )
-    .unwrap();
+    let ir_path = fixture("ir_fn_rm_asserts_subcommand/with_asserts.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -4517,18 +3984,8 @@ top fn main(t: token id=1, x: bits[1] id=2) -> token {
 #[test]
 fn test_ir_fn_generate_inputs_subcommand() {
     let _ = env_logger::try_init();
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("generate_inputs.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package generate_inputs
 
-top fn main(x: bits[8] id=1, y: (bits[1], bits[8], bits[23]) id=2) -> bits[8] {
-  ret identity.3: bits[8] = identity(x, id=3)
-}
-"#,
-    )
-    .unwrap();
+    let ir_path = fixture("ir_fn_generate_inputs_subcommand/generate_inputs.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -4556,22 +4013,10 @@ top fn main(x: bits[8] id=1, y: (bits[1], bits[8], bits[23]) id=2) -> bits[8] {
 #[test]
 fn test_ir_fn_rm_asserts_subcommand_rewrites_explicit_non_top_function() {
     let _ = env_logger::try_init();
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("with_helper_asserts.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package rm_asserts
 
-top fn main(t: token id=1, x: bits[1] id=2) -> token {
-  ret assert.3: token = assert(t, x, message="main", label="M", id=3)
-}
-
-fn helper(t: token id=10, x: bits[1] id=11) -> token {
-  ret assert.12: token = assert(t, x, message="helper", label="H", id=12)
-}
-"#,
-    )
-    .unwrap();
+    let ir_path = fixture(
+        "ir_fn_rm_asserts_subcommand_rewrites_explicit_non_top_function/with_helper_asserts.ir",
+    );
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -4610,22 +4055,10 @@ fn helper(t: token id=10, x: bits[1] id=11) -> token {
 #[test]
 fn test_ir_fn_rm_asserts_subcommand_requires_top_when_package_has_multiple_functions_and_no_top() {
     let _ = env_logger::try_init();
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("multiple_functions.ir");
-    std::fs::write(
-        &ir_path,
-        r#"package rm_asserts
 
-fn a(t: token id=1) -> token {
-  ret t: token = param(name=t, id=1)
-}
-
-fn b(t: token id=2) -> token {
-  ret t: token = param(name=t, id=2)
-}
-"#,
-    )
-    .unwrap();
+    let ir_path = fixture(
+        "ir_fn_rm_asserts_subcommand_requires_top_when_package_has_multiple_functions_and_no_top/multiple_functions.ir",
+    );
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -4721,15 +4154,7 @@ fn test_toolchain_common_codegen_flags_resolve(use_tool_path: bool) {
     };
     std::fs::write(&toolchain_toml, toolchain_toml_contents).unwrap();
 
-    let dslx = r#"
-fn main(pred: bool, x: u1) -> u1 {
-    assert!(x == u1:1, "should_be_one");
-    let gated = gate!(pred, x);
-    gated
-}
-"#;
-    let dslx_path = temp_dir.path().join("test.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("toolchain_common_codegen_flags_resolve/test.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let mut command = std::process::Command::new(command_path);
@@ -4781,11 +4206,9 @@ fn test_ir2pipeline_subcommand(use_tool_path: bool, optimize: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Simple identity IR package with a declared top function.
-    let ir_text = "package sample\n\ntop fn my_main(x: bits[32] id=1) -> bits[32] {\n  ret x: bits[32] = param(name=x, id=1)\n}\n";
 
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("sample.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir2pipeline_subcommand/sample.ir");
 
     // Prepare (optional) toolchain.toml.
     let toolchain_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -4844,14 +4267,14 @@ fn test_ir2g8r_emits_all_outputs() {
     // and writes both the .g8rbin and stats JSON files when requested.
     let _ = env_logger::try_init();
     // Use a simple DSLX function to generate IR
-    let dslx = "fn main(a: u4, b: u4) -> u4 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
+    let dslx_path = fixture("ir2g8r_emits_all_outputs/main.x");
     let ir_path = temp_dir.path().join("main.ir");
     let g8rbin_path = temp_dir.path().join("main.g8rbin");
     let stats_path = temp_dir.path().join("main.stats.json");
     let ugv_path = temp_dir.path().join("main.ugv");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     // Step 1: dslx2ir
     let dslx2ir_output = std::process::Command::new(command_path)
@@ -4929,26 +4352,10 @@ fn test_ir2g8r_emits_all_outputs() {
 
 #[test]
 fn test_ir2g8r_selects_block_and_preserves_sequential_state() {
-    let ir = r#"package selected_block
-
-top fn decoy(x: bits[1] id=101) -> bits[1] {
-  ret identity.102: bits[1] = identity(x, id=102)
-}
-
-block pipe(clk: clock, data: bits[1], le: bits[1], out: bits[1]) {
-  reg state(bits[1])
-  data: bits[1] = input_port(name=data, id=1)
-  le: bits[1] = input_port(name=le, id=2)
-  state_q: bits[1] = register_read(register=state, id=3)
-  state_d: () = register_write(data, register=state, load_enable=le, id=4)
-  out: () = output_port(state_q, name=out, id=5)
-}
-"#;
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("selected_block.ir");
+    let ir_path = fixture("ir2g8r_selects_block_and_preserves_sequential_state/selected_block.ir");
     let bin_path = temp_dir.path().join("selected_block.g8rbin");
     let netlist_path = temp_dir.path().join("selected_block.sv");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("ir2g8r")
@@ -4985,20 +4392,9 @@ block pipe(clk: clock, data: bits[1], le: bits[1], out: bits[1]) {
 
 #[test]
 fn test_ir2g8r_requires_top_when_package_has_function_and_block_without_declared_top() {
-    let ir = r#"package ambiguous_member
-
-fn helper(x: bits[1] id=101) -> bits[1] {
-  ret identity.102: bits[1] = identity(x, id=102)
-}
-
-block pipe(data: bits[1], out: bits[1]) {
-  data: bits[1] = input_port(name=data, id=1)
-  out: () = output_port(data, name=out, id=2)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("ambiguous_member.ir");
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture(
+        "ir2g8r_requires_top_when_package_has_function_and_block_without_declared_top/ambiguous_member.ir",
+    );
 
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("ir2g8r")
@@ -5018,20 +4414,10 @@ block pipe(data: bits[1], out: bits[1]) {
 
 #[test]
 fn test_ir2g8r_rejects_aiger_output_for_selected_registered_block() {
-    let ir = r#"package selected_block
-
-top block pipe(clk: clock, data: bits[1], out: bits[1]) {
-  reg state(bits[1])
-  data: bits[1] = input_port(name=data, id=1)
-  state_q: bits[1] = register_read(register=state, id=2)
-  state_d: () = register_write(data, register=state, id=3)
-  out: () = output_port(state_q, name=out, id=4)
-}
-"#;
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("registered.ir");
+    let ir_path =
+        fixture("ir2g8r_rejects_aiger_output_for_selected_registered_block/registered.ir");
     let aiger_path = temp_dir.path().join("registered.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("ir2g8r")
@@ -5284,16 +4670,10 @@ fn test_aig2ir_requires_fn_type_and_suggests_naive_type() {
 fn test_aig2ir_with_fn_type_lifts_structured_array_signature() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package sample
-
-top fn main(x: bits[2][3] id=1) -> bits[2][3] {
-  ret identity.2: bits[2][3] = identity(x, id=2)
-}
-"#;
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("structured_array.ir");
+    let ir_path =
+        fixture("aig2ir_with_fn_type_lifts_structured_array_signature/structured_array.ir");
     let aag_path = temp_dir.path().join("structured_array.aag");
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -5336,16 +4716,9 @@ top fn main(x: bits[2][3] id=1) -> bits[2][3] {
 fn test_aig2ir_with_fn_type_accepts_zero_width_top_level_param() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package sample
-
-top fn main(x: () id=1, y: bits[1] id=2) -> bits[1] {
-  ret identity.3: bits[1] = identity(y, id=3)
-}
-"#;
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("unit_param.ir");
+    let ir_path = fixture("aig2ir_with_fn_type_accepts_zero_width_top_level_param/unit_param.ir");
     let aag_path = temp_dir.path().join("unit_param.aag");
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -5482,17 +4855,11 @@ fn test_g8r_attribution_tables_explain_how_to_enable_missing_provenance() {
     builder.add_output("o".to_string(), AigBitVector::from_bit(output));
     let gate_fn = builder.build();
 
-    let ir_text = r#"package sample
-top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
     let g8r_path = temp_dir.path().join("testmod.g8rbin");
-    let ir_path = temp_dir.path().join("sample.ir");
+    let ir_path =
+        fixture("g8r_attribution_tables_explain_how_to_enable_missing_provenance/sample.ir");
     write_g8r_binary_file(&g8r_path, &gate_fn);
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     for subcommand in ["g8r-area-table", "g8r-critical-path-table"] {
@@ -5545,18 +4912,10 @@ fn test_g8r_area_table_reports_weighted_area_by_pir_node() {
     builder.add_output("o3".to_string(), AigBitVector::from_bit(missing));
     let gate_fn = builder.build();
 
-    let ir_text = r#"package sample
-top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  add.3: bits[1] = add(a, b, id=3, pos=[(0,1,2)])
-  ret not.4: bits[1] = not(add.3, id=4, pos=[(0,3,4)])
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
     let g8r_path = temp_dir.path().join("testmod.g8rbin");
-    let ir_path = temp_dir.path().join("sample.ir");
+    let ir_path = fixture("g8r_area_table_reports_weighted_area_by_pir_node/sample.ir");
     write_g8r_binary_file(&g8r_path, &gate_fn);
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -5617,18 +4976,10 @@ fn test_g8r_area_table_can_group_by_opcode() {
     builder.add_output("o3".to_string(), AigBitVector::from_bit(missing));
     let gate_fn = builder.build();
 
-    let ir_text = r#"package sample
-top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  add.3: bits[1] = add(a, b, id=3, pos=[(0,1,2)])
-  ret not.4: bits[1] = not(add.3, id=4, pos=[(0,3,4)])
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
     let g8r_path = temp_dir.path().join("testmod.g8rbin");
-    let ir_path = temp_dir.path().join("sample.ir");
+    let ir_path = fixture("g8r_area_table_reports_weighted_area_by_pir_node/sample.ir");
     write_g8r_binary_file(&g8r_path, &gate_fn);
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -5690,20 +5041,10 @@ fn test_g8r_critical_path_table_reports_only_level_critical_nodes() {
     builder.add_output("o1".to_string(), AigBitVector::from_bit(non_critical1));
     let gate_fn = builder.build();
 
-    let ir_text = r#"package sample
-top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  add.3: bits[1] = add(a, b, id=3)
-  not.4: bits[1] = not(add.3, id=4)
-  and.5: bits[1] = and(not.4, b, id=5)
-  ret xor.6: bits[1] = xor(and.5, a, id=6)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
     let g8r_path = temp_dir.path().join("testmod.g8rbin");
-    let ir_path = temp_dir.path().join("sample.ir");
+    let ir_path = fixture("g8r_critical_path_table_reports_only_level_critical_nodes/sample.ir");
     write_g8r_binary_file(&g8r_path, &gate_fn);
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -5764,20 +5105,10 @@ fn test_g8r_critical_path_table_can_group_by_opcode() {
     builder.add_output("o1".to_string(), AigBitVector::from_bit(non_critical1));
     let gate_fn = builder.build();
 
-    let ir_text = r#"package sample
-top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  add.3: bits[1] = add(a, b, id=3)
-  not.4: bits[1] = not(add.3, id=4)
-  and.5: bits[1] = and(not.4, b, id=5)
-  ret xor.6: bits[1] = xor(and.5, a, id=6)
-}
-"#;
-
     let temp_dir = tempfile::tempdir().unwrap();
     let g8r_path = temp_dir.path().join("testmod.g8rbin");
-    let ir_path = temp_dir.path().join("sample.ir");
+    let ir_path = fixture("g8r_critical_path_table_reports_only_level_critical_nodes/sample.ir");
     write_g8r_binary_file(&g8r_path, &gate_fn);
-    std::fs::write(&ir_path, ir_text).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -6179,21 +5510,12 @@ fn test_aig2ugv_fn_type_rejects_non_bits_return_type() {
 
 #[test]
 fn test_aig2ugv_fn_type_tuple_return_simulates_against_aig_eval_and_ir_fn_eval() {
-    let ir = r#"package test
-
-fn f(a: bits[2] id=1, b: bits[3] id=2) -> (bits[3], bits[2]) {
-  a_ext: bits[3] = zero_ext(a, new_bit_count=3, id=3)
-  b_low: bits[2] = bit_slice(b, start=0, width=2, id=4)
-  sum: bits[3] = add(a_ext, b, id=5)
-  xored: bits[2] = xor(a, b_low, id=6)
-  ret tuple.7: (bits[3], bits[2]) = tuple(sum, xored, id=7)
-}
-"#;
     let fn_type = "(bits[2], bits[3]) -> (bits[3], bits[2])";
     let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("tuple_word.ir");
+    let ir_path = fixture(
+        "aig2ugv_fn_type_tuple_return_simulates_against_aig_eval_and_ir_fn_eval/tuple_word.ir",
+    );
     let aag_path = temp_dir.path().join("tuple_word.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -7021,7 +6343,6 @@ top fn my_main() -> bits[32] {
 }
 "#;
 
-    // Write the IR to a temporary file.
     let temp_dir = tempfile::tempdir().unwrap();
     let ir_path = temp_dir.path().join("priority_sel.ir");
     std::fs::write(&ir_path, PRIO_IR).unwrap();
@@ -7232,10 +6553,9 @@ top fn my_main(x: bits[8]) -> bits[8] {
 #[test_case(false; "without_tool_path")]
 fn test_dslx_g8r_stats_subcommand(use_tool_path: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
-    let dslx = "fn main(a: u1, b: u1) -> u1 { a & b }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("main.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_g8r_stats_subcommand/main.x");
 
     let toolchain_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml = "[toolchain]\n";
@@ -7281,10 +6601,7 @@ fn test_dslx_g8r_stats_subcommand(use_tool_path: bool) {
 
 #[test]
 fn test_ir_fn_eval() {
-    let ir = "package test\n\nfn add(a: bits[32], b: bits[32]) -> bits[32] {\n  ret add.1: bits[32] = add(a, b)\n}\n";
-    let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("add.ir");
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture("ir_fn_eval/add.ir");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -7306,17 +6623,9 @@ fn test_ir_fn_eval() {
 
 #[test]
 fn test_aig_eval_matches_ir_fn_eval() {
-    let ir = "package test
-
-fn f(a: bits[1] id=1, b: bits[1] id=2, c: bits[1] id=3) -> bits[1] {
-  and.4: bits[1] = and(a, b, id=4)
-  ret xor.5: bits[1] = xor(and.4, c, id=5)
-}
-";
     let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("f.ir");
+    let ir_path = fixture("aig_eval_matches_ir_fn_eval/f.ir");
     let aag_path = dir.path().join("f.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -7549,16 +6858,10 @@ fn test_aig_eval_toggle_output_json_requires_two_input_irvals_samples() {
 
 #[test]
 fn test_aig_eval_matches_ir_fn_eval_with_tuple_input_output() {
-    let ir = r#"package test
-
-fn f(x: (bits[1], bits[8], bits[7]) id=1) -> (bits[1], bits[8], bits[7]) {
-  ret identity.2: (bits[1], bits[8], bits[7]) = identity(x, id=2)
-}
-"#;
     let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("tuple_round_trip.ir");
+    let ir_path =
+        fixture("aig_eval_matches_ir_fn_eval_with_tuple_input_output/tuple_round_trip.ir");
     let aag_path = dir.path().join("tuple_round_trip.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -7612,16 +6915,10 @@ fn f(x: (bits[1], bits[8], bits[7]) id=1) -> (bits[1], bits[8], bits[7]) {
 
 #[test]
 fn test_aig_eval_matches_ir_fn_eval_with_array_input_output() {
-    let ir = r#"package test
-
-fn f(x: bits[2][3] id=1) -> bits[2][3] {
-  ret identity.2: bits[2][3] = identity(x, id=2)
-}
-"#;
     let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("array_round_trip.ir");
+    let ir_path =
+        fixture("aig_eval_matches_ir_fn_eval_with_array_input_output/array_round_trip.ir");
     let aag_path = dir.path().join("array_round_trip.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -7682,16 +6979,10 @@ fn f(x: bits[2][3] id=1) -> bits[2][3] {
 
 #[test]
 fn test_aig_eval_matches_ir_fn_eval_with_zero_width_param() {
-    let ir = r#"package test
-
-fn f(x: () id=1, y: bits[1] id=2) -> bits[1] {
-  ret identity.3: bits[1] = identity(y, id=3)
-}
-"#;
     let dir = tempfile::tempdir().unwrap();
-    let ir_path = dir.path().join("unit_param_round_trip.ir");
+    let ir_path =
+        fixture("aig_eval_matches_ir_fn_eval_with_zero_width_param/unit_param_round_trip.ir");
     let aag_path = dir.path().join("unit_param_round_trip.aag");
-    std::fs::write(&ir_path, ir).unwrap();
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let ir2g8r_output = Command::new(command_path)
@@ -7778,10 +7069,9 @@ fn test_aig_eval_reports_fn_type_mismatch() {
 fn test_slice_oob_diagnostic(use_tool_path: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
     // External tools treat this warning as an error; the linked API returns it.
-    let dslx = "fn f(x: u32) -> u32 { x[32 +: u32] }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("f.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("slice_oob_diagnostic/f.x");
 
     // Prepare toolchain.toml
     let toolchain_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -7830,10 +7120,8 @@ fn test_simulate_simple_pipeline_iverilog() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Binary function so we can exercise multiple input ports.
-    let dslx = "fn main(a: u32, b: u32) -> u32 { a + b }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("my_module.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("simulate_simple_pipeline_iverilog/my_module.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -7888,11 +7176,7 @@ fn test_simulate_simple_pipeline_iverilog() {
 fn test_dslx_stitch_pipeline_signature_mismatch() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"fn foo_cycle0(x: u32, y: u64) -> (u32, u64) { (x, y) }
-fn foo_cycle1(a: u64, b: u32) -> u64 { a + b as u64 }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_signature_mismatch/foo.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -7917,11 +7201,7 @@ fn foo_cycle1(a: u64, b: u32) -> u64 { a + b as u64 }"#;
 fn test_dslx_stitch_g8r_pipeline_signature_mismatch() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = r#"fn foo_cycle0(x: u32, y: u64) -> (u32, u64) { (x, y) }
-fn foo_cycle1(a: u64, b: u32) -> u64 { a + b as u64 }"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_signature_mismatch/foo.x");
 
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("dslx-stitch-g8r-pipeline")
@@ -8083,10 +7363,8 @@ fn test_dslx_stitch_pipeline_parametric_stage_error() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // DSLX with a parametric pipeline stage function (generic parameter `N`).
-    let dslx = "fn foo_cycle0(x: u32) -> u32 { x }\nfn foo_cycle1<N: u32>(x: u32) -> u32 { x }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("dslx_stitch_pipeline_parametric_stage_error/foo.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -8118,10 +7396,8 @@ fn test_dslx_stitch_pipeline_add_mul() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Two-stage pipeline: cycle0 computes x + y, cycle1 multiplies by z.
-    let dslx = "fn add_mul_cycle0(x: u32, y: u32, z: u32) -> (u32, u32) { (x + y, z) }\nfn add_mul_cycle1(sum: u32, z: u32) -> u32 { sum * z }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("add_mul.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("dslx_stitch_pipeline_add_mul/add_mul.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -8146,10 +7422,8 @@ fn test_dslx_stitch_pipeline_add_mul() {
 
 #[test]
 fn test_dslx_stitch_g8r_pipeline_with_valid_and_reset() {
-    let dslx = "fn pipe_cycle0(x: u2, y: u2) -> u2 { x + y }\nfn pipe_cycle1(sum: u2) -> u2 { sum ^ u2:3 }";
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("pipe.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_g8r_pipeline_with_valid_and_reset/pipe.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -8402,9 +7676,8 @@ fn test_dslx_stitch_pipeline_with_custom_stdlib_path() {
     std::fs::write(&std_path, "pub fn popcount(x: u32) -> u32 { u32:7 }").unwrap();
 
     // DSLX file that relies on std::popcount and a two-stage pipeline.
-    let dslx = "import std;\nfn foo_cycle0() -> u32 { std::popcount(u32:123) }\nfn foo_cycle1(x: u32) -> u32 { x }";
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("dslx_stitch_pipeline_with_custom_stdlib_path/foo.x");
 
     // Toolchain.toml pointing at our fake stdlib.
     let toolchain_path = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -8458,11 +7731,8 @@ fn test_dslx_stitch_pipeline_with_valid_iverilog() {
 /// Checks the golden fixture and, in the selected simulation test, its
 /// behavior.
 fn check_test_dslx_stitch_pipeline_with_valid(_simulate: bool) {
-    let dslx =
-        "fn foo_cycle0(x: u32) -> u32 { x + u32:1 }\nfn foo_cycle1(y: u32) -> u32 { y + u32:2 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("check_test_dslx_stitch_pipeline_with_valid/foo.x");
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
         .arg("dslx-stitch-pipeline")
@@ -8507,11 +7777,8 @@ fn test_stitch_with_valid_custom_in_valid_reset_iverilog() {
 
 /// Checks custom valid/reset naming in golden output and optional simulation.
 fn check_test_stitch_with_valid_custom_in_valid_reset(_simulate: bool) {
-    let dslx =
-        "fn foo_cycle0(x: u32) -> u32 { x + u32:1 }\nfn foo_cycle1(y: u32) -> u32 { y + u32:2 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("check_test_dslx_stitch_pipeline_with_valid/foo.x");
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
         .arg("dslx-stitch-pipeline")
@@ -8556,11 +7823,8 @@ fn test_stitch_with_valid_custom_in_valid_rst_n_active_low_iverilog() {
 
 /// Checks active-low reset naming in golden output and optional simulation.
 fn check_test_stitch_with_valid_custom_in_valid_rst_n_active_low(_simulate: bool) {
-    let dslx =
-        "fn foo_cycle0(x: u32) -> u32 { x + u32:1 }\nfn foo_cycle1(y: u32) -> u32 { y + u32:2 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("check_test_dslx_stitch_pipeline_with_valid/foo.x");
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
         .arg("dslx-stitch-pipeline")
@@ -8607,11 +7871,9 @@ fn test_stitch_with_valid_custom_in_and_out_valid_iverilog() {
 /// suite.
 fn check_test_stitch_with_valid_custom_in_and_out_valid(_simulate: bool) {
     let _ = env_logger::try_init();
-    let dslx =
-        "fn foo_cycle0(x: u32) -> u32 { x + u32:1 }\nfn foo_cycle1(y: u32) -> u32 { y + u32:2 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("check_test_dslx_stitch_pipeline_with_valid/foo.x");
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
         .arg("dslx-stitch-pipeline")
@@ -8661,11 +7923,9 @@ fn check_test_stitch_with_valid_custom_in_and_out_valid(_simulate: bool) {
 #[test]
 fn test_stitch_with_valid_custom_in_and_out_valid_no_reset() {
     let _ = env_logger::try_init();
-    let dslx =
-        "fn foo_cycle0(x: u32) -> u32 { x + u32:1 }\nfn foo_cycle1(y: u32) -> u32 { y + u32:2 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("check_test_dslx_stitch_pipeline_with_valid/foo.x");
+
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
         .arg("dslx-stitch-pipeline")
@@ -8717,12 +7977,6 @@ fn simulate_basic_valid_pipeline(
     assert!(vcd.contains("$var"));
 }
 
-const QUICKCHECK_DSLX: &'static str = r#"
-fn f(x: u8) -> bool { x == x }
-#[quickcheck] fn qc_success(x: u8) -> bool { f(x) }
-#[quickcheck] fn qc_failure(x: u8) -> bool { x == u8:0 }
-"#;
-
 /// Removes only the elapsed-time line from tactic command output for goldens.
 fn without_tactic_timing(output: &str, subcommand: &str) -> String {
     let prefix = format!("[{subcommand}] Time taken: ");
@@ -8738,15 +7992,8 @@ fn without_tactic_timing(output: &str, subcommand: &str) -> String {
 #[test_case("prove-quickcheck", true; "quickcheck_jsonl")]
 fn test_empty_tactic_script_requires_proof(subcommand: &str, jsonl: bool) {
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("input.x");
-    std::fs::write(
-        &dslx_path,
-        r#"
-fn main(x: u8) -> u8 { x }
-#[quickcheck] fn qc_identity(x: u8) -> bool { main(x) == x }
-"#,
-    )
-    .unwrap();
+    let dslx_path = fixture("empty_tactic_script_requires_proof/input.x");
+
     let script_path = temp_dir.path().join("script.json");
     std::fs::write(&script_path, if jsonl { "" } else { "[]" }).unwrap();
     let report_path = temp_dir.path().join("report.json");
@@ -9021,17 +8268,10 @@ fn main(x: u8) -> u8 { h(x) }
 #[test]
 fn test_dslx_equiv_tactic_focus_rejects_assertion_semantics() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let source_path = temp_dir.path().join("input.x");
+    let source_path = fixture("dslx_equiv_tactic_focus_rejects_assertion_semantics/input.x");
     let script_path = temp_dir.path().join("script.json");
     let report_path = temp_dir.path().join("report.json");
-    std::fs::write(
-        &source_path,
-        r#"
-fn helper(x: u8) -> u8 { assert!(x == u8:0, "check"); x }
-fn main(x: u8) -> u8 { helper(x) }
-"#,
-    )
-    .unwrap();
+
     std::fs::write(
         &script_path,
         r#"[
@@ -9079,16 +8319,9 @@ fn main(x: u8) -> u8 { helper(x) }
 #[test_case(true; "all_leaves")]
 fn test_dslx_equiv_tactic_focus_requires_all_leaves(solve_pair: bool) {
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_path = temp_dir.path().join("lhs.x");
+    let lhs_path = fixture("dslx_equiv_tactic_focus_requires_all_leaves/lhs.x");
     let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(
-        &lhs_path,
-        r#"
-fn helper(x: u8) -> u8 { x + u8:1 }
-fn main(x: u8) -> u8 { helper(x) }
-"#,
-    )
-    .unwrap();
+
     // The partial proof has inequivalent helpers: solving the shared-UF
     // skeleton alone must never establish equivalence of the original tops.
     std::fs::write(
@@ -9215,9 +8448,7 @@ fn main(x: u8) -> u8 { helper(x) }
 fn test_prove_quickcheck_solver_param(solver: &str, should_succeed: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let file_name = "qc.x";
-    let dslx_path = temp_dir.path().join(file_name);
-    std::fs::write(&dslx_path, QUICKCHECK_DSLX).unwrap();
+    let dslx_path = fixture("qc.x");
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let mut cmd = Command::new(driver);
     let toolchain_toml = temp_dir.path().join("xlsynth-toolchain.toml");
@@ -9262,8 +8493,7 @@ fn test_prove_quickcheck_solver_param(solver: &str, should_succeed: bool) {
 fn test_prove_quickcheck_script_mode() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("qc_script.x");
-    std::fs::write(&dslx_path, QUICKCHECK_DSLX).unwrap();
+    let dslx_path = fixture("qc.x");
 
     let script_path = temp_dir.path().join("script.json");
     let script_json = r#"[{"selector":["root"],"command":"Solve"}]"#;
@@ -9438,10 +8668,9 @@ fn test_run_verilog_pipeline_basic_add1_iverilog() {
     );
 
     // Simple DSLX that increments by one.
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("add1.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/driver_dslx2pipeline_test/dslx2pipeline_output_ir_files/add1.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -9508,10 +8737,10 @@ fn test_run_verilog_pipeline_wave_dump_iverilog() {
     );
 
     // Simple DSLX that increments by one.
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
+
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("add1.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/testdata/driver_dslx2pipeline_test/dslx2pipeline_output_ir_files/add1.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -9589,10 +8818,8 @@ fn test_run_verilog_pipeline_with_valid_signals_iverilog() {
     );
 
     // DSLX with simple increment.
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("inc.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("run_verilog_pipeline_with_valid_signals_iverilog/inc.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -9663,10 +8890,8 @@ fn test_run_verilog_pipeline_with_valid_signals_and_flops_iverilog() {
     );
 
     // DSLX with simple increment.
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("inc.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = fixture("run_verilog_pipeline_with_valid_signals_iverilog/inc.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -9744,14 +8969,14 @@ fn test_dslx_equiv_solver_param(solver: &str, should_succeed: bool) {
 
     // LHS DSLX (same in both success/failure cases): algebraically (x + x) - x
     // == x modulo 2^32.
-    let lhs_dslx = "fn main(x: u32) -> u32 { (x + x) - x }";
+
     // RHS varies depending on whether we want equivalence.
     let rhs_dslx_equiv = "fn main(x: u32) -> u32 { x }";
     let rhs_dslx_nonequiv = "fn main(x: u32) -> u32 { x + u32:1 }"; // differs by +1.
 
-    let lhs_path = temp_dir.path().join("lhs.x");
+    let lhs_path = fixture("dslx_equiv_solver_param/lhs.x");
     let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
+
     std::fs::write(
         &rhs_path,
         if should_succeed {
@@ -9822,21 +9047,8 @@ fn test_dslx_equiv_parametric_top_specialization_checks_bindings() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let lhs_dslx = r#"
-fn main<N: u32>() -> u32 {
-    N
-}
-"#;
-    let rhs_dslx = r#"
-fn main<N: u32>() -> u32 {
-    N
-}
-"#;
-
-    let lhs_path = temp_dir.path().join("lhs_param.x");
-    let rhs_path = temp_dir.path().join("rhs_param.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
-    std::fs::write(&rhs_path, rhs_dslx).unwrap();
+    let lhs_path = fixture("dslx_equiv_parametric_top_specialization_checks_bindings/lhs_param.x");
+    let rhs_path = fixture("dslx_equiv_parametric_top_specialization_checks_bindings/rhs_param.x");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let mut toolchain_toml_contents = "[toolchain]\n".to_string();
@@ -10148,13 +9360,13 @@ fn test_dslx_equiv_solver_param_different_tops(solver: &str, should_succeed: boo
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
 
-    let lhs_dslx = "fn alpha(x: u32) -> u32 { (x + x) - x }"; // simplifies to x
+    // simplifies to x
     let rhs_dslx_equiv = "fn beta(x: u32) -> u32 { x }";
     let rhs_dslx_nonequiv = "fn beta(x: u32) -> u32 { x + u32:1 }";
 
-    let lhs_path = temp_dir.path().join("lhs.x");
+    let lhs_path = fixture("dslx_equiv_solver_param_different_tops/lhs.x");
     let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
+
     std::fs::write(
         &rhs_path,
         if should_succeed {
@@ -10233,10 +9445,9 @@ fn test_run_verilog_pipeline_with_valid_signals_and_output_flops_only_iverilog()
         "run-verilog-pipeline tests require Slang"
     );
 
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("inc_outflop.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture(
+        "run_verilog_pipeline_with_valid_signals_and_output_flops_only_iverilog/inc_outflop.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -10308,10 +9519,9 @@ fn test_run_verilog_pipeline_with_valid_signals_and_input_flops_only_iverilog() 
         "run-verilog-pipeline tests require Slang"
     );
 
-    let dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("inc_inflop.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture(
+        "run_verilog_pipeline_with_valid_signals_and_input_flops_only_iverilog/inc_inflop.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -10375,10 +9585,7 @@ fn test_run_verilog_pipeline_with_valid_signals_and_input_flops_only_iverilog() 
 fn test_dslx_stitch_pipeline_no_flops() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn noflop_cycle0(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("noflop.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_no_flops/noflop.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -10411,10 +9618,7 @@ fn test_dslx_stitch_pipeline_no_flops() {
 fn test_dslx_stitch_pipeline_flop_inputs_only() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn inputflop_cycle0(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("inputflop.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_flop_inputs_only/inputflop.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -10451,10 +9655,7 @@ fn test_dslx_stitch_pipeline_flop_inputs_only() {
 fn test_dslx_stitch_pipeline_flop_outputs_only() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn outputflop_cycle0(x: u32) -> u32 { x + u32:1 }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("outputflop.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_flop_outputs_only/outputflop.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = std::process::Command::new(command_path)
@@ -10494,30 +9695,8 @@ fn test_dslx_equiv_assume_enum_in_bound_swapped_default() {
 
     // Enum has wider underlying width; only A/B are valid, others are out of
     // domain.
-    let lhs = r#"
-        enum E : u3 { A = 0, B = 1 }
-        fn f(e: E) -> u32 {
-          match e {
-            E::A => u32:0,
-            _    => u32:1,
-          }
-        }
-    "#;
-    let rhs = r#"
-        enum E : u3 { A = 0, B = 1 }
-        fn f(e: E) -> u32 {
-          match e {
-            E::B => u32:1,
-            _    => u32:0,
-          }
-        }
-    "#;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let lhs_path = tmp.path().join("lhs.x");
-    let rhs_path = tmp.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs).unwrap();
-    std::fs::write(&rhs_path, rhs).unwrap();
+    let lhs_path = fixture("dslx_equiv_assume_enum_in_bound_swapped_default/lhs.x");
+    let rhs_path = fixture("dslx_equiv_assume_enum_in_bound_swapped_default/rhs.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -10591,30 +9770,9 @@ fn test_dslx_equiv_assume_enum_in_bound_swapped_default() {
 fn run_dslx_equiv_enum_in_bound_for_solver(solver: &str, expect_supported: bool) {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let lhs = r#"
-        enum E : u3 { A = 0, B = 1 }
-        fn f(e: E) -> u32 {
-          match e {
-            E::A => u32:0,
-            _    => u32:1,
-          }
-        }
-    "#;
-    let rhs = r#"
-        enum E : u3 { A = 0, B = 1 }
-        fn f(e: E) -> u32 {
-          match e {
-            E::B => u32:1,
-            _    => u32:0,
-          }
-        }
-    "#;
-
     let tmp = tempfile::tempdir().unwrap();
-    let lhs_path = tmp.path().join("lhs.x");
-    let rhs_path = tmp.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs).unwrap();
-    std::fs::write(&rhs_path, rhs).unwrap();
+    let lhs_path = fixture("dslx_equiv_assume_enum_in_bound_swapped_default/lhs.x");
+    let rhs_path = fixture("dslx_equiv_assume_enum_in_bound_swapped_default/rhs.x");
 
     // Provide a toolchain.toml so toolchain-mode is available (and we can catch
     // unsupported behavior).
@@ -10707,24 +9865,9 @@ fn test_dslx_stitch_pipeline_priority_sel_invariant(add_inv: bool) {
     // selector provided as an input to the pipeline. This prevents
     // constant-propagation from eliminating the priority_sel node (and
     // therefore its assertion).
-    let dslx = r#"fn f_cycle0(x0: u3, x4: u6) -> u6 {
-    {
-        let x6: u6 = match x0 {
-            u3:0x3 | u3:0x4 => x4,
-            u3:0x2 => u6:0x2a,
-            _ => u6:0x8,
-        };
-        x6
-    }
-}
-
-fn f_cycle1(x: u6) -> u6 {
-    x
-}"#;
 
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("prio.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx_stitch_pipeline_priority_sel_invariant/prio.x");
 
     // Write out toolchain.toml with (1) external tool path and (2) the
     // invariant flag.
@@ -10783,21 +9926,8 @@ fn test_dslx2pipeline_array_index_bounds_checking_enum_cast() {
 
     // Enum with four values (0–3). We index a 4-element array using a cast of
     // the enum to `u32`.
-    let dslx = r#"enum E : u2 {
-    A = 0,
-    B = 1,
-    C = 2,
-    D = 3,
-}
 
-fn main(sel: E, arr: u32[4]) -> u32 {
-    arr[(sel as u32) + 1]
-}
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("enum_index.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("dslx2pipeline_array_index_bounds_checking_enum_cast/enum_index.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -10862,23 +9992,9 @@ fn test_dslx_stitch_pipeline_array_index_bounds_checking_enum_cast() {
 
     // Two-stage pipeline; first stage indexes an array using an enum-based
     // index.
-    let dslx = r#"enum E : u2 {
-    A = 0,
-    B = 1,
-    C = 2,
-    D = 3,
-}
 
-fn foo_cycle0(sel: E, arr: u32[4]) -> u32 {
-    arr[(sel as u3) + u3:1]
-}
-
-fn foo_cycle1(x: u32) -> u32 { x }
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("enum_index_pipeline.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path =
+        fixture("dslx_stitch_pipeline_array_index_bounds_checking_enum_cast/enum_index_pipeline.x");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
 
@@ -10931,12 +10047,9 @@ fn foo_cycle1(x: u32) -> u32 { x }
 fn test_irequiv_subcommand_json_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_ir = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_solver_equivalent/lhs.ir");
+    let rhs_path = fixture("irequiv_subcommand_solver_equivalent/rhs.ir");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -10983,12 +10096,9 @@ fn test_irequiv_subcommand_json_equivalent() {
 fn test_irequiv_subcommand_json_non_equivalent() {
     let _ = env_logger::try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_ir = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    umul.2: bits[32] = umul(x, x)\n    ret udiv.3: bits[32] = udiv(umul.2, x)\n}";
-    let rhs_ir = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs_path = temp_dir.path().join("lhs.ir");
-    let rhs_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&lhs_path, lhs_ir).unwrap();
-    std::fs::write(&rhs_path, rhs_ir).unwrap();
+
+    let lhs_path = fixture("irequiv_subcommand_json_non_equivalent/lhs.ir");
+    let rhs_path = fixture("irequiv_subcommand_solver_equivalent/rhs.ir");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -11046,12 +10156,9 @@ fn test_irequiv_subcommand_json_non_equivalent() {
 fn test_dslx_equiv_subcommand_json_equivalent() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_dslx = "fn main(x: u32) -> u32 { (x + x) - x }";
-    let rhs_dslx = "fn main(x: u32) -> u32 { x }";
-    let lhs_path = temp_dir.path().join("lhs.x");
-    let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
-    std::fs::write(&rhs_path, rhs_dslx).unwrap();
+
+    let lhs_path = fixture("dslx_equiv_solver_param/lhs.x");
+    let rhs_path = fixture("dslx_equiv_subcommand_json_equivalent/rhs.x");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -11108,12 +10215,9 @@ fn test_dslx_equiv_subcommand_json_equivalent() {
 fn test_dslx_equiv_subcommand_json_non_equivalent() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_dslx = "fn main(x: u32) -> u32 { (x + x) - x }";
-    let rhs_dslx = "fn main(x: u32) -> u32 { x + u32:1 }";
-    let lhs_path = temp_dir.path().join("lhs.x");
-    let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
-    std::fs::write(&rhs_path, rhs_dslx).unwrap();
+
+    let lhs_path = fixture("dslx_equiv_solver_param/lhs.x");
+    let rhs_path = fixture("dslx_equiv_subcommand_json_non_equivalent/rhs.x");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -11171,8 +10275,7 @@ fn test_dslx_equiv_subcommand_json_non_equivalent() {
 fn test_prove_quickcheck_json_array_mixed() {
     let _ = env_logger::builder().is_test(true).try_init();
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("qc.x");
-    std::fs::write(&dslx_path, QUICKCHECK_DSLX).unwrap();
+    let dslx_path = fixture("qc.x");
 
     let toolchain_toml_path = temp_dir.path().join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -11234,25 +10337,8 @@ fn test_prove_quickcheck_json_array_mixed() {
 
 #[allow(dead_code)]
 fn prove_enum_in_bound_success_for_solver(solver: &str) {
-    let dslx = r#"
-        enum MyE : u2 { A = 0, B = 1 }
-
-        fn target(e: MyE) -> u32 {
-            match e {
-                MyE::A => u32:0,
-                MyE::B => u32:1,
-            }
-        }
-
-        pub fn good_top(sel: u1) -> u32 {
-            let choice = if sel == u1:0 { MyE::A } else { MyE::B };
-            target(choice)
-        }
-    "#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("enum_good.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("prove_enum_in_bound_success_for_solver/enum_good.x");
 
     let json_path = temp_dir.path().join("out.json");
 
@@ -11287,25 +10373,8 @@ fn prove_enum_in_bound_success_for_solver(solver: &str) {
 
 #[allow(dead_code)]
 fn prove_enum_in_bound_failure_for_solver(solver: &str) {
-    let dslx = r#"
-        enum MyE : u2 { A = 0, B = 1 }
-
-        fn target(e: MyE) -> u32 {
-            match e {
-                MyE::A => u32:0,
-                MyE::B => u32:1,
-            }
-        }
-
-        pub fn bad_top(raw: u2) -> u32 {
-            let coerced = raw as MyE;
-            target(coerced)
-        }
-    "#;
-
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("enum_bad.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("prove_enum_in_bound_failure_for_solver/enum_bad.x");
 
     let json_path = temp_dir.path().join("out_bad.json");
 
@@ -11389,18 +10458,13 @@ fn test_prover_all_two_equiv_tasks_succeeds() {
     let dir = temp_dir.path();
 
     // Prepare IR texts with explicit top my_main.
-    let lhs_equiv = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_equiv = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
 
-    let lhs1 = dir.join("lhs1.ir");
-    let rhs1 = dir.join("rhs1.ir");
-    std::fs::write(&lhs1, lhs_equiv).unwrap();
-    std::fs::write(&rhs1, rhs_equiv).unwrap();
+    let lhs1 = fixture("prover_all_two_equiv_tasks_succeeds/lhs1.ir");
+    let rhs1 = fixture("prover_all_two_equiv_tasks_succeeds/rhs1.ir");
+
     // Second pair identical to ensure success.
-    let lhs2 = dir.join("lhs2.ir");
-    let rhs2 = dir.join("rhs2.ir");
-    std::fs::write(&lhs2, lhs_equiv).unwrap();
-    std::fs::write(&rhs2, rhs_equiv).unwrap();
+    let lhs2 = fixture("prover_all_two_equiv_tasks_succeeds/lhs2.ir");
+    let rhs2 = fixture("prover_all_two_equiv_tasks_succeeds/rhs2.ir");
 
     // Toolchain config so child subcommands can run in toolchain mode.
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
@@ -11456,12 +10520,9 @@ fn test_prover_single_task_reports_task_id() {
     let dir = temp_dir.path();
 
     // Prepare an equivalent IR pair with explicit top.
-    let lhs_equiv = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_equiv = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs = dir.join("lhs.ir");
-    let rhs = dir.join("rhs.ir");
-    std::fs::write(&lhs, lhs_equiv).unwrap();
-    std::fs::write(&rhs, rhs_equiv).unwrap();
+
+    let lhs = fixture("irequiv_subcommand_solver_equivalent/lhs.ir");
+    let rhs = fixture("irequiv_subcommand_solver_equivalent/rhs.ir");
 
     // Toolchain config so child subcommands can run.
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
@@ -11516,23 +10577,12 @@ fn test_prover_all_mixed_tasks_fails() {
     let temp_dir = tempfile::tempdir().unwrap();
     let dir = temp_dir.path();
 
-    // Equiv pair.
-    let lhs_equiv = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_equiv = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs_eq = dir.join("lhs_eq.ir");
-    let rhs_eq = dir.join("rhs_eq.ir");
-    std::fs::write(&lhs_eq, lhs_equiv).unwrap();
-    std::fs::write(&rhs_eq, rhs_equiv).unwrap();
-
     // Add a QuickCheck DSLX file with one passing and one failing test.
-    let qc_path = dir.join("qc.x");
-    std::fs::write(&qc_path, QUICKCHECK_DSLX).unwrap();
+    let qc_path = fixture("qc.x");
 
     // DSLX files for an equivalent pair: (x + x) - x == x
-    let lhs_dslx = dir.join("lhs.x");
-    let rhs_dslx = dir.join("rhs.x");
-    std::fs::write(&lhs_dslx, "fn main(x: u32) -> u32 { (x + x) - x }").unwrap();
-    std::fs::write(&rhs_dslx, "fn main(x: u32) -> u32 { x }").unwrap();
+    let lhs_dslx = fixture("dslx_equiv_solver_param/lhs.x");
+    let rhs_dslx = fixture("dslx_equiv_subcommand_json_equivalent/rhs.x");
 
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -11855,14 +10905,11 @@ fn test_prover_any_mixed_succeeds() {
     let dir = temp_dir.path();
 
     // QuickCheck file: use only the passing test via filter.
-    let qc_path = dir.join("qc.x");
-    std::fs::write(&qc_path, QUICKCHECK_DSLX).unwrap();
+    let qc_path = fixture("qc.x");
 
     // DSLX non-equivalent pair.
-    let lhs_dslx = dir.join("lhs.x");
-    let rhs_dslx = dir.join("rhs.x");
-    std::fs::write(&lhs_dslx, "fn main(x: u32) -> u32 { x }").unwrap();
-    std::fs::write(&rhs_dslx, "fn main(x: u32) -> u32 { x + u32:1 }").unwrap();
+    let lhs_dslx = fixture("prover_any_mixed_succeeds/lhs.x");
+    let rhs_dslx = fixture("dslx_equiv_subcommand_json_non_equivalent/rhs.x");
 
     // Toolchain config in CWD for children.
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
@@ -11918,19 +10965,12 @@ fn test_prover_any_keep_running_mixed_children_finish() {
     let dir = temp_dir.path();
 
     // Prepare IR texts with explicit top my_main.
-    let lhs_equiv = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_equiv = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs_ne = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    umul.2: bits[32] = umul(x, x)\n    ret udiv.3: bits[32] = udiv(umul.2, x)\n}";
 
     // Files: one success pair, one failure pair.
-    let lhs1 = dir.join("lhs1.ir");
-    let rhs1 = dir.join("rhs1.ir");
-    let lhs2 = dir.join("lhs2.ir");
-    let rhs2 = dir.join("rhs2.ir");
-    std::fs::write(&lhs1, lhs_equiv).unwrap();
-    std::fs::write(&rhs1, rhs_equiv).unwrap();
-    std::fs::write(&lhs2, lhs_ne).unwrap();
-    std::fs::write(&rhs2, rhs_equiv).unwrap();
+    let lhs1 = fixture("prover_all_two_equiv_tasks_succeeds/lhs1.ir");
+    let rhs1 = fixture("prover_all_two_equiv_tasks_succeeds/rhs1.ir");
+    let lhs2 = fixture("prover_any_keep_running_mixed_children_finish/lhs2.ir");
+    let rhs2 = fixture("prover_all_two_equiv_tasks_succeeds/rhs2.ir");
 
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -12067,32 +11107,22 @@ fn test_prover_nested_all_any_succeeds() {
     let dir = temp_dir.path();
 
     // Prepare IR texts with explicit top my_main.
-    let lhs_equiv = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    add.2: bits[32] = add(x, x)\n    ret sub.3: bits[32] = sub(add.2, x)\n}";
-    let rhs_equiv = "package identity\nfn my_main(x: bits[32]) -> bits[32] {\n    ret identity.2: bits[32] = identity(x)\n}";
-    let lhs_ne = "package add_then_sub\nfn my_main(x: bits[32]) -> bits[32] {\n    umul.2: bits[32] = umul(x, x)\n    ret udiv.3: bits[32] = udiv(umul.2, x)\n}";
 
     // Files for ir-equiv success pair.
-    let lhs1 = dir.join("lhs1.ir");
-    let rhs1 = dir.join("rhs1.ir");
-    std::fs::write(&lhs1, lhs_equiv).unwrap();
-    std::fs::write(&rhs1, rhs_equiv).unwrap();
+    let lhs1 = fixture("prover_all_two_equiv_tasks_succeeds/lhs1.ir");
+    let rhs1 = fixture("prover_all_two_equiv_tasks_succeeds/rhs1.ir");
 
     // Files for ir-equiv failure pair.
-    let lhs2 = dir.join("lhs2.ir");
-    let rhs2 = dir.join("rhs2.ir");
-    std::fs::write(&lhs2, lhs_ne).unwrap();
-    std::fs::write(&rhs2, rhs_equiv).unwrap();
+    let lhs2 = fixture("prover_any_keep_running_mixed_children_finish/lhs2.ir");
+    let rhs2 = fixture("prover_all_two_equiv_tasks_succeeds/rhs2.ir");
 
     // DSLX files for an equivalent pair: (x + x) - x == x
-    let lhs_dslx = dir.join("lhs.x");
-    let rhs_dslx = dir.join("rhs.x");
-    std::fs::write(&lhs_dslx, "fn main(x: u32) -> u32 { (x + x) - x }").unwrap();
-    std::fs::write(&rhs_dslx, "fn main(x: u32) -> u32 { x }").unwrap();
+    let lhs_dslx = fixture("dslx_equiv_solver_param/lhs.x");
+    let rhs_dslx = fixture("dslx_equiv_subcommand_json_equivalent/rhs.x");
 
     // QuickCheck file with success/failure tests; we'll filter to the success
     // one.
-    let qc_path = dir.join("qc.x");
-    std::fs::write(&qc_path, QUICKCHECK_DSLX).unwrap();
+    let qc_path = fixture("qc.x");
 
     // Toolchain config in CWD for child subcommands.
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
@@ -12188,14 +11218,11 @@ fn test_prover_nested_any_all_fails() {
 
     // DSLX equivalent pair (won't save the all-group that has a failing
     // ir-equiv).
-    let lhs_dslx = dir.join("lhs.x");
-    let rhs_dslx = dir.join("rhs.x");
-    std::fs::write(&lhs_dslx, "fn main(x: u32) -> u32 { (x + x) - x }").unwrap();
-    std::fs::write(&rhs_dslx, "fn main(x: u32) -> u32 { x }").unwrap();
+    let lhs_dslx = fixture("dslx_equiv_solver_param/lhs.x");
+    let rhs_dslx = fixture("dslx_equiv_subcommand_json_equivalent/rhs.x");
 
     // QuickCheck file with failure filter to ensure subgroup failure.
-    let qc_path = dir.join("qc.x");
-    std::fs::write(&qc_path, QUICKCHECK_DSLX).unwrap();
+    let qc_path = fixture("qc.x");
 
     let toolchain_toml = dir.join("xlsynth-toolchain.toml");
     let toolchain_toml_contents = add_tool_path_value("[toolchain]\n");
@@ -12279,14 +11306,10 @@ fn test_dslx_equiv_uninterpreted_functions_solver_param(solver: &str) {
 
     // LHS calls g(x) = x + x; RHS calls h(x) = x - x. Not equivalent unless
     // both g and h are mapped to the same uninterpreted function symbol.
-    let lhs_dslx = "fn g(x: u8) -> u8 { x + x }\nfn main(x: u8) -> u8 { g(x) }";
-    let rhs_dslx = "fn h(x: u8) -> u8 { x - x }\nfn main(x: u8) -> u8 { h(x) }";
 
     let temp_dir = tempfile::tempdir().unwrap();
-    let lhs_path = temp_dir.path().join("lhs.x");
-    let rhs_path = temp_dir.path().join("rhs.x");
-    std::fs::write(&lhs_path, lhs_dslx).unwrap();
-    std::fs::write(&rhs_path, rhs_dslx).unwrap();
+    let lhs_path = fixture("dslx_equiv_uninterpreted_functions_solver_param/lhs.x");
+    let rhs_path = fixture("dslx_equiv_uninterpreted_functions_solver_param/rhs.x");
 
     // Provide a toolchain.toml so any external binary backends (if selected)
     // can run; native SMT backends will ignore it.
@@ -12546,11 +11569,9 @@ fn test_prove_quickcheck_uninterpreted_functions_solver_param(solver: &str) {
     // Property compares two different helper functions; false without UF
     // mapping, true when both helpers are mapped to the same uninterpreted
     // function symbol.
-    let dslx = "fn g(x: u8) -> u8 { x + x }\nfn h(x: u8) -> u8 { x - x }\n#[quickcheck] fn qc_equiv(x: u8) -> bool { g(x) == h(x) }\n";
 
     let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("qc.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = fixture("prove_quickcheck_uninterpreted_functions_solver_param/qc.x");
 
     // Toolchain file for parity with other tests (native solvers don't require
     // it).
@@ -12717,19 +11738,7 @@ fn test_prover_all_with_timeout_indefinite() {
 
 #[test]
 fn test_gv_read_stats_basic() {
-    let netlist = r#"module top(a, y);
-  input a;
-  output y;
-  wire a;
-  wire y;
-  wire w;
-  INV i0 (.A(a), .Y(w));
-  INV i1 (.A(w), .Y(y));
-endmodule
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let gv_path = temp_dir.path().join("test.gv");
-    std::fs::write(&gv_path, netlist).unwrap();
+    let gv_path = fixture("gv_read_stats_basic/test.gv");
 
     let command_path = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(command_path)
@@ -12856,17 +11865,7 @@ fn test_prover_first_with_timeout_and_success() {
 fn test_dslx_specialize_basic() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx_source = r#"
-fn id<N: u32>(x: bits[N]) -> bits[N] { x }
-
-fn helper<M: u32>(x: bits[M]) -> bits[M] { id(x) }
-
-fn call() -> bits[32] { helper(bits[32]:0x0) }
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("parametric.x");
-    std::fs::write(&dslx_path, dslx_source).unwrap();
+    let dslx_path = fixture("dslx_specialize_basic/parametric.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13081,14 +12080,8 @@ fn test_g8r_ir_equiv_reports_equivalent_designs() {
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_g8r_path = temp_dir.path().join("lhs.g8r");
     write_g8r_file(&lhs_g8r_path, &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("g8r_ir_equiv_reports_equivalent_designs/rhs.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13130,14 +12123,8 @@ fn test_g8r_ir_equiv_reports_non_equivalent_designs() {
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_g8r_path = temp_dir.path().join("lhs_not_equiv.g8r");
     write_g8r_file(&lhs_g8r_path, &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret or.3: bits[1] = or(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_not_equiv.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("g8r_ir_equiv_reports_non_equivalent_designs/rhs_not_equiv.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13184,14 +12171,8 @@ fn test_g8r_ir_equiv_preserves_scalar_multi_output_order() {
     let lhs_g8r_path = temp_dir.path().join("lhs_multi_output.g8r");
     write_g8r_file(&lhs_g8r_path, &lhs_gate);
 
-    let rhs_ir = r#"package sample
-
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], bits[1]) {
-  ret tuple.3: (bits[1], bits[1]) = tuple(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_multi_output.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path =
+        fixture("g8r_ir_equiv_preserves_scalar_multi_output_order/rhs_multi_output.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13226,14 +12207,8 @@ fn test_aig_ir_equiv_reports_equivalent_designs() {
 
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_aag = write_aiger_file(&temp_dir, "lhs.aag", &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("g8r_ir_equiv_reports_equivalent_designs/rhs.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13274,14 +12249,8 @@ fn test_aig_ir_equiv_reports_non_equivalent_designs() {
 
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_aag = write_aiger_file(&temp_dir, "lhs_not_equiv.aag", &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret or.3: bits[1] = or(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_not_equiv.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("g8r_ir_equiv_reports_non_equivalent_designs/rhs_not_equiv.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13316,14 +12285,8 @@ fn test_aig_ir_equiv_accepts_binary_aiger() {
 
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_aig = write_aiger_binary_file(&temp_dir, "lhs.aig", &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("g8r_ir_equiv_reports_equivalent_designs/rhs.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13359,14 +12322,7 @@ fn test_aig_ir_equiv_accepts_vacuous_unit_function() {
     let lhs_aag = temp_dir.path().join("empty.aag");
     std::fs::write(&lhs_aag, "aag 0 0 0 0 0\nc\n").unwrap();
 
-    let rhs_ir = r#"package sample
-
-top fn main() -> () {
-  ret tuple.1: () = tuple()
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_unit.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("aig_ir_equiv_accepts_vacuous_unit_function/rhs_unit.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13401,16 +12357,8 @@ fn test_aig_ir_equiv_repacks_flattened_aiger_inputs() {
 
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_aag = write_aiger_file(&temp_dir, "lhs_flat.aag", &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(x: bits[2] id=1) -> bits[1] {
-  x0: bits[1] = bit_slice(x, start=0, width=1, id=2)
-  x1: bits[1] = bit_slice(x, start=1, width=1, id=3)
-  ret and.4: bits[1] = and(x0, x1, id=4)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_flat.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("aig_ir_equiv_repacks_flattened_aiger_inputs/rhs_flat.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13450,14 +12398,9 @@ fn test_aig_ir_equiv_treats_native_scalar_multi_output_as_flat_return_bits() {
     builder.add_output("o1".to_string(), AigBitVector::from_bit(*b.get_lsb(0)));
     let lhs_aag = write_aiger_file(&temp_dir, "lhs_native_multi_output.aag", &builder.build());
 
-    let rhs_ir = r#"package sample
-
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], bits[1]) {
-  ret tuple.3: (bits[1], bits[1]) = tuple(a, b, id=3)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_native_multi_output.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture(
+        "aig_ir_equiv_treats_native_scalar_multi_output_as_flat_return_bits/rhs_native_multi_output.ir",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13497,14 +12440,8 @@ fn test_aig_ir_equiv_reports_signature_mismatch() {
 
     let lhs_gate = two_input_gate_fn("main", |a, b, gb| gb.add_and_binary(a, b));
     let lhs_aag = write_aiger_file(&temp_dir, "lhs_sig.aag", &lhs_gate);
-    let rhs_ir = r#"package sample
 
-top fn main(x: bits[3] id=1) -> bits[1] {
-  ret literal.2: bits[1] = literal(value=1, id=2)
-}
-"#;
-    let rhs_ir_path = temp_dir.path().join("rhs_sig_mismatch.ir");
-    std::fs::write(&rhs_ir_path, rhs_ir).unwrap();
+    let rhs_ir_path = fixture("aig_ir_equiv_reports_signature_mismatch/rhs_sig_mismatch.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13575,15 +12512,7 @@ fn test_aig2ir_ir_equiv_roundtrip_from_ir2g8r_interesting_signatures_aiger_out()
 fn test_dslx_specialize_parametric_top_binding() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx_source = r#"
-fn id<N: u32>(x: bits[N]) -> bits[N] { x }
-
-fn call<N: u32>(x: bits[N]) -> bits[N] { id(x) }
-"#;
-
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("parametric_top.x");
-    std::fs::write(&dslx_path, dslx_source).unwrap();
+    let dslx_path = fixture("dslx_specialize_parametric_top_binding/parametric_top.x");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13625,16 +12554,7 @@ fn call<N: u32>(x: bits[N]) -> bits[N] { id(x) }
 fn test_ir_query_anycmp_anymul_single_user() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[1] {
-  m: bits[8] = umul(x, y, id=3)
-  ret cmp: bits[1] = eq(m, x, id=4)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_query_anycmp_anymul_single_user/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13663,17 +12583,7 @@ fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[1] {
 fn test_ir_query_wildcard_lsb_prio_matches_both_one_hot_variants() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-fn main(x: bits[4] id=1) -> bits[5] {
-  oh_t: bits[5] = one_hot(x, lsb_prio=true, id=2)
-  oh_f: bits[5] = one_hot(x, lsb_prio=false, id=3)
-  ret out: bits[5] = xor(oh_t, oh_f, id=4)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_query_wildcard_lsb_prio_matches_both_one_hot_variants/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13735,17 +12645,7 @@ fn test_ir_query_check_query_true_does_not_read_ir_file() {
 fn test_ir_query_show_file_prefixes_matches_with_path() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-fn main(x: bits[4] id=1) -> bits[5] {
-  oh_t: bits[5] = one_hot(x, lsb_prio=true, id=2)
-  oh_f: bits[5] = one_hot(x, lsb_prio=false, id=3)
-  ret out: bits[5] = xor(oh_t, oh_f, id=4)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_query_wildcard_lsb_prio_matches_both_one_hot_variants/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13777,15 +12677,7 @@ fn main(x: bits[4] id=1) -> bits[5] {
 fn test_ir_query_malformed_query_reports_error() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-fn main(x: bits[4] id=1) -> bits[5] {
-  ret oh: bits[5] = one_hot(x, lsb_prio=true, id=2)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_query_malformed_query_reports_error/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13818,23 +12710,15 @@ fn main(x: bits[4] id=1) -> bits[5] {
 fn test_ir_rewrite_rewrites_all_matches_in_single_pass_and_prints_package() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(p: bits[1] id=1, x: bits[8] id=2, y: bits[8] id=3) -> (bits[8], bits[8]) {
-  sx: bits[8] = sel(p, cases=[x, x], id=10)
-  sy: bits[8] = sel(p, cases=[y, y], id=11)
-  ret tuple.12: (bits[8], bits[8]) = tuple(sx, sy, id=12)
-}
-"#;
     let expected = r#"package test
 
 top fn main(p: bits[1] id=1, x: bits[8] id=2, y: bits[8] id=3) -> (bits[8], bits[8]) {
   ret tuple.12: (bits[8], bits[8]) = tuple(x, y, id=12)
 }
 "#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+
+    let ir_path =
+        fixture("ir_rewrite_rewrites_all_matches_in_single_pass_and_prints_package/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13860,17 +12744,7 @@ top fn main(p: bits[1] id=1, x: bits[8] id=2, y: bits[8] id=3) -> (bits[8], bits
 fn test_ir_rewrite_default_none_does_not_match_defaulted_select() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(p: bits[2] id=1, x: bits[8] id=2, d: bits[8] id=3) -> (bits[8], bits[8]) {
-  no_default: bits[8] = sel(p, cases=[x, x, x, x], id=10)
-  has_default: bits[8] = sel(p, cases=[x, x], default=d, id=11)
-  ret tuple.12: (bits[8], bits[8]) = tuple(no_default, has_default, id=12)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_default_none_does_not_match_defaulted_select/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13948,15 +12822,7 @@ top fn main(x: bits[8] id=1) -> (bits[8], bits[8]) {
 fn test_ir_rewrite_all_matches_does_not_rewrite_new_helper_nodes() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main() -> bits[1] {
-  ret literal.1: bits[1] = literal(value=0, id=1)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_all_matches_does_not_rewrite_new_helper_nodes/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -13996,17 +12862,8 @@ top fn main() -> bits[1] {
 fn test_ir_rewrite_target_node_rewrites_exact_node() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(p: bits[1] id=1, x: bits[8] id=2, y: bits[8] id=3) -> (bits[8], bits[8]) {
-  sx: bits[8] = sel(p, cases=[x, x], id=10)
-  sy: bits[8] = sel(p, cases=[y, y], id=11)
-  ret tuple.12: (bits[8], bits[8]) = tuple(sx, sy, id=12)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path =
+        fixture("ir_rewrite_rewrites_all_matches_in_single_pass_and_prints_package/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14043,16 +12900,7 @@ top fn main(p: bits[1] id=1, x: bits[8] id=2, y: bits[8] id=3) -> (bits[8], bits
 fn test_ir_rewrite_target_operand_rewrites_exact_slot() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  zero: bits[8] = literal(value=0, id=10)
-  ret add.20: bits[8] = add(x, zero, id=20)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_operand_rewrites_exact_slot/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14089,18 +12937,7 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 fn test_ir_rewrite_target_operand_preserves_other_users() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> (bits[8], bits[8]) {
-  zero: bits[8] = literal(value=0, id=10)
-  add.20: bits[8] = add(x, zero, id=20)
-  sub.21: bits[8] = sub(x, zero, id=21)
-  ret tuple.22: (bits[8], bits[8]) = tuple(add.20, sub.21, id=22)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_operand_preserves_other_users/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14165,15 +13002,7 @@ fn test_ir_rewrite_malformed_target_reports_error_before_ir_io() {
 fn test_ir_rewrite_target_missing_node_fails_with_no_stdout() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret identity.2: bits[8] = identity(x, id=2)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_missing_node_fails_with_no_stdout/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14200,15 +13029,7 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 fn test_ir_rewrite_target_node_mismatch_fails_with_no_stdout() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  ret identity.2: bits[8] = identity(x, id=2)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_missing_node_fails_with_no_stdout/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14235,16 +13056,7 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 fn test_ir_rewrite_target_operand_out_of_bounds_fails_with_no_stdout() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  zero: bits[8] = literal(value=0, id=10)
-  ret add.20: bits[8] = add(x, zero, id=20)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_operand_rewrites_exact_slot/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14271,16 +13083,7 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 fn test_ir_rewrite_target_operand_mismatch_fails_with_no_stdout() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1) -> bits[8] {
-  zero: bits[8] = literal(value=0, id=10)
-  ret add.20: bits[8] = add(x, zero, id=20)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_target_operand_rewrites_exact_slot/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14371,19 +13174,8 @@ fn test_ir_rewrite_malformed_replacement_reports_error() {
 fn test_ir_rewrite_top_overrides_package_top_without_changing_output_top() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(p: bits[1] id=1, x: bits[8] id=2) -> bits[8] {
-  ret identity.20: bits[8] = identity(x, id=20)
-}
-
-fn helper(p: bits[1] id=3, x: bits[8] id=4) -> bits[8] {
-  ret sel.10: bits[8] = sel(p, cases=[x, x], id=10)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path =
+        fixture("ir_rewrite_top_overrides_package_top_without_changing_output_top/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14423,15 +13215,11 @@ fn helper(p: bits[1] id=3, x: bits[8] id=4) -> bits[8] {
 fn test_ir_rewrite_no_match_prints_unchanged_package() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
+    let ir_text = include_str!(
+        "testdata/invoke_test/ir_rewrite_no_match_prints_unchanged_package/test.golden.ir"
+    );
 
-top fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
-  ret add.10: bits[8] = add(x, y, id=10)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_no_match_prints_unchanged_package/test.golden.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14457,15 +13245,7 @@ top fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
 fn test_ir_rewrite_must_match_fails_when_no_matches_found() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
-  ret add.10: bits[8] = add(x, y, id=10)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_no_match_prints_unchanged_package/test.golden.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14540,16 +13320,7 @@ fn main(x: bits[4] id=1) -> bits[5] {
 fn test_ir_op_histo_prints_single_file_histogram() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir = r#"package test
-
-top fn main(x: bits[1] id=1, y: bits[1] id=2, z: bits[1] id=3) -> bits[1] {
-  n: bits[1] = and(x, y, id=4)
-  ret out: bits[1] = or(n, z, id=5)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture("ir_op_histo_prints_single_file_histogram/input.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14575,16 +13346,7 @@ top fn main(x: bits[1] id=1, y: bits[1] id=2, z: bits[1] id=3) -> bits[1] {
 fn test_ir_op_histo_include_types_false_prints_operator_names() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir = r#"package test
-
-top fn main(x: bits[2] id=1, y: bits[2] id=2, z: bits[2] id=3) -> bits[2] {
-  n: bits[2] = and(x, y, id=4)
-  ret out: bits[2] = or(n, z, id=5)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture("ir_op_histo_include_types_false_prints_operator_names/input.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14611,19 +13373,7 @@ top fn main(x: bits[2] id=1, y: bits[2] id=2, z: bits[2] id=3) -> bits[2] {
 fn test_ir_op_histo_top_overrides_package_top() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir = r#"package test
-
-top fn main(x: bits[1] id=1, y: bits[1] id=2) -> bits[1] {
-  ret out: bits[1] = and(x, y, id=3)
-}
-
-fn alternate(x: bits[2] id=4, y: bits[2] id=5) -> bits[2] {
-  ret out: bits[2] = or(x, y, id=6)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("input.ir");
-    std::fs::write(&ir_path, ir).unwrap();
+    let ir_path = fixture("ir_op_histo_top_overrides_package_top/input.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let output = Command::new(driver)
@@ -14799,15 +13549,7 @@ fn main(x: bits[1] id=1, y: bits[1] id=2) -> bits[1] {
 fn test_ir_query_exits_cleanly_on_broken_pipe() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-fn main(x: bits[4] id=1) -> bits[5] {
-  ret oh: bits[5] = one_hot(x, lsb_prio=true, id=2)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_query_malformed_query_reports_error/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let mut command = Command::new(driver);
@@ -14825,15 +13567,7 @@ fn main(x: bits[4] id=1) -> bits[5] {
 fn test_ir_rewrite_exits_cleanly_on_broken_pipe() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let ir_text = r#"package test
-
-top fn main(p: bits[1] id=1, x: bits[8] id=2) -> bits[8] {
-  ret sel.10: bits[8] = sel(p, cases=[x, x], id=10)
-}
-"#;
-    let temp_dir = tempfile::tempdir().unwrap();
-    let ir_path = temp_dir.path().join("test.ir");
-    std::fs::write(&ir_path, ir_text).unwrap();
+    let ir_path = fixture("ir_rewrite_exits_cleanly_on_broken_pipe/test.ir");
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let mut command = Command::new(driver);

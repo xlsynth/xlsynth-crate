@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct Record<T> { valid: bool, payload: T }
+
+pub fn with_flags<T>(x: Record<T>, flags: bool[2]) -> Record<T>[2] {
+    map(flags, |valid| Record::<T> { valid, ..x })
+}

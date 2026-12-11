@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+package p
+
+fn helper(x: bits[1] id=10) -> bits[1] {
+  ret not.11: bits[1] = not(x, id=11)
+}
+
+top fn main(x: bits[32] id=1) -> bits[5] {
+  one_hot.2: bits[33] = one_hot(x, lsb_prio=false, id=2)
+  encode.3: bits[6] = encode(one_hot.2, id=3)
+  ret bit_slice.4: bits[5] = bit_slice(encode.3, start=0, width=5, id=4)
+}

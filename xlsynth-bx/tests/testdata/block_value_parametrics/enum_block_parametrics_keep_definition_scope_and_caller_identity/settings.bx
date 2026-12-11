@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub enum Phase: u8 { Cold = 2, Hot = 7 }
+type Mode = Phase;
+const DEFAULT = Phase::Cold;
+#[allow(combinational_block)]
+block configured<T, INIT: T>(x: T) -> T { INIT }
+pub block stage<P: Mode = {DEFAULT}>(x: Phase) -> Phase {
+    let q = configured<P>(x);
+    q
+}

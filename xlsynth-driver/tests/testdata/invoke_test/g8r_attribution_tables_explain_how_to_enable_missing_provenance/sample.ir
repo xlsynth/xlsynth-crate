@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
+  ret and.3: bits[1] = and(a, b, id=3)
+}

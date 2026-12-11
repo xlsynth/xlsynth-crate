@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+extern block through_loop(clk, x: u8) -> u8;
+#[test] block sample() {
+    let output = through_loop(u8:42);
+    tick!();
+    assert_eq(output, u8:42);
+}

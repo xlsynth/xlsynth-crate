@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn f(a: bits[1] id=1, b: bits[1] id=2, c: bits[1] id=3) -> bits[1] {
+  and.4: bits[1] = and(a, b, id=4)
+  ret xor.5: bits[1] = xor(and.4, c, id=5)
+}

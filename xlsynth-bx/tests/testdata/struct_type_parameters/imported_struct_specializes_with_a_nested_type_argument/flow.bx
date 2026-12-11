@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct FlowOut<T: type> { pop_valid: bool, pop_data: T }
+
+#[allow(combinational_block)]
+pub block forward<T>(clk, valid: bool, data: T) -> FlowOut<T> {
+    FlowOut::<T> { pop_valid: valid, pop_data: data }
+}

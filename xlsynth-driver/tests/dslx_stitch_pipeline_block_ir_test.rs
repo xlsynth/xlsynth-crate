@@ -16,6 +16,8 @@ use xlsynth_vastly::{
     compile_pipeline_module_with_top, eval_combo, plan_combo_eval,
 };
 
+mod testdata;
+
 fn driver(directory: &Path, arguments: &[&str]) -> std::io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .current_dir(directory)
@@ -161,22 +163,9 @@ fn muladd_spec_and_flags_emit_the_same_block_and_take_two_edges() {
 fn forwarded_enable_banks_hold_through_opcode_changes_bubbles_and_reset(
     output_format: &str,
 ) -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
-    fs::write(
-        directory.path().join("ops.x"),
-        r#"import stitch;
-type Bank = stitch::Enable<u4>;
-type Decoded = (bool, Bank, Bank);
-fn pipe_cycle0(mul_op: bool, x: u4, y: u4) -> Decoded {
-    (mul_op, Bank { enabled: !mul_op, data: x + y },
-             Bank { enabled: mul_op, data: x * y })
-}
-fn pipe_cycle1(d: Decoded) -> Decoded { d }
-fn pipe_cycle2(d: Decoded) -> u4 { if d.0 { d.2.data } else { d.1.data } }
-"#,
-    )?;
+    let directory = testdata::path("dslx_stitch_pipeline");
     let emitted = stdout(
-        directory.path(),
+        &directory,
         &[
             "dslx-stitch-pipeline",
             "--output-format",
@@ -259,37 +248,15 @@ fn pipe_cycle2(d: Decoded) -> u4 { if d.0 { d.2.data } else { d.1.data } }
 #[test_case(false; "active_high")]
 #[test_case(true; "active_low")]
 fn packed_stage_arguments_bubbles_and_synchronous_reset(reset_active_low: bool) {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(
-        directory.path().join("pipe.x"),
-        r#"fn split(samples: u4[2]) -> (u3, u5) {
-    (samples[u32:0] as u3, samples[u32:1] as u5)
-}
-fn join_bits(lo: u3, hi: u5) -> u8 { lo ++ hi }
-fn combine(lo: u3, hi: u5) -> u8 { join_bits(lo, hi) }"#,
-    )
-    .unwrap();
-    fs::write(
-        directory.path().join("pipe.toml"),
-        format!(
-            r#"dslx_input_file = "pipe.x"
-stages = ["split", "combine"]
-output_module_name = "repacked"
-clock_name = "sample_clk"
-input_valid_signal = "present"
-output_valid_signal = "ready_out"
-reset = "rst"
-reset_active_low = {reset_active_low}"#
-        ),
-    )
-    .unwrap();
+    let directory = testdata::path("dslx_stitch_pipeline");
+    let spec = if reset_active_low {
+        "--spec=pipe_active_low.toml"
+    } else {
+        "--spec=pipe_active_high.toml"
+    };
     let ir = stdout(
-        directory.path(),
-        &[
-            "dslx-stitch-pipeline",
-            "--spec=pipe.toml",
-            "--output-format=block-ir",
-        ],
+        &directory,
+        &["dslx-stitch-pipeline", spec, "--output-format=block-ir"],
     )
     .unwrap();
     let rtl = render_block(&ir).unwrap();
@@ -355,14 +322,9 @@ reset_active_low = {reset_active_low}"#
 
 #[test]
 fn packed_tuple_with_an_empty_array_round_trips_through_a_stage() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(
-        directory.path().join("empty_array.x"),
-        "fn echo(x: (u4[0], u4)) -> (u4[0], u4) { x }",
-    )
-    .unwrap();
+    let directory = testdata::path("dslx_stitch_pipeline");
     let ir = stdout(
-        directory.path(),
+        &directory,
         &[
             "dslx-stitch-pipeline",
             "--output-format=block-ir",
@@ -391,14 +353,9 @@ fn packed_tuple_with_an_empty_array_round_trips_through_a_stage() {
 
 #[test]
 fn a_nullary_stage_without_valid_needs_no_input_register() {
-    let directory = tempfile::tempdir().unwrap();
-    fs::write(
-        directory.path().join("constant.x"),
-        "fn seed() -> u8 { u8:73 }",
-    )
-    .unwrap();
+    let directory = testdata::path("dslx_stitch_pipeline");
     let ir = stdout(
-        directory.path(),
+        &directory,
         &[
             "dslx-stitch-pipeline",
             "--output-format=block-ir",

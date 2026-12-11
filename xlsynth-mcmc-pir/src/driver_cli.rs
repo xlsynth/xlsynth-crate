@@ -1792,6 +1792,12 @@ mod tests {
     use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
     use xlsynth_mcmc::multichain::ChainStrategy;
 
+    fn test_input(relative: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/testdata/driver_cli")
+            .join(relative)
+    }
+
     #[test]
     fn parser_uses_canonical_g8r_defaults() {
         let matches = super::add_pir_mcmc_args(clap::Command::new("test"))
@@ -2017,19 +2023,8 @@ top fn main(x: bits[8] id=1) -> bits[8] {
 
     #[test]
     fn reports_when_best_result_remains_infeasible() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
-
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#,
-        )
-        .unwrap();
+        let input_path = test_input("reports_when_best_result_remains_infeasible/sample.ir");
 
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
@@ -2065,19 +2060,8 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
 
     #[test]
     fn supported_run_emits_minimizable_artifact_directory() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
-
-top fn main(x: bits[1] id=1) -> bits[1] {
-  ret identity.2: bits[1] = identity(x, id=2)
-}
-"#,
-        )
-        .unwrap();
+        let input_path = test_input("supported_run_emits_minimizable_artifact_directory/sample.ir");
 
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
@@ -2121,7 +2105,6 @@ top fn main(x: bits[1] id=1) -> bits[1] {
 
     #[test]
     fn postprocessed_run_emits_post_artifacts_and_lineage() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
         let hook_dir = tempdir().unwrap();
         let hook = write_executable_script(
@@ -2129,17 +2112,7 @@ top fn main(x: bits[1] id=1) -> bits[1] {
             "identity.sh",
             "#!/bin/sh\ncp \"$1\" \"$3\"\n",
         );
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
-
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#,
-        )
-        .unwrap();
+        let input_path = test_input("reports_when_best_result_remains_infeasible/sample.ir");
 
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
@@ -2180,7 +2153,6 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
 
     #[test]
     fn postprocessed_run_omits_graph_le_when_disabled() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
         let hook_dir = tempdir().unwrap();
         let hook = write_executable_script(
@@ -2188,17 +2160,8 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
             "identity.sh",
             "#!/bin/sh\ncp \"$1\" \"$3\"\n",
         );
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
+        let input_path = test_input("reports_when_best_result_remains_infeasible/sample.ir");
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#,
-        )
-        .unwrap();
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
             top: None,
@@ -2236,7 +2199,6 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
 
     #[test]
     fn postprocessed_run_keeps_graph_le_when_objective_requires_it() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
         let hook_dir = tempdir().unwrap();
         let hook = write_executable_script(
@@ -2244,17 +2206,8 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
             "identity.sh",
             "#!/bin/sh\ncp \"$1\" \"$3\"\n",
         );
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
+        let input_path = test_input("reports_when_best_result_remains_infeasible/sample.ir");
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#,
-        )
-        .unwrap();
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
             top: None,
@@ -2292,19 +2245,9 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
 
     #[test]
     fn raw_run_keeps_graph_le_when_objective_requires_it() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
+        let input_path = test_input("reports_when_best_result_remains_infeasible/sample.ir");
 
-top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
-  ret and.3: bits[1] = and(a, b, id=3)
-}
-"#,
-        )
-        .unwrap();
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),
             top: None,
@@ -2342,19 +2285,8 @@ top fn main(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
 
     #[test]
     fn unsupported_run_reports_artifact_skip() {
-        let input_dir = tempdir().unwrap();
         let output_dir = tempdir().unwrap();
-        let input_path = input_dir.path().join("sample.ir");
-        fs::write(
-            &input_path,
-            r#"package sample
-
-top fn main(x: bits[1] id=1) -> bits[1] {
-  ret identity.2: bits[1] = identity(x, id=2)
-}
-"#,
-        )
-        .unwrap();
+        let input_path = test_input("supported_run_emits_minimizable_artifact_directory/sample.ir");
 
         let cli = PirMcmcCliArgs {
             input_path: input_path.display().to_string(),

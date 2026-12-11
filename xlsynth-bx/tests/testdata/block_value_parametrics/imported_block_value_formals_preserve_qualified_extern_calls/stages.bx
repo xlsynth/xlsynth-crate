@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+extern fn chip::step(x: u8) -> u8;
+#[allow(combinational_block)]
+pub block stage<chip: u32>(clk, x: u8) -> u8 { chip::step(x) + (chip as u8) }

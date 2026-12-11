@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+pub enum self:u2 { A=0 } pub enum _:u2 { A=1 } pub enum E:u2 { self=1, _=2 }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 use test_case::test_case;
 
@@ -34,10 +36,10 @@ fn test_dslx2pipeline_output_ir_files(use_tool_path: bool) {
     std::fs::write(&toolchain_toml, toolchain_toml_contents).unwrap();
 
     // Simple DSLX function: add1.
-    let dslx_source = "fn main(x: u32) -> u32 { x + u32:1 }";
+
     let tmp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = tmp_dir.path().join("add1.x");
-    std::fs::write(&dslx_path, dslx_source).unwrap();
+    let dslx_path =
+        testdata::path("driver_dslx2pipeline_test/dslx2pipeline_output_ir_files/add1.x");
 
     // Paths for the IR artifacts.
     let unopt_path = tmp_dir.path().join("unopt.ir");

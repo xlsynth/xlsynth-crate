@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+library (test) {
+  time_unit : "1ns";
+  lu_table_template (tmpl) { variable_1 : input_net_transition; index_1 ("0.1"); }
+  cell (INV) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A";
+      timing () { related_pin : "A"; timing_type : combinational;
+        timing_sense : negative_unate; cell_rise (tmpl) { values ("0.4"); } }
+    }
+  }
+  cell (INVx2) {
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; }
+  }
+  cell (INVx8) {
+    use_for_size_only : true;
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; }
+  }
+  cell (INVx9) {
+    dont_use : true;
+    pin (A) { direction : input; }
+    pin (Y) { direction : output; function : "!A"; }
+  }
+  cell (NAND2) {
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A*B)"; }
+  }
+  cell (NAND2x2) {
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A*B)"; }
+  }
+  cell (NAND2x8) {
+    use_for_size_only : true;
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A*B)"; }
+  }
+  cell (NAND2x9) {
+    dont_use : true;
+    pin (A) { direction : input; } pin (B) { direction : input; }
+    pin (Y) { direction : output; function : "!(A*B)"; }
+  }
+}

@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 #[test]
 fn test_native_irvals_wide_aggregates_across_eval_modes() {
     let dir = tempfile::tempdir().unwrap();
-    let dslx_path = dir.path().join("wide.x");
-    std::fs::write(
-        &dslx_path,
-        r#"fn f(x: uN[129], ys: u4[2]) -> (uN[129], u4[2]) {
-    assert!(ys[u32:0] == u4:3, "first_is_three");
-    (x, ys)
-}"#,
-    )
-    .unwrap();
+    let dslx_path =
+        testdata::path("dslx_fn_eval_test/native_irvals_wide_aggregates_across_eval_modes/wide.x");
+
     let irvals_path = dir.path().join("input.irvals");
     for input in [
         "(bits[129]:0x1_0000_0000_0000_0000, [bits[4]:3, bits[4]:4])\n",
@@ -50,14 +46,10 @@ fn test_native_irvals_wide_aggregates_across_eval_modes() {
 fn test_dslx_fn_eval_add() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    // Create a temporary directory for inputs.
     let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_fn_eval_add");
     let dir = tmp.path();
 
-    // Write DSLX file.
-    let dslx_path = dir.join("add.x");
-    let dslx_src = r#"fn add(a: u32, b: u32) -> u32 { a + b }"#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path = testdata::path("dslx_fn_eval_test/dslx_fn_eval_add/add.x");
 
     // Write .irvals file (each line a tuple of inputs).
     let irvals_path = dir.join("inputs.irvals");
@@ -91,8 +83,8 @@ fn test_dslx_fn_eval_accepts_named_irvals_and_rejects_wrong_names() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_fn_eval_named");
     let dir = tmp.path();
-    let dslx_path = dir.join("add.x");
-    std::fs::write(&dslx_path, "fn add(a: u32, b: u32) -> u32 { a + b }").expect("write dslx");
+    let dslx_path = testdata::path("dslx_fn_eval_test/dslx_fn_eval_add/add.x");
+
     let irvals_path = dir.join("inputs.irvals");
     std::fs::write(
         &irvals_path,
@@ -145,9 +137,7 @@ fn test_dslx_fn_eval_unary_requires_tuple() {
     let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_fn_eval_unary_tuple");
     let dir = tmp.path();
 
-    let dslx_path = dir.join("id.x");
-    let dslx_src = r#"fn id(x: u32) -> u32 { x }"#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path = testdata::path("dslx_fn_eval_test/dslx_fn_eval_unary_requires_tuple/id.x");
 
     // Case 1: bare value should error.
     let irvals_path1 = dir.join("inputs1.irvals");
@@ -189,14 +179,11 @@ fn test_dslx_fn_eval_unary_requires_tuple() {
 fn test_dslx_fn_eval_pir_interp_dump_node_values() {
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
 
-    // Create a temporary directory for inputs.
     let tmp = xlsynth_test_helpers::make_test_tmpdir("dslx_fn_eval_pir_dump_node_values");
     let dir = tmp.path();
 
-    // Write DSLX file.
-    let dslx_path = dir.join("add1.x");
-    let dslx_src = r#"fn add1(x: u32) -> u32 { x + u32:1 }"#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path =
+        testdata::path("dslx_fn_eval_test/dslx_fn_eval_pir_interp_dump_node_values/add1.x");
 
     // Write .irvals file (each line a tuple of inputs).
     let irvals_path = dir.join("inputs.irvals");

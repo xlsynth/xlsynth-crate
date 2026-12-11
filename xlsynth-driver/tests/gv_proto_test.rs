@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -28,20 +30,10 @@ fn convert(name: &str, input: &Path, output: Option<&Path>) -> Result<Vec<u8>> {
 #[test]
 fn round_trips_mapped_hierarchy_via_files_and_stdout() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let gv = dir.path().join("design.gv");
+    let gv =
+        testdata::path("gv_proto_test/round_trips_mapped_hierarchy_via_files_and_stdout/design.gv");
     let pb = dir.path().join("design.pb");
     let restored = dir.path().join("restored.gv");
-    std::fs::write(
-        &gv,
-        r#"`timescale 1ns/1ps module leaf(input [3:0] a, output y); INV gate0(.A(a[2]), .Y(y)); endmodule
-module top(input [1:0] a, output y);
-  wire [3:0] bus;
-  assign bus = {a, 2'H1};
-  (* note = "literal: \" *) // text" *) leaf inst(.a(bus), .y(from_leaf));
-  (* note = "trailing backslash: \\" *) assign y = from_leaf;
-endmodule
-"#,
-    )?;
 
     assert!(convert("gv2pb", &gv, Some(&pb))?.is_empty());
     assert_eq!(std::fs::read(&pb)?, convert("gv2pb", &gv, None)?);
@@ -90,12 +82,10 @@ fn rejects_unrepresentable_gv_before_replacing_output() -> Result<()> {
 #[test]
 fn round_trips_octal_digits_at_the_declared_width() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let gv = dir.path().join("octal.gv");
+    let gv =
+        testdata::path("gv_proto_test/round_trips_octal_digits_at_the_declared_width/octal.gv");
     let pb = dir.path().join("octal.pb");
-    std::fs::write(
-        &gv,
-        "module top(output [7:0] y); (* value = 8'o70 *) assign y = 8'O4_70; endmodule",
-    )?;
+
     convert("gv2pb", &gv, Some(&pb))?;
     let text = String::from_utf8(convert("pb2gv", &pb, None)?)?;
     assert_eq!(

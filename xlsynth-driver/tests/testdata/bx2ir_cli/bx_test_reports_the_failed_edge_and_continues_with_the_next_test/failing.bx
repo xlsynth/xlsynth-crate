@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+block capture(clk, d: u8) -> u8 {
+    reg q: u8 = u8:0;
+    q := d;
+    q
+}
+
+#[test]
+block wrong_output() {
+    reg drive: u8 = u8:0;
+    let output = capture(drive);
+    tick!(rst: true);
+    drive := u8:42;
+    tick!();
+    assert_eq(output, u8:41);
+}
+
+#[test]
+fn still_runs() { assert!(true); }

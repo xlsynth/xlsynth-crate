@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+fn main(x: bits[4] id=1) -> bits[5] {
+  oh_t: bits[5] = one_hot(x, lsb_prio=true, id=2)
+  oh_f: bits[5] = one_hot(x, lsb_prio=false, id=3)
+  ret out: bits[5] = xor(oh_t, oh_f, id=4)
+}

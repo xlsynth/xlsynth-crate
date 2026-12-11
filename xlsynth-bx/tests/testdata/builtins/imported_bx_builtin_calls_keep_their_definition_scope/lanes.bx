@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub const FIRST = rev(u8:1);
+pub fn reversed(x: u8) -> u8 { rev(x) }

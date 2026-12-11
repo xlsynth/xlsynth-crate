@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package test
+
+top fn main(x: bits[1] id=1, y: bits[1] id=2, z: bits[1] id=3) -> bits[1] {
+  n: bits[1] = and(x, y, id=4)
+  ret out: bits[1] = or(n, z, id=5)
+}

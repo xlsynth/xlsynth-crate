@@ -221,20 +221,20 @@ fn non_bits_subjects_unknown_attributes_and_shadowed_names_are_rejected() {
 
 #[test]
 fn qualified_type_attributes_require_a_visible_type() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let library = "type Hidden=u8; pub type Word=u8; pub fn id(x:u8)->u8 { x }";
-    fs::write(dir.path().join("wire.x"), library)?;
-    fs::write(dir.path().join("bus.bx"), library)?;
+    let dir = crate::testdata::path(
+        "bit_type_attributes/qualified_type_attributes_require_a_visible_type",
+    );
+
     for suffix in ["Hidden::MAX", "Missing::MAX", "id::ZERO", "Word::UNKNOWN"] {
         let native = format!("import wire; fn sample()->u8 {{ wire::{suffix} }}");
         assert!(
-            compile_dslx_module(&native, &[dir.path()]).is_err(),
+            compile_dslx_module(&native, &[dir.as_path()]).is_err(),
             "{native}"
         );
         for module in ["wire", "bus"] {
             let bx = format!("use {module}; fn sample()->u8 {{ {module}::{suffix} }}");
             assert!(
-                check_source_with_options(&bx, &search_paths(&[dir.path()])).is_err(),
+                check_source_with_options(&bx, &search_paths(&[dir.as_path()])).is_err(),
                 "{bx}"
             );
         }
@@ -242,7 +242,7 @@ fn qualified_type_attributes_require_a_visible_type() -> Result<(), Box<dyn Erro
     for module in ["wire", "bus"] {
         let bx = format!("use {module}; fn sample({module}:u8)->u8 {{ {module}::Word::MAX }}");
         assert!(
-            check_source_with_options(&bx, &search_paths(&[dir.path()])).is_err(),
+            check_source_with_options(&bx, &search_paths(&[dir.as_path()])).is_err(),
             "{bx}"
         );
     }

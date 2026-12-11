@@ -2,15 +2,17 @@
 
 //! CLI validation tests for `dslx-stitch-pipeline` flags.
 
+mod testdata;
+
 #[test]
 fn test_mutual_exclusion_dslx_top_and_stages() {
     let _ = env_logger::builder().is_test(true).try_init();
 
     // Minimal DSLX with one stage function.
-    let dslx = "fn foo_cycle0(x: u32) -> u32 { x }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+
+    let dslx_path = testdata::path(
+        "dslx_stitch_pipeline_flags_test/mutual_exclusion_dslx_top_and_stages/foo.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let out = std::process::Command::new(driver)
@@ -41,10 +43,9 @@ fn test_mutual_exclusion_dslx_top_and_stages() {
 fn test_stages_requires_output_module_name() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn foo_cycle0(x: u32) -> u32 { x }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = testdata::path(
+        "dslx_stitch_pipeline_flags_test/mutual_exclusion_dslx_top_and_stages/foo.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let out = std::process::Command::new(driver)
@@ -72,10 +73,9 @@ fn test_stages_requires_output_module_name() {
 fn test_output_module_name_controls_wrapper_name() {
     let _ = env_logger::builder().is_test(true).try_init();
 
-    let dslx = "fn foo_cycle0(x: u32) -> u32 { x }";
-    let temp_dir = tempfile::tempdir().unwrap();
-    let dslx_path = temp_dir.path().join("foo.x");
-    std::fs::write(&dslx_path, dslx).unwrap();
+    let dslx_path = testdata::path(
+        "dslx_stitch_pipeline_flags_test/mutual_exclusion_dslx_top_and_stages/foo.x",
+    );
 
     let driver = env!("CARGO_BIN_EXE_xlsynth-driver");
     let out = std::process::Command::new(driver)

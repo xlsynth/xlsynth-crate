@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use xlsynth_pir::{IrBits, IrValue};
 
 use xlsynth_g8r::aig_sim::sequential::{self, SequentialState};
@@ -36,33 +38,13 @@ fn write_fixture(
 
 #[test]
 fn labeled_netlist_aig_accepts_an_in_memory_liberty_model() {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("design.gv");
-    let liberty_path = temp_dir.path().join("cells.lib");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module top (a, y);
-  input a;
-  output y;
-  INV u_inv (.A(a), .Y(y));
-endmodule
-"#,
-    )
-    .expect("write netlist");
-    std::fs::write(
-        &liberty_path,
-        r#"
-library (test) {
-  cell (INV) {
-    area: 1;
-    pin (A) { direction: input; }
-    pin (Y) { direction: output; function: "!A"; }
-  }
-}
-"#,
-    )
-    .expect("write liberty");
+    let netlist_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_accepts_an_in_memory_liberty_model/design.gv",
+    );
+    let liberty_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_accepts_an_in_memory_liberty_model/cells.lib",
+    );
+
     let liberty = parse_liberty_files_with_payload_options(
         &[&liberty_path],
         LibertyPayloadOptions {
@@ -83,17 +65,10 @@ library (test) {
 
 #[test]
 fn labeled_netlist_aig_accepts_a_module_without_outputs() {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("design.gv");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module top (a);
-  input a;
-endmodule
-"#,
-    )
-    .expect("write netlist");
+    let netlist_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_accepts_a_module_without_outputs/design.gv",
+    );
+
     let model = load_labeled_netlist_aig_with_liberty(
         &netlist_path,
         &Library::default(),
@@ -316,18 +291,10 @@ endmodule
 
 #[test]
 fn sequential_port_labels_use_the_declared_range_across_tran_aliases() {
-    let directory = tempfile::tempdir().unwrap();
-    let netlist_path = directory.path().join("design.gv");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module top(input [2:3] a, output [1:0] y);
-  tran (a[3], y[0]);
-  tran (a[2], y[1]);
-endmodule
-"#,
-    )
-    .unwrap();
+    let netlist_path = testdata::path(
+        "gv_eval_test/sequential_port_labels_use_the_declared_range_across_tran_aliases/design.gv",
+    );
+
     let model = load_labeled_sequential_netlist_aig_with_liberty(
         &netlist_path,
         &Library::default(),
@@ -2600,24 +2567,10 @@ endmodule
 
 #[test]
 fn labeled_netlist_aig_reports_unknown_child_ports_in_source_order() {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("design.gv");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module child (a, y);
-  input a;
-  output y;
-endmodule
+    let netlist_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_reports_unknown_child_ports_in_source_order/design.gv",
+    );
 
-module top (a, y);
-  input a;
-  output y;
-  child u_child (.zeta(a), .alpha(a), .a(a), .y(y));
-endmodule
-"#,
-    )
-    .expect("write netlist");
     let error = load_labeled_netlist_aig_with_liberty(
         &netlist_path,
         &Library::default(),
@@ -2635,24 +2588,10 @@ endmodule
 
 #[test]
 fn labeled_netlist_aig_rejects_unconnected_child_inout_ports() {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("design.gv");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module child (io, y);
-  inout io;
-  output y;
-  assign y = 1'b0;
-endmodule
+    let netlist_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_rejects_unconnected_child_inout_ports/design.gv",
+    );
 
-module top (y);
-  output y;
-  child u_child (.io(), .y(y));
-endmodule
-"#,
-    )
-    .expect("write netlist");
     let error = load_labeled_netlist_aig_with_liberty(
         &netlist_path,
         &Library::default(),
@@ -2816,19 +2755,10 @@ endmodule
 
 #[test]
 fn labeled_netlist_aig_rejects_recursive_module_hierarchy() {
-    let temp_dir = tempfile::tempdir().expect("create temp dir");
-    let netlist_path = temp_dir.path().join("design.gv");
-    std::fs::write(
-        &netlist_path,
-        r#"
-module top (a, y);
-  input a;
-  output y;
-  top recurse (.a(a), .y(y));
-endmodule
-"#,
-    )
-    .expect("write recursive netlist");
+    let netlist_path = testdata::path(
+        "gv_eval_test/labeled_netlist_aig_rejects_recursive_module_hierarchy/design.gv",
+    );
+
     let error = load_labeled_netlist_aig_with_liberty(
         &netlist_path,
         &Library::default(),

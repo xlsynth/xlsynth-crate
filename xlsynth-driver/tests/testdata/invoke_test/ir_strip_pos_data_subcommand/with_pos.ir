@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
+package pos_pkg
+file_number 0 "foo.x"
+
+top fn main() -> bits[32] {
+  ret literal.1: bits[32] = literal(value=1, id=1, pos=[(0,0,0)])
+}

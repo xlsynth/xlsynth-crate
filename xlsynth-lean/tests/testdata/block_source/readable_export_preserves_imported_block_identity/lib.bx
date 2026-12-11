@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+pub block counter(clk) -> u8 { reg n: u8 = 1; n := n + u8:1; n }

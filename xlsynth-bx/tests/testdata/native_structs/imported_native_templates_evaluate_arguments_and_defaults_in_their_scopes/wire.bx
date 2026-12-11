@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const BASE = u32:2;
+struct Data<W: u32> { value: uN[W] }
+pub struct Packet<N: u32 = {BASE}, W: u32 = {N + BASE}> { data: Data<W> }
+pub fn default_packet(x: u4) -> Packet<> { Packet<> { data: Data<4> { value: x } } }
+pub fn widened(x: u5) -> Packet<3> { Packet<3> { data: Data<5> { value: x } } }
+pub fn read(p: Packet<3>) -> u5 { p.data.value }

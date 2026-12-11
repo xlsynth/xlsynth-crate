@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+module top(input a, output [5:0] y);
+  BUF inst(.A({cell_input}), .Y(cell_output));
+  tran(tran_left, a);
+  tran(a, tran_right);
+  assign {alias_net} = a;
+  assign y = {cell_input, cell_output, tran_left, tran_right, alias_net, later_wire};
+  wire later_wire;
+endmodule

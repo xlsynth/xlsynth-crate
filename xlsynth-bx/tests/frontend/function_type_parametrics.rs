@@ -108,17 +108,10 @@ const WIDTH = (measure<extend>(u8:0), pair_width<pair>());
 #[test]
 fn imported_callback_results_constrain_locals_through_type_defaults() -> Result<(), Box<dyn Error>>
 {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("oracle.x"),
-        r#"
-pub fn fixed() -> u13 { u13:0 }
-pub fn echo<N:u32>(x:uN[N]) -> uN[N] { x }
-struct Packet { payload:u11 }
-pub type Wire = Packet;
-pub fn packet<N:u32>(x:uN[N]) -> Wire { Packet { payload:x as u11 } }
-"#,
-    )?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/imported_callback_results_constrain_locals_through_type_defaults",
+    );
+
     let source = r#"
 use oracle;
 fn keep<A, F:fn()->A, T:type=A>(x:T)->T { x }
@@ -138,7 +131,7 @@ fn probe()->(u32,u32,u32) {
 }
 const ANSWER=probe();
 "#;
-    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(source, &search_paths(&[dir.as_path()]))?;
     assert_eq!(
         checked.constants()[0].value,
         IrValue::parse_typed("(bits[32]:8190, bits[32]:510, bits[32]:2047)")?
@@ -149,16 +142,10 @@ const ANSWER=probe();
 #[test]
 fn native_callbacks_take_nominal_input_witnesses_from_the_calling_body()
 -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("oracle.x"),
-        r#"#![feature(generics)]
-pub struct Word { payload:u7 }
-pub fn make() -> Word { Word { payload:u7:0 } }
-pub fn filled<N:u32>() -> Word { Word { payload:N as u7 } }
-pub fn measure<T:type>(value:T) -> u13 { u13:0 }
-"#,
-    )?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/native_callbacks_take_nominal_input_witnesses_from_the_calling_body",
+    );
+
     let source = r#"
 use oracle;
 fn keep<B,A,F:fn(B)->A,T:type=A>(w:B,x:T)->T { x }
@@ -186,7 +173,7 @@ fn probe()->(u32,u32,u32,u32,u32) {
 }
 const OBSERVED=probe();
 "#;
-    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(source, &search_paths(&[dir.as_path()]))?;
     assert_eq!(
         checked.constants()[0].value,
         IrValue::parse_typed(
@@ -259,8 +246,10 @@ fn forward_type_and_value_default_cycles_require_an_independent_binding()
 
 #[test]
 fn an_imported_dslx_default_constrains_a_local_before_its_call() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(dir.path().join("wire.x"), "pub type Word = u11;")?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/an_imported_dslx_default_constrains_a_local_before_its_call",
+    );
+
     let source = r#"
 use wire;
 fn keep<T:type = wire::Word>(x:T) -> T { x }
@@ -273,7 +262,7 @@ fn probe() -> u32 {
 }
 const ANSWER = probe();
 "#;
-    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(source, &search_paths(&[dir.as_path()]))?;
     assert_eq!(checked.constants()[0].value, IrValue::make_ubits(32, 2046)?);
     Ok(())
 }
@@ -331,11 +320,10 @@ const ANSWER = probe();
 
 #[test]
 fn an_imported_record_annotation_types_an_earlier_factory() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("records.x"),
-        "pub struct Word<N:u32, M:u32={N}> { value:uN[M] }",
-    )?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/an_imported_record_annotation_types_an_earlier_factory",
+    );
+
     let source = r#"
 use records;
 struct Local { valid:bool }
@@ -361,13 +349,13 @@ fn run() -> (u8,u9) {{
 const OK = run();
 "#
         );
-        let module = check_source_with_options(&source, &search_paths(&[dir.path()]))?;
+        let module = check_source_with_options(&source, &search_paths(&[dir.as_path()]))?;
         assert_eq!(
             module.constants()[0].value,
             IrValue::parse_typed("(bits[8]:0, bits[9]:0)")?
         );
     }
-    let checked = check_source_with_options(source, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(source, &search_paths(&[dir.as_path()]))?;
     let package = lower_module(&checked, empty_package("records"), ResetBehavior::default())?;
     let probe = package.get_fn("probe").ok_or("missing probe")?;
     assert_eq!(
@@ -472,11 +460,10 @@ fn array_factory_result_can_infer_its_element_from_an_indexed_use() -> Result<()
 
 #[test]
 fn expected_register_type_specializes_a_library_factory() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("factory.bx"),
-        "pub fn cleared<T>() -> T { zero!<T>() }",
-    )?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/expected_register_type_specializes_a_library_factory",
+    );
+
     let bx = r#"
 use factory::cleared;
 struct MyType { valid: bool, data: u8 }
@@ -486,7 +473,7 @@ pub block capture(clk, input: MyType) -> MyType {
     thing
 }
 "#;
-    let checked = check_source_with_options(bx, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(bx, &search_paths(&[dir.as_path()]))?;
     let package = lower_module(&checked, empty_package("design"), ResetBehavior::default())?;
     let block = package.get_top_block().ok_or("missing capture block")?;
     assert_eq!(
@@ -617,17 +604,10 @@ fn choose(flag: bool) -> u32 {
 #[test]
 fn mixed_dimension_witnesses_use_concrete_fields_in_the_callee_scope() -> Result<(), Box<dyn Error>>
 {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("library.bx"),
-        r#"
-struct Payload { data: u8 }
-pub fn pick<T, N: u32>(xs: (Payload, T, uN[N])[1]) -> (T, u8, u32) {
-    let row = xs[u32:0];
-    (row.1, row.0.data, N)
-}
-"#,
-    )?;
+    let dir = crate::testdata::path(
+        "function_type_parametrics/mixed_dimension_witnesses_use_concrete_fields_in_the_callee_scope",
+    );
+
     let helpers = r#"
 use library::pick;
 struct Payload { flag: bool }
@@ -641,7 +621,7 @@ fn fixed<N: u32>(arg: (u8, uN[N])) -> u8 { arg.0 }
             "(fixed((zero!(), u16:3)), pick([(zero!(), zero!(), u16:4)]))",
         )
     );
-    let checked = check_source_with_options(&source, &search_paths(&[dir.path()]))?;
+    let checked = check_source_with_options(&source, &search_paths(&[dir.as_path()]))?;
     assert_eq!(
         BlockEvaluator::lower(&checked, &source)?.evaluate(&[])?,
         IrValue::parse_typed("(bits[8]:0, (bits[8]:0, bits[8]:0, bits[32]:16))")?
@@ -885,15 +865,11 @@ const WIDTHS = (alias_width<word>((7,u8:0)), supplied<u3:1,three>((7,u8:0)));
 #[test]
 fn unselected_constexpr_arms_leave_the_callback_result_type_unconstrained()
 -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("oracle.x"),
-        r#"
-pub fn echo<N: u32>(x: uN[N]) -> uN[N] { x }
-pub fn widen<N: u32>(x: uN[N]) -> uN[N + u32:5] { x as uN[N + u32:5] }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "function_type_parametrics/unselected_constexpr_arms_leave_the_callback_result_type_unconstrained",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let source = r#"
 use oracle;
 fn word(x: u3) -> u8 { x as u8 }
@@ -1148,12 +1124,11 @@ const RESULT = apply<ret>(u16:0x1234);
 
 #[test]
 fn extern_and_imported_callback_results_bind_successive_types() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("words.x"),
-        "pub fn describe<N:u32>(x:uN[N])->(uN[N],u32) { (!x,N) }",
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "function_type_parametrics/extern_and_imported_callback_results_bind_successive_types",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let bx = r#"
 use words;
 struct Packet { valid:bool, payload:u8 }

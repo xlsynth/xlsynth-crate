@@ -1,0 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+top fn main(x: bits[2] id=1) -> bits[1] {
+  x0: bits[1] = bit_slice(x, start=0, width=1, id=2)
+  x1: bits[1] = bit_slice(x, start=1, width=1, id=3)
+  ret and.4: bits[1] = and(x0, x1, id=4)
+}

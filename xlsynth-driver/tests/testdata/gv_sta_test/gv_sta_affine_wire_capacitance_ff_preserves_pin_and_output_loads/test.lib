@@ -1,0 +1,16 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+library(test) {
+ time_unit : "1ns"; capacitive_load_unit(1,pf);
+ lu_table_template(t) { variable_1: total_output_net_capacitance; index_1("0,4"); }
+ cell(BUF) {
+  area:1;
+  pin(A) { direction:input; capacitance:1; }
+  pin(Y) { direction:output; function:"A";
+   timing() { related_pin:"A"; timing_sense:positive_unate;
+    cell_rise(t) { values("0,4"); } cell_fall(t) { values("0,4"); }
+    rise_transition(t) { values("0,4"); } fall_transition(t) { values("0,4"); }
+   }
+  }
+ }
+}

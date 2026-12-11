@@ -159,11 +159,13 @@ fn sample(x:u8, y:u8)->(bool, s8) {
 
 #[test]
 fn enum_value_paths_follow_dslx_identifier_rules() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    let declarations =
-        "pub enum self:u2 { A=0 } pub enum _:u2 { A=1 } pub enum E:u2 { self=1, _=2 }";
-    fs::write(dir.path().join("protocol.bx"), declarations)?;
-    let options = search_paths(&[dir.path()]);
+    let dir =
+        crate::testdata::path("imported_structs/enum_value_paths_follow_dslx_identifier_rules");
+    let declarations = include_str!(
+        "../testdata/imported_structs/enum_value_paths_follow_dslx_identifier_rules/protocol.bx"
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     for (uses, path, valid) in [
         ("", "_::A", false),
         ("", "E::self", false),
@@ -184,12 +186,11 @@ fn enum_value_paths_follow_dslx_identifier_rules() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn reflected_enum_names_require_a_visible_use_binding() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("protocol.x"),
-        "pub enum Mode:u2 { Idle=0, Busy=1 } pub fn get()->Mode { Mode::Busy }",
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "imported_structs/reflected_enum_names_require_a_visible_use_binding",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     for body in [
         "get() == protocol::Mode::Busy",
         "protocol::Mode::Busy == get()",
@@ -349,18 +350,11 @@ block sample(clk, x: first::Mode) -> (bool, bool) {
 
 #[test]
 fn nul_character_literals_preserve_imported_dslx_comparisons() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        r#"
-pub enum Mode:u2 { A=0, B=3 }
-fn copy<N:u32>(x:uN[N])->uN[N] { x }
-pub fn safe(x:Mode)->bool { let _ = '\x00'; (x as u2) < u2:1 }
-pub fn shift(x:Mode)->u2 { let _ = '\x00'; (x as u2) >> u1:1 }
-pub fn sibling(x:Mode)->bool { copy<u32:2>(x as u2) >= u2:1 }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "imported_structs/nul_character_literals_preserve_imported_dslx_comparisons",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     let bx = "use ops; block sample(clk,x:ops::Mode)->(bool,u2,bool) { (ops::safe(x), ops::shift(x), ops::sibling(x)) }";
     let checked = check_module_with_options(&parse_module(bx)?, &options)?;
     assert_eq!(
@@ -396,32 +390,17 @@ fn imported_enum_order_diagnostic_uses_the_original_byte_columns() -> Result<(),
 
 #[test]
 fn imported_constants_can_order_enum_backing_values() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        r#"
-pub enum Mode : u2 { A = 0, B = 1 }
-pub fn before(a:Mode, b:Mode)->bool { (a as u2) < (b as u2) }
-"#,
-    )?;
-    fs::write(
-        dir.path().join("constants.x"),
-        r#"
-import ops;
-const ORDERED = ops::before(ops::Mode::A, ops::Mode::B);
-const WIDE = if ORDERED { sN[96]:-0x1_0000_0000_0000_0001 } else { sN[96]:0 };
-const_assert!(ORDERED);
-pub fn wide(x:ops::Mode)->sN[96] { if ops::before(x, ops::Mode::B) { WIDE } else { sN[96]:0 } }
-"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir =
+        crate::testdata::path("imported_structs/imported_constants_can_order_enum_backing_values");
+
+    let options = search_paths(&[dir.as_path()]);
     let bx = "use ops; use constants; block sample(clk,x:ops::Mode)->sN[96] { constants::wide(x) }";
     let native =
         "import ops; import constants; fn sample(x:ops::Mode)->sN[96] { constants::wide(x) }";
     let evaluator = ExpressionEvaluator::compile_block(
         bx,
         &options,
-        compile_dslx_module(native, &[dir.path()]),
+        compile_dslx_module(native, &[dir.as_path()]),
     )?;
     for input in [0, 1] {
         evaluator.compare(&[IrValue::make_ubits(2, input)?])?;
@@ -474,55 +453,11 @@ pub fn via<N:u32>(v:uN[N], x:u2)->u2 {{
 
 #[test]
 fn nested_tuple_specializations_retain_their_distinct_shapes() -> Result<(), Box<dyn Error>> {
-    let dir = tempdir()?;
-    fs::write(
-        dir.path().join("ops.x"),
-        r#"#![feature(generics)]
-pub enum Mode : u2 { A=0, B=1 }
-pub fn eq<T: type>(x: T, y: T) -> bool { x == y }
-pub fn hidden(x: Mode) -> (bool, bool) {
-    (
-        eq((x, (u8:0, u8:1), u8:2), (Mode::A, (u8:0, u8:1), u8:2)),
-        eq((x, (u8:0, u8:1, u8:2)), (Mode::B, (u8:0, u8:1, u8:2))),
-    )
-}
-pub fn mapped(x: Mode) -> (bool, bool) {
-    map([x], hidden)[u32:0]
-}
-pub fn lambda(x: Mode) -> (bool, bool) {
-    map([x], |v: Mode| -> (bool,bool) {
-        (
-            eq((v, (u8:0, u8:1), u8:2), (Mode::A, (u8:0, u8:1), u8:2)),
-            eq((v, (u8:0, u8:1, u8:2)), (Mode::B, (u8:0, u8:1, u8:2))),
-        )
-    })[u32:0]
-}
-struct Pair<N:u32> { v:uN[N] }
-impl Pair<N> {
-    fn compare(x:Mode)->(bool,bool) { hidden(x) }
-}
-type Two=Pair<u32:2>;
-pub fn via<N:u32>(v:uN[N], x:Mode)->(bool,bool) {
-    let _ = '\x00';
-    Two::compare(x)
-}
-pub fn mapped_via<N:u32>(v:uN[N], x:Mode)->(bool,bool) {
-    map([x], Two::compare)[u32:0]
-}
-fn ordinary(x:Mode)->bool { x == Mode::A }
-pub fn mapped_ok<N:u32>(v:uN[N], x:Mode)->bool {
-    map([x], ordinary)[u32:0]
-}
-pub fn low_byte<T:type>(x:T)->bool {
-    let b = '\x00';
-    b == u8:0
-}
-pub fn high_byte<T:type>(x:T)->bool {
-    let b = '\xff';
-    b == u8:255
-}"#,
-    )?;
-    let options = search_paths(&[dir.path()]);
+    let dir = crate::testdata::path(
+        "imported_structs/nested_tuple_specializations_retain_their_distinct_shapes",
+    );
+
+    let options = search_paths(&[dir.as_path()]);
     for body in [
         r#"(
             ops::eq((x,(u8:0,u8:1),u8:2), (ops::Mode::A,(u8:0,u8:1),u8:2)),
@@ -1103,25 +1038,13 @@ fn both_frontends_reject_private_names_and_layout_compatible_impostors()
 
 #[test]
 fn same_named_templates_require_the_correct_declared_result() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    let template = r#"
-enum Event { Idle, Data(u8), }
-pub struct Tag<N: u32> { value: u8 }
-pub fn tag<N: u32>(x: Tag<N>) -> u32 { N + (x.value as u32) }
-"#;
-    fs::write(root.path().join("left.x"), template)?;
-    fs::write(root.path().join("right.x"), template)?;
-    fs::write(
-        root.path().join("factory.x"),
-        r#"#![feature(generics)]
-import right;
-pub fn make<T: type = right::Tag<2>>(_x: u8) -> T { zero!<T>() }
-pub fn declared(x: u8) -> right::Tag<2> { right::Tag<2> { value: x } }
-"#,
-    )?;
+    let root = crate::testdata::path(
+        "imported_structs/same_named_templates_require_the_correct_declared_result",
+    );
+
     let source = "use left; use right; use factory; \
         block sample(clk, x: u8) -> u32 { right::tag(factory::make(x)) }";
-    let options = search_paths(&[root.path()]);
+    let options = search_paths(&[root.as_path()]);
     let declared = source.replace("factory::make", "factory::declared");
     let checked = check_module_with_options(&parse_module(&declared)?, &options)?;
     let block = BlockEvaluator::lower(&checked, &declared)?;
@@ -1160,15 +1083,10 @@ fn inferred_parametric_struct_result_exposes_its_specialized_field() -> Result<(
 #[test]
 fn imported_signedness_and_width_follow_the_struct_through_functions_and_blocks()
 -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("words.x"),
-        r#"
-pub struct Word<S: bool, N: u32> { data: xN[S][N] }
-pub fn make<S: bool, N: u32>(x: xN[S][N]) -> Word<S, N> { Word<S, N> { data: x } }
-pub fn widen<S: bool, N: u32>(w: Word<S, N>) -> s16 { w.data as s16 }
-"#,
-    )?;
+    let root = crate::testdata::path(
+        "imported_structs/imported_signedness_and_width_follow_the_struct_through_functions_and_blocks",
+    );
+
     let rebuild = r#"
 fn rebuild<S: bool, N: u32>(w: words::Word<S, N>) -> words::Word<S, N> {
     words::Word<S, N> { data: w.data }
@@ -1179,7 +1097,7 @@ fn rebuild<S: bool, N: u32>(w: words::Word<S, N>) -> words::Word<S, N> {
     (copied.data as s16, words::widen(copied))
 "#;
     let expr = struct_expression(
-        root.path(),
+        root.as_path(),
         &format!(
             "use words; {rebuild}
              block forward<S: bool, N: u32>(clk, w: words::Word<S, N>) -> (s16, s16) {{ {forward_body} }}"
@@ -1211,12 +1129,11 @@ let b = forward<false, 9>(unsigned_word);
 #[test]
 fn dependent_imported_result_exposes_field_names_on_an_unused_block() -> Result<(), Box<dyn Error>>
 {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("words.x"),
-        "pub struct Word<N: u32> { data: uN[N] }",
-    )?;
-    let options = search_paths(&[root.path()]);
+    let root = crate::testdata::path(
+        "imported_structs/dependent_imported_result_exposes_field_names_on_an_unused_block",
+    );
+
+    let options = search_paths(&[root.as_path()]);
     for (binding, ty) in [("use words;", "words::Word"), ("use words::Word;", "Word")] {
         let decl = format!(
             "{binding} block wrap<N: u32>(clk, out: uN[N]) -> {ty}<N> {{ {ty}<N> {{ data: out }} }}
@@ -1237,19 +1154,12 @@ fn dependent_imported_result_exposes_field_names_on_an_unused_block() -> Result<
 #[test]
 fn imported_phantom_boolean_survives_defaults_aliases_and_inferred_results()
 -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("tags.x"),
-        r#"
-pub struct Tagged<W: u32, M: bool = {W == u32:8}> { value: uN[W] }
-pub type Marked = Tagged<8>;
-pub type Plain = Tagged<8, false>;
-pub fn marked<W: u32, M: bool>(_v: Tagged<W, M>) -> bool { M }
-pub fn pair(a: Marked, b: Plain) -> (Plain, Marked[1]) { (b, [a]) }
-"#,
-    )?;
+    let root = crate::testdata::path(
+        "imported_structs/imported_phantom_boolean_survives_defaults_aliases_and_inferred_results",
+    );
+
     let expr = struct_expression(
-        root.path(),
+        root.as_path(),
         "use tags;",
         "import tags;",
         "x: u8",
@@ -1265,7 +1175,7 @@ let p = tags::pair(a, b);
         expr.compare(&[IrValue::make_ubits(8, 7)?])?,
         IrValue::parse_typed("(bits[1]:0,bits[1]:1)")?
     );
-    let paths = [root.path()];
+    let paths = [root.as_path()];
     let options = search_paths(&paths);
     for body in [
         "let p: tags::Plain = a; p.value",
@@ -1290,22 +1200,13 @@ let p = tags::pair(a, b);
 #[test]
 fn imported_parametric_struct_updates_accept_direct_and_let_bound_bases()
 -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("records.x"),
-        r#"
-pub struct Record<N: u32> { value: uN[N], width: u32 }
-fn base<N: u32>() -> Record<N> { Record<N> { value: uN[N]:0, width: N } }
-pub fn direct<N: u32>(value: uN[N]) -> Record<N> { Record<N> { value, ..base<N>() } }
-pub fn bound<N: u32>(value: uN[N]) -> Record<N> {
-    let original = base<N>();
-    Record<N> { value, ..original }
-}
-"#,
-    )?;
+    let root = crate::testdata::path(
+        "imported_structs/imported_parametric_struct_updates_accept_direct_and_let_bound_bases",
+    );
+
     for width in [3, 9] {
         let expr = struct_expression(
-            root.path(),
+            root.as_path(),
             "use records;",
             "import records;",
             &format!("x: u{width}"),
@@ -1485,17 +1386,12 @@ pub block sample(clk, x: u8) -> u8 {
 
 #[test]
 fn dslx_struct_and_field_names_preserve_apostrophes_and_bangs() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("wire.x"),
-        r#"
-enum Event { Idle, Data(u8), }
-pub struct Header' { tag': u8, tag!: u8 }
-pub fn read(h: Header') -> u8 { h.tag' - h.tag! }
-"#,
-    )?;
+    let root = crate::testdata::path(
+        "imported_structs/dslx_struct_and_field_names_preserve_apostrophes_and_bangs",
+    );
+
     let expr = struct_expression(
-        root.path(),
+        root.as_path(),
         "use wire;",
         "import wire;",
         "x: u8",
@@ -1509,10 +1405,11 @@ pub fn read(h: Header') -> u8 { h.tag' - h.tag! }
 
 #[test]
 fn bang_field_followed_by_equality_matches_dslx() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(root.path().join("wire.x"), "pub struct Item { flag!: u8 }")?;
+    let root =
+        crate::testdata::path("imported_structs/bang_field_followed_by_equality_matches_dslx");
+
     let expr = struct_expression(
-        root.path(),
+        root.as_path(),
         "use wire;",
         "import wire;",
         "s: wire::Item, y: u8",
@@ -1531,13 +1428,11 @@ fn bang_field_followed_by_equality_matches_dslx() -> Result<(), Box<dyn Error>> 
 
 #[test]
 fn unused_generic_block_checks_known_imported_struct_arguments() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("words.x"),
-        r#"type Flag = bool;
-pub struct Word<N: u32, W: u32, CODE: uN[W], S: Flag = {false}> { payload: uN[N] }"#,
-    )?;
-    let options = search_paths(&[root.path()]);
+    let root = crate::testdata::path(
+        "imported_structs/unused_generic_block_checks_known_imported_struct_arguments",
+    );
+
+    let options = search_paths(&[root.as_path()]);
     let source = |args: &str| {
         format!(
             "use words;
@@ -1567,21 +1462,11 @@ pub struct Word<N: u32, W: u32, CODE: uN[W], S: Flag = {false}> { payload: uN[N]
 
 #[test]
 fn imported_struct_formal_dependencies_respect_member_names() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("dims.x"),
-        "pub type Flag = bool; pub const W = u32:1;",
-    )?;
-    fs::write(
-        root.path().join("words.x"),
-        r#"import dims;
-struct Settings { Flag: u32 }
-const CFG = Settings { Flag: u32:1 };
-pub struct Alias<Flag: u32, S: dims::Flag> { payload: uN[Flag] }
-pub struct Projection<Flag: u32, S: uN[CFG.Flag]> { payload: uN[Flag] }
-pub struct Dependent<W: u32, S: uN[dims::W * W]> { payload: uN[W] }"#,
-    )?;
-    let options = search_paths(&[root.path()]);
+    let root = crate::testdata::path(
+        "imported_structs/imported_struct_formal_dependencies_respect_member_names",
+    );
+
+    let options = search_paths(&[root.as_path()]);
     let source = |application: &str| {
         format!(
             "use words;

@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+package rm_asserts
+
+fn a(t: token id=1) -> token {
+  ret t: token = param(name=t, id=1)
+}
+
+fn b(t: token id=2) -> token {
+  ret t: token = param(name=t, id=2)
+}

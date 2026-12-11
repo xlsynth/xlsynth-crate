@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub fn last_row(rows: u8[2][2], acc: u8[3]) -> u8[2] {
+    fold(rows, zero!(), |acc: u8[2], x: u8[array_size(acc)]| -> u8[array_size(x)] { x })
+}

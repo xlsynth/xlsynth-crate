@@ -17,14 +17,9 @@ use super::expr_eval::{ExpressionEvaluator, bx_source};
 
 #[test]
 fn imported_bx_builtin_calls_keep_their_definition_scope() -> Result<(), Box<dyn Error>> {
-    let root = tempdir()?;
-    fs::write(
-        root.path().join("lanes.bx"),
-        r#"
-pub const FIRST = rev(u8:1);
-pub fn reversed(x: u8) -> u8 { rev(x) }
-"#,
-    )?;
+    let root =
+        crate::testdata::path("builtins/imported_bx_builtin_calls_keep_their_definition_scope");
+
     let source = r#"
 use lanes;
 fn rev(x: u8) -> u8 { x + u8:1 }
@@ -34,7 +29,7 @@ block sample(clk, x: u8) -> (u8, u8, u8) {
     (lanes::FIRST, lanes::reversed(x), rev(x))
 }
 "#;
-    let options = search_paths(&[root.path()]);
+    let options = search_paths(&[root.as_path()]);
     let package = compile_with_options(
         source,
         empty_package("test"),

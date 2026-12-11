@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prost::Message;
@@ -14,19 +16,11 @@ use xlsynth_test_helpers::compare_golden_text;
 #[test]
 fn reference_buffer_metadata_roundtrips_and_is_validated_after_filtering() {
     let temp = tempfile::tempdir().unwrap();
-    let source = temp.path().join("cells.lib");
+    let source = testdata::path(
+        "lib2proto_test/reference_buffer_metadata_roundtrips_and_is_validated_after_filtering/cells.lib",
+    );
     let policy = temp.path().join("filter.policy");
-    std::fs::write(
-        &source,
-        r#"library(test) {
-        capacitive_load_unit(1, pf);
-        cell(BUF) { area: 1; pin(A) { direction: input; capacitance: 0.0005; }
-            pin(Y) { direction: output; function: "A"; } }
-        cell(INV) { area: 1; pin(A) { direction: input; capacitance: 0.0005; }
-            pin(Y) { direction: output; function: "!A"; } }
-    }"#,
-    )
-    .unwrap();
+
     for extension in ["proto", "textproto"] {
         let output = temp.path().join(format!("cells.{extension}"));
         let result = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
@@ -163,60 +157,11 @@ fn default_output_load_is_optional_independent_and_validated() {
 #[test]
 fn lib2proto_records_generation_metadata_and_info_reports_it() {
     let temp_dir = tempfile::tempdir().expect("create temp directory");
-    let liberty_path = temp_dir.path().join("test.lib");
+    let liberty_path = testdata::path("lib2proto_test/generation_metadata/test.lib");
     let minimal_path = temp_dir.path().join("test.notiming.nopower.proto");
     let full_path = temp_dir.path().join("test.timing.power.proto");
     let full_gz_path = temp_dir.path().join("test.timing.power.proto.gz");
     let full_textproto_path = temp_dir.path().join("test.timing.power.textproto");
-    std::fs::write(
-        &liberty_path,
-        r#"
-library (test) {
-  nom_voltage : 0.7;
-  time_unit : "1ns";
-  capacitive_load_unit (1, pf);
-  voltage_unit : "1V";
-  lu_table_template (timing_tmpl) {
-    variable_1 : input_net_transition;
-    index_1 ("0.1");
-  }
-  power_lut_template (power_tmpl) {
-    variable_1 : input_transition_time;
-    index_1 ("0.1");
-  }
-  cell (INV) {
-    area : 1.0;
-    pin (A) {
-      direction : input;
-      capacitance : 0.1;
-      internal_power () {
-        related_pg_pin : VDD;
-        rise_power (power_tmpl) {
-          values ("0.2");
-        }
-        fall_power (power_tmpl) {
-          values ("0.3");
-        }
-      }
-    }
-    pin (Y) {
-      direction : output;
-      function : "!A";
-      timing () {
-        related_pin : "A";
-        timing_sense : negative_unate;
-        timing_type : combinational;
-        cell_rise (timing_tmpl) {
-          values ("0.4");
-        }
-      }
-    }
-  }
-}
-"#,
-    )
-    .expect("write Liberty input");
-
     let provenance = "asap7 commit abcde1234, generated locally";
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("lib2proto")
@@ -347,47 +292,12 @@ library (test) {
 #[test]
 fn lib2proto_validates_only_retained_payload_classes() {
     let temp_dir = tempfile::tempdir().expect("create temp directory");
-    let invalid_timing_path = temp_dir.path().join("invalid_timing.lib");
-    let invalid_power_path = temp_dir.path().join("invalid_power.lib");
-    std::fs::write(
-        &invalid_timing_path,
-        r#"
-library (invalid_timing) {
-  cell (BUF) {
-    area : 1.0;
-    pin (A) { direction : input; }
-    pin (B) { direction : input; }
-    pin (Y) {
-      direction : output;
-      function : "A";
-      timing () {
-        related_pin : "A B";
-        timing_type : combinational;
-      }
-    }
-  }
-}
-"#,
-    )
-    .expect("write invalid timing Liberty input");
-    std::fs::write(
-        &invalid_power_path,
-        r#"
-library (invalid_power) {
-  cell (INV) {
-    area : 1.0;
-    pin (A) {
-      direction : input;
-      internal_power () {
-        related_pg_pin : VDD;
-      }
-    }
-    pin (Y) { direction : output; function : "!A"; }
-  }
-}
-"#,
-    )
-    .expect("write invalid power Liberty input");
+    let invalid_timing_path = testdata::path(
+        "lib2proto_test/lib2proto_validates_only_retained_payload_classes/invalid_timing.lib",
+    );
+    let invalid_power_path = testdata::path(
+        "lib2proto_test/lib2proto_validates_only_retained_payload_classes/invalid_power.lib",
+    );
 
     let default_output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .arg("lib2proto")
@@ -460,39 +370,11 @@ library (invalid_power) {
 #[test]
 fn lib2proto_applies_ordered_cell_filter_policy() {
     let temp_dir = tempfile::tempdir().expect("create temp directory");
-    let liberty_path = temp_dir.path().join("filter.lib");
+    let liberty_path =
+        testdata::path("lib2proto_test/lib2proto_applies_ordered_cell_filter_policy/filter.lib");
     let policy_path = temp_dir.path().join("filter.policy");
     let output_path = temp_dir.path().join("filtered.notiming.nopower.proto");
-    std::fs::write(
-        &liberty_path,
-        r#"
-library (filter_test) {
-  cell (BLOCK_NATIVE) {
-    area : 1.0;
-    dont_use : true;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "A"; }
-  }
-  cell (BLOCK_POLICY) {
-    area : 1.0;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "A"; }
-  }
-  cell (CLOCK_GATE) {
-    area : 1.0;
-    dont_use : true;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "A"; }
-  }
-  cell (KEEP) {
-    area : 1.0;
-    pin (A) { direction : input; }
-    pin (Y) { direction : output; function : "A"; }
-  }
-}
-"#,
-    )
-    .expect("write filter Liberty input");
+
     std::fs::write(
         &policy_path,
         r#"

@@ -2892,13 +2892,10 @@ mod tests {
 
     #[test]
     fn inactive_const_if_checks_imported_struct_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("packets.x"),
-            "pub struct Packet<N:u32> { a:uN[N], b:u8 } pub type BytePacket = Packet<8>;",
-        )?;
+        let dir = crate::testdata::path("unroll/inactive_const_if_checks_imported_struct_fields");
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         for (ty, fields, valid) in [
@@ -3033,18 +3030,12 @@ mod tests {
     #[test]
     fn empty_loops_resolve_imported_names_without_checking_calls()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        fs::write(
-            dir.path().join("helper.x"),
-            r#"
-pub fn inc(x: u8) -> u8 { x + u8:1 }
-fn hidden(x: u8) -> u8 { x }
-pub fn sink() {}
-pub const VALUE = u8:0;
-"#,
-        )?;
+        let dir = crate::testdata::path(
+            "unroll/empty_loops_resolve_imported_names_without_checking_calls",
+        );
+
         let options = ImportOptions {
-            additional_search_paths: vec![dir.path()],
+            additional_search_paths: vec![dir.as_path()],
             ..Default::default()
         };
         for (call, accepted) in [
@@ -3058,7 +3049,7 @@ pub const VALUE = u8:0;
             let fold = format!("unroll_for! (_, a) in u8:0..u8:0 {{ let _ = {call}; a }}(x)");
             let bx = format!("use helper; block f(clk, x: u8) -> u8 {{ {fold} }}");
             let native = format!("import helper; fn f(x: u8) -> u8 {{ {fold} }}");
-            let data = &mut ImportData::new(None, &[dir.path()]);
+            let data = &mut ImportData::new(None, &[dir.as_path()]);
             assert_eq!(
                 parse_and_typecheck(&native, "probe.x", "probe", data).is_ok(),
                 accepted,

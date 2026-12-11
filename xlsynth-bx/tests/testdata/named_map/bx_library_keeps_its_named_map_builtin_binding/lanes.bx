@@ -1,0 +1,2 @@
+// SPDX-License-Identifier: Apache-2.0
+pub fn flip(xs: u8[2]) -> u8[2] { map(xs, rev) }

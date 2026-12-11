@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::support::search_paths;
-use std::{error::Error, fs};
+use std::error::Error;
 
 use super::directed_expr_eval::compile_dslx_module;
 use super::expr_eval::{BlockEvaluator, bx_source, dslx_source};
-use tempfile::tempdir;
 use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::{check_module, check_source_with_options, parse_module};
 use xlsynth_pir::{IrValue, ir::NodePayload};
@@ -212,12 +211,11 @@ fn phase<P:Phase>(x:Phase) -> bool { match x { P => true, _ => false } }
 
 #[test]
 fn a_parametric_binding_can_name_a_concrete_imported_dslx_struct() -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("cfg.x"),
-        "pub struct Config<N:u32> { gain:uN[N] }",
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "function_value_parametrics/a_parametric_binding_can_name_a_concrete_imported_dslx_struct",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let declaration = "fn gain<C:cfg::Config<8> = {cfg::Config<8> {gain:u8:3}}>() -> u8 { C.gain }";
     let result = "(u8,u8)";
     let body = "(gain(), gain<{cfg::Config<8> {gain:u8:9}}>())";
@@ -227,7 +225,7 @@ fn a_parametric_binding_can_name_a_concrete_imported_dslx_struct() -> Result<(),
         dslx_source("", result, body)
     );
     let checked = check_source_with_options(&bx, &options)?;
-    let reference = compile_dslx_module(&native, &[directory.path()])?;
+    let reference = compile_dslx_module(&native, &[directory.as_path()])?;
     assert_eq!(
         BlockEvaluator::lower(&checked, &bx)?.compare_ir(&reference, &[])?,
         IrValue::parse_typed("(bits[8]:3, bits[8]:9)")?
@@ -238,12 +236,9 @@ fn a_parametric_binding_can_name_a_concrete_imported_dslx_struct() -> Result<(),
 #[test]
 fn nominal_parametrics_retain_enum_and_struct_identity_across_bx_imports()
 -> Result<(), Box<dyn Error>> {
-    let declarations = r#"
-pub enum Phase:u8 { Warm=1, Hot=2 }
-pub struct Config { gain:u8 }
-pub fn code<P:Phase={Phase::Warm}>() -> u8 { P as u8 }
-pub fn gain<C:Config={Config {gain:u8:3}}>() -> u8 { C.gain }
-"#;
+    let declarations = include_str!(
+        "../testdata/function_value_parametrics/nominal_parametrics_retain_enum_and_struct_identity_across_bx_imports/settings.bx"
+    );
     let result = "(u8,u8,u8,u8)";
     let body = "(code(), code<{Phase::Hot}>(), gain(), gain<{Config {gain:u8:9}}>())";
     let native = format!("{declarations}\n{}", dslx_source("", result, body));
@@ -256,9 +251,11 @@ pub fn gain<C:Config={Config {gain:u8:3}}>() -> u8 { C.gain }
         expected
     );
 
-    let directory = tempdir()?;
-    fs::write(directory.path().join("settings.bx"), declarations)?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "function_value_parametrics/nominal_parametrics_retain_enum_and_struct_identity_across_bx_imports",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let imported = format!(
         "use settings::{{code,gain,Config,Phase}};\n{}",
         bx_source("", result, body)

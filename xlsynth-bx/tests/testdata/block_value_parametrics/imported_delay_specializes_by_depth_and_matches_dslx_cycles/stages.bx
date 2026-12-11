@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+
+const FIRST = u32:1;
+fn end_of_delay(n: u32) -> u32 { FIRST + n }
+
+block stage<T>(clk, data: T) -> T {
+    reg q: T = zero!<T>();
+    q := data;
+    q
+}
+
+pub block delay<T, N: u32>(clk, data: T) -> T {
+    unroll_for! (_, prev): (u32, T) in FIRST..end_of_delay(N) {
+        let next = stage(prev);
+        next
+    }(data)
+}

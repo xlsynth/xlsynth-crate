@@ -2,8 +2,6 @@
 
 use super::support::search_paths;
 use std::error::Error;
-use std::fs;
-use tempfile::tempdir;
 
 use super::directed_expr_eval::{
     assert_expr_matches_dslx, assert_expr_rejected_by_both, compile_dslx_module,
@@ -61,12 +59,11 @@ fn row<N: u32>(x: u8) -> u8[N] { u8[N]:[x + u8:1, ...] }
 #[test]
 fn imported_calls_get_array_dimensions_from_typed_arguments_and_siblings()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("rows.x"),
-        "pub fn last<N: u32>(a: u8[N]) -> u8 { a[N - u32:1] }",
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "typed_array_literals/imported_calls_get_array_dimensions_from_typed_arguments_and_siblings",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     for (body, expected) in [
         ("rows::last(u8[4]:[1, x, ...])", [37, 37]),
         ("rows::last<4>(u8[4]:[1, x, ...])", [37, 37]),
@@ -85,7 +82,7 @@ fn imported_calls_get_array_dimensions_from_typed_arguments_and_siblings()
         let evaluator = ExpressionEvaluator::compile_block(
             &bx,
             &options,
-            compile_dslx_module(&native, &[directory.path()]),
+            compile_dslx_module(&native, &[directory.as_path()]),
         )?;
         let x = IrValue::make_ubits(8, 37)?;
         for (sel, expected) in [false, true].into_iter().zip(expected) {
@@ -102,12 +99,11 @@ fn imported_calls_get_array_dimensions_from_typed_arguments_and_siblings()
 #[test]
 fn imported_array_parametrics_infer_unrolled_seeds_from_branch_siblings()
 -> Result<(), Box<dyn Error>> {
-    let directory = tempdir()?;
-    fs::write(
-        directory.path().join("rows.x"),
-        "pub fn head<N: u32>(a: u8[N]) -> u8 { a[0] }",
-    )?;
-    let options = search_paths(&[directory.path()]);
+    let directory = crate::testdata::path(
+        "typed_array_literals/imported_array_parametrics_infer_unrolled_seeds_from_branch_siblings",
+    );
+
+    let options = search_paths(&[directory.as_path()]);
     let params = "x: u8, sel: bool";
     let fold = "unroll_for! (_, a) in u32:0..u32:1 { u8[3]:[a[0] + u8:1, ...] }([x, ...])";
     for head in ["rows::head", "rows::head<3>"] {
@@ -118,7 +114,7 @@ fn imported_array_parametrics_infer_unrolled_seeds_from_branch_siblings()
             let evaluator = ExpressionEvaluator::compile_block(
                 &bx,
                 &options,
-                compile_dslx_module(&native, &[directory.path()]),
+                compile_dslx_module(&native, &[directory.as_path()]),
             )?;
             for (sel, expected) in [(false, 5), (true, 38)] {
                 assert_eq!(

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+package extern_verilog_policy
+
+#[ffi_proto("""code_template: "assign {return} = {x};"
+""")]
+fn verilog_passthrough(x: bits[8] id=1) -> bits[8] {
+  ret x: bits[8] = param(name=x, id=1)
+}
+
+top fn main(x: bits[8] id=2) -> bits[8] {
+  ret x: bits[8] = param(name=x, id=2)
+}

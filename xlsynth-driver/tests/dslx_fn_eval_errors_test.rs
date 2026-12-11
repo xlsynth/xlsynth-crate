@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod testdata;
+
 use std::process::Command;
 
 #[test]
@@ -10,11 +12,8 @@ fn test_dslx_fn_eval_with_assert_itok_pir_interp() {
     let dir = tmp.path();
 
     // This function asserts input < 10, which requires itok in IR.
-    let dslx_path = dir.join("g.x");
-    let dslx_src = r#"
-        fn g(x: u32) -> u32 { assert!(x < u32:10, "x_lt_10"); x }
-    "#;
-    std::fs::write(&dslx_path, dslx_src).expect("write dslx");
+    let dslx_path =
+        testdata::path("dslx_fn_eval_errors_test/dslx_fn_eval_with_assert_itok_pir_interp/g.x");
 
     // Two inputs: one ok (9), one failing (11).
     let irvals_path = dir.join("inputs.irvals");

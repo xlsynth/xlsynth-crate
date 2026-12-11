@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0
+module child(x, y);
+  input [1:0] x;
+  wire [1:0] x;
+  wire [1:0] y;
+  output [1:0] y;
+  assign y = x;
+endmodule
+module top(input [1:0] a, output [1:0] b);
+  child x(.x(a), .y(b));
+endmodule

@@ -1,0 +1,8 @@
+package my_test
+
+#[signature("""""")]
+block attr_test(a: bits[1], out: bits[1]) {
+  #![provenance(name="attr_test", kind="function")]
+  a: bits[1] = input_port(name=a, id=1, pos=[(0,0,0)])
+  out: () = output_port(a, name=out, id=2, pos=[(0,1,0)])
+}

@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+module top(input [1:0] x, output [1:0] y);
+  assign w[0:1] = x[1:0];
+  assign y = {w[0:0], w[1:1]};
+  wire [0:1] w;
+endmodule

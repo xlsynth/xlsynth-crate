@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+package sample
+
+top fn main(x: bits[8] id=1) -> bits[8] {
+  ret add.3: bits[8] = add(x, x, id=3)
+}
+
+fn helper(y: bits[8] id=22) -> bits[8] {
+  ret add.99: bits[8] = add(y, y, id=99)
+}
+
+fn different(z: bits[8] id=100) -> bits[8] {
+  ret sub.7: bits[8] = sub(z, z, id=7)
+}

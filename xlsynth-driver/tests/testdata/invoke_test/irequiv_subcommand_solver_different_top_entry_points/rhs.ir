@@ -1,0 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+package identity
+fn rhs_main(x: bits[32]) -> bits[32] {
+    ret identity.2: bits[32] = identity(x)
+}
