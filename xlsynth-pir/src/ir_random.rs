@@ -13,7 +13,7 @@ use crate::ir::{
     Binop, Block, BlockPort, BlockReset, ExtNaryAddArchitecture, ExtNaryAddTerm, FileTable, Fn,
     MemberType, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Register, Type, Unop,
 };
-use crate::ir_rebase_ids::{rebase_block_ids_in_place, rebase_fn_ids};
+use crate::ir_rebase_ids::{rebase_block_ids_in_place, rebase_fn_ids_in_place};
 use crate::ir_utils::{is_observable_effect_root, operands};
 use crate::math::ceil_log2;
 use crate::random_inputs::generate_uniform_value;
@@ -741,7 +741,12 @@ impl RandomBlockOptions {
             })
     }
 
-    fn validate(&self) -> Result<(), GenerationError> {
+    fn minimum_outputs(&self, require_observable_invoke: bool) -> usize {
+        self.min_output_ports
+            .max(usize::from(require_observable_invoke))
+    }
+
+    fn validate(&self, require_observable_invoke: bool) -> Result<(), GenerationError> {
         self.function_options.validate()?;
         self.wiring_header_byte_count()?;
         let minimum_registers = self.minimum_registers();
@@ -790,9 +795,13 @@ impl RandomBlockOptions {
             )));
         }
 
-        let min_output_port_nodes = self.min_output_ports;
-        let min_seed_node = usize::from(
-            self.min_output_ports > 0 && self.min_input_ports == 0 && minimum_registers == 0,
+        let min_output_port_nodes = self.minimum_outputs(require_observable_invoke);
+        // A required call can itself seed the output of an input-free block.
+        let min_body_nodes = usize::from(
+            require_observable_invoke
+                || (min_output_port_nodes > 0
+                    && self.min_input_ports == 0
+                    && minimum_registers == 0),
         );
         let min_reset_port_node =
             usize::from(self.require_reset_on_all_registers && minimum_registers > 0);
@@ -801,7 +810,7 @@ impl RandomBlockOptions {
             .saturating_add(minimum_registers.saturating_mul(2))
             .saturating_add(min_reset_port_node)
             .saturating_add(min_output_port_nodes)
-            .saturating_add(min_seed_node);
+            .saturating_add(min_body_nodes);
         if required_nodes > self.function_options.max_nodes {
             return Err(GenerationError::InvalidOptions(format!(
                 "minimum block shape requires {required_nodes} nodes but max_nodes is {}",
@@ -934,7 +943,7 @@ pub fn generate_block<S: EntropySource>(
         .generate_block("random_block_0".to_string())
 }
 
-/// Whether the ordinary block body can call other members of its package.
+/// How to use calls in the block body.
 #[derive(Debug, Clone, Copy)]
 pub enum BlockPackageOptions<'a> {
     /// Generate a self-contained block. This is the default for borrowed
@@ -945,6 +954,14 @@ pub enum BlockPackageOptions<'a> {
     /// invoke budget and can call up to `max_functions` generated helpers,
     /// including their callees.
     AllowInvokes(&'a RandomBlockOptions),
+    /// Route a nonzero-width call result to an output, a register, or both.
+    ///
+    /// A selected register loads on every non-reset clock. An output may
+    /// read it on the next clock. Other calls and uses remain optional.
+    /// Reserves at least one output and one body node. Requires Invoke to
+    /// be enabled with a positive budget. Feed-forward pipelines have
+    /// their own wiring rules and do not support this policy.
+    RequireObservableInvoke(&'a RandomBlockOptions),
 }
 
 impl<'a> From<&'a RandomBlockOptions> for BlockPackageOptions<'a> {
@@ -990,7 +1007,25 @@ pub fn generate_block_package<'a, S: EntropySource>(
 struct GeneratedRegisterState {
     name: String,
     ty: Type,
+    read: NodeRef,
     reset_ref: Option<NodeRef>,
+}
+
+/// Destinations reserved for a result on a non-reset clock.
+#[derive(Clone, Copy)]
+enum InvokeDestination {
+    Output,
+    Register(usize),
+    Both(usize),
+}
+
+impl InvokeDestination {
+    fn register(self) -> Option<usize> {
+        match self {
+            Self::Output => None,
+            Self::Register(i) | Self::Both(i) => Some(i),
+        }
+    }
 }
 
 struct GeneratedRegisterWrite {
@@ -1002,6 +1037,7 @@ struct BlockGenerator<'a, S> {
     package: PackageGenerator<'a, S>,
     options: &'a RandomBlockOptions,
     calls: BodyCalls,
+    require_observable_invoke: bool,
     output_wiring: Vec<u64>,
     register_wiring: Vec<(u64, u64)>,
 }
@@ -1014,7 +1050,8 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
     ) -> Result<Self, GenerationError> {
         let (options, calls) = match mode {
             BlockPackageOptions::CallFree(options) => (options, BodyCalls::default()),
-            BlockPackageOptions::AllowInvokes(options) => {
+            BlockPackageOptions::AllowInvokes(options)
+            | BlockPackageOptions::RequireObservableInvoke(options) => {
                 let function = &options.function_options;
                 let invokes_left = if function
                     .enabled_operations
@@ -1033,8 +1070,20 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
                 )
             }
         };
-        options.validate()?;
+        let require_observable_invoke =
+            matches!(mode, BlockPackageOptions::RequireObservableInvoke(_));
+        options.validate(require_observable_invoke)?;
         validate_stop_policy(stop_policy)?;
+        if require_observable_invoke
+            && (options.topology == BlockTopology::FeedForwardPipeline
+                || options.max_output_ports == 0
+                || calls.invokes_left == 0
+                || stop_policy == StopPolicy::ExactBodyNodes(0))
+        {
+            return Err(GenerationError::InvalidOptions(
+                "an observable invoke needs a non-pipeline block, an output, and budget for an enabled invoke".into(),
+            ));
+        }
         let output_wiring = (0..options.max_output_ports)
             .map(|_| source.take_u64())
             .collect();
@@ -1045,6 +1094,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             package: PackageGenerator::new(source, &options.function_options, stop_policy),
             options,
             calls,
+            require_observable_invoke,
             output_wiring,
             register_wiring,
         })
@@ -1061,31 +1111,56 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         }
 
         let register_count = self.choose_register_count(generator.params.len())?;
-        let output_port_reserve = self.options.min_output_ports;
+        let output_port_reserve = self.minimum_outputs();
         let reset_ref = self.maybe_add_reset_port(
             &mut generator,
             &mut block,
             register_count,
-            output_port_reserve,
+            self.reserved_body_and_outputs(),
         )?;
         let registers = self.add_registers(&mut generator, &mut block, register_count, reset_ref);
 
+        let mut required_use = None;
         let staged_writes = if self.options.topology == BlockTopology::FeedForwardPipeline
             && register_count != 0
         {
             Some(self.generate_pipeline_body(&mut generator, &registers, output_port_reserve)?)
         } else {
-            self.generate_body(&mut generator, register_count, output_port_reserve)?;
+            required_use = self.generate_body(&mut generator, &registers, output_port_reserve)?;
             None
         };
 
         let output_count = self.choose_output_count(&generator, register_count)?;
-        let output_refs = self.choose_output_refs(&generator, output_count)?;
+        let mut output_refs = self.choose_output_refs(&generator, output_count)?;
+        if let Some((destination, value)) = required_use {
+            let output_value = match destination {
+                InvokeDestination::Output => Some(value),
+                InvokeDestination::Both(i) => {
+                    // Observe the result on this clock or via stored state on
+                    // the next.
+                    let choices = [registers[i].read, value];
+                    Some(choices[choose_count(self.package.source, choices.len())])
+                }
+                InvokeDestination::Register(_) => None,
+            };
+            if let Some(value) = output_value {
+                output_refs[choose_count(self.package.source, output_count)] = value;
+            }
+        }
         let register_writes = if let Some(writes) = staged_writes {
             writes
         } else {
             let mut writes = Vec::with_capacity(registers.len());
             for (index, register) in registers.iter().enumerate() {
+                if let Some((destination, value)) = required_use
+                    && destination.register() == Some(index)
+                {
+                    writes.push(GeneratedRegisterWrite {
+                        next_ref: value,
+                        load_enable: None,
+                    });
+                    continue;
+                }
                 let (next_choice, enable_choice) = self.register_wiring[index];
                 let next_ref = self.choose_register_next_ref(&generator, register, next_choice)?;
                 let load_enable = self.maybe_choose_load_enable_ref(&generator, enable_choice);
@@ -1116,9 +1191,17 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         Ok(GeneratedBlock { block, stats })
     }
 
+    fn minimum_outputs(&self) -> usize {
+        self.options.minimum_outputs(self.require_observable_invoke)
+    }
+
+    fn reserved_body_and_outputs(&self) -> usize {
+        self.minimum_outputs() + usize::from(self.require_observable_invoke)
+    }
+
     fn choose_input_count(&mut self) -> Result<usize, GenerationError> {
         let minimum_registers = self.options.minimum_registers();
-        let output_port_reserve = self.options.min_output_ports;
+        let body_and_output_reserve = self.reserved_body_and_outputs();
         let reset_port_reserve =
             usize::from(self.options.require_reset_on_all_registers && minimum_registers > 0);
         let reserved_nodes = self
@@ -1126,7 +1209,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             .minimum_registers()
             .saturating_mul(2)
             .saturating_add(reset_port_reserve)
-            .saturating_add(output_port_reserve);
+            .saturating_add(body_and_output_reserve);
         let max_by_nodes = self
             .options
             .function_options
@@ -1160,11 +1243,11 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         if self.options.topology == BlockTopology::Combinational {
             return Ok(0);
         }
-        let output_port_reserve = self.options.min_output_ports;
+        let body_and_output_reserve = self.reserved_body_and_outputs();
         let reset_port_reserve = usize::from(self.options.require_reset_on_all_registers);
         let max_by_nodes = self.options.function_options.max_nodes.saturating_sub(
             input_count
-                .saturating_add(output_port_reserve)
+                .saturating_add(body_and_output_reserve)
                 .saturating_add(reset_port_reserve),
         ) / 2;
         let max_register_count = if self.options.require_reset_on_all_registers
@@ -1214,7 +1297,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         generator: &mut FunctionGenerator<'_>,
         block: &mut Block,
         register_count: usize,
-        output_port_reserve: usize,
+        body_and_output_reserve: usize,
     ) -> Result<Option<NodeRef>, GenerationError> {
         let reset_required = self.options.require_reset_on_all_registers && register_count > 0;
         if register_count == 0
@@ -1226,7 +1309,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let used_nodes = generator.nodes.len().saturating_sub(1);
         let reserved_nodes = register_count
             .saturating_mul(2)
-            .saturating_add(output_port_reserve);
+            .saturating_add(body_and_output_reserve);
         if generator.params.len() >= self.options.function_options.max_params
             || used_nodes.saturating_add(1).saturating_add(reserved_nodes)
                 > self.options.function_options.max_nodes
@@ -1285,7 +1368,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
                 ty: ty.clone(),
                 reset_value,
             });
-            generator.add_node(
+            let read = generator.add_node(
                 ty.clone(),
                 NodePayload::RegisterRead {
                     register: name.clone(),
@@ -1295,6 +1378,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             registers.push(GeneratedRegisterState {
                 name,
                 ty,
+                read,
                 reset_ref: register_reset_ref,
             });
         }
@@ -1303,8 +1387,9 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
 
     /// Reuses compatible types without coupling final wiring to body entropy.
     fn choose_interface_type(&mut self, generator: &FunctionGenerator<'_>) -> Type {
-        let existing =
-            block_data_types(generator, self.options.allow_zero_width_ports_and_registers);
+        let existing: Vec<_> =
+            block_data_types(generator, self.options.allow_zero_width_ports_and_registers)
+                .collect();
         if !existing.is_empty() && self.package.source.take_u64() % 3 == 0 {
             existing[choose_count(self.package.source, existing.len())].clone()
         } else {
@@ -1327,23 +1412,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         let capacity = self.options.function_options.max_nodes.saturating_sub(
             generator.nodes.len().saturating_sub(1) + registers.len() + output_port_reserve,
         );
-        let reads: Vec<_> = generator
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                matches!(node.payload, NodePayload::RegisterRead { .. })
-                    .then_some(NodeRef { index })
-            })
-            .collect();
-        let params: Vec<_> = generator
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                matches!(node.payload, NodePayload::InputPort { .. }).then_some(NodeRef { index })
-            })
-            .collect();
+        let params = generator.params.clone();
         let mut writes = Vec::new();
         let mut body_nodes = 0;
         let mut stopped = false;
@@ -1352,7 +1421,7 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             let available = if stage == 0 {
                 params.as_slice()
             } else {
-                std::slice::from_ref(&reads[stage - 1])
+                std::slice::from_ref(&registers[stage - 1].read)
             };
             for node_ref in available {
                 generator
@@ -1426,26 +1495,86 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         enabled
     }
 
+    /// Chooses the constrained use before spending entropy on the body.
+    fn invoke_destination(&mut self, registers: &[GeneratedRegisterState]) -> InvokeDestination {
+        let eligible: Vec<_> = registers
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.ty.bit_count() > 0
+                    && (self.options.function_options.max_params > 0
+                        || matches!(r.ty, Type::Bits(_)))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if eligible.is_empty() {
+            return InvokeDestination::Output;
+        }
+        let i = eligible[choose_count(self.package.source, eligible.len())];
+        let choices = [
+            InvokeDestination::Output,
+            InvokeDestination::Register(i),
+            InvokeDestination::Both(i),
+        ];
+        choices[choose_count(self.package.source, choices.len())]
+    }
+
     fn generate_body(
         &mut self,
         generator: &mut FunctionGenerator<'_>,
-        register_count: usize,
+        registers: &[GeneratedRegisterState],
         output_port_reserve: usize,
-    ) -> Result<(), GenerationError> {
+    ) -> Result<Option<(InvokeDestination, NodeRef)>, GenerationError> {
         let used_nodes = generator.nodes.len().saturating_sub(1);
-        let reserved_nodes = register_count.saturating_add(output_port_reserve);
+        let reserved_nodes = registers.len().saturating_add(output_port_reserve);
         let body_capacity = self
             .options
             .function_options
             .max_nodes
             .saturating_sub(used_nodes.saturating_add(reserved_nodes));
+        let body_capacity = match self.package.stop_policy {
+            StopPolicy::Geometric { max_body_nodes, .. } if self.require_observable_invoke => {
+                body_capacity.min(max_body_nodes.max(1))
+            }
+            _ => body_capacity,
+        };
         let mut body_nodes = 0;
-        if block_data_types(generator, self.options.allow_zero_width_ports_and_registers).is_empty()
+        let mut required = None;
+        if self.require_observable_invoke {
+            let dest = self.invoke_destination(registers);
+            let result = match dest.register() {
+                Some(i) => InvokeResult::Register(&registers[i].ty),
+                None => InvokeResult::Output,
+            };
+            // Until this call, leave the function and invoke budgets intact.
+            // If entropy runs out early the call still has a slot.
+            let limit = operation_budget(self.package.stop_policy, body_capacity, 0);
+            let through_call = 1 + choose_count(self.package.source, limit);
+            // Count the reserved call before sampling whether to extend
+            // the prefix, even though we emit the invoke after the prefix.
+            body_nodes =
+                self.package
+                    .fill_body(generator, &mut BodyCalls::default(), 1, through_call)?;
+            let call = self.package.emit_invoke(
+                generator,
+                self.options
+                    .function_options
+                    .max_nested_counted_for_iterations,
+                result,
+            )?;
+            self.calls.invokes_left -= 1;
+            if body_nodes < through_call {
+                return Ok(Some((dest, call)));
+            }
+            required = Some((dest, call));
+        } else if block_data_types(generator, self.options.allow_zero_width_ports_and_registers)
+            .next()
+            .is_none()
             && self.options.max_output_ports > 0
         {
             if body_capacity == 0 {
                 if self.options.min_output_ports == 0 {
-                    return Ok(());
+                    return Ok(None);
                 }
                 return Err(GenerationError::Construction(
                     "block has no data value available for an output".to_string(),
@@ -1455,27 +1584,50 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             body_nodes += 1;
         }
 
-        while body_nodes < body_capacity
-            && should_add_node(self.package.source, self.package.stop_policy, body_nodes)
-        {
-            let added = self.package.add_random_body_node(
-                generator,
-                &mut self.calls,
-                self.options
-                    .function_options
-                    .max_nested_counted_for_iterations,
-                operation_budget(
-                    self.package.stop_policy,
-                    body_capacity - body_nodes,
-                    body_nodes,
-                ),
-            )?;
-            if added == 0 {
-                break;
+        self.package
+            .fill_body(generator, &mut self.calls, body_nodes, body_capacity)?;
+        Ok(required.map(|(dest, call)| (dest, self.choose_invoke_use(generator, dest, call))))
+    }
+
+    /// Reuses ordinary logic when it preserves distinct call results.
+    ///
+    /// For addition and subtraction the other operand must predate the
+    /// call. Subtracting a result from itself would hide a wrong result.
+    fn choose_invoke_use(
+        &mut self,
+        generator: &FunctionGenerator<'_>,
+        dest: InvokeDestination,
+        call: NodeRef,
+    ) -> NodeRef {
+        let mut choices = Vec::new();
+        for (index, node) in generator.nodes.iter().enumerate().skip(call.index + 1) {
+            if dest.register().is_some() && node.ty != generator.get_node(call).ty {
+                continue;
             }
-            body_nodes += added;
+            let preserves_result = match &node.payload {
+                NodePayload::Unop(Unop::Identity | Unop::Not | Unop::Neg | Unop::Reverse, arg)
+                | NodePayload::SignExt { arg, .. }
+                | NodePayload::ZeroExt { arg, .. } => *arg == call,
+                NodePayload::Binop(Binop::Add | Binop::Sub, lhs, rhs) => {
+                    (*lhs == call && rhs.index < call.index)
+                        || (*rhs == call && lhs.index < call.index)
+                }
+                NodePayload::Tuple(args)
+                | NodePayload::Array(args)
+                | NodePayload::Nary(NaryOp::Concat, args) => {
+                    args.contains(&call) && type_is_block_data(&node.ty)
+                }
+                _ => false,
+            };
+            if preserves_result {
+                choices.push(NodeRef { index });
+            }
         }
-        Ok(())
+        if choices.is_empty() {
+            call
+        } else {
+            choices[choose_count(self.package.source, choices.len())]
+        }
     }
 
     fn add_random_data_literal(&mut self, generator: &mut FunctionGenerator<'_>) -> NodeRef {
@@ -1503,13 +1655,14 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
             .max_nodes
             .saturating_sub(used_nodes.saturating_add(register_count));
         let data_available =
-            !block_data_types(generator, self.options.allow_zero_width_ports_and_registers)
-                .is_empty();
+            block_data_types(generator, self.options.allow_zero_width_ports_and_registers)
+                .next()
+                .is_some();
         let (min_output_count, max_output_count) = if !data_available {
             (self.options.min_output_ports, 0)
         } else {
             (
-                self.options.min_output_ports,
+                self.minimum_outputs(),
                 self.options
                     .max_output_ports
                     .min(remaining_after_register_writes),
@@ -1536,7 +1689,9 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
         if output_count == 0 {
             return Ok(Vec::new());
         }
-        if block_data_types(generator, self.options.allow_zero_width_ports_and_registers).is_empty()
+        if block_data_types(generator, self.options.allow_zero_width_ports_and_registers)
+            .next()
+            .is_none()
         {
             return Err(GenerationError::Construction(
                 "block has no data value available for an output".to_string(),
@@ -1615,6 +1770,14 @@ impl<'a, S: EntropySource> BlockGenerator<'a, S> {
     }
 }
 
+/// Signature constraint for the first required call or an ordinary invoke.
+#[derive(Clone, Copy)]
+enum InvokeResult<'a> {
+    Any,
+    Output,
+    Register(&'a Type),
+}
+
 /// Calls still available in one body. Pipeline stages share the block's budget.
 /// Only function bodies may additionally select maps and counted loops.
 #[derive(Default)]
@@ -1639,7 +1802,6 @@ struct PackageGenerator<'a, S> {
     options: &'a RandomFnOptions,
     stop_policy: StopPolicy,
     completed_functions: Vec<CompletedFunction>,
-    function_stats: Vec<GeneratedFnStats>,
     next_function_index: usize,
     next_text_id: usize,
 }
@@ -1651,7 +1813,6 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             options,
             stop_policy,
             completed_functions: Vec::new(),
-            function_stats: Vec::new(),
             next_function_index: 0,
             next_text_id: 1,
         }
@@ -1663,6 +1824,13 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             top_name.clone(),
             self.options.max_nested_counted_for_iterations,
         )?;
+        // Only function packages report callee statistics. Block packages
+        // report block statistics and need no extra walks of their helpers.
+        let function_stats = self
+            .completed_functions
+            .iter()
+            .map(|f| gather_stats(&f.function))
+            .collect();
         let members = self
             .completed_functions
             .into_iter()
@@ -1678,7 +1846,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             .map_err(|error| GenerationError::Construction(error.to_string()))?;
         Ok(GeneratedPackage {
             package,
-            function_stats: self.function_stats,
+            function_stats,
         })
     }
 
@@ -1777,7 +1945,8 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
 
     fn finish_function(&mut self, name: String, mut function: Fn) {
         function.name = name;
-        let function = rebase_fn_ids(&function, self.next_text_id);
+        rebase_fn_ids_in_place(&mut function, self.next_text_id)
+            .expect("rebasing ids overflowed usize");
         self.next_text_id = function
             .nodes
             .iter()
@@ -1785,13 +1954,36 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             .max()
             .unwrap_or(self.next_text_id)
             .saturating_add(1);
-        self.function_stats.push(gather_stats(&function));
         let max_nested_counted_for_iterations =
             self.function_max_nested_counted_for_iterations(&function);
         self.completed_functions.push(CompletedFunction {
             function,
             max_nested_counted_for_iterations,
         });
+    }
+
+    /// Extends the block up to a node limit, respecting stopping and
+    /// multi-node operation budgets on either side of a reserved invoke.
+    fn fill_body(
+        &mut self,
+        generator: &mut FunctionGenerator<'_>,
+        calls: &mut BodyCalls,
+        mut used: usize,
+        limit: usize,
+    ) -> Result<usize, GenerationError> {
+        while used < limit && should_add_node(self.source, self.stop_policy, used) {
+            let added = self.add_random_body_node(
+                generator,
+                calls,
+                self.options.max_nested_counted_for_iterations,
+                operation_budget(self.stop_policy, limit - used, used),
+            )?;
+            if added == 0 {
+                break;
+            }
+            used += added;
+        }
+        Ok(used)
     }
 
     fn add_random_body_node(
@@ -1811,7 +2003,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             && self.options.max_params > 0
             && calls.invokes_left > 0
             && self.next_function_index < self.options.max_functions
-            && !generator.array_types().is_empty()
+            && generator.array_types().next().is_some()
         {
             applicable.push(RandomOperation::Map);
         }
@@ -1862,8 +2054,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             generator.discard_budgeted_operation();
             calls.invokes_left -= 1;
             let before = generator.nodes.len();
-            self.try_emit_invoke(generator, nested_iteration_budget)?
-                .expect("invoke was selected only after checking applicability");
+            self.emit_invoke(generator, nested_iteration_budget, InvokeResult::Any)?;
             debug_assert!(generator.nodes.len() - before <= budget);
             return Ok(generator.nodes.len() - before);
         }
@@ -1890,19 +2081,20 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
                 .is_empty()
     }
 
-    fn try_emit_invoke(
+    fn emit_invoke(
         &mut self,
         generator: &mut FunctionGenerator<'_>,
         nested_iteration_budget: usize,
-    ) -> Result<Option<NodeRef>, GenerationError> {
+        result: InvokeResult<'_>,
+    ) -> Result<NodeRef, GenerationError> {
+        // A constrained invoke is always the first call in the package.
+        debug_assert!(matches!(result, InvokeResult::Any) || self.next_function_index == 0);
         let existing = self.callable_completed_functions(generator, nested_iteration_budget);
         let can_create = self.next_function_index < self.options.max_functions;
-        if existing.is_empty() && !can_create {
-            return Ok(None);
-        }
+        debug_assert!(can_create || !existing.is_empty());
         let create_new = can_create && (existing.is_empty() || self.source.take_u64() & 1 == 0);
         let signature = if create_new {
-            let signature = self.random_callable_signature(generator);
+            let signature = self.random_callable_signature(generator, result);
             let name = self.allocate_function_name();
             self.generate_function_with_signature(
                 name.clone(),
@@ -1922,14 +2114,14 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             .iter()
             .map(|ty| generator.choose_ref_for_type(self.source, ty))
             .collect();
-        Ok(Some(generator.add_node(
+        Ok(generator.add_node(
             signature.signature.return_type,
             NodePayload::Invoke {
                 to_apply: signature.name,
                 operands,
             },
             None,
-        )))
+        ))
     }
 
     fn can_emit_counted_for(&self, generator: &FunctionGenerator<'_>) -> bool {
@@ -2099,6 +2291,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
     fn random_callable_signature(
         &mut self,
         generator: &FunctionGenerator<'_>,
+        result: InvokeResult<'_>,
     ) -> FunctionSignature {
         let available_types = generator.signature_eligible_types();
         let max_params = self
@@ -2110,24 +2303,49 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         } else {
             choose_count(self.source, max_params + 1)
         };
-        let params: Vec<Type> = (0..param_count)
+        let mut params: Vec<Type> = (0..param_count)
             .map(|_| (*available_types[choose_count(self.source, available_types.len())]).clone())
             .collect();
-        let return_type = self.random_materializable_return_type(&params);
+        let return_type = match result {
+            InvokeResult::Any => self.random_materializable_return_type(&params),
+            InvokeResult::Output => {
+                let ty = self.random_materializable_return_type(&params);
+                if type_is_block_data(&ty) && ty.bit_count() > 0 {
+                    ty
+                } else {
+                    Type::Bits(random_width(self.source, self.options.max_bit_width))
+                }
+            }
+            InvokeResult::Register(ty) => {
+                // Only constrain a parameter if the return cannot fit
+                // otherwise. The register read supplies a matching argument.
+                if !matches!(ty, Type::Bits(_)) && !self.return_fits(&params, ty) {
+                    if params.is_empty() {
+                        params.push(ty.clone());
+                    } else {
+                        let index = choose_count(self.source, params.len());
+                        params[index] = ty.clone();
+                    }
+                }
+                ty.clone()
+            }
+        };
         FunctionSignature {
             params,
             return_type,
         }
     }
 
+    fn return_fits(&self, params: &[Type], ty: &Type) -> bool {
+        let mut available_types = params.iter().cloned().collect();
+        required_materialization_nodes(&mut available_types, ty)
+            .is_ok_and(|count| count <= self.options.max_nodes - params.len())
+    }
+
     fn random_materializable_return_type(&mut self, params: &[Type]) -> Type {
-        let available_node_budget = self.options.max_nodes - params.len();
         for _ in 0..4 {
             let ty = random_type(self.source, self.options, 0);
-            let mut available_types: BTreeSet<Type> = params.iter().cloned().collect();
-            if required_materialization_nodes(&mut available_types, &ty)
-                .is_ok_and(|count| count <= available_node_budget)
-            {
+            if self.return_fits(params, &ty) {
                 return ty;
             }
         }
@@ -2623,13 +2841,14 @@ fn type_is_block_data(ty: &Type) -> bool {
     !ty.contains_token()
 }
 
-fn block_data_types(generator: &FunctionGenerator<'_>, allow_zero_width: bool) -> Vec<Type> {
+fn block_data_types<'g>(
+    generator: &'g FunctionGenerator<'_>,
+    allow_zero_width: bool,
+) -> impl Iterator<Item = &'g Type> {
     generator
         .nodes_by_type
         .keys()
-        .filter(|ty| type_is_block_data(ty) && (allow_zero_width || ty.bit_count() != 0))
-        .cloned()
-        .collect()
+        .filter(move |ty| type_is_block_data(ty) && (allow_zero_width || ty.bit_count() != 0))
 }
 
 fn type_leaf_count(ty: &Type) -> usize {
@@ -2694,7 +2913,6 @@ struct FunctionGenerator<'a> {
 struct BudgetedOperationState {
     before: usize,
     incomplete_reads: usize,
-    saved_pool: Option<BTreeMap<Type, Vec<NodeRef>>>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -2751,7 +2969,6 @@ impl<'a> FunctionGenerator<'a> {
         let state = BudgetedOperationState {
             before: self.nodes.len(),
             incomplete_reads: source.incomplete_reads(),
-            saved_pool: Some(self.nodes_by_type.clone()),
         };
         self.preparation_remaining = budget.saturating_sub(1);
         state
@@ -2767,8 +2984,19 @@ impl<'a> FunctionGenerator<'a> {
     ) -> usize {
         self.preparation_remaining = 0;
         if source.incomplete_reads() != state.incomplete_reads {
-            self.nodes.truncate(state.before);
-            self.nodes_by_type = state.saved_pool.unwrap();
+            // add_node appends to both the graph and the pool for its type.
+            // Undo only these additions. Staged pipelines deliberately omit
+            // earlier stages from the pool, so do not rebuild it from nodes.
+            for node in self.nodes.drain(state.before..).rev() {
+                let refs = self
+                    .nodes_by_type
+                    .get_mut(&node.ty)
+                    .expect("new node in pool");
+                refs.pop();
+                if refs.is_empty() {
+                    self.nodes_by_type.remove(&node.ty);
+                }
+            }
             return 0;
         }
         debug_assert!(self.nodes.len() - state.before <= budget);
@@ -2821,7 +3049,7 @@ impl<'a> FunctionGenerator<'a> {
     fn operation_is_applicable(&self, operation: RandomOperation) -> bool {
         match operation {
             RandomOperation::Literal => true,
-            RandomOperation::Identity => !self.selectable_types().is_empty(),
+            RandomOperation::Identity => self.selectable_types().next().is_some(),
             RandomOperation::Not
             | RandomOperation::Neg
             | RandomOperation::Reverse
@@ -2849,68 +3077,62 @@ impl<'a> FunctionGenerator<'a> {
             | RandomOperation::BitSlice
             | RandomOperation::DynamicBitSlice
             | RandomOperation::BitSliceUpdate
-            | RandomOperation::Decode => !self.bits_types().is_empty(),
+            | RandomOperation::Decode => self.has_bits(),
             RandomOperation::Umul | RandomOperation::Smul => {
                 !self.multiply_bits_types().is_empty()
-                    || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                    || (self.preparation_remaining > 0 && self.has_bits())
             }
             RandomOperation::Udiv
             | RandomOperation::Sdiv
             | RandomOperation::Umod
             | RandomOperation::Smod => {
                 !self.div_mod_bits_types().is_empty()
-                    || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                    || (self.preparation_remaining > 0 && self.has_bits())
             }
-            RandomOperation::Eq | RandomOperation::Ne => !self.selectable_types().is_empty(),
+            RandomOperation::Eq | RandomOperation::Ne => self.selectable_types().next().is_some(),
             RandomOperation::Umulp | RandomOperation::Smulp => {
                 self.options.allow_tuples
                     && self.options.max_type_depth >= 1
                     && self.options.max_aggregate_leaves >= 2
                     && if self.options.allow_arbitrary_width_multiply {
                         !self.multiply_bits_types().is_empty()
-                            || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                            || (self.preparation_remaining > 0 && self.has_bits())
                     } else {
                         self.has_mulp_pair()
                             || (self.preparation_remaining > 0
                                 && self.mulp_preparation_limit() > 0
-                                && !self.bits_types().is_empty())
+                                && self.has_bits())
                     }
             }
             RandomOperation::Gate => {
                 self.options.allow_gate
                     && self.nodes_by_type.contains_key(&Type::Bits(1))
-                    && !self.selectable_types().is_empty()
+                    && self.selectable_types().next().is_some()
             }
             RandomOperation::ZeroExt => !self.all_bits_types().is_empty(),
-            RandomOperation::SignExt => !self.bits_types().is_empty(),
-            RandomOperation::Concat => {
-                self.options.allow_zero_width_bits || !self.bits_types().is_empty()
-            }
+            RandomOperation::SignExt => self.has_bits(),
+            RandomOperation::Concat => self.options.allow_zero_width_bits || self.has_bits(),
             RandomOperation::Array => {
-                self.options.allow_arrays && !self.array_element_types().is_empty()
+                self.options.allow_arrays && self.array_element_types().next().is_some()
             }
-            RandomOperation::ArrayIndex => {
-                self.options.allow_arrays && !self.array_index_shapes().is_empty()
-            }
-            RandomOperation::ArrayConcat => {
-                self.options.allow_arrays && !self.array_types().is_empty()
+            // Every array supports zero-index reads and whole-array updates.
+            // Enumerate shapes only after selecting an operation.
+            RandomOperation::ArrayIndex
+            | RandomOperation::ArrayUpdate
+            | RandomOperation::ArrayConcat => {
+                self.options.allow_arrays && self.array_types().next().is_some()
             }
             RandomOperation::ArraySlice => {
-                self.options.allow_arrays
-                    && !self.array_types().is_empty()
-                    && !self.bits_types().is_empty()
-            }
-            RandomOperation::ArrayUpdate => {
-                self.options.allow_arrays && !self.array_update_shapes().is_empty()
+                self.options.allow_arrays && self.array_types().next().is_some() && self.has_bits()
             }
             // Even an empty tuple has depth one.
             RandomOperation::Tuple => self.options.allow_tuples && self.options.max_type_depth > 0,
             RandomOperation::TupleIndex => {
-                self.options.allow_tuples && !self.tuple_types().is_empty()
+                self.options.allow_tuples && self.tuple_types().next().is_some()
             }
             RandomOperation::Sel | RandomOperation::PrioritySel | RandomOperation::OneHotSel => {
                 !self.select_selector_widths(operation).is_empty()
-                    && !self.selectable_types().is_empty()
+                    && self.selectable_types().next().is_some()
             }
             RandomOperation::OneHot => self
                 .bits_types()
@@ -2927,15 +3149,13 @@ impl<'a> FunctionGenerator<'a> {
             RandomOperation::ExtCarryOut => {
                 self.options.allow_extension_ops
                     && self.nodes_by_type.contains_key(&Type::Bits(1))
-                    && !self.bits_types().is_empty()
+                    && self.has_bits()
             }
             RandomOperation::ExtPrioEncode
             | RandomOperation::ExtClz
             | RandomOperation::ExtNormalizeLeft
             | RandomOperation::ExtMaskLow
-            | RandomOperation::ExtNaryAdd => {
-                self.options.allow_extension_ops && !self.bits_types().is_empty()
-            }
+            | RandomOperation::ExtNaryAdd => self.options.allow_extension_ops && self.has_bits(),
             RandomOperation::AfterAll => self.options.allow_events,
             RandomOperation::Cover => {
                 self.options.allow_events
@@ -3755,14 +3975,19 @@ impl<'a> FunctionGenerator<'a> {
             .min(self.options.max_bit_width / 2)
     }
 
+    fn has_bits(&self) -> bool {
+        self.bit_widths().next().is_some()
+    }
+
     fn bits_types(&self) -> Vec<usize> {
-        self.nodes_by_type
-            .keys()
-            .filter_map(|ty| match ty {
-                Type::Bits(width) if *width > 0 => Some(*width),
-                _ => None,
-            })
-            .collect()
+        self.bit_widths().collect()
+    }
+
+    fn bit_widths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes_by_type.keys().filter_map(|ty| match ty {
+            Type::Bits(width) if *width > 0 => Some(*width),
+            _ => None,
+        })
     }
 
     fn all_bits_types(&self) -> Vec<usize> {
@@ -3937,33 +4162,27 @@ impl<'a> FunctionGenerator<'a> {
         (total_width, operands)
     }
 
-    fn array_element_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| {
-                !ty.contains_token()
-                    && type_depth(ty) < self.options.max_type_depth
-                    && type_leaf_count(ty) <= self.options.max_aggregate_leaves
-            })
-            .cloned()
-            .collect()
+    fn array_element_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| {
+            !ty.contains_token()
+                && type_depth(ty) < self.options.max_type_depth
+                && type_leaf_count(ty) <= self.options.max_aggregate_leaves
+        })
     }
 
     fn choose_array_element_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.array_element_types();
+        let types: Vec<_> = self.array_element_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
-    fn array_types(&self) -> Vec<Type> {
+    fn array_types(&self) -> impl Iterator<Item = &Type> {
         self.nodes_by_type
             .keys()
             .filter(|ty| matches!(ty, Type::Array(_)) && !ty.contains_token())
-            .cloned()
-            .collect()
     }
 
     fn choose_array_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.array_types();
+        let types: Vec<_> = self.array_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
@@ -3985,9 +4204,8 @@ impl<'a> FunctionGenerator<'a> {
         let mut result_count = first.element_count;
         let mut operands = vec![self.choose_ref_for_type(source, &first_ty)];
         for _ in 1..desired_count {
-            let candidates: Vec<Type> = self
+            let candidates: Vec<_> = self
                 .array_types()
-                .into_iter()
                 .filter(|candidate| {
                     let Type::Array(array) = candidate else {
                         unreachable!("array type list contains arrays")
@@ -3999,7 +4217,7 @@ impl<'a> FunctionGenerator<'a> {
             if candidates.is_empty() {
                 break;
             }
-            let candidate = &candidates[choose_count(source, candidates.len())];
+            let candidate = candidates[choose_count(source, candidates.len())];
             let Type::Array(array) = candidate else {
                 unreachable!("array concat candidate is an array")
             };
@@ -4021,9 +4239,9 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     fn array_index_shapes(&self) -> Vec<(Type, usize, Type)> {
-        let has_index = !self.bits_types().is_empty();
+        let has_index = self.has_bits();
         self.array_types()
-            .into_iter()
+            .cloned()
             .flat_map(|array_ty| {
                 let mut shapes = vec![(array_ty.clone(), 0, array_ty.clone())];
                 if has_index {
@@ -4144,31 +4362,23 @@ impl<'a> FunctionGenerator<'a> {
             .collect()
     }
 
-    fn tuple_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| {
-                matches!(ty, Type::Tuple(fields) if !fields.is_empty()) && !ty.contains_token()
-            })
-            .cloned()
-            .collect()
+    fn tuple_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| {
+            matches!(ty, Type::Tuple(fields) if !fields.is_empty()) && !ty.contains_token()
+        })
     }
 
     fn choose_tuple_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.tuple_types();
+        let types: Vec<_> = self.tuple_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
-    fn selectable_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| !ty.contains_token())
-            .cloned()
-            .collect()
+    fn selectable_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| !ty.contains_token())
     }
 
     fn choose_selectable_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.selectable_types();
+        let types: Vec<_> = self.selectable_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
@@ -4396,6 +4606,33 @@ fn record_bits_widths(ty: &Type, widths: &mut BTreeSet<usize>) {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    // Verifies: A small helper can return a large register value.
+    // Catches: Signatures that need more nodes than the helper has.
+    #[test]
+    fn register_return_can_reuse_an_aggregate_argument() {
+        let options = RandomFnOptions {
+            max_nodes: 4,
+            ..Default::default()
+        };
+        let ty = Type::Tuple((1..=4).map(|w| Box::new(Type::Bits(w))).collect());
+        let mut caller = FunctionGenerator::new(&options);
+        caller.add_param(ty.clone());
+        // Empty entropy requests no parameters. Four distinct literals
+        // and a tuple would take five nodes, so a parameter is necessary.
+        let mut bytes = DepletableBytes::new(&[]);
+        let mut package =
+            PackageGenerator::new(&mut bytes, &options, StopPolicy::WhenEntropyDepleted);
+        let call = package
+            .emit_invoke(
+                &mut caller,
+                options.max_nested_counted_for_iterations,
+                InvokeResult::Register(&ty),
+            )
+            .unwrap();
+        assert_eq!(caller.get_node(call).ty, ty);
+        assert_eq!(operands(&caller.get_node(call).payload), caller.params);
+    }
 
     #[test]
     fn balanced_widths_cover_every_width_and_respect_limits() {

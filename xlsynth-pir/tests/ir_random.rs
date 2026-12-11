@@ -11,10 +11,11 @@ use xlsynth_pir::ir::{
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_random::{
-    ArrayAssumptionMode, BlockPackageOptions, BlockTopology, DepletableBytes, FunctionSignature,
-    GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions,
-    RandomOperation, RngEntropy, StopPolicy, generate_block, generate_block_package, generate_fn,
-    generate_fn_with_signature, generate_package, generate_same_signature_pair,
+    ArrayAssumptionMode, BlockPackageOptions, BlockTopology, DepletableBytes, EntropySource,
+    FunctionSignature, GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming,
+    RandomFnOptions, RandomOperation, RngEntropy, StopPolicy, generate_block,
+    generate_block_package, generate_fn, generate_fn_with_signature, generate_package,
+    generate_same_signature_pair,
 };
 use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::ir_verify::verify_package;
@@ -373,6 +374,108 @@ fn block_invokes_require_both_opt_in_and_an_enabled_operation() {
     );
 }
 
+// Verifies: An empty stream still produces a live call in a two-node block.
+// Catches: Lost reservations and acceptance of impossible invoke budgets.
+#[test]
+fn observable_call_fits_the_minimum_block_even_without_entropy() {
+    let mut options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        function_options: RandomFnOptions {
+            max_functions: 1,
+            max_invokes_per_function: 1,
+            max_nodes: 2,
+            max_params: 0,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let generate = |opts: &RandomBlockOptions| {
+        generate_block_package(
+            &mut DepletableBytes::new(&[]),
+            BlockPackageOptions::RequireObservableInvoke(opts),
+            StopPolicy::WhenEntropyDepleted,
+        )
+    };
+    let package = generate(&options).unwrap().package;
+    validate_generated_block_package(&package);
+    let block = package.get_top_block().unwrap();
+    let port = block.output_ports().next().unwrap();
+    let NodePayload::OutputPort { arg, .. } = block.get_node(port).payload else {
+        panic!("expected output port");
+    };
+    let call = block.get_node(arg);
+    assert!(matches!(call.payload, NodePayload::Invoke { .. }));
+    assert_ne!(call.ty.bit_count(), 0);
+    assert_eq!(
+        package.to_string(),
+        generate(&options).unwrap().package.to_string()
+    );
+
+    options.function_options.max_nodes = 1;
+    let mut header = DepletableBytes::new(&[1; 8]);
+    let error = generate_block_package(
+        &mut header,
+        BlockPackageOptions::RequireObservableInvoke(&options),
+        StopPolicy::WhenEntropyDepleted,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, GenerationError::InvalidOptions(message) if message.contains("requires 2 nodes"))
+    );
+    assert!(!header.is_depleted());
+    options.function_options.max_nodes = 2;
+    options.function_options.max_invokes_per_function = 0;
+    assert!(matches!(
+        generate(&options),
+        Err(GenerationError::InvalidOptions(_))
+    ));
+}
+
+// Verifies: A required call counts toward a geometric stopping policy.
+// Catches: Emitting a prefix when the first node should end the body.
+#[test]
+fn reserved_call_counts_toward_a_geometric_stop() {
+    let options = RandomBlockOptions {
+        topology: BlockTopology::Combinational,
+        max_input_ports: 0,
+        max_output_ports: 1,
+        function_options: RandomFnOptions {
+            max_nodes: 3,
+            max_bit_width: 1,
+            max_type_depth: 0,
+            enabled_operations: OperationSet::new([
+                RandomOperation::Literal,
+                RandomOperation::Invoke,
+            ]),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // The stream asks for one ordinary operation before the call.
+    let package = generate_block_package(
+        &mut DepletableBytes::new(&[1; 256]),
+        BlockPackageOptions::RequireObservableInvoke(&options),
+        StopPolicy::Geometric {
+            min_body_nodes: 1,
+            max_body_nodes: 2,
+            stop_numerator: 1,
+            stop_denominator: 1,
+        },
+    )
+    .unwrap()
+    .package;
+    let block = package.get_top_block().unwrap();
+    assert_eq!(
+        block.nodes.len() - 1,
+        2,
+        "expected just the call and output\n{package}"
+    );
+}
+
 #[test]
 fn block_invokes_respect_zero_type_depth() {
     let options = RandomBlockOptions {
@@ -462,6 +565,8 @@ fn block_invokes_do_not_use_cover_results_as_signature_types() {
     );
 }
 
+// Verifies: Block calls can reuse a helper within one shared budget.
+// Catches: Extra calls when a block reserves an invoke or changes stages.
 #[test]
 fn calls_share_a_budget_across_the_block_and_can_reuse_helpers() {
     for topology in [
@@ -484,26 +589,32 @@ fn calls_share_a_budget_across_the_block_and_can_reuse_helpers() {
             },
             ..Default::default()
         };
-        let mut reused = false;
-        for seed in 0..32 {
-            let generated = generate_block_package(
-                &mut RngEntropy::new(Pcg64Mcg::new(seed)),
-                BlockPackageOptions::AllowInvokes(&options),
-                StopPolicy::ExactBodyNodes(16),
-            )
-            .unwrap();
-            validate_generated_block_package(&generated.package);
-            let block = generated.package.get_top_block().unwrap();
-            let count = block
-                .nodes
-                .iter()
-                .filter(|n| matches!(n.payload, NodePayload::Invoke { .. }))
-                .count();
-            assert!(count <= 2);
-            assert_eq!(generated.package.members.len(), 1 + usize::from(count > 0));
-            reused |= count == 2;
+        let mut modes = vec![BlockPackageOptions::AllowInvokes(&options)];
+        if topology != BlockTopology::FeedForwardPipeline {
+            modes.push(BlockPackageOptions::RequireObservableInvoke(&options));
         }
-        assert!(reused, "{topology:?} never reused its helper");
+        for mode in modes {
+            let mut reused = false;
+            for seed in 0..32 {
+                let generated = generate_block_package(
+                    &mut RngEntropy::new(Pcg64Mcg::new(seed)),
+                    mode,
+                    StopPolicy::ExactBodyNodes(16),
+                )
+                .unwrap();
+                validate_generated_block_package(&generated.package);
+                let block = generated.package.get_top_block().unwrap();
+                let count = block
+                    .nodes
+                    .iter()
+                    .filter(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+                    .count();
+                assert!(count <= 2);
+                assert_eq!(generated.package.members.len(), 1 + usize::from(count > 0));
+                reused |= count == 2;
+            }
+            assert!(reused, "{mode:?} never reused its helper");
+        }
     }
 }
 
