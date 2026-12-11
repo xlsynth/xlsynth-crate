@@ -2,12 +2,13 @@
 
 use std::{mem, ptr};
 
-use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockEvalError, BlockRegisterSource, BlockState, BlockValueKind, RegisterInit,
 };
+use xlsynth_pir::{IrBits, IrValue, ir::Type};
 
-use super::{CompiledBlock, CompiledBlockError};
+use super::{Code, CompiledBlock, CompiledBlockError, schedule::Machine};
+use crate::PirFunctionCompiler;
 use crate::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
     NativeValueStorage, ScalarLayout, read_ir_value_from_native, write_ir_value_to_native,
@@ -33,6 +34,19 @@ pub struct BlockOutputPort<'block> {
 /// produce owned values that remain valid across later ticks and restores.
 pub struct PreparedBlockInstance<'block> {
     block: &'block CompiledBlock,
+    storage: InstanceStorage<'block>,
+    has_outputs: bool,
+}
+
+/// Each instance owns all of its state, pending work and output samples.
+enum InstanceStorage<'block> {
+    Scheduled(Machine<'block>),
+    Native(NativeInstance<'block>),
+}
+
+/// Storage used by the ordinary monolithic cycle function.
+struct NativeInstance<'block> {
+    compiler: &'block PirFunctionCompiler,
     inputs: Vec<NativeValueStorage>,
     registers: Vec<NativeValueStorage>,
     next_registers: Vec<NativeValueStorage>,
@@ -43,7 +57,6 @@ pub struct PreparedBlockInstance<'block> {
     scratch: Vec<u64>,
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
-    has_outputs: bool,
 }
 
 impl CompiledBlock {
@@ -61,8 +74,22 @@ impl CompiledBlock {
         init: RegisterInit,
         options: ExecutionOptions,
     ) -> Result<PreparedBlockInstance<'_>, CompiledBlockError> {
+        let compiler = match &self.code {
+            Code::Scheduled(code) => {
+                // A new machine already has zeroed registers, including RAMs.
+                let mut instance = PreparedBlockInstance {
+                    block: self,
+                    storage: InstanceStorage::Scheduled(code.instance()),
+                    has_outputs: false,
+                };
+                if !matches!(init, RegisterInit::AllZeros) {
+                    instance.restore(&self.plan.initial_state(init)?)?;
+                }
+                return Ok(instance);
+            }
+            Code::Native(compiler) => compiler,
+        };
         let state = self.plan.initial_state(init)?;
-        let compiler = &self.compiler;
         let (inputs, regs) = compiler.param_layouts().split_at(self.plan.inputs().len());
         let registers = regs
             .iter()
@@ -85,16 +112,19 @@ impl CompiledBlock {
         };
         Ok(PreparedBlockInstance {
             block: self,
-            inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
-            registers,
-            next_registers: regs.iter().map(NativeValueStorage::zeroed).collect(),
-            resets,
-            samples: NativeValueStorage::zeroed(compiler.result_layout()),
-            last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
-            fields,
-            scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
-            pointers: Vec::with_capacity(compiler.param_layouts().len()),
-            context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
+            storage: InstanceStorage::Native(NativeInstance {
+                compiler,
+                inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
+                registers,
+                next_registers: regs.iter().map(NativeValueStorage::zeroed).collect(),
+                resets,
+                samples: NativeValueStorage::zeroed(compiler.result_layout()),
+                last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
+                fields,
+                scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
+                pointers: Vec::with_capacity(compiler.param_layouts().len()),
+                context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
+            }),
             has_outputs: false,
         })
     }
@@ -151,7 +181,7 @@ impl CompiledBlock {
 impl PreparedBlockInstance<'_> {
     /// Advances one edge with inputs in the block's declared order.
     pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.tick_in_order(inputs, 0..self.inputs.len())
+        self.tick_in_order(inputs, 0..self.block.inputs().len())
     }
 
     /// Advances one edge with inputs in the order established by the binding.
@@ -174,19 +204,143 @@ impl PreparedBlockInstance<'_> {
     fn tick_in_order(
         &mut self,
         inputs: &[IrValue],
-        order: impl Iterator<Item = usize>,
+        order: impl Iterator<Item = usize> + Clone,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        if inputs.len() != self.inputs.len() {
+        if inputs.len() != self.block.inputs().len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
-                expected: self.inputs.len(),
+                expected: self.block.inputs().len(),
                 actual: inputs.len(),
             }
             .into());
         }
-        let compiler = &self.block.compiler;
+        let events = match &mut self.storage {
+            InstanceStorage::Native(instance) => instance.tick(self.block, inputs, order)?,
+            InstanceStorage::Scheduled(machine) => {
+                // Finish validation before touching any machine storage.
+                for (value, index) in inputs.iter().zip(order.clone()) {
+                    self.block.inputs()[index].validate(BlockValueKind::Input, value)?;
+                }
+                for (value, index) in inputs.iter().zip(order) {
+                    write_words(machine.input(index), value);
+                }
+                machine.tick();
+                BlockCycleEvents::default()
+            }
+        };
+        self.has_outputs = true;
+        Ok(events)
+    }
+
+    /// Reads an owned, typed output from the last successful edge.
+    pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
+        if index >= self.block.plan.outputs().len() {
+            return Err(CompilerError::InvalidArgument(format!(
+                "invalid block output index {index}"
+            ))
+            .into());
+        }
+        if !self.has_outputs {
+            return Err(CompilerError::InvalidArgument(
+                "block outputs require a successful tick".into(),
+            )
+            .into());
+        }
+        let native = match &self.storage {
+            InstanceStorage::Scheduled(m) => {
+                return Ok(read_words(
+                    m.output(index),
+                    &self.block.outputs()[index].ty,
+                )?);
+            }
+            InstanceStorage::Native(n) => n,
+        };
+        let field = &native.fields[index];
+        // SAFETY: output fields prefix the native result tuple, whose storage
+        // remains intact until the next successful tick or restore.
+        Ok(unsafe {
+            read_ir_value_from_native(
+                native.last_samples.as_ptr().add(field.offset),
+                &field.layout,
+            )?
+        })
+    }
+
+    /// Reads an owned output through a port previously bound by this block.
+    pub fn read_output(&self, port: &BlockOutputPort<'_>) -> Result<IrValue, CompiledBlockError> {
+        if !ptr::eq(self.block, port.block) {
+            return Err(CompilerError::InvalidArgument(
+                "output port belongs to another compiled block".into(),
+            )
+            .into());
+        }
+        self.output(port.index)
+    }
+
+    /// Takes an independent typed snapshot of the committed registers.
+    pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
+        let values = match &self.storage {
+            InstanceStorage::Scheduled(m) => self
+                .block
+                .registers()
+                .iter()
+                .enumerate()
+                .map(|(i, field)| read_words(m.register(i), &field.ty))
+                .collect::<Result<Vec<_>, _>>()?,
+            InstanceStorage::Native(n) => {
+                let layouts = &n.compiler.param_layouts()[n.inputs.len()..];
+                n.registers
+                    .iter()
+                    .zip(layouts)
+                    .map(|(storage, layout)| storage.to_ir_value(layout))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+        Ok(self
+            .block
+            .plan
+            .initial_state(RegisterInit::Supplied(values))?)
+    }
+
+    /// Restores registers from this compiled block and clears sampled outputs.
+    pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        self.block.plan.validate_state(state)?;
+        match &mut self.storage {
+            InstanceStorage::Scheduled(m) => {
+                for (i, v) in state.values().iter().enumerate() {
+                    write_words(m.register_mut(i), v);
+                }
+                m.invalidate();
+            }
+            InstanceStorage::Native(n) => {
+                let layouts = &n.compiler.param_layouts()[n.inputs.len()..];
+                for ((storage, layout), value) in
+                    n.next_registers.iter_mut().zip(layouts).zip(state.values())
+                {
+                    // SAFETY: state ownership guarantees an exact register
+                    // layout, including arity and individual value types. This
+                    // bank remains private until every register has been
+                    // staged.
+                    unsafe { write_ir_value_to_native(storage.as_mut_ptr(), layout, value)? };
+                }
+                mem::swap(&mut n.registers, &mut n.next_registers);
+            }
+        }
+        self.has_outputs = false;
+        Ok(())
+    }
+}
+
+impl NativeInstance<'_> {
+    fn tick(
+        &mut self,
+        block: &CompiledBlock,
+        inputs: &[IrValue],
+        order: impl Iterator<Item = usize>,
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        let compiler = self.compiler;
         for (value, index) in inputs.iter().zip(order) {
-            self.block.plan.inputs()[index].validate(BlockValueKind::Input, value)?;
+            block.plan.inputs()[index].validate(BlockValueKind::Input, value)?;
             // SAFETY: the storage was sized and aligned for this exact layout,
             // and the port validation checks the complete PIR type.
             unsafe {
@@ -218,8 +372,8 @@ impl PreparedBlockInstance<'_> {
                 &mut self.context,
             )?;
         }
-        let events = self.block.decode_events(self.context.result())?;
-        self.block.plan.resolve_writes(
+        let events = block.decode_events(self.context.result())?;
+        block.plan.resolve_writes(
             |index| {
                 let field = &self.fields[index];
                 debug_assert_eq!(
@@ -263,75 +417,58 @@ impl PreparedBlockInstance<'_> {
         )?;
         mem::swap(&mut self.registers, &mut self.next_registers);
         mem::swap(&mut self.samples, &mut self.last_samples);
-        self.has_outputs = true;
         Ok(events)
     }
+}
 
-    /// Reads an owned, typed output from the last successful edge.
-    pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
-        if index >= self.block.plan.outputs().len() {
-            return Err(CompilerError::InvalidArgument(format!(
-                "invalid block output index {index}"
-            ))
-            .into());
+/// Copy a validated register or port into padded whole-word storage.
+fn write_words(dst: &mut [u64], value: &IrValue) {
+    match value {
+        IrValue::Bits(b) => dst.copy_from_slice(b.limbs()),
+        IrValue::Array(array) => {
+            let mut remaining = dst;
+            for elem in array.elements() {
+                let words = elem
+                    .as_bits()
+                    .expect("scheduled array elements are bits")
+                    .limbs();
+                let (slot, tail) = remaining.split_at_mut(words.len());
+                slot.copy_from_slice(words);
+                remaining = tail;
+            }
+            assert!(remaining.is_empty());
         }
-        if !self.has_outputs {
-            return Err(CompilerError::InvalidArgument(
-                "block outputs require a successful tick".into(),
-            )
-            .into());
-        }
-        let field = &self.fields[index];
-        // SAFETY: output fields prefix the native result tuple, whose storage
-        // remains intact until the next successful tick or restore.
-        Ok(unsafe {
-            read_ir_value_from_native(self.last_samples.as_ptr().add(field.offset), &field.layout)?
-        })
+        _ => unreachable!("scheduled layout requires bits or an array of bits"),
     }
+}
 
-    /// Reads an owned output through a port previously bound by this block.
-    pub fn read_output(&self, port: &BlockOutputPort<'_>) -> Result<IrValue, CompiledBlockError> {
-        if !ptr::eq(self.block, port.block) {
-            return Err(CompilerError::InvalidArgument(
-                "output port belongs to another compiled block".into(),
-            )
-            .into());
+/// Construct an owned output or checkpoint value in declaration order.
+fn read_words(words: &[u64], ty: &Type) -> Result<IrValue, CompilerError> {
+    match ty {
+        Type::Bits(w) if *w <= 64 => {
+            IrValue::make_ubits(*w, words.first().copied().unwrap_or_default())
+                .map_err(|e| CompilerError::Value(e.to_string()))
         }
-        self.output(port.index)
-    }
-
-    /// Takes an independent typed snapshot of the committed registers.
-    pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
-        let layouts = &self.block.compiler.param_layouts()[self.inputs.len()..];
-        let values = self
-            .registers
-            .iter()
-            .zip(layouts)
-            .map(|(storage, layout)| storage.to_ir_value(layout))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(self
-            .block
-            .plan
-            .initial_state(RegisterInit::Supplied(values))?)
-    }
-
-    /// Restores registers from this compiled block and clears sampled outputs.
-    pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
-        self.block.plan.validate_state(state)?;
-        let layouts = &self.block.compiler.param_layouts()[self.inputs.len()..];
-        for ((storage, layout), value) in self
-            .next_registers
-            .iter_mut()
-            .zip(layouts)
-            .zip(state.values())
-        {
-            // SAFETY: state ownership guarantees an exact register layout,
-            // including arity and individual value types. This bank remains
-            // private until every register has been staged.
-            unsafe { write_ir_value_to_native(storage.as_mut_ptr(), layout, value)? };
+        Type::Bits(w) => {
+            let bytes = words
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>();
+            IrBits::from_le_bytes(*w, &bytes[..w.div_ceil(8)])
+                .map(IrValue::Bits)
+                .map_err(|e| CompilerError::Value(e.to_string()))
         }
-        mem::swap(&mut self.registers, &mut self.next_registers);
-        self.has_outputs = false;
-        Ok(())
+        Type::Array(array) => {
+            let Type::Bits(width) = array.element_type.as_ref() else {
+                unreachable!("scheduled array elements are bits")
+            };
+            let n = width.div_ceil(64);
+            let values = (0..array.element_count)
+                .map(|i| read_words(&words[i * n..(i + 1) * n], &array.element_type))
+                .collect::<Result<Vec<_>, _>>()?;
+            IrValue::make_array_typed(array.element_type.as_ref().clone(), &values)
+                .map_err(|e| CompilerError::Value(e.to_string()))
+        }
+        _ => unreachable!("scheduled layout requires bits or an array of bits"),
     }
 }

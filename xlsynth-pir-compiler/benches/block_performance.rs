@@ -142,6 +142,62 @@ fn pipeline(width: usize, words: usize, stages: usize) -> Fixture {
     }
 }
 
+/// Each lane reads its own previous result. The lane number keeps inputs
+/// distinct, and the feedback changes them even as the external stimulus
+/// repeats.
+fn parallel_mix(lanes: usize) -> Fixture {
+    let mut ir = String::from(
+        r#"package parallel_mix
+
+fn mix(unused: bits[64] id=1, x: bits[64] id=2) -> bits[64] {
+  lo: bits[32] = bit_slice(x, start=0, width=32, id=3)
+  hi: bits[32] = bit_slice(x, start=32, width=32, id=4)
+  k: bits[32] = literal(value=0x9e3779b9, id=5)
+  sum: bits[32] = add(lo, hi, id=6)
+  product: bits[32] = umul(sum, k, id=7)
+  ret result: bits[64] = concat(hi, product, id=8)
+}
+
+top block dut(clk: clock, d: bits[32], q: bits[64]) {
+"#,
+    );
+    for lane in 0..lanes {
+        writeln!(ir, "  reg state_{lane}(bits[64])").unwrap();
+    }
+    ir.push_str(
+        r#"  d: bits[32] = input_port(name=d, id=9)
+  z: bits[64] = literal(value=0, id=10)
+"#,
+    );
+    let mut id = 11;
+    for lane in 0..lanes {
+        writeln!(
+            ir,
+            r#"  old_{lane}: bits[64] = register_read(register=state_{lane}, id={id})
+  prev_{lane}: bits[24] = bit_slice(old_{lane}, start=0, width=24, id={})
+  lane_{lane}: bits[8] = literal(value={lane}, id={})
+  arg_{lane}: bits[64] = concat(prev_{lane}, lane_{lane}, d, id={})
+  next_{lane}: bits[64] = invoke(z, arg_{lane}, to_apply=mix, id={})
+  write_{lane}: () = register_write(next_{lane}, register=state_{lane}, id={})"#,
+            id + 1,
+            id + 2,
+            id + 3,
+            id + 4,
+            id + 5,
+        )
+        .unwrap();
+        id += 6;
+    }
+    writeln!(ir, "  q: () = output_port(old_0, name=q, id={id})\n}}").unwrap();
+    Fixture {
+        name: format!("parallel-mix-{lanes}"),
+        ir,
+        clocks: [7, 23, 42, 101]
+            .map(|d| vec![IrValue::make_ubits(32, d).unwrap()])
+            .into(),
+    }
+}
+
 fn wide_datapath(width: usize, passthrough: bool) -> Fixture {
     // Keep the native call, input, register and output shapes identical in the
     // allocation control. Only the body of the called function changes.
@@ -275,6 +331,8 @@ fn bench_blocks(c: &mut Criterion) {
         counter(32),
         pipeline(32, 4, 2),
         pipeline(64, 16, 4),
+        parallel_mix(4),
+        parallel_mix(64),
         wide_datapath(65, false),
         wide_datapath(129, false),
         wide_datapath(257, false),
