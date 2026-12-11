@@ -3,6 +3,8 @@
 //! Prove a forward simulation from an initialized parent trace to a child
 //! trace, then transport the child's proved observation to a parent sample.
 
+mod current_child;
+
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -11,8 +13,12 @@ use xlsynth_pir::ir::{Fn, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
+use super::index_domain::validity;
+use super::rules::{CertifiedFact, Rule, RuleContext};
 use super::terms::{Bindings, ProofExpr, parse_type, predicate};
 use super::{ClockedModel, Frame, FrameBudget, ProofEnvironment, conjunction, query_name};
+use crate::ir_tactics::{CheckedTheorems, Obligations, implication};
+use current_child::{SelectedHistory, SelectionScope};
 
 /// One simulation and the parent fact justified by the child's observation.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -27,7 +33,25 @@ pub struct Transfer {
     pub indices: BTreeMap<String, FixedIndex>,
     #[serde(default, rename = "match")]
     pub matching: Option<ProofExpr>,
+    #[serde(default)]
+    pub edge_correspondence: EdgeCorrespondence,
     pub fact: ProofExpr,
+}
+
+/// Proofs for groups of generated child next-state equalities.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeCorrespondence {
+    pub groups: Vec<RegisterGroup>,
+}
+
+/// Child registers whose mapped and computed next values are proved equal
+/// together.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegisterGroup {
+    pub registers: Vec<String>,
+    pub proof: Rule,
 }
 
 /// A deterministic history variable initialized at power-up and updated from
@@ -46,6 +70,9 @@ pub struct FixedIndex {
     #[serde(rename = "type")]
     pub ty: String,
     pub actual: ProofExpr,
+    /// Optional domain predicate over the fixed index tuple.
+    #[serde(default)]
+    pub valid: Option<ProofExpr>,
 }
 
 fn build_error(error: BuilderError) -> String {
@@ -78,7 +105,7 @@ pub(super) fn consumer_fact(
     hardware: &dyn ProofEnvironment,
     bindings: &Bindings,
     transfer: &Transfer,
-) -> Result<BValue, String> {
+) -> Result<CertifiedFact, String> {
     let mut instantiated = bindings.clone();
     for (name, index) in &transfer.indices {
         let key = format!("index.{name}");
@@ -86,17 +113,20 @@ pub(super) fn consumer_fact(
         let actual = typed_value(&index.actual, &ty, builder, hardware, bindings, &key)?;
         instantiated.insert(key, actual);
     }
-    predicate(&transfer.fact, builder, hardware, &instantiated)
+    Ok(CertifiedFact {
+        fact: predicate(&transfer.fact, builder, hardware, &instantiated)?,
+        valid: validity(builder, hardware, &transfer.indices, &instantiated)?,
+    })
 }
 
 /// Shared transition definitions and the exact child mapping to certify.
 struct Simulation<'a> {
     parent: &'a dyn ClockedModel,
     child: &'a dyn ClockedModel,
-    package: &'a Package,
     parent_entry: &'a Fn,
     child_entry: &'a Fn,
     plan: &'a Transfer,
+    theorems: &'a CheckedTheorems<'a>,
 }
 
 /// Parent inputs sampled together at one clock edge.
@@ -141,18 +171,18 @@ impl StepCheck {
 
 /// Generate independent universal queries. A child observation is licensed
 /// only at a frame whose initialization or preceding edges already match.
-pub(super) fn transfer_queries(
-    parent: &dyn ClockedModel,
-    child: &dyn ClockedModel,
-    package: &Package,
+pub(super) fn transfer_queries<'p>(
+    parent: &'p dyn ClockedModel,
+    child: &'p dyn ClockedModel,
+    theorems: &'p CheckedTheorems<'p>,
     parent_entry: &str,
     child_entry: &str,
-    transfer: &Transfer,
-) -> Result<Vec<(String, Package)>, String> {
+    transfer: &'p Transfer,
+) -> Result<impl IntoIterator<Item = Result<(String, Package), String>> + use<'p>, String> {
+    let package = theorems.package();
     let sim = Simulation {
         parent,
         child,
-        package,
         parent_entry: package
             .get_fn(parent_entry)
             .ok_or("missing parent transition")?,
@@ -160,26 +190,30 @@ pub(super) fn transfer_queries(
             .get_fn(child_entry)
             .ok_or("missing child transition")?,
         plan: transfer,
+        theorems,
     };
     let init = sim
         .initialization()
         .map_err(|e| format!("initialization: {e}"))?;
-    let mut queries = vec![("initialization".to_owned(), init.query)];
+    let mut steps = Vec::new();
     for check in [
         StepCheck::InputAdmissibility,
         StepCheck::EdgeCorrespondence,
         StepCheck::ObservationImplication,
     ] {
         let label = check.label();
-        let query = sim
-            .step_query(check, &init.history_types)
+        let queries = sim
+            .step_queries(check, &init.history_types)
             .map_err(|e| format!("{label}: {e}"))?;
-        queries.push((label.to_owned(), query));
+        steps.push(queries);
     }
-    Ok(queries)
+    Ok(
+        std::iter::once(Ok(("initialization".to_owned(), init.query)))
+            .chain(steps.into_iter().flatten()),
+    )
 }
 
-impl Simulation<'_> {
+impl<'p> Simulation<'p> {
     fn current_drives(&self, builder: &mut FnBuilder, t: usize) -> Result<Drives, String> {
         let parent = self.parent;
         let data = parent
@@ -454,7 +488,7 @@ impl Simulation<'_> {
     /// and reset-edge drives are the maps of the parent's power-up frame. A
     /// clock-only child can start in any mapped state.
     fn initialization(&self) -> Result<Initialization, String> {
-        let mut builder = FnBuilder::new(&query_name(self.package, "bx_transfer_init"));
+        let mut builder = FnBuilder::new(&query_name(self.theorems.package(), "bx_transfer_init"));
         let parent_reset = self.parent.transition().reset.as_ref();
         let symbols = self.symbols(&mut builder, parent_reset.is_some(), &BTreeMap::new())?;
         let mut budget = FrameBudget::new(self.parent.work_limit());
@@ -482,6 +516,12 @@ impl Simulation<'_> {
         }
         initial.bindings.extend(values);
         let mut assumptions = vec![initial.legal];
+        assumptions.extend(validity(
+            &mut builder,
+            self.parent.hardware(),
+            &self.plan.indices,
+            &symbols.indices,
+        )?);
         if let (Some(level), Some(reset)) = (symbols.current.reset, parent_reset) {
             assumptions.push(if reset.active_low {
                 builder.not(level).map_err(build_error)?
@@ -529,18 +569,29 @@ impl Simulation<'_> {
 
     /// Current-match plus legal input licenses the child guarantee. That fact
     /// may establish the next match. No successor observation is assumed.
-    fn step_query(
+    fn step_queries(
         &self,
         goal: StepCheck,
         types: &BTreeMap<String, Type>,
-    ) -> Result<Package, String> {
-        let mut builder = FnBuilder::new(&query_name(self.package, "bx_transfer_step"));
+    ) -> Result<impl IntoIterator<Item = Result<(String, Package), String>> + use<'p>, String> {
+        let mut builder = FnBuilder::new(&query_name(self.theorems.package(), "bx_transfer_step"));
         let symbols = self.symbols(
             &mut builder,
             matches!(goal, StepCheck::EdgeCorrespondence),
             types,
         )?;
         let mut budget = FrameBudget::new(self.parent.work_limit());
+        let needs_history = !types.is_empty()
+            && matches!(goal, StepCheck::EdgeCorrespondence)
+            && self
+                .plan
+                .edge_correspondence
+                .groups
+                .iter()
+                .any(|group| group.proof.uses_current_child());
+        let history = needs_history
+            .then(|| SelectedHistory::declare(&mut builder, &symbols, types, &mut budget.remaining))
+            .transpose()?;
         let mut current = self.parent_sample(
             &mut builder,
             &symbols.state,
@@ -556,6 +607,12 @@ impl Simulation<'_> {
             current.legal,
             self.matches(&mut builder, &current.bindings)?,
         ];
+        assumptions.extend(validity(
+            &mut builder,
+            self.parent.hardware(),
+            &self.plan.indices,
+            &symbols.indices,
+        )?);
         let child = self.child_sample(
             &mut builder,
             &current.bindings,
@@ -571,7 +628,57 @@ impl Simulation<'_> {
                 assumptions.push(next.legal);
                 let mut checks =
                     self.correspondence(&mut builder, &child.next_state, &next.bindings)?;
-                checks.push(self.matches(&mut builder, &next.bindings)?);
+                let next_match = self.matches(&mut builder, &next.bindings)?;
+                if !self.plan.edge_correspondence.groups.is_empty() {
+                    let mut bindings = next.bindings.clone();
+                    for (point, observed) in [("current", &current), ("next", &next)] {
+                        for (name, &value) in &observed.bindings {
+                            bindings.insert(format!("{point}.{name}"), value);
+                        }
+                    }
+                    bindings.insert("current.child.property".into(), child.property);
+                    // Selectors can only read the current sample and fixed
+                    // indices.
+                    let selectors = bindings
+                        .iter()
+                        .filter(|(name, _)| {
+                            name.starts_with("current.") || name.starts_with("index.")
+                        })
+                        .map(|(name, &value)| (name.clone(), value))
+                        .collect();
+                    let scope = SelectionScope {
+                        selectors: &selectors,
+                        current: &current.bindings,
+                        reset: symbols.current.reset,
+                        history: history.as_ref(),
+                    };
+                    let mut current_child =
+                        |builder: &mut FnBuilder, indices: &BTreeMap<String, ProofExpr>| {
+                            // Each terminal leaf uses only its own selected
+                            // child. Restore the work allowance while keeping
+                            // sample IDs distinct for arbitrary choices in the
+                            // shared builder.
+                            let remaining = budget.remaining;
+                            let selected = self.instantiate_current_child(
+                                builder,
+                                indices,
+                                &scope,
+                                &mut budget,
+                            );
+                            budget.remaining = remaining;
+                            selected
+                        };
+                    let obligations = self.grouped_edge_obligations(
+                        &mut builder,
+                        &bindings,
+                        &assumptions,
+                        checks,
+                        next_match,
+                        &mut current_child,
+                    )?;
+                    return obligations.queries(builder);
+                }
+                checks.push(next_match);
                 checks
             }
             StepCheck::ObservationImplication => {
@@ -584,7 +691,75 @@ impl Simulation<'_> {
                 )?]
             }
         };
-        self.finish(builder, &assumptions, &checks)
+        let conclusion = conjunction(&mut builder, &checks).map_err(build_error)?;
+        let predicate = implication(&mut builder, &assumptions, conclusion)?;
+        let mut obligations = Obligations::new(self.theorems);
+        obligations.require(goal.label().into(), predicate);
+        obligations.queries(builder)
+    }
+
+    /// Partition the generated equalities. Each group starts with the same
+    /// edge premises. Selected child observations use the joint hypothesis
+    /// through the current sample. Every successor equality is a goal.
+    fn grouped_edge_obligations(
+        &self,
+        builder: &mut FnBuilder,
+        bindings: &Bindings,
+        assumptions: &[BValue],
+        equalities: Vec<BValue>,
+        next_match: BValue,
+        current_child: &mut super::rules::CurrentChildLookup<'_>,
+    ) -> Result<Obligations<'p, 'p>, String> {
+        let mut remaining: BTreeMap<_, _> = self
+            .child
+            .transition()
+            .registers
+            .iter()
+            .map(|reg| reg.name.as_str())
+            .zip(equalities)
+            .collect();
+        let mut obligations = Obligations::new(self.theorems);
+        for group in &self.plan.edge_correspondence.groups {
+            if group.registers.is_empty() {
+                return Err("empty register group".into());
+            }
+            let mut checks = Vec::with_capacity(group.registers.len());
+            for name in &group.registers {
+                let value = remaining.remove(name.as_str()).ok_or_else(|| {
+                    if self.plan.state.contains_key(name) {
+                        format!("duplicate child register '{name}' in edge groups")
+                    } else {
+                        format!("unknown child register '{name}' in edge group")
+                    }
+                })?;
+                checks.push(value);
+            }
+            let goal = conjunction(builder, &checks).map_err(build_error)?;
+            let label = format!("edge correspondence registers {:?}", group.registers);
+            let rule = group.proof.lower(
+                builder,
+                self.parent.hardware(),
+                bindings,
+                &mut RuleContext::Edge(current_child),
+                &format!("{label} goal"),
+            )?;
+            obligations.prove(&label, &rule, builder, assumptions, goal)?;
+        }
+        if !remaining.is_empty() {
+            let (names, checks): (Vec<_>, Vec<_>) = remaining.into_iter().unzip();
+            let goal = conjunction(builder, &checks).map_err(build_error)?;
+            obligations.require(
+                format!("edge correspondence ungrouped registers {names:?}"),
+                implication(builder, assumptions, goal)?,
+            );
+        }
+        if self.plan.matching.is_some() {
+            obligations.require(
+                "edge correspondence match preservation".into(),
+                implication(builder, assumptions, next_match)?,
+            );
+        }
+        Ok(obligations)
     }
 
     fn finish(
@@ -594,10 +769,10 @@ impl Simulation<'_> {
         checks: &[BValue],
     ) -> Result<Package, String> {
         let conclusion = conjunction(&mut builder, checks).map_err(build_error)?;
-        let goal = crate::ir_tactics::implication(&mut builder, assumptions, conclusion)?;
+        let goal = implication(&mut builder, assumptions, conclusion)?;
         let function = builder
-            .build_in_package(goal, self.package)
+            .build_in_package(goal, self.theorems.package())
             .map_err(build_error)?;
-        package_with_reachable_callees(self.package, &function)
+        package_with_reachable_callees(self.theorems.package(), &function)
     }
 }
