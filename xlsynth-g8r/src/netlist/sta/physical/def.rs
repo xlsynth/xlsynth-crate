@@ -30,6 +30,15 @@ impl Orient {
         })
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::N => "N",
+            Self::S => "S",
+            Self::Fn => "FN",
+            Self::Fs => "FS",
+        }
+    }
+
     pub fn flip_x(self) -> bool {
         matches!(self, Self::Fn | Self::S)
     }
