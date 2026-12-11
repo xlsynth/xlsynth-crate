@@ -1001,10 +1001,6 @@ jobs:
           sudo ldconfig || true
           echo "LIBRARY_PATH=/usr/lib:$LIBRARY_PATH" >> $GITHUB_ENV
 
-      - name: Install Z3 binary
-        run: |
-          sudo apt-get install -y z3
-
       - name: Install pinned iverilog and vvp
         run: python3 scripts/install_ci_iverilog.py
 

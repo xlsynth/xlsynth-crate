@@ -1053,6 +1053,14 @@ Primarily tests:
 - Generated IR text remains parseable and executable across the C++ and PIR interpreters
 - Arbitrary generated ops and value shapes behave identically in both interpreters across mixed random and autocov-selected inputs
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
+
+Runs random PIR blocks through Cranelift and the PIR block interpreter with
+the same initial state and sequence of inputs. Comparing outputs and committed
+registers on every tick can expose incorrect native lowering, helper calls,
+or state updates under reset and load enables.
+[Run the Cranelift block target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_block_compiler_eval_equiv).
+
 ### xlsynth-codegen/fuzz/fuzz_targets/fuzz_codegen_vastly_sequential_equiv.rs
 
 Generates flat, synchronous blocks, emits SystemVerilog with `xlsynth-codegen`,
