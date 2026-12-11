@@ -471,6 +471,9 @@ block leaf(clk: clock, i: bits[8], feedback: bits[1], out: bits[1]) {
         )
     );
     assert_eq!(diagnostics, "");
+    // Clocked simulation uses ordinary array semantics, so the discarded
+    // access also permits scheduling the feedback through separate tuple
+    // fields.
     let (report, diagnostics) = run(
         dir.path(),
         &[
@@ -480,17 +483,19 @@ block leaf(clk: clock, i: bits[8], feedback: bits[1], out: bits[1]) {
             "--quickcheck-trials=1",
             "--seed=38",
         ],
-        false,
+        true,
     )?;
-    assert!(report.contains("0 passed; 2 failed"), "{report}");
-    assert!(
-        diagnostics.contains("out of bounds despite assumed_in_bounds=true"),
-        "{diagnostics}"
+    assert_eq!(
+        report,
+        concat!(
+            "quickcheck direct: 1 concrete trials (seed 38)\n",
+            "test direct ... ok\n",
+            "quickcheck connected: 1 concrete trials (seed 38)\n",
+            "test connected ... ok\n",
+            "2 passed; 0 failed\n"
+        )
     );
-    assert!(
-        diagnostics.contains("while preserving eager evaluation of sampled contracts"),
-        "{diagnostics}"
-    );
+    assert_eq!(diagnostics, "");
     Ok(())
 }
 

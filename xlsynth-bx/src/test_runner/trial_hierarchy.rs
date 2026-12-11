@@ -12,22 +12,11 @@ use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::operands;
 
-use super::proof_bounds::{executed_callee, marked};
-
-/// Preserve eager bounds checks in concrete property trials.
-pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
-    flatten(package, top, true)
-}
-
-/// A proof checks the influence of marked accesses on observed values.
-/// Discarded fields may be dropped, even if they contain a marked access.
-pub(super) fn flatten_for_proof(package: &Package, top: &str) -> Result<Package, String> {
-    flatten(package, top, false)
-}
+use super::proof_bounds::executed_callee;
 
 /// Flatten with the original eager operand dependencies first. A ready/valid
 /// chain may need to expose independently computable helper return fields.
-fn flatten(package: &Package, top: &str, eager_bounds: bool) -> Result<Package, String> {
+pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
     match inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::WholeValues) {
         Ok(()) => return Ok(flat),
@@ -37,11 +26,11 @@ fn flatten(package: &Package, top: &str, eager_bounds: bool) -> Result<Package, 
         Err(error) => return Err(error),
     }
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let (blocks, schedule) = blocks_for_inlining(&hierarchy, eager_bounds)?;
+    let (blocks, schedule) = blocks_for_inlining(&hierarchy)?;
     let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
     inline_all_blocks_with_scheduling(&mut flat, schedule).map_err(|error| {
         if schedule == HierarchySchedule::WholeValues {
-            format!("{error} while preserving eager evaluation of sampled contracts")
+            format!("{error} while preserving eager evaluation of hardware events")
         } else {
             error
         }
@@ -51,22 +40,17 @@ fn flatten(package: &Package, top: &str, eager_bounds: bool) -> Result<Package, 
 
 /// Identifies checks and events that may be observable even outside a
 /// function's return cone, including those in callees evaluated eagerly.
-fn eager_effect(node: &Node, effectful: &HashSet<&str>, eager_bounds: bool) -> bool {
-    (eager_bounds && marked(&node.payload))
-        || matches!(
-            node.payload,
-            NodePayload::Assert { .. } | NodePayload::Cover { .. } | NodePayload::Trace { .. }
-        )
-        || executed_callee(node).is_some_and(|name| effectful.contains(name))
+fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
+    matches!(
+        node.payload,
+        NodePayload::Assert { .. } | NodePayload::Cover { .. } | NodePayload::Trace { .. }
+    ) || executed_callee(node).is_some_and(|name| effectful.contains(name))
 }
 
 /// Only inline a block's calls if neither their bodies nor their actuals can
 /// contribute an eager effect. Shared definitions combine the inputs of all
 /// instances. Whole-value scheduling preserves any remaining tuple operands.
-fn blocks_for_inlining(
-    package: &Package,
-    eager_bounds: bool,
-) -> Result<(Vec<String>, HierarchySchedule), String> {
+fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySchedule), String> {
     let blocks: Vec<_> = package
         .members
         .iter()
@@ -82,10 +66,7 @@ fn blocks_for_inlining(
     let mut effectful = HashSet::new();
     for function in reachable_functions_in_dependency_order(package, &roots)? {
         if function.ffi_proto().is_some()
-            || function
-                .nodes
-                .iter()
-                .any(|n| eager_effect(n, &effectful, eager_bounds))
+            || function.nodes.iter().any(|n| eager_effect(n, &effectful))
         {
             effectful.insert(function.name.as_str());
         }
@@ -96,7 +77,7 @@ fn blocks_for_inlining(
             b.nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| eager_effect(n, &effectful, eager_bounds))
+                .filter(|(_, n)| eager_effect(n, &effectful))
                 .map(|(index, _)| (b.name.as_str(), NodeRef { index }))
         })
         .collect();

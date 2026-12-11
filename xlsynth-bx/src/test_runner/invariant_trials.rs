@@ -16,7 +16,7 @@ use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use super::InvariantProgram;
 use super::invariant::{BxInvariantProof, InvariantHarness};
 use super::proof::{check_block_expansion, describe_choices};
-use super::quickcheck::{Concrete, PirCircuit};
+use super::quickcheck::{Concrete, ConcreteCircuit, PirCircuit};
 use super::simulation::{Observed, Simulation};
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
@@ -133,8 +133,7 @@ impl BxInvariantProof {
         }
         let mut pir =
             PirCircuit::from_transition(&self.replay_hardware, harness.transition.clone())?;
-        pir.ignore_bounds_for_replay();
-        pir.reset_trial(&trace.registers);
+        pir.reset_trial(&trace.registers)?;
         match trace.execute(
             harness,
             &mut Concrete {
@@ -407,7 +406,7 @@ pub(super) fn run(
             let model = harness.draw_model(cycles, &mut rng)?;
             let trace = Trace::from_model(&harness, cycles, &model)?;
             report.trials = trial;
-            pir.reset_trial(&trace.registers);
+            pir.reset_trial(&trace.registers)?;
             if let Some(sim) = &mut rtl {
                 sim.reset_trial(Some(&trace.registers))?;
             }

@@ -158,8 +158,8 @@ The `block2sv` CLI inlines ordinary calls throughout the selected hierarchy,
 including behavioral models. It unrolls `counted_for` loops and expands `map`
 operations in emitted modules. By default, the `block2sv` CLI has no cap on
 additional IR nodes. Set `--max-rtl-expansion-nodes` to bound expansion across
-emitted modules and their nested calls. Clocked BX tests and the Rust
-preparation APIs default to 16,777,216 additional nodes. Clocked tests include
+emitted modules and their nested calls. Vastly runs in `bx-test` and the Rust
+preparation APIs default to 16,777,216 additional nodes. Vastly runs include
 behavioral models and charge each expanded instance to the budget.
 The same flag overrides the `bx-test` limit. Rust callers can pass a node count to
 `inline_invokes_for_codegen_with_limit` or `flatten_block_for_codegen_with_limit`.

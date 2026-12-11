@@ -13,7 +13,7 @@ and the register state for the following edge. Clone a state to fork a run.
 A reset pin must be supplied on each clock. An active synchronous reset takes
 priority over enables for the registers wired to it. Otherwise a register
 holds its old value or takes the value of its single enabled write. Two enabled
-writes to the same register fail the clock. Assertion and bounds failures also
+writes to the same register fail the clock. Assertion failures also
 leave the previous state available for retry. Traces and covers are collected
 by default. Use `step_with_options` or `prepare_instance_with_options` to change
 optional observations. The PIR interpreter additionally supports node observers.
@@ -23,9 +23,24 @@ result, and scratch buffers once. Call `tick(&inputs)` and read selected
 outputs using `output(index)`. To bind a caller's port order once, use
 `bind_inputs(&names)` with `tick_bound` and `bind_output(name)` with
 `read_output`. Bindings and snapshots belong to the compiled block that made
-them. Output reads return owned values. A failed tick preserves the last
-successful outputs, and restoring a snapshot clears them until the next edge.
-Wide operations, materializing typed outputs, and event collection can allocate.
+them. Output reads return owned values. Wide operations, materializing typed
+outputs, and event collection can allocate.
+
+By default, assertions are checked even on reset edges. Call
+`tick_without_assertions(&inputs)` on an edge where the testbench masks
+hardware assertions. This also masks assertions in callees. Conflicting writes,
+traces and covers are unaffected.
+
+Call `settle(&inputs)` to sample the current registers and drives between
+edges, including immediately after a tick. It refreshes the outputs without
+updating registers, checking assertions, or reporting traces or covers.
+A failed tick or settle preserves the last successful outputs. Restoring a
+snapshot clears them until the next tick or settle.
+
+Compiled blocks and functions, including AOT functions, ignore
+`assumed_in_bounds` during execution. Array reads clamp each out-of-range
+index to the last element of that dimension. An array update with any
+out-of-range index leaves the entire array unchanged.
 
 Behaviorally modeled external blocks use their models. Opaque external
 instances, asynchronous reset, and unsupported clock or inout configurations

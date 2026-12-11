@@ -123,6 +123,25 @@ impl Simulation {
                 )
             })
             .collect();
+        // RTL emission can omit clamping for marked accesses. Ask for ordinary
+        // array semantics in the expanded simulation block only.
+        if block
+            .nodes
+            .iter()
+            .any(|n| super::proof_bounds::marked(&n.payload))
+        {
+            for node in &mut block.to_mut().nodes {
+                if let NodePayload::ArrayIndex {
+                    assumed_in_bounds, ..
+                }
+                | NodePayload::ArrayUpdate {
+                    assumed_in_bounds, ..
+                } = &mut node.payload
+                {
+                    *assumed_in_bounds = false;
+                }
+            }
+        }
         let assertion_probes = add_assertion_probes(&mut block, &package)?;
         if let Cow::Owned(expanded) = block {
             package.to_mut().replace_block(top, expanded)?;
@@ -693,7 +712,8 @@ block delay(clk, x: u8) -> u8 {
         let package = parse_xls_ir_package(
             r#"package mixed
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
-    ret selected: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
+    expanded: bits[8][1048576] = array_slice(xs, i, width=1048576, id=3)
+    ret selected: bits[8] = array_index(expanded, indices=[i], id=4)
 }"#,
         )
         .map_err(|e| e.to_string())?;
@@ -707,7 +727,7 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
         )?;
         assert_eq!(report.tests.len(), 3);
         assert_eq!(report.tests[0].failure, None);
-        let failure = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
+        let failure = "value of type bits[8][1048576] exceeds the materialization limit of 1048576";
         assert_eq!(
             report.tests[1].failure,
             Some(format!("mixed.bx:17:28: test 'pure_helper': {failure}"))

@@ -6,6 +6,7 @@ pub(crate) mod invariant;
 mod invariant_trials;
 #[cfg(test)]
 mod mixed_suite_tests;
+mod native;
 mod proof;
 mod proof_bounds;
 mod proof_domain;
@@ -22,9 +23,7 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_eval::{
-    AssumptionFailureKind, FnEvalFailure, FnEvalResult, eval_fn_in_package,
-};
+use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
@@ -53,10 +52,25 @@ impl Default for QuickCheckOptions {
     }
 }
 
+/// Execution engine for `#[test] block` and `#[quickcheck] block` programs.
+/// Concrete QuickCheck trials use seeded initial register values with either
+/// backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlockBackend {
+    /// Two-state PIR simulation. Unit tests start registers and data drives at
+    /// zero. Unsupported native types or operations use the PIR interpreter.
+    #[default]
+    Cranelift,
+    /// Four-state RTL simulation. Unit tests start registers and data drives at
+    /// X.
+    Vastly,
+}
+
 /// Concrete test settings, including how many cycles to sample in each
 /// invariant trial.
 #[derive(Clone, Copy, Debug)]
 pub struct BxTestOptions {
+    pub block_backend: BlockBackend,
     pub quickcheck: QuickCheckOptions,
     pub invariant_cycles: NonZeroUsize,
     /// Maximum additional IR nodes when expanding maps and counted loops for
@@ -67,6 +81,7 @@ pub struct BxTestOptions {
 impl Default for BxTestOptions {
     fn default() -> Self {
         Self {
+            block_backend: BlockBackend::default(),
             quickcheck: QuickCheckOptions::default(),
             invariant_cycles: NonZeroUsize::new(16).unwrap(),
             max_rtl_expansion_nodes: xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES,
@@ -361,14 +376,9 @@ pub fn run_tests_with_options(
                     ),
                 );
             }
-            let result = run_program(
-                &program,
-                package,
-                reset.active_low,
-                test_options.max_rtl_expansion_nodes,
-            )
-            .err()
-            .map(|f| f.diagnostic(path, &program));
+            let result = run_program(&program, package, reset.active_low, test_options)
+                .err()
+                .map(|f| f.diagnostic(path, &program));
             (
                 program.position,
                 BxTestResult {
@@ -488,14 +498,6 @@ fn take_warnings(
     Ok(warnings)
 }
 
-/// Pure calls check assertions when evaluated. Clocked hardware checks them on
-/// the active edge, including assertions inside linked function calls.
-#[derive(Clone, Copy)]
-enum AssertionTiming {
-    Expression,
-    ClockEdge,
-}
-
 /// Reports the first linked IR assertion triggered in one evaluation.
 fn check_ir_assertions(failure: &FnEvalFailure) -> Result<(), ExecutionError> {
     if let Some(assertion) = failure.assertion_failures.first() {
@@ -519,7 +521,6 @@ fn ir_assertion_diagnostic(label: &str, message: &str) -> String {
 struct TestExpression {
     function: Fn,
     ports: Vec<usize>,
-    assertions: AssertionTiming,
     last: Option<(Vec<IrValue>, IrValue)>,
 }
 
@@ -563,7 +564,7 @@ fn check_evaluation_layouts(package: &Package, function: &Fn) -> Result<(), Stri
 impl TestExpression {
     /// Extract the selected output once. The original package supplies its
     /// callees.
-    fn extract(harness: &Fn, node: NodeRef, assertions: AssertionTiming) -> Result<Self, String> {
+    fn extract(harness: &Fn, node: NodeRef) -> Result<Self, String> {
         let sink = SinkSelector::TextId(harness.get_node(node).text_id);
         let mut cone = extract_fn_cone_to_params(harness, None, sink, false)?;
         let ports = cone
@@ -577,12 +578,11 @@ impl TestExpression {
         Ok(Self {
             function,
             ports,
-            assertions,
             last: None,
         })
     }
 
-    /// Cache the expression's value only after its contracts pass.
+    /// Cache the expression's value only after its assertions pass.
     fn evaluate(
         &mut self,
         package: &Package,
@@ -601,19 +601,7 @@ impl TestExpression {
         let value = match eval_fn_in_package(package, &self.function, &args) {
             FnEvalResult::Success(success) => success.value,
             FnEvalResult::Failure(failure) => {
-                if matches!(self.assertions, AssertionTiming::Expression) {
-                    check_ir_assertions(&failure)?;
-                }
-                if let Some(assumption) = failure.assumption_failures.first() {
-                    let operation = match assumption.kind {
-                        AssumptionFailureKind::ArrayIndexOutOfBounds => "array_index",
-                        AssumptionFailureKind::ArrayUpdateOutOfBounds => "array_update",
-                    };
-                    return Err(ExecutionError::Assertion(format!(
-                        "IR {operation} at node {} was out of bounds despite assumed_in_bounds=true",
-                        assumption.node_text_id
-                    )));
-                }
+                check_ir_assertions(&failure)?;
                 failure.value
             }
         };
@@ -680,8 +668,7 @@ impl Harness<'_> {
                 let expression = match expressions.entry(node) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let expression =
-                            TestExpression::extract(function, node, AssertionTiming::Expression)?;
+                        let expression = TestExpression::extract(function, node)?;
                         check_evaluation_layouts(package, &expression.function)?;
                         entry.insert(expression)
                     }
@@ -762,9 +749,13 @@ fn run_program(
     program: &TestProgram,
     package: &Package,
     active_low: bool,
-    max_rtl_expansion_nodes: usize,
+    options: BxTestOptions,
 ) -> Result<(), Failure> {
     let at_declaration = |message| program.at_declaration(message);
+    let flat;
+    let compiled;
+    let mut circuit;
+    let mut concrete;
     let mut simulation;
     let harness = match program.kind {
         TestKind::Function => {
@@ -792,11 +783,26 @@ fn run_program(
                 expressions: HashMap::new(),
             }
         }
-        TestKind::Block => {
-            simulation = Simulation::new(package, &program.harness, max_rtl_expansion_nodes)
-                .map_err(at_declaration)?;
-            Harness::Block(&mut simulation)
-        }
+        TestKind::Block => match options.block_backend {
+            BlockBackend::Cranelift => {
+                flat = trial_hierarchy::flatten_for_trials(package, &program.harness)
+                    .map_err(at_declaration)?;
+                compiled = native::compile(&flat, &program.harness).map_err(at_declaration)?;
+                circuit = native::prepare(&flat, compiled.as_ref(), active_low)
+                    .map_err(at_declaration)?;
+                concrete = quickcheck::Concrete {
+                    pir: circuit.as_mut(),
+                    rtl: None,
+                };
+                Harness::Block(&mut concrete)
+            }
+            BlockBackend::Vastly => {
+                simulation =
+                    Simulation::new(package, &program.harness, options.max_rtl_expansion_nodes)
+                        .map_err(at_declaration)?;
+                Harness::Block(&mut simulation)
+            }
+        },
     };
     Execution {
         harness,

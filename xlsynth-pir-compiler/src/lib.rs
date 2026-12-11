@@ -33,10 +33,10 @@ pub use xlsynth_pir_compiler_runtime::{
     TraceValueLayout, WideBinaryOp, WideUnaryOp,
 };
 use xlsynth_pir_compiler_runtime::{
-    xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
-    xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop,
-    xlsynth_pir_runtime_wide_bit_slice_update, xlsynth_pir_runtime_wide_dynamic_bit_slice,
-    xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
+    xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
+    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
+    xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
+    xlsynth_pir_runtime_wide_unary_op,
 };
 
 type NativeEntrypoint = CompiledEntrypoint;
@@ -495,10 +495,6 @@ impl PirFunctionCompiler {
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
-        );
-        builder.symbol(
-            "xlsynth_pir_record_assumption_failure",
-            xlsynth_pir_record_assumption_failure as *const u8,
         );
         builder.symbol(
             "xlsynth_pir_record_cover_predicate",
@@ -2415,7 +2411,6 @@ struct DeferredScalarArrayIndex {
     array_pointer: Value,
     dimensions: Vec<DeferredArrayIndexDimension>,
     layout: ScalarLayout,
-    assumption_site: Option<DeferredAssumptionSite>,
 }
 
 #[derive(Clone)]
@@ -2428,16 +2423,8 @@ struct DeferredArrayIndexDimension {
 }
 
 #[derive(Clone, Copy)]
-struct DeferredAssumptionSite {
-    callback: FuncRef,
-    execution_context: Value,
-    site_id: u32,
-}
-
-#[derive(Clone, Copy)]
 struct RuntimeCallbacks {
     record_assert: FuncRef,
-    record_assumption_failure: FuncRef,
     record_cover: FuncRef,
     record_trace: FuncRef,
     wide_binop: FuncRef,
@@ -2516,26 +2503,6 @@ fn bits_node_is_statically_less_than(
     *bit_count < usize::BITS as usize && (1usize << *bit_count) <= upper_bound
 }
 
-/// Returns whether every index in a multidimensional array access is
-/// statically guaranteed to be in bounds.
-fn array_indices_are_statically_in_bounds(
-    function: &ir::Fn,
-    array: NodeRef,
-    indices: &[NodeRef],
-) -> bool {
-    let mut ty = &function.get_node(array).ty;
-    for index in indices {
-        let Type::Array(array) = ty else {
-            return false;
-        };
-        if !bits_node_is_statically_less_than(function, *index, array.element_count) {
-            return false;
-        }
-        ty = array.element_type.as_ref();
-    }
-    true
-}
-
 fn append_event_metadata(
     function: &ir::Fn,
     order: &[NodeRef],
@@ -2563,45 +2530,6 @@ fn append_event_metadata(
                 verbosity: 0,
                 operand_layouts: Vec::new(),
             }),
-            NodePayload::ArrayIndex {
-                array,
-                indices,
-                assumed_in_bounds: true,
-            } if !array_indices_are_statically_in_bounds(function, *array, indices) => {
-                Some(EventSiteMetadata {
-                    node_text_id: node.text_id,
-                    kind: EventKind::Assumption(AssumptionFailureKind::ArrayIndexOutOfBounds),
-                    label: None,
-                    message: None,
-                    format: None,
-                    verbosity: 0,
-                    operand_layouts: Vec::new(),
-                })
-            }
-            NodePayload::ArrayUpdate {
-                array,
-                indices,
-                assumed_in_bounds: true,
-                ..
-            } if !array_indices_are_statically_in_bounds(function, *array, indices) => {
-                Some(EventSiteMetadata {
-                    node_text_id: node.text_id,
-                    kind: EventKind::Assumption(AssumptionFailureKind::ArrayUpdateOutOfBounds),
-                    label: None,
-                    message: None,
-                    format: None,
-                    verbosity: 0,
-                    operand_layouts: Vec::new(),
-                })
-            }
-            NodePayload::ArrayIndex {
-                assumed_in_bounds: true,
-                ..
-            }
-            | NodePayload::ArrayUpdate {
-                assumed_in_bounds: true,
-                ..
-            } => None,
             NodePayload::Trace {
                 format,
                 verbosity,
@@ -2645,23 +2573,7 @@ fn reachable_scheduled_order(function: &ir::Fn) -> Result<Vec<NodeRef>, Compiler
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| {
-                is_observable_effect_root(&node.payload)
-                    || match &node.payload {
-                        NodePayload::ArrayIndex {
-                            array,
-                            indices,
-                            assumed_in_bounds: true,
-                        }
-                        | NodePayload::ArrayUpdate {
-                            array,
-                            indices,
-                            assumed_in_bounds: true,
-                            ..
-                        } => !array_indices_are_statically_in_bounds(function, *array, indices),
-                        _ => false,
-                    }
-            })
+            .filter(|(_, node)| is_observable_effect_root(&node.payload))
             .map(|(index, _)| NodeRef { index }),
     );
     let mut reachable = vec![false; function.nodes.len()];
@@ -2812,13 +2724,6 @@ fn declare_runtime_callbacks<M: Module>(
             &site_signature,
         )
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let assumption_failure_id = module
-        .declare_function(
-            "xlsynth_pir_record_assumption_failure",
-            Linkage::Import,
-            &site_signature,
-        )
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
     let mut cover_signature = site_signature.clone();
     cover_signature.params.push(AbiParam::new(types::I32));
     let cover_id = module
@@ -2906,7 +2811,6 @@ fn declare_runtime_callbacks<M: Module>(
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
     Ok(RuntimeCallbacks {
         record_assert: module.declare_func_in_func(assert_id, function),
-        record_assumption_failure: module.declare_func_in_func(assumption_failure_id, function),
         record_cover: module.declare_func_in_func(cover_id, function),
         record_trace: module.declare_func_in_func(trace_id, function),
         wide_binop: module.declare_func_in_func(wide_binop_id, function),
@@ -3842,24 +3746,17 @@ fn lower_function(
             NodePayload::TupleIndex { tuple, index } => {
                 lower_tuple_index(builder, *tuple, *index, &values, &layout, function, node)?
             }
-            NodePayload::ArrayIndex {
-                array,
-                indices,
-                assumed_in_bounds,
-            } => lower_array_index(
+            // Concrete execution always clamps reads and ignores out-of-range
+            // updates, regardless of the assumed_in_bounds annotation.
+            NodePayload::ArrayIndex { array, indices, .. } => lower_array_index(
                 builder,
                 function,
                 node,
-                *node_ref,
                 *array,
                 indices,
-                *assumed_in_bounds,
                 &mut values,
                 &layout,
                 pointer_type,
-                event_sites,
-                runtime_callbacks.record_assumption_failure,
-                execution_context,
             )?,
             NodePayload::ArraySlice {
                 array,
@@ -3895,7 +3792,7 @@ fn lower_function(
                 array,
                 value,
                 indices,
-                assumed_in_bounds,
+                ..
             } => lower_array_update(
                 builder,
                 function,
@@ -3908,13 +3805,9 @@ fn lower_function(
                 *array,
                 *value,
                 indices,
-                *assumed_in_bounds,
                 &mut values,
                 &layout,
                 pointer_type,
-                event_sites,
-                runtime_callbacks.record_assumption_failure,
-                execution_context,
             )?,
             NodePayload::Sel {
                 selector,
@@ -6577,16 +6470,11 @@ fn lower_array_index(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::Fn,
     node: &ir::Node,
-    node_ref: NodeRef,
     array: NodeRef,
     indices: &[NodeRef],
-    assumed_in_bounds: bool,
     values: &[Option<ComputedValue>],
     layout: &NativeValueLayout,
     pointer_type: ClifType,
-    event_sites: &HashMap<NodeRef, u32>,
-    record_assumption_failure: FuncRef,
-    execution_context: Value,
 ) -> Result<ComputedValue, CompilerError> {
     if indices.is_empty() {
         let value = computed_value_for(values, array)?;
@@ -6602,24 +6490,7 @@ fn lower_array_index(
     if let NativeValueLayout::Scalar(layout) = layout
         && layout.byte_count != 0
     {
-        let value = deferred_scalar_array_index(
-            function,
-            node,
-            node_ref,
-            array,
-            indices,
-            assumed_in_bounds,
-            values,
-            *layout,
-            event_sites,
-            record_assumption_failure,
-            execution_context,
-        )?;
-        return if assumed_in_bounds {
-            Ok(ComputedValue::Scalar(materialize_scalar(builder, value)?))
-        } else {
-            Ok(value)
-        };
+        return deferred_scalar_array_index(function, node, array, indices, values, *layout);
     }
     let mut pointer = if layout.byte_count() == 0 {
         None
@@ -6627,7 +6498,6 @@ fn lower_array_index(
         Some(address_value_for(values, array)?)
     };
     let mut current_layout = NativeValueLayout::from_type(&function.get_node(array).ty)?;
-    let mut all_in_bounds = None;
     for index in indices {
         let NativeValueLayout::Array {
             element,
@@ -6653,7 +6523,6 @@ fn lower_array_index(
             pointer_type,
             bits_node_is_statically_less_than(function, *index, element_count),
         )?;
-        all_in_bounds = combine_optional_conditions(builder, all_in_bounds, bounded.in_bounds);
         if let Some(current_pointer) = pointer {
             pointer = Some(array_element_pointer_from_address_index(
                 builder,
@@ -6670,17 +6539,6 @@ fn lower_array_index(
             node.text_id
         )));
     }
-    if assumed_in_bounds && let Some(all_in_bounds) = all_in_bounds {
-        let site_id = event_site_id(event_sites, node_ref, node)?;
-        let failed = builder.ins().icmp_imm(IntCC::Equal, all_in_bounds, 0);
-        emit_conditional_site_call(
-            builder,
-            failed,
-            record_assumption_failure,
-            execution_context,
-            site_id,
-        );
-    }
     match pointer {
         Some(pointer) => Ok(load_value_from_storage(builder, pointer, layout)),
         None => Ok(zero_sized_computed_value(layout)),
@@ -6689,19 +6547,13 @@ fn lower_array_index(
 
 /// Builds a scalar array-index recipe whose address calculation is emitted
 /// only when the selected scalar is consumed.
-#[allow(clippy::too_many_arguments)]
 fn deferred_scalar_array_index(
     function: &ir::Fn,
     node: &ir::Node,
-    node_ref: NodeRef,
     array: NodeRef,
     indices: &[NodeRef],
-    assumed_in_bounds: bool,
     values: &[Option<ComputedValue>],
     layout: ScalarLayout,
-    event_sites: &HashMap<NodeRef, u32>,
-    record_assumption_failure: FuncRef,
-    execution_context: Value,
 ) -> Result<ComputedValue, CompilerError> {
     let array_pointer = address_value_for(values, array)?;
     let mut current_layout = NativeValueLayout::from_type(&function.get_node(array).ty)?;
@@ -6741,25 +6593,11 @@ fn deferred_scalar_array_index(
             node.text_id
         )));
     }
-    let assumption_site = if assumed_in_bounds
-        && dimensions
-            .iter()
-            .any(|dimension| !dimension.statically_in_bounds)
-    {
-        Some(DeferredAssumptionSite {
-            callback: record_assumption_failure,
-            execution_context,
-            site_id: event_site_id(event_sites, node_ref, node)?,
-        })
-    } else {
-        None
-    };
     Ok(ComputedValue::ScalarArrayIndex(Box::new(
         DeferredScalarArrayIndex {
             array_pointer,
             dimensions,
             layout,
-            assumption_site,
         },
     )))
 }
@@ -6770,7 +6608,6 @@ fn materialize_deferred_scalar_array_index(
     value: DeferredScalarArrayIndex,
 ) -> Result<Value, CompilerError> {
     let mut pointer = value.array_pointer;
-    let mut all_in_bounds = None;
     for dimension in value.dimensions {
         let bounded = bounded_array_index(
             builder,
@@ -6780,22 +6617,11 @@ fn materialize_deferred_scalar_array_index(
             builder.func.dfg.value_type(pointer),
             dimension.statically_in_bounds,
         )?;
-        all_in_bounds = combine_optional_conditions(builder, all_in_bounds, bounded.in_bounds);
         pointer = array_element_pointer_from_address_index(
             builder,
             pointer,
             bounded.address_index,
             dimension.element_byte_count,
-        );
-    }
-    if let (Some(site), Some(all_in_bounds)) = (value.assumption_site, all_in_bounds) {
-        let failed = builder.ins().icmp_imm(IntCC::Equal, all_in_bounds, 0);
-        emit_conditional_site_call(
-            builder,
-            failed,
-            site.callback,
-            site.execution_context,
-            site.site_id,
         );
     }
     let ComputedValue::Scalar(value) =
@@ -7242,13 +7068,9 @@ fn lower_array_update(
     array: NodeRef,
     value: NodeRef,
     indices: &[NodeRef],
-    assumed_in_bounds: bool,
     values: &[Option<ComputedValue>],
     layout: &NativeValueLayout,
     pointer_type: ClifType,
-    event_sites: &HashMap<NodeRef, u32>,
-    record_assumption_failure: FuncRef,
-    execution_context: Value,
 ) -> Result<ComputedValue, CompilerError> {
     if indices.is_empty() {
         return Ok(computed_value_for(values, value)?);
@@ -7312,17 +7134,6 @@ fn lower_array_update(
             ));
         }
         target_layout = *element;
-    }
-    if assumed_in_bounds && let Some(condition) = all_in_bounds {
-        let site_id = event_site_id(event_sites, node_ref, node)?;
-        let failed = builder.ins().icmp_imm(IntCC::Equal, condition, 0);
-        emit_conditional_site_call(
-            builder,
-            failed,
-            record_assumption_failure,
-            execution_context,
-            site_id,
-        );
     }
     let Some(target) = target else {
         return Ok(ComputedValue::ZeroSized);

@@ -13,8 +13,8 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    compile_source_file, empty_package, prepare_quickcheck_proofs,
+    BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
+    SourceTracking, compile_source_file, empty_package, prepare_quickcheck_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
     run_tests_with_options,
 };
@@ -155,6 +155,13 @@ pub fn bx_test_command() -> Command {
     let command = Command::new("bx-test")
         .about("Runs unit tests, clocked QuickChecks and invariants in a BX file");
     add_bx_source_args(command)
+        .arg(
+            Arg::new("block-backend")
+                .long("block-backend")
+                .value_parser(["cranelift", "vastly"])
+                .default_value("cranelift")
+                .help("Simulator for #[test] and #[quickcheck] blocks"),
+        )
         .arg(crate::common::max_rtl_expansion_nodes_arg(Some(
             BxTestOptions::default().max_rtl_expansion_nodes,
         )))
@@ -486,6 +493,14 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
             asynchronous: false,
         };
         let defaults = BxTestOptions::default();
+        let block_backend = match matches
+            .get_one::<String>("block-backend")
+            .map(String::as_str)
+        {
+            Some("cranelift") => BlockBackend::Cranelift,
+            Some("vastly") => BlockBackend::Vastly,
+            _ => unreachable!("clap validates the block backend"),
+        };
         let invariant_cycles = matches
             .get_one::<NonZeroUsize>("invariant-cycles")
             .copied()
@@ -498,6 +513,7 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
             &input.imports,
             input.warnings_as_errors,
             BxTestOptions {
+                block_backend,
                 quickcheck: QuickCheckOptions {
                     trials: matches
                         .get_one::<NonZeroUsize>("quickcheck-trials")

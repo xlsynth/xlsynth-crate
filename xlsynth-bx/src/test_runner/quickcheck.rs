@@ -2,26 +2,25 @@
 
 //! Seeded concrete execution of clocked BX properties.
 
-use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
-use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, Type as IrType};
+use xlsynth_pir::ir::{Package, Type as IrType};
 use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
-use super::proof_bounds::executed_callee;
+use super::native;
 use super::simulation::{Observed, Simulation};
-use super::trial_hierarchy::{flatten_for_proof, flatten_for_trials};
+use super::trial_hierarchy::flatten_for_trials;
 use super::{
-    AssertionTiming, BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError,
-    Failure, FourValuedReport, Harness, QuickCheckReport, TestExpression, TestProgram,
-    check_evaluation_layouts, check_ir_assertions, input_name,
+    BlockBackend, BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
+    FourValuedReport, Harness, QuickCheckReport, TestProgram, check_evaluation_layouts,
+    check_ir_assertions, input_name,
 };
 use crate::ast::{Param, Type};
 use crate::typed::CheckedModule;
@@ -40,16 +39,12 @@ pub(super) enum Stimulus {
 
 impl Stimulus {
     /// Resolve BX stimulus domains against the flattened harness input layout.
-    pub(super) fn for_params(
+    pub(super) fn for_params<'a>(
         params: &[Param],
-        transition: &BlockTransition,
+        inputs: impl Iterator<Item = (&'a str, &'a IrType)>,
         checked: &CheckedModule,
     ) -> Result<Vec<Self>, String> {
-        let inputs: HashMap<_, _> = transition
-            .inputs
-            .iter()
-            .map(|p| (p.name.as_str(), &p.ty))
-            .collect();
+        let inputs: HashMap<_, _> = inputs.collect();
         params
             .iter()
             .enumerate()
@@ -149,14 +144,10 @@ pub(super) struct PirCircuit<'a> {
     inputs: BTreeMap<String, usize>,
     args: Vec<IrValue>,
     settled: Option<FnEvalResult>,
-    expressions: HashMap<NodeRef, TestExpression>,
-    /// The combined dependencies of assertions sampled at the clock edge.
-    assertion_bounds: Option<TestExpression>,
-    check_bounds: bool,
 }
 
 impl<'a> PirCircuit<'a> {
-    fn new(package: &'a Package, top: &str) -> Result<Self, String> {
+    pub(super) fn new(package: &'a Package, top: &str) -> Result<Self, String> {
         let transition = lower_block_transition(package, top)?;
         Self::from_transition(package, transition)
     }
@@ -177,7 +168,9 @@ impl<'a> PirCircuit<'a> {
         let args = transition
             .inputs
             .iter()
-            .map(|p| zero_ir_value_for_type(&p.ty))
+            .map(|p| &p.ty)
+            .chain(transition.registers.iter().map(|r| &r.ty))
+            .map(zero_ir_value_for_type)
             .collect();
         Ok(Self {
             package,
@@ -185,19 +178,27 @@ impl<'a> PirCircuit<'a> {
             inputs,
             args,
             settled: None,
-            expressions: HashMap::new(),
-            assertion_bounds: None,
-            check_bounds: true,
         })
     }
 
-    /// Proofs check marked accesses by comparing observable values. Replay
-    /// an ordinary failure with clamped reads and no-op invalid updates.
-    pub(super) fn ignore_bounds_for_replay(&mut self) {
-        self.check_bounds = false;
+    fn settle(&mut self) -> &FnEvalResult {
+        self.settled.get_or_insert_with(|| {
+            eval_fn_in_package(self.package, &self.transition.function, &self.args)
+        })
     }
+}
 
-    pub(super) fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) {
+/// A two-state engine with reproducible trial initialization and optional
+/// comparison against the RTL simulation.
+pub(super) trait ConcreteCircuit {
+    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String>;
+    fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String>;
+    fn tick(&mut self, rtl: Option<&mut Simulation>) -> Result<(), ExecutionError>;
+    fn sample(&mut self, index: usize) -> Result<IrValue, ExecutionError>;
+}
+
+impl ConcreteCircuit for PirCircuit<'_> {
+    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
         self.args.clear();
         self.args.extend(
             self.transition
@@ -215,51 +216,18 @@ impl<'a> PirCircuit<'a> {
                 .map(|r| state[&r.name].clone()),
         );
         self.settled = None;
+        Ok(())
     }
 
-    fn settle(&mut self) -> &FnEvalResult {
-        self.settled.get_or_insert_with(|| {
-            eval_fn_in_package(self.package, &self.transition.function, &self.args)
-        })
-    }
-
-    /// The circuit also computes expressions for later or skipped test
-    /// statements. If an assumption failed, check the dependencies of the
-    /// sampled port or register update before attributing that failure to the
-    /// current statement.
+    /// Sampling an output between edges does not check hardware assertions.
     fn sample(&mut self, index: usize) -> Result<IrValue, ExecutionError> {
-        let check_bounds = self.check_bounds;
         let value = match self.settle() {
-            FnEvalResult::Success(result) => Some(&result.value),
-            FnEvalResult::Failure(failure)
-                if !check_bounds || failure.assumption_failures.is_empty() =>
-            {
-                Some(&failure.value)
-            }
-            FnEvalResult::Failure(_) => None,
+            FnEvalResult::Success(result) => &result.value,
+            FnEvalResult::Failure(failure) => &failure.value,
         };
-        if let Some(value) = value {
-            return value
-                .get_element(index)
-                .map_err(|e| ExecutionError::Runtime(e.to_string()));
-        }
-        let function = &self.transition.function;
-        let ret = function.ret_node_ref.expect("transition result");
-        let NodePayload::Tuple(fields) = &function.get_node(ret).payload else {
-            return Err(ExecutionError::Runtime(
-                "expected transition result tuple".into(),
-            ));
-        };
-        let node = fields[index];
-        let expr = match self.expressions.entry(node) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => e.insert(TestExpression::extract(
-                function,
-                node,
-                AssertionTiming::ClockEdge,
-            )?),
-        };
-        expr.evaluate(self.package, &self.args)
+        value
+            .get_element(index)
+            .map_err(|e| ExecutionError::Runtime(e.to_string()))
     }
 
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
@@ -277,6 +245,14 @@ impl<'a> PirCircuit<'a> {
         Ok(())
     }
 
+    fn tick(&mut self, rtl: Option<&mut Simulation>) -> Result<(), ExecutionError> {
+        let pir = self.edge_failure().map_or(Ok(()), check_ir_assertions);
+        check_edge(pir, rtl)?;
+        self.advance_registers()
+    }
+}
+
+impl PirCircuit<'_> {
     /// Return evaluation failures on edges that sample hardware assertions.
     fn edge_failure(&mut self) -> Option<&FnEvalFailure> {
         let in_reset = self.transition.reset.as_ref().is_some_and(|reset| {
@@ -287,20 +263,6 @@ impl<'a> PirCircuit<'a> {
         } else {
             None
         }
-    }
-
-    /// Attribute a failed bounds assumption to the sampled predicates, sharing
-    /// dependencies between assertions and ignoring unrelated outputs.
-    fn check_assertion_predicate_bounds(&mut self) -> Result<(), ExecutionError> {
-        let expression = match &mut self.assertion_bounds {
-            Some(expression) => expression,
-            slot @ None => slot.insert(assertion_bounds_expression(
-                self.package,
-                &self.transition.function,
-            )?),
-        };
-        expression.evaluate(self.package, &self.args)?;
-        Ok(())
     }
 
     fn advance_registers(&mut self) -> Result<(), ExecutionError> {
@@ -316,64 +278,42 @@ impl<'a> PirCircuit<'a> {
     }
 }
 
-/// Projects block predicates and the calls that execute a hardware assertion.
-/// Sampling a linked call checks its evaluated body, just as sampling its
-/// return value does. Other calls and unrelated block outputs stay outside
-/// the cone.
-fn assertion_bounds_expression(
-    package: &Package,
-    transition: &Fn,
-) -> Result<TestExpression, String> {
-    let roots: Vec<_> = transition
-        .nodes
-        .iter()
-        .filter_map(executed_callee)
-        .collect();
-    let mut asserting = HashSet::new();
-    for f in reachable_functions_in_dependency_order(package, &roots)? {
-        if f.nodes.iter().any(|node| {
-            matches!(node.payload, NodePayload::Assert { .. })
-                || executed_callee(node).is_some_and(|name| asserting.contains(name))
-        }) {
-            asserting.insert(f.name.as_str());
+/// Compare whether a hardware assertion fired on this edge.
+pub(super) fn check_edge(
+    pir: Result<(), ExecutionError>,
+    rtl: Option<&mut Simulation>,
+) -> Result<(), ExecutionError> {
+    if let Some(rtl) = rtl {
+        match (&pir, rtl.tick()) {
+            (Err(ExecutionError::Assertion(message)), Ok(())) => {
+                return Err(format!(
+                    "Vastly cross-check mismatch: PIR reported {message}, Vastly passed"
+                )
+                .into());
+            }
+            (Ok(()), Err(ExecutionError::Assertion(message))) => {
+                return Err(format!(
+                    "Vastly cross-check mismatch: PIR passed, Vastly reported {message}"
+                )
+                .into());
+            }
+            (_, Ok(())) | (Err(_), Err(ExecutionError::Assertion(_))) => {
+                // Both backends agreed on whether an assertion fired.
+            }
+            (_, Err(error)) => return Err(error),
         }
     }
-    let sinks: Vec<_> = transition
-        .nodes
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| match &node.payload {
-            NodePayload::Assert { activate, .. } => Some(*activate),
-            _ if executed_callee(node).is_some_and(|name| asserting.contains(name)) => {
-                Some(NodeRef { index })
-            }
-            _ => None,
-        })
-        .collect();
-    let mut function = transition.clone();
-    let ret = function.ret_node_ref.expect("transition result");
-    let ty = IrType::Tuple(
-        sinks
-            .iter()
-            .map(|&r| Box::new(function.get_node_ty(r).clone()))
-            .collect(),
-    );
-    crate::typed::check_value_materialization(&ty)?;
-    function.ret_ty = ty.clone();
-    let result = function.get_node_mut(ret);
-    result.ty = ty;
-    result.payload = NodePayload::Tuple(sinks);
-    TestExpression::extract(&function, ret, AssertionTiming::ClockEdge)
+    pir
 }
 
 /// Drive the two concrete engines in lockstep and compare each sampled
 /// expression.
-pub(super) struct Concrete<'a, 'p> {
-    pub(super) pir: &'a mut PirCircuit<'p>,
+pub(super) struct Concrete<'a> {
+    pub(super) pir: &'a mut dyn ConcreteCircuit,
     pub(super) rtl: Option<&'a mut Simulation>,
 }
 
-impl ClockedHarness for Concrete<'_, '_> {
+impl ClockedHarness for Concrete<'_> {
     fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
         self.pir.drive(name, value)?;
         if let Some(rtl) = &mut self.rtl {
@@ -382,38 +322,7 @@ impl ClockedHarness for Concrete<'_, '_> {
         Ok(())
     }
     fn tick(&mut self) -> Result<(), ExecutionError> {
-        let check_bounds = self.pir.check_bounds;
-        let failure = self.pir.edge_failure();
-        let check_bounds =
-            check_bounds && failure.is_some_and(|f| !f.assumption_failures.is_empty());
-        let pir = failure.map_or(Ok(()), check_ir_assertions);
-        if check_bounds {
-            // An invalid index in a sampled predicate makes its RTL value
-            // unsuitable for a cross-check.
-            self.pir.check_assertion_predicate_bounds()?;
-        }
-        if let Some(rtl) = &mut self.rtl {
-            match (&pir, rtl.tick()) {
-                (Err(ExecutionError::Assertion(message)), Ok(())) => {
-                    return Err(format!(
-                        "Vastly cross-check mismatch: PIR reported {message}, Vastly passed"
-                    )
-                    .into());
-                }
-                (Ok(()), Err(ExecutionError::Assertion(message))) => {
-                    return Err(format!(
-                        "Vastly cross-check mismatch: PIR passed, Vastly reported {message}"
-                    )
-                    .into());
-                }
-                (_, Ok(())) | (Err(_), Err(ExecutionError::Assertion(_))) => {
-                    // Both backends agreed on whether an assertion fired.
-                }
-                (_, Err(error)) => return Err(error),
-            }
-        }
-        pir?;
-        self.pir.advance_registers()
+        self.pir.tick(self.rtl.as_deref_mut())
     }
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         let value = self.pir.sample(index)?;
@@ -500,9 +409,8 @@ impl<'a> Trial<'a> {
         hardware: &Package,
         path: &Path,
     ) -> Result<String, String> {
-        let flat = flatten_for_proof(hardware, &self.program.harness)?;
+        let flat = flatten_for_trials(hardware, &self.program.harness)?;
         let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
-        pir.ignore_bounds_for_replay();
         let mut trace = TrialTrace::default();
         match self.execute_concrete(&mut pir, None, Some(&mut trace)) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => Ok(format!(
@@ -539,11 +447,12 @@ impl<'a> Trial<'a> {
 
     fn execute_concrete(
         &self,
-        pir: &mut PirCircuit,
+        pir: &mut dyn ConcreteCircuit,
         rtl: Option<&mut Simulation>,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
-        pir.reset_trial(&self.registers);
+        pir.reset_trial(&self.registers)
+            .map_err(|e| self.program.at_declaration(e))?;
         let mut concrete = Concrete { pir, rtl };
         if let Some(sim) = &mut concrete.rtl {
             sim.reset_trial(Some(&self.registers))
@@ -658,9 +567,15 @@ pub(super) fn run(
     };
     let result = (|| -> Result<Option<String>, String> {
         let package = flatten_for_trials(package, &program.harness)?;
-        let mut pir = PirCircuit::new(&package, &program.harness)?;
-        let mut rtl = options
-            .cross_check_vastly
+        let block = package.get_top_block().ok_or("missing QuickCheck block")?;
+        let compiled = match test_options.block_backend {
+            BlockBackend::Cranelift => native::compile(&package, &program.harness)?,
+            // Compare the selected RTL backend with interpreted PIR.
+            BlockBackend::Vastly => None,
+        };
+        let mut pir = native::prepare(&package, compiled.as_ref(), active_low)?;
+        let mut rtl = (options.cross_check_vastly
+            || test_options.block_backend == BlockBackend::Vastly)
             .then(|| {
                 Simulation::from_flattened(
                     &package,
@@ -669,15 +584,20 @@ pub(super) fn run(
                 )
             })
             .transpose()?;
-        let stimuli = Stimulus::for_params(params, &pir.transition, checked)?;
+        let stimuli = Stimulus::for_params(
+            params,
+            block
+                .input_ports()
+                .map(|p| (block.port_name(p), block.port_type(p))),
+            checked,
+        )?;
         let mut rng = Pcg64Mcg::seed_from_u64(options.seed);
         for number in 1..=options.trials.get() {
             let args = stimuli
                 .iter()
                 .map(|s| s.draw(&mut rng))
                 .collect::<Result<Vec<_>, _>>()?;
-            let registers = pir
-                .transition
+            let registers = block
                 .registers
                 .iter()
                 .map(|r| {
@@ -695,7 +615,7 @@ pub(super) fn run(
                 active_low,
             };
             report.trials = number;
-            let concrete = trial.execute_concrete(&mut pir, rtl.as_mut(), None);
+            let concrete = trial.execute_concrete(pir.as_mut(), rtl.as_mut(), None);
             let x_error = match (&mut rtl, &mut report.four_valued) {
                 (Some(sim), Some(four)) => {
                     trial.observe_from_x(sim, path, (options.seed, number), four)
@@ -705,7 +625,7 @@ pub(super) fn run(
             if let Err(failure) = concrete {
                 let mut message =
                     trial.witness(path, (options.seed, number), &failure, false, |trace| {
-                        trial.execute_concrete(&mut pir, rtl.as_mut(), Some(trace))
+                        trial.execute_concrete(pir.as_mut(), rtl.as_mut(), Some(trace))
                     });
                 if let Some(error) = x_error {
                     message.push_str(&format!("\n  four-valued execution error: {error}"));
@@ -732,7 +652,7 @@ mod tests {
     use super::*;
     use crate::{
         ImportOptions, QuickCheckOptions, ResetBehavior, compile, empty_package,
-        run_tests_with_quickcheck,
+        run_tests_with_options, run_tests_with_quickcheck,
     };
     use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
     use xlsynth_pir::block_inline::flatten_block_hierarchy;
@@ -812,8 +732,7 @@ extern block resetless(clk, good: bool) -> bool;
     }
 
     #[test]
-    fn clocked_hardware_assertions_check_their_predicate_bounds_on_active_edges()
-    -> Result<(), String> {
+    fn clocked_hardware_assertions_use_clamped_reads() -> Result<(), String> {
         let package = parse_xls_ir_package(
             r#"package linked
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
@@ -827,20 +746,14 @@ block monitor(clk, i: u8) -> bool {
     assert!(lookup(DATA, i) == u8:29);
     true
 }
-#[quickcheck] block bad_predicate() -> bool {
+#[quickcheck] block clamped_predicate() -> bool {
     let ok = monitor(u8:2);
     tick!();
     ok
 }
 #[quickcheck] block masked() -> bool {
-    let ok = monitor(u8:2);
+    let ok = monitor(u8:0);
     tick!(rst: true);
-    ok
-}
-#[quickcheck] block unrelated() -> bool {
-    let ok = monitor(u8:1);
-    tick!();
-    if false { assert_eq(lookup(DATA, u8:2), u8:29); }
     ok
 }"#;
         let report = run_tests_with_quickcheck(
@@ -856,30 +769,15 @@ block monitor(clk, i: u8) -> bool {
                 ..Default::default()
             },
         )?;
-        let diagnostics: Vec<_> = report
-            .tests
-            .iter()
-            .map(|test| {
-                test.failure
-                    .as_deref()
-                    .and_then(|failure| failure.lines().next())
-            })
-            .collect();
-        assert_eq!(
-            diagnostics,
-            [
-                Some(
-                    "predicates.bx:9:5: test 'bad_predicate' at tick 0: IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-                ),
-                None,
-                None,
-            ]
-        );
+        assert_eq!(report.tests.len(), 2);
+        for test in report.tests {
+            assert_eq!(test.failure, None, "{}", test.name);
+        }
         Ok(())
     }
 
     #[test]
-    fn edge_checks_bounds_in_executed_linked_assertion_calls() -> Result<(), String> {
+    fn reset_masks_assertions_in_nested_linked_calls() -> Result<(), String> {
         let package = parse_xls_ir_package(
             r#"package linked
 fn read(i: bits[8] id=1) -> bits[8] {
@@ -915,58 +813,62 @@ block monitor(clk: clock, i: bits[8], later: bits[8], out: bits[1]) {
         )
         .map_err(|e| e.to_string())?;
         let source = r#"extern block monitor(clk, i: u8, later: u8) -> bool;
-#[quickcheck] block bad_index() -> bool {
+#[quickcheck] block clamped_index() -> bool {
     let ok = monitor(u8:2, u8:1);
     tick!();
     ok
 }
-#[quickcheck] block masked() -> bool {
-    let ok = monitor(u8:2, u8:1);
+#[quickcheck] block after_reset() -> bool {
+    let ok = monitor(u8:0, u8:1);
     tick!(rst: true);
+    tick!();
     ok
 }
 #[quickcheck] block unrelated() -> bool {
-    let ok = monitor(u8:1, u8:2);
+    let ok = monitor(u8:1, u8:0);
     tick!();
     ok
 }"#;
-        let report = run_tests_with_quickcheck(
-            source,
-            Path::new("linked.bx"),
-            package,
-            ResetBehavior::default(),
-            &ImportOptions::default(),
-            true,
-            QuickCheckOptions {
-                trials: std::num::NonZeroUsize::MIN,
-                cross_check_vastly: true,
-                ..Default::default()
-            },
-        )?;
-        let diagnostics: Vec<_> = report
-            .tests
-            .iter()
-            .map(|test| {
-                test.failure
-                    .as_deref()
-                    .and_then(|failure| failure.lines().next())
-            })
-            .collect();
-        assert_eq!(
-            diagnostics,
-            [
-                Some(
-                    "linked.bx:4:5: test 'bad_index' at tick 0: IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-                ),
-                None,
-                None,
-            ]
-        );
+        for block_backend in [BlockBackend::Cranelift, BlockBackend::Vastly] {
+            for active_low in [false, true] {
+                let report = run_tests_with_options(
+                    source,
+                    Path::new("linked.bx"),
+                    package.clone(),
+                    ResetBehavior {
+                        active_low,
+                        asynchronous: false,
+                    },
+                    &ImportOptions::default(),
+                    true,
+                    BxTestOptions {
+                        block_backend,
+                        quickcheck: QuickCheckOptions {
+                            trials: std::num::NonZeroUsize::MIN,
+                            cross_check_vastly: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )?;
+                assert_eq!(report.tests[0].failure, None);
+                assert_eq!(
+                    report.tests[1]
+                        .failure
+                        .as_deref()
+                        .and_then(|f| f.lines().next()),
+                    Some(
+                        "linked.bx:10:5: test 'after_reset' at tick 1: IR assertion 'word_ok' failed: bad word"
+                    )
+                );
+                assert_eq!(report.tests[2].failure, None);
+            }
+        }
         Ok(())
     }
 
     #[test]
-    fn clocked_samples_scope_bounds_even_when_linked_calls_also_assert() -> Result<(), String> {
+    fn clamped_reads_are_available_between_edges_and_on_reset() -> Result<(), String> {
         let package = parse_xls_ir_package(
             r#"package linked
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
@@ -985,20 +887,15 @@ block select_word(clk: clock, i: bits[8], out: bits[8]) {
         .map_err(|e| e.to_string())?;
         let source = r#"extern block select_word(clk, i: u8) -> u8;
 block store(clk, i: u8) -> u8 { let d = select_word(i); reg q: u8; q := d; q }
-#[quickcheck] block valid_sample() -> bool {
-    let good = select_word(u8:0);
-    let bad = select_word(u8:2);
-    if false { assert_eq(bad, u8:29); }
-    good == u8:17
+#[quickcheck] block clamped_sample() -> bool {
+    let first = select_word(u8:0);
+    let clamped = select_word(u8:2);
+    first == u8:17 && clamped == u8:29
 }
-#[quickcheck] block bad_sample() -> bool {
-    let bad = select_word(u8:2);
-    bad == u8:29
-}
-#[quickcheck] block bad_update() -> bool {
+#[quickcheck] block capture_on_reset() -> bool {
     let q = store(u8:2);
     tick!(rst: true);
-    true
+    q == u8:29
 }"#;
         let report = run_tests_with_quickcheck(
             source,
@@ -1009,39 +906,24 @@ block store(clk, i: u8) -> u8 { let d = select_word(i); reg q: u8; q := d; q }
             true,
             QuickCheckOptions {
                 trials: std::num::NonZeroUsize::MIN,
+                cross_check_vastly: true,
                 ..Default::default()
             },
         )?;
-        let diagnostics: Vec<_> = report
-            .tests
-            .iter()
-            .map(|test| {
-                test.failure
-                    .as_deref()
-                    .and_then(|failure| failure.lines().next())
-            })
-            .collect();
-        assert_eq!(
-            diagnostics,
-            [
-                None,
-                Some(
-                    "contracts.bx:11:5: test 'bad_sample' at tick 0: IR array_index at node 6 was out of bounds despite assumed_in_bounds=true"
-                ),
-                Some(
-                    "contracts.bx:15:5: test 'bad_update' at tick 0: IR array_index at node 6 was out of bounds despite assumed_in_bounds=true"
-                ),
-            ]
-        );
+        assert_eq!(report.tests.len(), 2);
+        for test in report.tests {
+            assert_eq!(test.failure, None, "{}", test.name);
+        }
         Ok(())
     }
 
     #[test]
-    fn only_the_observed_expression_or_register_update_checks_its_bounds() -> Result<(), String> {
+    fn clocked_samples_and_register_writes_ignore_bounds_assumptions() -> Result<(), String> {
         let package = parse_xls_ir_package(
             r#"package linked
 fn lookup(a: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
-  ret selected: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
+  updated: bits[8][2] = array_update(a, i, indices=[i], assumed_in_bounds=true, id=3)
+  ret selected: bits[8] = array_index(updated, indices=[i], assumed_in_bounds=true, id=4)
 }"#,
         )
         .map_err(|e| e.to_string())?;
@@ -1053,31 +935,22 @@ block read(clk, idx: u8) -> u8 {
     q := lookup(DATA, idx);
     q
 }
-#[quickcheck] block skipped(xs: Empty[0]) -> bool {
-    if false { assert_eq(lookup(DATA, u8:2), u8:29); }
-    xs == xs
+#[quickcheck] block empty_stimulus(xs: Empty[0]) -> bool {
+    xs == xs && lookup(DATA, u8:2) == u8:29
 }
-#[quickcheck] block before_drive() -> bool {
+#[quickcheck] block writes() -> bool {
     reg idx: u8 = u8:2;
-    tick!();
-    idx := u8:0;
-    lookup(DATA, idx) == u8:17
-}
-#[quickcheck] block reached() -> bool {
-    lookup(DATA, u8:2) == u8:29
-}
-#[quickcheck] block write_contract() -> bool {
-    let q = read(u8:2);
-    tick!();
-    true
-}
-#[quickcheck] block write_on_reset() -> bool {
-    reg idx: u8;
     let q = read(idx);
     tick!();
+    assert_eq(q, u8:29);
+    idx := u8:0;
+    assert_eq(lookup(DATA, idx), u8:0);
+    tick!();
+    assert_eq(q, u8:0);
     idx := u8:2;
+    assert_eq(lookup(DATA, idx), u8:29);
     tick!(rst: true);
-    true
+    q == u8:29
 }"#;
         let options = QuickCheckOptions {
             trials: std::num::NonZeroUsize::MIN,
@@ -1092,24 +965,9 @@ block read(clk, idx: u8) -> u8 {
             true,
             options,
         )?;
-        assert_eq!(report.tests[0].failure, None);
-        assert_eq!(report.tests[1].failure, None);
-        let traces = [
-            "  stimulus trace: []",
-            "  stimulus trace: [tick!()]",
-            "  stimulus trace: [idx := bits[8]:0, tick!(), idx := bits[8]:2, tick!(rst: true)]",
-        ];
-        assert_eq!(report.tests.len(), 2 + traces.len());
-        for (test, trace) in report.tests[2..].iter().zip(traces) {
-            let failure = test
-                .failure
-                .as_deref()
-                .expect("reached out-of-bounds access");
-            assert!(
-                failure.contains("despite assumed_in_bounds=true"),
-                "{failure}"
-            );
-            assert_eq!(failure.lines().last(), Some(trace));
+        assert_eq!(report.tests.len(), 2);
+        for test in report.tests {
+            assert_eq!(test.failure, None, "{}", test.name);
         }
         Ok(())
     }
@@ -1126,7 +984,7 @@ block read(clk, idx: u8) -> u8 {
         let mut rtl = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
         let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
         let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
-        pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]));
+        pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;
         rtl.reset_trial(Some(&BTreeMap::from([("q".to_owned(), one)])))?;
         let mut circuit = Concrete {
             pir: &mut pir,

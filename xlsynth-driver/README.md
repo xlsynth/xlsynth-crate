@@ -502,6 +502,7 @@ Imported modules provide functions, blocks, types, and constants. Run
 
 ```shell
 xlsynth-driver bx-test counter.bx
+xlsynth-driver bx-test counter.bx --block-backend vastly
 xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 ```
 
@@ -520,18 +521,32 @@ tests still run, and the command exits with a nonzero status if any test fails.
 - `--reset-active-low[=true|false]` configures reset polarity for the
   block hierarchy. The default is active-high. Tests use synchronous reset
   and `tick!(rst: true)` asserts reset at an edge with either polarity.
+- `--block-backend <cranelift|vastly>` selects the simulator for `#[test] block`
+  and `#[quickcheck] block`. The default, `cranelift`, compiles PIR to native
+  code and uses the PIR interpreter for unsupported types or operations.
+  `vastly` simulates the generated SystemVerilog. In unit tests, DUT
+  registers start at zero with Cranelift and at X with Vastly. Sampling an
+  unknown value fails the unit test. In QuickChecks, both simulators use the
+  same seeded initial register values. Vastly QuickChecks also run the PIR
+  interpreter to compare samples. Both backends suppress hardware assertion
+  failures on reset edges and commit register updates. Unit tests, QuickChecks
+  and invariant trials ignore `assumed_in_bounds`, clamping out-of-range
+  reads and skipping out-of-range updates. Invariant trials use the PIR
+  interpreter.
 - `--quickcheck-trials <COUNT>` sets the positive number of concrete trials per
   QuickCheck or invariant block. The default is 100. A concrete failure stops that property.
 - `--invariant-cycles <COUNT>` sets the positive number of sampled cycles per
   invariant trial. The default is 16.
 - `--seed <U64>` seeds parameter and DUT register generation for each property.
   The default is 0. Rerun with the same seed and trial count to reproduce a failure.
-- `--cross-check-vastly` compares each QuickCheck or invariant sample against generated RTL
-  from identical concrete state and reports an additional four-valued run from
-  unknown DUT register state. By default both run in the PIR interpreter.
+- `--cross-check-vastly` compares each QuickCheck or invariant sample with
+  Vastly from identical concrete state. It also reports a four-valued Vastly
+  run from unknown DUT register state. With `--block-backend vastly`,
+  QuickChecks already compare the concrete samples, so this flag adds the
+  four-valued run. The flag is off by default.
 - `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
-  maps, counted loops, and nested calls for each clocked unit test or Vastly
-  cross-check. Repeated hardware instances each count toward the limit. The
+  maps, counted loops, and nested calls in each test or property run with
+  Vastly. Repeated hardware instances each count toward the limit. The
   default is 16,777,216 nodes.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
