@@ -203,14 +203,13 @@ fn bind_ports(
     fp: &mut Floorplan,
     sources: &[BitSource],
     wires: &mut [Wire],
-    render: impl Fn(NormalizedBitIndex) -> String,
 ) -> Result<()> {
     for port in &normalized.ports {
         for &bit in &port.bits {
-            let name = render(bit);
+            let name = &wires[bit.index()].name;
             let at = fp
                 .ports
-                .remove(&name)
+                .remove(name)
                 .with_context(|| format!("missing assigned DEF pin {name}"))?;
             let input = port.direction == PortDirection::Input;
             ensure!(
@@ -221,18 +220,19 @@ fn bind_ports(
                 let wire = &mut wires[root.index()];
                 if input {
                     ensure!(
-                        root == bit && wire.driver.is_none() && !wire.input,
+                        root == bit && wire.driver.is_none() && wire.port_direction.is_none(),
                         "multiple drivers for {}",
                         wire.name
                     );
-                    wire.input = true;
                 }
                 wire.ports.push(Port {
+                    bit: bit.index(),
                     point: at.map(|v| v as f64),
                 });
             } else {
                 ensure!(!input, "input {name} has no wire");
             }
+            wires[bit.index()].port_direction = Some(port.direction.clone());
         }
     }
     if let Some(extra) = fp.ports.keys().next() {
@@ -271,19 +271,21 @@ pub(super) fn bind_netlist(
     let sources = resolve_timing_sources(&assigns.bit_sources, &normalized, nets, interner)?;
     // The human-readable STA formatter abbreviates singleton buses.
     // DEF and SPEF need the declared bit number even on a one-bit bus.
-    let render = |index| {
-        let bit = normalized.bit(index);
-        let name = bit_ref::net_name(bit.net, nets, interner);
-        if nets[bit.net.0].width.is_some() {
-            format!("{name}[{}]", bit.bit_number)
-        } else {
-            name
-        }
-    };
     let mut wires = (0..normalized.bit_count())
-        .map(|i| Wire {
-            name: render(NormalizedBitIndex::new(i)),
-            ..Default::default()
+        .map(|i| {
+            let bit = normalized.bit(NormalizedBitIndex::new(i));
+            let name = bit_ref::net_name(bit.net, nets, interner);
+            let base_len = name.len();
+            let name = if nets[bit.net.0].width.is_some() {
+                format!("{name}[{}]", bit.bit_number)
+            } else {
+                name
+            };
+            Wire {
+                name,
+                base_len,
+                ..Default::default()
+            }
         })
         .collect::<Vec<_>>();
 
@@ -297,16 +299,19 @@ pub(super) fn bind_netlist(
         &mut wires,
     )?;
     let port_bits = fp.ports.len();
-    bind_ports(&normalized, &mut fp, &sources, &mut wires, render)?;
+    bind_ports(&normalized, &mut fp, &sources, &mut wires)?;
     for wire in &wires {
         ensure!(
-            wire.input || wire.driver.is_some() || wire.pins.is_empty() && wire.ports.is_empty(),
+            wire.port_direction == Some(PortDirection::Input)
+                || wire.driver.is_some()
+                || wire.pins.is_empty() && wire.ports.is_empty(),
             "missing driver for {}",
             wire.name
         );
     }
     let layout = Layout::new(&grid, poses);
     Ok(Placement {
+        design: fp.design,
         units: fp.units,
         ff_per_um,
         unit_ff: bound.unit_ff,

@@ -127,6 +127,7 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
         port_bits: 0,
         wires: Vec::new(),
         wire_caps: Vec::new(),
+        design: input.fp.design,
         refinement_moves: 0,
 
         grid,
