@@ -257,6 +257,7 @@ impl RandomOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationSet {
     enabled: Vec<RandomOperation>,
+    binary_selects: bool,
 }
 
 impl OperationSet {
@@ -265,12 +266,23 @@ impl OperationSet {
         let mut enabled: Vec<_> = operations.into_iter().collect();
         enabled.sort_unstable();
         enabled.dedup();
-        Self { enabled }
+        Self {
+            enabled,
+            binary_selects: false,
+        }
     }
 
     /// Creates a set containing every operation implemented by this generator.
     pub fn all_supported() -> Self {
         Self::new(RandomOperation::all_supported().iter().copied())
+    }
+
+    /// Restricts `sel` to a one-bit selector, two cases and no default.
+    /// Other selection operators and the set of enabled operations are
+    /// unchanged.
+    pub fn with_binary_selects(mut self) -> Self {
+        self.binary_selects = true;
+        self
     }
 
     /// Returns whether an operation is permitted.
@@ -3498,6 +3510,7 @@ impl<'a> FunctionGenerator<'a> {
                     .ok()
                     .and_then(|width| 1usize.checked_shl(width));
                 let case_count = match operation {
+                    RandomOperation::Sel if self.options.enabled_operations.binary_selects => 2,
                     RandomOperation::Sel => {
                         let maximum = complete_case_count
                             .unwrap_or(MAX_RANDOM_SEL_CASES)
@@ -3887,12 +3900,14 @@ impl<'a> FunctionGenerator<'a> {
         operation: RandomOperation,
     ) -> impl Iterator<Item = usize> + '_ {
         self.bits_types().filter(move |width| {
-            operation == RandomOperation::Sel
-                || *width
-                    <= self
-                        .options
-                        .max_bit_width
-                        .min(MAX_RANDOM_PRIORITY_SEL_CASES)
+            if operation == RandomOperation::Sel {
+                return !self.options.enabled_operations.binary_selects || *width == 1;
+            }
+            *width
+                <= self
+                    .options
+                    .max_bit_width
+                    .min(MAX_RANDOM_PRIORITY_SEL_CASES)
         })
     }
 

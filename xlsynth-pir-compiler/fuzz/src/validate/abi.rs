@@ -26,10 +26,19 @@ pub(super) enum Value {
     Input(Bv, i64),
     Scratch(i64),
     Output(i64),
+    Selected(usize, i64),
     Inaccessible,
 }
 
-use Value::{Bits, Columns, Inaccessible, Input, Output, Scratch, Table};
+use Value::{Bits, Columns, Inaccessible, Input, Output, Scratch, Selected, Table};
+
+/// A choice of buffer addresses. Indices preserve sharing between nested
+/// selects, and the bytes they refer to are read only at the load.
+struct Selection {
+    condition: Bv,
+    when_true: Value,
+    when_false: Value,
+}
 
 fn bounds() -> Finding {
     Failure("ABI access out of bounds".into())
@@ -95,6 +104,7 @@ impl Value {
             )),
             Scratch(base) => Ok(Scratch(base.checked_add(delta).ok_or_else(bounds)?)),
             Output(base) => Ok(Output(base.checked_add(delta).ok_or_else(bounds)?)),
+            Selected(id, base) => Ok(Selected(*id, base.checked_add(delta).ok_or_else(bounds)?)),
             _ => Err(Unsupported("pointer arithmetic".into())),
         }
     }
@@ -120,6 +130,7 @@ pub(super) struct Memory {
     output: Vec<Bv>,
     scratch_region: Range<usize>,
     scratch: BTreeMap<usize, Bv>,
+    selections: Vec<Selection>,
     fields: Vec<(usize, Range<usize>)>,
     pub initial: Bv,
 }
@@ -188,6 +199,7 @@ impl Memory {
             output,
             scratch_region: 0..0,
             scratch: BTreeMap::new(),
+            selections: vec![],
             fields,
             initial,
         })
@@ -213,6 +225,22 @@ impl Memory {
         Ok(bytes)
     }
 
+    /// Only displaceable buffer addresses can be selected for later reads.
+    pub fn select_address(
+        &mut self,
+        condition: Bv,
+        x: &Value,
+        y: &Value,
+    ) -> Result<Value, Finding> {
+        let id = self.selections.len();
+        self.selections.push(Selection {
+            condition,
+            when_true: x.displaced(0)?,
+            when_false: y.displaced(0)?,
+        });
+        Ok(Selected(id, 0))
+    }
+
     /// Loads a whole table entry, a scalar carrier, or bytes within a buffer.
     pub fn load(
         &self,
@@ -234,18 +262,49 @@ impl Memory {
                     }
                 })
                 .ok_or_else(bounds),
+            _ => self
+                .load_buffer(s, addr, off, width, &mut BTreeMap::new())
+                .map(Bits),
+        }
+    }
+
+    /// Checks both alternatives. Memoization lasts for this load only, so
+    /// intervening writes to a selected scratch or output buffer stay visible.
+    fn load_buffer(
+        &self,
+        s: &mut Smt,
+        addr: &Value,
+        off: i32,
+        width: usize,
+        reads: &mut BTreeMap<(usize, i64), Bv>,
+    ) -> Result<Bv, Finding> {
+        match addr {
+            Selected(id, base) => {
+                let key = (*id, *base);
+                if let Some(v) = reads.get(&key) {
+                    return Ok(v.clone());
+                }
+                let choice = &self.selections[*id];
+                let a = choice.when_true.displaced(*base)?;
+                let b = choice.when_false.displaced(*base)?;
+                let x = self.load_buffer(s, &a, off, width, reads)?;
+                let y = self.load_buffer(s, &b, off, width, reads)?;
+                let v = s.ite(&choice.condition, &x, &y);
+                reads.insert(key, v.clone());
+                Ok(v)
+            }
             Input(v, base) => {
                 let bytes = range(*base, off, width)?;
                 if bytes.end > v.get_width() / 8 {
                     return Err(bounds());
                 }
                 if width == v.get_width() {
-                    return Ok(Bits(v.clone()));
+                    return Ok(v.clone());
                 }
                 if v.get_width() <= 64 {
                     return Err(Unsupported("partial scalar ABI load".into()));
                 }
-                Ok(Bits(s.slice(v, bytes.start * 8, width)))
+                Ok(s.slice(v, bytes.start * 8, width))
             }
             Scratch(base) => {
                 let bytes = self
@@ -257,14 +316,14 @@ impl Memory {
                             .ok_or_else(|| Failure("uninitialized scratch load".into()))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Bits(s.concat_many(bytes)))
+                Ok(s.concat_many(bytes))
             }
             Output(base) => {
                 let bytes = self
                     .output
                     .get(range(*base, off, width)?)
                     .ok_or_else(bounds)?;
-                Ok(Bits(read(s, bytes)))
+                Ok(read(s, bytes))
             }
             _ => Err(Unsupported("unmodeled ABI load".into())),
         }
@@ -272,6 +331,9 @@ impl Memory {
 
     /// Stores the low byte at the lowest address.
     pub fn store(&mut self, s: &mut Smt, addr: &Value, off: i32, v: &Bv) -> Result<(), Finding> {
+        if matches!(addr, Selected(..)) {
+            return Err(Unsupported("store through a selected address".into()));
+        }
         if let Scratch(base) = addr {
             for (i, offset) in self.scratch_range(*base, off, v.get_width())?.enumerate() {
                 self.scratch.insert(offset, s.slice(v, i * 8, 8));
@@ -318,7 +380,34 @@ fn range(base: i64, off: i32, width: usize) -> Result<Range<usize>, Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::solver;
+    use crate::validate::{mismatch, solver};
+
+    #[test]
+    fn selected_addresses_read_current_memory_and_check_both_buffers() {
+        let mut s = solver().unwrap();
+        let c = s.declare_fresh("c", 1).unwrap();
+        let mut mem = Memory::new(&mut s, &[], &Type::Bits(16))
+            .unwrap()
+            .with_scratch(0..2)
+            .unwrap();
+        let addr = mem
+            .select_address(c.clone(), &Output(0), &Scratch(0))
+            .unwrap()
+            .displaced(1)
+            .unwrap();
+        // Scratch remains uninitialized until after the pointer select.
+        assert!(mem.load(&mut s, &addr, 0, 8).is_err());
+        let byte = s.numerical(8, 42);
+        assert!(mem.store(&mut s, &addr, 0, &byte).is_err());
+        mem.store(&mut s, &Scratch(0), 1, &byte).unwrap();
+        let Bits(actual) = mem.load(&mut s, &addr, 0, 8).unwrap() else {
+            panic!("expected a byte");
+        };
+        let before = s.slice(&mem.initial, 8, 8);
+        let expected = s.ite(&c, &before, &byte);
+        let differs = s.ne(&expected, &actual);
+        assert!(!mismatch(&mut s, &differs).unwrap());
+    }
 
     #[test]
     fn scratch_access_requires_private_initialized_bytes() {

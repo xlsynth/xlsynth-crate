@@ -77,13 +77,14 @@ their runtime prerequisites.
 
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_clif_equiv.rs
 
-Checks that the finalized Cranelift IR for a directly returned `map` agrees
-with PIR for every legal input array. It checks the caller against a template
-and uses Bitwuzla to prove the referenced body. This can expose incorrect
-loop bounds, element strides, scratch accesses and result padding. Enable
-`with-bitwuzla-system` or `with-bitwuzla-built`. See
-[Direct maps](xlsynth-pir-compiler/fuzz/FUZZ.md#direct-maps) for batch
-support, trusted runtime helpers and replay commands.
+Samples direct `map` programs with 64–128 elements and bit widths from
+1 to 512. For each program, a caller template check and a Bitwuzla proof
+of the scalar callee or bit-sliced kernel establish that finalized Cranelift
+IR agrees with PIR for every legal input array. This can expose incorrect
+strides, lane mixing and result padding. The proof trusts the Rust runner, including
+partial final batches. Enable `with-bitwuzla-system` or `with-bitwuzla-built`.
+See [Direct maps](xlsynth-pir-compiler/fuzz/FUZZ.md#direct-maps) for the
+proof boundary and replay with `--maps --require-batched`.
 
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
 

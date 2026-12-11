@@ -23,6 +23,10 @@ struct Args {
     /// Prove maps using eight-byte little-endian seeds.
     #[arg(long)]
     maps: bool,
+    /// Fail on scalar fallback even when the compiler or host lacks batch
+    /// support.
+    #[arg(long, requires = "maps")]
+    require_batched: bool,
     /// First program seed. By default even seeds generate functions and odd
     /// seeds lift blocks.
     #[arg(long)]
@@ -62,7 +66,9 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let mut coverage = Coverage::default();
     let mut exit = ExitCode::SUCCESS;
     let mut check = |label: &str, data: &[u8]| {
-        let result = if args.maps {
+        let result = if args.require_batched {
+            coverage.check_batched_map(data)
+        } else if args.maps {
             coverage.check_map(data)
         } else {
             coverage.check(data)

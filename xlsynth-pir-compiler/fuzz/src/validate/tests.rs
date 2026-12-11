@@ -252,6 +252,30 @@ fn empty(x: bits[4] id=1) -> () {
 }
 
 #[test]
+fn swapping_wide_select_sources_changes_the_result() {
+    let package = Parser::new(
+        r#"package wide
+fn pick(s: bits[1] id=1, x: bits[65] id=2, y: bits[65] id=3) -> bits[65] {
+  ret v: bits[65] = sel(s, cases=[x, y], id=4)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("pick").unwrap();
+    let mut clif = lower_to_clif(f).unwrap().entry_function().clone();
+    check(f, &clif, 0..0).unwrap();
+    // The last select chooses the source address for both result limbs.
+    let select = clif
+        .layout
+        .block_insts(clif.layout.entry_block().unwrap())
+        .rfind(|&i| clif.dfg.insts[i].opcode() == Opcode::Select)
+        .unwrap();
+    clif.dfg.inst_args_mut(select).swap(1, 2);
+    expect_counterexample(f, &clif);
+}
+
+#[test]
 fn mixed_carriers_follow_c_layout_and_little_endian_byte_order() {
     let package = Parser::new(
         r#"package layout
