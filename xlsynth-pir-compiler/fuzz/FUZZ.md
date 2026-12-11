@@ -129,6 +129,28 @@ generator behavior. The old operation totals and width set do not record
 which widths occurred together. A retained libFuzzer corpus describes only
 the inputs replayed, not every input tried during the campaign.
 
+## Native maps
+
+`fuzz_pir_map_compiler_eval_equiv` generates a unary function and a top
+function that returns a `map` over its array parameter. The array has
+64 through 128 elements. Input and output elements are bitvectors of
+1 through 128 bits and can have different widths. The compiler chooses
+how to lower each map. Varying the length exercises partial final batches
+when the compiler processes several elements at a time.
+
+For each fuzz input, the target draws one reproducible array of uniformly
+random bits and compares the entire native result with the PIR evaluator's
+result. This can reveal wrong strides, reordered lanes, missing elements
+and incorrect masking of padding bits. This concrete comparison requires
+no solver and does not count toward symbolic proof coverage.
+
+Run from `xlsynth-pir-compiler`. To replay a saved artifact, append its
+path after the target name.
+
+```sh
+cargo fuzz run --sanitizer none fuzz_pir_map_compiler_eval_equiv
+```
+
 ## Concrete compiler vs evaluator targets
 
 Target name: `fuzz_pir_function_compiler_eval_equiv`
