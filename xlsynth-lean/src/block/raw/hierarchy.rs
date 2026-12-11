@@ -56,6 +56,7 @@ pub(crate) fn instance_fields(graph: &Block) -> Result<Vec<String>> {
         .collect()
 }
 
+/// Outputs with the same input dependencies, computed by one Lean function.
 struct Group {
     inputs: BTreeSet<String>,
     ports: Vec<NodeRef>,
@@ -93,6 +94,7 @@ pub(super) fn helper_name(index: usize) -> String {
     format!("h{index}")
 }
 
+/// One child's wires in the parent graph and its field in the parent's records.
 pub(super) struct Instance {
     name: String,
     field: String,
@@ -101,6 +103,7 @@ pub(super) struct Instance {
     outputs: Wires,
 }
 
+/// Wiring, call targets and evaluation orders for emitting one physical block.
 pub(super) struct Model {
     pub(super) instances: Vec<Instance>,
     pub(super) targets: BTreeMap<String, String>,
@@ -229,7 +232,7 @@ impl Model {
                         .or_insert_with(Vec::new)
                         .push(NodeRef { index });
                 }
-                _ => {}
+                _ => { /* Other nodes do not connect instance ports. */ }
             }
         }
         let declared = block.source_block;
