@@ -12,7 +12,7 @@
 //! to the physical helper that owns the corresponding IR equations.
 
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use xlsynth_pir::{
@@ -26,15 +26,19 @@ use crate::block::segments::{Segments, Stage, bundle_value, is_interface_project
 use crate::local_expr::{LeanOperand, LocalRenderer, RenderError, write_body_elaboration_limits};
 use crate::support::write_file;
 
-/// Five Lean source files relating readable execution to the raw block model.
+mod hierarchy;
+pub(super) use hierarchy::emit_model;
+use hierarchy::{Model, assertion_field};
+
+/// Lean models and proofs for a block or a project of connected blocks.
 ///
 /// Emission does not run Lean; callers must elaborate the generated proofs.
 pub struct LeanBlockBundle {
     /// File names and UTF-8 source in dependency order.
     ///
-    /// The order is `ReadableTypes.lean`, `Generated.lean`,
-    /// `ReadableGenerated.lean`, `ReadableRepresentation.lean`, then
-    /// `ReadableCorrespondence.lean`.
+    /// For a single legacy readable block, the order is `ReadableTypes.lean`,
+    /// `Generated.lean`, `ReadableGenerated.lean`,
+    /// `ReadableRepresentation.lean`, then `ReadableCorrespondence.lean`.
     pub files: Vec<(String, String)>,
 }
 
@@ -123,6 +127,9 @@ pub(super) fn emit_checked(
 struct CallTargets<'a> {
     namespace: &'a str,
     checked: Option<&'a dyn CheckedCalls>,
+    model: Option<&'a Model>,
+    /// A signal group takes only the input ports in its cone.
+    inputs: Option<&'a BTreeMap<String, String>>,
 }
 
 fn emit_with_calls(
@@ -132,7 +139,12 @@ fn emit_with_calls(
 ) -> Result<String> {
     emit_block(
         block,
-        CallTargets { namespace, checked },
+        CallTargets {
+            namespace,
+            checked,
+            model: None,
+            inputs: None,
+        },
         Segments::new(block).as_ref(),
     )
     .with_context(|| {
@@ -156,8 +168,8 @@ fn emit_block(
 ) -> Result<String> {
     let namespace = calls.namespace;
     ensure!(
-        block.graph.instantiations.is_empty(),
-        "block instances are outside the supported Lean subset"
+        calls.model.is_some() || block.graph.instantiations.is_empty(),
+        "block instances require a Lean project; use emit_project or --project-dir"
     );
     if let Some(reset) = &block.graph.reset {
         ensure!(
@@ -213,7 +225,7 @@ fn emit_block(
     let names: Vec<_> = (0..graph.nodes.len())
         .map(|index| {
             let reference = NodeRef { index };
-            node_name(block.source_graph(reference), reference)
+            calls.name(block.source_graph(reference), reference)
         })
         .collect();
 
@@ -226,6 +238,10 @@ fn emit_block(
         comment(&graph.name),
         comment(block.package_name)
     );
+    if let Some(model) = calls.model {
+        source = format!("-- Connected hardware in {namespace}.\nimport XlsynthLean.IR\n");
+        model.imports(&mut source)?;
+    }
     if calls.checked.is_some() {
         source.push_str("import ReadableTypes\n");
     }
@@ -279,22 +295,33 @@ fn emit_block(
             "abbrev bitSliceUpdate {n s w : L.Nat} (value : L.BitVec n) (start : L.BitVec s) (update : L.BitVec w) : L.BitVec n :=\n  _root_.XlsynthLean.IR.bitSliceUpdate value start update\n\n",
         );
     }
-    for helper in &block.helpers {
+    for (index, helper) in block.helpers.iter().enumerate() {
         if let Some(checked) = calls.checked
             && checked.write_helper(&mut source, helper)?
         {
             continue;
         }
-        write_helper(&mut source, calls, helper)?;
+        let name = if calls.model.is_some() {
+            hierarchy::helper_name(index)
+        } else {
+            helper_identifier(&helper.name)?
+        };
+        write_helper(&mut source, calls, helper, &name)?;
     }
-    source.push_str(&record_type(
+    let mut state = graph
+        .registers
+        .iter()
+        .map(|r| Ok((identifier(&r.name)?, lean_type(&r.ty)?)))
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(model) = calls.model {
+        model.extend_record(&mut state, "State");
+    }
+    source.push_str(&record_declaration(
         namespace,
         "State",
-        block
-            .graph
-            .registers
-            .iter()
-            .map(|r| (r.name.as_str(), &r.ty)),
+        &state,
+        Some("L.Repr"),
+        &[],
     )?);
     source.push_str(&record_type(
         namespace,
@@ -315,17 +342,23 @@ fn emit_block(
     for reference in &assertions {
         let node = graph.get_node(*reference);
         if let NodePayload::Assert { label, message, .. } = &node.payload {
-            comments.push(format!(
-                "id={}; label={}; message={}",
-                node.text_id,
-                comment(label),
-                comment(message)
-            ));
-            fields.push((
-                identifier(&ir::node_textual_id(graph, *reference))?,
-                "L.Bool".to_owned(),
-            ));
+            let label = comment(label);
+            comments.push(if calls.model.is_some() {
+                // Importing a block can change global IDs and locations in
+                // diagnostics.
+                format!("index={}; label={label}", reference.index)
+            } else {
+                format!(
+                    "id={}; label={label}; message={}",
+                    node.text_id,
+                    comment(message)
+                )
+            });
+            fields.push((calls.check_name(graph, *reference)?, "L.Bool".to_owned()));
         }
+    }
+    if let Some(model) = calls.model {
+        model.extend_record(&mut fields, "Assertions");
     }
     source.push_str(&record_declaration(
         namespace,
@@ -341,18 +374,161 @@ fn emit_block(
          \x20 assertions : Assertions\n\
          \x20 deriving L.Repr\n\n",
     );
+    let connected = calls.model.filter(|m| !m.instances.is_empty());
+    if let Some(model) = connected {
+        model.wiring_record(&mut source)?;
+    }
     let callees = calls.parameters(graph);
     let stage_args = match segments {
         Some(plan) => write_stages(&mut source, calls, block, plan, &names)?,
         None => String::new(),
     };
-    if callees.is_empty() {
+    if connected.is_some() {
+        source.push_str("def connect");
+    } else if callees.is_empty() {
         source.push_str("def eval");
     } else {
         source.push_str("abbrev evalWith");
         write_call_binders(&mut source, namespace, &callees)?;
     }
-    source.push_str(" (q : State) (x : Input) : Evaluation :=\n");
+    let result = if connected.is_some() {
+        "Wiring"
+    } else {
+        "Evaluation"
+    };
+    writeln!(source, " (q : State) (x : Input) : {result} :=")?;
+    let leaf_order;
+    let order = if let Some(model) = calls.model {
+        &model.order
+    } else {
+        leaf_order = ir_utils::get_topological_nodes(&graph.nodes);
+        &leaf_order
+    };
+    let result_operand = write_equations(
+        &mut source,
+        calls,
+        block,
+        segments,
+        &stage_args,
+        &names,
+        order,
+    )?;
+    let mut next_fields = block
+        .graph
+        .registers
+        .iter()
+        .zip(writes)
+        .map(|(register, reference)| {
+            let expression = register_update(block, register, reference, &result_operand)
+                .with_context(|| node_context(block, reference))?;
+            Ok((identifier(&register.name)?, expression))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let output_fields = block
+        .graph
+        .output_ports()
+        .map(|port| {
+            Ok((
+                identifier(graph.port_name(port))?,
+                result_operand(graph.output_value(port))?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut assertion_fields = assertions
+        .iter()
+        .map(|reference| {
+            let NodePayload::Assert { activate, .. } = graph.get_node(*reference).payload else {
+                unreachable!("assertions were selected by payload")
+            };
+            Ok((
+                calls.check_name(graph, *reference)?,
+                predicate(&result_operand(activate)?),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let local_checks = assertion_fields.len();
+    if let Some(model) = connected {
+        model.bind_instances(
+            &mut source,
+            &mut next_fields,
+            &mut assertion_fields,
+            result_operand,
+        )?;
+        source.push_str("  let result : Evaluation :=\n");
+    }
+    let indent = if connected.is_some() { "  " } else { "" };
+    writeln!(
+        source,
+        "{indent}  {{ next := {},\n{indent}    output := {},\n{indent}    assertions := {} }}\n",
+        source_record_value(&next_fields),
+        source_record_value(&output_fields),
+        source_record_value(&assertion_fields)
+    )?;
+    if let Some(model) = connected {
+        model.wiring_value(&mut source)?;
+    }
+    if !callees.is_empty() {
+        writeln!(
+            source,
+            "def eval := evalWith{}\n",
+            raw_call_arguments(namespace, &callees)?
+        )?;
+    }
+    source.push_str(
+        "def step (q : State) (x : Input) : State := (eval q x).next\n\n\
+         def observe (q : State) (x : Input) : Output := (eval q x).output\n\n\
+         def assertions (q : State) (x : Input) : Assertions := (eval q x).assertions\n\n",
+    );
+    let holds = assertion_fields[..local_checks]
+        .iter()
+        .rev()
+        .fold("L.True".to_string(), |rest, (name, _)| {
+            format!("L.And (checks.{name} = true) ({rest})")
+        });
+    if let Some(model) = calls.model {
+        model.checks_hold(&mut source, holds)?;
+    } else {
+        writeln!(
+            source,
+            "def assertionsHold (q : State) (x : Input) : Prop :=\n  let checks := assertions q x\n  {holds}\n"
+        )?;
+    }
+    source.push_str(
+        "-- One clock with the declared reset port active. Other inputs and old\n\
+         -- registers stay arbitrary. With no reset port this is an ordinary clock.\n\
+         def reset (q : State) (x : Input) : Evaluation :=\n",
+    );
+    if let Some(reset) = &block.graph.reset {
+        writeln!(
+            source,
+            "  eval q {{ x with {} := L.BitVec.ofNat 1 {} }}",
+            storage_field(&identifier(graph.port_name(reset.port))?),
+            u8::from(!reset.active_low)
+        )?;
+    } else {
+        source.push_str("  eval q x\n");
+    }
+    if let Some(model) = calls.model {
+        source.push('\n');
+        model.write_signals(&mut source, calls, block, &names)?;
+        model.instance_proofs(&mut source)?;
+    }
+    writeln!(source, "\nend {namespace}")?;
+    Ok(source)
+}
+
+/// Emit the ordered equations for a whole evaluation or one set of signals.
+/// The returned lookup accounts for live wires packed into a segmented cut.
+fn write_equations<'a>(
+    source: &mut String,
+    calls: CallTargets<'a>,
+    block: &'a BlockContext<'_>,
+    segments: Option<&'a Segments>,
+    stage_args: &str,
+    names: &'a [String],
+    order: &[NodeRef],
+) -> Result<impl Fn(NodeRef) -> Result<String> + 'a> {
+    let graph = &*block.graph;
     let entry_value = |reference| {
         // The first cut contains old registers, input ports, or the unit
         // value of a write/output used as a data operand.
@@ -370,10 +546,10 @@ fn emit_block(
         )?;
         Some(&plan.cuts[plan.root().end])
     } else {
-        for reference in ir_utils::get_topological_nodes(&graph.nodes) {
+        for &reference in order {
             if !matches!(graph.get_node(reference).payload, NodePayload::Nil) {
                 write_node_binding(
-                    &mut source,
+                    source,
                     calls,
                     block,
                     reference,
@@ -385,7 +561,7 @@ fn emit_block(
         None
     };
 
-    let result_operand = |reference: NodeRef| -> Result<String> {
+    let result_operand = move |reference: NodeRef| -> Result<String> {
         match finished {
             None => Ok(names[reference.index].clone()),
             Some(_) if is_interface_projection(graph, reference) => {
@@ -402,85 +578,7 @@ fn emit_block(
             }
         }
     };
-    let next_fields = block
-        .graph
-        .registers
-        .iter()
-        .zip(writes)
-        .map(|(register, reference)| {
-            let expression = register_update(block, register, reference, result_operand)
-                .with_context(|| node_context(block, reference))?;
-            Ok((identifier(&register.name)?, expression))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let output_fields = block
-        .graph
-        .output_ports()
-        .map(|port| {
-            Ok((
-                identifier(graph.port_name(port))?,
-                result_operand(graph.output_value(port))?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let assertion_fields = assertions
-        .iter()
-        .map(|reference| {
-            let NodePayload::Assert { activate, .. } = graph.get_node(*reference).payload else {
-                unreachable!("assertions were selected by payload")
-            };
-            Ok((
-                identifier(&ir::node_textual_id(graph, *reference))?,
-                predicate(&result_operand(activate)?),
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    writeln!(
-        source,
-        "  {{ next := {},\n    output := {},\n    assertions := {} }}\n",
-        source_record_value(&next_fields),
-        source_record_value(&output_fields),
-        source_record_value(&assertion_fields)
-    )?;
-    if !callees.is_empty() {
-        writeln!(
-            source,
-            "def eval := evalWith{}\n",
-            raw_call_arguments(namespace, &callees)?
-        )?;
-    }
-    source.push_str(
-        "def step (q : State) (x : Input) : State := (eval q x).next\n\n\
-         def observe (q : State) (x : Input) : Output := (eval q x).output\n\n\
-         def assertions (q : State) (x : Input) : Assertions := (eval q x).assertions\n\n",
-    );
-    let holds = assertion_fields
-        .iter()
-        .rev()
-        .fold("L.True".to_string(), |rest, (name, _)| {
-            format!("L.And (checks.{name} = true) ({rest})")
-        });
-    writeln!(
-        source,
-        "def assertionsHold (q : State) (x : Input) : Prop :=\n  let checks := assertions q x\n  {holds}\n"
-    )?;
-    source.push_str(
-        "-- One clock with the declared reset port active. Other inputs and old\n\
-         -- registers stay arbitrary. With no reset port this is an ordinary clock.\n\
-         def reset (q : State) (x : Input) : Evaluation :=\n",
-    );
-    if let Some(reset) = &block.graph.reset {
-        writeln!(
-            source,
-            "  eval q {{ x with {} := L.BitVec.ofNat 1 {} }}",
-            storage_field(&identifier(graph.port_name(reset.port))?),
-            u8::from(!reset.active_low)
-        )?;
-    } else {
-        source.push_str("  eval q x\n");
-    }
-    writeln!(source, "\nend {namespace}")?;
-    Ok(source)
+    Ok(result_operand)
 }
 
 /// Qualify a physical helper call with the block's absolute Lean namespace.
@@ -492,10 +590,27 @@ pub(super) fn helper_path(namespace: &str, physical: &str) -> Result<String> {
 }
 
 impl CallTargets<'_> {
+    /// Package-global IDs and locations can change between parent exports.
+    fn name(self, graph: &ir::NodeGraph, wire: NodeRef) -> String {
+        if self.model.is_some() {
+            format!("xls_node_{}", wire.index)
+        } else {
+            node_name(graph, wire)
+        }
+    }
+
+    fn check_name(self, graph: &ir::Block, wire: NodeRef) -> Result<String> {
+        if self.model.is_some() {
+            assertion_field(graph, wire)
+        } else {
+            identifier(&ir::node_textual_id(graph, wire))
+        }
+    }
+
     /// Standalone bodies expose one parameter per direct callee in IR order.
     /// Checked bodies call their declarations in the generated module.
     fn parameters(self, graph: &ir::NodeGraph) -> Vec<&str> {
-        if self.checked.is_some() {
+        if self.checked.is_some() || self.model.is_some() {
             return Vec::new();
         }
         let mut seen = BTreeSet::new();
@@ -508,7 +623,10 @@ impl CallTargets<'_> {
     }
 
     fn physical_target(self, physical: &str) -> Result<String> {
-        if self.checked.is_some() {
+        if let Some(target) = self.model.and_then(|m| m.targets.get(physical)) {
+            return Ok(target.clone());
+        }
+        if self.checked.is_some() || self.model.is_some() {
             helper_path(self.namespace, physical)
         } else {
             Ok(call_parameter(physical))
@@ -573,9 +691,13 @@ pub(super) fn helper_identifier(physical: &str) -> Result<String> {
 }
 
 /// Emit equations for a helper with a physical signature.
-fn write_helper(source: &mut String, calls: CallTargets<'_>, function: &ir::Fn) -> Result<()> {
+fn write_helper(
+    source: &mut String,
+    calls: CallTargets<'_>,
+    function: &ir::Fn,
+    name: &str,
+) -> Result<()> {
     let namespace = calls.namespace;
-    let name = helper_identifier(&function.name)?;
     let callees = calls.parameters(function);
     if callees.is_empty() {
         write!(source, "def Helpers.{name}")?;
@@ -586,7 +708,7 @@ fn write_helper(source: &mut String, calls: CallTargets<'_>, function: &ir::Fn) 
     let params: Vec<_> = function
         .params
         .iter()
-        .map(|&param| node_name(function, param))
+        .map(|&param| calls.name(function, param))
         .collect();
     for (param, param_name) in function.params.iter().zip(&params) {
         write!(
@@ -596,7 +718,7 @@ fn write_helper(source: &mut String, calls: CallTargets<'_>, function: &ir::Fn) 
         )?;
     }
     writeln!(source, " : {} :=", lean_type(&function.ret_ty)?)?;
-    let result = write_helper_equations(source, namespace, function, calls.checked, &params)?;
+    let result = helper_equations(source, calls, function, &params)?;
     writeln!(source, "  {result}\n")?;
     if !callees.is_empty() {
         writeln!(
@@ -619,9 +741,27 @@ pub(super) fn write_helper_equations(
     checked: Option<&dyn CheckedCalls>,
     physical_params: &[String],
 ) -> Result<String> {
-    let calls = CallTargets { namespace, checked };
+    helper_equations(
+        source,
+        CallTargets {
+            namespace,
+            checked,
+            model: None,
+            inputs: None,
+        },
+        function,
+        physical_params,
+    )
+}
+
+fn helper_equations(
+    source: &mut String,
+    calls: CallTargets<'_>,
+    function: &ir::Fn,
+    physical_params: &[String],
+) -> Result<String> {
     let mut names = (0..function.nodes.len())
-        .map(|index| node_name(function, NodeRef { index }))
+        .map(|index| calls.name(function, NodeRef { index }))
         .collect::<Vec<_>>();
     ensure!(
         function.params.len() == physical_params.len(),
@@ -643,11 +783,17 @@ pub(super) fn write_helper_equations(
                 Ok(LeanOperand::Atom(names[operand.index].clone()))
             })
             .with_context(|| format!("function {}, node {}", function.name, node.text_id))?;
+            if calls.model.is_none() {
+                writeln!(
+                    source,
+                    "  -- {} [id={}]",
+                    comment(&ir::node_textual_id(function, reference)),
+                    node.text_id
+                )?;
+            }
             writeln!(
                 source,
-                "  -- {} [id={}]\n  let {} : {} := {expr}",
-                comment(&ir::node_textual_id(function, reference)),
-                node.text_id,
+                "  let {} : {} := {expr}",
                 names[reference.index],
                 lean_type(&node.ty)?
             )?;
@@ -666,7 +812,7 @@ fn write_stages(
     plan: &Segments,
     names: &[String],
 ) -> Result<String> {
-    let leaf_callees = calls.checked.is_none().then(|| {
+    let leaf_callees = (calls.model.is_none() && calls.checked.is_none()).then(|| {
         plan.leaves
             .iter()
             .map(|leaf| {
@@ -677,6 +823,10 @@ fn write_stages(
             .collect::<Vec<_>>()
     });
     let stage_calls = |stage: Stage| -> Result<(String, String)> {
+        if calls.inputs.is_some() || calls.model.is_some_and(|m| !m.instances.is_empty()) {
+            // A signal or shared-wire call can read pre-edge state.
+            return Ok((" (q : State)".into(), " q".into()));
+        }
         let Some(leaf_callees) = &leaf_callees else {
             return Ok((String::new(), String::new()));
         };
@@ -739,7 +889,9 @@ fn write_node_binding(
         Ok(LeanOperand::Atom(operand(arg)))
     })
     .with_context(|| context.clone())?;
-    writeln!(source, "  -- {}", comment(&context))?;
+    if calls.model.is_none() {
+        writeln!(source, "  -- {}", comment(&context))?;
+    }
     writeln!(source, "  let {name} : {ty} := {expression}")?;
     Ok(())
 }
@@ -961,7 +1113,14 @@ fn node_expression(
             .collect::<Result<Vec<_>>>()
     };
     match &node.payload {
-        NodePayload::InputPort { name, .. } => Ok(format!("x.{}", identifier(name)?)),
+        NodePayload::InputPort { name, .. } => match calls.inputs {
+            Some(args) => args
+                .get(name)
+                .cloned()
+                .with_context(|| format!("missing signal input {name}")),
+            None => Ok(format!("x.{}", identifier(name)?)),
+        },
+        NodePayload::InstantiationInput { .. } if calls.model.is_some() => Ok("()".to_owned()),
         NodePayload::Invoke { to_apply, operands } => {
             let args = arguments(operands)?;
             if let Some(checked) = calls.checked

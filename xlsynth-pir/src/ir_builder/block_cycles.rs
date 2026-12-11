@@ -9,8 +9,8 @@ use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use field_dependencies::{FunctionDependencies, Projection};
 
-type InputDependencies = BTreeSet<String>;
-type OutputDependencies = BTreeMap<String, InputDependencies>;
+/// Maps each ordinary output port to the ordinary inputs it uses in this cycle.
+pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;
 
 // Bound summaries retained between independent append operations.
 const MAX_RETAINED_DEPENDENCY_ENTRIES: usize = 131_072;
@@ -20,6 +20,28 @@ const MAX_RETAINED_DEPENDENCY_ENTRIES: usize = 131_072;
 pub(crate) struct BlockHierarchy {
     summaries: BTreeMap<String, OutputDependencies>,
     dependency_entries: usize,
+}
+
+/// Verifies package structure and returns the output dependencies of `top` and
+/// every block definition it instantiates transitively. Rejects combinational
+/// cycles even in unobserved descendants. Package member order lists children
+/// before parents.
+///
+/// Follows tuple fields through ordinary function calls and selects. The
+/// resulting dependencies are structural, with the same register, inout and
+/// external boundaries as [`verify_block_combinational_cycles`].
+pub fn block_output_dependencies(
+    package: &Package,
+    top: &str,
+) -> Result<BTreeMap<String, OutputDependencies>, BuilderError> {
+    crate::ir_verify::verify_package_structure(package)
+        .map_err(|error| invalid(error.to_string()))?;
+    let block = package
+        .get_block(top)
+        .ok_or_else(|| invalid(format!("block '{top}' not found")))?;
+    let mut hierarchy = BlockHierarchy::default();
+    hierarchy.summarize(block, package)?;
+    Ok(hierarchy.summaries)
 }
 
 /// Checks implicit instance connections as well as explicit graph edges.
@@ -74,7 +96,7 @@ impl BlockHierarchy {
         }
     }
 
-    /// Memoizes a boundary summary for package-wide inout verification.
+    /// Checks a block and memoizes its output-to-input dependencies.
     pub(crate) fn summarize(
         &mut self,
         block: &Block,
@@ -399,8 +421,10 @@ fn invalid(reason: impl Into<String>) -> BuilderError {
 mod tests {
     use super::*;
     use crate::BlockBuilder;
+    use crate::block_invoke_inline::BlockInvokeInliner;
     use crate::ir::Type;
     use crate::ir_parser::Parser;
+    use crate::ir_utils::operands;
 
     fn check(source: &str) -> Result<(), BuilderError> {
         let package = Parser::new(source).parse_and_verify_package().unwrap();
@@ -457,25 +481,54 @@ fn choose(s: bits[1] id=1, a: bits[8] id=2, b: bits[8] id=3, sibling: bits[8] id
   right: (bits[8], bits[8]) = tuple(b, sibling, id=6)
   ret result: (bits[8], bits[8]) = sel(s, cases=[left, right], id=7)
 }
+fn pick(pair: (bits[8], bits[8]) id=15, unused: bits[8] id=16) -> bits[8] {
+  ret first: bits[8] = tuple_index(pair, index=0, id=17)
+}
 top block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[8]) {
   s: bits[1] = input_port(name=s, id=8)
   a: bits[8] = input_port(name=a, id=9)
   b: bits[8] = input_port(name=b, id=10)
   sibling: bits[8] = input_port(name=sibling, id=11)
   both: (bits[8], bits[8]) = invoke(s, a, b, sibling, to_apply=choose, id=12)
-  first: bits[8] = tuple_index(both, index=0, id=13)
+  first: bits[8] = invoke(both, sibling, to_apply=pick, id=13)
   out: () = output_port(first, name=out, id=14)
+  start: token = after_all(id=18)
+  check: token = assert(start, s, message="disconnected", id=19)
 }
 "#;
         let package = Parser::new(source).parse_and_verify_package().unwrap();
-        let mut hierarchy = BlockHierarchy::default();
-        hierarchy
-            .summarize(package.get_top_block().unwrap(), &package)
-            .unwrap();
-        assert_eq!(
-            hierarchy.summaries["stage"]["out"],
-            BTreeSet::from(["a".into(), "b".into(), "s".into()])
+        let dependencies = block_output_dependencies(&package, "stage").unwrap();
+        let expected = BTreeSet::from(["a".into(), "b".into(), "s".into()]);
+        assert_eq!(dependencies["stage"]["out"], expected);
+
+        let original = package.get_top_block().unwrap();
+        let inliner = BlockInvokeInliner::new(&package).unwrap();
+        assert!(
+            inliner
+                .expose_block_dependencies("stage", 0)
+                .unwrap_err()
+                .contains("budget")
         );
+        let exposed = inliner.expose_block_dependencies("stage", 64).unwrap();
+        for (index, node) in original.nodes.iter().enumerate() {
+            assert_eq!(exposed.nodes[index].text_id, node.text_id);
+        }
+        assert!(exposed.nodes.iter().any(|node| matches!(
+            &node.payload,
+            NodePayload::Assert { message, .. } if message == "disconnected"
+        )));
+        // Follow whole operands only, as a scheduler without field analysis
+        // would. Neither the sibling field nor the unused argument is needed.
+        let mut inputs = BTreeSet::new();
+        let mut pending: Vec<_> = exposed.output_ports().collect();
+        while let Some(node) = pending.pop() {
+            let payload = &exposed.get_node(node).payload;
+            if let NodePayload::InputPort { name, .. } = payload {
+                inputs.insert(name.clone());
+            }
+            pending.extend(operands(payload));
+        }
+        assert_eq!(inputs, expected);
     }
 
     #[test]
@@ -631,9 +684,10 @@ top block parent() {
   instantiation hidden_instance(block=child, kind=block)
 }
 "#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
         assert!(matches!(
-            check(source),
-            Err(BuilderError::CombinationalCycle { .. })
+            block_output_dependencies(&package, "parent"),
+            Err(BuilderError::CombinationalCycle { block, .. }) if block == "child"
         ));
     }
 

@@ -161,17 +161,18 @@ pub fn external_function_references(f: &Fn) -> BTreeSet<String> {
 /// Names referenced by call, map, and loop nodes in this function or block.
 /// Includes all stored nodes and keeps self-references for cycle validation.
 pub fn direct_function_references(graph: &NodeGraph) -> BTreeSet<&str> {
-    graph
-        .nodes
-        .iter()
-        .filter_map(|node| match &node.payload {
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-                Some(to_apply.as_str())
-            }
-            NodePayload::CountedFor { body, .. } => Some(body.as_str()),
-            _ => None,
-        })
-        .collect()
+    callees_in_node_order(graph).collect()
+}
+
+/// Enumerates call sites in storage order, independent of linker renaming.
+pub(crate) fn callees_in_node_order(graph: &NodeGraph) -> impl DoubleEndedIterator<Item = &str> {
+    graph.nodes.iter().filter_map(|node| match &node.payload {
+        NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
+            Some(to_apply.as_str())
+        }
+        NodePayload::CountedFor { body, .. } => Some(body.as_str()),
+        _ => None,
+    })
 }
 
 /// Returns true when `f` references another function via `invoke`, `map`, or
