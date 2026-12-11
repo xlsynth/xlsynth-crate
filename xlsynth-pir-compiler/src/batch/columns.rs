@@ -6,7 +6,6 @@ use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, condcodes::IntCC, type
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{Binop, NaryOp, NodePayload as P, NodeRef, Unop};
 
-use super::{Argument, width};
 use crate::{PlannedFunction, comparison};
 
 /// One Cranelift value per bit position, least significant bit first.
@@ -53,7 +52,6 @@ fn less(b: &mut FunctionBuilder<'_>, l: &[Value], r: &[Value], mut lt: Value) ->
 /// wires.
 pub(super) fn emit(
     callee: &PlannedFunction<'_>,
-    args: &[Argument],
     b: &mut FunctionBuilder<'_>,
     input: Value,
     output: Value,
@@ -62,25 +60,21 @@ pub(super) fn emit(
     let mut values: HashMap<NodeRef, Word> = HashMap::new();
     let z = b.ins().iconst(types::I64, 0);
     let o = b.ins().iconst(types::I64, -1);
-    for a in args {
-        let n = f.params[a.index];
+    {
+        let n = f.params[0];
         values.insert(
             n,
-            (0..width(f, n))
+            (0..f.get_node_ty(n).bit_count())
                 .map(|i| {
-                    b.ins().load(
-                        types::I64,
-                        MemFlags::new(),
-                        input,
-                        ((64 * a.word + i) * 8) as i32,
-                    )
+                    b.ins()
+                        .load(types::I64, MemFlags::new(), input, (i * 8) as i32)
                 })
                 .collect(),
         );
     }
     for &n in &callee.order {
         let node = f.get_node(n);
-        let w = width(f, n);
+        let w = f.get_node_ty(n).bit_count();
         let v = |arg: &NodeRef| values[arg].as_slice();
         let value = match &node.payload {
             P::Nil | P::Param => continue,
@@ -208,7 +202,7 @@ pub(super) fn emit(
     for (i, &val) in values[&ret].iter().enumerate() {
         b.ins().store(MemFlags::new(), val, output, (i * 8) as i32);
     }
-    let w = width(f, ret);
+    let w = f.get_node_ty(ret).bit_count();
     for i in w..w.next_multiple_of(64) {
         b.ins().store(MemFlags::new(), z, output, (i * 8) as i32);
     }

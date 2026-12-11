@@ -34,6 +34,7 @@ pub mod ir_fn_generate_inputs;
 pub mod ir_fn_mffcs;
 pub mod ir_fn_rm_asserts;
 pub mod ir_fn_to_dslx;
+pub mod ir_form_maps;
 pub mod ir_inline;
 pub mod ir_match;
 pub mod ir_node_env;

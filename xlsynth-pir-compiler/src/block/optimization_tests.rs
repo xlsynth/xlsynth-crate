@@ -5,7 +5,8 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_parser::Parser;
 
-use super::CompiledBlock;
+use super::{BlockCompilation, CompiledBlock};
+use crate::PirFunctionCompiler;
 
 /// Vary each lane and make the second wave consume the first. In a chain
 /// every invoke immediately needs the preceding invoke's result instead.
@@ -95,12 +96,13 @@ top block dut(clk: clock, x: bits[{width}], q: bits[{bits}]) {{
 #[test]
 fn wave_boundaries_partial_vectors_and_scalar_fallback() {
     for (width, field_width, count, stages, chain, sites) in [
-        (13, 13, 7, 5, false, 14),
-        (65, 13, 7, 5, false, 14),
-        (61, 61, 5, 5, false, 10),
+        (13, 13, 7, 5, false, 0),
+        (13, 13, 67, 5, false, 134),
+        (65, 13, 67, 5, false, 134),
+        (61, 61, 65, 5, false, 130),
         (79, 79, 67, 5, false, 134),
-        (13, 13, 7, 1, false, 0),
-        (13, 13, 7, 5, true, 0),
+        (13, 13, 67, 1, false, 0),
+        (13, 13, 67, 5, true, 0),
     ] {
         let ir = repeated_calls(width, field_width, count, stages, chain).unwrap();
         let package = Parser::new(&ir).parse_package().unwrap();
@@ -129,18 +131,72 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
 }
 
 #[test]
-fn batched_invokes_only_reserve_their_rows() {
+fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
+    let ir = repeated_calls(13, 13, 64, 5, false).unwrap();
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let BlockCompilation { plan, mut package } =
+        BlockCompilation::prepare(&package, "dut").unwrap();
+    package.set_top_fn("mix").unwrap();
+    let entry = plan.function();
+    let compiler = PirFunctionCompiler::compile_package_function(&package, &entry.name).unwrap();
+    if crate::batch::SUPPORTED {
+        assert_eq!(compiler.batched_sites, 128);
+    }
+    let inputs = [IrValue::make_ubits(13, 0x1103).unwrap()];
+    let expected = xlsynth_pir::ir_eval::eval_fn_in_package_value(&package, entry, &inputs);
+    assert_eq!(compiler.run_ir_values(&inputs).unwrap(), expected);
+}
+
+#[test]
+fn already_mapped_function_with_a_partial_final_word() {
+    let mut ir = String::from("package array\nfn mix(x: bits[13] id=1) -> bits[13] {\n");
+    let mut source = String::from("x");
+    for i in 2..=19 {
+        let op = if i % 2 == 0 { "add" } else { "xor" };
+        let ret = if i == 19 { "ret " } else { "" };
+        writeln!(ir, "  {ret}v{i}: bits[13] = {op}({source}, x, id={i})").unwrap();
+        source = format!("v{i}");
+    }
+    ir.push_str(
+        r#"}
+top fn f(xs: bits[13][67] id=20) -> bits[13][67] {
+  ret ys: bits[13][67] = map(xs, to_apply=mix, id=21)
+}"#,
+    );
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    if crate::batch::SUPPORTED {
+        assert_eq!(compiler.batched_sites, 67);
+    }
+    for seed in 0..8 {
+        let elements: Vec<_> = (0..67)
+            .map(|i| IrValue::make_ubits(13, (i * 73 + seed * 1311) % 8192).unwrap())
+            .collect();
+        let inputs = [IrValue::make_array(&elements).unwrap()];
+        let expected = xlsynth_pir::ir_eval::eval_fn_in_package_value(
+            &package,
+            package.get_top_fn().unwrap(),
+            &inputs,
+        );
+        assert_eq!(compiler.run_ir_values(&inputs).unwrap(), expected);
+    }
+}
+
+#[test]
+fn map_reuses_array_storage_instead_of_per_invoke_scratch() {
     if !crate::batch::SUPPORTED {
         return;
     }
-    let ir = repeated_calls(13, 13, 7, 5, false).unwrap();
-    let package = Parser::new(&ir).parse_package().unwrap();
+    let count = 67;
+    let ir = repeated_calls(13, 13, count, 5, false).unwrap();
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
     let block = CompiledBlock::compile(&package, "dut").unwrap();
-    // Two waves of seven calls, each with two inputs and one output.
-    // The final 91-bit concat needs two more words.
-    let words = 2 * 7 * 3 + 2;
-    assert_eq!(
-        block.compiler.scratch_byte_count(),
-        words * size_of::<u64>()
-    );
+    assert_eq!(block.compiler.batched_sites, 2 * count);
+    // Two waves of native u32 inputs and u16 results, one final concat,
+    // plus one argument pointer and alignment padding per map.
+    let arrays = 2 * count * (size_of::<u32>() + size_of::<u16>());
+    let concat = (13 * count).div_ceil(64) * size_of::<u64>();
+    let overhead = 2 * (size_of::<usize>() + size_of::<u64>());
+    let bytes = block.compiler.scratch_byte_count();
+    assert!(bytes <= arrays + concat + overhead, "used {bytes} bytes");
 }
