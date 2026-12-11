@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checks the graph and type constraints that fuzz targets rely on when
+//! generating random PIR functions, blocks and packages.
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rand::RngCore;
@@ -14,7 +17,8 @@ use xlsynth_pir::ir_random::{
     ArrayAssumptionMode, BlockPackageOptions, BlockTopology, DepletableBytes, FunctionSignature,
     GenerationError, OperationSet, RandomBlockOptions, RandomBlockResetTiming, RandomFnOptions,
     RandomOperation, RngEntropy, StopPolicy, generate_block, generate_block_package, generate_fn,
-    generate_fn_with_signature, generate_package, generate_same_signature_pair,
+    generate_fn_with_signature, generate_map_package, generate_package,
+    generate_same_signature_pair,
 };
 use xlsynth_pir::ir_utils::operands;
 use xlsynth_pir::ir_verify::verify_package;
@@ -1736,6 +1740,50 @@ fn random_package_invokes_do_not_use_cover_results_as_signature_types() {
         cover_before_invoke_seed.is_some(),
         "expected a generated caller with a Cover value available before an Invoke"
     );
+}
+
+#[test]
+fn map_package_returns_the_mapped_array_with_the_callees_result_type() {
+    let options = RandomFnOptions {
+        allow_arrays: false,
+        allow_tuples: false,
+        max_bit_width: 128,
+        enabled_operations: OperationSet::new([
+            RandomOperation::Literal,
+            RandomOperation::OrReduce,
+        ]),
+        ..RandomFnOptions::default()
+    };
+    // An odd first word selects or_reduce on the sole parameter.
+    let generated = generate_map_package(
+        &mut DepletableBytes::new(&[1; 32]),
+        &options,
+        StopPolicy::ExactBodyNodes(1),
+        Type::Bits(97),
+        65,
+    )
+    .unwrap();
+    verify_package(&generated.package).unwrap();
+    let top = generated.package.get_top_or_sole_fn().unwrap();
+    let NodePayload::Map { array, to_apply } = &top.get_node(top.ret_node_ref.unwrap()).payload
+    else {
+        panic!("expected the top to return a map");
+    };
+    assert_eq!(top.params, [*array]);
+    assert_eq!(top.get_param(0).ty, Type::new_array(Type::Bits(97), 65));
+    assert_eq!(top.ret_ty, Type::new_array(Type::Bits(1), 65));
+    assert_eq!(
+        generated.function_stats.last().unwrap().live_operations["map"],
+        1
+    );
+
+    let callee = generated.package.get_fn(to_apply).unwrap();
+    let result = callee.ret_node_ref.unwrap();
+    assert_ne!(result, callee.params[0]);
+    assert!(node_depends_on(callee, result, callee.params[0]));
+    for ty in function_types(callee) {
+        assert_type_obeys_options(ty, &options);
+    }
 }
 
 #[test]

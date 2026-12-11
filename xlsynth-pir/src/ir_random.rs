@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Direct construction of random, typed PIR functions.
+//! Builds random, typed PIR functions and blocks and measures their live
+//! operation coverage.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
@@ -253,6 +254,7 @@ impl RandomOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationSet {
     enabled: BTreeSet<RandomOperation>,
+    binary_selects: bool,
 }
 
 impl OperationSet {
@@ -260,12 +262,21 @@ impl OperationSet {
     pub fn new(operations: impl IntoIterator<Item = RandomOperation>) -> Self {
         Self {
             enabled: operations.into_iter().collect(),
+            binary_selects: false,
         }
     }
 
     /// Creates a set containing every operation implemented by this generator.
     pub fn all_supported() -> Self {
         Self::new(RandomOperation::all_supported().iter().copied())
+    }
+
+    /// Restricts `sel` to a one-bit selector, two cases and no default.
+    /// Other selection operators and the set of enabled operations are
+    /// unchanged.
+    pub fn with_binary_selects(mut self) -> Self {
+        self.binary_selects = true;
+        self
     }
 
     /// Returns whether an operation is permitted.
@@ -604,13 +615,15 @@ impl Display for GenerationError {
 
 impl Error for GenerationError {}
 
-/// Coverage-relevant measurements for one generated function.
+/// Coverage-relevant measurements for one generated function or block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneratedFnStats {
     pub emitted_node_count: usize,
     pub live_node_count: usize,
     pub emitted_operations: BTreeMap<String, usize>,
     pub live_operations: BTreeMap<String, usize>,
+    /// Nodes counted in `live_operations`, in the original graph's node order.
+    pub live_operation_refs: Vec<NodeRef>,
     pub emitted_bits_widths: BTreeSet<usize>,
     pub live_bits_widths: BTreeSet<usize>,
 }
@@ -918,6 +931,61 @@ pub fn generate_package<S: EntropySource>(
     options.validate()?;
     validate_stop_policy(stop_policy)?;
     PackageGenerator::new(source, options, stop_policy).generate()
+}
+
+/// Generates a package whose top returns a map of its sole array parameter.
+/// The options and stop policy govern the unary leaf function. The caller
+/// chooses the array length independently of the leaf's aggregate limits.
+/// The output element type can differ from the input type.
+pub fn generate_map_package<S: EntropySource>(
+    source: &mut S,
+    options: &RandomFnOptions,
+    stop_policy: StopPolicy,
+    element: Type,
+    length: usize,
+) -> Result<GeneratedPackage, GenerationError> {
+    if length == 0 {
+        return Err(GenerationError::InvalidSignature(
+            "map requires a nonempty array".to_string(),
+        ));
+    }
+    let mut package = PackageGenerator::new(source, options, stop_policy);
+    let name = package.allocate_function_name();
+    let mut top = FunctionGenerator::new(options);
+    let mut callee = package.map_body(&element)?;
+    // Keep a long chain of operations observable. Requiring the input type
+    // here often leaves only the parameter itself as a possible return.
+    let result = deepest_dependent_value(&callee, options);
+    callee.ret_ty = callee.get_node_ty(result).clone();
+    callee.ret_node_ref = Some(result);
+    let array = top.add_named_param("xs".to_string(), Type::new_array(element, length));
+    let result = package.emit_map(&mut top, array, callee);
+    package.finish_function(name.clone(), top.finish_with_return(result)?);
+    package.finish_package(name)
+}
+
+/// Finds the longest syntactic path from the sole parameter to a legal
+/// result. Generated nodes are in operand-before-user order.
+fn deepest_dependent_value(f: &Fn, options: &RandomFnOptions) -> NodeRef {
+    let mut best = f.params[0];
+    let mut depth = vec![0; f.nodes.len()];
+    depth[best.index] = 1;
+    for (index, node) in f.nodes.iter().enumerate().skip(best.index + 1) {
+        let parent = operands(&node.payload)
+            .iter()
+            .map(|arg| depth[arg.index])
+            .max()
+            .unwrap_or(0);
+        if parent > 0 {
+            depth[index] = parent + 1;
+            if depth[index] >= depth[best.index]
+                && validate_signature_type(&node.ty, options).is_ok()
+            {
+                best = NodeRef { index };
+            }
+        }
+    }
+    best
 }
 
 /// Generates a typed PIR block directly from an entropy source.
@@ -1663,6 +1731,11 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             top_name.clone(),
             self.options.max_nested_counted_for_iterations,
         )?;
+        self.finish_package(top_name)
+    }
+
+    /// Verifies the complete call graph and keeps statistics in member order.
+    fn finish_package(self, top_name: String) -> Result<GeneratedPackage, GenerationError> {
         let members = self
             .completed_functions
             .into_iter()
@@ -1794,6 +1867,41 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
         });
     }
 
+    /// Generates a unary leaf so nested loops cannot amplify further calls.
+    fn map_body(&mut self, element: &Type) -> Result<Fn, GenerationError> {
+        let signature = FunctionSignature {
+            params: vec![element.clone()],
+            return_type: element.clone(),
+        };
+        Ok(
+            generate_fn_with_signature(self.source, self.options, self.stop_policy, &signature)?
+                .function,
+        )
+    }
+
+    /// Registers the callee and types the map from its actual result.
+    fn emit_map(
+        &mut self,
+        generator: &mut FunctionGenerator<'_>,
+        array: NodeRef,
+        callee: Fn,
+    ) -> NodeRef {
+        let Type::Array(input) = &generator.nodes[array.index].ty else {
+            unreachable!("map operand must be an array")
+        };
+        let ty = Type::new_array(callee.ret_ty.clone(), input.element_count);
+        let name = self.allocate_function_name();
+        self.finish_function(name.clone(), callee);
+        generator.add_node(
+            ty,
+            NodePayload::Map {
+                array,
+                to_apply: name,
+            },
+            None,
+        )
+    }
+
     fn add_random_body_node(
         &mut self,
         generator: &mut FunctionGenerator<'_>,
@@ -1833,29 +1941,8 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             calls.invokes_left -= 1;
             let ty = generator.choose_array_type(self.source);
             let array = generator.choose_ref_for_type(self.source, &ty);
-            let element = ty.get_array_element_type();
-            let signature = FunctionSignature {
-                params: vec![element.clone()],
-                return_type: element.clone(),
-            };
-            // A leaf callee keeps map expansion bounded even in packages with
-            // nested loops.
-            let callee = generate_fn_with_signature(
-                self.source,
-                self.options,
-                self.stop_policy,
-                &signature,
-            )?;
-            let name = self.allocate_function_name();
-            self.finish_function(name.clone(), callee.function);
-            generator.add_node(
-                ty,
-                NodePayload::Map {
-                    array,
-                    to_apply: name,
-                },
-                None,
-            );
+            let callee = self.map_body(ty.get_array_element_type())?;
+            self.emit_map(generator, array, callee);
             return Ok(1);
         }
         if operation == RandomOperation::Invoke {
@@ -3377,6 +3464,7 @@ impl<'a> FunctionGenerator<'a> {
                     .ok()
                     .and_then(|width| 1usize.checked_shl(width));
                 let case_count = match operation {
+                    RandomOperation::Sel if self.options.enabled_operations.binary_selects => 2,
                     RandomOperation::Sel => {
                         let maximum = complete_case_count
                             .unwrap_or(MAX_RANDOM_SEL_CASES)
@@ -3787,12 +3875,14 @@ impl<'a> FunctionGenerator<'a> {
         self.bits_types()
             .into_iter()
             .filter(|width| {
-                operation == RandomOperation::Sel
-                    || *width
-                        <= self
-                            .options
-                            .max_bit_width
-                            .min(MAX_RANDOM_PRIORITY_SEL_CASES)
+                if operation == RandomOperation::Sel {
+                    return !self.options.enabled_operations.binary_selects || *width == 1;
+                }
+                *width
+                    <= self
+                        .options
+                        .max_bit_width
+                        .min(MAX_RANDOM_PRIORITY_SEL_CASES)
             })
             .collect()
     }
@@ -4348,6 +4438,7 @@ fn gather_stats_with_roots(
         live_node_count: 0,
         emitted_operations: BTreeMap::new(),
         live_operations: BTreeMap::new(),
+        live_operation_refs: Vec::new(),
         emitted_bits_widths: BTreeSet::new(),
         live_bits_widths: BTreeSet::new(),
     };
@@ -4372,6 +4463,7 @@ fn gather_stats_with_roots(
             .or_default() += 1;
         if is_live {
             *stats.live_operations.entry(operator).or_default() += 1;
+            stats.live_operation_refs.push(NodeRef { index });
         }
     }
     stats
@@ -4396,6 +4488,20 @@ fn record_bits_widths(ty: &Type, widths: &mut BTreeSet<usize>) {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn live_operation_refs_exclude_params_and_dead_nodes_in_graph_order() {
+        let options = RandomFnOptions::default();
+        let mut generator = FunctionGenerator::new(&options);
+        let ty = Type::Bits(8);
+        let x = generator.add_named_param("x".into(), ty.clone());
+        let live_not = generator.add_node(ty.clone(), NodePayload::Unop(Unop::Not, x), None);
+        generator.add_node(ty.clone(), NodePayload::Unop(Unop::Neg, x), None);
+        let sum = generator.add_node(ty, NodePayload::Binop(Binop::Add, live_not, x), None);
+        let function = generator.finish_with_return(sum).unwrap();
+
+        assert_eq!(gather_stats(&function).live_operation_refs, [live_not, sum]);
+    }
 
     #[test]
     fn balanced_widths_cover_every_width_and_respect_limits() {
