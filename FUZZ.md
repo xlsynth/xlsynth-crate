@@ -75,14 +75,15 @@ Fuzz runs use four workers by default. CI retains its `-max_total_time=5` overri
 campaigns. Optional external-tool targets still require explicit selection and
 their runtime prerequisites.
 
-### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_compiler_eval_equiv.rs
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_clif_equiv.rs
 
-Compares a native PIR `map` with the evaluator on one uniformly sampled
-array per fuzz input. Arrays have 64 through 128 elements. Input and output
-widths can differ and range from 1 through 128 bits. The compiler chooses
-the lowering. This solver-free check can expose incorrect element strides,
-lane ordering or handling of partial batches. See
-[Native maps](xlsynth-pir-compiler/fuzz/FUZZ.md#native-maps) for how to run it.
+Checks that the finalized Cranelift IR for a directly returned `map` agrees
+with PIR for every legal input array. It checks the caller against a template
+and uses Bitwuzla to prove the referenced body. This can expose incorrect
+loop bounds, element strides, scratch accesses and result padding. Enable
+`with-bitwuzla-system` or `with-bitwuzla-built`. See
+[Direct maps](xlsynth-pir-compiler/fuzz/FUZZ.md#direct-maps) for batch
+support, trusted runtime helpers and replay commands.
 
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
 

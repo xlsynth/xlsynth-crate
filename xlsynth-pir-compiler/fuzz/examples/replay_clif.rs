@@ -20,8 +20,11 @@ struct Args {
     /// A single sample or flat corpus directory.
     #[arg(required_unless_present = "seed", conflicts_with = "seed")]
     corpus: Option<PathBuf>,
-    /// First program seed. Even seeds generate functions, odd seeds lift
-    /// blocks.
+    /// Prove maps using eight-byte little-endian seeds.
+    #[arg(long)]
+    maps: bool,
+    /// First program seed. By default even seeds generate functions and odd
+    /// seeds lift blocks.
     #[arg(long)]
     seed: Option<u64>,
     /// Number of consecutive seeds (defaults to one).
@@ -59,7 +62,12 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     let mut coverage = Coverage::default();
     let mut exit = ExitCode::SUCCESS;
     let mut check = |label: &str, data: &[u8]| {
-        if let Err(finding) = coverage.check(data) {
+        let result = if args.maps {
+            coverage.check_map(data)
+        } else {
+            coverage.check(data)
+        };
+        if let Err(finding) = result {
             exit = ExitCode::FAILURE;
             match finding {
                 Finding::Unsupported(message) => eprintln!("{label} unsupported: {message}"),
@@ -76,11 +84,15 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
             fs::create_dir_all(dir)?;
         }
         for seed in first..=last {
-            let data = seed_input(seed);
+            let data: &[u8] = if args.maps {
+                &seed.to_le_bytes()
+            } else {
+                &seed_input(seed)
+            };
             if let Some(dir) = &args.save_dir {
-                fs::File::create_new(dir.join(format!("{seed}.bin")))?.write_all(&data)?;
+                fs::File::create_new(dir.join(format!("{seed}.bin")))?.write_all(data)?;
             }
-            check(&format!("seed {seed}"), &data);
+            check(&format!("seed {seed}"), data);
         }
     } else {
         let path = args.corpus.expect("clap requires a seed or corpus");

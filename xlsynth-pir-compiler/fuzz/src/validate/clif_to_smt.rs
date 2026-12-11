@@ -52,6 +52,28 @@ fn scalar(s: &mut Smt, data: &InstructionData, width: usize, mut args: Vec<Bv>) 
 
 /// Executes every instruction, including unused ones. Returns the status.
 pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<Bv, Finding> {
+    execute_body(s, f, memory, abi::entry(&f.signature)?)?
+        .ok_or_else(|| Failure("missing status".into()))
+}
+
+/// Executes the same scalar instructions on packed column words.
+pub(super) fn execute_columns(
+    s: &mut Smt,
+    f: &Function,
+    memory: &mut Memory,
+) -> Result<(), Finding> {
+    if execute_body(s, f, memory, abi::column_entry(&f.signature)?)?.is_some() {
+        return Err(Failure("unexpected kernel return value".into()));
+    }
+    Ok(())
+}
+
+fn execute_body(
+    s: &mut Smt,
+    f: &Function,
+    memory: &mut Memory,
+    params: impl IntoIterator<Item = Value>,
+) -> Result<Option<Bv>, Finding> {
     verify_function(f, &settings::Flags::new(settings::builder()))
         .map_err(|e| Failure(format!("invalid CLIF: {e}")))?;
     if f.layout.blocks().count() != 1 {
@@ -59,7 +81,6 @@ pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<
     }
     let d = &f.dfg;
     let block = f.layout.entry_block().unwrap();
-    let params = abi::entry(&f.signature)?;
     let mut env: HashMap<_, _> = d.block_params(block).iter().copied().zip(params).collect();
     for inst in f.layout.block_insts(block) {
         let data = &d.insts[inst];
@@ -76,8 +97,12 @@ pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<
         {
             return Err(unsupported());
         }
-        if let (Opcode::Return, [Value::Bits(status)]) = (op, args.as_slice()) {
-            return Ok(status.clone());
+        if op == Opcode::Return {
+            return match args.as_slice() {
+                [] => Ok(None),
+                [Value::Bits(status)] => Ok(Some(status.clone())),
+                _ => Err(unsupported()),
+            };
         }
         if let (Opcode::Store, [Value::Bits(value), addr]) = (op, args.as_slice()) {
             memory.store(s, addr, data.load_store_offset().unwrap(), value)?;
@@ -92,6 +117,38 @@ pub(super) fn execute(s: &mut Smt, f: &Function, memory: &mut Memory) -> Result<
         }
         let width = ty.bits() as usize;
         let value = match (op, args.as_slice()) {
+            // Large result copies use a libcall. Read the entire source
+            // before writing anything, including for overlapping regions.
+            (Opcode::Call, [dst, src, _]) => {
+                let InstructionData::Call { func_ref, .. } = data else {
+                    return Err(unsupported());
+                };
+                if !abi::is_memmove(f, &d.ext_funcs[*func_ref]) {
+                    return Err(unsupported());
+                }
+                let size = d
+                    .value_def(d.resolve_aliases(d.inst_args(inst)[2]))
+                    .inst()
+                    .ok_or_else(unsupported)?;
+                let InstructionData::UnaryImm {
+                    opcode: Opcode::Iconst,
+                    imm,
+                    ..
+                } = d.insts[size]
+                else {
+                    return Err(unsupported());
+                };
+                let bits = usize::try_from(i64::from(imm))
+                    .ok()
+                    .and_then(|n| n.checked_mul(8))
+                    .filter(|n| *n > 0)
+                    .ok_or_else(unsupported)?;
+                let Value::Bits(contents) = memory.load(s, src, 0, bits)? else {
+                    return Err(unsupported());
+                };
+                memory.store(s, dst, 0, &contents)?;
+                dst.displaced(0)?
+            }
             (Opcode::Load, [addr]) => {
                 memory.load(s, addr, data.load_store_offset().unwrap(), width)?
             }

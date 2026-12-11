@@ -47,13 +47,15 @@ shift guard and narrowing a shift count before the bounds check.
 
 ### Proof boundary
 
-- Pure operations on `bits[1]` through `bits[64]` include arithmetic,
+- The function and block generator samples widths from 1 to 64.
+  Operations include arithmetic,
   comparisons, reductions, shifts with independently sized counts, slices,
   concatenation, extension, one-hot encoding and selection. Generation
   excludes division and remainder because their CLIF instructions can trap,
   even though the lowering guards them. Generation limits multiply
-  operands to eight bits. The result is a scalar or a nonempty flat tuple
-  of scalars up to 32 bytes.
+  operands to eight bits. The validator accepts positive-width bitvectors
+  and nonempty flat tuples of them. Wide carriers consist of as many
+  little-endian 64-bit limbs as the declared width requires.
 - For synchronous blocks, both sides start from the function produced by
   `lower_block_transition`. Inputs, reset and current registers are free.
   The result contains sampled outputs and all next registers, including
@@ -73,10 +75,13 @@ shift guard and narrowing a shift count before the bounds check.
   Output bytes start arbitrary. Scalar padding bits must end zero. C
   struct alignment gaps and tail padding have no XLS value and are not
   observed. The ABI model derives offsets and access bounds from the PIR
-  signature independently of the lowering. It permits ordinary whole-input
-  loads and bounded output loads and stores at static offsets. Scratch and
-  context accesses, branches, calls and potentially trapping arithmetic are
-  unsupported.
+  signature independently of the lowering. It permits whole scalar or
+  wide limb loads and bounded output accesses at static offsets. Scratch
+  accesses must fit the allocation reported by the compiler. Every scratch
+  byte read must have been written by the same function. The straight-line
+  executor models constant-size `memmove` by reading the full source before
+  any write. It rejects other calls, context accesses, branches and
+  potentially trapping arithmetic.
 - At build time, `cargo metadata --frozen` resolves the compiler's
   `cranelift-codegen` package and its `cranelift-isle` parser. The build
   requires the validator to use those same package IDs and embeds
@@ -129,26 +134,45 @@ generator behavior. The old operation totals and width set do not record
 which widths occurred together. A retained libFuzzer corpus describes only
 the inputs replayed, not every input tried during the campaign.
 
-## Native maps
+### Direct maps
 
-`fuzz_pir_map_compiler_eval_equiv` generates a unary function and a top
-function that returns a `map` over its array parameter. The array has
-64 through 128 elements. Input and output elements are bitvectors of
-1 through 128 bits and can have different widths. The compiler chooses
-how to lower each map. Varying the length exercises partial final batches
-when the compiler processes several elements at a time.
+`fuzz_pir_map_clif_equiv` generates a top function that returns a `map`
+of its sole array parameter. It samples 64 through 128 elements and
+bitvector widths from 1 through 128. Input and result widths can differ.
+The validator also accepts wider elements. The batch runner has room for
+64 input and output limbs combined, each 64 bits wide.
 
-For each fuzz input, the target draws one reproducible array of uniformly
-random bits and compares the entire native result with the PIR evaluator's
-result. This can reveal wrong strides, reordered lanes, missing elements
-and incorrect masking of padding bits. This concrete comparison requires
-no solver and does not count toward symbolic proof coverage.
+The [caller check](src/validate/map_caller.rs) requires the complete typed
+CLIF to match a template derived from the PIR signature and captured
+scratch size. It checks the call target, element count, strides and final
+copy. For a scalar loop, Bitwuzla proves that the callee succeeds and
+returns the correct padded value for every input element. Its scratch
+accesses must stay outside the caller's argument table and results.
+Each iteration therefore preserves the results of earlier iterations.
 
-Run from `xlsynth-pir-compiler`. To replay a saved artifact, append its
-path after the target name.
+The compiler in this tree emits scalar maps. To validate batched maps,
+the compiler must also capture the bit-sliced kernel and the Rust runner's
+address. In that kernel, each bit of an `i64` belongs to a different
+element. The [batch check](src/validate/batch_proof.rs) requires uniform
+constants, aligned whole-word transfers and ISLE expressions that act
+identically and independently on every bit. Proving lane zero, including
+result padding, with the other lanes unconstrained then covers all 64 lanes.
+
+The proof trusts the caller templates, `memmove` and the Rust runner's
+packing, kernel invocation and unpacking, including partial final batches.
+Grouping separate `invoke` nodes, Cranelift optimization and machine code
+are outside its scope.
+
+Use the same Bitwuzla setup as above. With `--maps`, replay reads each
+input as an eight-byte little-endian seed, padding short inputs with zeros
+and ignoring extra bytes. Only complete proofs contribute to
+`proved_scalar_maps`, `proved_batched_maps` and live operations in both
+the caller and callee.
 
 ```sh
-cargo fuzz run --sanitizer none fuzz_pir_map_compiler_eval_equiv
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- --maps --seed 0 --count 100 --save-dir /path/to/maps
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- --maps /path/to/maps
+cargo fuzz run --sanitizer none --features with-bitwuzla-system fuzz_pir_map_clif_equiv /path/to/maps -- -max_len=8
 ```
 
 ## Concrete compiler vs evaluator targets

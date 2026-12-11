@@ -51,7 +51,7 @@ fn unique_inst(clif: &Function, opcode: Opcode) -> Inst {
 
 /// A malformed mutant or an unsupported instruction cannot pass a SAT control.
 fn expect_counterexample(function: &ir::Fn, clif: &Function) {
-    match check(function, clif) {
+    match check(function, clif, 0..0) {
         Err(Finding::Failure(msg)) if msg.starts_with("counterexample") => eprintln!("{msg}"),
         other => panic!("expected a solver counterexample, got {other:?}"),
     }
@@ -60,7 +60,7 @@ fn expect_counterexample(function: &ir::Fn, clif: &Function) {
 #[test]
 fn entry_requires_the_native_calling_convention_and_signature() {
     let [function, _] = shift_samples(32, 32, 32);
-    let mut clif = lower_to_clif(&function).unwrap();
+    let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
     let sig = &mut clif.signature;
     abi::entry(sig).unwrap();
 
@@ -80,8 +80,8 @@ fn entry_requires_the_native_calling_convention_and_signature() {
 #[test]
 fn removing_shift_guard_exposes_native_modulo_count() {
     for function in shift_samples(32, 32, 32) {
-        let mut clif = lower_to_clif(&function).unwrap();
-        check(&function, &clif).unwrap();
+        let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+        check(&function, &clif, 0..0).unwrap();
         let guard = unique_inst(&clif, Opcode::Select);
         let shift = unique_inst(&clif, Opcode::Ishl);
         let shifted = clif.dfg.first_result(shift);
@@ -95,8 +95,8 @@ fn removing_shift_guard_exposes_native_modulo_count() {
 #[test]
 fn truncating_shift_count_before_comparison_loses_high_bits() {
     for function in shift_samples(5, 16, 256) {
-        let mut clif = lower_to_clif(&function).unwrap();
-        check(&function, &clif).unwrap();
+        let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+        check(&function, &clif, 0..0).unwrap();
         let cmp = unique_inst(&clif, Opcode::IcmpImm);
         let count = clif.dfg.inst_args(cmp)[0];
         assert_eq!(clif.dfg.value_type(count), types::I16);
@@ -112,13 +112,13 @@ fn truncating_shift_count_before_comparison_loses_high_bits() {
 #[test]
 fn unused_potentially_trapping_instruction_is_unsupported() {
     let [function, _] = shift_samples(32, 32, 32);
-    let mut clif = lower_to_clif(&function).unwrap();
-    check(&function, &clif).unwrap();
+    let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &clif, 0..0).unwrap();
     let shift = unique_inst(&clif, Opcode::Ishl);
     let x = clif.dfg.inst_args(shift)[0];
     // Even though nobody uses the quotient, x = 0 could trap.
     FuncCursor::new(&mut clif).at_inst(shift).ins().udiv(x, x);
-    match check(&function, &clif) {
+    match check(&function, &clif, 0..0) {
         Err(Finding::Unsupported(msg)) => assert!(msg.contains("udiv"), "{msg}"),
         other => panic!("expected unsupported udiv, got {other:?}"),
     }
@@ -145,8 +145,8 @@ top block enabled(clk: clock, rst: bits[1], en: bits[1], d: bits[5], out: bits[5
     let function = lower_block_transition(&package, "enabled")
         .unwrap()
         .function;
-    let mut clif = lower_to_clif(&function).unwrap();
-    check(&function, &clif).unwrap();
+    let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &clif, 0..0).unwrap();
     let block = clif.layout.entry_block().unwrap();
     // The two byte stores materialize (output, next state), followed by
     // a whole-tuple copy. Keep the output and always hold the old state.
@@ -167,8 +167,8 @@ top block enabled(clk: clock, rst: bits[1], en: bits[1], d: bits[5], out: bits[5
 #[test]
 fn matching_low_bits_are_insufficient_if_status_or_padding_is_wrong() {
     let [function, _] = shift_samples(5, 16, 256);
-    let original = lower_to_clif(&function).unwrap();
-    check(&function, &original).unwrap();
+    let original = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &original, 0..0).unwrap();
 
     let mut clif = original.clone();
     let ret = unique_inst(&clif, Opcode::Return);
@@ -193,15 +193,15 @@ fn matching_low_bits_are_insufficient_if_status_or_padding_is_wrong() {
 #[test]
 fn output_store_crossing_buffer_end_is_rejected() {
     let [function, _] = shift_samples(32, 32, 32);
-    let mut clif = lower_to_clif(&function).unwrap();
-    check(&function, &clif).unwrap();
+    let mut clif = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &clif, 0..0).unwrap();
     let store = unique_inst(&clif, Opcode::Store);
     let InstructionData::Store { offset, .. } = &mut clif.dfg.insts[store] else {
         panic!("expected an offset store");
     };
     // Start inside the result buffer, but end one byte past it.
     *offset = 1.into();
-    match check(&function, &clif) {
+    match check(&function, &clif, 0..0) {
         Err(Finding::Failure(msg)) => assert!(msg.contains("out of bounds"), "{msg}"),
         other => panic!("expected out of bounds error, got {other:?}"),
     }
@@ -210,8 +210,8 @@ fn output_store_crossing_buffer_end_is_rejected() {
 #[test]
 fn wrong_input_table_slot_or_missing_result_store_is_observable() {
     let [function, _] = shift_samples(32, 32, 32);
-    let original = lower_to_clif(&function).unwrap();
-    check(&function, &original).unwrap();
+    let original = lower_to_clif(&function).unwrap().entry_function().clone();
+    check(&function, &original, 0..0).unwrap();
 
     let mut clif = original.clone();
     let block = clif.layout.entry_block().unwrap();
@@ -264,8 +264,8 @@ fn fields(x: bits[1] id=1) -> (bits[1], bits[17], bits[1]) {
     .parse_and_validate_package()
     .unwrap();
     let f = package.get_fn("fields").unwrap();
-    let mut clif = lower_to_clif(f).unwrap();
-    check(f, &clif).unwrap();
+    let mut clif = lower_to_clif(f).unwrap().entry_function().clone();
+    check(f, &clif, 0..0).unwrap();
     let ret = unique_inst(&clif, Opcode::Return);
     let out = clif.dfg.block_params(clif.layout.entry_block().unwrap())[1];
     let mut cursor = FuncCursor::new(&mut clif).at_inst(ret);
@@ -275,10 +275,59 @@ fn fields(x: bits[1] id=1) -> (bits[1], bits[17], bits[1]) {
         let v = cursor.ins().iconst(types::I8, byte);
         cursor.ins().store(MemFlags::new(), v, out, offset);
     }
-    check(f, &clif).unwrap();
+    check(f, &clif, 0..0).unwrap();
     // Byte 7 belongs to the carrier and must stay zero.
     let mut cursor = FuncCursor::new(&mut clif).at_inst(ret);
     let dirty = cursor.ins().iconst(types::I8, 1);
     cursor.ins().store(MemFlags::new(), dirty, out, 7);
     expect_counterexample(f, &clif);
+}
+
+/// Crosses five- and six-limb boundaries outside the sampling range.
+/// The chain gives a batch-capable JIT enough work to select its kernel.
+#[test]
+fn wide_body_and_map_prove_with_different_input_and_output_strides() {
+    let mut body = String::from("package wide\nfn body(x0: bits[257] id=1) -> bits[321] {\n");
+    for i in 1..=33 {
+        body.push_str(&format!(
+            "  x{i}: bits[257] = reverse(x{}, id={})\n",
+            i - 1,
+            i + 1
+        ));
+    }
+    body.push_str(
+        r#"  ret wide: bits[321] = sign_ext(x33, new_bit_count=321, id=35)
+}
+top fn f(xs: bits[257][65] id=36) -> bits[321][65] {
+  ret ys: bits[321][65] = map(xs, to_apply=body, id=37)
+}
+"#,
+    );
+    let package = Parser::new(&body).parse_and_validate_package().unwrap();
+    let f = package.get_fn("body").unwrap();
+    super::prove(f).unwrap();
+    let lowering = super::prove_map(&package).unwrap();
+    let code = lower_to_clif(f).unwrap();
+    if code.batch_run.is_some() && cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert_eq!(lowering, super::MapLowering::Batched);
+    } else {
+        assert_eq!(lowering, super::MapLowering::Scalar);
+    }
+
+    // Leave the highest result word at its arbitrary initial value.
+    let mut clif = code.entry_function().clone();
+    let block = clif.layout.entry_block().unwrap();
+    let store = clif
+        .layout
+        .block_insts(block)
+        .find(|&inst| {
+            clif.dfg.insts[inst].opcode() == Opcode::Store
+                && clif.dfg.inst_args(inst)[1] == clif.dfg.block_params(block)[1]
+                && clif.dfg.insts[inst].load_store_offset() == Some(40)
+        })
+        .expect("sixth result limb");
+    clif.layout.remove_inst(store);
+    assert!(
+        matches!(check(f, &clif, 0..code.scratch_bytes), Err(Finding::Failure(msg)) if msg.starts_with("counterexample"))
+    );
 }
