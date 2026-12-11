@@ -22,11 +22,19 @@ A contract can also specify when it begins, such as “all outputs are known sta
 
 ### What the Bedrock ports illustrate
 
+[`br_delay` and `br_delay_nr`](src/dslx/delay_block.bx) expose every tap without a valid guard. Tap `i` occupies the word starting at bit `i * W` of `out_stages`. Tap zero always follows the live input, and tap `N` drives `out`. With zero stages (the default), both outputs follow the input even during reset.
+
+A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VALUE` (zero by default). On every other edge, each stage samples its predecessor. `br_delay_nr` has no reset and shifts on every edge. After `i` edges its tap `i` is independent of power-up state. The [DSLX contract](tests/delay_contract.x) and [BX invariants](tests/delay_invariant.bx) check these rules for binary values. In four-state simulation, an unknown input word can still travel through either line. All taps are known after `N` consecutive known samples if the live input and any reset control are also known.
+
 In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](src/dslx/delay_valid.x)
 
 In [`br_delay_valid_nr`](src/dslx/delay_valid_nr_block.bx), even the valid bits start uninitialized. Trust registered tap `j` only after `j` rising edges with known input validity and known payload on valid cycles. Driving `in_valid = 0` for `N` edges flushes every valid bit but does not clear the gated payloads. Tap zero needs no warm-up.
 
 In `br_flow_reg_fwd`, a stalled word remains observable. While `pop_valid = 1` and `pop_ready = 0`, the consumer can still see `pop_data` and expects it to stay known and stable. In `br_arb_rr`, `enable_priority_update` guards only the priority update. The grant still responds to requests while the enable is low. [Forward flow register](src/dslx/flow_reg_fwd_block.bx) · [Arbiter block](src/dslx/arb_rr_block.bx)
+
+[`br_arb_pri_rr<N, P>`](src/dslx/arb_pri_rr_block.bx) selects the highest numeric priority among requesting lanes. Both the lane count `N` and the priority count `P` default to 2 and must be at least 2. Each requesting lane must supply a known priority below `P`. Inactive lanes may carry any encoding. All priorities share one round-robin cursor. Ties go to the first contender after the last enabled winner, wrapping at `N`. A synchronous reset edge gives lane zero first place in ties. The grant remains live during reset and while updates are disabled.
+
+The [DSLX contract](tests/arb_pri_rr_contract.x) and [BX invariants](tests/arb_pri_rr_invariant.bx) check **conditional fairness**. Between resets, count only enabled arbitrations with a nonempty request. While all active priorities are legal and a lane stays among the highest-priority requesters on each such arbitration, it can lose at most `N - 1` times before winning. Every loss shortens the circular search to that lane. Idle and disabled cycles preserve its progress. Lower-priority lanes can starve. An unused encoding on an active lane violates the contract. The [clocked tests](tests/arb_pri_rr_test.bx) illustrate how the port preserves Bedrock's behavior even in that case.
 
 [`br_arb_lru<N>`](src/dslx/arb_lru_block.bx) stores one priority bit per pair of requesters. A reset edge gives lower indices priority. An enabled grant moves the winner to lowest priority and preserves the order of every other lane. The grant remains observable while updates are disabled or reset is asserted. With one requester (the default), the grant follows the request and there are no flops.
 
@@ -101,6 +109,12 @@ In `br_ecc_sed_decoder`, `dec_valid` guards the received codeword, its low data 
 
 ### Allocating and returning IDs
 
+[`br_tracker_sequence<N, A, ID_WIDTH>`](src/dslx/tracker_sequence_block.bx) allocates consecutive IDs modulo `N` and frees them in allocation order. It requires `N >= 2`, `1 <= A <= N` and `ID_WIDTH >= ceil(log2(N))`. The defaults are two IDs, a batch limit of one and the minimum ID width. A synchronous reset edge frees every ID and starts the sequence at zero.
+
+All candidate IDs and both counts reflect the current state, even during reset. The first `alloc_sendable = min(A, free_entry_count)` IDs are free. The caller takes the first `min(alloc_receivable, alloc_sendable)` of them. When `dealloc_valid` is high, `dealloc_size` must be in `1..=min(A, allocated_entry_count)`. That many of the oldest live IDs become free at the edge. They cannot fund an allocation on the same edge. When `dealloc_valid` is low, the size is ignored.
+
+The [DSLX contract](tests/tracker_sequence_contract.x) models the live IDs as a circular interval. The [BX invariants](tests/tracker_sequence_invariant.bx) track the actual accepted IDs in a queue. They check wraparound, no live ID reuse and `free_entry_count + allocated_entry_count = N`. Taking all `N` IDs in one batch leaves the cursor unchanged and the free count at zero. The [clocked tests](tests/tracker_sequence_test.bx) exercise a full ring starting at a nonzero ID and simultaneous allocation and return.
+
 [`br_tracker_freelist<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>`](src/dslx/tracker_freelist_block.bx) tracks `N` IDs with up to `A` allocations and `D` returns per cycle. It requires `N > A >= 1` and `D >= 1`. The defaults are two IDs, one port each way, registered allocation, no preallocated IDs, and no bypass.
 
 - The caller takes the first `min(alloc_receivable, alloc_sendable)` IDs, starting at lane zero. Every offered ID is observable, even during a stall. The [bitmap transition](src/dslx/tracker_freelist.x) selects the lowest eligible IDs first. A registered stage appends them behind any unconsumed IDs. A direct offer can change under backpressure.
@@ -151,6 +165,12 @@ The single-clock [`br_fifo_flops<D, W, BYPASS, REGISTER_POP>`](src/dslx/fifo_flo
 With registered outputs and no bypass, `empty` can be low a cycle before `pop_valid` goes high. This also happens when a push replaces the last word on a pop. With registered outputs and bypass, the registered head replaces one backing row, leaving a single row at depth two.
 
 Reset empties the queue at the edge. Current handshakes and status projections stay live, and enabled writes to the array and head payload still happen. The [two-copy FIFO invariant](tests/fifo_flops_invariant.bx) relates the registered head and every occupied row to an independent queue. It checks all status and handshake outputs, valid data even during a stall, and that `D` consecutive ready cycles with no pushes drain the FIFO. [DSLX contract](tests/fifo_flops_contract.x) · [Clocked timing tests](tests/fifo_flops_test.bx)
+
+[`br_fifo_flops_push_credit`](src/dslx/fifo_flops_push_credit_block.bx) uses one tile and zero RAM pipeline stages. The table above gives its row count and pop timing. Independently, `REGISTER_PUSH` delays credit delivery and the local reset indication by one cycle. Each pop returns a credit that can fund a release immediately. Stall and withholding limit new releases. A funded push can still enter the FIFO.
+
+Either local or sender reset blocks incoming pushes and new credit releases. The current head and a previously registered credit may remain visible until the edge. At the edge the queue empties and the receiver loads `credit_initial_push`. Neither the flop array nor the head payload is reset. Only local reset is reported to the sender.
+
+The [DSLX contract](tests/fifo_flops_push_credit_contract.x) and [BX invariants](tests/fifo_flops_push_credit_invariant.bx) check all eight modes. Every valid head matches the oldest accepted word, even under backpressure, regardless of uninitialized payloads. The [credit invariant](tests/fifo_push_credit_model.bx) proves that funded pushes have space and that the receiver pool, pending delivery, sender balance and queued items sum to the allocation. Start each allocation with zero sender credits, discard outstanding credits on reset and spend only credits delivered on earlier cycles. The allocation must be at most `D`, even when `MAX_CREDIT > D`. Withholding must be at most `MAX_CREDIT` and zero when `WITHHOLD = false`.
 
 The `br_fifo_staging_buffer` invariant enqueues a RAM word when its read request is accepted. The RAM must return it exactly `LATENCY` cycles later and flush outstanding requests on reset. A bypass accepted in the meantime takes its place behind the read, even when the bypass and response arrive together. The proof checks issue, capacity, pop timing and every valid pop against the queue under arbitrary stalls and idle payloads. `pop_empty` accounts for outstanding reads, so `!pop_empty` can precede `pop_valid`. [Staging transition](src/dslx/fifo_staging_buffer.x) · [Clocked staging invariant](tests/fifo_staging_buffer_invariant.bx)
 

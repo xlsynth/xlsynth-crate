@@ -7,6 +7,8 @@ pub const ARB_GRANT_HOLD_DSLX: &str = include_str!("dslx/arb_grant_hold.x");
 pub const ARB_GRANT_HOLD_BLOCK_BX: &str = include_str!("dslx/arb_grant_hold_block.bx");
 pub const ARB_RR_DSLX: &str = include_str!("dslx/arb_rr.x");
 pub const ARB_RR_BLOCK_BX: &str = include_str!("dslx/arb_rr_block.bx");
+pub const ARB_PRI_RR_DSLX: &str = include_str!("dslx/arb_pri_rr.x");
+pub const ARB_PRI_RR_BLOCK_BX: &str = include_str!("dslx/arb_pri_rr_block.bx");
 pub const ARB_LRU_DSLX: &str = include_str!("dslx/arb_lru.x");
 pub const ARB_LRU_BLOCK_BX: &str = include_str!("dslx/arb_lru_block.bx");
 pub const ARB_MULTI_RR_DSLX: &str = include_str!("dslx/arb_multi_rr.x");
@@ -27,6 +29,9 @@ pub const ONEHOT2BIN_DSLX: &str = include_str!("dslx/onehot2bin.x");
 pub const COUNTONES_DSLX: &str = include_str!("dslx/countones.x");
 pub const FIFO_FLOPS_DSLX: &str = include_str!("dslx/fifo_flops.x");
 pub const FIFO_FLOPS_BLOCK_BX: &str = include_str!("dslx/fifo_flops_block.bx");
+pub const FIFO_FLOPS_PUSH_CREDIT_DSLX: &str = include_str!("dslx/fifo_flops_push_credit.x");
+pub const FIFO_FLOPS_PUSH_CREDIT_BLOCK_BX: &str =
+    include_str!("dslx/fifo_flops_push_credit_block.bx");
 pub const FIFO_STAGING_BUFFER_DSLX: &str = include_str!("dslx/fifo_staging_buffer.x");
 pub const FIFO_STAGING_BUFFER_BLOCK_BX: &str = include_str!("dslx/fifo_staging_buffer_block.bx");
 pub const FIFO_CTRL_1R1W_DSLX: &str = include_str!("dslx/fifo_ctrl_1r1w.x");
@@ -52,6 +57,8 @@ pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
 pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
 pub const MULTI_XFER_REG_FWD_DSLX: &str = include_str!("dslx/multi_xfer_reg_fwd.x");
 pub const MULTI_XFER_REG_FWD_BLOCK_BX: &str = include_str!("dslx/multi_xfer_reg_fwd_block.bx");
+pub const TRACKER_SEQUENCE_DSLX: &str = include_str!("dslx/tracker_sequence.x");
+pub const TRACKER_SEQUENCE_BLOCK_BX: &str = include_str!("dslx/tracker_sequence_block.bx");
 pub const TRACKER_FREELIST_DSLX: &str = include_str!("dslx/tracker_freelist.x");
 pub const TRACKER_FREELIST_BLOCK_BX: &str = include_str!("dslx/tracker_freelist_block.bx");
 pub const TRACKER_LINKED_LIST_CTRL_DSLX: &str = include_str!("dslx/tracker_linked_list_ctrl.x");
@@ -70,6 +77,8 @@ pub const ADD_VARIANTS_DSLX: &str = include_str!("dslx/add_variants.x");
 pub const MUL_VARIANTS_DSLX: &str = include_str!("dslx/mul_variants.x");
 pub const ADD_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/add_seq_variants.x");
 pub const MUL_SEQ_VARIANTS_DSLX: &str = include_str!("dslx/mul_seq_variants.x");
+pub const DELAY_DSLX: &str = include_str!("dslx/delay.x");
+pub const DELAY_BLOCK_BX: &str = include_str!("dslx/delay_block.bx");
 pub const DELAY_VALID_DSLX: &str = include_str!("dslx/delay_valid.x");
 pub const DELAY_VALID_BLOCK_BX: &str = include_str!("dslx/delay_valid_block.bx");
 pub const DELAY_VALID_NR_BLOCK_BX: &str = include_str!("dslx/delay_valid_nr_block.bx");
@@ -127,6 +136,20 @@ pub fn arb_rr_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/arb_rr_block.bx"
+    ))
+}
+
+pub fn arb_pri_rr_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_pri_rr.x"
+    ))
+}
+
+pub fn arb_pri_rr_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/arb_pri_rr_block.bx"
     ))
 }
 
@@ -239,6 +262,20 @@ pub fn onehot2bin_path() -> &'static Path {
 
 pub fn countones_path() -> &'static Path {
     Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/countones.x"))
+}
+
+pub fn fifo_flops_push_credit_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_push_credit.x"
+    ))
+}
+
+pub fn fifo_flops_push_credit_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/fifo_flops_push_credit_block.bx"
+    ))
 }
 
 pub fn fifo_flops_path() -> &'static Path {
@@ -414,6 +451,20 @@ pub fn multi_xfer_reg_fwd_block_path() -> &'static Path {
     ))
 }
 
+pub fn tracker_sequence_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_sequence.x"
+    ))
+}
+
+pub fn tracker_sequence_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_sequence_block.bx"
+    ))
+}
+
 pub fn tracker_linked_list_ctrl_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -530,6 +581,17 @@ pub fn mul_seq_variants_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/mul_seq_variants.x"
+    ))
+}
+
+pub fn delay_path() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/delay.x"))
+}
+
+pub fn delay_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/delay_block.bx"
     ))
 }
 

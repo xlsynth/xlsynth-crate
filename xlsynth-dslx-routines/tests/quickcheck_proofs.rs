@@ -101,6 +101,15 @@ fn fifo_flops_queue_transitions_prove() {
 }
 
 #[test]
+fn fifo_flops_push_credit_transitions_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("fifo_flops_push_credit_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn fifo_staging_buffer_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fifo_staging_buffer_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
@@ -149,6 +158,15 @@ fn arb_rr_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::arb_rr_path(),
         &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn arb_pri_rr_orders_requests_and_advances_highest_priority_contenders() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("arb_pri_rr_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
     );
 }
 
@@ -224,6 +242,15 @@ fn flow_join_quickchecks_prove() {
 fn flow_join_select_multihot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::flow_join_select_multihot_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_sequence_allocates_distinct_free_ids_in_order() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_sequence_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
         &[xlsynth_dslx_routines::dslx_dir()],
     );
 }
@@ -418,6 +445,15 @@ fn mul_seq_variant_quickchecks_prove() {
 #[test]
 fn ecc_sed_decoder_reports_odd_errors_and_forwards_received_data() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_sed_decoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn delay_taps_match_input_history_and_reset_fill() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/delay_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &path,
         &[xlsynth_dslx_routines::dslx_dir()],

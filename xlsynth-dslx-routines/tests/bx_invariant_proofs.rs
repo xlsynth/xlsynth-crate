@@ -253,6 +253,20 @@ fn ecc_sed_decoder_pipelines_codewords_and_errors() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "delay_invariant",
+        &[
+            "default_bypass",
+            "one_stage",
+            "three_stages",
+            "three_stages_nr",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",
@@ -352,6 +366,15 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn priority_round_robin_bounds_highest_priority_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_pri_rr_invariant",
+        &["two_requesters", "five_requesters", "five_priorities"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn multi_round_robin_tracks_order_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_multi_rr_invariant",
@@ -407,6 +430,25 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
             "depth5_width5_bypass_registered",
             "depth5_width5_buffered_registered",
             "depth4_width5_bypass_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn push_credit_flop_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_flops_push_credit_invariant",
+        &[
+            "bypass",
+            "bypass_registered_push",
+            "bypass_registered_pop",
+            "bypass_registered_both",
+            "buffered",
+            "buffered_registered_push",
+            "buffered_registered_pop",
+            "buffered_registered_both",
+            "without_withhold",
         ],
         NonZeroUsize::MIN,
     )
@@ -508,6 +550,20 @@ fn tracker_linked_list_ctrl_preserves_fifo_order_and_ram_links() -> Result<(), B
             "interleaved_one_cycle",
             "interleaved_chained",
             "three_lists",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_sequence_invariant",
+        &[
+            "default_single",
+            "wide_ids",
+            "odd_full_ring",
+            "even_full_ring",
         ],
         NonZeroUsize::MIN,
     )
