@@ -31,7 +31,10 @@ impl BxTestOptions {
         Ok(self)
     }
 
-    pub(super) fn property_from_x(self) -> bool {
+    /// Whether to repeat each QuickCheck trial in Vastly's four-valued
+    /// simulator with the same inputs and all DUT registers initially unknown.
+    /// Enabled by `--block-backend vastly` or `--cross-check-vastly`.
+    pub(super) fn should_run_four_valued_execution(self) -> bool {
         self.block_backend == BlockBackend::Vastly || self.quickcheck.cross_check_vastly
     }
 

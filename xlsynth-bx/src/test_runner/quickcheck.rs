@@ -348,7 +348,7 @@ pub(super) fn run(
         seed: options.seed,
         trials: 0,
         four_valued: test_options
-            .property_from_x()
+            .should_run_four_valued_execution()
             .then(FourValuedReport::default),
     };
     let result = (|| -> Result<Option<String>, String> {
