@@ -6,8 +6,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
-use xlsynth_bx::{ResetBehavior, lower_module};
+use xlsynth_bx::ResetBehavior;
 use xlsynth_pir::ir::{self, NodePayload};
+use xlsynth_pir::ir_verify::verify_package;
 
 use super::{ExternContract, ResolvedContract};
 use crate::{
@@ -146,19 +147,19 @@ impl ExternContract<'_> {
     ) -> Result<VerifiedImplementation> {
         let interface = self.emit_interface()?;
         let contract = ResolvedContract::new(self.module, self.root, self.decl)?;
-        // Reuse BX's checks of named physical ports and clock/reset roles.
-        // The contract can consist solely of types and an extern declaration.
-        // Extract from the supplied package, independent of any BX caller.
-        let implementation = lower_module(
-            self.module,
-            implementation,
-            ResetBehavior {
-                active_low: false,
-                asynchronous: false,
-            },
-        )
-        .map_err(anyhow::Error::msg)?;
+        // The owner can declare other externs with separate implementations.
+        // Check and prove this child in the original package.
+        verify_package(&implementation)?;
         let child = select_block(&implementation, Some(&self.decl.name))?;
+        self.module
+            .check_extern_block(
+                child,
+                ResetBehavior {
+                    active_low: false,
+                    asynchronous: false,
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
         let context = BlockContext::new(&implementation, child)?;
         // A data-stream property alone cannot discharge assertion failures or
         // justify the optimizer's in-bounds promises, even inside helpers.

@@ -442,6 +442,15 @@ fn unsupported_implementations_fail_before_proof_compilation() -> Result<()> {
         fs::write(root.join("invalid.ir"), invalid)?;
         rejected(verify(root, "invalid.ir", "work", unused).output()?, reason);
     }
+    // Matching widths alone cannot identify the selected child's data pins.
+    fs::write(
+        root.join("contract.bx"),
+        "extern block delay(clk, rst, z: u8, y: u8) -> u8;",
+    )?;
+    rejected(
+        verify(root, "delay.ir", "work", unused).output()?,
+        "no data input named 'z'",
+    );
     Ok(())
 }
 
@@ -498,7 +507,8 @@ pub block apply(clk, x: u8, y: u8) -> u8 {
 }
 
 // Verifies: One child proof supports multiple parents and register layouts.
-// Catches: Unused children, conflicting externs or unchecked helpers.
+// Catches: Requiring unrelated implementations, conflicting externs or
+// unchecked helpers.
 #[test]
 #[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn standalone_proof_covers_the_child_and_its_helpers_for_multiple_callers() -> Result<()> {
@@ -506,6 +516,12 @@ fn standalone_proof_covers_the_child_and_its_helpers_for_multiple_callers() -> R
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     example(root)?;
+    // Both packages implement delay. Neither needs to implement other.
+    let contract = fs::read_to_string(root.join("contract.bx"))?;
+    fs::write(
+        root.join("contract.bx"),
+        format!("extern block other(clk, rst, x: u8) -> u8;\n{contract}"),
+    )?;
     fs::write(
         root.join("pair.ir"),
         stdout(&mut driver(root, &["bx2ir", "pair.bx"]))?,
