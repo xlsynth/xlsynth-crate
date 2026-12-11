@@ -2,7 +2,7 @@
 
 //! Direct construction of random, typed PIR functions.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 
@@ -252,15 +252,16 @@ impl RandomOperation {
 /// Set of operations permitted when generating a function body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationSet {
-    enabled: BTreeSet<RandomOperation>,
+    enabled: Vec<RandomOperation>,
 }
 
 impl OperationSet {
     /// Creates a set from the provided operations.
     pub fn new(operations: impl IntoIterator<Item = RandomOperation>) -> Self {
-        Self {
-            enabled: operations.into_iter().collect(),
-        }
+        let mut enabled: Vec<_> = operations.into_iter().collect();
+        enabled.sort_unstable();
+        enabled.dedup();
+        Self { enabled }
     }
 
     /// Creates a set containing every operation implemented by this generator.
@@ -270,7 +271,7 @@ impl OperationSet {
 
     /// Returns whether an operation is permitted.
     pub fn contains(&self, operation: RandomOperation) -> bool {
-        self.enabled.contains(&operation)
+        self.enabled.binary_search(&operation).is_ok()
     }
 
     /// Iterates over permitted operations in stable order.
@@ -1811,7 +1812,7 @@ impl<'a, S: EntropySource> PackageGenerator<'a, S> {
             && self.options.max_params > 0
             && calls.invokes_left > 0
             && self.next_function_index < self.options.max_functions
-            && !generator.array_types().is_empty()
+            && generator.array_types().next().is_some()
         {
             applicable.push(RandomOperation::Map);
         }
@@ -2691,10 +2692,10 @@ struct FunctionGenerator<'a> {
     preparation_remaining: usize,
 }
 
+/// Node and entropy checkpoints for rolling back an incomplete operation.
 struct BudgetedOperationState {
     before: usize,
     incomplete_reads: usize,
-    saved_pool: Option<BTreeMap<Type, Vec<NodeRef>>>,
 }
 
 impl<'a> FunctionGenerator<'a> {
@@ -2751,7 +2752,6 @@ impl<'a> FunctionGenerator<'a> {
         let state = BudgetedOperationState {
             before: self.nodes.len(),
             incomplete_reads: source.incomplete_reads(),
-            saved_pool: Some(self.nodes_by_type.clone()),
         };
         self.preparation_remaining = budget.saturating_sub(1);
         state
@@ -2768,7 +2768,14 @@ impl<'a> FunctionGenerator<'a> {
         self.preparation_remaining = 0;
         if source.incomplete_reads() != state.incomplete_reads {
             self.nodes.truncate(state.before);
-            self.nodes_by_type = state.saved_pool.unwrap();
+            // Emission only appends references to the pool. Remove the
+            // appended suffix without exposing hidden pipeline stages.
+            self.nodes_by_type.retain(|_, refs| {
+                while refs.last().is_some_and(|r| r.index >= state.before) {
+                    refs.pop();
+                }
+                !refs.is_empty()
+            });
             return 0;
         }
         debug_assert!(self.nodes.len() - state.before <= budget);
@@ -2810,18 +2817,24 @@ impl<'a> FunctionGenerator<'a> {
         Ok(self.finish_budgeted_operation(source, state, budget))
     }
 
+    /// Filters enabled operations in replay order, sharing the nonzero-width
+    /// bits check across the many operations that need it.
     fn applicable_operations(&self) -> Vec<RandomOperation> {
-        self.options
-            .enabled_operations
-            .iter()
-            .filter(|operation| self.operation_is_applicable(*operation))
-            .collect()
+        let has_bits = self.bits_types().next().is_some();
+        let enabled = &self.options.enabled_operations.enabled;
+        let mut applicable = Vec::with_capacity(enabled.len());
+        for &operation in enabled {
+            if self.operation_is_applicable(operation, has_bits) {
+                applicable.push(operation);
+            }
+        }
+        applicable
     }
 
-    fn operation_is_applicable(&self, operation: RandomOperation) -> bool {
+    fn operation_is_applicable(&self, operation: RandomOperation, has_bits: bool) -> bool {
         match operation {
             RandomOperation::Literal => true,
-            RandomOperation::Identity => !self.selectable_types().is_empty(),
+            RandomOperation::Identity => self.selectable_types().next().is_some(),
             RandomOperation::Not
             | RandomOperation::Neg
             | RandomOperation::Reverse
@@ -2849,75 +2862,68 @@ impl<'a> FunctionGenerator<'a> {
             | RandomOperation::BitSlice
             | RandomOperation::DynamicBitSlice
             | RandomOperation::BitSliceUpdate
-            | RandomOperation::Decode => !self.bits_types().is_empty(),
+            | RandomOperation::Decode => has_bits,
             RandomOperation::Umul | RandomOperation::Smul => {
-                !self.multiply_bits_types().is_empty()
-                    || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                self.multiply_bits_types().next().is_some()
+                    || (self.preparation_remaining > 0 && has_bits)
             }
             RandomOperation::Udiv
             | RandomOperation::Sdiv
             | RandomOperation::Umod
             | RandomOperation::Smod => {
-                !self.div_mod_bits_types().is_empty()
-                    || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                self.div_mod_bits_types().next().is_some()
+                    || (self.preparation_remaining > 0 && has_bits)
             }
-            RandomOperation::Eq | RandomOperation::Ne => !self.selectable_types().is_empty(),
+            RandomOperation::Eq | RandomOperation::Ne => self.selectable_types().next().is_some(),
             RandomOperation::Umulp | RandomOperation::Smulp => {
                 self.options.allow_tuples
                     && self.options.max_type_depth >= 1
                     && self.options.max_aggregate_leaves >= 2
                     && if self.options.allow_arbitrary_width_multiply {
-                        !self.multiply_bits_types().is_empty()
-                            || (self.preparation_remaining > 0 && !self.bits_types().is_empty())
+                        self.multiply_bits_types().next().is_some()
+                            || (self.preparation_remaining > 0 && has_bits)
                     } else {
                         self.has_mulp_pair()
                             || (self.preparation_remaining > 0
                                 && self.mulp_preparation_limit() > 0
-                                && !self.bits_types().is_empty())
+                                && has_bits)
                     }
             }
             RandomOperation::Gate => {
                 self.options.allow_gate
                     && self.nodes_by_type.contains_key(&Type::Bits(1))
-                    && !self.selectable_types().is_empty()
+                    && self.selectable_types().next().is_some()
             }
-            RandomOperation::ZeroExt => !self.all_bits_types().is_empty(),
-            RandomOperation::SignExt => !self.bits_types().is_empty(),
-            RandomOperation::Concat => {
-                self.options.allow_zero_width_bits || !self.bits_types().is_empty()
-            }
+            RandomOperation::ZeroExt => self.all_bits_types().next().is_some(),
+            RandomOperation::SignExt => has_bits,
+            RandomOperation::Concat => self.options.allow_zero_width_bits || has_bits,
             RandomOperation::Array => {
-                self.options.allow_arrays && !self.array_element_types().is_empty()
+                self.options.allow_arrays && self.array_element_types().next().is_some()
             }
-            RandomOperation::ArrayIndex => {
-                self.options.allow_arrays && !self.array_index_shapes().is_empty()
-            }
-            RandomOperation::ArrayConcat => {
-                self.options.allow_arrays && !self.array_types().is_empty()
+            // Index and update both allow zero indices. The array itself is
+            // also an available update value for that shape.
+            RandomOperation::ArrayIndex
+            | RandomOperation::ArrayUpdate
+            | RandomOperation::ArrayConcat => {
+                self.options.allow_arrays && self.array_types().next().is_some()
             }
             RandomOperation::ArraySlice => {
-                self.options.allow_arrays
-                    && !self.array_types().is_empty()
-                    && !self.bits_types().is_empty()
-            }
-            RandomOperation::ArrayUpdate => {
-                self.options.allow_arrays && !self.array_update_shapes().is_empty()
+                self.options.allow_arrays && self.array_types().next().is_some() && has_bits
             }
             // Even an empty tuple has depth one.
             RandomOperation::Tuple => self.options.allow_tuples && self.options.max_type_depth > 0,
             RandomOperation::TupleIndex => {
-                self.options.allow_tuples && !self.tuple_types().is_empty()
+                self.options.allow_tuples && self.tuple_types().next().is_some()
             }
             RandomOperation::Sel | RandomOperation::PrioritySel | RandomOperation::OneHotSel => {
-                !self.select_selector_widths(operation).is_empty()
-                    && !self.selectable_types().is_empty()
+                self.select_selector_widths(operation).next().is_some()
+                    && self.selectable_types().next().is_some()
             }
             RandomOperation::OneHot => self
                 .bits_types()
-                .iter()
-                .any(|width| *width < self.options.max_bit_width),
-            RandomOperation::Encode => self.bits_types().iter().any(|width| {
-                *width
+                .any(|width| width < self.options.max_bit_width),
+            RandomOperation::Encode => self.bits_types().any(|width| {
+                width
                     >= if self.options.allow_zero_width_bits {
                         1
                     } else {
@@ -2927,15 +2933,13 @@ impl<'a> FunctionGenerator<'a> {
             RandomOperation::ExtCarryOut => {
                 self.options.allow_extension_ops
                     && self.nodes_by_type.contains_key(&Type::Bits(1))
-                    && !self.bits_types().is_empty()
+                    && has_bits
             }
             RandomOperation::ExtPrioEncode
             | RandomOperation::ExtClz
             | RandomOperation::ExtNormalizeLeft
             | RandomOperation::ExtMaskLow
-            | RandomOperation::ExtNaryAdd => {
-                self.options.allow_extension_ops && !self.bits_types().is_empty()
-            }
+            | RandomOperation::ExtNaryAdd => self.options.allow_extension_ops && has_bits,
             RandomOperation::AfterAll => self.options.allow_events,
             RandomOperation::Cover => {
                 self.options.allow_events
@@ -3416,7 +3420,6 @@ impl<'a> FunctionGenerator<'a> {
             RandomOperation::OneHot => {
                 let widths: Vec<usize> = self
                     .bits_types()
-                    .into_iter()
                     .filter(|width| *width < self.options.max_bit_width)
                     .collect();
                 let width = widths[choose_count(source, widths.len())];
@@ -3433,7 +3436,6 @@ impl<'a> FunctionGenerator<'a> {
             RandomOperation::Encode => {
                 let widths: Vec<usize> = self
                     .bits_types()
-                    .into_iter()
                     .filter(|width| {
                         *width
                             >= if self.options.allow_zero_width_bits {
@@ -3647,15 +3649,12 @@ impl<'a> FunctionGenerator<'a> {
         }
     }
 
-    fn div_mod_bits_types(&self) -> Vec<usize> {
-        self.bits_types()
-            .into_iter()
-            .filter(|width| {
-                self.options
-                    .max_div_mod_bit_width
-                    .is_none_or(|limit| *width <= limit)
-            })
-            .collect()
+    fn div_mod_bits_types(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits_types().filter(|width| {
+            self.options
+                .max_div_mod_bit_width
+                .is_none_or(|limit| *width <= limit)
+        })
     }
 
     /// Reuses an exact-width value, or adapts an existing computation with one
@@ -3665,11 +3664,7 @@ impl<'a> FunctionGenerator<'a> {
         source: &mut S,
         maximum: usize,
     ) -> (Type, NodeRef) {
-        let widths: Vec<_> = self
-            .bits_types()
-            .into_iter()
-            .filter(|w| *w <= maximum)
-            .collect();
+        let widths: Vec<_> = self.bits_types().filter(|w| *w <= maximum).collect();
         if self.preparation_remaining == 0 {
             let ty = Type::Bits(widths[choose_count(source, widths.len())]);
             return (ty.clone(), self.choose_ref_for_type(source, &ty));
@@ -3690,7 +3685,7 @@ impl<'a> FunctionGenerator<'a> {
         if self.preparation_remaining > 0
             && self.nodes_by_type[ty].len() == 1
             && choose_count(source, 2) == 0
-            && self.bits_types().iter().any(|w| w != width)
+            && self.bits_types().any(|w| w != *width)
         {
             self.prepare_data_width(source, *width).1
         } else {
@@ -3704,11 +3699,7 @@ impl<'a> FunctionGenerator<'a> {
         width: usize,
     ) -> (Type, NodeRef) {
         let ty = Type::Bits(width);
-        let all: Vec<_> = self
-            .bits_types()
-            .into_iter()
-            .filter(|w| *w != width)
-            .collect();
+        let all: Vec<_> = self.bits_types().filter(|w| *w != width).collect();
         let wider: Vec<_> = all.iter().copied().filter(|w| *w > width).collect();
         let choices = if wider.is_empty() { &all } else { &wider };
         let source_width = choices[choose_count(source, choices.len())];
@@ -3735,15 +3726,12 @@ impl<'a> FunctionGenerator<'a> {
         (ty, node)
     }
 
-    fn multiply_bits_types(&self) -> Vec<usize> {
-        self.bits_types()
-            .into_iter()
-            .filter(|width| {
-                self.options
-                    .max_multiply_operand_bit_width
-                    .is_none_or(|limit| *width <= limit)
-            })
-            .collect()
+    fn multiply_bits_types(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bits_types().filter(|width| {
+            self.options
+                .max_multiply_operand_bit_width
+                .is_none_or(|limit| *width <= limit)
+        })
     }
 
     /// Caps a prepared equal-width partial-product pair so its full product
@@ -3755,46 +3743,40 @@ impl<'a> FunctionGenerator<'a> {
             .min(self.options.max_bit_width / 2)
     }
 
-    fn bits_types(&self) -> Vec<usize> {
-        self.nodes_by_type
-            .keys()
-            .filter_map(|ty| match ty {
-                Type::Bits(width) if *width > 0 => Some(*width),
-                _ => None,
-            })
-            .collect()
+    fn bits_types(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes_by_type.keys().filter_map(|ty| match ty {
+            Type::Bits(width) if *width > 0 => Some(*width),
+            _ => None,
+        })
     }
 
-    fn all_bits_types(&self) -> Vec<usize> {
-        self.nodes_by_type
-            .keys()
-            .filter_map(|ty| match ty {
-                Type::Bits(width) => Some(*width),
-                _ => None,
-            })
-            .collect()
+    fn all_bits_types(&self) -> impl Iterator<Item = usize> + '_ {
+        self.nodes_by_type.keys().filter_map(|ty| match ty {
+            Type::Bits(width) => Some(*width),
+            _ => None,
+        })
     }
 
     fn choose_bits_ref<S: EntropySource>(&self, source: &mut S) -> (Type, NodeRef) {
-        let widths = self.bits_types();
+        let widths: Vec<_> = self.bits_types().collect();
         let width = widths[choose_count(source, widths.len())];
         let ty = Type::Bits(width);
         let node_ref = self.choose_ref_for_type(source, &ty);
         (ty, node_ref)
     }
 
-    fn select_selector_widths(&self, operation: RandomOperation) -> Vec<usize> {
-        self.bits_types()
-            .into_iter()
-            .filter(|width| {
-                operation == RandomOperation::Sel
-                    || *width
-                        <= self
-                            .options
-                            .max_bit_width
-                            .min(MAX_RANDOM_PRIORITY_SEL_CASES)
-            })
-            .collect()
+    fn select_selector_widths(
+        &self,
+        operation: RandomOperation,
+    ) -> impl Iterator<Item = usize> + '_ {
+        self.bits_types().filter(move |width| {
+            operation == RandomOperation::Sel
+                || *width
+                    <= self
+                        .options
+                        .max_bit_width
+                        .min(MAX_RANDOM_PRIORITY_SEL_CASES)
+        })
     }
 
     fn choose_select_selector<S: EntropySource>(
@@ -3802,7 +3784,7 @@ impl<'a> FunctionGenerator<'a> {
         source: &mut S,
         operation: RandomOperation,
     ) -> (usize, NodeRef) {
-        let widths = self.select_selector_widths(operation);
+        let widths: Vec<_> = self.select_selector_widths(operation).collect();
         let width = widths[choose_count(source, widths.len())];
         (width, self.choose_ref_for_type(source, &Type::Bits(width)))
     }
@@ -3822,27 +3804,26 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     fn choose_any_bits_width_ref<S: EntropySource>(&self, source: &mut S) -> (usize, NodeRef) {
-        let widths = self.all_bits_types();
+        let widths: Vec<_> = self.all_bits_types().collect();
         let width = widths[choose_count(source, widths.len())];
         (width, self.choose_ref_for_type(source, &Type::Bits(width)))
     }
 
     fn has_mulp_pair(&self) -> bool {
-        let widths = self.multiply_bits_types();
+        // Either operand may reuse the other. A pair fits iff some
+        // eligible width fits twice.
         self.options.max_type_depth >= 1
             && self.options.max_aggregate_leaves >= 2
-            && widths.iter().any(|lhs| {
-                widths
-                    .iter()
-                    .any(|rhs| lhs + rhs <= self.options.max_bit_width)
-            })
+            && self
+                .multiply_bits_types()
+                .any(|w| w <= self.options.max_bit_width / 2)
     }
 
     fn choose_mulp_pair<S: EntropySource>(
         &self,
         source: &mut S,
     ) -> (usize, NodeRef, usize, NodeRef) {
-        let widths = self.multiply_bits_types();
+        let widths: Vec<_> = self.multiply_bits_types().collect();
         let pairs: Vec<_> = widths
             .iter()
             .flat_map(|&lhs| {
@@ -3906,10 +3887,10 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     fn choose_concat_operands<S: EntropySource>(&self, source: &mut S) -> (usize, Vec<NodeRef>) {
-        let available_widths = if self.options.allow_zero_width_bits {
-            self.all_bits_types()
+        let available_widths: Vec<_> = if self.options.allow_zero_width_bits {
+            self.all_bits_types().collect()
         } else {
-            self.bits_types()
+            self.bits_types().collect()
         };
         if self.options.allow_zero_width_bits
             && (available_widths.is_empty() || source.take_u64() & 3 == 0)
@@ -3937,33 +3918,27 @@ impl<'a> FunctionGenerator<'a> {
         (total_width, operands)
     }
 
-    fn array_element_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| {
-                !ty.contains_token()
-                    && type_depth(ty) < self.options.max_type_depth
-                    && type_leaf_count(ty) <= self.options.max_aggregate_leaves
-            })
-            .cloned()
-            .collect()
+    fn array_element_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| {
+            !ty.contains_token()
+                && type_depth(ty) < self.options.max_type_depth
+                && type_leaf_count(ty) <= self.options.max_aggregate_leaves
+        })
     }
 
     fn choose_array_element_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.array_element_types();
+        let types: Vec<_> = self.array_element_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
-    fn array_types(&self) -> Vec<Type> {
+    fn array_types(&self) -> impl Iterator<Item = &Type> {
         self.nodes_by_type
             .keys()
             .filter(|ty| matches!(ty, Type::Array(_)) && !ty.contains_token())
-            .cloned()
-            .collect()
     }
 
     fn choose_array_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.array_types();
+        let types: Vec<_> = self.array_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
@@ -3987,7 +3962,7 @@ impl<'a> FunctionGenerator<'a> {
         for _ in 1..desired_count {
             let candidates: Vec<Type> = self
                 .array_types()
-                .into_iter()
+                .cloned()
                 .filter(|candidate| {
                     let Type::Array(array) = candidate else {
                         unreachable!("array type list contains arrays")
@@ -4021,9 +3996,9 @@ impl<'a> FunctionGenerator<'a> {
     }
 
     fn array_index_shapes(&self) -> Vec<(Type, usize, Type)> {
-        let has_index = !self.bits_types().is_empty();
+        let has_index = self.bits_types().next().is_some();
         self.array_types()
-            .into_iter()
+            .cloned()
             .flat_map(|array_ty| {
                 let mut shapes = vec![(array_ty.clone(), 0, array_ty.clone())];
                 if has_index {
@@ -4144,31 +4119,23 @@ impl<'a> FunctionGenerator<'a> {
             .collect()
     }
 
-    fn tuple_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| {
-                matches!(ty, Type::Tuple(fields) if !fields.is_empty()) && !ty.contains_token()
-            })
-            .cloned()
-            .collect()
+    fn tuple_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| {
+            matches!(ty, Type::Tuple(fields) if !fields.is_empty()) && !ty.contains_token()
+        })
     }
 
     fn choose_tuple_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.tuple_types();
+        let types: Vec<_> = self.tuple_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
-    fn selectable_types(&self) -> Vec<Type> {
-        self.nodes_by_type
-            .keys()
-            .filter(|ty| !ty.contains_token())
-            .cloned()
-            .collect()
+    fn selectable_types(&self) -> impl Iterator<Item = &Type> {
+        self.nodes_by_type.keys().filter(|ty| !ty.contains_token())
     }
 
     fn choose_selectable_type<S: EntropySource>(&self, source: &mut S) -> Type {
-        let types = self.selectable_types();
+        let types: Vec<_> = self.selectable_types().collect();
         types[choose_count(source, types.len())].clone()
     }
 
@@ -4328,7 +4295,7 @@ fn gather_stats_with_roots(
     mut pending: Vec<NodeRef>,
     is_extra_root: impl std::ops::Fn(&NodePayload) -> bool,
 ) -> GeneratedFnStats {
-    let mut live_indices = HashSet::new();
+    let mut live = vec![false; function.nodes.len()];
     pending.extend(
         function
             .nodes
@@ -4338,7 +4305,8 @@ fn gather_stats_with_roots(
             .map(|(index, _)| NodeRef { index }),
     );
     while let Some(node_ref) = pending.pop() {
-        if live_indices.insert(node_ref.index) {
+        if !live[node_ref.index] {
+            live[node_ref.index] = true;
             pending.extend(operands(&function.nodes[node_ref.index].payload));
         }
     }
@@ -4354,7 +4322,7 @@ fn gather_stats_with_roots(
     for (index, node) in function.nodes.iter().enumerate().skip(1) {
         stats.emitted_node_count += 1;
         record_bits_widths(&node.ty, &mut stats.emitted_bits_widths);
-        let is_live = live_indices.contains(&index);
+        let is_live = live[index];
         if is_live {
             stats.live_node_count += 1;
             record_bits_widths(&node.ty, &mut stats.live_bits_widths);
@@ -4365,13 +4333,16 @@ fn gather_stats_with_roots(
         ) {
             continue;
         }
-        let operator = node.payload.get_operator().to_string();
+        let operator = node.payload.get_operator();
         *stats
             .emitted_operations
-            .entry(operator.clone())
+            .entry(operator.to_owned())
             .or_default() += 1;
         if is_live {
-            *stats.live_operations.entry(operator).or_default() += 1;
+            *stats
+                .live_operations
+                .entry(operator.to_owned())
+                .or_default() += 1;
         }
     }
     stats
@@ -4396,6 +4367,22 @@ fn record_bits_widths(ty: &Type, widths: &mut BTreeSet<usize>) {
 mod tests {
     use super::*;
     use rand::{SeedableRng, rngs::StdRng};
+
+    #[test]
+    fn operation_set_preserves_sorted_unique_choices() {
+        let set = OperationSet::new([
+            RandomOperation::Add,
+            RandomOperation::Literal,
+            RandomOperation::Add,
+        ]);
+        assert_eq!(
+            set.iter().collect::<Vec<_>>(),
+            [RandomOperation::Literal, RandomOperation::Add],
+        );
+        assert!(set.contains(RandomOperation::Literal));
+        assert!(set.contains(RandomOperation::Add));
+        assert!(!set.contains(RandomOperation::Sub));
+    }
 
     #[test]
     fn balanced_widths_cover_every_width_and_respect_limits() {
@@ -4495,7 +4482,7 @@ mod tests {
                 generator.add_named_param("wide".into(), Type::Bits(32));
                 generator.preparation_remaining = 2;
 
-                assert!(generator.operation_is_applicable(operation));
+                assert!(generator.applicable_operations().contains(&operation));
                 let node_ref = generator
                     .emit_operation(&mut RngEntropy::new(StdRng::seed_from_u64(101)), operation)
                     .unwrap();
@@ -4530,6 +4517,27 @@ mod tests {
     }
 
     #[test]
+    fn rollback_preserves_only_values_visible_in_the_current_stage() {
+        let options = RandomFnOptions::default();
+        let mut generator = FunctionGenerator::new(&options);
+        generator.add_named_param("hidden".into(), Type::Bits(8));
+        generator.nodes_by_type.clear();
+        let visible = generator.add_named_param("visible".into(), Type::Bits(8));
+
+        let mut source = DepletableBytes::new(&[]);
+        let state = generator.begin_budgeted_operation(&source, 3);
+        // Append to both a new type bucket and the existing 8-bit bucket.
+        generator.prepare_data_width(&mut source, 4);
+        generator.prepare_data_width(&mut source, 8);
+        assert_eq!(generator.finish_budgeted_operation(&source, state, 3), 0);
+        assert_eq!(generator.nodes.len(), 3);
+        assert_eq!(
+            generator.nodes_by_type,
+            BTreeMap::from([(Type::Bits(8), vec![visible])])
+        );
+    }
+
+    #[test]
     fn multiply_operand_limit_excludes_operations_without_eligible_values() {
         for arbitrary_widths in [false, true] {
             let options = RandomFnOptions {
@@ -4547,11 +4555,11 @@ mod tests {
                 RandomOperation::Smulp,
             ];
             for operation in operations {
-                assert!(!generator.operation_is_applicable(operation));
+                assert!(!generator.applicable_operations().contains(&operation));
             }
             generator.add_named_param("narrow".into(), Type::Bits(64));
             for operation in operations {
-                assert!(generator.operation_is_applicable(operation));
+                assert!(generator.applicable_operations().contains(&operation));
                 let node_ref = generator
                     .emit_operation(&mut DepletableBytes::new(&[]), operation)
                     .unwrap();
