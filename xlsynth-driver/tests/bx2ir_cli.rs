@@ -157,30 +157,43 @@ block observes_power_up() -> bool {
 }
 "#,
     )?;
-    for active_low in [false, true] {
-        let mut args = vec![
-            "bx-test",
-            "counter.bx",
-            "--quickcheck-trials",
-            "12",
-            "--seed",
-            "38",
-            "--cross-check-vastly",
-        ];
-        if active_low {
-            args.push("--reset-active-low");
+    let base = [
+        "bx-test",
+        "counter.bx",
+        "--quickcheck-trials=12",
+        "--seed=38",
+    ];
+    let concrete = "quickcheck checked: 12 concrete trials (seed 38)\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    let from_x = "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    for primary in ["cranelift", "pir", "vastly"] {
+        let mut args = base.to_vec();
+        args.extend(["--block-backend", primary]);
+        let expected = if primary == "vastly" {
+            from_x
+        } else {
+            concrete
+        };
+        assert_eq!(stdout(directory.path(), &args)?, expected);
+        for peer in ["cranelift", "pir", "vastly"] {
+            let mut args = args.clone();
+            args.extend(["--cross-check-backend", peer]);
+            if peer == primary {
+                let rejected = driver(directory.path(), &args)?;
+                assert!(!rejected.status.success());
+                assert!(
+                    String::from_utf8(rejected.stderr)?
+                        .contains("must differ from --block-backend")
+                );
+            } else {
+                assert_eq!(stdout(directory.path(), &args)?, expected);
+            }
         }
-        let result = driver(directory.path(), &args)?;
-        anyhow::ensure!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(result.stdout)?,
-            "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n"
-        );
     }
+    let mut legacy = base.to_vec();
+    legacy.extend(["--reset-active-low", "--cross-check-vastly"]);
+    assert_eq!(stdout(directory.path(), &legacy)?, from_x);
+    legacy.extend(["--cross-check-backend", "pir"]);
+    assert!(!driver(directory.path(), &legacy)?.status.success());
     Ok(())
 }
 
@@ -429,7 +442,7 @@ pub block adder(a: u8, b: u8) -> Sum {
 }
 
 #[test]
-fn block2sv_and_bx_test_honor_the_rtl_expansion_limit() -> Result<()> {
+fn block2sv_and_vastly_honor_the_rtl_expansion_limit() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::write(
@@ -474,10 +487,25 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
         stdout(root, &["block2sv", "loop.ir"])?
     );
 
+    let passed = "test sample ... ok\n1 passed; 0 failed\n";
     let bx_args = ["bx-test", "suite.bx", "--link-ir=loop.ir"];
-    let mut args = bx_args.to_vec();
-    args.push(small);
-    let rejected = driver(root, &args)?;
+    let mut native = bx_args.to_vec();
+    native.push(small);
+    assert_eq!(stdout(root, &native)?, passed);
+    native.push("--block-backend=cranelift");
+    assert_eq!(stdout(root, &native)?, passed);
+
+    native.push("--cross-check-backend=pir");
+    assert_eq!(stdout(root, &native)?, passed);
+    native.pop();
+    native.push("--cross-check-backend=vastly");
+    let rejected = driver(root, &native)?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8(rejected.stderr)?.contains("exceeds the budget of 5"));
+
+    let mut rtl = bx_args.to_vec();
+    rtl.extend(["--block-backend=vastly", small]);
+    let rejected = driver(root, &rtl)?;
     assert_eq!(rejected.status.code(), Some(1));
     assert_eq!(
         rejected.stdout,
@@ -489,12 +517,9 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
             "suite.bx:2:15: test 'sample' at tick 0: {diagnostic}\nxlsynth-driver: bx-test: BX tests failed\n"
         )
     );
-    let mut args = bx_args.to_vec();
-    args.push(sufficient);
-    assert_eq!(
-        stdout(root, &args)?,
-        "test sample ... ok\n1 passed; 0 failed\n"
-    );
+    rtl.pop();
+    rtl.push(sufficient);
+    assert_eq!(stdout(root, &rtl)?, passed);
     Ok(())
 }
 
@@ -554,11 +579,26 @@ fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()>
             "3 passed; 0 failed\n",
         )
     );
+    // A mixed suite can use PIR as the comparison engine. Invariants keep
+    // PIR as primary and run the same pair in reverse.
+    let args = [
+        "bx-test",
+        "chain.bx",
+        "--quickcheck-trials=3",
+        "--invariant-cycles=5",
+        "--seed=38",
+    ];
+    let expected = stdout(root, &args)?;
+    for peer in ["pir", "vastly"] {
+        let mut compared = args.to_vec();
+        compared.extend(["--cross-check-backend", peer]);
+        assert_eq!(stdout(root, &compared)?, expected);
+    }
     Ok(())
 }
 
 #[test]
-fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result<()> {
+fn bx_quickcheck_ignores_bounds_assumptions_across_sibling_calls() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let source = concat!(
@@ -567,7 +607,6 @@ fn bx_quickcheck_preserves_eager_bounds_when_scheduling_the_pipeline() -> Result
 extern block checked(clk, i: u8) -> bool;
 extern block discard(clk, actual: bool) -> bool;
 
-#[quickcheck] block standalone() -> bool { let value = checked(u8:2); value }
 #[quickcheck] block alongside_pipeline() -> bool {
     let output = pipeline(true, u8:11, true);
     let value = checked(u8:2);
@@ -579,12 +618,6 @@ extern block discard(clk, actual: bool) -> bool;
     let ignored = discard(value);
     ignored && output.push_ready
 }
-#[quickcheck] block valid_sibling_actual() -> bool {
-    let output = pipeline(true, u8:11, true);
-    let value = checked(u8:1);
-    let ignored = discard(value);
-    ignored && output.push_ready
-}
 "#
     );
     fs::write(root.join("contracts.bx"), source)?;
@@ -592,9 +625,8 @@ extern block discard(clk, actual: bool) -> bool;
         root.join("linked.ir"),
         r#"package linked
 fn lookup(i: bits[8] id=1) -> bits[1] {
-  xs: bits[8][2] = literal(value=[17, 29], id=2)
-  discarded: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
-  ret pass: bits[1] = literal(value=1, id=4)
+  xs: bits[1][2] = literal(value=[0, 1], id=2)
+  ret pass: bits[1] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
 }
 fn nested(i: bits[8] id=5) -> bits[1] {
   ret observed: bits[1] = invoke(i, to_apply=lookup, id=6)
@@ -614,7 +646,7 @@ block discard(clk: clock, actual: bits[1], out: bits[1]) {
 }
 "#,
     )?;
-    let output = driver(
+    let report = stdout(
         root,
         &[
             "bx-test",
@@ -626,25 +658,10 @@ block discard(clk: clock, actual: bits[1], out: bits[1]) {
             "--cross-check-vastly",
         ],
     )?;
-    assert_eq!(output.status.code(), Some(1));
-    let stderr = String::from_utf8(output.stderr)?;
-    let failures: Vec<_> = stderr
-        .lines()
-        .filter_map(|line| line.split_once(": test '")?.1.split_once("' at tick 0: "))
-        .collect();
-    let expected = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
     assert_eq!(
-        failures,
-        [
-            ("standalone", expected),
-            ("alongside_pipeline", expected),
-            ("sibling_actual", expected)
-        ],
-        "{stderr}"
-    );
-    assert_eq!(
-        String::from_utf8(output.stdout)?.lines().last(),
-        Some("4 passed; 3 failed")
+        report.lines().last(),
+        Some("5 passed; 0 failed"),
+        "{report}"
     );
     Ok(())
 }

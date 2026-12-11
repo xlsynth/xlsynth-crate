@@ -83,10 +83,9 @@ fn clocked_lowering_depends_on_reachable_functions_with_discards() -> Result<(),
 }
 
 #[test]
-fn nested_quickcheck_skips_a_contract_checked_by_the_pure_helper() -> Result<(), String> {
+fn nested_quickcheck_and_pure_helper_share_a_marked_lookup() -> Result<(), String> {
     let source = format!("{HELPERS_AND_PURE_TEST}{NESTED_QUICKCHECK}");
-    // The pure test uses index zero. Every clocked input sets bit one, which
-    // would violate the bounds assumption if it used the pure test lowering.
+    // Only the pure test supplies an in-range index to the helper.
     let package = parse_xls_ir_package(
         r#"package mixed
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
@@ -188,6 +187,7 @@ fn plus_two(x: u8) -> u8 {
                 },
                 invariant_cycles: NonZeroUsize::MIN,
                 max_rtl_expansion_nodes,
+                ..Default::default()
             },
         )?;
         assert_eq!(report.tests.len(), 2);

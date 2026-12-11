@@ -3,17 +3,14 @@
 use std::collections::BTreeMap;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{
-    BlockAssumptionFailure, BlockEvalError, BlockEvalSite, BlockEvaluator, RegisterInit,
-    test_fixtures,
-};
+use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit, test_fixtures};
 use xlsynth_pir::block_inline::{
     HierarchySchedule, extract_modeled_block_hierarchy, flatten_block_hierarchy,
     inline_all_blocks_in_package, inline_all_blocks_with_scheduling,
 };
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::NodeRef;
-use xlsynth_pir::ir_eval::{AssumptionFailureKind, EvalObserver, SelectEvent, SelectKind};
+use xlsynth_pir::ir_eval::{EvalObserver, SelectEvent, SelectKind};
 use xlsynth_pir::ir_parser::Parser;
 
 #[test]
@@ -399,34 +396,30 @@ fn rejects_asynchronous_reset_during_preparation() {
 }
 
 #[test]
-fn failed_child_assumption_reports_its_source_site_and_state_can_be_retried() {
+fn out_of_bounds_assumed_child_read_registers_last_element() {
     let source = test_fixtures::CHILD_BOUNDS;
     let pkg = Parser::new(source).parse_and_validate_package().unwrap();
     let eval = BlockEvaluator::prepare(&pkg, "parent").unwrap();
     let state = eval.initial_state(RegisterInit::AllZeros).unwrap();
     let data = IrValue::parse_typed("[bits[8]:11, bits[8]:22]").unwrap();
-    let Err(BlockEvalError::Runtime(failure)) =
-        eval.step(&state, &[data.clone(), IrValue::make_ubits(2, 2).unwrap()])
-    else {
-        panic!("out-of-bounds array index must fail its bounds assumption")
-    };
-    assert_eq!(
-        failure.assumption_failures,
-        [BlockAssumptionFailure {
-            site: BlockEvalSite {
-                instance: "child".to_string(),
-                node_text_id: 3
-            },
-            kind: AssumptionFailureKind::ArrayIndexOutOfBounds,
-        }]
-    );
-    let retry = eval
-        .step(&state, &[data, IrValue::make_ubits(2, 1).unwrap()])
+    let first = eval
+        .step(&state, &[data.clone(), IrValue::make_ubits(2, 2).unwrap()])
         .unwrap();
-    assert_eq!(retry.outputs, [IrValue::make_ubits(8, 0).unwrap()]);
+    assert_eq!(first.outputs, [IrValue::make_ubits(8, 0).unwrap()]);
     assert_eq!(
-        retry.next_state.values(),
+        first.next_state.values(),
         [IrValue::make_ubits(8, 22).unwrap()]
+    );
+    let second = eval
+        .step(
+            &first.next_state,
+            &[data, IrValue::make_ubits(2, 0).unwrap()],
+        )
+        .unwrap();
+    assert_eq!(second.outputs, [IrValue::make_ubits(8, 22).unwrap()]);
+    assert_eq!(
+        second.next_state.values(),
+        [IrValue::make_ubits(8, 11).unwrap()]
     );
 }
 

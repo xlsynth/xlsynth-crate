@@ -123,6 +123,25 @@ impl Simulation {
                 )
             })
             .collect();
+        // RTL emission can omit clamping for marked accesses. Ask for ordinary
+        // array semantics in the expanded simulation block only.
+        if block
+            .nodes
+            .iter()
+            .any(|n| super::proof_bounds::marked(&n.payload))
+        {
+            for node in &mut block.to_mut().nodes {
+                if let NodePayload::ArrayIndex {
+                    assumed_in_bounds, ..
+                }
+                | NodePayload::ArrayUpdate {
+                    assumed_in_bounds, ..
+                } = &mut node.payload
+                {
+                    *assumed_in_bounds = false;
+                }
+            }
+        }
         let assertion_probes = add_assertion_probes(&mut block, &package)?;
         if let Cow::Owned(expanded) = block {
             package.to_mut().replace_block(top, expanded)?;
@@ -344,19 +363,61 @@ impl Simulation {
             .as_ref()
             .and_then(|values| values.get(name))
             .ok_or_else(|| format!("test RTL has no output '{name}'"))?;
-        if value.has_unknown() {
-            return Ok(Observed::Unknown(format!(
-                "output '{name}' contains unknown bits: {}'b{}",
-                value.width,
-                value.to_bit_string_msb_first()
-            )));
-        }
-        let bits: Vec<bool> = value
-            .bits_lsb_first()
+        unpack_sample("output", name, ty, value)
+    }
+}
+
+/// Decode a typed RTL observation without converting X or Z to a concrete bit.
+fn unpack_sample(kind: &str, name: &str, ty: &Type, value: &Value4) -> Result<Observed, String> {
+    if value.has_unknown() {
+        return Ok(Observed::Unknown(format!(
+            "{kind} '{name}' contains unknown bits: {}'b{}",
+            value.width,
+            value.to_bit_string_msb_first()
+        )));
+    }
+    let bits: Vec<bool> = value
+        .bits_lsb_first()
+        .iter()
+        .map(|&b| b == LogicBit::One)
+        .collect();
+    ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
+}
+
+impl super::backends::ConcreteCircuit for Simulation {
+    fn name(&self) -> &'static str {
+        "Vastly"
+    }
+
+    fn rtl(&mut self) -> Option<&mut Simulation> {
+        Some(self)
+    }
+
+    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
+        self.reset_trial(Some(state))
+    }
+
+    fn registers(&self) -> Result<BTreeMap<String, IrValue>, String> {
+        self.registers
             .iter()
-            .map(|&b| b == LogicBit::One)
-            .collect();
-        ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
+            .map(|(name, reg)| {
+                let value = match &reg.rtl_name {
+                    Some(signal) => {
+                        let value = self
+                            .runner
+                            .register_value(signal)
+                            .ok_or_else(|| format!("missing RTL register '{signal}'"))?;
+                        match unpack_sample("Vastly register", name, &reg.ty, value)? {
+                            Observed::Known(value) => value,
+                            Observed::Unknown(message) => return Err(message),
+                        }
+                    }
+                    // Zero-width registers do not require an RTL signal.
+                    None => ir_value_from_lsb0_bits_with_layout(&reg.ty, &[])?,
+                };
+                Ok((name.clone(), value))
+            })
+            .collect()
     }
 }
 
@@ -693,7 +754,8 @@ block delay(clk, x: u8) -> u8 {
         let package = parse_xls_ir_package(
             r#"package mixed
 fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
-    ret selected: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=3)
+    expanded: bits[8][1048576] = array_slice(xs, i, width=1048576, id=3)
+    ret selected: bits[8] = array_index(expanded, indices=[i], id=4)
 }"#,
         )
         .map_err(|e| e.to_string())?;
@@ -707,7 +769,7 @@ fn lookup(xs: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
         )?;
         assert_eq!(report.tests.len(), 3);
         assert_eq!(report.tests[0].failure, None);
-        let failure = "IR array_index at node 3 was out of bounds despite assumed_in_bounds=true";
+        let failure = "value of type bits[8][1048576] exceeds the materialization limit of 1048576";
         assert_eq!(
             report.tests[1].failure,
             Some(format!("mixed.bx:17:28: test 'pure_helper': {failure}"))

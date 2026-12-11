@@ -4,7 +4,10 @@
 
 use std::path::Path;
 
-use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
+use xlsynth_bx::{
+    BlockBackend, BxTestOptions, ImportOptions, ResetBehavior, empty_package,
+    run_tests_with_options,
+};
 
 #[test]
 fn tracker_reorder_buffer_flops_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
@@ -264,13 +267,17 @@ fn run_clocked_tests_at_path(
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
-    let report = run_tests(
+    let report = run_tests_with_options(
         &source,
         path,
         empty_package(module),
         ResetBehavior::default(),
         &imports,
         true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Vastly),
+            ..Default::default()
+        },
     )?;
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
     assert_eq!(names, expected);

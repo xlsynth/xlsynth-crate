@@ -20,7 +20,7 @@ use super::proof::{
 use super::proof_bounds::{TransitionChecks, executed_callee, marked};
 use super::proof_domain::legal_stimulus;
 use super::quickcheck::Stimulus;
-use super::trial_hierarchy::flatten_for_proof;
+use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
@@ -362,7 +362,7 @@ impl InvariantHarness {
         path: &Path,
     ) -> Result<Self, String> {
         check_block_expansion(hardware, &program.harness)?;
-        let flat = flatten_for_proof(hardware, &program.harness)?;
+        let flat = flatten_for_trials(hardware, &program.harness)?;
         let transition = lower_block_transition(&flat, &program.harness)?;
         Self::from_transition(program, checked, transition, path)
     }

@@ -14,10 +14,11 @@ use xlsynth_pir::ir::{Package, Type};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
+use super::backends::{Concrete, ConcreteCircuit};
+use super::interpreted::PirCircuit;
 use super::invariant::{BxInvariantProof, InvariantHarness};
 use super::proof::{check_block_expansion, describe_choices};
-use super::quickcheck::{Concrete, PirCircuit};
-use super::simulation::{Observed, Simulation};
+use super::simulation::Observed;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
@@ -133,15 +134,8 @@ impl BxInvariantProof {
         }
         let mut pir =
             PirCircuit::from_transition(&self.replay_hardware, harness.transition.clone())?;
-        pir.ignore_bounds_for_replay();
-        pir.reset_trial(&trace.registers);
-        match trace.execute(
-            harness,
-            &mut Concrete {
-                pir: &mut pir,
-                rtl: None,
-            },
-        ) {
+        pir.reset_trial(&trace.registers)?;
+        match trace.execute(harness, &mut pir) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => {
                 Ok(trace.describe(harness, &failure, false))
             }
@@ -380,6 +374,7 @@ pub(super) fn run(
     path: &Path,
     options: BxTestOptions,
 ) -> BxTestResult {
+    let options = options.for_invariant();
     let qc = options.quickcheck;
     let mut report = QuickCheckReport {
         seed: qc.seed,
@@ -391,26 +386,15 @@ pub(super) fn run(
         let flat = flatten_for_trials(hardware, &program.harness)?;
         let transition = lower_block_transition(&flat, &program.harness)?;
         let harness = InvariantHarness::from_transition(program, checked, transition, path)?;
-        let mut pir = PirCircuit::from_transition(&flat, harness.transition.clone())?;
-        let mut rtl = if qc.cross_check_vastly {
-            Some(Simulation::from_flattened(
-                &flat,
-                &program.harness,
-                options.max_rtl_expansion_nodes,
-            )?)
-        } else {
-            None
-        };
+        let compiled = options.compile(&flat, &program.harness)?;
+        let mut circuit = Concrete::new(&flat, compiled.as_ref(), options)?;
         let mut rng = Pcg64Mcg::seed_from_u64(qc.seed);
         let cycles = options.invariant_cycles.get();
         for trial in 1..=qc.trials.get() {
             let model = harness.draw_model(cycles, &mut rng)?;
             let trace = Trace::from_model(&harness, cycles, &model)?;
             report.trials = trial;
-            pir.reset_trial(&trace.registers);
-            if let Some(sim) = &mut rtl {
-                sim.reset_trial(Some(&trace.registers))?;
-            }
+            circuit.reset_trial(&trace.registers)?;
             let describe = |failure: &TrialFailure, x| {
                 format!(
                     "{}\n  seed {}, trial {trial}",
@@ -418,15 +402,10 @@ pub(super) fn run(
                     qc.seed
                 )
             };
-            let concrete = trace.execute(
-                &harness,
-                &mut Concrete {
-                    pir: &mut pir,
-                    rtl: rtl.as_mut(),
-                },
-            );
+            let concrete = trace.execute(&harness, &mut circuit);
             let failure = concrete.err().map(|e| describe(&e, false));
-            if let (Some(sim), Some(four)) = (&mut rtl, &mut report.four_valued) {
+            if let Some(four) = &mut report.four_valued {
+                let sim = circuit.rtl();
                 sim.reset_trial(None)?;
                 match trace.execute(&harness, sim) {
                     Ok(()) => four.passed += 1,

@@ -469,9 +469,8 @@ one-hot selects, gates, tuples, arrays, `invoke`, and fixed-array `map`.
 PIR extension operations use the existing desugaring pass. Loop, token,
 event, block, and partial-product (`smulp`, `umulp`) operations are outside
 the supported function fragment. Array reads clamp, slices repeat the final
-element, and out-of-range writes preserve the array. For operations marked
-`assumed_in_bounds`, equivalence to a successful PIR evaluation assumes
-the promised bounds.
+element, and out-of-range writes preserve the array. As in concrete PIR
+evaluation, `assumed_in_bounds` leaves these rules unchanged.
 
 Use `LeanEvaluator::eval_ir_function_batch(&function, &argument_lists)` to
 compile the generated module using the evaluator's prepared support library. A runner

@@ -8,8 +8,8 @@
 //! the original state usable. Traces and covers are collected by default.
 //!
 //! [`PreparedBlockInstance`] reuses native storage across edges. Both paths
-//! support assertion, trace, cover and bounds-assumption events. Per-node
-//! observers are available through the PIR interpreter.
+//! support assertion, trace and cover events. Per-node observers are
+//! available through the PIR interpreter.
 
 mod prepared;
 pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
@@ -116,7 +116,7 @@ impl CompiledBlock {
         self.step_with_options(state, inputs, ExecutionOptions::collect_all())
     }
 
-    /// Executes one edge with configurable observations. Assertion and bounds
+    /// Executes one edge with configurable observations. Assertion
     /// failures are always checked before register writes are resolved.
     pub fn step_with_options(
         &self,

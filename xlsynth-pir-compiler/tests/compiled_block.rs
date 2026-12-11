@@ -204,7 +204,7 @@ fn stateless_function_call_uses_header_port_order() {
 }
 
 #[test]
-fn child_bounds_failure_and_valid_retry() {
+fn child_index_clamps_even_with_assumed_in_bounds() {
     let data = IrValue::parse_typed("[bits[8]:11, bits[8]:22]").unwrap();
     let clocks =
         [1, 2, 0, 3, 1].map(|index| vec![data.clone(), IrValue::make_ubits(2, index).unwrap()]);
@@ -265,7 +265,7 @@ fn diagnostics_from_children_and_calls_clear_each_cycle() {
 }
 
 #[test]
-fn disabling_observations_keeps_assertions_and_bounds_checks() {
+fn disabling_observations_keeps_assertions() {
     let package = Parser::new(CHILD_EVENTS).parse_package().unwrap();
     let compiled = CompiledBlock::compile(&package, "pair").unwrap();
     let state = compiled.initial_state(RegisterInit::AllZeros).unwrap();
@@ -291,22 +291,6 @@ fn disabling_observations_keeps_assertions_and_bounds_checks() {
         .unwrap();
     assert_eq!(retry.outputs, [IrValue::bool(false)]);
     assert!(retry.cover_counts.is_empty());
-    let package = Parser::new(test_fixtures::CHILD_BOUNDS)
-        .parse_package()
-        .unwrap();
-    let compiled = CompiledBlock::compile(&package, "parent").unwrap();
-    let state = compiled.initial_state(RegisterInit::AllZeros).unwrap();
-    let inputs = [
-        IrValue::parse_typed("[bits[8]:1, bits[8]:2]").unwrap(),
-        IrValue::make_ubits(2, 3).unwrap(),
-    ];
-    let error = compiled
-        .step_with_options(&state, &inputs, ExecutionOptions::NO_EVENTS)
-        .unwrap_err();
-    let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failed)) = error else {
-        panic!("expected a bounds failure");
-    };
-    assert_eq!(failed.assumption_failures.len(), 1);
 }
 
 #[test]

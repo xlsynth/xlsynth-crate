@@ -3109,11 +3109,15 @@ fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
         let _ = corner_engine.apply_candidate_features(&f_corner);
         assert_eq!(corner_engine.corner_map.set_count(), 1);
 
-        // Failure coverage: array_index OOB with assumed_in_bounds=true should
-        // set a bit in the failure map.
+        // A marked out-of-range read is a clamping event. Only the explicit
+        // assertion contributes to the failure map.
         let ir_fail = r#"package test
 
 fn f(a: bits[8][4] id=1, i: bits[3] id=2) -> bits[8] {
+  limit: bits[3] = literal(value=4, id=3)
+  valid: bits[1] = ult(i, limit, id=4)
+  t: token = after_all(id=5)
+  checked: token = assert(t, valid, message="invalid index", id=6)
   ret out: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=11)
 }
 "#;

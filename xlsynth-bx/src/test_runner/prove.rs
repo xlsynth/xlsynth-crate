@@ -119,11 +119,15 @@ pub fn prepare_quickcheck_proofs(
         };
         let prepare = || -> Result<_, String> {
             proof::check_block_expansion(&hardware, &program.harness)?;
-            let flat = trial_hierarchy::flatten_for_proof(&hardware, &program.harness)?;
+            let flat = trial_hierarchy::flatten_for_trials(&hardware, &program.harness)?;
             let transition = lower_block_transition(&flat, &program.harness)?;
             let mut callees = package_with_reachable_callees(&flat, &transition.function)?;
             let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
-            let domains = quickcheck::Stimulus::for_params(params, &transition, &compiled.checked)?;
+            let domains = quickcheck::Stimulus::for_params(
+                params,
+                transition.inputs.iter().map(|p| (p.name.as_str(), &p.ty)),
+                &compiled.checked,
+            )?;
             let predicate =
                 proof::lower_property(&program, &transition, &domains, &callees, &checks)?;
             Ok((
