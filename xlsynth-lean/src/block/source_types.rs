@@ -109,6 +109,56 @@ pub(super) struct StatefulInterface {
     pub(super) outputs: Vec<SourceType>,
 }
 
+impl StatefulInterface {
+    /// Update nominal references consistently in declarations, ports, state
+    /// and any typed helpers. Declarations themselves are named separately.
+    pub(super) fn visit_nominal_types<'a>(
+        &mut self,
+        declarations: impl IntoIterator<Item = &'a mut TypeDecl>,
+        update: impl Fn(&mut SourceType),
+    ) {
+        fn visit(ty: &mut SourceType, update: &impl Fn(&mut SourceType)) {
+            match ty {
+                SourceType::Tuple { members } => {
+                    for ty in members {
+                        visit(ty, update);
+                    }
+                }
+                SourceType::Array { element, .. } => visit(element, update),
+                SourceType::Struct { .. } | SourceType::Alias { .. } | SourceType::Enum { .. } => {
+                    update(ty)
+                }
+                SourceType::Bits { .. } | SourceType::Bool => { /* No named type. */ }
+            }
+        }
+        for decl in declarations {
+            match decl {
+                TypeDecl::Struct { fields, .. } => {
+                    for field in fields {
+                        visit(&mut field.source_type, &update);
+                    }
+                }
+                TypeDecl::Alias { target, .. } => visit(target, &update),
+                TypeDecl::Enum { .. } => { /* Members have no type references. */ }
+            }
+        }
+        for ty in self
+            .inputs
+            .values_mut()
+            .chain(self.registers.values_mut().map(|r| &mut r.source_type))
+            .chain(&mut self.outputs)
+        {
+            visit(ty, &update);
+        }
+        for sig in self.helpers.values_mut() {
+            for (_, ty) in &mut sig.params {
+                visit(ty, &update);
+            }
+            visit(&mut sig.result, &update);
+        }
+    }
+}
+
 /// Source names and types used to render a linked IR function in readable Lean.
 pub(super) struct HelperSignature {
     /// Public declaring module and local name, including specialization

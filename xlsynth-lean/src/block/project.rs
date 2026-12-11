@@ -42,6 +42,11 @@ pub fn raw_module(block: &str) -> String {
     format!("XlsRaw.{}", module_component(block))
 }
 
+/// The Lean module and namespace for a checked BX block model.
+pub fn typed_module(block: &str) -> String {
+    format!("XlsTyped.{}", module_component(block))
+}
+
 pub(super) fn module_path(module: &str) -> String {
     format!("{}.lean", module.replace('.', "/"))
 }
@@ -61,8 +66,44 @@ pub fn emit_project(package: &ir::Package, block: &ir::Block) -> Result<LeanBloc
 pub fn emit_project_as(
     package: &ir::Package,
     block: &ir::Block,
-    shared_names: &BTreeMap<String, String>,
+    names: &BTreeMap<String, String>,
 ) -> Result<LeanBlockBundle> {
+    let models = emit_raw_models(package, block, names)?;
+    models.check_names(names, block)?;
+    Ok(models.bundle)
+}
+
+/// The same block identities and ordering drive both physical and typed export.
+pub(super) struct RawModels<'a> {
+    pub(super) bundle: LeanBlockBundle,
+    pub(super) blocks: Vec<&'a ir::Block>,
+    pub(super) names: BTreeMap<String, String>,
+}
+
+impl RawModels<'_> {
+    pub(super) fn check_names(
+        &self,
+        requested: &BTreeMap<String, String>,
+        block: &ir::Block,
+    ) -> Result<()> {
+        for symbol in requested.keys() {
+            ensure!(
+                self.names.contains_key(symbol),
+                "no block named '{symbol}' in the hierarchy of '{}'",
+                block.name
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Select names only for this hierarchy. Checked BX may supply names for
+/// additional blocks in the same source file.
+pub(super) fn emit_raw_models<'a>(
+    package: &'a ir::Package,
+    block: &'a ir::Block,
+    shared_names: &BTreeMap<String, String>,
+) -> Result<RawModels<'a>> {
     ensure!(
         package
             .get_block(&block.name)
@@ -99,13 +140,6 @@ pub fn emit_project_as(
         }
         names.insert(graph.name.clone(), name.clone());
     }
-    for symbol in shared_names.keys() {
-        ensure!(
-            names.contains_key(symbol),
-            "no block named '{symbol}' in the hierarchy of '{}'",
-            block.name
-        );
-    }
     let callees = xlsynth_pir::block_invoke_inline::BlockInvokeInliner::new(package)
         .map_err(anyhow::Error::msg)?;
     let files = blocks
@@ -117,7 +151,11 @@ pub fn emit_project_as(
             Ok((module_path(&module), source))
         })
         .collect::<Result<_>>()?;
-    Ok(LeanBlockBundle { files })
+    Ok(RawModels {
+        bundle: LeanBlockBundle { files },
+        blocks,
+        names,
+    })
 }
 
 impl LeanBlockBundle {

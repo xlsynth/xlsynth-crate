@@ -303,15 +303,31 @@ pub fn bx_to_lean_command() -> Command {
                 .long("link-dslx")
                 .value_name("MODULE.x")
                 .conflicts_with("link-ir")
-                .help("Compile a DSLX module to implement BX extern functions and retain their declared types"),
+                .help("Implement BX extern functions from DSLX. --output-dir also retains supported source signatures"),
         )
         .arg(
             Arg::new("output-dir")
                 .long("output-dir")
                 .value_name("NEW_DIR")
                 .value_parser(value_parser!(PathBuf))
-                .required(true)
-                .help("Create a new directory for the five Lean modules"),
+                .required_unless_present("project-dir")
+                .help("Create a new directory for the five Lean modules of a single leaf block"),
+        )
+        .arg(crate::ir_block_to_lean::block_name_arg())
+        .arg(
+            Arg::new("bx-module")
+                .long("bx-module")
+                .value_name("MODULE")
+                .requires("project-dir")
+                .help("Dotted source module name when exporting a library directly (e.g. ip.parts). Defaults to the file stem"),
+        )
+        .arg(
+            Arg::new("project-dir")
+                .long("project-dir")
+                .value_name("DIR")
+                .value_parser(value_parser!(PathBuf))
+                .conflicts_with("output-dir")
+                .help("Write importable physical and typed models for the selected block and its children, reusing identical sources"),
         )
 }
 
@@ -827,14 +843,14 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
 ///
 /// The UTF-8 stem of the BX input path supplies its public module name.
 /// For example, a block `stepper` in `chip.bx` is callable as
-/// `XLS.chip.stepper`. Emission must succeed before the command creates the
-/// output directory.
+/// `XLS.chip.stepper` in the five-file leaf export. Shared projects use
+/// independent per-block namespaces.
 pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let compiled = with_bx_input(matches, config, |input| {
-        let bx_name = input
-            .path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
+        let bx_name = matches
+            .get_one::<String>("bx-module")
+            .map(String::as_str)
+            .or_else(|| input.path.file_stem().and_then(|stem| stem.to_str()))
             .context("BX input requires a UTF-8 module name")?;
         let reset = ResetBehavior {
             active_low: matches.get_flag("reset-active-low"),
@@ -859,18 +875,25 @@ pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Res
         Ok(compiled)
     })?;
     let top = matches.get_one::<String>("top").map(String::as_str);
-    let bundle = compiled.emit_readable(top)?;
-    let directory = matches
-        .get_one::<PathBuf>("output-dir")
-        .expect("clap requires NEW_DIR");
-    fs::create_dir(directory)
-        .with_context(|| format!("creating new output directory '{}'", directory.display()))?;
-    for (name, text) in bundle.files {
-        let path = directory.join(name);
-        fs::write(&path, text)
-            .with_context(|| format!("writing generated Lean module '{}'", path.display()))?;
+    if let Some(root) = matches.get_one::<PathBuf>("project-dir") {
+        let names = crate::ir_block_to_lean::project_names(matches)?;
+        compiled
+            .emit_readable_project_as(top, &names)?
+            .write_shared(root)
+    } else {
+        let bundle = compiled.emit_readable(top)?;
+        let directory = matches
+            .get_one::<PathBuf>("output-dir")
+            .expect("clap requires --output-dir or --project-dir");
+        fs::create_dir(directory)
+            .with_context(|| format!("creating new output directory '{}'", directory.display()))?;
+        for (name, text) in bundle.files {
+            let path = directory.join(name);
+            fs::write(&path, text)
+                .with_context(|| format!("writing generated Lean module '{}'", path.display()))?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Optimizes the selected BX block and maps its sequential design to the

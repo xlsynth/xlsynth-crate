@@ -107,12 +107,28 @@ to prove a leaf before building either of its parents.
 ```rust
 let reg = xlsynth_lean::block::select_block(&package, Some("Reg"))?;
 xlsynth_lean::block::emit_project(&package, reg)?.write_shared(root)?;
+// For checked BX, export both physical and source-typed interfaces.
+compiled_bx.emit_readable_project(Some("Swap"))?.write_shared(root)?;
 ```
 
 Each concrete definition has its own module. For example, `XlsRaw.Swap`
 imports `XlsRaw.Reg` once, and its state contains separate `left` and
-`right` register states. To map linked symbols to shared names, use
-`emit_project_as`.
+`right` register states. The typed counterparts live under `XlsTyped`.
+Use `raw_module` and `typed_module` to get the import names. To map
+linked symbols to shared names, use `emit_project_as` or
+`emit_readable_project_as`. For example, BX may number two specializations
+of a generic block in a different order in each compilation. Map both
+symbols for the eight-bit specialization to `Delay8`. Typed projects
+also import checked interface types and their codecs. Internal helper calls
+use physical types. The five-file leaf interface below also exposes checked
+source helpers.
+
+A shared BX struct name includes the declaring module of each named
+argument. For example, `XLS.lib.«Wrap<storage::Packet>»` has the same
+name when compiled in `storage` and when imported by another design.
+Transparent aliases of that packet select the same wrapper. Typed state
+uses BX register names even when the IR renames a register to keep a port
+name. For example, `encodeState` can map `out` to `out__1`.
 
 Build `XlsynthLean.IR` and the bundle files in their supplied order. Put
 handwritten properties in a separate file importing the model they describe.

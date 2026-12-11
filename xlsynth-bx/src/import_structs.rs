@@ -22,7 +22,7 @@ use crate::check::MAX_ELABORATION_DEPTH;
 use crate::dslx_import::TypeWitness;
 use crate::parser::outline::ToBitsDerive;
 use crate::parser::parse_value_type;
-use crate::typed::{BoundParametricValue, CheckedEnum};
+use crate::typed::{BoundParametricArgument, BoundParametricValue, CheckedEnum};
 pub(crate) use binding_types::{
     FunctionAnnotation, FunctionAnnotationCache, FunctionAnnotationPlan,
 };
@@ -84,23 +84,49 @@ pub(crate) struct CapturedSources {
     pub(crate) modules: BTreeSet<String>,
 }
 
-/// Checked DSLX annotations grouped by concrete BX struct name and written
-/// type.
+/// Source identities for concrete structs in a linked, checked BX module.
 ///
 /// One spelling (such as `words::Word<N>`) can have several concrete instances.
 /// Conversely, distinct aliases can name the same concrete struct.
 #[derive(Default)]
 pub struct LinkedStructs {
     by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+    pub(crate) specializations: BTreeMap<String, BxSpecialization>,
+    /// A DSLX record or enum can be exposed under an alias from another
+    /// module. Keep the declaring name when the checked key differs.
+    pub(crate) declaring_names: BTreeMap<String, String>,
+}
+
+/// Bindings include defaults and parameters that appear in no field.
+pub(crate) struct BxSpecialization {
+    pub(crate) template: String,
+    pub(crate) arguments: Vec<BoundParametricArgument>,
 }
 
 impl LinkedStructs {
+    fn record_declaration(&mut self, key: &str, subject: &str, identifier: &str) {
+        let declaration = format!("{subject}::{identifier}");
+        if key != declaration {
+            self.declaring_names.insert(key.to_owned(), declaration);
+        }
+    }
+
     /// Look up a written BX annotation alongside the type it resolved to.
     pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
         let Type::Named(name) = checked else {
             return None;
         };
         self.by_instance.get(name)?.get(&written.to_string())
+    }
+
+    /// Obtain a checked witness for a concrete DSLX struct when a generic
+    /// parameter has no written import spelling. Use its resolved native
+    /// type, since the annotation itself may be one of several aliases.
+    pub fn instance_witness(&self, checked: &Type) -> Option<&crate::LinkedStruct> {
+        let Type::Named(name) = checked else {
+            return None;
+        };
+        self.by_instance.get(name)?.values().next()
     }
 }
 
@@ -1284,6 +1310,11 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 subject.unwrap_or(&owner)
             )
         });
+        if template.is_none()
+            && let Some(types) = &mut self.written_types
+        {
+            types.record_declaration(&name, subject.unwrap_or(&owner), &identifier);
+        }
         let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
             self.parametric_instances.insert(

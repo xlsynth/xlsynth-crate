@@ -2,11 +2,16 @@
 
 import Std
 
-/-! Operations shared by generated Lean models, including XLS bit packing and array bounds.
+/-! Operations shared by generated Lean models, including block runs, bit packing and array bounds.
 The array lemmas relate the raw model's index and update operations to the vector operations
 used in readable block equations. -/
 
 namespace XlsynthLean.IR
+
+/-- State after `t` edges. Cycle `t` observes this state together with `xs t`. -/
+def run (step : σ → ι → σ) (initial : σ) (xs : Nat → ι) : Nat → σ
+  | 0 => initial
+  | t + 1 => step (run step initial xs t) (xs t)
 
 /-- The LSB-first bit layout used at the evaluator boundary and by aggregate one-hot select. -/
 class Packed (α : Type) where
