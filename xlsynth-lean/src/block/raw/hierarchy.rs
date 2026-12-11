@@ -232,7 +232,11 @@ impl Model {
                         .or_insert_with(Vec::new)
                         .push(NodeRef { index });
                 }
-                _ => { /* Other nodes do not connect instance ports. */ }
+                _ => {
+                    // Only instance input and output nodes identify port
+                    // connections. Other nodes can drive those inputs and
+                    // remain in the graph for scheduling and Lean generation.
+                }
             }
         }
         let declared = block.source_block;
