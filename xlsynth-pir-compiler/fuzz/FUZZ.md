@@ -15,23 +15,27 @@ requires a satisfiable domain followed by an unsatisfiable mismatch query.
 A satisfying model reports named inputs, initial output bytes, status,
 expected and actual fields, PIR and CLIF. For blocks it includes the original
 block. Unsupported instructions, including unused potentially trapping ones,
-cannot pass. Z3 gets a ten-second soft limit per query. Unknown or timeout
-rejects the sample in libFuzzer. Unsupported cases and failures stop fuzzing
-so unexpected changes to the generated subset are visible.
+cannot pass. Each program gets a fresh in-process Bitwuzla solver with a
+ten-second limit per query and a 512 MB memory limit. An unknown result,
+including a timeout, rejects the sample in libFuzzer. Unsupported cases
+and failures stop fuzzing so changes to the generated subset are visible.
 
 ### Running and replaying
 
-With Z3 on `PATH`, run from `xlsynth-pir-compiler`. Use a new directory for
-saved seeds. Directory replay reads all files in a flat corpus. Replay prints
-JSON counts and exits unsuccessfully on any non-proof or an empty corpus.
+Run from `xlsynth-pir-compiler` with the Bitwuzla library available to the
+linker and runtime loader. To build Bitwuzla from source, substitute
+`with-bitwuzla-built` for `with-bitwuzla-system`. No solver executable is
+required. Use a new directory for saved seeds. Directory replay reads all
+files in a flat corpus. Replay prints JSON counts and exits unsuccessfully
+on any non-proof or an empty corpus.
 
 ```sh
-cargo run --manifest-path fuzz/Cargo.toml --example replay_clif -- --seed 0 --count 100 --save-dir /path/to/corpus
-cargo run --manifest-path fuzz/Cargo.toml --example replay_clif -- /path/to/corpus
-cargo run --manifest-path fuzz/Cargo.toml --example replay_clif -- /path/to/corpus/7.bin
-cargo run --manifest-path fuzz/Cargo.toml --example replay_clif -- /path/to/corpus --shift-coverage /path/to/shifts.csv
-cargo fuzz run --sanitizer none fuzz_pir_clif_equiv /path/to/corpus -- -runs=200 -max_len=1025
-cargo test --manifest-path fuzz/Cargo.toml --lib -- --nocapture
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- --seed 0 --count 100 --save-dir /path/to/corpus
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- /path/to/corpus
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- /path/to/corpus/7.bin
+cargo run --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --example replay_clif -- /path/to/corpus --shift-coverage /path/to/shifts.csv
+cargo fuzz run --sanitizer none --features with-bitwuzla-system fuzz_pir_clif_equiv /path/to/corpus -- -runs=200 -max_len=1025
+cargo test --manifest-path fuzz/Cargo.toml --features with-bitwuzla-system --lib --example replay_clif -- --nocapture
 ```
 
 Even seeds select functions, odd seeds select blocks. The raw corpus contains
@@ -97,7 +101,7 @@ shift guard and narrowing a shift count before the bounds check.
   value. This module issues the only solver assertion, the mismatch.
 
 The proof also relies on the PIR encoder, Cranelift verifier and ISLE
-specifications, solver interface and Z3. Generation and coverage reporting
+specifications, solver interface and Bitwuzla. Generation and coverage reporting
 do not supply assumptions to the proof.
 
 ### Reading replay coverage

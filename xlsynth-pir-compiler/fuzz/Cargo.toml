@@ -21,7 +21,7 @@ cranelift-isle = "0.132.0"
 rand = "0.8"
 rand_pcg = "0.3"
 serde = { version = "1", features = ["derive"] }
-xlsynth-prover = { path = "../../xlsynth-prover", version = "0.91.0", features = ["with-easy-smt"] }
+xlsynth-prover = { path = "../../xlsynth-prover", version = "0.91.0", optional = true }
 # Match the other fuzz packages' xlsynth features for shared build reuse.
 xlsynth = { path = "../../xlsynth", version = "0.91.0" }
 xlsynth-pir-compiler = { path = "..", version = "0.91.0" }
@@ -34,9 +34,21 @@ cargo_metadata = "0.23"
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 
+[features]
+# The feature Cargo suggests for the gated targets must also enable the
+# bindings. The built variant additionally vendors the native library.
+has-bitwuzla = ["dep:xlsynth-prover", "xlsynth-prover/with-bitwuzla-system"]
+with-bitwuzla-system = ["has-bitwuzla"]
+with-bitwuzla-built = ["has-bitwuzla", "xlsynth-prover/with-bitwuzla-built"]
+
+[[example]]
+name = "replay_clif"
+required-features = ["has-bitwuzla"]
+
 [[bin]]
 name = "fuzz_pir_clif_equiv"
 path = "fuzz_targets/fuzz_pir_clif_equiv.rs"
+required-features = ["has-bitwuzla"]
 test = false
 doc = false
 

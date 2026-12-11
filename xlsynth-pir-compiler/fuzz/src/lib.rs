@@ -5,6 +5,8 @@
 //! measures their observable fan-in. This crate selects a supported subset
 //! and accumulates those measurements only for programs that prove.
 
+#![cfg(feature = "has-bitwuzla")]
+
 mod operand_widths;
 pub mod validate;
 
