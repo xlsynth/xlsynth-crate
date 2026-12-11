@@ -5,6 +5,17 @@ use std::path::Path;
 use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
 
 #[test]
+fn tracker_sequence_wraps_and_retires_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_sequence_test",
+        &[
+            "full_ring_from_nonzero_cursor",
+            "simultaneous_return_and_allocation",
+        ],
+    )
+}
+
+#[test]
 fn tracker_freelist_recycles_and_stages_ids() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "tracker_freelist_test",

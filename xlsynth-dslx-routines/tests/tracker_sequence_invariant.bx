@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_sequence_block::br_tracker_sequence;
+
+// Keep the actual accepted IDs in a FIFO. Only deallocation advances the
+// reference sequence number at its head. Check every port even during later
+// resets, whose edges discard the queue and restart the sequence at zero.
+block ordered_ownership<N: u32, A: u32, W: u32>
+    (clk, budget: bits[ceillog2(A + 1)], valid: bool, size: bits[ceillog2(A + 1)]) -> bool {
+    reg live: bits[W][N] = zero!<bits[W][N]>();
+    reg used: u32 = 0;
+    reg head: u32 = 0;
+
+    // Preserve every legal release and leave size unconstrained when invalid.
+    let release = valid && size != 0 && (size as u32) <= A && (size as u32) <= used;
+    let ports = br_tracker_sequence<N, A, W>(budget, release, size);
+    let returned = if release { size as u32 } else { 0 };
+    let sendable = ports.alloc_sendable as u32;
+    let taken = if (budget as u32) < sendable { budget as u32 } else { sendable };
+    let retained = used - returned;
+    head := (head + returned) % N;
+    used := retained + taken;
+    live := map(0..N, |i| {
+        if i < retained { live[i + returned] }
+        else if i < retained + taken { ports.alloc_entry_id[i - retained] }
+        else { 0 }
+    });
+
+    let ordered = for (i, ok): (u32, bool) in 0..N {
+        ok && (i >= used || live[i] == ((head + i) % N) as bits[W])
+    }(true);
+    // Even an ID being retired now must be absent from the offered prefix.
+    // Consecutive positions modulo N also ensure distinct IDs within a beat.
+    let offers = for (i, ok): (u32, bool) in 0..A {
+        let id = ports.alloc_entry_id[i];
+        let unused = for (j, unused): (u32, bool) in 0..N {
+            unused && (j >= used || live[j] != id)
+        }(true);
+        ok && (i >= sendable || unused) && id == ((head + used + i) % N) as bits[W]
+    }(true);
+
+    reg unaccepted: u32 = 0;
+    unaccepted := sendable - taken;
+    let free = N - used;
+    let expected = if free < A { free } else { A };
+    head < N && used <= N && ordered && offers &&
+    (ports.allocated_entry_count as u32) == used && (ports.free_entry_count as u32) == free &&
+    sendable == expected && sendable >= unaccepted
+}
+
+#[invariant]
+block default_single(clk, rst, budget: u1, valid: bool, size: u1) -> bool {
+    let ok = ordered_ownership<2, 1, 1>(budget, valid, size);
+    ok
+}
+
+#[invariant]
+block wide_ids(clk, rst, budget: u2, valid: bool, size: u2) -> bool {
+    let ok = ordered_ownership<5, 2, 8>(budget, valid, size);
+    ok
+}
+
+#[invariant]
+block odd_full_ring(clk, rst, budget: u2, valid: bool, size: u2) -> bool {
+    let ok = ordered_ownership<3, 3, 2>(budget, valid, size);
+    ok
+}
+
+#[invariant]
+block even_full_ring(clk, rst, budget: u3, valid: bool, size: u3) -> bool {
+    let ok = ordered_ownership<4, 4, 2>(budget, valid, size);
+    ok
+}
