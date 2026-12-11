@@ -13,7 +13,7 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
 
-use super::proof_bounds::TransitionChecks;
+use super::proof_bounds::{Choice, TransitionChecks};
 use super::quickcheck::Stimulus;
 use super::{TestAction, TestIterable, TestProgram, TestStep, input_name};
 use crate::ast::SourcePosition;
@@ -63,14 +63,41 @@ pub(super) fn check_block_expansion(package: &Package, entry: &str) -> Result<()
     Ok(())
 }
 
-/// Build a property over the stimulus parameters followed by the initial
-/// registers.
+/// Describe solver assignments in frame and call-site order. An assignment
+/// only affects execution if the corresponding marked access is out of range.
+pub(super) fn describe_choices(choices: &[Choice], values: &[IrValue]) -> String {
+    let assignments = values
+        .iter()
+        .enumerate()
+        .map(|(i, value)| {
+            let frame = i / choices.len();
+            let id = choices[i % choices.len()].node_id;
+            format!("frame {frame} node {id}={value}")
+        })
+        .collect::<Vec<_>>();
+    format!("arbitrary values: [{}]", assignments.join(", "))
+}
+
+/// Tag failing models so ordinary failures take precedence over bounds
+/// violations. For any failing assignment, exactly one tag falsifies the
+/// query. Universally quantifying the tag therefore preserves validity.
+pub(super) fn tag_counterexample(
+    builder: &mut FnBuilder,
+    holds: BValue,
+    ordinary: BValue,
+) -> Result<BValue, BuilderError> {
+    let bounds_only = builder.append_param("bounds_only", Type::Bits(1))?;
+    let wrong_tag = builder.ne(ordinary, bounds_only)?;
+    builder.or(holds, wrong_tag)
+}
+
+/// Build a property over stimulus, initial registers and fresh choices.
 pub(super) fn lower_property(
     program: &TestProgram,
     transition: &BlockTransition,
     domains: &[Stimulus],
     transition_package: &Package,
-    checks: TransitionChecks,
+    checks: &TransitionChecks,
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
     check_schedule(&program.steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
@@ -165,13 +192,19 @@ pub(super) fn lower_property(
     let transition_fn = transition_package
         .get_top_fn()
         .ok_or("missing proof transition function")?;
-    let transition_work = expanded_node_visits(transition_package, &transition_fn.name)?
-        .saturating_add(frame.len())
+    let mut transition_work = expanded_node_visits(transition_package, &transition_fn.name)?
+        .saturating_add(transition_fn.params.len())
         .saturating_add(transition.outputs.len())
         .saturating_add(transition.registers.len());
+    if !checks.choices.is_empty() {
+        transition_work = transition_work
+            .saturating_mul(2)
+            .saturating_add(checks.choice_work());
+    }
     let mut execution = SymbolicExecution {
         builder,
         frame,
+        frame_number: 0,
         port_indices,
         inactive_reset,
         reset_index,
@@ -182,6 +215,7 @@ pub(super) fn lower_property(
         signature: InvokeSignature::from_function(transition_fn).map_err(|e| e.to_string())?,
         settled: None,
         predicates: Vec::new(),
+        comparisons: Vec::new(),
         transition_work,
         work_left,
     };
@@ -315,54 +349,106 @@ fn charge(
     Ok(())
 }
 
-/// The current test-port drives and registers are SSA values in the property
-/// function.
-struct SymbolicExecution {
+/// Pre-edge outputs and next registers from the two transition calls.
+#[derive(Clone, Copy)]
+pub(super) struct Settled {
+    pub(super) normal: BValue,
+    pub(super) arbitrary: Option<BValue>,
+}
+
+/// Invoke the transition with shared inputs and state. Fresh choices for
+/// this frame are enabled only in the second call. Without choices, one
+/// call suffices.
+pub(super) fn invoke_pair(
+    builder: &mut FnBuilder,
+    signature: &InvokeSignature,
+    frame: &[BValue],
+    choices: &[Choice],
+    frame_number: usize,
+) -> Result<Settled, BuilderError> {
+    if choices.is_empty() {
+        return Ok(Settled {
+            normal: builder.invoke_with_signature(signature, frame)?,
+            arbitrary: None,
+        });
+    }
+    let mut args = Vec::with_capacity(frame.len() + 1 + choices.len());
+    args.extend_from_slice(frame);
+    args.push(builder.literal(IrValue::bool(false))?);
+    for (index, choice) in choices.iter().enumerate() {
+        let name = format!("bx_choice_{frame_number}_{index}");
+        args.push(builder.append_param(&name, choice.ty.clone())?);
+    }
+    let normal = builder.invoke_with_signature(signature, &args)?;
+    args[frame.len()] = builder.literal(IrValue::bool(true))?;
+    let arbitrary = builder.invoke_with_signature(signature, &args)?;
+    Ok(Settled {
+        normal,
+        arbitrary: Some(arbitrary),
+    })
+}
+
+/// Both executions share the drives and current registers. Each sampled
+/// value and every register committed on an edge must agree, so the same
+/// frame represents both executions up to their first difference.
+struct SymbolicExecution<'a> {
     builder: FnBuilder,
     frame: Vec<BValue>,
+    frame_number: usize,
     port_indices: Vec<usize>,
     inactive_reset: BValue,
     reset_index: usize,
     active_low: bool,
     input_count: usize,
     output_count: usize,
-    checks: TransitionChecks,
+    checks: &'a TransitionChecks,
     signature: InvokeSignature,
-    settled: Option<BValue>,
+    settled: Option<Settled>,
     predicates: Vec<BValue>,
+    comparisons: Vec<BValue>,
     transition_work: usize,
     work_left: usize,
 }
 
-impl SymbolicExecution {
+impl SymbolicExecution<'_> {
     /// Reuse the same observation for all samples of an unchanged frame.
-    fn settle(&mut self, position: SourcePosition) -> Result<BValue, BuilderError> {
+    fn settle(&mut self, position: SourcePosition) -> Result<Settled, BuilderError> {
         if let Some(value) = self.settled {
             return Ok(value);
         }
         charge(&mut self.work_left, self.transition_work, position)?;
-        let value = self
-            .builder
-            .invoke_with_signature(&self.signature, &self.frame)?;
+        let value = invoke_pair(
+            &mut self.builder,
+            &self.signature,
+            &self.frame,
+            &self.checks.choices,
+            self.frame_number,
+        )?;
+        self.frame_number += 1;
         self.settled = Some(value);
         Ok(value)
     }
 
-    /// Check the contracts of the field actually sampled on this path. Other
-    /// outputs can belong to later statements or skipped branches.
-    fn sample_field(
+    /// Require identical observations only on paths that execute this step.
+    /// Until the first divergence all drives and branch decisions agree, so
+    /// the normal value can drive the shared testbench for both executions.
+    fn compare(
         &mut self,
-        tuple: BValue,
-        index: usize,
+        normal: BValue,
+        arbitrary: BValue,
         guard: Option<BValue>,
         position: SourcePosition,
-    ) -> Result<BValue, BuilderError> {
-        if let Some(offset) = self.checks.bounds_offset {
-            charge(&mut self.work_left, 1, position)?;
-            let in_bounds = self.builder.tuple_index(tuple, offset + index)?;
-            self.assert(in_bounds, guard)?;
+    ) -> Result<(), BuilderError> {
+        // Zero-bit fields have only one value. In particular, PIR does not
+        // permit an Eq between tokens.
+        if self.builder.get_type(normal)?.checked_bit_count() == Some(0) {
+            return Ok(());
         }
-        self.builder.tuple_index(tuple, index)
+        charge(&mut self.work_left, 1, position)?;
+        let equal = self.builder.eq(normal, arbitrary)?;
+        let agrees = self.guarded(equal, guard)?;
+        self.comparisons.push(agrees);
+        Ok(())
     }
 
     /// An action can sample individual outputs or one tuple captured on entry.
@@ -379,8 +465,13 @@ impl SymbolicExecution {
             })?;
             self.builder.tuple_index(tuple, field)
         } else {
-            let tuple = self.settle(position)?;
-            self.sample_field(tuple, index, guard, position)
+            let settled = self.settle(position)?;
+            let normal = self.builder.tuple_index(settled.normal, index)?;
+            if let Some(tuple) = settled.arbitrary {
+                let arbitrary = self.builder.tuple_index(tuple, index)?;
+                self.compare(normal, arbitrary, guard, position)?;
+            }
+            Ok(normal)
         }
     }
 
@@ -424,36 +515,49 @@ impl SymbolicExecution {
         };
         self.set(self.reset_index, reset);
         let sampled = self.settle(position)?;
-        if let Some(holds) = self
-            .checks
-            .edge_assertion(&mut self.builder, sampled, asserted)?
+        if let Some(holds) =
+            self.checks
+                .edge_assertion(&mut self.builder, sampled.normal, asserted)?
         {
-            charge(
-                &mut self.work_left,
-                1 + usize::from(self.checks.bounds_offset.is_some()),
-                position,
-            )?;
+            charge(&mut self.work_left, 1, position)?;
             self.predicates.push(holds);
+            if let Some(tuple) = sampled.arbitrary {
+                let arbitrary = self
+                    .checks
+                    .edge_assertion(&mut self.builder, tuple, asserted)?
+                    .expect("both transition calls have the same assertion predicate");
+                self.compare(holds, arbitrary, None, position)?;
+            }
         }
         for index in self.input_count..self.frame.len() {
             let field = self.output_count + (index - self.input_count);
-            let next = self.sample_field(sampled, field, None, position)?;
+            let next = self.builder.tuple_index(sampled.normal, field)?;
             self.set(index, next);
+            if let Some(tuple) = sampled.arbitrary {
+                let arbitrary = self.builder.tuple_index(tuple, field)?;
+                self.compare(next, arbitrary, None, position)?;
+            }
+        }
+        if sampled.arbitrary.is_some() {
+            // The next cycle gets fresh choices even in a register-free DUT.
+            self.settled = None;
         }
         self.set(self.reset_index, self.inactive_reset);
         Ok(())
     }
 
-    fn assert(&mut self, condition: BValue, guard: Option<BValue>) -> Result<(), BuilderError> {
-        let holds = match guard {
+    fn guarded(
+        &mut self,
+        condition: BValue,
+        guard: Option<BValue>,
+    ) -> Result<BValue, BuilderError> {
+        match guard {
             Some(guard) => {
                 let skipped = self.builder.not(guard)?;
-                self.builder.or(skipped, condition)?
+                self.builder.or(skipped, condition)
             }
-            None => condition,
-        };
-        self.predicates.push(holds);
-        Ok(())
+            None => Ok(condition),
+        }
     }
 
     /// Both arms use complementary guards derived before either arm changes the
@@ -483,13 +587,15 @@ impl SymbolicExecution {
                 }
                 TestAction::Assert { predicate, .. } => {
                     let holds = operand(*predicate)?;
-                    self.assert(holds, guard)?;
+                    let holds = self.guarded(holds, guard)?;
+                    self.predicates.push(holds);
                 }
                 TestAction::AssertEq { actual, expected } => {
                     let actual = operand(*actual)?;
                     let expected = operand(*expected)?;
                     let equal = self.builder.eq(actual, expected)?;
-                    self.assert(equal, guard)?;
+                    let holds = self.guarded(equal, guard)?;
+                    self.predicates.push(holds);
                 }
                 TestAction::If {
                     condition,
@@ -537,28 +643,44 @@ impl SymbolicExecution {
         Ok(())
     }
 
-    /// Conjoin the path-guarded assertions with logarithmic expression depth.
+    /// Combine reference predicates and guarded observation comparisons.
     fn finish(mut self, legal: BValue, package: &Package) -> Result<Fn, BuilderError> {
         if self.predicates.is_empty() {
             return Err(BuilderError::InvalidOperation(
                 "block QuickCheck is missing its final property".into(),
             ));
         }
-        while self.predicates.len() > 1 {
-            self.predicates = self
-                .predicates
-                .chunks(2)
-                .map(|pair| match pair {
-                    [a, b] => self.builder.and(*a, *b),
-                    [a] => Ok(*a),
-                    _ => unreachable!("chunks are nonempty"),
-                })
-                .collect::<Result<_, _>>()?;
-        }
+        let ordinary = conjunction(&mut self.builder, self.predicates)?;
+        let holds = if self.comparisons.is_empty() {
+            ordinary
+        } else {
+            let equivalent = conjunction(&mut self.builder, self.comparisons)?;
+            self.builder.and(ordinary, equivalent)?
+        };
         let outside_domain = self.builder.not(legal)?;
-        let result = self.builder.or(outside_domain, self.predicates[0])?;
+        let result = self.builder.or(outside_domain, holds)?;
+        let result = if self.checks.choices.is_empty() {
+            result
+        } else {
+            tag_counterexample(&mut self.builder, result, ordinary)?
+        };
         self.builder.build_in_package(result, package)
     }
+}
+
+/// Reduce a nonempty conjunction with logarithmic expression depth.
+fn conjunction(builder: &mut FnBuilder, mut terms: Vec<BValue>) -> Result<BValue, BuilderError> {
+    while terms.len() > 1 {
+        terms = terms
+            .chunks(2)
+            .map(|pair| match pair {
+                [a, b] => builder.and(*a, *b),
+                [a] => Ok(*a),
+                _ => unreachable!("chunks are nonempty"),
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(terms[0])
 }
 
 #[cfg(test)]

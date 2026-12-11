@@ -454,7 +454,7 @@ fn independently_proved_lemma_closes_equivalence() -> Result<()> {
 }
 
 #[test]
-fn assertion_only_bounds_are_checked_off_reset_and_replayed() -> Result<()> {
+fn a_marked_lookup_can_affect_an_assertion_only_off_reset() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("lookup.ir"),
@@ -465,26 +465,30 @@ fn lookup(i: bits[1] id=1) -> bits[1] {
 }
 "#,
     )?;
-    // The lookup always returns true. Its bounds contract is the only way
-    // this assertion can fail. The unobserved output also has a bad index.
+    // The reference lookup always returns true. Only the arbitrary
+    // out-of-range result can falsify the active hardware assertion.
     let source = r#"#![allow(block_reset_signal)]
 extern fn lookup(i: bool) -> bool;
 block monitored(clk, rst) -> bool {
     assert!(lookup(rst), "in_bounds");
-    lookup(true)
+    true
 }"#;
     for polarity in ["--reset-active-low=false", "--reset-active-low=true"] {
         let flags = ["--top=monitored", "--link-ir=lookup.ir", polarity];
         run(dir.path(), source, "bx-prove-invariant", &flags, true)?;
         let broken = source.replace("lookup(rst)", "lookup(!rst)");
         let (_, trace) = run(dir.path(), &broken, "bx-prove-invariant", &flags, false)?;
-        assert!(trace.contains("at cycle 0: IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"), "{trace}");
+        assert!(
+            trace.contains("observable assumed_in_bounds violation"),
+            "{trace}"
+        );
+        assert!(trace.contains("frame 1 node 3=bits[1]:0"), "{trace}");
     }
     Ok(())
 }
 
 #[test]
-fn proves_bounds_inductively_and_replays_a_violation_on_the_last_bounded_edge() -> Result<()> {
+fn proves_bounds_inductively_and_detects_a_changed_final_register() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("lookup.ir"),
@@ -537,14 +541,17 @@ fn lookup(i: bits[2] id=1) -> bits[1] {
         "invariant wrapping ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
     );
     assert!(
-        trace.contains("IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"),
+        trace.contains("observable assumed_in_bounds violation"),
         "{trace}"
     );
+    assert!(trace.contains("power-up registers: ["), "{trace}");
+    assert!(trace.contains("cycle 3: [rst=false]"), "{trace}");
+    assert!(trace.contains("frame 4 node 3=bits[1]:1"), "{trace}");
     Ok(())
 }
 
 #[test]
-fn reports_the_helper_lemma_that_sampled_an_out_of_bounds_lookup() -> Result<()> {
+fn reports_the_solver_model_when_a_marked_lookup_can_change_a_lemma() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("lookup.ir"),
@@ -574,12 +581,12 @@ fn lookup(i: bits[2] id=1) -> bits[1] {
         report,
         "invariant reads ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
     );
-    assert_eq!(
-        trace.lines().next(),
-        Some(
-            "suite.bx:5:9: invariant 'reads' at cycle 0: lemma 'selected': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-        )
+    assert!(
+        trace.contains("observable assumed_in_bounds violation"),
+        "{trace}"
     );
+    assert!(trace.contains("i=bits[2]:3"), "{trace}");
+    assert!(trace.contains("frame 0 node 3=bits[1]:0"), "{trace}");
     Ok(())
 }
 
@@ -934,5 +941,43 @@ pub block root(clk, x: bool) -> bool {
     );
     let (_, err) = check(&["--assertions=safe"], false)?;
     assert!(err.contains("--top <BLOCK>"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn direct_block_proof_compares_data_outputs_and_only_committed_registers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("lookup.ir"),
+        r#"package linked
+fn lookup(i: bits[2] id=1) -> bits[8] {
+  a: bits[8][2] = literal(value=[17, 29], id=2)
+  ret value: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
+}"#,
+    )?;
+    let source = r#"extern fn lookup(i: u2) -> u8;
+block guarded(clk, i: u2) -> u8 {
+    reg saved: u8 = u8:0;
+    let bad = lookup(i);
+    if i < u2:2 { saved := bad; }
+    let result = if i < u2:2 { bad } else { bad ^ bad };
+    result ^ saved
+}"#;
+    let flags = ["--top=guarded", "--link-ir=lookup.ir", "--max-depth=1"];
+    // The out-of-range result cancels at the output and the write is disabled.
+    let (report, _) = run(dir.path(), source, "bx-prove-invariant", &flags, true)?;
+    assert!(report.contains("proved at k=1"), "{report}");
+    for (from, to) in [
+        ("bad ^ bad", "bad"),
+        ("if i < u2:2 { saved := bad; }", "saved := bad;"),
+    ] {
+        let broken = source.replace(from, to);
+        let (_, trace) = run(dir.path(), &broken, "bx-prove-invariant", &flags, false)?;
+        assert!(
+            trace.contains("observable assumed_in_bounds violation"),
+            "{trace}"
+        );
+        assert!(trace.contains("node 3=bits[8]:"), "{trace}");
+    }
     Ok(())
 }

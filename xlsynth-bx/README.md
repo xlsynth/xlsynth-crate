@@ -375,7 +375,9 @@ The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
 on reset edges. Registers without a reset value can start with arbitrary bits.
 For a clockless block the check covers all legal input combinations. A direct
-proof requires at least one assertion. For a parametric design, select a
+proof requires an assertion or an array access marked `assumed_in_bounds`.
+For marked accesses the prover also compares ordinary data outputs and
+committed registers. For a parametric design, select a
 concrete wrapper such as the
 [three-requester grant holder](../xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx).
 From the workspace root, run the following command with `--top grant_holder_3`
@@ -1148,18 +1150,38 @@ in `tick!(rst: drive.reset)` can itself be symbolic.
 
 A property that exceeds the static expansion limit is reported as inconclusive.
 The command continues checking the other properties in the file.
-For `array_index` and `array_update` marked `assumed_in_bounds=true`, the
-solver proves that every index fits its array dimension whenever the test
-samples the expression or clocks a register update that depends on it. This
-includes operations in called functions. A violated bound disproves the
-property even when the sampled values compare equal. Each `tick!()` checks
-inline block assertions and the bounds of their predicates when reset is
-inactive. Merely reading a port does not sample a hardware assertion.
+For IR marked `assumed_in_bounds=true`, BX builds an equivalence miter.
+Two copies of the transition receive the same inputs and current registers.
+The reference clamps out-of-range reads and leaves the array unchanged for
+out-of-range updates. If any index is out of range, the other copy may
+substitute any value of the operation's result type. For an update, this
+means the entire resulting array. In-range operations behave identically.
+
+A single node shares its symbolic value across all its consumers. Different
+calls, loop iterations and frames get independent values. The solver checks
+that the copies agree on samples taken by the test, active hardware
+assertions and every next register value on each tick. If a write is
+disabled or overridden by reset, only the committed value matters.
+An internal register difference fails this check even if the register
+would be overwritten before it reaches an output.
+
+For example, in `if enabled { table[i] } else { u8:0 }`, a marked,
+out-of-range read cannot affect the result if `enabled` is false. Likewise,
+`v ^ v` is zero for every choice of a shared value `v`. An explicit
+assertion that `i` is in range still has to hold whenever it is sampled.
+
 The bounded and inductive provers still reject assertions inside linked IR
 function bodies. Bounded proof also rejects partial-product multiplies
-(`umulp` and `smulp`). A solver counterexample is replayed through the
-concrete BX runner to report the failing observation, clock edge, and stimulus
-trace. The proof covers the edges executed by the property.
+(`umulp` and `smulp`). The proof covers the edges executed by the property.
+
+If a reference assertion or property fails, BX replays the original circuit
+to report the source location, failing check and stimulus trace. This takes
+precedence if the same counterexample also changes an observation.
+
+If only the observability check fails, BX reports the solver's inputs,
+initial state and arbitrary values directly, without replay. The report
+includes all symbolic choices. Only choices at out-of-range accesses can
+affect the result. The report does not identify which observation changed.
 
 ### Clocked invariants and helper lemmas
 
@@ -1257,16 +1279,19 @@ fn parity_equivalence() -> Result<(), String> {
 errors, and searches for imports alongside the fixture and in the supplied
 search paths. For prelinked IR, other reset settings, or bounded checking,
 pass a suite from `prepare_invariant_proofs` to `check_invariant_suite`. Each
-iteration returns the named result, including the replayed trace for a
+iteration returns the named result, including a counterexample for a
 reachable failure.
 
 Concrete trials and bounded proofs check the helpers and the trailing Boolean
-on every sampled cycle. They also check marked array accesses in each sampled
-expression and register update, including updates on the initial reset edge
-and the last edge of a bounded trace. A reachable failure identifies the
-failing predicate or array operation and the stimulus trace. An induction step
-that remains open at the depth limit is inconclusive. The word-level proof
-has the same linked-IR operation limits as bounded clocked QuickChecks.
+on every sampled cycle. Proofs also compare both executions for marked
+array accesses. All committed registers must agree, including on the
+initial reset and the last bounded edge. This lets the prover carry a
+single shared state to the next frame. As in QuickCheck proofs, only
+reference failures trigger a replay of the original circuit. For an
+observability failure alone, BX reports the solver's initial state, input
+frames and arbitrary values for the full query. An induction step that
+remains open at the depth limit is inconclusive. The word-level proof has
+the same linked-IR operation limits as bounded clocked QuickChecks.
 
 For runnable observational equivalence proofs, see the widened accumulator,
 binary versus one-hot detector, and parity machine with an unreachable state.
@@ -1278,7 +1303,7 @@ on a shared input stream. [Observational equivalence case studies](../xlsynth-dr
 | Term | Meaning in BX |
 | --- | --- |
 | Invariant trial | One run of an `#[invariant]` block with a chosen starting register state and a concrete sequence of inputs. `bx-test` generates these values and checks the invariant on each sampled cycle. |
-| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can any legal input make a sampled array index go out of bounds? |
+| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can an out-of-range result change an observation? |
 | Property and predicate | A property is a claim about the circuit. A predicate is a Boolean expression that states a condition, such as `index < u2:3`. |
 | Clocked invariant | A property claimed to hold on every sampled cycle of every legal execution, however long the circuit runs. |
 | Harness | The test circuit BX builds to connect the design, drive its inputs, and expose the expressions the runner or prover needs to observe. |
@@ -1286,22 +1311,15 @@ on a shared input stream. [Observational equivalence case studies](../xlsynth-dr
 | Frame and trace | A frame describes the inputs and current register values at one point in execution. A trace records a starting state and the sequence of inputs and clock edges that follow. |
 | Sample and tick | Sampling reads a value using the current inputs and register state. A tick advances the clock and applies the register updates together. |
 | Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok); }`, the guard is `enabled`. |
-| Proof obligation | A condition the prover must establish. For a marked array access, every index must be smaller than its dimension's length whenever the access is checked. |
+| Proof obligation | A condition the prover must establish. For marked array accesses, arbitrary out-of-range results must leave the observations unchanged. |
 | Bounded model checking (BMC) | Checking whether any legal execution from initialization can violate a property within a specified number of cycles. |
 | Base check and induction step | The base checks the first `k` sampled cycles from legal initialization. The induction step asks whether the property holding for `k` consecutive cycles guarantees it holds on the next one. Together they can prove an invariant for all cycles. |
 | Helper lemma | An additional property marked `#[lemma]`. BX proves the helpers before using them in the main induction step. |
-| Counterexample and replay | A counterexample gives values that make a check fail. For a failure reachable from initialization, replay runs those values through the original circuit to locate the failing check or array access. |
+| Counterexample and replay | A counterexample gives values that make a check fail. BX replays reachable reference failures to locate the failing check. It reports bounds-only counterexamples directly. |
 | Transition function | A function that takes the current inputs and register values and returns the sampled outputs followed by the next register values. |
 | PIR transition package | The transition function and the functions it calls, stored in the project's Rust representation of XLS IR (PIR). |
 | Dependency cone | The operations and operands that feed a particular value. Two outputs of the same block can depend on different array accesses. |
-| Bounds instrumentation | Adding Boolean checks to the proof's transition function and its callees so the prover can verify accesses marked `assumed_in_bounds=true`. |
-| Contract projection | Selecting the Boolean bounds-check field that belongs to a particular output or next register value in the transition's result tuple. |
-
-For example, a transition that returns `(out, next_q)` can return
-`(out, next_q, out_in_bounds, next_q_in_bounds)` in the proof. Sampling
-`out` selects `out_in_bounds`. Clocking the update to `q` selects
-`next_q_in_bounds`. Each selection is a **contract projection**. The
-selected bit says whether all bounds checks associated with that value hold.
+| Equivalence miter | A solver query comparing two executions with shared inputs and state. For marked accesses, one execution allows arbitrary out-of-range results. |
 
 ## Compile and link
 
