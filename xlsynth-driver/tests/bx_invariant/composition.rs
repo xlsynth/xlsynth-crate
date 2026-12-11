@@ -8,13 +8,13 @@ use serde_json::{Value, json};
 
 use super::run;
 
-const REGISTERED_OUTPUTS: &str =
+pub(super) const REGISTERED_OUTPUTS: &str =
     include_str!("../../examples/bx-compositional-invariants/registered_outputs.bx");
-const REGISTERED_PLAN: &str =
+pub(super) const REGISTERED_PLAN: &str =
     include_str!("../../examples/bx-compositional-invariants/registered_outputs.json");
 
 /// Exercise the checked proof rules through the public JSON-file CLI.
-fn run_plan(
+pub(super) fn run_plan(
     dir: &Path,
     source: &str,
     invariant: &str,
@@ -326,6 +326,16 @@ fn transfer_checks_warm_reset_even_after_a_matching_initial_reset() -> Result<()
     });
     let (_, diagnostic) = run_plan(dir.path(), &source, "parent_registered", &plan, false)?;
     assert!(diagnostic.contains("edge correspondence"), "{diagnostic}");
+    // A true intermediate fact cannot replace the generated register
+    // equality on a later asserted reset edge.
+    plan["transfers"]["registered"]["edge_correspondence"] = json!({"groups":[
+        {"registers":["output_q"], "proof":{"rule":"Have", "fact":{"ref":"current.child.property"}}}
+    ]});
+    let (_, diagnostic) = run_plan(dir.path(), &source, "parent_registered", &plan, false)?;
+    assert!(
+        diagnostic.contains("output_q") && diagnostic.contains("Have continuation"),
+        "{diagnostic}"
+    );
     Ok(())
 }
 

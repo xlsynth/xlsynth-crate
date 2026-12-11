@@ -6,6 +6,7 @@
 //! independently before certifying any transfer of their observations.
 
 mod check;
+mod index_domain;
 mod induct;
 mod rules;
 mod terms;
@@ -25,7 +26,7 @@ pub use check::{
 use induct::query_name;
 pub use rules::{Rule, Sample, Theorem};
 pub use terms::{Bindings, ProofEnvironment, ProofExpr};
-pub use transfer::{FixedIndex, History, Transfer};
+pub use transfer::{EdgeCorrespondence, FixedIndex, History, RegisterGroup, Transfer};
 
 /// A proof strategy for the original Boolean result of one clocked invariant.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]

@@ -782,8 +782,8 @@ mod tests {
     use super::*;
     use crate::empty_package;
     use crate::invariant_prover::{
-        InvariantMode, InvariantQueryResult, InvariantResult, ProofExpr, Rule, Subgoals,
-        check_invariant,
+        EdgeCorrespondence, FixedIndex, InvariantMode, InvariantQueryResult, InvariantResult,
+        ProofExpr, RegisterGroup, Rule, Subgoals, Transfer, check_invariant,
     };
     use std::num::NonZeroUsize;
     use xlsynth_pir::IrBits;
@@ -1101,6 +1101,82 @@ block check(clk, i: bool, ok: bool) -> bool {
             trace.contains("at cycle 1: lemma 'ready' is false"),
             "{trace}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_child_expansion_is_budgeted_per_edge_leaf() -> Result<(), String> {
+        let source = r#"
+#[invariant] block parent(clk) -> bool { true }
+#[invariant] block child(clk) -> bool {
+    reg q: bool;
+    q := q;
+    true
+}"#;
+        let suite = prepare_invariant_proofs(
+            source,
+            Path::new("budget.bx"),
+            empty_package("budget"),
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )?;
+        let mut proofs = suite.properties.into_iter().map(|case| case.proof);
+        let mut parent = proofs.next().unwrap()?;
+        let mut child = proofs.next().unwrap()?;
+        // The watched frame and one selected frame fit. Charging both
+        // branches' selected frames to the same query would exceed the limit.
+        child.frame_work = MAX_PROOF_WORK / 3 + 1;
+        parent.children.insert("child".into(), child);
+
+        let literal = |value: &str| ProofExpr::Literal {
+            literal: value.into(),
+        };
+        let select = |value| Rule::UseCurrentChild {
+            indices: BTreeMap::from([("i".into(), literal(value))]),
+        };
+        let transfer = Transfer {
+            child: "child".into(),
+            state: BTreeMap::from([(
+                "q".into(),
+                ProofExpr::Ref {
+                    name: "index.i".into(),
+                },
+            )]),
+            inputs: BTreeMap::new(),
+            history: BTreeMap::new(),
+            matching: None,
+            indices: BTreeMap::from([(
+                "i".into(),
+                FixedIndex {
+                    ty: "bits[1]".into(),
+                    actual: literal("bits[1]:0"),
+                    valid: None,
+                },
+            )]),
+            edge_correspondence: EdgeCorrespondence {
+                groups: vec![RegisterGroup {
+                    registers: vec!["q".into()],
+                    proof: Rule::Have {
+                        fact: literal("bits[1]:1"),
+                        proof: Box::new(select("bits[1]:0")),
+                        then: Box::new(select("bits[1]:1")),
+                    },
+                }],
+            },
+            fact: literal("bits[1]:1"),
+        };
+        parent.tactic = Some(InvariantTactic::Induct {
+            spdx: None,
+            lemmas: Vec::new(),
+            subgoals: Default::default(),
+            theorems: BTreeMap::new(),
+            transfers: BTreeMap::from([("indexed".into(), transfer)]),
+        });
+        let result = check_invariant(&parent, InvariantMode::Induction, NonZeroUsize::MIN, |_| {
+            Ok(InvariantQueryResult::Proved)
+        })?;
+        assert_eq!(result, InvariantResult::Proved { depth: 1 });
         Ok(())
     }
 

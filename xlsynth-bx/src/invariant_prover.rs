@@ -13,8 +13,9 @@ use crate::{
     BxInvariantSuite, ImportOptions, ResetBehavior, empty_package, prepare_invariant_proofs,
 };
 pub use xlsynth_prover::clocked_tactics::{
-    FixedIndex, History, InvariantMode, InvariantQueryResult, InvariantResult, InvariantTactic,
-    ProofExpr, Rule, Sample, Subgoals, Theorem, Transfer, check_invariant,
+    EdgeCorrespondence, FixedIndex, History, InvariantMode, InvariantQueryResult, InvariantResult,
+    InvariantTactic, ProofExpr, RegisterGroup, Rule, Sample, Subgoals, Theorem, Transfer,
+    check_invariant,
 };
 
 /// A root invariant named by its BX declaration and its optional proof tactic.
