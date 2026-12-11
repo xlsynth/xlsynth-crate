@@ -267,6 +267,15 @@ fn tracker_reorder_buffer_ctrl_1r1w_preserves_order_and_read_credits() {
 }
 
 #[test]
+fn tracker_reorder_buffer_flops_refines_queue_from_arbitrary_payloads() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_reorder_buffer_flops_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn tracker_sequence_allocates_distinct_free_ids_in_order() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_sequence_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

@@ -67,6 +67,10 @@ pub const TRACKER_REORDER_BUFFER_CTRL_1R1W_DSLX: &str =
     include_str!("dslx/tracker_reorder_buffer_ctrl_1r1w.x");
 pub const TRACKER_REORDER_BUFFER_CTRL_1R1W_BLOCK_BX: &str =
     include_str!("dslx/tracker_reorder_buffer_ctrl_1r1w_block.bx");
+pub const TRACKER_REORDER_BUFFER_FLOPS_DSLX: &str =
+    include_str!("dslx/tracker_reorder_buffer_flops.x");
+pub const TRACKER_REORDER_BUFFER_FLOPS_BLOCK_BX: &str =
+    include_str!("dslx/tracker_reorder_buffer_flops_block.bx");
 pub const TRACKER_FREELIST_DSLX: &str = include_str!("dslx/tracker_freelist.x");
 pub const TRACKER_FREELIST_BLOCK_BX: &str = include_str!("dslx/tracker_freelist_block.bx");
 pub const TRACKER_LINKED_LIST_CTRL_DSLX: &str = include_str!("dslx/tracker_linked_list_ctrl.x");
@@ -498,6 +502,20 @@ pub fn tracker_reorder_buffer_ctrl_1r1w_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/tracker_reorder_buffer_ctrl_1r1w_block.bx"
+    ))
+}
+
+pub fn tracker_reorder_buffer_flops_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_reorder_buffer_flops.x"
+    ))
+}
+
+pub fn tracker_reorder_buffer_flops_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_reorder_buffer_flops_block.bx"
     ))
 }
 
