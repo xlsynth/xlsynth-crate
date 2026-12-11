@@ -365,6 +365,7 @@ pub enum CheckedStmtKind {
     /// Drive a deferred wire.
     DriveWire {
         name: String,
+        source_name: String,
         value: TypedExpr,
         span: Option<SourceSpan>,
     },

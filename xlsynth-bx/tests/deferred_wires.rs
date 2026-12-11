@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercise deferred connections across BX block boundaries and check how
+//! combinational cycles are traced back to their source.
+
 mod support;
 
 use std::error::Error;
@@ -10,7 +13,7 @@ use support::search_paths;
 use tempfile::tempdir;
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, check_source_file_with_options, compile, empty_package,
-    lower_module,
+    lower_module, run_tests,
 };
 use xlsynth_codegen::{BlockCodegenOptions, emit_system_verilog};
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
@@ -110,6 +113,59 @@ pub block pipeline(clk, push_valid: bool, push_data: u8, pop_ready: bool) -> Flo
 }
 
 #[test]
+fn nested_unrolls_give_each_child_its_own_deferred_input() -> Result<(), String> {
+    let source = r#"
+block delay<T>(clk, data: T) -> T {
+    reg q: T = zero!();
+    q := data;
+    q
+}
+
+pub block totals(clk, data: u8[2]) -> u8[2] {
+    unroll_map! x in data {
+        let next: u8;
+        let total = delay(next);
+        let delayed = unroll_for! (_, acc) in u32:0..u32:2 {
+            let next: u8;
+            let buffered = delay(next);
+            next = acc;
+            buffered
+        }(x);
+        next = total + delayed;
+        total
+    }
+}
+
+#[test] block independent_lanes() {
+    reg data: u8[2];
+    let sums = totals(data);
+    tick!(rst: true);
+    data := [1, 7];
+    tick!();
+    assert_eq(sums, u8[2]:[0, 0]);
+    data := [2, 3];
+    tick!();
+    assert_eq(sums, u8[2]:[0, 0]);
+    tick!();
+    assert_eq(sums, u8[2]:[1, 7]);
+    tick!();
+    assert_eq(sums, u8[2]:[3, 10]);
+}
+"#;
+    let report = run_tests(
+        source,
+        Path::new("lanes.bx"),
+        empty_package("lanes"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+    )?;
+    assert_eq!(report.tests.len(), 1);
+    assert_eq!(report.tests[0].failure, None);
+    Ok(())
+}
+
+#[test]
 fn deferred_aggregate_wires_can_drive_earlier_expressions() -> Result<(), Box<dyn Error>> {
     let source = r#"
 #[allow(combinational_block)]
@@ -161,6 +217,59 @@ fn deferred_wires_require_one_driver_of_the_declared_type() {
 }
 
 #[test]
+fn unrolled_wire_drivers_are_local_and_single_assignment() {
+    for (drivers, output, expected) in [
+        ("", "lanes[0]", "let 'lanes': wire 'signal' has no driver"),
+        (
+            "signal = x; signal = x;",
+            "lanes[0]",
+            "let 'lanes': multiple drivers for wire 'signal'",
+        ),
+        (
+            "signal = u16:1;",
+            "lanes[0]",
+            "let 'lanes': unroll_map! iteration 0: driver of wire 'signal': expected u8, got u16",
+        ),
+        (
+            "let (signal, _) = (x, x); signal = x;",
+            "lanes[0]",
+            "let 'lanes': duplicate name 'signal'",
+        ),
+        ("signal = x;", "signal", "result: unknown value 'signal'"),
+    ] {
+        let source = format!(
+            r#"block sample(clk, data: u8[2]) -> u8 {{
+    let lanes = unroll_map! x in data {{
+        let signal: u8;
+        {drivers}
+        signal
+    }};
+    {output}
+}}"#
+        );
+        let error = compile(&source, empty_package("wires"), ResetBehavior::default()).unwrap_err();
+        assert_eq!(error, format!("block 'sample': {expected}"));
+    }
+}
+
+#[test]
+fn nested_loop_cannot_drive_an_outer_wire_even_if_skipped() {
+    for count in [0, 2] {
+        let source = format!(
+            r#"block sample(clk, x: u8) -> u8 {{
+    unroll_for! (_, a) in u32:0..u32:{count} {{
+        let w: u8;
+        w = a;
+        unroll_for! (_, b) in u32:0..u32:1 {{ w = b; w }}(a)
+    }}(x)
+}}"#
+        );
+        let error = compile(&source, empty_package("wires"), ResetBehavior::default()).unwrap_err();
+        assert!(error.ends_with("'w' is not a declared wire"), "{error}");
+    }
+}
+
+#[test]
 fn combinational_feedback_reports_driver_and_child_call_spans() {
     let source = r#"block pass_through<T>(clk, data: T) -> T { data }
 
@@ -189,6 +298,32 @@ pub block cycle(clk) -> u8 {
   |     ^^^^^^^^^^^^^^^^^^^^^ driver of `feedback`
   |
   = note: dependency cycle: forwarded.out -> forwarded.data -> feedback -> forwarded.out"#;
+    assert_eq!(error, expected);
+}
+
+#[test]
+fn unrolled_feedback_reports_the_instance_and_loop_body_spans() {
+    let source = r#"block pass_through(clk, data: u8) -> u8 { data }
+
+pub block cycle(clk) -> u8[2] {
+    unroll_map! _ in u32:0..u32:2 {
+        let feedback: u8;
+        let forwarded = pass_through(feedback);
+        feedback = forwarded;
+        forwarded
+    }
+}
+"#;
+    let error = compile(source, empty_package("feedback"), ResetBehavior::default()).unwrap_err();
+    let expected = r#"error: combinational cycle in block 'cycle'
+ --> <bx>:7:9
+  |
+6 |         let forwarded = pass_through(feedback);
+  |         --------------------------------------- `forwarded_0.out` depends on `forwarded_0.data`
+7 |         feedback = forwarded;
+  |         ^^^^^^^^^^^^^^^^^^^^^ driver of `feedback`
+  |
+  = note: dependency cycle: forwarded_0.out -> forwarded_0.data -> feedback -> forwarded_0.out"#;
     assert_eq!(error, expected);
 }
 

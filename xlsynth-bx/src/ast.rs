@@ -1100,7 +1100,28 @@ pub enum ForIterable {
     Array(Expr),
 }
 
-/// A fold expanded once per element. Its local lets and result expression
+/// Diagnostic ranges for an unrolled body. They do not affect expression
+/// identity when a loop appears in a type dimension or other constexpr.
+#[derive(Clone, Debug, Default, Eq)]
+pub struct UnrollSpans(pub(crate) Option<Box<BodySpans>>);
+
+impl UnrollSpans {
+    pub(crate) fn as_deref(&self) -> Option<&BodySpans> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for UnrollSpans {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for UnrollSpans {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// A fold expanded once per element. Its statements and result expression
 /// can use the element and accumulator bindings.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnrollFor {
@@ -1109,6 +1130,7 @@ pub struct UnrollFor {
     pub annotation: Option<(Type, Type)>,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
     pub seed: Expr,
 }
@@ -1120,6 +1142,7 @@ pub struct UnrollMap {
     pub element: BindingPattern,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
 }
 

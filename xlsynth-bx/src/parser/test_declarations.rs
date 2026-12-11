@@ -58,6 +58,7 @@ impl Parser<'_> {
         let statements = self.test_body(kind, quickcheck)?;
         self.value_context = ValueContext::Block;
         self.forward_callables = false;
+        self.needs_block_source = false;
         Ok(TestDecl {
             kind,
             name,

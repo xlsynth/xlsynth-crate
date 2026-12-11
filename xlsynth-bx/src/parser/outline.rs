@@ -332,6 +332,7 @@ pub(crate) fn argument_identity(
 fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
     Ok(Parser {
         retain_sources: false,
+        needs_block_source: false,
         source,
         last_error: Default::default(),
         editor_spans: None,

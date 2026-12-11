@@ -1547,6 +1547,7 @@ impl<'a> Scope<'a> {
                     element,
                     iterable,
                     body,
+                    body_spans: map.body_spans.clone(),
                     result,
                 }))
             }
@@ -1624,7 +1625,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// Resolve an unrolled body's lets in iteration order before its result.
+    /// Resolve an unrolled body's statements in source order before its result.
     fn unrolled_fold(&mut self, fold: &UnrollFor) -> Result<UnrollFor, String> {
         let annotation = self.loop_annotation(&fold.annotation)?;
         let iterable = self.iterable(&fold.iterable)?;
@@ -1642,6 +1643,7 @@ impl<'a> Scope<'a> {
             annotation,
             iterable,
             body,
+            body_spans: fold.body_spans.clone(),
             result,
             seed,
         })
