@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Schedule concrete property trials while preserving eager sampled calls.
+//! Schedule clocked properties while preserving eager sampled calls.
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,9 +14,20 @@ use xlsynth_pir::ir_utils::operands;
 
 use super::proof_bounds::{executed_callee, marked};
 
+/// Preserve eager bounds checks in concrete property trials.
+pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
+    flatten(package, top, true)
+}
+
+/// A proof checks the influence of marked accesses on observed values.
+/// Discarded fields may be dropped, even if they contain a marked access.
+pub(super) fn flatten_for_proof(package: &Package, top: &str) -> Result<Package, String> {
+    flatten(package, top, false)
+}
+
 /// Flatten with the original eager operand dependencies first. A ready/valid
 /// chain may need to expose independently computable helper return fields.
-pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package, String> {
+fn flatten(package: &Package, top: &str, eager_bounds: bool) -> Result<Package, String> {
     let mut flat = extract_modeled_block_hierarchy(package, top)?;
     match inline_all_blocks_with_scheduling(&mut flat, HierarchySchedule::WholeValues) {
         Ok(()) => return Ok(flat),
@@ -26,7 +37,7 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
         Err(error) => return Err(error),
     }
     let hierarchy = extract_modeled_block_hierarchy(package, top)?;
-    let (blocks, schedule) = blocks_for_inlining(&hierarchy)?;
+    let (blocks, schedule) = blocks_for_inlining(&hierarchy, eager_bounds)?;
     let mut flat = inline_block_invokes_in_blocks(hierarchy, &blocks)?;
     inline_all_blocks_with_scheduling(&mut flat, schedule).map_err(|error| {
         if schedule == HierarchySchedule::WholeValues {
@@ -40,8 +51,8 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
 
 /// Identifies checks and events that may be observable even outside a
 /// function's return cone, including those in callees evaluated eagerly.
-fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
-    marked(&node.payload)
+fn eager_effect(node: &Node, effectful: &HashSet<&str>, eager_bounds: bool) -> bool {
+    (eager_bounds && marked(&node.payload))
         || matches!(
             node.payload,
             NodePayload::Assert { .. } | NodePayload::Cover { .. } | NodePayload::Trace { .. }
@@ -52,7 +63,10 @@ fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
 /// Only inline a block's calls if neither their bodies nor their actuals can
 /// contribute an eager effect. Shared definitions combine the inputs of all
 /// instances. Whole-value scheduling preserves any remaining tuple operands.
-fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySchedule), String> {
+fn blocks_for_inlining(
+    package: &Package,
+    eager_bounds: bool,
+) -> Result<(Vec<String>, HierarchySchedule), String> {
     let blocks: Vec<_> = package
         .members
         .iter()
@@ -68,7 +82,10 @@ fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySched
     let mut effectful = HashSet::new();
     for function in reachable_functions_in_dependency_order(package, &roots)? {
         if function.ffi_proto().is_some()
-            || function.nodes.iter().any(|n| eager_effect(n, &effectful))
+            || function
+                .nodes
+                .iter()
+                .any(|n| eager_effect(n, &effectful, eager_bounds))
         {
             effectful.insert(function.name.as_str());
         }
@@ -79,7 +96,7 @@ fn blocks_for_inlining(package: &Package) -> Result<(Vec<String>, HierarchySched
             b.nodes
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| eager_effect(n, &effectful))
+                .filter(|(_, n)| eager_effect(n, &effectful, eager_bounds))
                 .map(|(index, _)| (b.name.as_str(), NodeRef { index }))
         })
         .collect();

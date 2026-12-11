@@ -12,11 +12,15 @@ use xlsynth_pir::dce::remove_dead_nodes_in_package;
 use xlsynth_pir::ir::{NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
+use xlsynth_pir::ir_utils::operands;
 
-use super::proof::{MAX_PROOF_WORK, check_block_expansion, expanded_node_visits};
-use super::proof_bounds::TransitionChecks;
+use super::proof::{
+    MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, tag_counterexample,
+};
+use super::proof_bounds::{TransitionChecks, executed_callee, marked};
 use super::proof_domain::legal_stimulus;
 use super::quickcheck::Stimulus;
+use super::trial_hierarchy::flatten_for_proof;
 use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
@@ -39,6 +43,9 @@ pub struct BxInvariantCase {
 pub(super) struct InvariantHarness {
     pub(super) program: InvariantProgram,
     pub(super) transition: BlockTransition,
+    /// Invariant outputs are predicates. A directly selected block instead
+    /// exposes data ports whose values must agree across executions.
+    pub(super) output_predicates: bool,
     pub(super) domains: Vec<Stimulus>,
     pub(super) input_indices: Vec<usize>,
     pub(super) reset_index: Option<usize>,
@@ -50,15 +57,10 @@ pub(super) struct InvariantHarness {
 pub struct BxInvariantProof {
     pub(super) harness: InvariantHarness,
     pub(crate) tactic: Option<InvariantTactic>,
-    /// All invariants share the original compiled hardware. Concrete replay
-    /// needs its original callees and bounds annotations to report the IR node
-    /// that failed for the solver's input.
+    /// Preserve the original hardware for concrete assertion diagnostics.
     pub(super) replay_hardware: Arc<Package>,
-    /// This invariant's transition and reachable callees, reused at each proof
-    /// depth. Bounds instrumentation replaces array annotations with Boolean
-    /// results that the solver can check.
     transition_package: Package,
-    checks: TransitionChecks,
+    pub(super) checks: TransitionChecks,
     frame_work: usize,
 }
 
@@ -156,9 +158,10 @@ pub fn prepare_selected_invariant_proofs(
     })
 }
 
-/// Prepare a joint proof of the inline assertions in a concrete root block
-/// and its children. The suite uses the same typed input domains, reset
-/// initialization, and concrete replay as a declared invariant.
+/// Prove a concrete block's inline assertions, including those in children,
+/// and check that marked out-of-range operations cannot change sampled data
+/// outputs or committed registers. The suite uses the same typed input
+/// domains, reset initialization and replay as a declared invariant.
 pub fn prepare_block_assertion_proof(
     source: &str,
     path: &Path,
@@ -186,7 +189,8 @@ pub struct BlockAssertionSelection<'a> {
     pub labels: Option<&'a [&'a str]>,
 }
 
-/// Prepare a joint proof of the selected assertions only.
+/// Restrict the joint proof to the selected assertion labels while retaining
+/// the checks on sampled outputs and committed register values.
 pub fn prepare_selected_block_assertion_proof(
     source: &str,
     path: &Path,
@@ -245,11 +249,15 @@ pub fn prepare_selected_block_assertion_proof(
     }
     let hardware = Arc::new(hardware);
     let mut harness = InvariantHarness::from_block(&program, &checked, &hardware, path)?;
-    // Ordinary data outputs are not Boolean properties. Keep all register
-    // updates and assertion effects, even if no output depends on them.
-    harness.retain_outputs(&[], &hardware)?;
+    harness.output_predicates = false;
+    let has_marked = has_marked_result(&harness.transition, &hardware)?;
+    if !has_marked {
+        // Unmarked data outputs agree by construction. Exclude unrelated
+        // output logic the assertion prover may not support.
+        harness.retain_outputs(&[], &hardware)?;
+    }
     let proof = BxInvariantProof::new(harness, hardware, None).and_then(|proof| {
-        if proof.checks.assertion_index.is_none() {
+        if proof.checks.assertion_index.is_none() && !has_marked {
             return Err(format!("block '{top}' has no reachable inline assertions"));
         }
         Ok(proof)
@@ -261,6 +269,42 @@ pub fn prepare_selected_block_assertion_proof(
             proof,
         }],
     })
+}
+
+/// Check whether a marked operation contributes to a data output or register
+/// update, including through linked functions. Even a statically safe index
+/// is a legitimate target when checking a block without inline assertions.
+fn has_marked_result(transition: &BlockTransition, hardware: &Package) -> Result<bool, String> {
+    let mut functions = vec![&transition.function];
+    let mut visited = BTreeSet::new();
+    while let Some(function) = functions.pop() {
+        let mut seen = vec![false; function.nodes.len()];
+        let mut pending = vec![
+            function
+                .ret_node_ref
+                .ok_or("missing proof function result")?,
+        ];
+        while let Some(r) = pending.pop() {
+            if std::mem::replace(&mut seen[r.index], true) {
+                continue;
+            }
+            let node = function.get_node(r);
+            if marked(&node.payload) {
+                return Ok(true);
+            }
+            if let Some(name) = executed_callee(node)
+                && visited.insert(name)
+            {
+                functions.push(
+                    hardware
+                        .get_fn(name)
+                        .ok_or_else(|| format!("missing callee '{name}'"))?,
+                );
+            }
+            pending.extend(operands(&node.payload));
+        }
+    }
+    Ok(false)
 }
 
 impl InvariantProgram {
@@ -318,7 +362,8 @@ impl InvariantHarness {
         path: &Path,
     ) -> Result<Self, String> {
         check_block_expansion(hardware, &program.harness)?;
-        let transition = lower_block_transition(hardware, &program.harness)?;
+        let flat = flatten_for_proof(hardware, &program.harness)?;
+        let transition = lower_block_transition(&flat, &program.harness)?;
         Self::from_transition(program, checked, transition, path)
     }
 
@@ -364,6 +409,7 @@ impl InvariantHarness {
         Ok(Self {
             program: program.clone(),
             transition,
+            output_predicates: true,
             domains,
             input_indices,
             reset_index,
@@ -386,8 +432,7 @@ impl InvariantHarness {
         Ok(())
     }
 
-    /// Keep the same observations for replay and symbolic execution. A direct
-    /// assertion proof needs no output ports.
+    /// Keep the same observations for replay and symbolic execution.
     fn retain_outputs(&mut self, outputs: &[usize], hardware: &Package) -> Result<(), String> {
         let transition = &mut self.transition;
         let output_count = transition.outputs.len();
@@ -434,7 +479,7 @@ impl BxInvariantProof {
     ) -> Result<Self, String> {
         let mut package = package_with_reachable_callees(&hardware, &harness.transition.function)?;
         let checks = TransitionChecks::prepare(&mut package)?;
-        let frame_work = frame_work(&harness.transition, &package, checks)?;
+        let frame_work = frame_work(&harness.transition, &package, &checks)?;
         Ok(Self {
             harness,
             tactic: tactic.cloned(),
@@ -512,8 +557,7 @@ impl BxInvariantProof {
             .map(|(i, r)| builder.param(&format!("state_{i}"), r.ty.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(build)?;
-        // Declare all parameters before emitting any body nodes. Counterexample
-        // replay consumes this same order, including reset-edge data inputs.
+        // Place power-up state and frame inputs before the symbolic choices.
         let mut frames = Vec::with_capacity(frame_count);
         for t in 0..frame_count {
             let data = harness
@@ -543,11 +587,14 @@ impl BxInvariantProof {
         let signature = InvokeSignature::from_function(entry).map_err(build)?;
         let output_count = harness.transition.outputs.len();
         // Declared invariants return their property followed by the retained
-        // lemmas. Direct block proofs observe only edge assertions.
+        // lemmas. Direct block proofs check agreement on the data outputs.
         let first_output = if include_property { 0 } else { 1 };
-        let field_count = output_count + state.len();
         let mut assumptions = Vec::new();
         let mut checks = Vec::new();
+        // Only initialized base counterexamples are reported. Track ordinary
+        // failures across the entire prefix, even after an earlier divergence.
+        let tagged = base && include_property && !self.checks.choices.is_empty();
+        let mut ordinary = Vec::new();
         for (t, (data, reset)) in frames.into_iter().enumerate() {
             let legal = legal_stimulus(
                 &mut builder,
@@ -574,44 +621,39 @@ impl BxInvariantProof {
                 .collect::<Option<_>>()
                 .ok_or("missing invariant input")?;
             args.extend_from_slice(&state);
-            let sampled = builder
-                .invoke_with_signature(&signature, &args)
+            let sampled = invoke_pair(&mut builder, &signature, &args, &self.checks.choices, t)
                 .map_err(build)?;
             let last = t + 1 == frame_count;
-            if !last {
-                for (i, q) in state.iter_mut().enumerate() {
-                    *q = builder
-                        .tuple_index(sampled, output_count + i)
-                        .map_err(build)?;
-                }
-            }
-            // The concrete trace ticks even on the initial reset and final
-            // sample. Strengthen the main property with the validity of that
-            // edge. Lemmas are independently inductive over the totalized
-            // transition and can then establish edge validity in the main
-            // induction step.
             let initial_reset = starts_with_reset && t == 0;
-            let edge_obligations = if base || last {
+            let edge = if base || last {
                 &mut checks
             } else {
                 &mut assumptions
             };
-            if let Some(offset) = self.checks.bounds_offset
-                && (initial_reset || include_property)
-            {
-                for field in output_count..field_count {
-                    edge_obligations.push(
-                        builder
-                            .tuple_index(sampled, offset + field)
-                            .map_err(build)?,
-                    );
+            // Every committed register is observable, even on initialization
+            // and the final edge. Until the first violation both runs share
+            // the reference state. Prove lemmas on the reference trajectory
+            // without assuming register agreement or hardware assertions.
+            let check_registers = initial_reset || include_property;
+            for (i, q) in state.iter_mut().enumerate() {
+                let field = output_count + i;
+                // Zero-bit values always agree, and PIR disallows token
+                // equality.
+                let compare = sampled.arbitrary.filter(|_| {
+                    check_registers
+                        && harness.transition.registers[i].ty.checked_bit_count() != Some(0)
+                });
+                if !last || compare.is_some() {
+                    *q = builder.tuple_index(sampled.normal, field).map_err(build)?;
+                    if let Some(alternate) = compare {
+                        let other = builder.tuple_index(alternate, field).map_err(build)?;
+                        edge.push(builder.eq(*q, other).map_err(build)?);
+                    }
                 }
             }
             if initial_reset {
                 continue;
             }
-            // Only earlier induction frames may assume the inline assertions.
-            // Lemmas must stand on their own, including for an Induct tactic.
             if include_property && self.checks.assertion_index.is_some() {
                 let asserted_reset = match (reset, &harness.transition.reset) {
                     (Some(raw), Some(info)) if info.active_low => {
@@ -619,12 +661,32 @@ impl BxInvariantProof {
                     }
                     _ => reset,
                 };
-                edge_obligations.extend(
-                    self.checks
-                        .edge_assertion(&mut builder, sampled, asserted_reset)
-                        .map_err(build)?,
-                );
+                for result in std::iter::once(sampled.normal).chain(sampled.arbitrary) {
+                    let holds = self
+                        .checks
+                        .edge_assertion(&mut builder, result, asserted_reset)
+                        .map_err(build)?;
+                    if tagged && result == sampled.normal {
+                        ordinary.extend(holds);
+                    }
+                    edge.extend(holds);
+                }
             }
+            if !harness.output_predicates {
+                if let Some(alternate) = sampled.arbitrary {
+                    for (i, output) in harness.transition.outputs.iter().enumerate() {
+                        if output.ty.checked_bit_count() == Some(0) {
+                            continue;
+                        }
+                        let normal = builder.tuple_index(sampled.normal, i).map_err(build)?;
+                        let other = builder.tuple_index(alternate, i).map_err(build)?;
+                        edge.push(builder.eq(normal, other).map_err(build)?);
+                    }
+                }
+                continue;
+            }
+            // Both Boolean predicates must pass, which also establishes
+            // agreement. The main step can use already proved lemmas.
             for i in first_output..output_count {
                 let target = match (obligation, i, last) {
                     (BxInvariantObligation::Base, ..) => &mut checks,
@@ -632,39 +694,48 @@ impl BxInvariantProof {
                     | (BxInvariantObligation::PropertyStep, 0, true) => &mut checks,
                     _ => &mut assumptions,
                 };
-                target.push(builder.tuple_index(sampled, i).map_err(build)?);
-                // A sampled predicate and its bounds are one induction
-                // assertion.
-                if let Some(offset) = self.checks.bounds_offset {
-                    target.push(builder.tuple_index(sampled, offset + i).map_err(build)?);
+                for result in std::iter::once(sampled.normal).chain(sampled.arbitrary) {
+                    let holds = builder.tuple_index(result, i).map_err(build)?;
+                    if tagged && result == sampled.normal {
+                        ordinary.push(holds);
+                    }
+                    target.push(holds);
                 }
             }
         }
         let premise = conjunction(&mut builder, &assumptions).map_err(build)?;
         let conclusion = conjunction(&mut builder, &checks).map_err(build)?;
         let skipped = builder.not(premise).map_err(build)?;
-        let pred = builder.or(skipped, conclusion).map_err(build)?;
+        let mut pred = builder.or(skipped, conclusion).map_err(build)?;
+        if tagged {
+            let ordinary = conjunction(&mut builder, &ordinary).map_err(build)?;
+            pred = tag_counterexample(&mut builder, pred, ordinary).map_err(build)?;
+        }
         let function = builder.build_in_package(pred, package).map_err(build)?;
         package_with_reachable_callees(package, &function)
     }
 }
 
-/// Count the transition work, frame inputs, and reads of result fields and
-/// their bounds bits.
+/// Count shared input and choice parameters plus the transition work for
+/// each execution.
 fn frame_work(
     transition: &BlockTransition,
     package: &Package,
-    checks: TransitionChecks,
+    checks: &TransitionChecks,
 ) -> Result<usize, String> {
+    let runs = 1 + usize::from(!checks.choices.is_empty());
     let fields = transition
         .outputs
         .len()
         .saturating_add(transition.registers.len())
         .saturating_add(usize::from(checks.assertion_index.is_some()));
     Ok(expanded_node_visits(package, &transition.function.name)?
+        .saturating_add(fields)
+        .saturating_add(runs) // invoke and, for paired executions, an enable bit
+        .saturating_mul(runs)
+        .saturating_add(if runs == 2 { fields } else { 0 })
         .saturating_add(transition.inputs.len())
-        .saturating_add(fields.saturating_mul(1 + usize::from(checks.bounds_offset.is_some())))
-        .saturating_add(1))
+        .saturating_add(checks.choice_work()))
 }
 
 fn conjunction(builder: &mut FnBuilder, terms: &[BValue]) -> Result<BValue, BuilderError> {
@@ -686,16 +757,14 @@ mod tests {
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
-    /// A lowered invariant with independent bounds on the edge, lemma and
-    /// property.
-    fn bounds_proof(tactic: Option<&InvariantTactic>) -> Result<BxInvariantProof, String> {
-        let linked = parse_xls_ir_package(
-            r#"package linked
+    const LOOKUP: &str = r#"package linked
 fn lookup(a: bits[1][1] id=1, i: bits[1] id=2) -> bits[1] {
     ret selected: bits[1] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
-}"#,
-        )
-        .map_err(|e| e.to_string())?;
+}"#;
+
+    /// Three independent calls feed a register, a lemma and the property.
+    fn bounds_proof(tactic: Option<&InvariantTactic>) -> Result<BxInvariantProof, String> {
+        let linked = parse_xls_ir_package(LOOKUP).map_err(|e| e.to_string())?;
         let source = r#"extern fn lookup(a: bool[1], i: bool) -> bool;
 #[invariant]
 block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool {
@@ -719,64 +788,84 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
         suite.properties.into_iter().next().unwrap().proof
     }
 
+    /// Evaluate the Boolean query directly so coverage is solver-independent.
+    fn holds(query: &Package, args: &[IrValue]) -> Result<bool, String> {
+        let top = query.get_top_fn().ok_or("missing query")?;
+        let FnEvalResult::Success(result) = eval_fn_in_package(query, top, args) else {
+            return Err("instrumented query did not evaluate".into());
+        };
+        Ok(result.value == IrValue::bool(true))
+    }
+
     #[test]
-    fn bounds_follow_sample_and_edge_scopes_through_induction() -> Result<(), String> {
-        let proof = bounds_proof(None)?;
+    fn bounds_induction_query_truth_table() -> Result<(), String> {
         const EDGE: u8 = 1;
         const LEMMA: u8 = 2;
         const PROPERTY: u8 = 4;
-        for kind in [Base, LemmaStep, PropertyStep] {
-            let query = proof.query(kind, 1)?;
-            for (first, last) in (0..8).flat_map(|first| (0..8).map(move |last| (first, last))) {
-                // Set bits select out-of-bounds indices. All ordinary lookup
-                // values are true.
-                let expected = match kind {
-                    Base => first & EDGE == 0 && last == 0,
-                    LemmaStep => first & LEMMA != 0 || last & LEMMA == 0,
-                    PropertyStep => {
-                        first != 0 || last & LEMMA != 0 || last & (EDGE | PROPERTY) == 0
-                    }
+        let select_none = InvariantTactic::Induct { lemmas: Vec::new() };
+        let select_valid = InvariantTactic::Induct {
+            lemmas: vec!["valid".into()],
+        };
+        for tactic in [None, Some(&select_none), Some(&select_valid)] {
+            let proof = bounds_proof(tactic)?;
+            assert_eq!(
+                proof.checks.choices.len(),
+                2 + usize::from(proof.has_lemmas())
+            );
+            for kind in [Base, LemmaStep, PropertyStep] {
+                let query = if tactic.is_some() {
+                    proof.induct_query(kind)?
+                } else {
+                    proof.query(kind, 1)?
                 };
-                let mut args = vec![IrValue::bool(true)]; // q at power-up / induction start
-                for (t, mask) in [first, last].into_iter().enumerate() {
-                    for bit in [EDGE, LEMMA, PROPERTY] {
-                        args.push(IrValue::bool(mask & bit != 0));
+                let implication = tactic.is_some() && kind == PropertyStep;
+                let frame_count = if implication { 1 } else { 2 };
+                let first_masks = if implication { 0..1 } else { 0..8 };
+                for first in first_masks {
+                    for last in 0..8 {
+                        // Clamped reads return true. An arbitrary choice
+                        // changes a read precisely when out of range and false.
+                        for choice in [false, true] {
+                            let lemma = |mask| choice || !proof.has_lemmas() || mask & LEMMA == 0;
+                            let edge = |mask| choice || mask & EDGE == 0;
+                            let prop = |mask| edge(mask) && (choice || mask & PROPERTY == 0);
+                            let expected = match kind {
+                                Base => {
+                                    edge(first) && lemma(last) && (tactic.is_some() || prop(last))
+                                }
+                                LemmaStep => !lemma(first) || lemma(last),
+                                PropertyStep if implication => !lemma(last) || prop(last),
+                                PropertyStep => {
+                                    !(lemma(first) && prop(first) && lemma(last)) || prop(last)
+                                }
+                            };
+                            let mut args = vec![IrValue::bool(true)];
+                            let mut frame = |mask, has_free_reset| {
+                                for bit in [EDGE, LEMMA, PROPERTY] {
+                                    args.push(IrValue::bool(mask & bit != 0));
+                                }
+                                if has_free_reset {
+                                    args.push(IrValue::bool(false));
+                                }
+                            };
+                            if !implication {
+                                frame(first, kind != Base);
+                            }
+                            frame(last, true);
+                            args.extend(vec![
+                                IrValue::bool(choice);
+                                frame_count * proof.checks.choices.len()
+                            ]);
+                            if kind == Base && tactic.is_none() {
+                                args.push(IrValue::bool(true));
+                            }
+                            assert_eq!(
+                                holds(&query, &args)?,
+                                expected,
+                                "{kind:?}, {tactic:?}, choice={choice}, masks {first}, {last}"
+                            );
+                        }
                     }
-                    if kind != Base || t != 0 {
-                        args.push(IrValue::bool(false));
-                    }
-                }
-                let FnEvalResult::Success(result) =
-                    eval_fn_in_package(&query, query.get_top_fn().unwrap(), &args)
-                else {
-                    return Err("instrumented invariant query did not evaluate".into());
-                };
-                assert_eq!(
-                    result.value,
-                    IrValue::bool(expected),
-                    "{kind:?}, {first}, {last}"
-                );
-                if kind == Base && !expected {
-                    let diagnostic = proof.replay(1, &args)?;
-                    let location = if first & EDGE != 0 {
-                        "initial reset edge"
-                    } else if last & LEMMA != 0 {
-                        "cycle 0: lemma 'valid'"
-                    } else {
-                        "cycle 0"
-                    };
-                    assert_eq!(
-                        diagnostic
-                            .lines()
-                            .next()
-                            .unwrap()
-                            .split_once(": invariant ")
-                            .unwrap()
-                            .1,
-                        format!(
-                            "'sampled' at {location}: IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-                        )
-                    );
                 }
             }
         }
@@ -784,55 +873,156 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
     }
 
     #[test]
-    fn induct_checks_bounds_on_selected_observations_and_reachable_edges() -> Result<(), String> {
-        const EDGE: u8 = 1;
-        const LEMMA: u8 = 2;
-        const PROPERTY: u8 = 4;
-        for selected in [Vec::new(), vec!["valid".to_string()]] {
-            let tactic = InvariantTactic::Induct {
-                lemmas: selected.clone(),
-            };
-            let proof = bounds_proof(Some(&tactic))?;
-            let relation_holds = |mask| selected.is_empty() || mask & LEMMA == 0;
-            for kind in [Base, LemmaStep, PropertyStep] {
-                let query = proof.induct_query(kind)?;
-                // The implication observes one arbitrary state and has no
-                // history.
-                let first_masks = if kind == PropertyStep { 0..1 } else { 0..8 };
-                for first in first_masks {
-                    for last in 0..8 {
-                        let expected = match kind {
-                            Base => first & EDGE == 0 && relation_holds(last),
-                            LemmaStep => !relation_holds(first) || relation_holds(last),
-                            PropertyStep => !relation_holds(last) || last & (EDGE | PROPERTY) == 0,
-                        };
-                        let mut args = vec![IrValue::bool(true)];
-                        let mut frame = |mask, has_free_reset| {
-                            for bit in [EDGE, LEMMA, PROPERTY] {
-                                args.push(IrValue::bool(mask & bit != 0));
-                            }
-                            if has_free_reset {
-                                args.push(IrValue::bool(false));
-                            }
-                        };
-                        if kind != PropertyStep {
-                            frame(first, kind != Base);
-                        }
-                        frame(last, true);
-                        let FnEvalResult::Success(result) =
-                            eval_fn_in_package(&query, query.get_top_fn().unwrap(), &args)
-                        else {
-                            return Err("Induct bounds obligation did not evaluate".into());
-                        };
-                        assert_eq!(
-                            result.value,
-                            IrValue::bool(expected),
-                            "{kind:?}, lemmas {selected:?}, masks {first}, {last}"
-                        );
-                    }
-                }
+    fn inline_proof_checks_the_final_committed_state_after_reset_selection() -> Result<(), String> {
+        let source = r#"extern fn lookup(a: bool[1], i: bool) -> bool;
+block monitor(clk, i: bool) -> bool {
+    reg q: bool = true;
+    q := lookup([true], i);
+    assert!(q, "prior_read");
+    q
+}"#;
+        for active_low in [false, true] {
+            let suite = prepare_block_assertion_proof(
+                source,
+                Path::new("assertions.bx"),
+                parse_xls_ir_package(LOOKUP).map_err(|e| e.to_string())?,
+                ResetBehavior {
+                    asynchronous: false,
+                    active_low,
+                },
+                &ImportOptions::default(),
+                true,
+                "monitor",
+            )?;
+            let proof = suite.properties.into_iter().next().unwrap().proof?;
+            assert_eq!(proof.checks.choices.len(), 1);
+            let query = proof.query(Base, 1)?;
+            // Both reads are out of range. Initialization overrides the
+            // first write. The second is observable unless reset overrides
+            // it, even though q still looks valid at the final sample.
+            for reset in [false, true] {
+                let args =
+                    [false, true, true, reset ^ active_low, false, false, true].map(IrValue::bool);
+                assert_eq!(holds(&query, &args)?, reset);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_proof_checks_data_outputs_even_without_an_assertion() -> Result<(), String> {
+        let source = r#"extern fn lookup(a: bool[1], i: bool) -> bool;
+block read(clk, i: bool) -> bool {
+    lookup([false], i)
+}"#;
+        let suite = prepare_block_assertion_proof(
+            source,
+            Path::new("data.bx"),
+            parse_xls_ir_package(LOOKUP).map_err(|e| e.to_string())?,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            /* warnings_as_errors= */ false,
+            "read",
+        )?;
+        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        let query = proof.query(Base, 1)?;
+        // A false data bit is a valid result. Only a changed output fails.
+        for (i, choice, expected) in [
+            (false, true, true),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let args = [i, choice, true].map(IrValue::bool);
+            assert_eq!(holds(&query, &args)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn later_inline_failure_takes_priority_unless_reset_masks_it() -> Result<(), String> {
+        let source = r#"extern fn lookup(a: bool[1], i: bool) -> bool;
+block monitor(clk, i: bool, ok: bool) -> bool {
+    reg q: bool = true;
+    q := lookup([true], i);
+    assert!(ok, "ready");
+    q
+}"#;
+        let suite = prepare_block_assertion_proof(
+            source,
+            Path::new("monitor.bx"),
+            parse_xls_ir_package(LOOKUP).map_err(|e| e.to_string())?,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            "monitor",
+        )?;
+        let mut proof = suite.properties.into_iter().next().unwrap().proof?;
+        let query = proof.query(Base, 2)?;
+        let model = |reset| {
+            [
+                false, // q
+                true, false, // initial reset: i, ok
+                true, true, false, // cycle 0: observing the write can fail
+                false, false, reset, // cycle 1: the reference assertion can fail
+                false, false, false, // arbitrary values
+                reset, // bounds-only if reset masks the failing assertion
+            ]
+            .map(IrValue::bool)
+        };
+        for reset in [false, true] {
+            let mut wrong_tag = model(reset);
+            *wrong_tag.last_mut().unwrap() = IrValue::bool(!reset);
+            assert!(holds(&query, &wrong_tag)?);
+        }
+        let mixed = model(false);
+        assert!(!holds(&query, &mixed)?);
+        let trace = proof.replay(2, &mixed)?;
+        assert!(
+            trace.contains("at cycle 1: IR assertion 'ready' failed"),
+            "{trace}"
+        );
+
+        // Reporting the model requires neither the transition nor the circuit.
+        proof.transition_package = empty_package("no_transition");
+        proof.replay_hardware = Arc::new(empty_package("no_original"));
+        let masked = model(true);
+        assert!(!holds(&query, &masked)?);
+        let trace = proof.replay(2, &masked)?;
+        assert!(
+            trace.contains("observable assumed_in_bounds violation")
+                && trace.contains("cycle 1:")
+                && trace.contains("frame 2 node"),
+            "{trace}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ordinary_lemma_failure_precedes_property_and_bounds_diagnostics() -> Result<(), String> {
+        let source = r#"extern fn lookup(a: bool[1], i: bool) -> bool;
+#[invariant]
+block check(clk, i: bool, ok: bool) -> bool {
+    #[lemma] let ready = ok;
+    lookup([true], i) && ok
+}"#;
+        let suite = prepare_invariant_proofs(
+            source,
+            Path::new("check.bx"),
+            parse_xls_ir_package(LOOKUP).map_err(|e| e.to_string())?,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+        )?;
+        let proof = suite.properties.into_iter().next().unwrap().proof?;
+        // The cycle-0 property differs. In cycle 1 both ordinary predicates
+        // are false, so report the original lemma's location.
+        let model = [true, true, false, false, false, false, false].map(IrValue::bool);
+        assert!(!holds(&proof.query(Base, 2)?, &model)?);
+        let trace = proof.replay(2, &model)?;
+        assert!(
+            trace.contains("at cycle 1: lemma 'ready' is false"),
+            "{trace}"
+        );
         Ok(())
     }
 

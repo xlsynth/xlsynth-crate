@@ -17,7 +17,7 @@ use xlsynth_pir::{IrBits, IrValue};
 
 use super::proof_bounds::executed_callee;
 use super::simulation::{Observed, Simulation};
-use super::trial_hierarchy::flatten_for_trials;
+use super::trial_hierarchy::{flatten_for_proof, flatten_for_trials};
 use super::{
     AssertionTiming, BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError,
     Failure, FourValuedReport, Harness, QuickCheckReport, TestExpression, TestProgram,
@@ -152,6 +152,7 @@ pub(super) struct PirCircuit<'a> {
     expressions: HashMap<NodeRef, TestExpression>,
     /// The combined dependencies of assertions sampled at the clock edge.
     assertion_bounds: Option<TestExpression>,
+    check_bounds: bool,
 }
 
 impl<'a> PirCircuit<'a> {
@@ -186,7 +187,14 @@ impl<'a> PirCircuit<'a> {
             settled: None,
             expressions: HashMap::new(),
             assertion_bounds: None,
+            check_bounds: true,
         })
+    }
+
+    /// Proofs check marked accesses by comparing observable values. Replay
+    /// an ordinary failure with clamped reads and no-op invalid updates.
+    pub(super) fn ignore_bounds_for_replay(&mut self) {
+        self.check_bounds = false;
     }
 
     pub(super) fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) {
@@ -220,9 +228,12 @@ impl<'a> PirCircuit<'a> {
     /// sampled port or register update before attributing that failure to the
     /// current statement.
     fn sample(&mut self, index: usize) -> Result<IrValue, ExecutionError> {
+        let check_bounds = self.check_bounds;
         let value = match self.settle() {
             FnEvalResult::Success(result) => Some(&result.value),
-            FnEvalResult::Failure(failure) if failure.assumption_failures.is_empty() => {
+            FnEvalResult::Failure(failure)
+                if !check_bounds || failure.assumption_failures.is_empty() =>
+            {
                 Some(&failure.value)
             }
             FnEvalResult::Failure(_) => None,
@@ -371,8 +382,10 @@ impl ClockedHarness for Concrete<'_, '_> {
         Ok(())
     }
     fn tick(&mut self) -> Result<(), ExecutionError> {
+        let check_bounds = self.pir.check_bounds;
         let failure = self.pir.edge_failure();
-        let check_bounds = failure.is_some_and(|f| !f.assumption_failures.is_empty());
+        let check_bounds =
+            check_bounds && failure.is_some_and(|f| !f.assumption_failures.is_empty());
         let pir = failure.map_or(Ok(()), check_ir_assertions);
         if check_bounds {
             // An invalid index in a sampled predicate makes its RTL value
@@ -453,7 +466,7 @@ impl TrialTrace {
 }
 
 /// One reproducible input sequence and starting DUT state.
-struct Trial<'a> {
+pub(super) struct Trial<'a> {
     program: &'a TestProgram,
     params: &'a [Param],
     args: Vec<IrValue>,
@@ -461,7 +474,50 @@ struct Trial<'a> {
     active_low: bool,
 }
 
-impl Trial<'_> {
+impl<'a> Trial<'a> {
+    /// The caller validates the positional stimulus and register values against
+    /// the proof signature and domains before constructing this trial.
+    pub(super) fn from_model(
+        program: &'a TestProgram,
+        params: &'a [Param],
+        args: &[IrValue],
+        registers: BTreeMap<String, IrValue>,
+        active_low: bool,
+    ) -> Self {
+        Self {
+            program,
+            params,
+            args: args.to_vec(),
+            registers,
+            active_low,
+        }
+    }
+
+    /// Replay an ordinary property failure to recover the source assertion
+    /// and the exact stimulus trace through the failing action.
+    pub(super) fn replay_counterexample(
+        &self,
+        hardware: &Package,
+        path: &Path,
+    ) -> Result<String, String> {
+        let flat = flatten_for_proof(hardware, &self.program.harness)?;
+        let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
+        pir.ignore_bounds_for_replay();
+        let mut trace = TrialTrace::default();
+        match self.execute_concrete(&mut pir, None, Some(&mut trace)) {
+            Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => Ok(format!(
+                "{}\n{}",
+                failure.diagnostic(path, self.program),
+                self.describe_stimulus(false, &trace)
+            )),
+            Err(failure) => Err(failure.diagnostic(path, self.program)),
+            Ok(()) => Err(format!(
+                "solver counterexample passed concrete replay of '{}'",
+                self.program.name
+            )),
+        }
+    }
+
     fn execute(
         &self,
         circuit: &mut dyn ClockedHarness,
@@ -534,6 +590,15 @@ impl Trial<'_> {
     /// Format the driven values and edges shared by random and solver
     /// witnesses.
     fn describe_stimulus(&self, from_x: bool, trace: &TrialTrace) -> String {
+        format!(
+            "{}\n  stimulus trace: [{}]",
+            self.describe_inputs(from_x),
+            trace.describe(&self.program.stimulus_names)
+        )
+    }
+
+    /// Describe a trial's starting point without executing the circuit.
+    pub(super) fn describe_inputs(&self, from_x: bool) -> String {
         let inputs = self
             .params
             .iter()
@@ -552,10 +617,7 @@ impl Trial<'_> {
                 .join(", ");
             format!("concrete initial registers: [{registers}]")
         };
-        format!(
-            "  inputs: [{inputs}]\n  {initial}\n  stimulus trace: [{}]",
-            trace.describe(&self.program.stimulus_names)
-        )
+        format!("  inputs: [{inputs}]\n  {initial}")
     }
 
     /// Accumulate the all-X outcomes independently of the concrete property.
@@ -575,83 +637,6 @@ impl Trial<'_> {
                 self.execute_from_x(sim, Some(trace))
             })
         })
-    }
-}
-
-/// Replay a model with the same transitions and source actions as a concrete
-/// trial.
-pub(super) fn replay_counterexample(
-    program: &TestProgram,
-    domains: &[Stimulus],
-    package: &Package,
-    path: &Path,
-    active_low: bool,
-    inputs: &[IrValue],
-) -> Result<String, String> {
-    let params = program
-        .quickcheck_params
-        .as_deref()
-        .ok_or("expected a block QuickCheck")?;
-    let mut pir = PirCircuit::new(package, &program.harness)?;
-    if inputs.len() != params.len() + pir.transition.registers.len() {
-        return Err(format!(
-            "invalid counterexample arity for '{}'",
-            program.name
-        ));
-    }
-    let (args, state) = inputs.split_at(params.len());
-    for (i, arg) in args.iter().enumerate() {
-        let port = pir
-            .inputs
-            .get(&input_name(i))
-            .ok_or("missing QuickCheck parameter port")?;
-        if arg.type_() != pir.transition.inputs[*port].ty {
-            return Err(format!(
-                "invalid counterexample type for parameter '{}'",
-                params[i].name
-            ));
-        }
-        if !domains[i].admits(arg) {
-            return Err(format!(
-                "counterexample is outside the declared stimulus domain for '{}'",
-                params[i].name
-            ));
-        }
-    }
-    let registers = pir
-        .transition
-        .registers
-        .iter()
-        .zip(state)
-        .map(|(reg, value)| {
-            if value.type_() != reg.ty {
-                return Err(format!(
-                    "invalid counterexample type for register '{}'",
-                    reg.name
-                ));
-            }
-            Ok((reg.name.clone(), value.clone()))
-        })
-        .collect::<Result<_, _>>()?;
-    let trial = Trial {
-        program,
-        params,
-        args: args.to_vec(),
-        registers,
-        active_low,
-    };
-    let mut trace = TrialTrace::default();
-    match trial.execute_concrete(&mut pir, None, Some(&mut trace)) {
-        Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => Ok(format!(
-            "{}\n{}",
-            failure.diagnostic(path, program),
-            trial.describe_stimulus(false, &trace)
-        )),
-        Err(failure) => Err(failure.diagnostic(path, program)),
-        Ok(()) => Err(format!(
-            "solver counterexample passed concrete replay of '{}'",
-            program.name
-        )),
     }
 }
 

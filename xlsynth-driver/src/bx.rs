@@ -231,7 +231,7 @@ pub fn bx_prove_invariant_command() -> Command {
             .long("top")
             .value_name("BLOCK")
             .conflicts_with("invariant")
-            .help("Prove the inline assertions of this concrete block and its children, without an invariant harness"),
+            .help("Check inline assertions and the effects of marked array accesses on this block's outputs and registers"),
     )
     .arg(
         Arg::new("assertions")
@@ -564,7 +564,7 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
     })
 }
 
-/// Proves each clocked property and replays any solver counterexample in BX.
+/// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let choice = matches
         .get_one::<String>("solver")
