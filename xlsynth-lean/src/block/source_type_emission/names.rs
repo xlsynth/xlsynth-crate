@@ -7,39 +7,37 @@ use anyhow::{Result, bail, ensure};
 use std::{collections::BTreeSet, fmt::Write};
 
 use super::{SourceType, identifier, lean, product_type};
-use crate::block::source_types::{StatefulInterface, StructField, TypeDecl, split_dslx_name};
+use crate::block::source_types::{StructField, TypeDecl, split_dslx_name};
 
 /// Resolve a BX library key or qualified DSLX name to its declaring module and
 /// local spelling.
 ///
 /// An unqualified root declaration belongs to `bx_namespace`.
-pub(super) fn declaring_name<'a>(bx_namespace: &'a str, name: &'a str) -> (&'a str, &'a str) {
+pub(in crate::block) fn declaring_name<'a>(
+    bx_namespace: &'a str,
+    name: &'a str,
+) -> (&'a str, &'a str) {
     xlsynth_bx::library_item(name)
         .or_else(|| split_dslx_name(name))
         .unwrap_or((bx_namespace, name))
 }
 
 /// A type owns the namespace for its projections, constructors and other Lean
-/// declarations. An emitted module must not also supply names under that type.
-pub(super) fn check_type_namespaces(
-    declarations: &[TypeDecl],
-    interface: &StatefulInterface,
+/// declarations. Check the source modules and any additional modules that
+/// will emit declarations alongside these types.
+pub(in crate::block) fn check_type_namespaces<'a>(
+    bx_namespace: &'a str,
+    declarations: &'a [TypeDecl],
+    other_modules: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
     let types: BTreeSet<_> = declarations
         .iter()
-        .map(|decl| declaring_name(&interface.bx_module, decl.name()))
+        .map(|decl| declaring_name(bx_namespace, decl.name()))
         .collect();
-    let (block_owner, _) = declaring_name(&interface.bx_module, &interface.block_name);
     let owners: BTreeSet<_> = types
         .iter()
         .map(|&(owner, _)| owner)
-        .chain([block_owner])
-        .chain(
-            interface
-                .helpers
-                .values()
-                .map(|helper| helper.source_name.0.as_str()),
-        )
+        .chain(other_modules)
         .collect();
     for owner in owners {
         let mut prefix = owner;
@@ -57,7 +55,7 @@ pub(super) fn check_type_namespaces(
 
 /// Quote each component of a dotted logical module name beneath Lean's `XLS`
 /// namespace.
-pub(super) fn module_identifier(module: &str) -> Result<String> {
+pub(in crate::block) fn module_identifier(module: &str) -> Result<String> {
     let mut namespace = String::from("XLS");
     for component in module.split('.') {
         write!(namespace, ".{}", identifier(component)?)?;
@@ -69,7 +67,11 @@ pub(super) fn module_identifier(module: &str) -> Result<String> {
 ///
 /// Lean reserves `_root_` even when quoted. Report the source module and
 /// declaration role so callers can identify the name that needs to change.
-pub(super) fn declaration_identifier(module: &str, name: &str, role: &str) -> Result<String> {
+pub(in crate::block) fn declaration_identifier(
+    module: &str,
+    name: &str,
+    role: &str,
+) -> Result<String> {
     ensure!(
         name != "_root_",
         "cannot emit {role} '{module}::{name}': Lean reserves '_root_' as a declaration name"
@@ -82,7 +84,7 @@ pub(super) fn declaration_identifier(module: &str, name: &str, role: &str) -> Re
 ///
 /// `current` identifies the source module around the declaration, if any.
 /// `shadowed` reports names hidden by fields or local binders at this use site.
-pub(super) fn nominal_reference(
+fn nominal_reference(
     bx_namespace: &str,
     name: &str,
     current: Option<(&str, &[TypeDecl])>,

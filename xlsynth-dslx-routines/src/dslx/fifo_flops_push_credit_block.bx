@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use credit_receiver;
+use credit_receiver::credit_width;
+use fifo_flops::{ram_depth, reset_control};
+use fifo_flops_push_credit::{Output, State, transfer};
+
+// Either reset blocks pushes and new credit releases immediately. At the
+// edge, empty the queue and sample credit_initial_push without resetting the
+// flop array or pop payload. Report only local rst, delayed with push_credit
+// when REGISTER_PUSH is set. Expose before-state for queue and credit proofs.
+pub block fifo_flops_push_credit_core
+    <D: u32, W: u32, BYPASS: bool, MAX_CREDIT: u32, REGISTER_PUSH: bool,
+     REGISTER_POP: bool, WITHHOLD: bool, R: u32 = {ram_depth(D, BYPASS, REGISTER_POP)}>
+    (clk, rst, push_sender_in_reset: bool, push_credit_stall: bool, push_valid: bool,
+     push_data: bits[W], pop_ready: bool, credit_initial_push: bits[credit_width(MAX_CREDIT)],
+     credit_withhold_push: bits[credit_width(MAX_CREDIT)])
+    -> (State<D, W, R, REGISTER_POP, MAX_CREDIT>, Output<D, W, MAX_CREDIT>) {
+    reg state: State<D, W, R, REGISTER_POP, MAX_CREDIT>;
+    reg previous_reset: bool;
+    previous_reset := rst;
+    let flush = rst || push_sender_in_reset;
+    let (ports, proposed) = transfer<D, W, BYPASS, MAX_CREDIT, REGISTER_PUSH, REGISTER_POP, WITHHOLD>(
+        state, push_credit_stall || flush, push_valid && !flush, push_data, pop_ready, credit_withhold_push);
+    let fifo = if flush { reset_control(proposed.fifo) } else { proposed.fifo };
+    let receiver = credit_receiver::State<MAX_CREDIT, 1> {
+        credit_count: if flush { credit_initial_push } else { proposed.receiver.credit_count },
+        // Flush already stops releases. Keep Bedrock's local synchronous
+        // reset on the optional credit flop explicit for synthesis.
+        push_credit: if rst { false } else { proposed.receiver.push_credit },
+    };
+    state := State<D, W, R, REGISTER_POP, MAX_CREDIT> { fifo, receiver };
+    let output = Output<D, W, MAX_CREDIT> {
+        push_receiver_in_reset: if REGISTER_PUSH { previous_reset } else { rst },
+        ..ports
+    };
+    (state, output)
+}
+
+// Single clock, one tile and zero RAM pipeline stages. The initial allocation
+// must be at most D even when MAX_CREDIT widens the counter. WITHHOLD=false
+// requires credit_withhold_push to be zero.
+pub block br_fifo_flops_push_credit
+    <D: u32 = {2}, W: u32 = {1}, BYPASS: bool = {true}, MAX_CREDIT: u32 = {D},
+     REGISTER_PUSH: bool = {false}, REGISTER_POP: bool = {false}, WITHHOLD: bool = {true}>
+    (clk, push_sender_in_reset: bool, push_credit_stall: bool, push_valid: bool,
+     push_data: bits[W], pop_ready: bool, credit_initial_push: bits[credit_width(MAX_CREDIT)],
+     credit_withhold_push: bits[credit_width(MAX_CREDIT)]) -> Output<D, W, MAX_CREDIT> {
+    let (_, output) = fifo_flops_push_credit_core<
+        D, W, BYPASS, MAX_CREDIT, REGISTER_PUSH, REGISTER_POP, WITHHOLD>(
+        push_sender_in_reset, push_credit_stall, push_valid, push_data, pop_ready,
+        credit_initial_push, credit_withhold_push);
+    output
+}

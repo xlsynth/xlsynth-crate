@@ -283,6 +283,30 @@ Responses use the same bit ordering:
 An empty string represents a zero-width vector. Lean computes and returns these
 values; it does not generate a theorem for each test vector.
 
+## Writing Lean proofs
+
+Prove the exact requested obligation. Preserve its assumptions, quantifiers
+and the semantics of its definitions. Never use `sorry`, `admit`, invented
+axioms or changes that weaken the obligation or bypass verification.
+
+Prefer proofs that introduce no additional assumptions about compiled
+computations. Avoid `native_decide`, `decide +native`, `bv_decide` and
+equivalent tactics or helpers that introduce native axioms. If no practical
+alternative works, explain why and identify the native checks introduced by
+the proof separately from those inherited from the target.
+
+For example, compare `#print axioms Target.Equivalent` and
+`#print axioms UserProof.equivalent` in a scratch module that imports
+`UserProof`. This reveals additional axioms introduced by the proof,
+including through imported helpers.
+
+Run the project's authoritative checker against the original obligation
+and report its result. For xlsynth equivalence proofs, use `g8r-lean-check`,
+`ir-fn-lean-check` or the corresponding library API. Confirm that the
+verifier successfully replayed every native check before claiming success.
+
+If the proof or verification is incomplete, state what remains.
+
 ## Check an equivalence proof
 
 Prepare a target from two `GateFn` graphs, then run a supplied proof:
@@ -470,6 +494,8 @@ function body binds each intermediate with a local `let`, so evaluation and
 proof use the same model. Proofs that unfolded a generated declaration such
 as `Generated.Lhs.ir_stage.n12` need to unfold the enclosing function or
 use `xls_cut` to reason about a helper call.
+
+See [Writing Lean proofs](#writing-lean-proofs) for guidance on choosing tactics.
 
 Supply a Lean module and its theorem name using `LeanIrProofSources`, then call
 `run_ir_function_equivalence_proof`. For example, when the left graph computes

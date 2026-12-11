@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_pri_rr_block::br_arb_pri_rr;
+
+#[test]
+block shared_cursor_hold_and_reset() {
+    reg enable: bool;
+    reg request: u3;
+    reg priorities: u2[3];
+    let arb = br_arb_pri_rr<3, 3>(enable, request, priorities);
+    tick!(rst: true);
+
+    // Lane one wins by priority. That grant also moves the cursor for
+    // the lower priority class, so lane two wins the next tie.
+    enable := true;
+    request := 0b111;
+    priorities := [0, 2, 0];
+    assert_eq(arb.grant, 0b010);
+    tick!();
+    priorities := [0, 0, 0];
+    assert_eq(arb.grant, 0b100);
+
+    // Idle and disabled edges hold the cursor. Priorities remain live.
+    request := 0;
+    assert_eq(arb.grant, 0);
+    tick!();
+    enable := false;
+    request := 0b111;
+    priorities := [2, 2, 1];
+    assert_eq(arb.grant, 0b001);
+    tick!();
+    priorities := [2, 2, 2];
+    assert_eq(arb.grant, 0b100);
+    tick!(rst: true);
+    assert_eq(arb.grant, 0b001);
+}
+
+#[test]
+block unused_encoding_matches_bedrock() {
+    reg enable: bool;
+    reg request: u2;
+    reg priorities: u2[2];
+    let arb = br_arb_pri_rr<2, 3>(enable, request, priorities);
+    tick!(rst: true);
+
+    // Active code 3 is outside the caller contract. Bedrock admits it
+    // at the second level even when its lane leads the circular search.
+    enable := true;
+    request := 0b11;
+    priorities := [2, 3];
+    assert_eq(arb.grant, 0b01);
+    tick!();
+    assert_eq(arb.grant, 0b01);
+    priorities := [2, 2];
+    assert_eq(arb.grant, 0b10);
+}

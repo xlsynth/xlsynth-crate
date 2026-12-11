@@ -22,7 +22,7 @@ use crate::ast::{
     MatchPattern, Module, OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition,
     SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
     StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
-    UnrollFor, UnrollMap, UsePath, WidthSliceType,
+    UnrollFor, UnrollMap, UnrollSpans, UsePath, WidthSliceType,
 };
 use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
 
@@ -38,15 +38,6 @@ pub(crate) struct Token<'s> {
 }
 
 const SOURCE_START: SourcePosition = SourcePosition { line: 1, column: 1 };
-
-/// Keep the source file for deferred wire diagnostics and assertion locations.
-fn needs_block_source(stmt: &Stmt) -> bool {
-    match stmt {
-        Stmt::Wire { .. } | Stmt::Assert { .. } => true,
-        Stmt::If { body, .. } => body.iter().any(needs_block_source),
-        _ => false,
-    }
-}
 
 /// Advance a diagnostic position across UTF-8 source text.
 fn advance_position(start: SourcePosition, text: &str) -> SourcePosition {
@@ -692,6 +683,9 @@ struct Parser<'s> {
     last_error: RefCell<Option<SyntaxError>>,
     editor_spans: Option<BTreeMap<String, BodySpans>>,
     retain_sources: bool,
+    /// Wires (including in unrolled expressions) and assertions need a source
+    /// snapshot even when the caller did not request IR source positions.
+    needs_block_source: bool,
     diagnostic_source: Option<Arc<str>>,
     /// Last byte offset and line/column recorded for a diagnostic.
     position_cursor: (usize, SourcePosition),
@@ -913,8 +907,8 @@ struct LetHead {
     names: BTreeSet<String>,
 }
 
-/// A parsed block binding or deferred wire and its optional initializer range.
-struct ParsedLetStatement {
+/// A block binding or wire driver and its optional value expression range.
+struct ParsedBindingStatement {
     statement: Stmt,
     height: usize,
     initializer: Option<SourceSpan>,
@@ -933,6 +927,7 @@ struct LoopHead {
 /// iteration.
 struct UnrolledBody {
     statements: Vec<Stmt>,
+    spans: UnrollSpans,
     result: Expr,
     height: usize,
 }
@@ -1141,6 +1136,7 @@ impl<'s> Parser<'s> {
             last_error: RefCell::default(),
             editor_spans: None,
             retain_sources: false,
+            needs_block_source: false,
             diagnostic_source: None,
             position_cursor: (0, SOURCE_START),
             dialect: Dialect::Bx,
@@ -2753,10 +2749,10 @@ impl<'s> Parser<'s> {
                 },
             );
         }
-        let source = (self.retain_sources
-            || signature.clock.is_none()
-            || body.statements.iter().any(needs_block_source))
-        .then(|| BlockSource {
+        let needs_source = std::mem::take(&mut self.needs_block_source)
+            || self.retain_sources
+            || signature.clock.is_none();
+        let source = needs_source.then(|| BlockSource {
             origins: self.retain_sources.then_some(BodyOrigins {
                 params: param_spans,
                 statements: body.origins,
@@ -3290,6 +3286,7 @@ impl<'s> Parser<'s> {
                 self.pos += 1;
                 let position = self.position_at(start);
                 let (predicate, label) = self.assert_arguments(Some(assertion_labels))?;
+                self.needs_block_source = true;
                 statements.push(Stmt::Assert {
                     predicate,
                     label,
@@ -3306,13 +3303,9 @@ impl<'s> Parser<'s> {
                     value: self.expr()?.value,
                 });
             } else if self.peek(1) == "=" {
-                let name = self.ident()?;
-                self.expect("=")?;
-                origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
-                statements.push(Stmt::DriveWire {
-                    name,
-                    value: self.expr()?.value,
-                });
+                let driver = self.wire_driver()?;
+                origin = driver.initializer;
+                statements.push(driver.statement);
             } else if self.peek(1) == "." && self.peek(3) == ":=" {
                 return Err(self.error(
                     "pass child inputs as call arguments; use a deferred let for feedback",
@@ -3407,14 +3400,32 @@ impl<'s> Parser<'s> {
         false
     }
 
+    /// Parse a driver in a block or structural unroll, preserving the height
+    /// of its expression for the enclosing unroll's syntax depth check.
+    fn wire_driver(&mut self) -> Result<ParsedBindingStatement, String> {
+        let name = self.ident()?;
+        self.expect("=")?;
+        let start = self.tokens[self.pos].start;
+        let value = self.expr()?;
+        Ok(ParsedBindingStatement {
+            statement: Stmt::DriveWire {
+                name,
+                value: value.value,
+            },
+            height: value.height,
+            initializer: self.retain_sources.then(|| self.span_since(start)),
+        })
+    }
+
     /// Keep the named block statement representation for a simple binding.
-    fn let_stmt(&mut self, allow_wire: bool) -> Result<ParsedLetStatement, String> {
+    fn let_stmt(&mut self, allow_wire: bool) -> Result<ParsedBindingStatement, String> {
         let head = self.let_head(true)?;
         if allow_wire && self.peek(0) == ";" {
             return match (head.pattern, head.ty) {
                 (BindingPattern::Name(name), Some(ty)) if name != "_" => {
                     self.shadow_callable(&name);
-                    Ok(ParsedLetStatement {
+                    self.needs_block_source = true;
+                    Ok(ParsedBindingStatement {
                         statement: Stmt::Wire { name, ty },
                         height: 0,
                         initializer: None,
@@ -3435,7 +3446,7 @@ impl<'s> Parser<'s> {
             } if name != "_" => Stmt::Let { name, ty, value },
             binding => Stmt::LetPattern(binding),
         };
-        Ok(ParsedLetStatement {
+        Ok(ParsedBindingStatement {
             statement,
             height,
             initializer,
@@ -4033,6 +4044,7 @@ impl<'s> Parser<'s> {
                 annotation: head.annotation,
                 iterable,
                 body: body.statements,
+                body_spans: body.spans,
                 result: body.result,
                 seed: seed.value,
             })),
@@ -4067,13 +4079,14 @@ impl<'s> Parser<'s> {
                 element,
                 iterable,
                 body: body.statements,
+                body_spans: body.spans,
                 result: body.result,
             })),
         )
     }
 
-    /// Parse lexical declarations in a value scope, or structural lets in a
-    /// block.
+    /// Parse lexical declarations in a value scope, or lets and wire drivers
+    /// in a structural block iteration.
     fn unrolled_body(&mut self, names: BTreeSet<String>) -> Result<UnrolledBody, String> {
         self.expect("{")?;
         self.with_name_scope(|p| {
@@ -4082,21 +4095,40 @@ impl<'s> Parser<'s> {
             }
             let mut statements = Vec::new();
             let mut height = 0;
+            let mut spans = None;
             let result = if p.in_value_body() {
                 p.expression_scope()?
             } else {
-                while p.eat("let") {
-                    let parsed = p.let_stmt(/* allow_wire= */ false)?;
+                let mut statement_spans = Vec::new();
+                loop {
+                    let start = p.tokens[p.pos].start;
+                    let parsed = if p.eat("let") {
+                        p.let_stmt(/* allow_wire= */ true)?
+                    } else if p.peek(1) == "=" {
+                        p.wire_driver()?
+                    } else {
+                        break;
+                    };
                     p.expect(";")?;
                     height = height.max(parsed.height);
                     statements.push(parsed.statement);
+                    statement_spans.push(p.span_since(start));
                 }
+                let start = p.tokens[p.pos].start;
                 let result = p.expr()?;
+                // Nested child calls may consume a wire from an outer scope.
+                spans = p.needs_block_source.then(|| {
+                    Box::new(BodySpans {
+                        statements: statement_spans,
+                        output: p.span_since(start),
+                    })
+                });
                 p.expect("}")?;
                 result
             };
             Ok(UnrolledBody {
                 statements,
+                spans: UnrollSpans(spans),
                 result: result.value,
                 height: height.max(result.height),
             })
@@ -9836,16 +9868,64 @@ block wrapper(clk, xs: u8[2]) -> u8 {
     }
 
     #[test]
-    fn unroll_height_includes_each_let_initializer() {
+    fn unroll_height_includes_let_initializers_and_wire_drivers() {
+        for binding in ["let x", "let x: u32; x"] {
+            let source = format!(
+                "block b(clk) -> u32 {{ unroll_for! (i, a) in 0..1 {{ {binding} = {}i; a }}(0) }}",
+                "i + ".repeat(MAX_SYNTAX_DEPTH - 1),
+            );
+            assert!(
+                parse_module(&source)
+                    .unwrap_err()
+                    .contains("expression tree exceeds")
+            );
+        }
+    }
+
+    #[test]
+    fn unroll_wire_spans_do_not_change_expression_identity() -> Result<(), String> {
+        let expr = "unroll_map! x in xs { let w: u8; w = x; w }";
         let source = format!(
-            "block b(clk) -> u32 {{ unroll_for! (i, a) in 0..1 {{ let x = {}i; a }}(0) }}",
-            "i + ".repeat(MAX_SYNTAX_DEPTH - 1),
+            r#"
+block a(clk, xs: u8[2]) -> u8[2] {{ {expr} }}
+block b(clk, xs: u8[2]) -> u8[2] {{ {expr} }}
+"#
         );
-        assert!(
-            parse_module(&source)
-                .unwrap_err()
-                .contains("expression tree exceeds")
-        );
+        let module = parse_module(&source)?;
+        for block in &module.blocks {
+            let Expr::UnrollMap(map) = &block.output else {
+                panic!("expected a map");
+            };
+            let spans = map.body_spans.as_deref().unwrap();
+            let driver = spans.statements[1];
+            assert_eq!(&source[driver.start..driver.end], "w = x;");
+            assert_eq!(&source[spans.output.start..spans.output.end], "w");
+        }
+        assert_eq!(module.blocks[0].output, module.blocks[1].output);
+        Ok(())
+    }
+
+    #[test]
+    fn test_loop_wire_does_not_retain_source_for_the_next_block() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+#[test] block example() {
+    let xs = unroll_map! x in u8:0..u8:1 { let w: u8; w = x; w };
+    assert_eq(xs, [u8:0]);
+}
+block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
+"#,
+        )?;
+        assert!(module.blocks[0].source.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pure_unroll_bodies_reject_wire_declarations_and_drivers() {
+        for body in ["let w: u8; w = x; w", "x = x; x"] {
+            let source = format!("fn f(xs: u8[2]) -> u8[2] {{ unroll_map! x in xs {{ {body} }} }}");
+            assert!(parse_module(&source).is_err(), "{source}");
+        }
     }
 
     #[test]

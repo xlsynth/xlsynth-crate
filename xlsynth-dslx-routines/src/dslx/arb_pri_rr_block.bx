@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_pri_rr::{priority_width, transfer};
+use arb_rr::arb_rr_init;
+
+pub struct Output<N: u32> { grant: bits[N] }
+
+// Expose the shared cursor for induction. A synchronous reset edge restores
+// lane zero's precedence in ties without suppressing the combinational grant.
+pub block arb_pri_rr_core<N: u32, P: u32>
+    (clk, enable_priority_update: bool, request: bits[N], request_priority: bits[priority_width(P)][N])
+    -> (bits[N], bits[N]) {
+    reg last_grant: bits[N] = arb_rr_init<N>();
+    let (grant, next) = transfer<N, P>(last_grant, enable_priority_update, request, request_priority);
+    last_grant := next;
+    (last_grant, grant)
+}
+
+// Higher numeric priorities win. All priority levels share one round-robin
+// cursor. Only requesting lanes must supply a priority in 0..P.
+pub block br_arb_pri_rr<N: u32 = {2}, P: u32 = {2}>
+    (clk, enable_priority_update: bool, request: bits[N], request_priority: bits[priority_width(P)][N])
+    -> Output<N> {
+    let (_, grant) = arb_pri_rr_core<N, P>(enable_priority_update, request, request_priority);
+    Output<N> { grant }
+}

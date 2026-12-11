@@ -163,21 +163,37 @@ block observes_power_up() -> bool {
         "--quickcheck-trials=12",
         "--seed=38",
     ];
-    let mut vastly = base.to_vec();
-    vastly.push("--block-backend=vastly");
-    assert_eq!(
-        stdout(directory.path(), &vastly)?,
-        "quickcheck checked: 12 concrete trials (seed 38)\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\ntest observes_power_up ... ok\n2 passed; 0 failed\n"
-    );
-    let mut active_low = base.to_vec();
-    active_low.push("--reset-active-low");
-    for mut args in [base.to_vec(), active_low, vastly] {
-        args.push("--cross-check-vastly");
-        assert_eq!(
-            stdout(directory.path(), &args)?,
-            "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n"
-        );
+    let concrete = "quickcheck checked: 12 concrete trials (seed 38)\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    let from_x = "quickcheck checked: 12 concrete trials (seed 38)\n  Vastly from X: 12 true, 0 false, 0 indeterminate\ntest checked ... ok\nquickcheck observes_power_up: 12 concrete trials (seed 38)\n  Vastly from X: 0 true, 0 false, 12 indeterminate\ntest observes_power_up ... ok\n2 passed; 0 failed\n";
+    for primary in ["cranelift", "pir", "vastly"] {
+        let mut args = base.to_vec();
+        args.extend(["--block-backend", primary]);
+        let expected = if primary == "vastly" {
+            from_x
+        } else {
+            concrete
+        };
+        assert_eq!(stdout(directory.path(), &args)?, expected);
+        for peer in ["cranelift", "pir", "vastly"] {
+            let mut args = args.clone();
+            args.extend(["--cross-check-backend", peer]);
+            if peer == primary {
+                let rejected = driver(directory.path(), &args)?;
+                assert!(!rejected.status.success());
+                assert!(
+                    String::from_utf8(rejected.stderr)?
+                        .contains("must differ from --block-backend")
+                );
+            } else {
+                assert_eq!(stdout(directory.path(), &args)?, expected);
+            }
+        }
     }
+    let mut legacy = base.to_vec();
+    legacy.extend(["--reset-active-low", "--cross-check-vastly"]);
+    assert_eq!(stdout(directory.path(), &legacy)?, from_x);
+    legacy.extend(["--cross-check-backend", "pir"]);
+    assert!(!driver(directory.path(), &legacy)?.status.success());
     Ok(())
 }
 
@@ -479,6 +495,14 @@ block through_loop(clk: clock, x: bits[8], out: bits[8]) {
     native.push("--block-backend=cranelift");
     assert_eq!(stdout(root, &native)?, passed);
 
+    native.push("--cross-check-backend=pir");
+    assert_eq!(stdout(root, &native)?, passed);
+    native.pop();
+    native.push("--cross-check-backend=vastly");
+    let rejected = driver(root, &native)?;
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(String::from_utf8(rejected.stderr)?.contains("exceeds the budget of 5"));
+
     let mut rtl = bx_args.to_vec();
     rtl.extend(["--block-backend=vastly", small]);
     let rejected = driver(root, &rtl)?;
@@ -555,6 +579,21 @@ fn bx_test_simulates_chained_forward_registers_with_step_outputs() -> Result<()>
             "3 passed; 0 failed\n",
         )
     );
+    // A mixed suite can use PIR as the comparison engine. Invariants keep
+    // PIR as primary and run the same pair in reverse.
+    let args = [
+        "bx-test",
+        "chain.bx",
+        "--quickcheck-trials=3",
+        "--invariant-cycles=5",
+        "--seed=38",
+    ];
+    let expected = stdout(root, &args)?;
+    for peer in ["pir", "vastly"] {
+        let mut compared = args.to_vec();
+        compared.extend(["--cross-check-backend", peer]);
+        assert_eq!(stdout(root, &compared)?, expected);
+    }
     Ok(())
 }
 
