@@ -13,7 +13,7 @@ use xlsynth_pir::ir_utils::is_observable_effect_root;
 use xlsynth_pir_compiler::lower_to_clif;
 use xlsynth_prover::prover::translate::{get_fn_inputs, ir_to_smt};
 use xlsynth_prover::prover::types::{ProverFn, UfRegistry};
-use xlsynth_prover::solver::easy_smt::{EasySmtConfig, EasySmtSolver};
+use xlsynth_prover::solver::bitwuzla::{Bitwuzla, BitwuzlaOptions};
 use xlsynth_prover::solver::{BitVec, Response, Solver};
 
 mod abi;
@@ -23,7 +23,7 @@ mod isle_to_smt;
 #[cfg(test)]
 mod tests;
 
-type Smt = EasySmtSolver;
+type Smt = Bitwuzla;
 type Bv = BitVec<<Smt as Solver>::Term>;
 
 /// Every outcome other than a complete proof.
@@ -92,14 +92,10 @@ fn check_source(f: &ir::Fn) -> Result<(), Finding> {
 /// Compares the final status and every scalar carrier, including its high bits.
 fn compare(f: &ir::Fn, clif: &Function) -> Result<(), Finding> {
     check_source(f)?;
-    let mut config = EasySmtConfig::z3();
-    config.solver_args.push("-t:10000".into());
-    // The domain check puts Z3 in incremental mode. Let it fall back to
-    // single-query simplification for the bit-vector mismatch.
-    config
-        .solver_args
-        .push("combined_solver.solver2_timeout=1".into());
-    let mut s = EasySmtSolver::new(&config)?;
+    // Match the PIR fuzzers' limits and isolate each program's assertions.
+    let mut options = BitwuzlaOptions::new();
+    options.set_time_limit_per(10_000).set_memory_limit(512);
+    let mut s = Bitwuzla::new(&options)?;
     let params = get_fn_inputs(&mut s, ProverFn::new(f, None), None)?;
     let registry = UfRegistry {
         ufs: HashMap::new(),

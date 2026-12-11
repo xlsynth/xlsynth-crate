@@ -25,6 +25,10 @@ fn dependency<'a>(graph: &'a Resolve, from: &PackageId, name: &str) -> &'a Packa
 /// Locates the instruction specs in the same package that defines the CLIF
 /// types.
 fn main() {
+    // Only the symbolic validator needs the ISLE specifications.
+    if !cfg!(feature = "has-bitwuzla") {
+        return;
+    }
     // Read the fuzz workspace's existing resolution without updating the
     // lockfile or fetching packages for unrelated targets.
     let metadata = MetadataCommand::new()

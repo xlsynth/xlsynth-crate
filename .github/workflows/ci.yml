@@ -444,8 +444,10 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
-          cargo test --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml --lib
-          cargo run --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml --example replay_clif -- --seed 0 --count 2
+          cargo test --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml \
+            --features with-bitwuzla-system --lib --example replay_clif
+          cargo run --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml \
+            --features with-bitwuzla-system --example replay_clif -- --seed 0 --count 2
 
       - name: Check codegen fuzz targets, native simulation, and preflight
         if: matrix.os == 'ubuntu-24.04'
