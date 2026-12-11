@@ -181,6 +181,18 @@ fn delay_valid_nr_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn delay_valid_next_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests_at_path(
+        xlsynth_dslx_routines::delay_valid_next_block_path(),
+        &[
+            "announced_data_and_reset",
+            "zero_stage_bypass",
+            "two_stage_history",
+        ],
+    )
+}
+
+#[test]
 fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_grant_hold_test",
