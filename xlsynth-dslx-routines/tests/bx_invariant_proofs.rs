@@ -295,6 +295,15 @@ fn delay_valid_nr_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn delay_valid_next_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
+    prove_invariants_at_path(
+        xlsynth_dslx_routines::delay_valid_next_block_path(),
+        &["zero_stage_bypass", "two_stage_history"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error>> {
     prove_invariants_at_path(
         xlsynth_dslx_routines::arb_grant_hold_block_path(),
