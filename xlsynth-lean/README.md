@@ -224,6 +224,36 @@ When migrating a proof that referred to a checked helper through
 `XLS.<module>` with the source argument types. Scripts that build individual
 files must now compile `ReadableTypes.lean` before `Generated.lean`.
 
+## Generate a Lean interface for a BX extern
+
+The `bx-extern-to-lean` driver command generates `Interface.lean` from a
+checked BX declaration. It needs no implementation. Give it the logical
+module name, for example `--module-name tx` for a local `GrantKind` enum.
+Use `XLS.tx.GrantKind` in a specification and `XlsCodec.GrantKind.encode`
+to see the bits on the pin. Imported structs and enums keep their defining
+module. A returned struct supplies the output fields in declaration order.
+The clock and reset are separate from the public data pins.
+
+In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
+Use `true` and `false` in place of `1` and `0` for those fields.
+Numeric `u1` and `s1` fields remain `BitVec 1`, as do imported DSLX
+fields whose checked type records only a one-bit width. All of these
+fields use `BitVec 1` on the raw pins.
+
+`Interface.Input` and `Interface.Output` use the source types. A property
+on the underlying pins can use `Interface.Raw.Input` and
+`Interface.Raw.Output` instead. For example, given a property
+`RawSpec.Holds` on raw traces, define the typed property as follows.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  RawSpec.Holds (Interface.onRaw run)
+```
+
+`onRaw` decodes each raw input and encodes the corresponding result.
+`Interface.decode_encodeInput`, `Interface.encode_decodeInput` and the
+matching output lemmas prove both directions of the conversion.
+
 ## GateFn interface and graph contract
 
 Inputs and outputs are flattened in port-list order, then least-significant bit

@@ -94,8 +94,16 @@ fn reset_flag(name: &'static str, help: &'static str) -> Arg {
         .value_parser(value_parser!(bool))
 }
 
+fn module_name_arg() -> Arg {
+    Arg::new("module-name")
+        .long("module-name")
+        .value_name("MODULE")
+        .help("Full dotted BX module name for declarations in the input file")
+}
+
 fn block_contract_args(command: Command) -> Command {
     add_bx_input_args(command)
+        .arg(module_name_arg().required(true))
         .arg(
             Arg::new("extern")
                 .long("extern")
@@ -119,20 +127,35 @@ pub fn extern_to_lean_command() -> Command {
     )
 }
 
-fn checked_contract(input: &BxInput<'_>) -> Result<xlsynth_bx::CheckedModule> {
-    let module =
-        xlsynth_bx::check_source_file_with_options(&input.source, input.path, &input.imports)
-            .map_err(anyhow::Error::msg)?;
-    report_warnings(input.path, input.warnings_as_errors, module.warnings())?;
-    Ok(module)
+fn with_contract(
+    matches: &ArgMatches,
+    input: BxInput<'_>,
+    run: impl FnOnce(block::ExternContract<'_>, Package) -> Result<()>,
+) -> Result<()> {
+    let source = xlsynth_bx::parse_module_with_options(&input.source, &input.imports)
+        .map_err(anyhow::Error::msg)?;
+    let checked = xlsynth_bx::check_module_with_options(&source, &input.imports)
+        .map_err(anyhow::Error::msg)?;
+    report_warnings(input.path, input.warnings_as_errors, checked.warnings())?;
+    let contract = block::ExternContract::new(
+        &checked,
+        &source,
+        matches
+            .get_one::<String>("module-name")
+            .expect("required --module-name"),
+        matches
+            .get_one::<String>("extern")
+            .expect("required --extern"),
+    )?;
+    run(contract, input.package)
 }
 
 pub fn extern_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     with_bx_source(matches, config, None, |input| {
-        let module = checked_contract(&input)?;
-        let name = matches.get_one::<String>("extern").unwrap();
-        write_stdout(&block::emit_extern_interface(&module, name)?);
-        Ok(())
+        with_contract(matches, input, |contract, _| {
+            write_stdout(&contract.emit_interface()?);
+            Ok(())
+        })
     })
 }
 

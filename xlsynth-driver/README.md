@@ -716,10 +716,12 @@ contain just the extern declaration. You can write the specification before
 choosing an implementation or its registers.
 
 ```shell
-xlsynth-driver bx-extern-to-lean caller.bx --extern delay > Interface.lean
+xlsynth-driver bx-extern-to-lean caller.bx --module-name tx --extern delay > Interface.lean
 ```
 
 - `--extern <BLOCK>` selects the required clocked extern declaration.
+- `--module-name <NAME>` gives the full dotted BX module name. Use the
+  same logical name when the file moves or is generated in a build directory.
 - `--clock-reset sync_high_v1` is the only supported convention and the
   default. Assert synchronous active-high reset for one edge, ignore that
   cycle's outputs, then hold reset low. The next cycle is time zero.
@@ -733,6 +735,13 @@ gives the input fields `x` and `y` and output field `out`, all of type
 `BitVec 8`. A struct result exposes the fields in declaration order.
 BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
 `x`.
+
+For a local enum `GrantKind`, the generated input uses `XLS.tx.GrantKind`.
+Imported types keep their defining module. The generated conversions and
+derived instances live under `XlsCodec`. For an existing property over
+physical pins, use `Interface.Raw.Input` and `Interface.Raw.Output`, then
+pass `Interface.onRaw run` to that property. This preserves every bit pattern,
+including values without an enum member.
 
 To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
 specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run

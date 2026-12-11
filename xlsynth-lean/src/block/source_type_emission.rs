@@ -121,6 +121,13 @@ impl SourceTypeEmitter<'_> {
         let operation = if encode { "encode" } else { "decode" };
         match ty {
             None | Some(SourceType::Bits { .. }) => Ok(value.into()),
+            // Bit aliases are transparent. Preserve their public names without
+            // introducing identity calls into field projections and array maps.
+            Some(alias @ SourceType::Alias { .. })
+                if matches!(self.unalias(alias)?, SourceType::Bits { .. }) =>
+            {
+                Ok(value.into())
+            }
             Some(SourceType::Bool) => Ok(format!("(XlsCodec.{operation}Bool ({value}))")),
             Some(SourceType::Array { element, .. }) => {
                 let item = self.convert(Some(element), "item", encode)?;
