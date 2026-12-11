@@ -3,7 +3,9 @@
 //! Word-level base and induction obligations for BX invariants and inline
 //! block assertions.
 
-use std::collections::{BTreeSet, HashMap};
+pub(crate) mod clocked_model;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
@@ -13,6 +15,7 @@ use xlsynth_pir::ir::{NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_utils::operands;
+pub(crate) use xlsynth_prover::clocked_tactics::InductionObligation as BxInvariantObligation;
 
 use super::proof::{
     MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, tag_counterexample,
@@ -23,6 +26,7 @@ use super::quickcheck::Stimulus;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
+use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
 /// The root file's declared invariants in source order, or a single joint
@@ -57,20 +61,14 @@ pub(super) struct InvariantHarness {
 pub struct BxInvariantProof {
     pub(super) harness: InvariantHarness,
     pub(crate) tactic: Option<InvariantTactic>,
-    /// Preserve the original hardware for concrete assertion diagnostics.
-    pub(super) replay_hardware: Arc<Package>,
+    /// Original hardware and BX symbols used by concrete replay and proof
+    /// terms.
+    pub(super) replay_hardware: Arc<LoweredModule>,
     transition_package: Package,
     pub(super) checks: TransitionChecks,
     frame_work: usize,
-}
-
-/// Base checks the initialized trace. The two step obligations start in an
-/// arbitrary state, with the proved lemma group available to the main step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BxInvariantObligation {
-    Base,
-    LemmaStep,
-    PropertyStep,
+    /// Independent child harnesses referenced by this plan.
+    children: BTreeMap<String, BxInvariantProof>,
 }
 
 /// Compile each invariant's circuit once for all requested proof depths.
@@ -106,6 +104,7 @@ pub fn prepare_selected_invariant_proofs(
 ) -> Result<BxInvariantSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
     let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
+    let package = &hardware.package;
     let invariants = &compiled.suite.invariants;
     let (selected, lemma_outputs) = match selection {
         Some(InvariantSelection { name, tactic }) => {
@@ -116,7 +115,9 @@ pub fn prepare_selected_invariant_proofs(
                     format!("{}: no #[invariant] block named '{name}'", path.display())
                 })?;
             let outputs = match tactic {
-                Some(InvariantTactic::Induct { lemmas }) => Some(invariant.lemma_outputs(lemmas)?),
+                Some(InvariantTactic::Induct { lemmas, .. }) => {
+                    Some(invariant.lemma_outputs(lemmas)?)
+                }
                 None => None,
             };
             (std::slice::from_ref(invariant), outputs)
@@ -126,16 +127,37 @@ pub fn prepare_selected_invariant_proofs(
     let properties = selected
         .iter()
         .map(|program| {
-            let proof = InvariantHarness::prepare(program, &compiled.checked, &hardware, path)
+            let proof = InvariantHarness::prepare(program, &compiled.checked, package, path)
                 .and_then(|mut harness| {
                     if let Some(outputs) = &lemma_outputs {
-                        harness.retain_lemmas(outputs, &hardware)?;
+                        harness.retain_lemmas(outputs, package)?;
                     }
-                    BxInvariantProof::new(
-                        harness,
-                        Arc::clone(&hardware),
-                        selection.and_then(|s| s.tactic),
-                    )
+                    let tactic = selection.and_then(|s| s.tactic);
+                    let mut proof = BxInvariantProof::new(harness, Arc::clone(&hardware), tactic)?;
+                    if let Some(InvariantTactic::Induct { transfers, .. }) = tactic {
+                        for transfer in transfers.values() {
+                            let child = &transfer.child;
+                            if child == &program.name {
+                                return Err(format!(
+                                    "UseInvariant cannot use its own invariant '{child}'"
+                                ));
+                            }
+                            if proof.children.contains_key(child) {
+                                continue;
+                            }
+                            let decl = invariants
+                                .iter()
+                                .find(|p| &p.name == child)
+                                .ok_or_else(|| format!("unknown child invariant '{child}'"))?;
+                            let harness =
+                                InvariantHarness::prepare(decl, &compiled.checked, package, path)?;
+                            proof.children.insert(
+                                child.clone(),
+                                BxInvariantProof::new(harness, Arc::clone(&hardware), None)?,
+                            );
+                        }
+                    }
+                    Ok(proof)
                 })
                 .map_err(|e| {
                     format!(
@@ -212,7 +234,7 @@ pub fn prepare_selected_block_assertion_proof(
     let mut checked = crate::check::check_sources(&root, imports, options)
         .map_err(crate::bx_import::diagnostic)?;
     crate::set_root_path(&mut checked, path);
-    let mut hardware = crate::lower_module(&checked, package, reset)?;
+    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
     let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
     let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
         format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
@@ -226,14 +248,16 @@ pub fn prepare_selected_block_assertion_proof(
     };
     // Match source labels before flattening uniquifies repeated child labels.
     // Only blocks reachable from this top can satisfy a requested label.
-    if let Some(labels) = labels {
+    let mut hierarchy;
+    let package = if let Some(labels) = labels {
         let selected: BTreeSet<_> = labels.iter().copied().collect();
         if selected.is_empty() || selected.contains("") {
             return Err("expected a nonempty assertion label".into());
         }
         let mut missing = selected.clone();
-        hardware = xlsynth_pir::block_inline::extract_modeled_block_hierarchy(&hardware, top)?;
-        for member in &mut hardware.members {
+        hierarchy =
+            xlsynth_pir::block_inline::extract_modeled_block_hierarchy(&hardware.package, top)?;
+        for member in &mut hierarchy.members {
             if let xlsynth_pir::ir::PackageMember::Block(block) = member {
                 xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_matching(&mut block.graph, |label| {
                     missing.remove(label);
@@ -246,17 +270,19 @@ pub fn prepare_selected_block_assertion_proof(
                 "unknown assertion label '{label}' in block '{top}'"
             ));
         }
-    }
-    let hardware = Arc::new(hardware);
-    let mut harness = InvariantHarness::from_block(&program, &checked, &hardware, path)?;
+        &hierarchy
+    } else {
+        &hardware.package
+    };
+    let mut harness = InvariantHarness::from_block(&program, &checked, package, path)?;
     harness.output_predicates = false;
-    let has_marked = has_marked_result(&harness.transition, &hardware)?;
+    let has_marked = has_marked_result(&harness.transition, package)?;
     if !has_marked {
         // Unmarked data outputs agree by construction. Exclude unrelated
         // output logic the assertion prover may not support.
-        harness.retain_outputs(&[], &hardware)?;
+        harness.retain_outputs(&[], package)?;
     }
-    let proof = BxInvariantProof::new(harness, hardware, None).and_then(|proof| {
+    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|proof| {
         if proof.checks.assertion_index.is_none() && !has_marked {
             return Err(format!("block '{top}' has no reachable inline assertions"));
         }
@@ -474,10 +500,11 @@ impl BxInvariantProof {
     /// replay.
     fn new(
         harness: InvariantHarness,
-        hardware: Arc<Package>,
+        hardware: Arc<LoweredModule>,
         tactic: Option<&InvariantTactic>,
     ) -> Result<Self, String> {
-        let mut package = package_with_reachable_callees(&hardware, &harness.transition.function)?;
+        let mut package =
+            package_with_reachable_callees(&hardware.package, &harness.transition.function)?;
         let checks = TransitionChecks::prepare(&mut package)?;
         let frame_work = frame_work(&harness.transition, &package, &checks)?;
         Ok(Self {
@@ -487,6 +514,7 @@ impl BxInvariantProof {
             transition_package: package,
             checks,
             frame_work,
+            children: BTreeMap::new(),
         })
     }
 
@@ -753,6 +781,11 @@ mod tests {
     use super::BxInvariantObligation::{Base, LemmaStep, PropertyStep};
     use super::*;
     use crate::empty_package;
+    use crate::invariant_prover::{
+        InvariantMode, InvariantQueryResult, InvariantResult, ProofExpr, Rule, Subgoals,
+        check_invariant,
+    };
+    use std::num::NonZeroUsize;
     use xlsynth_pir::IrBits;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
@@ -802,17 +835,52 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
         const EDGE: u8 = 1;
         const LEMMA: u8 = 2;
         const PROPERTY: u8 = 4;
-        let select_none = InvariantTactic::Induct { lemmas: Vec::new() };
-        let select_valid = InvariantTactic::Induct {
-            lemmas: vec!["valid".into()],
+        let induct = |lemmas| InvariantTactic::Induct {
+            spdx: None,
+            lemmas,
+            subgoals: Default::default(),
+            theorems: BTreeMap::new(),
+            transfers: BTreeMap::new(),
         };
+        let select_none = induct(Vec::new());
+        let select_valid = induct(vec!["valid".into()]);
         for tactic in [None, Some(&select_none), Some(&select_valid)] {
-            let proof = bounds_proof(tactic)?;
+            let mut proof = bounds_proof(tactic)?;
             assert_eq!(
                 proof.checks.choices.len(),
                 2 + usize::from(proof.has_lemmas())
             );
-            for kind in [Base, LemmaStep, PropertyStep] {
+            // Capture every solver query for a Have cut on true. Their
+            // conjunction must preserve each direct Induct truth table.
+            let mut leaves = Vec::new();
+            if let Some(InvariantTactic::Induct { subgoals, .. }) = &mut proof.tactic {
+                let cut = Rule::Have {
+                    fact: ProofExpr::Literal {
+                        literal: "bits[1]:1".into(),
+                    },
+                    proof: Default::default(),
+                    then: Default::default(),
+                };
+                *subgoals = Subgoals {
+                    initialization: cut.clone(),
+                    preservation: cut.clone(),
+                    property: cut,
+                };
+                let result = check_invariant(
+                    &proof,
+                    InvariantMode::Induction,
+                    NonZeroUsize::MIN,
+                    |query| {
+                        leaves.push(query.clone());
+                        Ok(InvariantQueryResult::Proved)
+                    },
+                )?;
+                assert_eq!(result, InvariantResult::Proved { depth: 1 });
+                assert_eq!(leaves.len(), 7);
+            }
+            // Each cut adds two queries. Base also checks the cold reset edge.
+            for (kind, range) in [(Base, 0..3), (LemmaStep, 3..5), (PropertyStep, 5..7)] {
+                let cut_leaves = tactic.map(|_| &leaves[range]);
                 let query = if tactic.is_some() {
                     proof.induct_query(kind)?
                 } else {
@@ -864,6 +932,16 @@ block sampled(clk, rst, edge_idx: bool, lemma_idx: bool, prop_idx: bool) -> bool
                                 expected,
                                 "{kind:?}, {tactic:?}, choice={choice}, masks {first}, {last}"
                             );
+                            if let Some(cut_leaves) = cut_leaves {
+                                let mut proved = true;
+                                for leaf in cut_leaves {
+                                    proved &= holds(leaf, &args)?;
+                                }
+                                assert_eq!(
+                                    proved, expected,
+                                    "Have {kind:?}, {tactic:?}, choice={choice}, masks {first}, {last}"
+                                );
+                            }
                         }
                     }
                 }
@@ -984,7 +1062,7 @@ block monitor(clk, i: bool, ok: bool) -> bool {
 
         // Reporting the model requires neither the transition nor the circuit.
         proof.transition_package = empty_package("no_transition");
-        proof.replay_hardware = Arc::new(empty_package("no_original"));
+        Arc::get_mut(&mut proof.replay_hardware).unwrap().package = empty_package("no_original");
         let masked = model(true);
         assert!(!holds(&query, &masked)?);
         let trace = proof.replay(2, &masked)?;

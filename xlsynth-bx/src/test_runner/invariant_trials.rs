@@ -133,7 +133,7 @@ impl BxInvariantProof {
             }
         }
         let mut pir =
-            PirCircuit::from_transition(&self.replay_hardware, harness.transition.clone())?;
+            PirCircuit::from_transition(&self.replay_hardware.package, harness.transition.clone())?;
         pir.reset_trial(&trace.registers)?;
         match trace.execute(harness, &mut pir) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => {
@@ -497,7 +497,10 @@ block observe(clk) -> bool {
             true,
         )?;
         let proof = suite.properties.into_iter().next().unwrap().proof?;
-        let query = proof.query(crate::BxInvariantObligation::Base, 1)?;
+        let query = proof.query(
+            crate::test_runner::invariant::BxInvariantObligation::Base,
+            1,
+        )?;
         let FnEvalResult::Success(result) =
             eval_fn_in_package(&query, query.get_top_fn().unwrap(), &[])
         else {

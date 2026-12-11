@@ -90,7 +90,7 @@ pub fn lower_module(
     package: Package,
     reset: ResetBehavior,
 ) -> Result<Package, String> {
-    lower_with_imports(module, package, reset, |_| {}).map(|(package, _)| package)
+    lower_with_imports(module, package, reset, |_| {}).map(|lowered| lowered.package)
 }
 
 /// Source information to preserve when lowering BX into XLS IR.
@@ -111,7 +111,7 @@ pub(crate) fn lower_module_with_sources(
     tracking: SourceTracking,
 ) -> Result<(Package, Vec<SourceRange>), String> {
     let mut catalog = sources::SourceCatalog::new(tracking);
-    let (package, _) = lower_checked_module(
+    let lowered = lower_checked_module(
         module,
         package,
         reset,
@@ -120,7 +120,7 @@ pub(crate) fn lower_module_with_sources(
         |_| {},
     )
     .map_err(|e| e.0)?;
-    Ok((package, catalog.into_ranges()))
+    Ok((lowered.package, catalog.into_ranges()))
 }
 
 /// A lowering diagnostic ready for display, including any source excerpt.
@@ -133,6 +133,47 @@ impl From<String> for LowerError {
     }
 }
 
+/// Lowered IR and the destinations of BX declarations in this package.
+#[derive(Debug)]
+pub(crate) struct LoweredModule {
+    pub package: Package,
+    pub block_symbols: BlockSymbols,
+    /// Root BX function and extern names whose emitted symbols differ.
+    function_aliases: BTreeMap<String, usize>,
+}
+
+impl LoweredModule {
+    fn new(
+        module: &CheckedModule,
+        package: Package,
+        block_symbols: BlockSymbols,
+        mut named: BTreeMap<String, usize>,
+    ) -> Self {
+        named.retain(|name, index| {
+            library_item(name).is_none()
+                && !module.specialized_functions.contains(name)
+                && name != &package.members[*index].graph().name
+        });
+        Self {
+            package,
+            block_symbols,
+            function_aliases: named,
+        }
+    }
+
+    /// Resolve a root BX declaration first, then a linked IR function name.
+    pub(crate) fn resolve_function(&self, name: &str) -> Option<&ir::Fn> {
+        if let Some(&index) = self.function_aliases.get(name) {
+            let PackageMember::Function(function) = &self.package.members[index] else {
+                unreachable!("linked function indices refer to function members");
+            };
+            Some(function)
+        } else {
+            self.package.get_fn(name)
+        }
+    }
+}
+
 /// Lower BX and report each import batch's original-to-destination symbol map
 /// in check order.
 pub(crate) fn lower_with_imports(
@@ -140,7 +181,7 @@ pub(crate) fn lower_with_imports(
     package: Package,
     reset: ResetBehavior,
     on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
-) -> Result<(Package, BlockSymbols), String> {
+) -> Result<LoweredModule, String> {
     lower_checked_module(
         module,
         package,
@@ -165,7 +206,7 @@ fn lower_checked_module(
     empty_array_limit: usize,
     mut catalog: Option<&mut sources::SourceCatalog>,
     mut on_import: impl FnMut(BTreeMap<String, crate::import_link::Symbol>),
-) -> Result<(Package, BlockSymbols), LowerError> {
+) -> Result<LoweredModule, LowerError> {
     verify_package(&package).map_err(|error| error.to_string())?;
     let mut layouts = Layouts::new(&module.structs);
     let named = link_externs(module, &package, &mut layouts)?;
@@ -225,7 +266,12 @@ fn lower_checked_module(
         signatures,
     };
     if module.functions.is_empty() && module.blocks.is_empty() {
-        return Ok((package, block_symbols));
+        return Ok(LoweredModule::new(
+            module,
+            package,
+            block_symbols,
+            functions.named,
+        ));
     }
     let occupied = reserved_names
         .into_iter()
@@ -311,7 +357,12 @@ fn lower_checked_module(
             package.set_top_block(&block.name)?;
         }
     }
-    Ok((package, block_symbols))
+    Ok(LoweredModule::new(
+        module,
+        package,
+        block_symbols,
+        functions.named,
+    ))
 }
 
 /// IR symbols for library blocks, their prelinked externs, and generated

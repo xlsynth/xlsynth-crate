@@ -111,7 +111,7 @@ pub fn prepare_quickcheck_proofs(
     warnings_as_errors: bool,
 ) -> Result<BxProofSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
+    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package).package);
     let mut properties = Vec::new();
     for program in compiled.suite.programs {
         let Some(params) = &program.quickcheck_params else {
