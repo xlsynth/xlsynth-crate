@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use fifo_flops::ram_depth;
-use fifo_flops_invariant::represents_queue;
+use fifo_flops_model::represents_queue;
 use flow_buffer_block::{Output, br_flow_buffer, shallow_core, fifo_core};
 
 // Even invalid data passes through. Holding the downstream offer through a

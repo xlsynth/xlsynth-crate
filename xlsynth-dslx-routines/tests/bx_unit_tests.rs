@@ -88,6 +88,14 @@ fn flop_fifo_preserves_capacity_and_pop_timing() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn flop_fifo_credit_delivery_and_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_flops_push_credit_test",
+        &["default_bypass_returns_credit", "one_row_and_sender_reset"],
+    )
+}
+
+#[test]
 fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_sender_test",

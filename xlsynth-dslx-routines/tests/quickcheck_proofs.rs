@@ -101,6 +101,15 @@ fn fifo_flops_queue_transitions_prove() {
 }
 
 #[test]
+fn fifo_flops_push_credit_transitions_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("fifo_flops_push_credit_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn fifo_staging_buffer_transitions_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fifo_staging_buffer_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
