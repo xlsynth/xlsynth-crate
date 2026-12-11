@@ -555,7 +555,7 @@ impl PirFunctionCompiler {
             let runtime_callbacks =
                 declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
             let function_targets =
-                declare_function_targets(&mut module, &mut context.func, &function_ids);
+                declare_jit_function_targets(&mut module, &mut context.func, &function_ids);
 
             let mut function_builder_context = FunctionBuilderContext::new();
             {
@@ -876,6 +876,21 @@ fn declare_function_targets<M: Module>(
         .iter()
         .map(|(name, id)| (name.clone(), module.declare_func_in_func(*id, function)))
         .collect()
+}
+
+/// Declares calls between JIT functions without assuming nearby code placement.
+fn declare_jit_function_targets(
+    module: &mut JITModule,
+    function: &mut cranelift_codegen::ir::Function,
+    function_ids: &HashMap<String, FuncId>,
+) -> HashMap<String, FuncRef> {
+    let targets = declare_function_targets(module, function, function_ids);
+    // Cranelift infers colocation from local linkage, but separate JIT
+    // allocations can exceed the ±2 GiB range of an x86-64 relative call.
+    for &target in targets.values() {
+        function.dfg.ext_funcs[target].colocated = false;
+    }
+    targets
 }
 
 fn resolve_function<'a>(
@@ -8411,6 +8426,36 @@ mod tests {
             }
         }
         peak
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn jit_call_to_local_helper_uses_full_address() {
+        let mut module = JITModule::new(JITBuilder::new(default_libcall_names()).unwrap());
+        let mut context = module.make_context();
+        let helper = module
+            .declare_function("helper", Linkage::Local, &context.func.signature)
+            .unwrap();
+        let ids = HashMap::from([("helper".to_string(), helper)]);
+        let targets = declare_jit_function_targets(&mut module, &mut context.func, &ids);
+
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut context.func, &mut builder_context);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        builder.ins().call(targets["helper"], &[]);
+        builder.ins().return_(&[]);
+        builder.finalize();
+
+        // Check the relocation directly so the test is independent of where
+        // the OS places executable allocations.
+        let code = context
+            .compile(module.isa(), &mut Default::default())
+            .unwrap();
+        let relocs = code.buffer.relocs();
+        assert_eq!(relocs.len(), 1);
+        assert_eq!(relocs[0].kind, cranelift_codegen::binemit::Reloc::Abs8);
     }
 
     #[test]
