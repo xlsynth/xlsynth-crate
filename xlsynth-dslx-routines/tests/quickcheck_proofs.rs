@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Proves DSLX properties and transition contracts with Bitwuzla.
+
 use std::path::Path;
 
 #[test]
@@ -252,6 +254,15 @@ fn tracker_reorder_preserves_ownership_and_cursor_range() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &path,
         &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_reorder_buffer_ctrl_1r1w_preserves_order_and_read_credits() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_reorder_buffer_ctrl_1r1w_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
     );
 }
 

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checks clocked library blocks against inductive BX invariants with Bitwuzla.
+
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -568,6 +570,23 @@ fn tracker_reorder_preserves_ownership_order_and_cursor_range() -> Result<(), Bo
             "odd_range",
             "even_range",
             "wide_range",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_reorder_buffer_preserves_response_order_across_id_reuse() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_buffer_ctrl_1r1w_invariant",
+        &[
+            "default_bypass",
+            "direct_registered",
+            "one_cycle_bypass",
+            "one_cycle_registered",
+            "two_cycle_bypass",
+            "two_cycle_registered",
+            "early_reuse",
         ],
         NonZeroUsize::MIN,
     )
