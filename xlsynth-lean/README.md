@@ -254,6 +254,53 @@ def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : 
 `Interface.decode_encodeInput`, `Interface.encode_decodeInput` and the
 matching output lemmas prove both directions of the conversion.
 
+## Check a BX extern block against a Lean specification
+
+In the [delay example](examples/block_contract), the contract declares
+`extern block delay(clk, rst, x: u8, y: u8) -> u8;`. The owner supplies
+[Spec.lean](examples/block_contract/spec/Spec.lean) before choosing the
+registers or the caller.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  ∀ xs, (run xs 0).out = 0 ∧ ∀ t, (run xs (t + 1)).out = (xs t).x
+```
+
+The first output after reset is zero. Each later output is the previous
+`x`, for every input stream. The [implementation](examples/block_contract/delay.ir)
+lists the `y` port first, calls a helper to select `x`, and stores one byte.
+The [alternative](examples/block_contract/pair.bx) stores a pair of bytes.
+Both can use the same specification.
+
+The [driver commands](../xlsynth-driver/README.md#bx-verify-ir-checks-a-child-independently-of-its-callers)
+compile the owner's specification with the public interface before adding
+the hardware model. `HW.lean` models the selected block and reachable
+helpers. `Binding.lean` connects data by pin name. Starting with arbitrary
+registers and data, it applies one rising edge with synchronous active-high
+reset, ignores that edge's outputs, then holds reset low. Time zero is the
+first observation after that edge.
+
+```lean
+def Target.Satisfies : Prop :=
+  ∀ (q : XlsBlock.State) (resetData : Interface.Input),
+    Spec.Holds (Binding.run q resetData)
+```
+
+The implementation author supplies [Proof.lean](examples/block_contract/proof/Proof.lean)
+with `theorem Proof.satisfies : Target.Satisfies`. The checker replays the
+proof against this generated target and rejects unapproved axioms. Review
+the specification itself, since the theorem establishes only what it asks.
+Run trusted Lean sources, as elaboration and native evaluation can execute
+code. The model currently requires a leaf block and rejects assertions
+and array operations marked `assumed_in_bounds`.
+
+The proof can be reused when a parent changes. In
+[`caller.bx`](examples/block_contract/caller.bx), `delay(y, x)` puts the
+parent's `y` on the child's `x` pin. The optional link check establishes
+that the selected caller uses the child with the verified interface.
+A property about which parent input should be delayed needs a separate
+proof about the parent.
+
 ## GateFn interface and graph contract
 
 Inputs and outputs are flattened in port-list order, then least-significant bit

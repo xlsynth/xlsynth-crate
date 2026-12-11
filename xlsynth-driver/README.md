@@ -747,6 +747,46 @@ To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
 specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run
 `cargo test -p xlsynth-driver --features lean-tests --test bx_contract`.
 
+### `bx-verify-ir` checks a child independently of its callers
+
+From [the delay example](../xlsynth-lean/examples/block_contract), prove
+the child once, then check each caller as you link it.
+
+```shell
+xlsynth-driver bx-verify-ir contract.bx --module-name tx --extern delay \
+    --link-ir delay.ir --spec-dir spec --proof-dir proof \
+    --lean "$(command -v lean)" --work-dir work > delay.contract
+xlsynth-driver bx2ir caller.bx --top caller --module-name tx \
+    --link-ir delay.ir --verified-contract delay.contract > linked.ir
+```
+
+The first command checks `Proof.satisfies` against the selected implementation
+and its helpers. It reads the clock and reset roles from the child IR and
+requires synchronous active-high reset. The proof observes cycle zero after
+one reset edge and holds reset low from then on.
+
+Use a fresh work directory and trusted Lean sources. On
+success the command writes the checked interface as JSON. The proof covers
+the child. In this example the caller supplies `y` to the child's `x` pin,
+so the caller sees the previous `y`. Proving the child alone says nothing
+about whether the caller intended this wiring.
+
+Use the **same child IR package** for both commands. The JSON describes the
+pins and their source types. It cannot identify the implementation by itself.
+Keep the proof result and the package together in the build graph. Recheck
+the proof if the package, specification, proof or contract changes.
+
+With `--verified-contract`, `bx2ir` follows the selected top's instances
+through BX blocks and requires a use of the verified child. Every retained
+declaration of that child must agree with the checked interface. For
+example, swapping two enum encodings in one imported wrapper fails the
+link even if another wrapper still matches. This mode requires synchronous
+active-high reset and does not support `--source-positions` or
+`--source-map-out`. Ordinary `bx2ir` works without Lean or a proof.
+
+See [the Lean proof contract](../xlsynth-lean/README.md#check-a-bx-extern-block-against-a-lean-specification)
+for the theorem and the limits of the model.
+
 ### `ir-block-to-lean`: Block IR to Lean
 
 Generate a raw Lean clock-step model for a block in a saved XLS IR package. The model imports the project module `XlsynthLean.IR`.

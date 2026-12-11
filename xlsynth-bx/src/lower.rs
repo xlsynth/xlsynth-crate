@@ -20,7 +20,7 @@ use xlsynth_pir::{
     RegisterWriteOptions, ResetBehavior,
 };
 
-use crate::ast::{BinaryOp, Param, SourceFile, SourceSpan, Type, UnaryOp};
+use crate::ast::{BinaryOp, ExternBlock, Param, SourceFile, SourceSpan, Type, UnaryOp};
 use crate::bx_import::library_item;
 use crate::check::{
     CheckedBlock, CheckedFunction, CheckedModule, CheckedStmt, CheckedStmtKind, TypedExpr,
@@ -477,6 +477,49 @@ fn check_extern_blocks(
         let block = package
             .get_block(name)
             .ok_or_else(|| format!("extern block '{name}': no linked IR block of that name"))?;
+        module.check_block_ports(declaration, block, layouts, reset_behavior)?;
+    }
+    Ok(())
+}
+
+impl CheckedModule {
+    /// Check a block's physical interface against all BX extern declarations
+    /// with the same name.
+    ///
+    /// Supply a block from a validated IR package. At least one declaration
+    /// must match. Data ports match by name, direction and IR type. Clock and
+    /// reset match by role, with the requested reset timing and polarity.
+    /// Distinct BX types can have the same physical representation.
+    pub fn check_extern_block(
+        &self,
+        block: &ir::Block,
+        reset_behavior: ResetBehavior,
+    ) -> Result<(), String> {
+        let mut declarations = self
+            .extern_blocks
+            .iter()
+            .filter(|decl| decl.name == block.name)
+            .peekable();
+        if declarations.peek().is_none() {
+            return Err(format!("no extern block '{}'", block.name));
+        }
+        let mut layouts = Layouts::new(&self.structs);
+        // BX externs have no bidirectional pins.
+        check_data_ports(block, "inout", &[], block.inout_ports(), &mut layouts)?;
+        for declaration in declarations {
+            self.check_block_ports(declaration, block, &mut layouts, reset_behavior)?;
+        }
+        Ok(())
+    }
+
+    fn check_block_ports(
+        &self,
+        declaration: &ExternBlock,
+        block: &ir::Block,
+        layouts: &mut Layouts,
+        reset_behavior: ResetBehavior,
+    ) -> Result<(), String> {
+        let name = declaration.name.as_str();
         match (declaration.clock.as_deref(), block.clock_port_name()) {
             (Some(_), None) => {
                 return Err(format!(
@@ -522,10 +565,9 @@ fn check_extern_blocks(
         // its ordinary inputs and outputs participate in the BX named data ABI.
         let inputs = block.input_ports().filter(|port| Some(*port) != reset_port);
         check_data_ports(block, "input", &declaration.params, inputs, layouts)?;
-        let outputs = output_ports(&declaration.result, &module.structs)?;
-        check_data_ports(block, "output", &outputs, block.output_ports(), layouts)?;
+        let outputs = output_ports(&declaration.result, &self.structs)?;
+        check_data_ports(block, "output", &outputs, block.output_ports(), layouts)
     }
-    Ok(())
 }
 
 /// Checks a complete set of named ports, independent of the linked IR
@@ -1906,6 +1948,30 @@ mod tests {
 
     use super::{EmptyArrayExpansion, lower_checked_module};
     use crate::{ResetBehavior, check_module, empty_package, lower_module, parse_module};
+
+    #[test]
+    fn extern_interface_rejects_an_unused_bidirectional_pin() {
+        let source = parse_module("extern block leaf(x: u8) -> u8;").unwrap();
+        let module = check_module(&source).unwrap();
+        let ir = r#"package pins
+
+top block leaf(x: bits[8], out: bits[8], pad: bits[1]) {
+  ext_inout_net bus(bits[1])
+  x: bits[8] = input_port(name=x, id=1)
+  out: () = output_port(x, name=out, id=2)
+  pad: () = ext_inout_port(name=pad, net=bus, id=3)
+}
+"#;
+        let package = xlsynth_pir::ir_parser::Parser::new(ir)
+            .parse_package()
+            .unwrap();
+        xlsynth_pir::ir_verify::verify_package(&package).unwrap();
+        let block = package.get_top_block().unwrap();
+        let error = module
+            .check_extern_block(block, ResetBehavior::default())
+            .unwrap_err();
+        assert!(error.contains("undeclared data inout 'pad'"), "{error}");
+    }
 
     // Verifies: Empty arrays share one expansion budget per lowering scope.
     // Catches: Resetting per expansion or charging separate scopes together.
