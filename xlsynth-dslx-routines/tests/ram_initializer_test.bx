@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ram_flops_block::br_ram_flops;
+use ram_initializer_block::br_ram_initializer;
+
+#[test]
+block abort_and_restart() {
+    reg start: bool;
+    reg value: u8;
+    reg row: u2;
+    let p = br_ram_initializer<3, 8>(value, start);
+    let ram = br_ram_flops<3, 8>(p.wr_valid, p.wr_addr, p.wr_data, true, row);
+    let write = (p.wr_valid, p.wr_addr);
+    row := 2;
+    tick!(rst: true);
+
+    // Establish a known old value. Keep start high through the last write.
+    start := true;
+    value := 7;
+    assert_eq(write, (false, 0));
+    tick!();
+    assert_eq(write, (true, 0));
+    tick!();
+    assert_eq(write, (true, 1));
+    tick!();
+    assert_eq(write, (true, 2));
+    tick!();
+    assert_eq(write, (false, 0));
+    assert_eq(ram.rd_data, 7);
+
+    // Start is still high on the idle cycle. Abort the new sweep on row 1.
+    value := 9;
+    tick!();
+    tick!();
+    assert_eq(write, (true, 1));
+    tick!(rst: true);
+    start := false;
+    assert_eq(write, (false, 0));
+    assert_eq(ram.rd_data, 7);
+    row := 0;
+    assert_eq(ram.rd_data, 9);
+    row := 1;
+    assert_eq(ram.rd_data, 9);
+    tick!();
+    assert_eq(p.busy, false);
+
+    // Restart at zero and overwrite the full array.
+    value := 11;
+    start := true;
+    tick!();
+    start := false;
+    assert_eq(write, (true, 0));
+    tick!();
+    tick!();
+    tick!();
+    assert_eq(p.busy, false);
+    row := 0;
+    assert_eq(ram.rd_data, 11);
+    row := 1;
+    assert_eq(ram.rd_data, 11);
+    row := 2;
+    assert_eq(ram.rd_data, 11);
+}

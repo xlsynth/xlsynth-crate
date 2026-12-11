@@ -10,6 +10,11 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn ram_initializer_aborts_and_restarts() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("ram_initializer_test", &["abort_and_restart"])
+}
+
+#[test]
 fn tracker_reorder_buffer_flops_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "tracker_reorder_buffer_flops_test",

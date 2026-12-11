@@ -85,6 +85,15 @@ fn ram_flops_reads_and_writes_prove() {
 }
 
 #[test]
+fn ram_initializer_fills_an_arbitrary_array() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_initializer_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn ram_flops_tile_masked_writes_and_reads_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_flops_tile_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
