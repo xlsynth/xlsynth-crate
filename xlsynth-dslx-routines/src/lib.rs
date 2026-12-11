@@ -83,6 +83,7 @@ pub const FLOW_REG_BOTH_BLOCK_BX: &str = include_str!("dslx/flow_reg_both_block.
 pub const FLOW_REG_NONE_DSLX: &str = include_str!("dslx/flow_reg_none.x");
 pub const FLOW_REG_NONE_BLOCK_BX: &str = include_str!("dslx/flow_reg_none_block.bx");
 pub const FLOW_BUFFER_BLOCK_BX: &str = include_str!("dslx/flow_buffer_block.bx");
+pub const FLOW_MUX_SELECT_UNSTABLE_DSLX: &str = include_str!("dslx/flow_mux_select_unstable.x");
 pub const FLOW_VALVE_DSLX: &str = include_str!("dslx/flow_valve.x");
 pub const CLZ_VARIANTS_DSLX: &str = include_str!("dslx/clz_variants.x");
 pub const ADD_VARIANTS_DSLX: &str = include_str!("dslx/add_variants.x");
@@ -593,6 +594,13 @@ pub fn flow_buffer_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/flow_buffer_block.bx"
+    ))
+}
+
+pub fn flow_mux_select_unstable_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_mux_select_unstable.x"
     ))
 }
 
