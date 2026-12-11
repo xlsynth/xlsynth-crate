@@ -363,19 +363,61 @@ impl Simulation {
             .as_ref()
             .and_then(|values| values.get(name))
             .ok_or_else(|| format!("test RTL has no output '{name}'"))?;
-        if value.has_unknown() {
-            return Ok(Observed::Unknown(format!(
-                "output '{name}' contains unknown bits: {}'b{}",
-                value.width,
-                value.to_bit_string_msb_first()
-            )));
-        }
-        let bits: Vec<bool> = value
-            .bits_lsb_first()
+        unpack_sample("output", name, ty, value)
+    }
+}
+
+/// Decode a typed RTL observation without converting X or Z to a concrete bit.
+fn unpack_sample(kind: &str, name: &str, ty: &Type, value: &Value4) -> Result<Observed, String> {
+    if value.has_unknown() {
+        return Ok(Observed::Unknown(format!(
+            "{kind} '{name}' contains unknown bits: {}'b{}",
+            value.width,
+            value.to_bit_string_msb_first()
+        )));
+    }
+    let bits: Vec<bool> = value
+        .bits_lsb_first()
+        .iter()
+        .map(|&b| b == LogicBit::One)
+        .collect();
+    ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
+}
+
+impl super::backends::ConcreteCircuit for Simulation {
+    fn name(&self) -> &'static str {
+        "Vastly"
+    }
+
+    fn rtl(&mut self) -> Option<&mut Simulation> {
+        Some(self)
+    }
+
+    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
+        self.reset_trial(Some(state))
+    }
+
+    fn registers(&self) -> Result<BTreeMap<String, IrValue>, String> {
+        self.registers
             .iter()
-            .map(|&b| b == LogicBit::One)
-            .collect();
-        ir_value_from_lsb0_bits_with_layout(ty, &bits).map(Observed::Known)
+            .map(|(name, reg)| {
+                let value = match &reg.rtl_name {
+                    Some(signal) => {
+                        let value = self
+                            .runner
+                            .register_value(signal)
+                            .ok_or_else(|| format!("missing RTL register '{signal}'"))?;
+                        match unpack_sample("Vastly register", name, &reg.ty, value)? {
+                            Observed::Known(value) => value,
+                            Observed::Unknown(message) => return Err(message),
+                        }
+                    }
+                    // Zero-width registers do not require an RTL signal.
+                    None => ir_value_from_lsb0_bits_with_layout(&reg.ty, &[])?,
+                };
+                Ok((name.clone(), value))
+            })
+            .collect()
     }
 }
 

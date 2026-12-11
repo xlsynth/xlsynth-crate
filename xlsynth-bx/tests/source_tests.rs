@@ -574,9 +574,13 @@ block counter(clk) -> u8 {
     assert_eq(update(DATA, u8:2), DATA);
 }
 "#;
-    for block_backend in [BlockBackend::Cranelift, BlockBackend::Vastly] {
+    for block_backend in [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ] {
         let label = match block_backend {
-            BlockBackend::Cranelift => "value_ok",
+            BlockBackend::Cranelift | BlockBackend::Pir => "value_ok",
             // RTL lowering prefixes the label with the inlined call site.
             BlockBackend::Vastly => "invoke_12_value_ok",
         };
@@ -626,24 +630,37 @@ fn clocked_backend_selects_two_or_four_state_power_up() -> Result<(), String> {
 }
 "#;
     assert_eq!(run(source)?.tests[0].failure, None);
-    let report = run_tests_with_options(
-        source,
-        Path::new("suite.bx"),
-        empty_package("suite"),
-        ResetBehavior::default(),
-        &ImportOptions::default(),
-        true,
-        BxTestOptions {
-            block_backend: BlockBackend::Vastly,
-            ..Default::default()
-        },
-    )?;
-    assert_eq!(
-        report.tests[0].failure.as_deref(),
-        Some(
-            "suite.bx:8:5: test 'power_up' at tick 0: output 'out_0' contains unknown bits: 8'bxxxxxxxx"
-        )
-    );
+    let backends = [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ];
+    for block_backend in backends {
+        for cross_check_backend in std::iter::once(None).chain(
+            backends
+                .into_iter()
+                .filter(|peer| *peer != block_backend)
+                .map(Some),
+        ) {
+            let report = run_tests_with_options(
+                source,
+                Path::new("suite.bx"),
+                empty_package("suite"),
+                ResetBehavior::default(),
+                &ImportOptions::default(),
+                true,
+                BxTestOptions {
+                    block_backend,
+                    cross_check_backend,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.tests[0].failure.as_deref(),
+                (block_backend == BlockBackend::Vastly).then_some(
+                "suite.bx:8:5: test 'power_up' at tick 0: output 'out_0' contains unknown bits: 8'bxxxxxxxx"),
+                "{block_backend:?} vs {cross_check_backend:?}");
+        }
+    }
     Ok(())
 }
 
@@ -665,6 +682,24 @@ fn empty_array_circuit_keeps_two_state_clock_semantics() -> Result<(), String> {
     assert_eq(q, u8:9);
 }"#;
     assert_eq!(run(source)?.tests[0].failure, None);
+    let report = run_tests_with_options(
+        source,
+        Path::new("suite.bx"),
+        empty_package("suite"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        report.tests[0]
+            .failure
+            .as_ref()
+            .is_some_and(|e| e.contains("zero-length native"))
+    );
     Ok(())
 }
 
@@ -690,7 +725,11 @@ fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), Stri
     if x < u8:32 { assert_eq(before, u8:0); }
     true
 }"#;
-    for block_backend in [BlockBackend::Cranelift, BlockBackend::Vastly] {
+    for block_backend in [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ] {
         let report = run_tests_with_options(
             source,
             Path::new("trial.bx"),

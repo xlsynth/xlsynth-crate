@@ -2,6 +2,8 @@
 
 //! Execute test control flow over typed BX expressions and clocked hardware.
 
+mod backends;
+mod interpreted;
 pub(crate) mod invariant;
 mod invariant_trials;
 #[cfg(test)]
@@ -39,6 +41,7 @@ use simulation::{Observed, Simulation};
 pub struct QuickCheckOptions {
     pub trials: NonZeroUsize,
     pub seed: u64,
+    /// Legacy Vastly comparison with an additional X run for properties.
     pub cross_check_vastly: bool,
 }
 
@@ -53,16 +56,18 @@ impl Default for QuickCheckOptions {
 }
 
 /// Execution engine for `#[test] block` and `#[quickcheck] block` programs.
-/// Concrete QuickCheck trials use seeded initial register values with either
+/// Concrete QuickCheck trials use seeded initial register values with every
 /// backend.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BlockBackend {
     /// Two-state PIR simulation. Unit tests start registers and data drives at
-    /// zero. Unsupported native types or operations use the PIR interpreter.
+    /// zero. When running alone, unsupported operations or types use PIR.
     #[default]
     Cranelift,
-    /// Four-state RTL simulation. Unit tests start registers and data drives at
-    /// X.
+    /// Two-state PIR interpreter.
+    Pir,
+    /// Four-state RTL simulation. As primary, checks unknown DUT power-up
+    /// state.
     Vastly,
 }
 
@@ -71,6 +76,8 @@ pub enum BlockBackend {
 #[derive(Clone, Copy, Debug)]
 pub struct BxTestOptions {
     pub block_backend: BlockBackend,
+    /// Optional peer for lockstep concrete execution.
+    pub cross_check_backend: Option<BlockBackend>,
     pub quickcheck: QuickCheckOptions,
     pub invariant_cycles: NonZeroUsize,
     /// Maximum additional IR nodes when expanding maps and counted loops for
@@ -82,6 +89,7 @@ impl Default for BxTestOptions {
     fn default() -> Self {
         Self {
             block_backend: BlockBackend::default(),
+            cross_check_backend: None,
             quickcheck: QuickCheckOptions::default(),
             invariant_cycles: NonZeroUsize::new(16).unwrap(),
             max_rtl_expansion_nodes: xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES,
@@ -346,6 +354,7 @@ pub fn run_tests_with_options(
     warnings_as_errors: bool,
     test_options: BxTestOptions,
 ) -> Result<BxTestRun, String> {
+    let test_options = test_options.validated()?;
     let CompiledTests {
         suite,
         checked,
@@ -752,11 +761,6 @@ fn run_program(
     options: BxTestOptions,
 ) -> Result<(), Failure> {
     let at_declaration = |message| program.at_declaration(message);
-    let flat;
-    let compiled;
-    let mut circuit;
-    let mut concrete;
-    let mut simulation;
     let harness = match program.kind {
         TestKind::Function => {
             let function = package.get_fn(&program.harness).ok_or_else(|| {
@@ -783,26 +787,7 @@ fn run_program(
                 expressions: HashMap::new(),
             }
         }
-        TestKind::Block => match options.block_backend {
-            BlockBackend::Cranelift => {
-                flat = trial_hierarchy::flatten_for_trials(package, &program.harness)
-                    .map_err(at_declaration)?;
-                compiled = native::compile(&flat, &program.harness).map_err(at_declaration)?;
-                circuit = native::prepare(&flat, compiled.as_ref(), active_low)
-                    .map_err(at_declaration)?;
-                concrete = quickcheck::Concrete {
-                    pir: circuit.as_mut(),
-                    rtl: None,
-                };
-                Harness::Block(&mut concrete)
-            }
-            BlockBackend::Vastly => {
-                simulation =
-                    Simulation::new(package, &program.harness, options.max_rtl_expansion_nodes)
-                        .map_err(at_declaration)?;
-                Harness::Block(&mut simulation)
-            }
-        },
+        TestKind::Block => return backends::run_unit(program, package, active_low, options),
     };
     Execution {
         harness,

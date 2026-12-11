@@ -7,20 +7,17 @@ use std::path::Path;
 
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
-use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
 use xlsynth_pir::ir::{Package, Type as IrType};
-use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
-use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 use xlsynth_pir::{IrBits, IrValue};
 
-use super::native;
-use super::simulation::{Observed, Simulation};
+use super::backends::{Concrete, ConcreteCircuit};
+use super::interpreted::PirCircuit;
+use super::simulation::Simulation;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
-    BlockBackend, BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
-    FourValuedReport, Harness, QuickCheckReport, TestProgram, check_evaluation_layouts,
-    check_ir_assertions, input_name,
+    BxTestOptions, BxTestResult, ClockedHarness, Execution, ExecutionError, Failure,
+    FourValuedReport, Harness, QuickCheckReport, TestProgram, input_name,
 };
 use crate::ast::{Param, Type};
 use crate::typed::CheckedModule;
@@ -136,215 +133,6 @@ impl Stimulus {
     }
 }
 
-/// A prepared PIR transition evaluated with persistent drives and simultaneous
-/// register updates.
-pub(super) struct PirCircuit<'a> {
-    package: &'a Package,
-    transition: BlockTransition,
-    inputs: BTreeMap<String, usize>,
-    args: Vec<IrValue>,
-    settled: Option<FnEvalResult>,
-}
-
-impl<'a> PirCircuit<'a> {
-    pub(super) fn new(package: &'a Package, top: &str) -> Result<Self, String> {
-        let transition = lower_block_transition(package, top)?;
-        Self::from_transition(package, transition)
-    }
-
-    pub(super) fn from_transition(
-        package: &'a Package,
-        transition: BlockTransition,
-    ) -> Result<Self, String> {
-        // The transition parameters include the initial drives and register
-        // state. Validate once before constructing values for any trial.
-        check_evaluation_layouts(package, &transition.function)?;
-        let inputs = transition
-            .inputs
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.name.clone(), i))
-            .collect();
-        let args = transition
-            .inputs
-            .iter()
-            .map(|p| &p.ty)
-            .chain(transition.registers.iter().map(|r| &r.ty))
-            .map(zero_ir_value_for_type)
-            .collect();
-        Ok(Self {
-            package,
-            transition,
-            inputs,
-            args,
-            settled: None,
-        })
-    }
-
-    fn settle(&mut self) -> &FnEvalResult {
-        self.settled.get_or_insert_with(|| {
-            eval_fn_in_package(self.package, &self.transition.function, &self.args)
-        })
-    }
-}
-
-/// A two-state engine with reproducible trial initialization and optional
-/// comparison against the RTL simulation.
-pub(super) trait ConcreteCircuit {
-    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String>;
-    fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String>;
-    fn tick(&mut self, rtl: Option<&mut Simulation>) -> Result<(), ExecutionError>;
-    fn sample(&mut self, index: usize) -> Result<IrValue, ExecutionError>;
-}
-
-impl ConcreteCircuit for PirCircuit<'_> {
-    fn reset_trial(&mut self, state: &BTreeMap<String, IrValue>) -> Result<(), String> {
-        self.args.clear();
-        self.args.extend(
-            self.transition
-                .inputs
-                .iter()
-                .map(|p| zero_ir_value_for_type(&p.ty)),
-        );
-        if let Some(reset) = &self.transition.reset {
-            self.args[self.inputs[&reset.name]] = IrValue::bool(reset.active_low);
-        }
-        self.args.extend(
-            self.transition
-                .registers
-                .iter()
-                .map(|r| state[&r.name].clone()),
-        );
-        self.settled = None;
-        Ok(())
-    }
-
-    /// Sampling an output between edges does not check hardware assertions.
-    fn sample(&mut self, index: usize) -> Result<IrValue, ExecutionError> {
-        let value = match self.settle() {
-            FnEvalResult::Success(result) => &result.value,
-            FnEvalResult::Failure(failure) => &failure.value,
-        };
-        value
-            .get_element(index)
-            .map_err(|e| ExecutionError::Runtime(e.to_string()))
-    }
-
-    fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
-        let index = *self
-            .inputs
-            .get(name)
-            .ok_or_else(|| format!("unknown test input '{name}'"))?;
-        if value.type_() != self.transition.inputs[index].ty {
-            return Err(format!("invalid value for test input '{name}'"));
-        }
-        if &self.args[index] != value {
-            self.args[index] = value.clone();
-            self.settled = None;
-        }
-        Ok(())
-    }
-
-    fn tick(&mut self, rtl: Option<&mut Simulation>) -> Result<(), ExecutionError> {
-        let pir = self.edge_failure().map_or(Ok(()), check_ir_assertions);
-        check_edge(pir, rtl)?;
-        self.advance_registers()
-    }
-}
-
-impl PirCircuit<'_> {
-    /// Return evaluation failures on edges that sample hardware assertions.
-    fn edge_failure(&mut self) -> Option<&FnEvalFailure> {
-        let in_reset = self.transition.reset.as_ref().is_some_and(|reset| {
-            self.args[self.inputs[&reset.name]].bits_equals_u64_value(u64::from(!reset.active_low))
-        });
-        if !in_reset && let FnEvalResult::Failure(failure) = self.settle() {
-            Some(failure)
-        } else {
-            None
-        }
-    }
-
-    fn advance_registers(&mut self) -> Result<(), ExecutionError> {
-        let first = self.transition.outputs.len();
-        let count = self.transition.registers.len();
-        let next = (first..first + count)
-            .map(|i| self.sample(i))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.args.truncate(self.transition.inputs.len());
-        self.args.extend(next);
-        self.settled = None;
-        Ok(())
-    }
-}
-
-/// Compare whether a hardware assertion fired on this edge.
-pub(super) fn check_edge(
-    pir: Result<(), ExecutionError>,
-    rtl: Option<&mut Simulation>,
-) -> Result<(), ExecutionError> {
-    if let Some(rtl) = rtl {
-        match (&pir, rtl.tick()) {
-            (Err(ExecutionError::Assertion(message)), Ok(())) => {
-                return Err(format!(
-                    "Vastly cross-check mismatch: PIR reported {message}, Vastly passed"
-                )
-                .into());
-            }
-            (Ok(()), Err(ExecutionError::Assertion(message))) => {
-                return Err(format!(
-                    "Vastly cross-check mismatch: PIR passed, Vastly reported {message}"
-                )
-                .into());
-            }
-            (_, Ok(())) | (Err(_), Err(ExecutionError::Assertion(_))) => {
-                // Both backends agreed on whether an assertion fired.
-            }
-            (_, Err(error)) => return Err(error),
-        }
-    }
-    pir
-}
-
-/// Drive the two concrete engines in lockstep and compare each sampled
-/// expression.
-pub(super) struct Concrete<'a> {
-    pub(super) pir: &'a mut dyn ConcreteCircuit,
-    pub(super) rtl: Option<&'a mut Simulation>,
-}
-
-impl ClockedHarness for Concrete<'_> {
-    fn drive(&mut self, name: &str, value: &IrValue) -> Result<(), String> {
-        self.pir.drive(name, value)?;
-        if let Some(rtl) = &mut self.rtl {
-            rtl.drive(name, value)?;
-        }
-        Ok(())
-    }
-    fn tick(&mut self) -> Result<(), ExecutionError> {
-        self.pir.tick(self.rtl.as_deref_mut())
-    }
-    fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
-        let value = self.pir.sample(index)?;
-        if let Some(rtl) = &mut self.rtl {
-            match rtl.output_observed(index)? {
-                Observed::Known(other) if value != other => {
-                    return Err(ExecutionError::Runtime(format!(
-                        "Vastly cross-check mismatch: PIR {value}, Vastly {other}"
-                    )));
-                }
-                Observed::Unknown(reason) => {
-                    return Err(ExecutionError::Runtime(format!(
-                        "Vastly cross-check mismatch: PIR {value}, Vastly {reason}"
-                    )));
-                }
-                Observed::Known(_) => { /* Both concrete samples agree. */ }
-            }
-        }
-        Ok(Observed::Known(value))
-    }
-}
-
 /// Source stimulus assignments and active edges in execution order.
 #[derive(Default)]
 pub(super) struct TrialTrace(Vec<TraceEvent>);
@@ -412,7 +200,8 @@ impl<'a> Trial<'a> {
         let flat = flatten_for_trials(hardware, &self.program.harness)?;
         let mut pir = PirCircuit::new(&flat, &self.program.harness)?;
         let mut trace = TrialTrace::default();
-        match self.execute_concrete(&mut pir, None, Some(&mut trace)) {
+        pir.reset_trial(&self.registers)?;
+        match self.execute(&mut pir, Some(&mut trace)) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => Ok(format!(
                 "{}\n{}",
                 failure.diagnostic(path, self.program),
@@ -447,18 +236,13 @@ impl<'a> Trial<'a> {
 
     fn execute_concrete(
         &self,
-        pir: &mut dyn ConcreteCircuit,
-        rtl: Option<&mut Simulation>,
+        circuit: &mut Concrete<'_>,
         trace: Option<&mut TrialTrace>,
     ) -> Result<(), Failure> {
-        pir.reset_trial(&self.registers)
+        circuit
+            .reset_trial(&self.registers)
             .map_err(|e| self.program.at_declaration(e))?;
-        let mut concrete = Concrete { pir, rtl };
-        if let Some(sim) = &mut concrete.rtl {
-            sim.reset_trial(Some(&self.registers))
-                .map_err(|e| self.program.at_declaration(e))?;
-        }
-        self.execute(&mut concrete, trace)
+        self.execute(circuit, trace)
     }
 
     fn execute_from_x(
@@ -563,27 +347,15 @@ pub(super) fn run(
     let mut report = QuickCheckReport {
         seed: options.seed,
         trials: 0,
-        four_valued: options.cross_check_vastly.then(FourValuedReport::default),
+        four_valued: test_options
+            .property_from_x()
+            .then(FourValuedReport::default),
     };
     let result = (|| -> Result<Option<String>, String> {
         let package = flatten_for_trials(package, &program.harness)?;
         let block = package.get_top_block().ok_or("missing QuickCheck block")?;
-        let compiled = match test_options.block_backend {
-            BlockBackend::Cranelift => native::compile(&package, &program.harness)?,
-            // Compare the selected RTL backend with interpreted PIR.
-            BlockBackend::Vastly => None,
-        };
-        let mut pir = native::prepare(&package, compiled.as_ref(), active_low)?;
-        let mut rtl = (options.cross_check_vastly
-            || test_options.block_backend == BlockBackend::Vastly)
-            .then(|| {
-                Simulation::from_flattened(
-                    &package,
-                    &program.harness,
-                    test_options.max_rtl_expansion_nodes,
-                )
-            })
-            .transpose()?;
+        let compiled = test_options.compile(&package, &program.harness)?;
+        let mut circuit = Concrete::new(&package, compiled.as_ref(), test_options)?;
         let stimuli = Stimulus::for_params(
             params,
             block
@@ -615,17 +387,14 @@ pub(super) fn run(
                 active_low,
             };
             report.trials = number;
-            let concrete = trial.execute_concrete(pir.as_mut(), rtl.as_mut(), None);
-            let x_error = match (&mut rtl, &mut report.four_valued) {
-                (Some(sim), Some(four)) => {
-                    trial.observe_from_x(sim, path, (options.seed, number), four)
-                }
-                _ => None,
-            };
+            let concrete = trial.execute_concrete(&mut circuit, None);
+            let x_error = report.four_valued.as_mut().and_then(|four| {
+                trial.observe_from_x(circuit.rtl(), path, (options.seed, number), four)
+            });
             if let Err(failure) = concrete {
                 let mut message =
                     trial.witness(path, (options.seed, number), &failure, false, |trace| {
-                        trial.execute_concrete(pir.as_mut(), rtl.as_mut(), Some(trace))
+                        trial.execute_concrete(&mut circuit, Some(trace))
                     });
                 if let Some(error) = x_error {
                     message.push_str(&format!("\n  four-valued execution error: {error}"));
@@ -651,11 +420,9 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::{
-        ImportOptions, QuickCheckOptions, ResetBehavior, compile, empty_package,
-        run_tests_with_options, run_tests_with_quickcheck,
+        BlockBackend, ImportOptions, QuickCheckOptions, ResetBehavior, run_tests_with_options,
+        run_tests_with_quickcheck,
     };
-    use xlsynth_codegen::DEFAULT_MAX_RTL_EXPANSION_NODES;
-    use xlsynth_pir::block_inline::flatten_block_hierarchy;
     use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
     #[test]
@@ -843,24 +610,40 @@ block monitor(clk: clock, i: bits[8], later: bits[8], out: bits[1]) {
                     true,
                     BxTestOptions {
                         block_backend,
+                        cross_check_backend: Some(if block_backend == BlockBackend::Vastly {
+                            BlockBackend::Cranelift
+                        } else {
+                            BlockBackend::Vastly
+                        }),
                         quickcheck: QuickCheckOptions {
                             trials: std::num::NonZeroUsize::MIN,
-                            cross_check_vastly: true,
                             ..Default::default()
                         },
                         ..Default::default()
                     },
                 )?;
                 assert_eq!(report.tests[0].failure, None);
-                assert_eq!(
-                    report.tests[1]
-                        .failure
-                        .as_deref()
-                        .and_then(|f| f.lines().next()),
-                    Some(
-                        "linked.bx:10:5: test 'after_reset' at tick 1: IR assertion 'word_ok' failed: bad word"
-                    )
-                );
+                let message = report.tests[1]
+                    .failure
+                    .as_deref()
+                    .expect("failing edge")
+                    .lines()
+                    .next()
+                    .unwrap();
+                let label = message
+                    .strip_prefix("linked.bx:10:5: test 'after_reset' at tick 1: IR assertion '")
+                    .and_then(|s| s.strip_suffix("' failed: bad word"))
+                    .unwrap_or_else(|| panic!("{message}"));
+                if block_backend == BlockBackend::Vastly {
+                    // RTL prefixes the label with a call ID that depends on
+                    // the reset logic in the flattened hierarchy.
+                    let id = label
+                        .strip_prefix("invoke_")
+                        .and_then(|s| s.strip_suffix("_word_ok"));
+                    assert!(id.is_some_and(|n| n.parse::<u64>().is_ok()), "{message}");
+                } else {
+                    assert_eq!(label, "word_ok");
+                }
                 assert_eq!(report.tests[2].failure, None);
             }
         }
@@ -969,37 +752,6 @@ block read(clk, idx: u8) -> u8 {
         for test in report.tests {
             assert_eq!(test.failure, None, "{}", test.name);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn concrete_cross_check_detects_a_different_pre_edge_sample() -> Result<(), ExecutionError> {
-        let package = compile(
-            "pub block sample(clk, d: u8) -> u8 { reg q: u8; q := d; q }",
-            empty_package("sample"),
-            ResetBehavior::default(),
-        )?;
-        let flat = flatten_block_hierarchy(&package, "sample")?;
-        let mut pir = PirCircuit::new(&flat, "sample")?;
-        let mut rtl = Simulation::from_flattened(&flat, "sample", DEFAULT_MAX_RTL_EXPANSION_NODES)?;
-        let zero = IrValue::make_ubits(8, 0).map_err(|e| e.to_string())?;
-        let one = IrValue::make_ubits(8, 1).map_err(|e| e.to_string())?;
-        pir.reset_trial(&BTreeMap::from([("q".to_owned(), zero)]))?;
-        rtl.reset_trial(Some(&BTreeMap::from([("q".to_owned(), one)])))?;
-        let mut circuit = Concrete {
-            pir: &mut pir,
-            rtl: Some(&mut rtl),
-        };
-        assert_eq!(
-            circuit.sample(0).err(),
-            Some(ExecutionError::Runtime(
-                "Vastly cross-check mismatch: PIR bits[8]:0, Vastly bits[8]:1".into()
-            ))
-        );
-        circuit.tick()?;
-        assert!(
-            matches!(circuit.sample(0)?, Observed::Known(value) if value.bits_equals_u64_value(0))
-        );
         Ok(())
     }
 }
