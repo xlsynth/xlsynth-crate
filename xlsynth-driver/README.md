@@ -684,8 +684,24 @@ block counter(clk, x: u8) -> Outputs {
 xlsynth-driver bx-to-lean counter.bx --output-dir lean
 ```
 
-- `--output-dir <NEW_DIR>` is required. Its parent must exist and the directory
-  itself must be new. The command generates the complete model before creating
+Choose either `--project-dir` or `--output-dir`.
+
+- `--project-dir <DIR>` adds the selected block and its descendants to a new
+  or existing Lean project. Each concrete block gets a physical model and a
+  source-typed model. For instance, export `Reg` by itself and then export
+  `Swap` into the same directory. A proof of `Swap` can import both
+  `XlsTyped.Swap` and an independent proof about `XlsTyped.Reg`.
+  BX uses the checked local block name by default. Use
+  `--block-name SYMBOL=NAME` to map a linked IR symbol to a shared name,
+  for example when BX numbers generic specializations in a different order.
+  If a parent uses `use ip::parts;`, give a standalone export of
+  `ip/parts.bx` the source owner `--bx-module ip.parts`. By default the
+  owner is the file stem. It identifies checked BX declarations and types.
+  Model names must be distinct within the selected hierarchy. See the
+  [shared project rules](#ir-block-to-lean-block-ir-to-lean) below.
+- `--output-dir <NEW_DIR>` writes the five-file interface for a leaf block.
+  Its parent must exist and the directory itself must be new.
+  The command generates the complete model before creating
   the directory. It writes `ReadableTypes.lean`, `Generated.lean`,
   `ReadableGenerated.lean`, `ReadableRepresentation.lean`, and
   `ReadableCorrespondence.lean`. To check the generated correspondence proof,
@@ -696,10 +712,11 @@ xlsynth-driver bx-to-lean counter.bx --output-dir lean
   DSLX imports as in [`bx2ir`](#bx2ir-bx-to-block-ir). The selected block
   and the functions it calls must use operations supported by the Lean emitter.
 - `--link-dslx <MODULE.x>` takes a DSLX source file in place of `--link-ir`.
-  It compiles the module to implement BX extern functions. When a helper's
+  It compiles the module to implement BX extern functions. Project exports
+  use physical helper signatures. With `--output-dir`, when a helper's
   declared signature is supported, readable Lean uses its DSLX parameter
   names and types, including types declared in imports. The function's public
-  definition in `Generated.lean` contains its equations. Callers use that
+  definition in the five-file interface's `Generated.lean` contains its equations. Callers use that
   definition for both clock interfaces. Other helpers use
   their IR types. For example, a block declaring
   `extern fn arithmetic::twice(x: u8) -> u8;` can link the implementation
@@ -762,7 +779,7 @@ xlsynth-driver ir-block-to-lean swap.ir --top Swap --project-dir lean --block-na
   `--project-dir`. By default each block uses its IR symbol. In the example,
   both packages export the register as `XlsRaw.Reg` in `XlsRaw/Reg.lean`.
 
-Project export compares all generated sources, including `XlsynthLean/IR.lean`
+Both commands compare all generated sources, including `XlsynthLean/IR.lean`
 and the `lean-toolchain` pin, against any existing files before writing to a
 shared project. A difference is an error, even if the child has the same name
 and ports. Matching files and handwritten proofs are left untouched.
@@ -770,7 +787,7 @@ Model names escape case and punctuation so distinct symbols have distinct
 paths. For example, `Reg` and `reg` generate `XlsRaw.Reg` and
 `XlsRaw.B__reg`.
 
-The command generates source only. Build the imports before the modules
+These commands generate source only. Build the imports before the modules
 that use them, and check the proofs in Lean. For the saved-IR example, from
 the project directory with `LEAN_PATH` including `.`, run
 

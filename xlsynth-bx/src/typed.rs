@@ -222,8 +222,7 @@ pub struct BoundParametricValue {
     pub value: IrValue,
 }
 
-/// A concrete type or constexpr value supplied to a native function's
-/// positional parametric binding.
+/// A concrete type or constexpr value bound to a function or struct parameter.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum BoundParametricArgument {
     Type(Type),

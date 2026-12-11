@@ -27,8 +27,9 @@ use crate::local_expr::{LeanOperand, LocalRenderer, RenderError, write_body_elab
 use crate::support::write_file;
 
 mod hierarchy;
+use hierarchy::Model;
 pub(super) use hierarchy::emit_model;
-use hierarchy::{Model, assertion_field};
+pub(crate) use hierarchy::{assertion_field, instance_fields};
 
 /// Lean models and proofs for a block or a project of connected blocks.
 ///
@@ -511,6 +512,7 @@ fn emit_block(
     if let Some(model) = calls.model {
         source.push('\n');
         model.write_signals(&mut source, calls, block, &names)?;
+        super::runs::write_run(&mut source);
         model.instance_proofs(&mut source)?;
     }
     writeln!(source, "\nend {namespace}")?;
@@ -933,9 +935,13 @@ pub(super) fn structure_header(name: &str) -> String {
 
 /// Declare a record in `XlsReadable` with source-named fields and
 /// root-qualified `Repr` deriving.
-pub(super) fn source_record(name: &str, fields: &[(String, String)]) -> Result<String> {
+pub(super) fn source_record(
+    namespace: &str,
+    name: &str,
+    fields: &[(String, String)],
+) -> Result<String> {
     // Source modules may declare their own type named Repr.
-    record_declaration("XlsReadable", name, fields, Some("L.Repr"), &[])
+    record_declaration(namespace, name, fields, Some("L.Repr"), &[])
 }
 
 /// Return the structure that owns the actual fields and constructor for this

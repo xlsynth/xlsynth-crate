@@ -150,7 +150,7 @@ pub(super) fn write_struct(
     module: &str,
     local: &str,
     fields: &[StructField],
-    declarations: &[TypeDecl],
+    declarations: Option<&[TypeDecl]>,
 ) -> Result<String> {
     let names = fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>();
     writeln!(
@@ -169,8 +169,8 @@ pub(super) fn write_struct(
                 source_type_in(
                     bx_namespace,
                     &field.source_type,
-                    Some((module, declarations)),
-                    &|n| names[..index].contains(&n),
+                    declarations.map(|decls| (module, decls)),
+                    &|n| declarations.is_none() || names[..index].contains(&n),
                 )?,
             ))
         })

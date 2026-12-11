@@ -16,13 +16,14 @@ pub(crate) mod library_notation;
 mod project;
 mod raw;
 mod readable;
+mod runs;
 mod segments;
 mod source_type_emission;
 mod source_types;
 pub use bx::{CompiledBx, compile_bx, compile_bx_with_dslx};
 pub use contract::{SYNC_HIGH_V1, emit_extern_interface};
 
-pub use project::{emit_project, emit_project_as, raw_module};
+pub use project::{emit_project, emit_project_as, raw_module, typed_module};
 pub use raw::{LeanBlockBundle, emit, write_to};
 pub(crate) use raw::{identifier, source_record_value};
 
@@ -56,7 +57,7 @@ impl<'a> BlockContext<'a> {
     }
 
     /// Project export resolves helpers against one index for the entire
-    /// verified package.
+    /// verified package. Typed wrappers call the physical model directly.
     fn with_helpers(
         package: &'a ir::Package,
         graph: &'a ir::Block,
