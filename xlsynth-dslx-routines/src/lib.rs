@@ -57,6 +57,8 @@ pub const FLOW_REG_FWD_DSLX: &str = include_str!("dslx/flow_reg_fwd.x");
 pub const FLOW_REG_FWD_BLOCK_BX: &str = include_str!("dslx/flow_reg_fwd_block.bx");
 pub const MULTI_XFER_REG_FWD_DSLX: &str = include_str!("dslx/multi_xfer_reg_fwd.x");
 pub const MULTI_XFER_REG_FWD_BLOCK_BX: &str = include_str!("dslx/multi_xfer_reg_fwd_block.bx");
+pub const TRACKER_SEQUENCE_DSLX: &str = include_str!("dslx/tracker_sequence.x");
+pub const TRACKER_SEQUENCE_BLOCK_BX: &str = include_str!("dslx/tracker_sequence_block.bx");
 pub const TRACKER_FREELIST_DSLX: &str = include_str!("dslx/tracker_freelist.x");
 pub const TRACKER_FREELIST_BLOCK_BX: &str = include_str!("dslx/tracker_freelist_block.bx");
 pub const TRACKER_LINKED_LIST_CTRL_DSLX: &str = include_str!("dslx/tracker_linked_list_ctrl.x");
@@ -446,6 +448,20 @@ pub fn multi_xfer_reg_fwd_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/multi_xfer_reg_fwd_block.bx"
+    ))
+}
+
+pub fn tracker_sequence_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_sequence.x"
+    ))
+}
+
+pub fn tracker_sequence_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/tracker_sequence_block.bx"
     ))
 }
 

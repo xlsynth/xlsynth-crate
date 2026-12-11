@@ -555,6 +555,20 @@ fn tracker_linked_list_ctrl_preserves_fifo_order_and_ram_links() -> Result<(), B
     )
 }
 
+#[test]
+fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_sequence_invariant",
+        &[
+            "default_single",
+            "wide_ids",
+            "odd_full_ring",
+            "even_full_ring",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
 /// Proves every named clocked contract in a BX fixture by induction.
 fn prove_invariants(
     module: &str,

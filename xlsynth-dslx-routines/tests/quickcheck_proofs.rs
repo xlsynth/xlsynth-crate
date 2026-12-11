@@ -247,6 +247,15 @@ fn flow_join_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn tracker_sequence_allocates_distinct_free_ids_in_order() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_sequence_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn tracker_linked_list_ctrl_queue_transitions_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

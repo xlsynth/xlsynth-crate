@@ -109,6 +109,12 @@ In `br_ecc_sed_decoder`, `dec_valid` guards the received codeword, its low data 
 
 ### Allocating and returning IDs
 
+[`br_tracker_sequence<N, A, ID_WIDTH>`](src/dslx/tracker_sequence_block.bx) allocates consecutive IDs modulo `N` and frees them in allocation order. It requires `N >= 2`, `1 <= A <= N` and `ID_WIDTH >= ceil(log2(N))`. The defaults are two IDs, a batch limit of one and the minimum ID width. A synchronous reset edge frees every ID and starts the sequence at zero.
+
+All candidate IDs and both counts reflect the current state, even during reset. The first `alloc_sendable = min(A, free_entry_count)` IDs are free. The caller takes the first `min(alloc_receivable, alloc_sendable)` of them. When `dealloc_valid` is high, `dealloc_size` must be in `1..=min(A, allocated_entry_count)`. That many of the oldest live IDs become free at the edge. They cannot fund an allocation on the same edge. When `dealloc_valid` is low, the size is ignored.
+
+The [DSLX contract](tests/tracker_sequence_contract.x) models the live IDs as a circular interval. The [BX invariants](tests/tracker_sequence_invariant.bx) track the actual accepted IDs in a queue. They check wraparound, no live ID reuse and `free_entry_count + allocated_entry_count = N`. Taking all `N` IDs in one batch leaves the cursor unchanged and the free count at zero. The [clocked tests](tests/tracker_sequence_test.bx) exercise a full ring starting at a nonzero ID and simultaneous allocation and return.
+
 [`br_tracker_freelist<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>`](src/dslx/tracker_freelist_block.bx) tracks `N` IDs with up to `A` allocations and `D` returns per cycle. It requires `N > A >= 1` and `D >= 1`. The defaults are two IDs, one port each way, registered allocation, no preallocated IDs, and no bypass.
 
 - The caller takes the first `min(alloc_receivable, alloc_sendable)` IDs, starting at lane zero. Every offered ID is observable, even during a stall. The [bitmap transition](src/dslx/tracker_freelist.x) selects the lowest eligible IDs first. A registered stage appends them behind any unconsumed IDs. A direct offer can change under backpressure.
