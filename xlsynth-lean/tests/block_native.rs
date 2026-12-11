@@ -1713,11 +1713,21 @@ def expected : Tag → Bool → Bool → Bool → BitVec 2 × Bool
   | .recOn, a, _, _ => (2, a)
   | .ofNat, _, b, _ => (0, b)
   | .Tag, _, _, c => (3, c)
-  | .encoding1, _, _, c => (1, c)
+  | .«xls:unnamed» bits _, _, _, c => (bits, c)
 example : Tag := _root_.XLS.machine.Tag.recOn
-example : (match Tag.recOn with | .recOn => true | .Tag | .ofNat | .encoding1 => false) = true := rfl
+example : (match Tag.recOn with | .recOn => true | .Tag | .ofNat | .«xls:unnamed» .. => false) = true := rfl
+private def unnamed : Tag := .«xls:unnamed» 1 (by decide)
 example (t : Tag) (a b c : Bool) : XLS.machine.route t a b c = expected t a b c := by
-  cases t <;> exact Prod.ext rfl (XlsCodec.decode_encodeBool _)
+  cases t <;> try exact Prod.ext rfl (XlsCodec.decode_encodeBool _)
+  rename_i bits h
+  have hv : bits = 1 := by
+    apply BitVec.eq_of_toNat_eq
+    change bits.toNat = 1
+    have bound : bits.toNat < 4 := BitVec.isLt bits
+    omega
+  subst bits
+  change XLS.machine.route unnamed a b c = expected unnamed a b c
+  exact Prod.ext rfl (XlsCodec.decode_encodeBool c)
 "#
         .into(),
     ));
@@ -1734,6 +1744,45 @@ example (t : Tag) (a b c : Bool) : XLS.machine.route t a b c = expected t a b c 
         diagnostic.contains("Tag._root_") && diagnostic.contains("constructor abbreviation"),
         "{diagnostic}"
     );
+    Ok(())
+}
+
+// Verifies: Checked enum values survive the DSLX bridge at their full width.
+// Catches: Truncated signs, invented empty-enum cases and lost patterns.
+#[test]
+#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+fn readable_enum_codecs_preserve_checked_bits() -> Result<()> {
+    let source = r#"
+enum Wide : sN[129] { High = -2, ofNat = 0 }
+enum Empty : u3 {}
+enum Binary : u1 { rec = 0, casesOn = 1 }
+fn inspect(w: Wide, e: Empty, b: Binary) -> (uN[129], u3, u1) {
+    (w as uN[129], e as u3, b as u1)
+}
+"#;
+    let bx = r#"
+extern fn machine::inspect(w: uN[129], e: u3, b: u1) -> (uN[129], u3, u1);
+block probe(clk, w: uN[129], e: u3, b: u1) -> (uN[129], u3, u1) {
+    machine::inspect(w, e, b)
+}
+"#;
+    let mut bundle = checked_helper_bundle(bx, source, &[])?;
+    bundle.files.push((
+        "CheckedBits.lean".into(),
+        r#"import ReadableCorrespondence
+open XLS.machine (Wide Binary)
+-- Sparse enums carry data, so Lean does not generate Wide.ofNat.
+#check_failure XLS.machine.«xls:implementation».Wide
+#check_failure Binary.«xls:unnamed»
+example : XlsCodec.«machine::Wide».encode .High = 680564733841876926926749214863536422910 := rfl
+example : XlsCodec.«machine::Wide».decode 1 = .«xls:unnamed» 1 (by decide) := rfl
+example : XlsCodec.«machine::Empty».decode 7 = .«xls:unnamed» 7 trivial := rfl
+example : (match Binary.casesOn with | .rec => false | .casesOn => true) = true := rfl
+example : XLS.machine.inspect .ofNat (.«xls:unnamed» 5 trivial) .casesOn = (0, 5, true) := rfl
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "wide signed, empty and complete DSLX enums");
     Ok(())
 }
 
