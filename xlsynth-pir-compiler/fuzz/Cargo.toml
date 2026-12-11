@@ -69,3 +69,9 @@ name = "fuzz_pir_function_compiler_wide_eval_equiv"
 path = "fuzz_targets/fuzz_pir_function_compiler_wide_eval_equiv.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_pir_map_compiler_eval_equiv"
+path = "fuzz_targets/fuzz_pir_map_compiler_eval_equiv.rs"
+test = false
+doc = false

@@ -75,6 +75,15 @@ Fuzz runs use four workers by default. CI retains its `-max_total_time=5` overri
 campaigns. Optional external-tool targets still require explicit selection and
 their runtime prerequisites.
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_compiler_eval_equiv.rs
+
+Compares a native PIR `map` with the evaluator on one uniformly sampled
+array per fuzz input. Arrays have 64 through 128 elements. Input and output
+widths can differ and range from 1 through 128 bits. The compiler chooses
+the lowering. This solver-free check can expose incorrect element strides,
+lane ordering or handling of partial batches. See
+[Native maps](xlsynth-pir-compiler/fuzz/FUZZ.md#native-maps) for how to run it.
+
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
 
 Generates scalar PIR functions and synchronous block transition functions.
