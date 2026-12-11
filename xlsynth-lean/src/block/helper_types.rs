@@ -238,7 +238,7 @@ fn merge_declarations(
         for ty in interface
             .inputs
             .values_mut()
-            .chain(interface.registers.values_mut())
+            .chain(interface.registers.values_mut().map(|f| &mut f.source_type))
             .chain(&mut interface.outputs)
         {
             restore_alias(ty, &aliases);
