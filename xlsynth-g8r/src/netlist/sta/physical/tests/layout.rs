@@ -90,6 +90,7 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
     for (class, name) in ["BUF1", "BUF2"].into_iter().enumerate() {
         let geometry = input.geometry.masters.remove(name).expect("test master");
         shapes.push(Some(Shape {
+            name: name.into(),
             footprint: Some(grid.footprint(&geometry)?),
             geometry,
             class,
@@ -119,6 +120,13 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
     let moves: Vec<_> = poses.iter().copied().enumerate().collect();
     let layout = Layout::new(&grid, poses);
     let mut design = Placement {
+        units: input.fp.units,
+        ff_per_um: input.ff_per_um,
+        unit_ff: 1.,
+        port_bits: 0,
+        wires: Vec::new(),
+        wire_caps: Vec::new(),
+
         grid,
         shapes,
         instances,
