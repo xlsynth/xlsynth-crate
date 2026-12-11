@@ -1061,7 +1061,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                     let wire = self.builder.declare_wire(self.layouts.lower(ty)?)?;
                     self.values.insert(name.clone(), wire);
                 }
-                CheckedStmtKind::DriveWire { name, value, span } => {
+                CheckedStmtKind::DriveWire {
+                    name,
+                    source_name,
+                    value,
+                    span,
+                } => {
                     let wire = self.values[name];
                     let value = self.expr(value)?;
                     self.builder.drive_wire(wire, value)?;
@@ -1073,7 +1078,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
                         resources.cycle_sources.wires.insert(
                             id,
                             WireDriver {
-                                name: name.clone(),
+                                name: source_name.clone(),
                                 span: *span,
                             },
                         );

@@ -1598,6 +1598,17 @@ fn declare(names: &mut BTreeSet<String>, name: &str) -> Result<(), String> {
     }
 }
 
+/// Record a single driver in the scope that declared the wire.
+fn record_wire_driver(wires: &mut BTreeMap<String, bool>, name: &str) -> Result<(), String> {
+    let driven = wires
+        .get_mut(name)
+        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
+    if std::mem::replace(driven, true) {
+        return Err(format!("multiple drivers for wire '{name}'"));
+    }
+    Ok(())
+}
+
 /// DSLX installs these builtin bindings before parsing any module constants.
 /// Keep the spellings in sync with GetParametricBuiltins and
 /// GetIoObjectBuiltins in the pinned frontend. Sized type keywords are already
@@ -4478,6 +4489,26 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         });
     }
 
+    /// Check the driver against the wire type, retaining its source spelling
+    /// even when unrolling gives the connection a distinct internal name.
+    fn wire_driver(
+        &mut self,
+        name: String,
+        source_name: &str,
+        ty: &Type,
+        value: &Expr,
+    ) -> Result<CheckedStmtKind, String> {
+        let value = self
+            .expr(value, Some(ty))
+            .map_err(|e| format!("driver of wire '{source_name}': {e}"))?;
+        Ok(CheckedStmtKind::DriveWire {
+            name,
+            source_name: source_name.to_owned(),
+            value,
+            span: self.statement_span,
+        })
+    }
+
     /// Check statements in lexical order, preserving a single expression per
     /// guard.
     fn body(
@@ -4604,22 +4635,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         return Err(format!("conditional driver for wire '{name}'"));
                     }
-                    let driven = self
-                        .wires
-                        .get_mut(name)
-                        .ok_or_else(|| format!("'{name}' is not a declared wire"))?;
-                    if std::mem::replace(driven, true) {
-                        return Err(format!("multiple drivers for wire '{name}'"));
-                    }
+                    record_wire_driver(&mut self.wires, name)?;
                     let ty = self.values[name].clone();
-                    let value = self
-                        .expr(value, Some(&ty))
-                        .map_err(|e| format!("driver of wire '{name}': {e}"))?;
-                    CheckedStmtKind::DriveWire {
-                        name: name.clone(),
-                        value,
-                        span: self.statement_span,
-                    }
+                    self.wire_driver(name.clone(), name, &ty, value)?
                 }
                 Stmt::Let {
                     name,

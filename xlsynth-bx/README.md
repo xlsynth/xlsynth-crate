@@ -1875,7 +1875,7 @@ Use the same call syntax for a BX block. By default, the child may be declared l
 
 ### Deferred wire bindings
 
-Declare a wire directly in a block body with `let name: Type;`. You can read
+Declare a wire with `let name: Type;` in a block body. You can read
 it after the declaration, including before its driver and when inferring a
 generic child block's type parameters. Supply exactly one unconditional
 driver with `name = value;`. The driver may be an `if` expression. For
@@ -1908,6 +1908,27 @@ at their participating source connections. When a block returns a struct from
 a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
+
+Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
+wires in the same places where they can instantiate children. Each iteration
+gets its own wire. Using `delay` above, the following block keeps a separate
+running total for each lane.
+
+```text
+pub block totals(clk, steps: u8[2]) -> u8[2] {
+    unroll_map! step in steps {
+        let next: u8;
+        let current = delay(next);
+        next = current + step;
+        current
+    }
+}
+```
+
+Declare the wire and supply its driver in the same loop body. A nested
+loop can read the wire, but cannot provide its driver. The wire's name
+goes out of scope at the end of the iteration. Ordinary `for` expressions
+and pure functions cannot declare wires.
 
 ### Generic blocks
 
