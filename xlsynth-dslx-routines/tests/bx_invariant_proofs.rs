@@ -132,6 +132,20 @@ fn ram_flops_tile_preserves_each_initialized_subword() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn ram_initializer_fills_each_row_in_order() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_initializer_invariant",
+        &[
+            "depth2_width1",
+            "depth3_width5",
+            "depth4_width65",
+            "depth5_width8",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn credit_counter_tracks_accepted_credits() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "credit_counter_invariant",

@@ -49,6 +49,8 @@ pub const RAM_FLOPS_DSLX: &str = include_str!("dslx/ram_flops.x");
 pub const RAM_FLOPS_BLOCK_BX: &str = include_str!("dslx/ram_flops_block.bx");
 pub const RAM_FLOPS_TILE_DSLX: &str = include_str!("dslx/ram_flops_tile.x");
 pub const RAM_FLOPS_TILE_BLOCK_BX: &str = include_str!("dslx/ram_flops_tile_block.bx");
+pub const RAM_INITIALIZER_DSLX: &str = include_str!("dslx/ram_initializer.x");
+pub const RAM_INITIALIZER_BLOCK_BX: &str = include_str!("dslx/ram_initializer_block.bx");
 pub const FLOW_FORK_DSLX: &str = include_str!("dslx/flow_fork.x");
 pub const FLOW_FORK_SELECT_MULTIHOT_DSLX: &str = include_str!("dslx/flow_fork_select_multihot.x");
 pub const FLOW_MUX_WEIGHTED_RR_DSLX: &str = include_str!("dslx/flow_mux_weighted_rr.x");
@@ -396,6 +398,20 @@ pub fn ram_flops_tile_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/ram_flops_tile_block.bx"
+    ))
+}
+
+pub fn ram_initializer_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_initializer.x"
+    ))
+}
+
+pub fn ram_initializer_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/ram_initializer_block.bx"
     ))
 }
 

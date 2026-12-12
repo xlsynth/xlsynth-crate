@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ram_initializer::{Output, State, transfer};
+
+// Reset returns the initializer to idle at row zero. A write already
+// asserted on the reset edge can still land. A new sweep requires start.
+// The RAM must accept every busy-cycle write without conflicting writers.
+pub block br_ram_initializer<D: u32 = {2}, W: u32 = {1}>
+    (clk, initial_value: bits[W], start: bool) -> Output<D, W> {
+    reg busy: bool = false;
+    reg addr: bits[ceillog2(D)] = 0;
+    let (ports, next) = transfer<D, W>(State<D> { busy, addr }, initial_value, start);
+    busy := next.busy;
+    addr := next.addr;
+    ports
+}
