@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru_model::{initial, pairs, valid};
+use arb_weighted_lru_block::{arb_weighted_lru_core, br_arb_weighted_lru};
+use arb_weighted_lru_model::{competing_grants, step};
+
+#[invariant]
+block single_requester(clk, rst, enable: bool, request: u1, weight: u1[1]) -> bool {
+    let arbiter = br_arb_weighted_lru(enable, request, weight);
+    arbiter.grant == request
+}
+
+// Every legal weight, request and enable can change independently each cycle.
+// Compare the whole before-state and live grant, including on later resets.
+#[invariant]
+block three_requesters(clk, rst, enable: bool, request: u3, raw: u2[3]) -> bool {
+    let weights = map(raw, |w| if w == 0 { 1 } else { w });
+    let (state, grant) = arb_weighted_lru_core<3, 3, 4>(enable, request, weights);
+    reg rank: u2[3] = initial<3>();
+    reg credit: u3[3] = zero!<u3[3]>();
+    let (expected, order, remaining) = step<3, 3, 4>(rank, credit, enable, request, weights);
+    rank := order;
+    credit := remaining;
+    let matches = valid<3>(rank) && state.priority == pairs<3>(rank) &&
+                  state.accumulated_weight == credit && grant == expected;
+
+    // Even intermittent requests lose at most (3 - 1) * 4 enabled grants
+    // between wins or resets. Gaps and disabled cycles preserve the count.
+    reg losses: u4[3] = zero!<u4[3]>();
+    if enable {
+        losses := map(0..3, |i| {
+            if grant[i+:u1] { 0 }
+            else if request[i+:u1] { losses[i] + 1 } else { losses[i] }
+        });
+    }
+    for (i, ok): (u32, bool) in 0..3 {
+        let budget = for (j, sum): (u32, u5) in 0..3 {
+            let rival = competing_grants<3>(credit[i] != 0, rank[j] > rank[i], credit[j]);
+            if i == j { sum } else { sum + (rival as u5) }
+        }(losses[i] as u5);
+        let due = losses[i] == 8 && request[i+:u1];
+        ok && credit[i] <= 4 && budget <= 8 && (!due || grant[i+:u1])
+    }(matches)
+}
+
+// With steady demand, each enabled grant spends exactly one unit of the
+// weights sampled at the last refill. When all balances run out, every
+// lane has received its entire share, even if the live weights changed.
+#[invariant]
+block weighted_shares(clk, rst, enable: bool, raw: u2[3]) -> bool {
+    let weights = map(raw, |w| if w == 0 { 1 } else { w });
+    let (state, grant) = arb_weighted_lru_core<3, 3, 4>(enable, 0b111, weights);
+    let credit = state.accumulated_weight;
+    let empty = credit == zero!<u3[3]>();
+    reg shares: u2[3] = zero!<u2[3]>();
+    reg served: u3[3] = zero!<u3[3]>();
+    if enable && empty { shares := weights; }
+    if enable {
+        served := map(0..3, |i| {
+            let previous = if empty { 0 } else { served[i] };
+            previous + (grant[i+:u1] as u3)
+        });
+    }
+    for (i, ok): (u32, bool) in 0..3 {
+        ok && (served[i] as u4) + (credit[i] as u4) == (shares[i] as u4)
+    }(grant == 1 || grant == 2 || grant == 4)
+}
