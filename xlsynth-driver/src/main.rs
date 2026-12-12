@@ -136,6 +136,7 @@ mod lib_query;
 mod liberty_proto_info;
 mod mapped_netlist_output;
 mod netlist2aig;
+mod physical;
 mod proofs;
 mod prove_enum_in_bound;
 mod prove_quickcheck;

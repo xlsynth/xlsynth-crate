@@ -37,6 +37,26 @@ Each net has one grounded wire capacitor at its driver. A zero-ohm
 preserve the lumped load without modeling wire resistance or coupling.
 Receiver capacitance comes from the timing library.
 
+## Checking the integration
+
+The [driver commands and input flags](../../xlsynth-driver/README.md#post-map-physical-synthesis)
+use the same library path. To exercise it on Unix, run the following tests
+from the workspace root with the usual workspace build environment.
+
+```bash
+cargo test -p xlsynth-driver --test g8r2gv_test \
+  default_native_mapping_resizes_with_wire_load_only_after_assembly
+cargo test -p xlsynth-g8r --lib netlist::sta::physical
+```
+
+The first test builds a synthetic module and library in a temporary directory.
+It holds mapping, cell delay tables, wire coefficient, row capacity and input
+position fixed. The near output anchor selects the smaller inverter. Moving
+just that anchor farther away makes its additional wire load favor the stronger
+inverter. Disabling resizing retains the original master. The test checks
+that logging and all four combinations of DEF and SPEF export preserve the
+selected netlist. No design kit or physical design tool is required.
+
 The library tests cover row legality, same-size replacements with different
 pin geometry, neighbor movement and the global refinement transaction.
 Rejected edits, failed propagation and work limits must restore placement
@@ -197,3 +217,5 @@ integration are implementation choices.
 - H. Zhou, N. Shenoy and W. Nicholls, *Efficient minimum spanning tree
   construction without Delaunay triangulation*, Information Processing
   Letters, 2002.
+
+For flags and examples, see the [driver guide](../../xlsynth-driver/README.md#post-map-physical-synthesis).

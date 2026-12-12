@@ -766,6 +766,8 @@ register resets are supported. Blocks with asynchronous register resets can emit
 `g8r2gv`; `bx2gv` retains its native area strategy and disabled final resizing
 by default. Use `--strategy=delay` to select delay mapping and final resizing.
 With `--mapper=abc`, `bx2gv` skips final g8r resizing unless explicitly enabled.
+The [physical synthesis options](#post-map-physical-synthesis) apply to the
+assembled graph, including when resizing is disabled.
 
 To map the two-stage multiplier above using the native mapper, supply a
 normalized Liberty library containing combinational cells and flip-flops.
@@ -1954,8 +1956,10 @@ the resulting GV to stdout. A bounded timing-improvement phase is followed by
 area recovery against the timing checkpoint reached by that phase. Connectivity,
 register polarity, and direct module/register wires are unchanged. No buffers
 are inserted or removed. Independent full STA verifies the final result using
-the same model as `gv-stats`: Liberty max-delay/setup timing with ideal clocks,
-not hold, placement, wire-delay or clock-tree signoff.
+Liberty max-delay/setup timing with ideal clocks. The optional
+[physical synthesis inputs](#post-map-physical-synthesis) supply estimated
+wire loads for both the incremental search and the full check. Hold and
+clock-tree signoff remain downstream.
 
 The timing phase prioritizes near-critical paths and can change either cell
 strength direction. Area-growing moves must improve an area-delay-squared merit
@@ -2014,7 +2018,77 @@ xlsynth-driver gv-stats --netlist resized.gv \
   --liberty_proto /path/to/cells.timing.proto
 ```
 
+### Post-map physical synthesis
+
+`gv-resize`, `g8r2gv` and `bx2gv` share two modes. Without `--floorplan-def`,
+synthesis follows the stock path and leaves physical inputs unread. Supply a
+floorplan to place the assembled cells once, before final resizing. This
+preserves the mapping strategy, resize enable switch, area and timing objectives,
+electrical checks, register policy and search budgets. For example, area
+mapping with resizing disabled can emit a placement without changing masters.
+
+| Option | Purpose |
+| --- | --- |
+| `--floorplan-def PATH` | Activate physical synthesis using an assigned DEF or DEF.gz for the exact mapped top. |
+| `--tech-lef PATH` | Required with a floorplan. Provide database units, site sizes, symmetries and applicable placement geometry. |
+| `--cell-lef PATH` | Required with a floorplan. Repeat for cell and macro LEFs in loading order. Cover all mapped cells, fixed objects and eligible replacements. |
+| `--physical-config PATH` | Required with a floorplan. Supply a JSON object with one finite positive numeric field `capacitance_ff_per_um`, selected externally for the technology and corner. |
+| `--output-def PATH` | Optionally write a DEF COMPONENTS overlay for the parent floorplan. Contains movable instances with final masters, locations and orientations. |
+| `--output-spef PATH` | Optionally write estimated, wire-only, lumped capacitance in SPEF using `PIN_CAP NONE` and fF. Requires at least one cell-driven net. |
+
+By default the driver writes only the gate-level netlist. Its selected cell
+masters can change when the physical loads affect the resize decision.
+Optional exports serialize the committed state. They require a floorplan and
+distinct destinations. In physical mode, `gv-resize --report-json` also
+records site counts, wire estimates, refinement moves and rejected placements.
+
+```bash
+# Select a complete target and corner outside the source tree.
+physical=(--floorplan-def "$PD/top.def.gz" --tech-lef "$PD/sites.lef"
+          --cell-lef "$PD/logic.lef" --cell-lef "$PD/registers.lef"
+          --physical-config "$PD/wire.json")
+
+xlsynth-driver g8r2gv top.g8r --liberty-proto "$PD/cells.proto" \
+  "${physical[@]}" -o top.gv
+
+xlsynth-driver bx2gv top.bx --liberty-proto "$PD/cells.proto" \
+  "${physical[@]}" --g8r-resize=true --output-def placement.def -o top.gv
+
+xlsynth-driver gv-resize --netlist mapped.gv --liberty_proto "$PD/cells.proto" \
+  "${physical[@]}" --report-json resize.json --output-def placement.def \
+  --output-spef estimated.spef > resized.gv
+```
+
+To check activation without requesting an export, set
+`RUST_LOG=xlsynth_driver::physical=info` for the command. The driver writes
+one summary of the verified placement to stderr, including movable and fixed
+cell counts, IO bits, estimated nets, total tree length in µm and wire
+capacitance in fF. A stock run omits this summary. The
+[pin-location test](../xlsynth-g8r/docs/physical_synthesis.md#checking-the-integration)
+demonstrates a sizing change with a self-contained example.
+
+**Input scope.** The caller supplies a valid rectangular die and horizontal
+rows with compatible site grids, including overlapping rows for taller cells.
+Specify a placement anchor for every signal and clock port bit. Use FIXED or
+COVER for fixed components. The placement mask reserves fixed footprints,
+rectangular halos and hard rectangular placement blockages. Movable DEF
+components and routing are ignored. The mapped graph supplies connectivity.
+Missing anchors, conflicting identities, unsupported fences and partial or
+soft placement blockages are errors. See the
+[physical model](../xlsynth-g8r/docs/physical_synthesis.md) for geometry
+assumptions, validation limits and the library API.
+
+**Model scope.** Each used, nonclock cell output sees its receiver and external
+loads once, plus a Manhattan minimum spanning tree estimate from physical pins.
+Primary inputs remain ideal. Nonzero affine wire loads conflict with a
+floorplan. The SPEF connects each sink to its driver with an ideal zero-ohm
+link. The estimate includes no wire delay, coupling, global route or
+detailed route. Independent physical and timing checks remain necessary.
+
 ### `g8r2gv`: G8R to mapped gate-level netlist
+
+Use the [physical synthesis options](#post-map-physical-synthesis) with the
+native or ABC mapper to place the assembled netlist before final resizing.
 
 Maps a `.g8r` or `.g8rbin` design to a flat gate-level netlist. With
 `--liberty-proto` alone, g8r delay-maps the combinational logic natively.

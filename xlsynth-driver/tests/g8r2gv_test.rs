@@ -598,3 +598,289 @@ fn defaults_resolve_independently_and_invalid_options_fail_cleanly() {
     assert!(rejected.stdout.is_empty());
     assert_eq!(std::fs::read(diagnostics).unwrap(), b"original diagnostics");
 }
+
+#[test]
+fn physical_outputs_cannot_overwrite_mapper_inputs() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = root.join("mapper-input");
+    std::fs::write(&source, b"original")?;
+    std::fs::hard_link(&source, root.join("overlay.def"))?;
+    // Validate the destinations before loading any design or invoking ABC.
+    for flag in ["--abc-script", "--abc-path"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .current_dir(root)
+            .args([
+                "g8r2gv",
+                "unused.g8r",
+                "--mapper=abc",
+                "--liberty=unused.lib",
+                "--liberty-proto=unused.proto",
+                flag,
+                "./mapper-input",
+                "--floorplan-def=unused.def",
+                "--tech-lef=unused.tech.lef",
+                "--cell-lef=unused.lef",
+                "--physical-config=unused.json",
+                "--output-def=overlay.def",
+            ])
+            .output()?;
+        let err = String::from_utf8(out.stderr)?;
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(err.contains("--output-def aliases input"), "{flag}: {err}");
+        assert_eq!(std::fs::read(&source)?, b"original");
+    }
+    Ok(())
+}
+
+/// Both native mapping tests use the same single inverter and vary the
+/// library, strategy, and output anchor independently.
+fn write_inverter(root: &Path) -> anyhow::Result<()> {
+    let mut builder = GateBuilder::new("m".into(), GateBuilderOptions::no_opt());
+    let a = builder.add_input("a".into(), 1);
+    builder.add_output(
+        "y".into(),
+        AigBitVector::from_lsb_is_index_0(&[a.get_lsb(0).negate()]),
+    );
+    let design = SequentialGateFn::from_gate_fn(builder.build());
+    let g8r = emit_g8r(&design).map_err(anyhow::Error::msg)?;
+    std::fs::write(root.join("input.g8r"), g8r)?;
+    Ok(())
+}
+
+fn inverter_command(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"));
+    cmd.current_dir(root).args([
+        "g8r2gv",
+        "input.g8r",
+        "--module-name=m",
+        "--liberty-proto=cells.proto",
+    ]);
+    cmd
+}
+
+const INVERTER_FLOORPLAN: &[&str] = &[
+    "--floorplan-def=pins.def",
+    "--tech-lef=tech.lef",
+    "--cell-lef=cells.lef",
+    "--physical-config=rc.json",
+];
+
+#[test]
+fn area_mapping_places_the_final_graph_without_enabling_resizing() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fixture(root)?;
+    write_inverter(root)?;
+    std::fs::write(
+        root.join("pins.def"),
+        r#"DESIGN m ;
+UNITS DISTANCE MICRONS 100 ;
+DIEAREA ( 0 0 ) ( 500 100 ) ;
+ROW R example 0 0 N DO 5 BY 1 STEP 100 0 ;
+PINS 2 ;
+- a + FIXED ( 0 50 ) N ;
+- y + FIXED ( 500 50 ) S ;
+END PINS
+END DESIGN"#,
+    )?;
+    std::fs::write(
+        root.join("tech.lef"),
+        "UNITS DATABASE MICRONS 100 ; END UNITS SITE example SIZE 1 BY 1 ; END example",
+    )?;
+    std::fs::write(
+        root.join("cells.lef"),
+        r#"MACRO INV
+CLASS CORE ; SIZE 1 BY 1 ; SITE example ;
+PIN A PORT LAYER signal ; RECT 0 0 0.1 1 ; END END A
+PIN Y PORT LAYER signal ; RECT 0.8 0 1 1 ; END END Y
+END INV"#,
+    )?;
+    std::fs::write(root.join("rc.json"), r#"{"capacitance_ff_per_um":0.5}"#)?;
+    let run = |extra: &[&str]| {
+        inverter_command(root)
+            .arg("--strategy=area")
+            .args(extra)
+            .output()
+    };
+    let stock = run(&[])?;
+    assert!(
+        stock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stock.stderr)
+    );
+    let place = |extra: &[&str]| run(&[INVERTER_FLOORPLAN, extra].concat());
+    let placed = place(&["--output-def=placed.def", "--output-spef=estimated.spef"])?;
+    assert!(
+        placed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&placed.stderr)
+    );
+    assert_eq!(stock.stdout, placed.stdout);
+    assert!(std::fs::read_to_string(root.join("placed.def"))?.contains(" INV + PLACED"));
+    assert!(std::fs::read_to_string(root.join("estimated.spef"))?.contains(" O *D INV"));
+    let bad = place(&["-o", "shared", "--output-def=./shared"])?;
+    assert!(!bad.status.success() && !root.join("shared").exists());
+    let source = root.join("input.g8r");
+    let original = std::fs::read(&source)?;
+    let alias = place(&["--output-spef=./input.g8r"])?;
+    assert!(!alias.status.success());
+    assert!(String::from_utf8_lossy(&alias.stderr).contains("aliases input"));
+    assert_eq!(std::fs::read(source)?, original);
+    Ok(())
+}
+
+/// INV1 is faster at small loads. INV2 wins as the wire load grows.
+fn write_inverter_library(root: &Path) -> anyhow::Result<()> {
+    let mut lib = String::from(
+        r#"library(test) {
+        capacitive_load_unit(1, pf);
+        lu_table_template(delay) { variable_1: input_net_transition;
+            variable_2: total_output_net_capacitance;
+            index_1("0,1"); index_2("0,1"); }"#,
+    );
+    std::fs::write(
+        root.join("tech.lef"),
+        "UNITS DATABASE MICRONS 100 ; END UNITS SITE tile SIZE 1 BY 1 ; END tile",
+    )?;
+    let mut lef = String::new();
+    for (name, area, function, sense, delay) in [
+        ("BUF", "1", "A", "positive_unate", "2,3"),
+        ("INV1", "1", "!A", "negative_unate", "0.1,5"),
+        ("INV2", "1.01", "!A", "negative_unate", "0.5,1"),
+    ] {
+        lib.push_str(&format!(
+            r#"
+cell({name}) {{ area: {area};
+  pin(A) {{ direction: input; capacitance: 0.01; }}
+  pin(Y) {{ direction: output; function: "{function}";
+    timing() {{ related_pin: "A"; timing_sense: {sense};
+      cell_rise(delay) {{ values("{delay}", "{delay}"); }}
+      cell_fall(delay) {{ values("{delay}", "{delay}"); }}
+      rise_transition(delay) {{ values("0.1,0.2", "0.1,0.2"); }}
+      fall_transition(delay) {{ values("0.1,0.2", "0.1,0.2"); }}
+    }}
+  }}
+}}"#
+        ));
+        lef.push_str(&format!(
+            r#"MACRO {name}
+CLASS CORE ; SIZE 1 BY 1 ; SITE tile ;
+PIN A PORT LAYER signal ; RECT 0 0 0.1 1 ; END END A
+PIN Y PORT LAYER signal ; RECT 0.9 0 1 1 ; END END Y
+END {name}
+"#
+        ));
+    }
+    lib.push('}');
+    let raw = root.join("cells.lib");
+    std::fs::write(&raw, lib)?;
+    let mut library = parse_liberty_files(&[&raw]).map_err(anyhow::Error::msg)?;
+    library.default_output_load = Some(0.01);
+    library.reference_buffer_cell = Some("BUF".into());
+    std::fs::write(
+        root.join("cells.proto"),
+        library_to_proto(library)?.encode_to_vec(),
+    )?;
+    std::fs::write(root.join("cells.lef"), lef)?;
+    Ok(())
+}
+
+/// Moving one output anchor across the die crosses the delay curves of
+/// two inverters. Only the normal post-map resize should change the cell.
+#[test]
+fn default_native_mapping_resizes_with_wire_load_only_after_assembly() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_inverter(root)?;
+    write_inverter_library(root)?;
+    let floorplan = |output_x: u32| {
+        format!(
+            r#"DESIGN m ;
+UNITS DISTANCE MICRONS 100 ;
+DIEAREA ( 0 0 ) ( 1000 100 ) ;
+ROW R tile 0 0 N DO 5 BY 1 STEP 100 0 ;
+PINS 2 ;
+- a + FIXED ( 0 50 ) W ;
+- y + FIXED ( {output_x} 50 ) E ;
+END PINS
+END DESIGN"#
+        )
+    };
+    let pins = root.join("pins.def");
+    std::fs::write(&pins, floorplan(100))?;
+    std::fs::write(root.join("rc.json"), r#"{"capacitance_ff_per_um":100}"#)?;
+    let invoke = |extra: &[&str], logging: bool| -> anyhow::Result<String> {
+        let filter = if logging {
+            "xlsynth_driver::physical=info"
+        } else {
+            "error"
+        };
+        let output = inverter_command(root)
+            .env("RUST_LOG", filter)
+            .args(extra)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        let active = extra.iter().any(|s| s.starts_with("--floorplan-def="));
+        assert_eq!(
+            stderr.contains("physical placement verified"),
+            logging && active,
+            "{stderr}"
+        );
+        if logging && active {
+            assert!(stderr.contains("movable_cells=1 fixed_cells=0 io_bits=2 estimated_nets=1"));
+        }
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let run = |extra: &[&str]| invoke(extra, false);
+    let inputs = std::fs::read_dir(root)?.count();
+    let stock = run(&[])?;
+    assert!(stock.contains("INV1 "), "{stock}");
+    assert_eq!(invoke(&[], true)?, stock);
+    // A shared kit configuration alone must never activate physical mode.
+    assert_eq!(
+        run(&[
+            "--tech-lef=missing.tech.lef",
+            "--cell-lef=missing.cells.lef",
+            "--physical-config=missing.json",
+        ])?,
+        stock
+    );
+    let place = |extra: &[&str]| run(&[INVERTER_FLOORPLAN, extra].concat());
+    assert_eq!(place(&[])?, stock);
+    std::fs::write(&pins, floorplan(1000))?;
+    let fixed = place(&["--g8r-resize=false"])?;
+    assert_eq!(fixed, stock);
+    let physical = place(&[])?;
+    assert!(physical.contains("INV2 "), "{physical}");
+    assert_eq!(invoke(INVERTER_FLOORPLAN, true)?, physical);
+    assert_eq!(std::fs::read_dir(root)?.count(), inputs);
+
+    // Independent sidecars must serialize the accepted master even when
+    // requested separately. No export can influence the resize decision.
+    let def = "--output-def=placed.def";
+    let spef = "--output-spef=estimate.spef";
+    assert_eq!(place(&[def])?, physical);
+    let placement = std::fs::read_to_string(root.join("placed.def"))?;
+    assert!(placement.contains(" INV2 + PLACED"));
+    assert!(!root.join("estimate.spef").try_exists()?);
+    std::fs::remove_file(root.join("placed.def"))?;
+    assert_eq!(place(&[spef])?, physical);
+    let estimate = std::fs::read_to_string(root.join("estimate.spef"))?;
+    assert!(estimate.contains(" O *D INV2"));
+    assert!(!root.join("placed.def").try_exists()?);
+    std::fs::remove_file(root.join("estimate.spef"))?;
+    assert_eq!(place(&[def, spef])?, physical);
+    assert_eq!(std::fs::read_to_string(root.join("placed.def"))?, placement);
+    assert_eq!(
+        std::fs::read_to_string(root.join("estimate.spef"))?,
+        estimate
+    );
+    assert_eq!(run(&[])?, stock);
+    Ok(())
+}
