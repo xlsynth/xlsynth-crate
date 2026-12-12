@@ -4,7 +4,9 @@
 //! functions and synchronous blocks.
 
 pub mod aot;
+mod apfloat;
 pub mod block;
+pub mod expr;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -343,7 +345,7 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
-    module: Option<JITModule>,
+    _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
@@ -362,6 +364,7 @@ pub struct IrExecutionResult {
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
     function: &'a ir::Fn,
+    native_op: Option<apfloat::Operation>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     order: Vec<NodeRef>,
@@ -470,6 +473,26 @@ impl PirFunctionCompiler {
         package: &ir::Package,
         function_name: &str,
     ) -> Result<Self, CompilerError> {
+        Self::compile_named(package, function_name, false)
+    }
+
+    /// Compile unoptimized DSLX IR with native binary32 and binary64
+    /// add, subtract and multiply. Use only for packages whose `apfloat`,
+    /// `float32` and `float64` modules are the standard library. Matching
+    /// checks names and types but does not authenticate the function bodies.
+    /// Requires the default host rounding mode (nearest, ties to even).
+    pub fn compile_package_function_with_native_apfloat(
+        package: &ir::Package,
+        function_name: &str,
+    ) -> Result<Self, CompilerError> {
+        Self::compile_named(package, function_name, true)
+    }
+
+    fn compile_named(
+        package: &ir::Package,
+        function_name: &str,
+        native_apfloat: bool,
+    ) -> Result<Self, CompilerError> {
         xlsynth_pir::ir_verify::verify_package(package)
             .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
         let function = package.get_fn(function_name).ok_or_else(|| {
@@ -477,7 +500,13 @@ impl PirFunctionCompiler {
                 "package has no function named '{function_name}'"
             ))
         })?;
-        Self::compile_functions(Some(package), function, NodeSchedule::PressureAware)
+        let planned = plan_reachable_functions(
+            Some(package),
+            function,
+            NodeSchedule::PressureAware,
+            native_apfloat,
+        )?;
+        Self::compile_planned(function, planned)
     }
 
     fn compile_functions(
@@ -485,13 +514,18 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let planned = plan_reachable_functions(package, top, schedule)?;
+        Self::compile_planned(
+            top,
+            plan_reachable_functions(package, top, schedule, false)?,
+        )
+    }
+
+    fn compile_planned(top: &ir::Fn, planned: PlannedFunctions<'_>) -> Result<Self, CompilerError> {
         let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
         })?;
 
-        let mut builder = JITBuilder::new(default_libcall_names())
-            .map_err(|error| CompilerError::Backend(error.to_string()))?;
+        let mut builder = jit_builder(&[])?;
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
@@ -524,9 +558,10 @@ impl PirFunctionCompiler {
             "xlsynth_pir_runtime_wide_mulp",
             xlsynth_pir_runtime_wide_mulp as *const u8,
         );
-        let mut module = JITModule::new(builder);
+        let mut code = JitCode(Some(JITModule::new(builder)));
+        let module = code.0.as_mut().unwrap();
         let pointer_type = module.target_config().pointer_type();
-        let signature = compiled_function_signature(&mut module, pointer_type);
+        let signature = compiled_function_signature(module, pointer_type);
         let mut function_ids = HashMap::new();
         for (index, function_name) in planned.function_names.iter().enumerate() {
             let is_top = function_name == &top.name;
@@ -553,20 +588,16 @@ impl PirFunctionCompiler {
             let mut context = module.make_context();
             context.func.signature = signature.clone();
             let runtime_callbacks =
-                declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
+                declare_runtime_callbacks(module, &mut context.func, pointer_type)?;
             let function_targets =
-                declare_jit_function_targets(&mut module, &mut context.func, &function_ids);
+                declare_jit_function_targets(module, &mut context.func, &function_ids);
 
             let mut function_builder_context = FunctionBuilderContext::new();
             {
                 let mut function_builder =
                     FunctionBuilder::new(&mut context.func, &mut function_builder_context);
                 lower_function(
-                    plan.function,
-                    &plan.order,
-                    &plan.param_layouts,
-                    &plan.scratch_plan,
-                    &plan.event_sites,
+                    plan,
                     &planned.function_param_layouts,
                     &function_targets,
                     runtime_callbacks,
@@ -590,7 +621,7 @@ impl PirFunctionCompiler {
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
-            module: Some(module),
+            _code: code,
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
             result_layout: top_plan.result_layout.clone(),
@@ -915,11 +946,13 @@ fn resolve_function<'a>(
 fn referenced_function_postorder(
     package: Option<&ir::Package>,
     top: &ir::Fn,
+    native_apfloat: bool,
 ) -> Result<Vec<String>, CompilerError> {
     fn visit(
         package: Option<&ir::Package>,
         top: &ir::Fn,
         function_name: &str,
+        native_apfloat: bool,
         active: &mut HashSet<String>,
         visited: &mut HashSet<String>,
         postorder: &mut Vec<String>,
@@ -933,7 +966,13 @@ fn referenced_function_postorder(
             )));
         }
         let function = resolve_function(package, top, function_name)?;
-        for node in &function.nodes {
+        // A native operation is a leaf, even when its PIR body has helpers.
+        let nodes = if native_apfloat && apfloat::operation(function).is_some() {
+            &[][..]
+        } else {
+            &function.nodes[..]
+        };
+        for node in nodes {
             let callee = match &node.payload {
                 NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
                     Some(to_apply)
@@ -942,7 +981,15 @@ fn referenced_function_postorder(
                 _ => None,
             };
             if let Some(callee) = callee {
-                visit(package, top, callee, active, visited, postorder)?;
+                visit(
+                    package,
+                    top,
+                    callee,
+                    native_apfloat,
+                    active,
+                    visited,
+                    postorder,
+                )?;
             }
         }
         active.remove(function_name);
@@ -956,6 +1003,7 @@ fn referenced_function_postorder(
         package,
         top,
         &top.name,
+        native_apfloat,
         &mut HashSet::new(),
         &mut HashSet::new(),
         &mut postorder,
@@ -967,8 +1015,9 @@ fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
     top: &'a ir::Fn,
     schedule: NodeSchedule,
+    native_apfloat: bool,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
-    let function_names = referenced_function_postorder(package, top)?;
+    let function_names = referenced_function_postorder(package, top, native_apfloat)?;
     let function_param_layouts = function_names
         .iter()
         .map(|function_name| {
@@ -988,7 +1037,11 @@ fn plan_reachable_functions<'a>(
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function_param_layouts[function_name].clone();
         let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
+        let native_op = native_apfloat
+            .then(|| apfloat::operation(function))
+            .flatten();
         let order = match schedule {
+            _ if native_op.is_some() => Vec::new(),
             NodeSchedule::PressureAware => reachable_scheduled_order(function)?,
             NodeSchedule::Interpreter => xlsynth_pir::ir_eval::evaluation_order(function)
                 .filter(|nr| !matches!(function.get_node(*nr).payload, NodePayload::Nil))
@@ -1013,6 +1066,7 @@ fn plan_reachable_functions<'a>(
             function_name.clone(),
             PlannedFunction {
                 function,
+                native_op,
                 param_layouts,
                 result_layout,
                 order,
@@ -1113,6 +1167,7 @@ pub fn compile_aot_package(
                 Some(entrypoint.package),
                 function,
                 NodeSchedule::PressureAware,
+                false,
             )?,
         });
     }
@@ -1235,11 +1290,7 @@ fn define_object_function(
         let mut function_builder =
             FunctionBuilder::new(&mut context.func, &mut function_builder_context);
         lower_function(
-            plan.function,
-            &plan.order,
-            &plan.param_layouts,
-            &plan.scratch_plan,
-            &plan.event_sites,
+            plan,
             &planned.function_param_layouts,
             &function_targets,
             runtime_callbacks,
@@ -1265,7 +1316,7 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware)?;
+    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware, false)?;
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
@@ -1358,12 +1409,21 @@ fn normalize_host_aot_triple(mut triple: Triple) -> Triple {
     triple
 }
 
-impl Drop for PirFunctionCompiler {
+/// Configure the native JIT and platform library calls shared by all frontends.
+fn jit_builder(flags: &[(&str, &str)]) -> Result<JITBuilder, CompilerError> {
+    JITBuilder::with_flags(flags, default_libcall_names())
+        .map_err(|error| CompilerError::Backend(error.to_string()))
+}
+
+/// Owns executable memory throughout compilation and every borrowed call.
+struct JitCode(Option<JITModule>);
+
+impl Drop for JitCode {
     fn drop(&mut self) {
-        let Some(module) = self.module.take() else {
+        let Some(module) = self.0.take() else {
             return;
         };
-        // SAFETY: the entrypoint is private and all safe calls borrow `self`,
+        // SAFETY: all entrypoints are private and borrow the code owner,
         // so dropping this owner cannot overlap an invocation of its code.
         unsafe { module.free_memory() };
     }
@@ -2836,11 +2896,7 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
-    function: &ir::Fn,
-    order: &[NodeRef],
-    param_layouts: &[NativeValueLayout],
-    scratch_plan: &ScratchPlan,
-    event_sites: &HashMap<NodeRef, u32>,
+    plan: &PlannedFunction<'_>,
     function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
     function_targets: &HashMap<String, FuncRef>,
     runtime_callbacks: RuntimeCallbacks,
@@ -2853,6 +2909,21 @@ fn lower_function(
     builder.seal_block(entry);
     let inputs_pointer = builder.block_params(entry)[0];
     let output_pointer = builder.block_params(entry)[1];
+    if let Some(op) = plan.native_op {
+        op.lower(
+            builder,
+            &plan.result_layout,
+            pointer_type,
+            inputs_pointer,
+            output_pointer,
+        );
+        return Ok(());
+    }
+    let function = plan.function;
+    let order = &plan.order;
+    let param_layouts = &plan.param_layouts;
+    let scratch_plan = &plan.scratch_plan;
+    let event_sites = &plan.event_sites;
     let scratch_pointer = builder.block_params(entry)[2];
     let execution_context = builder.block_params(entry)[3];
     if let Some(offset) = scratch_plan.gate_zero_offset {
