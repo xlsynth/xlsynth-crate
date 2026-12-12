@@ -134,6 +134,7 @@ fn two_rows(min_run: usize) -> Result<Placement> {
         port_bits: 0,
         wires: Vec::new(),
         wire_caps: Vec::new(),
+        design: input.fp.design,
         refinement_moves: 0,
 
         grid,
