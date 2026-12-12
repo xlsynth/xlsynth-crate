@@ -121,3 +121,28 @@ fn invalid_block_preserves_existing_output() {
         "keep"
     );
 }
+
+/// Sharing requires the same support definitions and Lean toolchain, even
+/// when none of the selected block's modules are present yet.
+#[test]
+fn conflicting_project_support_prevents_all_writes() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    std::fs::write(root.join("input.ir"), BLOCK)?;
+    let project = root.join("lean");
+    std::fs::create_dir_all(project.join("XlsynthLean"))?;
+    for file in ["XlsynthLean/IR.lean", "lean-toolchain"] {
+        let path = project.join(file);
+        std::fs::write(&path, "keep")?;
+        let output = invoke(root, &["input.ir", "--project-dir=lean"]);
+        assert!(!output.status.success());
+        let diagnostic = String::from_utf8(output.stderr)?;
+        assert!(diagnostic.contains(file), "{diagnostic}");
+        assert_eq!(std::fs::read_to_string(&path)?, "keep");
+        std::fs::remove_file(path)?;
+        assert!(!project.join("XlsRaw").exists());
+        assert!(!project.join("lean-toolchain").exists());
+        assert!(!project.join("XlsynthLean/IR.lean").exists());
+    }
+    Ok(())
+}

@@ -51,7 +51,7 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
 /// Rewrites tuple reads in a verified, connected graph before retrying its
 /// schedule. Original whole values remain available to observers and users.
 /// Returns whether any field could bypass a whole-value dependency.
-fn materialize_tuple_fields(
+pub(crate) fn materialize_tuple_fields(
     graph: &mut NodeGraph,
     mut fresh_id: impl FnMut() -> Result<usize, &'static str>,
 ) -> Result<bool, String> {
