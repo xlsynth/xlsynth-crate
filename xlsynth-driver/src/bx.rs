@@ -162,13 +162,14 @@ fn with_contract(
     input: BxInput<'_>,
     run: impl FnOnce(block::ExternContract<'_>, Package) -> Result<()>,
 ) -> Result<()> {
-    let source = xlsynth_bx::parse_module_with_options(&input.source, &input.imports)
-        .map_err(anyhow::Error::msg)?;
-    let checked = xlsynth_bx::check_module_with_options(&source, &input.imports)
-        .map_err(anyhow::Error::msg)?;
-    report_warnings(input.path, input.warnings_as_errors, checked.warnings())?;
-    let contract = block::ExternContract::new(
-        &checked,
+    let source =
+        xlsynth_bx::check_with_source(&input.source, &input.imports).map_err(anyhow::Error::msg)?;
+    report_warnings(
+        input.path,
+        input.warnings_as_errors,
+        source.checked.warnings(),
+    )?;
+    let contract = block::ExternContract::from_source(
         &source,
         matches
             .get_one::<String>("module-name")

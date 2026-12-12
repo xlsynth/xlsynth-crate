@@ -19,7 +19,7 @@ use crate::ast::{
     StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
-use crate::import_structs::ImportBackend;
+use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
@@ -1072,7 +1072,7 @@ fn lookup_use(
 /// we go.
 ///
 /// Bound the walk before cloning recursive types from AST callers. When
-/// capture is enabled, save imported struct annotations under their written
+/// capture is enabled, save imported type annotations under their written
 /// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
@@ -2495,14 +2495,14 @@ pub(crate) fn check_sources_for_editor(
 ///
 /// The import callback receives one checked DSLX module per retained batch, in
 /// the order stored on the checked module. Supplying `captured_sources` also
-/// retains written struct annotations, even for imports used only as types.
+/// retains the requested annotations, even for imports used only as types.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
     on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
-    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &mut CapturedSources)>,
 ) -> Result<CheckedModule, String> {
     check_sources_impl(
         root,
@@ -2511,7 +2511,7 @@ pub(crate) fn check_sources_with_tests(
         tests,
         None,
         ImportCheck {
-            // LinkedStruct annotations are owned by native DSLX modules.
+            // Written annotations are owned by native DSLX modules.
             backend: if captured_sources.is_some() {
                 ImportBackend::Native
             } else {
@@ -2550,7 +2550,7 @@ pub(crate) fn check_sources_with_rust_imports(
 struct ImportCheck<'a, F> {
     backend: ImportBackend,
     on_import: F,
-    captured_sources: Option<&'a mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &'a mut CapturedSources)>,
 }
 
 fn check_sources_impl(
@@ -2621,7 +2621,9 @@ fn check_sources_impl(
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
-    resolver.capture_written_types(import_check.captured_sources.is_some());
+    if let Some((capture, _)) = &import_check.captured_sources {
+        resolver.capture_written_types(*capture);
+    }
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -3143,7 +3145,7 @@ fn check_sources_impl(
     } else {
         None
     };
-    if let Some(sources) = import_check.captured_sources {
+    if let Some((_, sources)) = import_check.captured_sources {
         *sources = resolver.take_sources();
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import)?;

@@ -32,7 +32,7 @@ pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
 pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
-pub use import_structs::{ImportNames, LinkedStructs};
+pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};
 pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
@@ -53,6 +53,7 @@ pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
 pub use xlsynth_pir::ir_builder::ResetBehavior;
 
+use import_structs::{CapturedSources, TypeCapture};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -223,14 +224,81 @@ pub struct LinkedImport {
     pub symbols: BTreeMap<String, String>,
 }
 
-/// A written DSLX struct reference resolved by the same import graph as BX.
-pub struct LinkedStruct {
+/// A written DSLX type reference resolved by the same import graph as BX.
+pub struct LinkedType {
     /// Checked probe containing the parameter whose type was written in BX.
     pub module: dslx::TypecheckedModule,
     /// Maps modules referenced by the annotation back to their source names.
     pub module_names: ImportNames,
     /// Parameter annotation, including any alias or concrete type arguments.
     pub annotation: dslx::TypeAnnotation,
+}
+
+pub use LinkedType as LinkedStruct;
+
+/// Written and checked BX declarations from one import snapshot.
+pub struct CheckedSource {
+    /// BX library declarations and references use the linker's qualified names.
+    pub source: ast::Module,
+    /// Checked declarations with concrete layouts and diagnostics.
+    pub checked: CheckedModule,
+    /// DSLX annotations for imported types, including transparent aliases.
+    pub imported_types: LinkedTypes,
+}
+
+impl CheckedSource {
+    /// Find the written declaration for an index in
+    /// [`CheckedModule::extern_blocks`]. Checking can discard unused externs
+    /// and restore short names shared by several BX libraries.
+    pub fn written_extern_block(&self, index: usize) -> Option<&ast::ExternBlock> {
+        let checked = self.checked.extern_blocks().get(index)?;
+        let name = self
+            .checked
+            .library_extern_blocks
+            .get(&index)
+            .unwrap_or(&checked.name);
+        self.source.extern_blocks.iter().find(|b| &b.name == name)
+    }
+}
+
+/// Check BX while retaining written types, without lowering blocks or requiring
+/// an implementation for each extern. Warnings remain on the checked module.
+pub fn check_with_source(
+    source: &str,
+    options: &ImportOptions<'_>,
+) -> Result<CheckedSource, String> {
+    let (source, checked, sources) =
+        check_linked_source(source, options, TypeCapture::All, |_| {})?;
+    Ok(CheckedSource {
+        source,
+        checked,
+        imported_types: sources.types,
+    })
+}
+
+/// Preserve the qualified BX source before checking resolves its annotations.
+fn check_linked_source(
+    source: &str,
+    options: &ImportOptions<'_>,
+    capture: TypeCapture,
+    on_import: impl FnMut(dslx::TypecheckedModule),
+) -> Result<(ast::Module, CheckedModule, CapturedSources), String> {
+    let mut sources = CapturedSources::default();
+    let (source, libraries) = bx_import::read(source, options, false)?;
+    let linked_source = libraries
+        .libraries
+        .as_ref()
+        .map(|linked| linked.module.clone());
+    let checked = check::check_sources_with_tests(
+        &source,
+        libraries,
+        options,
+        None,
+        on_import,
+        Some((capture, &mut sources)),
+    )
+    .map_err(bx_import::diagnostic)?;
+    Ok((linked_source.unwrap_or(source), checked, sources))
 }
 
 /// The checked source and its linked hardware, with the import graphs that
@@ -251,7 +319,8 @@ pub struct CompiledModule {
     /// Original module subjects in the frozen DSLX import graph, including
     /// unused imports.
     pub imported_modules: BTreeSet<String>,
-    /// DSLX annotations for the written BX types and their concrete instances.
+    /// DSLX annotations for imported struct references and their concrete
+    /// instances.
     pub imported_structs: LinkedStructs,
 }
 
@@ -268,21 +337,8 @@ pub fn compile_with_source(
     options: &ImportOptions<'_>,
 ) -> Result<CompiledModule, String> {
     let mut modules = Vec::new();
-    let mut sources = import_structs::CapturedSources::default();
-    let (source, libraries) = bx_import::read(source, options, false)?;
-    let linked_source = libraries
-        .libraries
-        .as_ref()
-        .map(|linked| linked.module.clone());
-    let checked = check::check_sources_with_tests(
-        &source,
-        libraries,
-        options,
-        None,
-        |m| modules.push(m),
-        Some(&mut sources),
-    )
-    .map_err(bx_import::diagnostic)?;
+    let (source, checked, sources) =
+        check_linked_source(source, options, TypeCapture::Structs, |m| modules.push(m))?;
     let mut modules = modules.into_iter();
     let mut imports = Vec::new();
     let lowered = lower::lower_with_imports(&checked, package, reset, |linked| {
@@ -301,7 +357,7 @@ pub fn compile_with_source(
         });
     })?;
     Ok(CompiledModule {
-        source: linked_source.unwrap_or(source),
+        source,
         checked,
         block_symbols: lowered.block_symbols,
         package: lowered.package,
