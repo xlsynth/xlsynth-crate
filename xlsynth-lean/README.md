@@ -238,6 +238,13 @@ linker treats `VlId` and `u9` as the same type. A returned struct supplies
 the output fields in declaration order. The clock and reset are separate
 from the public data pins.
 
+When several modules declare the same extern, their checked interfaces must
+agree. Lean retains the aliases used by every declaration. The alphabetically
+first fully qualified declaration determines pin order and type spelling.
+For example, with `left::delay` and `right::delay`, a pin can use
+`XLS.left.Tag` while a specification uses `XLS.right.Tag`, regardless of
+import order.
+
 In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
 Use `true` and `false` in place of `1` and `0` for those fields.
 Numeric `u1` and `s1` fields remain `BitVec 1`, as do imported DSLX

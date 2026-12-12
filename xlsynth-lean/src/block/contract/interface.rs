@@ -5,7 +5,7 @@
 use std::{collections::BTreeSet, fmt::Write};
 
 use anyhow::{Result, bail, ensure};
-use xlsynth_bx::ast::Param;
+use xlsynth_bx::ast::{Param, Type};
 
 use super::ExternContract;
 use crate::block::{
@@ -26,6 +26,21 @@ pub(super) struct Interface {
     result: Option<SourceType>,
 }
 
+/// Keep the first spelling on the pin and emit names reachable through any
+/// agreeing declaration, so a specification can use each library's aliases.
+fn collect_spellings<'a>(
+    types: &BxTypes<'_>,
+    checked: &Type,
+    mut written: impl Iterator<Item = &'a Type>,
+    declarations: &mut Vec<TypeDecl>,
+) -> Result<SourceType> {
+    let selected = types.collect(checked, written.next(), declarations)?;
+    for annotation in written {
+        types.collect(checked, Some(annotation), declarations)?;
+    }
+    Ok(selected)
+}
+
 impl Interface {
     /// Recover source types before flattening a struct or tuple result.
     pub(super) fn collect(contract: &ExternContract<'_>, outputs: &[Param]) -> Result<Self> {
@@ -36,25 +51,35 @@ impl Interface {
             type_use: TypeUse::Contract,
         };
         let decl = contract.decl;
-        let written = contract.written;
+        let written = &contract.written;
         let mut declarations = Vec::new();
         let inputs = decl
             .params
             .iter()
             .map(|param| {
-                let annotation =
-                    written.and_then(|b| b.params.iter().find(|p| p.name == param.name));
+                let annotations = written.iter().filter_map(|b| {
+                    b.params
+                        .iter()
+                        .find(|p| p.name == param.name)
+                        .map(|p| &p.ty)
+                });
                 Ok(StructField {
                     name: param.name.clone(),
-                    source_type: types.collect(
+                    source_type: collect_spellings(
+                        &types,
                         &param.ty,
-                        annotation.map(|p| &p.ty),
+                        annotations,
                         &mut declarations,
                     )?,
                 })
             })
             .collect::<Result<_>>()?;
-        let result = types.collect(&decl.result, written.map(|b| &b.result), &mut declarations)?;
+        let result = collect_spellings(
+            &types,
+            &decl.result,
+            written.iter().map(|b| &b.result),
+            &mut declarations,
+        )?;
         // BX exposes a result struct's fields as individual pins. Keep its
         // nominal type even when the result also occurs inside another record.
         let emitter = SourceTypeEmitter {

@@ -236,6 +236,67 @@ pub block pass(clk, x: u9) -> u9 {
     Ok(())
 }
 
+// Verifies: Both libraries' names remain usable in one Lean specification.
+// Catches: Import order choosing the pin order, its spelling or which aliases
+// exist.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn shared_extern_aliases_are_independent_of_import_order() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    for (library, pins) in [
+        ("left", "id: Tag, mask: u9"),
+        ("right", "mask: u9, id: Tag"),
+    ] {
+        fs::write(
+            root.join(format!("{library}.bx")),
+            format!(
+                r#"type Tag = u9;
+type Reply = u9;
+extern block delay(clk, rst, {pins}) -> Reply;
+pub block pass(clk, x: u9) -> u9 {{
+    let y = delay(x, x);
+    y
+}}
+"#
+            ),
+        )?;
+    }
+    // Calling both wrappers keeps both declarations in the checked module.
+    let generate = |imports: &str| -> Result<String> {
+        fs::write(
+            root.join("api.bx"),
+            format!(
+                r#"{imports}
+pub block top(clk, x: u9) -> (u9, u9) {{
+    let a = left::pass(x);
+    let b = right::pass(x);
+    (a, b)
+}}
+"#
+            ),
+        )?;
+        stdout(&mut driver(root, INTERFACE))
+    };
+    let interface = generate("use left; use right;")?;
+    assert_eq!(interface, generate("use right; use left;")?);
+    compare_golden_text(&interface, "tests/bx_shared_extern_interface.golden.txt");
+    fs::write(
+        root.join("Interface.lean"),
+        format!(
+            r#"{interface}
+example (i : Interface.Input) : XLS.left.Tag := i.id
+example (i : Interface.Input) : XLS.right.Tag := i.id
+example (o : Interface.Output) : XLS.left.Reply := o.out
+example (o : Interface.Output) : XLS.right.Reply := o.out
+"#
+        ),
+    )?;
+    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    Ok(())
+}
+
 // Verifies: Aliases and projections survive BX output flattening.
 // Catches: Lost names or redundant conversions that prevent reduction.
 #[test]
