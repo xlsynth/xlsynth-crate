@@ -14,24 +14,34 @@ local notation "L.Bool" => _root_.Bool
 local notation "L.Nat" => _root_.Nat
 local notation "L.Or.inl" => _root_.Or.inl
 local notation "L.Or.inr" => _root_.Or.inr
+local notation "L.Unit" => _root_.Unit
 
 namespace XLS.«left»
 
 abbrev «Tag» := L.BitVec 9
 
 end XLS.«left»
-
-namespace XLS.«right»
-
-abbrev «Tag» := L.BitVec 9
-
-end XLS.«right»
 
 namespace XLS.«left»
 
 abbrev «Reply» := L.BitVec 9
 
 end XLS.«left»
+
+namespace XLS.«bus»
+
+-- Source struct bus::Response<u9> { value }
+structure «Response<u9>» where
+  Constructors.mk ::
+  «value» : XLS.«left».«Reply»
+
+end XLS.«bus»
+
+namespace XLS.«right»
+
+abbrev «Tag» := L.BitVec 9
+
+end XLS.«right»
 
 namespace XLS.«right»
 
@@ -43,6 +53,7 @@ namespace XlsCodec
 
 attribute [local simp] L.Function.comp_def
 
+deriving instance L.Repr for _root_.XLS.«bus».«Response<u9>»
 
 def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
 def decodeBool (b : L.BitVec 1) : L.Bool := b == 1
@@ -72,19 +83,6 @@ def decode (x : L.BitVec 9) : _root_.XLS.«left».«Tag» := x
 
 end «left::Tag»
 
-namespace «right::Tag»
-
-def encode (x : _root_.XLS.«right».«Tag») : L.BitVec 9 := x
-def decode (x : L.BitVec 9) : _root_.XLS.«right».«Tag» := x
-
-@[simp] theorem decode_encode (x : _root_.XLS.«right».«Tag») : decode (encode x) = x := by
-  simp [decode, encode]
-
-@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
-  simp [decode, encode]
-
-end «right::Tag»
-
 namespace «left::Reply»
 
 def encode (x : _root_.XLS.«left».«Reply») : L.BitVec 9 := x
@@ -97,6 +95,37 @@ def decode (x : L.BitVec 9) : _root_.XLS.«left».«Reply» := x
   simp [decode, encode]
 
 end «left::Reply»
+
+namespace «bus::Response<u9>»
+
+def encode (x : _root_.XLS.«bus».«Response<u9>») : (L.BitVec 9 × L.Unit) :=
+  (x.«value», ())
+
+def decode (x : (L.BitVec 9 × L.Unit)) : _root_.XLS.«bus».«Response<u9>» :=
+  { «value» := (x).1 }
+
+@[simp] theorem decode_encode (x : _root_.XLS.«bus».«Response<u9>») : decode (encode x) = x := by
+  cases x
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : (L.BitVec 9 × L.Unit)) : encode (decode x) = x := by
+  rcases x with ⟨value0, ⟨⟩⟩
+  simp [decode, encode]
+
+end «bus::Response<u9>»
+
+namespace «right::Tag»
+
+def encode (x : _root_.XLS.«right».«Tag») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«right».«Tag» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«right».«Tag») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «right::Tag»
 
 namespace «right::Reply»
 
@@ -124,7 +153,7 @@ structure Input where
 
 structure Output where
   Constructors.mk ::
-  «out» : L.BitVec 9
+  «value» : L.BitVec 9
   deriving L.Repr
 
 end Raw
@@ -149,16 +178,13 @@ def decodeInput (x : Raw.Input) : Input :=
 @[simp] theorem encode_decodeInput (x : Raw.Input) : encodeInput (decodeInput x) = x := by
   simp [decodeInput, encodeInput]
 
-structure Output where
-  Constructors.mk ::
-  «out» : _root_.XLS.«left».«Reply»
-  deriving L.Repr
+abbrev Output := XLS.«bus».«Response<u9>»
 
 def encodeOutput (x : Output) : Raw.Output :=
-  { «out» := x.«out» }
+  { «value» := x.«value» }
 
 def decodeOutput (x : Raw.Output) : Output :=
-  { «out» := x.«out» }
+  { «value» := x.«value» }
 
 @[simp] theorem decode_encodeOutput (x : Output) : decodeOutput (encodeOutput x) = x := by
   simp [decodeOutput, encodeOutput]
