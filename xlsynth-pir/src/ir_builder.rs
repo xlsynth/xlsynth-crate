@@ -24,7 +24,8 @@ pub use block::{
     ResetBehavior,
 };
 pub use block_cycles::{
-    OutputDependencies, block_output_dependencies, verify_block_combinational_cycles,
+    BlockOutputLowering, OutputDependencies, block_output_dependencies,
+    verify_block_combinational_cycles,
 };
 pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
 

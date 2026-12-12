@@ -131,9 +131,12 @@ give the actual wires at the left register. `step_eq`, `output_eq` and
 checks with the imported child. Each group of up to 16 outputs depends on
 the same set of inputs. Groups reuse definitions for shared calculations.
 This lets a child output drive another input of the same instance when the
-circuit has no combinational cycle. If the schedule needs the individual
-fields of a helper result, the exporter can expand calls and project fields.
-It rejects expansions above 100,000 additional nodes in one block.
+circuit has no combinational cycle. If a whole tuple or a function call
+requires an input too early, the exporter computes the needed fields and
+shares a helper definition for each restricted result. For example, the
+first field of `pair(a, b) = (a, b)` needs only `a`. The block and its
+new helpers together may add up to 100,000 IR nodes and copy up to
+1,000,000 source positions.
 
 All checks are data, including checks in instances whose outputs go unused.
 Project comments and unnamed assertion fields use the zero-based node index

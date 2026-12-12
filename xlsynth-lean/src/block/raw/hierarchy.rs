@@ -3,15 +3,13 @@
 //! Give calls to each child's output groups explicit operands in a local
 //! scheduling graph. Its wires then use the ordinary renderer and cuts.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
 use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
-use xlsynth_pir::desugar_extensions::desugar_extensions_in_graph;
 use xlsynth_pir::ir::{self, Block, NodePayload, NodeRef, Type};
-use xlsynth_pir::ir_builder::OutputDependencies;
+use xlsynth_pir::ir_builder::{BlockOutputLowering, OutputDependencies};
 mod signals;
 
 use super::{CallTargets, Segments, identifier, lean_type, source_record_value};
@@ -124,23 +122,32 @@ pub(in crate::block) fn emit_model(
     let helpers = inliner
         .concrete_callees(&graph.name)
         .map_err(anyhow::Error::msg)?;
+    let variants;
     let mut block = BlockContext::with_helpers(package, graph, helpers)?;
     let mut model = Model::connect(package, &mut block, deps, names)?;
-    // A whole helper result may depend on more inputs than its selected
-    // fields. Expose those fields only if they obstruct a verified schedule.
+    // First project explicit tuple fields. Only look through calls if the
+    // resulting graph still requires unavailable inputs.
     if !model.schedule(&block.graph, &namespace) {
-        // Bound expansion of nested helper DAGs even for IR without positions.
         const MAX_LOWERED_NODES: usize = 100_000;
-        let mut local = inliner
-            .expose_block_dependencies(&graph.name, MAX_LOWERED_NODES)
-            .map_err(anyhow::Error::msg)?;
-        desugar_extensions_in_graph(&mut local.graph)?;
-        block.graph = Cow::Owned(local);
-        model = Model::connect(package, &mut block, deps, names)?;
-        ensure!(
-            model.schedule(&block.graph, &namespace),
-            "cannot schedule output dependencies in block {}",
-            graph.name
+        let local = block.graph.to_mut();
+        let mut lowering = BlockOutputLowering::new(&deps[&graph.name], MAX_LOWERED_NODES);
+        lowering.project_fields(local)?;
+        if !model.schedule(local, &namespace) {
+            variants = lowering.specialize_calls(local, &block.helpers)?;
+            block.helpers.extend(&variants);
+            ensure!(
+                model.schedule(local, &namespace),
+                "cannot schedule output dependencies in block {}",
+                graph.name
+            );
+        }
+    }
+    // A linker can rename functions. Use stable block-local ordinals for
+    // the original definitions and their restricted computations.
+    for (index, function) in block.helpers.iter().enumerate() {
+        model.targets.insert(
+            function.name.clone(),
+            format!("_root_.{namespace}.Helpers.{}", helper_name(index)),
         );
     }
     let results: Vec<_> = model
@@ -199,15 +206,6 @@ impl Model {
             common: Vec::new(),
             order: Vec::new(),
         };
-        // BX can rename linked functions when importing a library. Compare
-        // their actual bodies and call graph under block-local names.
-        let namespace = raw_module(&names[&block.graph.name]);
-        for (index, helper) in block.helpers.iter().enumerate() {
-            model.targets.insert(
-                helper.name.clone(),
-                format!("_root_.{namespace}.Helpers.{}", helper_name(index)),
-            );
-        }
         if block.graph.instantiations.is_empty() {
             return Ok(model);
         }

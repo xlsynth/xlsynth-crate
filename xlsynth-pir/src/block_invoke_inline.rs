@@ -16,7 +16,7 @@ use crate::ir_verify::{
 
 // Deep chains can copy an ever-growing call stack into every intermediate
 // invoke. Bound provenance separately from the ordinary node expansion budget.
-const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
+pub(crate) const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
 
 /// Inlines ordinary calls in every block, retaining the package's functions,
 /// block hierarchy, and register boundaries. Checks hierarchy dependencies

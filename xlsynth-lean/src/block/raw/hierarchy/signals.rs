@@ -113,15 +113,12 @@ impl Model {
             (inputs, wires)
         };
         let mut calls = BTreeMap::new();
+        let mut common = Vec::new();
         for result in shared_roots(graph, &self.groups, &self.order) {
             let (inputs, order) = cone(vec![result], &calls);
             let n = result.index;
             calls.insert(n, inputs.iter().map(|name| ports[name.as_str()]).collect());
-            self.targets.insert(
-                format!("common {n}"),
-                format!("_root_.{namespace}.wire{n} q"),
-            );
-            self.common.push(Common {
+            common.push(Common {
                 result,
                 inputs,
                 order,
@@ -135,6 +132,15 @@ impl Model {
             }
             group.order = order;
         }
+        // A failed attempt must not leave common-wire calls in the retry.
+        for part in &common {
+            let n = part.result.index;
+            self.targets.insert(
+                format!("common {n}"),
+                format!("_root_.{namespace}.wire{n} q"),
+            );
+        }
+        self.common = common;
         true
     }
 

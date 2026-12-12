@@ -3,6 +3,8 @@
 //! Feedback is legal when the selected child output does not depend on the
 //! input it drives. A tuple returned by a function can hide that independence.
 
+use std::fmt::Write as _;
+
 use anyhow::Result;
 use xlsynth_lean::block::{CompiledBx, compile_bx, emit_project};
 use xlsynth_pir::ir::NodePayload;
@@ -94,6 +96,161 @@ fn nested_instance_can_feed_back_one_field_of_a_tuple_call() -> Result<()> {
             .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
     );
     check_same_cycle(&bx)
+}
+
+// Verifies: Reading field 0 of a tuple or a helper result keeps z compact.
+// Catches: Retrying the schedule by expanding every call in the block.
+#[test]
+fn projecting_one_output_preserves_an_unrelated_helper() -> Result<()> {
+    // Inlining f16 would exceed the 100,000-node limit even though z
+    // already has everything it needs to call f16.
+    let mut helpers = String::from(
+        r#"package independent
+fn f0(x: bits[1] id=1) -> bits[1] {
+  ret flipped: bits[1] = not(x, id=2)
+}
+"#,
+    );
+    for i in 1..=16 {
+        let id = 3 * i;
+        writeln!(
+            helpers,
+            r#"fn f{i}(x: bits[1] id={id}) -> bits[1] {{
+  first: bits[1] = invoke(x, to_apply=f{prev}, id={first})
+  ret second: bits[1] = invoke(first, to_apply=f{prev}, id={second})
+}}"#,
+            prev = i - 1,
+            first = id + 1,
+            second = id + 2,
+        )?;
+    }
+    for pair in ["tuple(a, b, id=53)", "invoke(a, b, to_apply=pair, id=53)"] {
+        let source = format!(
+            r#"{helpers}
+fn pair(a: bits[1] id=58, b: bits[1] id=59) -> (bits[1], bits[1]) {{
+  ret both: (bits[1], bits[1]) = tuple(a, b, id=60)
+}}
+top block Top(a: bits[1], b: bits[1], y: bits[1], z: bits[1]) {{
+  a: bits[1] = input_port(name=a, id=51)
+  b: bits[1] = input_port(name=b, id=52)
+  t: (bits[1], bits[1]) = {pair}
+  head: bits[1] = tuple_index(t, index=0, id=54)
+  calc: bits[1] = invoke(b, to_apply=f16, id=55)
+  y: () = output_port(head, name=y, id=56)
+  z: () = output_port(calc, name=z, id=57)
+}}"#
+        );
+        let package = Parser::new(&source).parse_and_validate_package()?;
+        let raw = emit_project(&package, package.get_top_block().unwrap())?;
+        assert!(bundle_source::bundle_file(&raw, "XlsRaw/Top.lean").len() < 32_768);
+    }
+    Ok(())
+}
+
+/// Each stage applies its predecessor twice to the first input. Carry the
+/// second input through both calls, but use it only in the second output.
+fn repeated_calls(depth: usize) -> String {
+    let mut source = String::from(
+        r#"package repeated
+fn stage0(x: bits[1] id=1, u: bits[1] id=2) -> bits[1] {
+  ret flipped: bits[1] = not(x, id=3)
+}
+"#,
+    );
+    for stage in 1..=depth {
+        let base = 4 * stage;
+        writeln!(
+            source,
+            r#"fn stage{stage}(x: bits[1] id={base}, u: bits[1] id={u}) -> bits[1] {{
+  first: bits[1] = invoke(x, u, to_apply=stage{prev}, id={first})
+  ret second: bits[1] = invoke(first, u, to_apply=stage{prev}, id={second})
+}}"#,
+            u = base + 1,
+            first = base + 2,
+            second = base + 3,
+            prev = stage - 1,
+        )
+        .unwrap();
+    }
+    source.push_str(&format!(
+        r#"fn pair(a: bits[1] id=101, b: bits[1] id=102) -> (bits[1], bits[1]) {{
+  f: bits[1] = invoke(a, b, to_apply=stage{depth}, id=103)
+  ret both: (bits[1], bits[1]) = tuple(f, b, id=104)
+}}
+top block Top(a: bits[1], b: bits[1], y: bits[1], z: bits[1]) {{
+  a: bits[1] = input_port(name=a, id=105)
+  b: bits[1] = input_port(name=b, id=106)
+  both: (bits[1], bits[1]) = invoke(a, b, to_apply=pair, id=107)
+  first: bits[1] = tuple_index(both, index=0, id=108)
+  last: bits[1] = tuple_index(both, index=1, id=109)
+  y: () = output_port(first, name=y, id=110)
+  z: () = output_port(last, name=z, id=111)
+}}"#
+    ));
+    source
+}
+
+// Verifies: Sixteen levels of nested calls export with bounded source size.
+// Catches: Copying both restricted calls at every level.
+#[test]
+fn repeated_restricted_calls_remain_compact() -> Result<()> {
+    // Expanding both calls per stage would exceed the 100,000-node limit.
+    let source = repeated_calls(16);
+    let package = Parser::new(&source).parse_and_validate_package()?;
+    let raw = emit_project(&package, package.get_top_block().unwrap())?;
+    assert!(bundle_source::bundle_file(&raw, "XlsRaw/Top.lean").len() < 32_768);
+    Ok(())
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_equations(source: &str, equations: &str) -> Result<()> {
+    let package = Parser::new(source).parse_and_validate_package()?;
+    let raw = emit_project(&package, package.get_top_block().unwrap())?;
+    let root = tempfile::tempdir()?;
+    let client = root.path().join("Client.lean");
+    std::fs::write(
+        &client,
+        format!("import XlsRaw.Top\nnamespace XlsRaw.Top\n{equations}\nend XlsRaw.Top\n"),
+    )?;
+    block_project::compile_shared(root.path(), &raw, &client)
+}
+
+// Verifies: Both fields agree with their original equations for all inputs.
+// Catches: Mixing up argument fields or dropping a nested operation.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn both_restricted_results_match_the_original_equations() -> Result<()> {
+    check_equations(
+        &repeated_calls(1),
+        r#"example (q : State) (x : Input) : (observe q x).y = x.a :=
+  BitVec.not_not (b := x.a)
+example (q : State) (x : Input) : (observe q x).z = x.b := rfl"#,
+    )
+}
+
+// Verifies: Subtraction reads the intended nested fields for every input.
+// Catches: Reversing two same-typed field paths in a restricted signature.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn restricted_arguments_preserve_nested_field_order() -> Result<()> {
+    let source = r#"package nested
+fn difference(p: ((bits[8], bits[8]), (bits[8], bits[8])) id=1, u: bits[8] id=2) -> bits[8] {
+  left: (bits[8], bits[8]) = tuple_index(p, index=0, id=3)
+  right: (bits[8], bits[8]) = tuple_index(p, index=1, id=4)
+  x: bits[8] = tuple_index(right, index=0, id=5)
+  y: bits[8] = tuple_index(left, index=1, id=6)
+  ret d: bits[8] = sub(x, y, id=7)
+}
+top block Top(p: ((bits[8], bits[8]), (bits[8], bits[8])), u: bits[8], y: bits[8]) {
+  p: ((bits[8], bits[8]), (bits[8], bits[8])) = input_port(name=p, id=8)
+  u: bits[8] = input_port(name=u, id=9)
+  d: bits[8] = invoke(p, u, to_apply=difference, id=10)
+  y: () = output_port(d, name=y, id=11)
+}"#;
+    check_equations(
+        source,
+        "example (q : State) (x : Input) : (observe q x).y = x.p.2.1.1 - x.p.1.2.1 := rfl",
+    )
 }
 
 #[test]

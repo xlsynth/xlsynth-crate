@@ -5,9 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod field_dependencies;
+mod specialize;
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use field_dependencies::{FunctionDependencies, Projection};
+pub use specialize::BlockOutputLowering;
 
 /// Maps each ordinary output port to the ordinary inputs it uses in this cycle.
 pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;
@@ -529,6 +531,90 @@ top block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[
             pending.extend(operands(payload));
         }
         assert_eq!(inputs, expected);
+    }
+
+    // Verifies: Two scalar calls share a definition that takes one tuple field.
+    // Catches: Charging the budget for an unrelated select or duplicate body.
+    #[test]
+    fn restricted_calls_share_one_parameter_field_and_leave_siblings_intact() {
+        let source = r#"package shared_field
+fn pick(pair: (bits[1], bits[1]) id=1, unused: bits[1] id=2) -> bits[1] {
+  ret first: bits[1] = tuple_index(pair, index=0, id=3)
+}
+top block stage(a: bits[1], b: bits[1], y: bits[1], z: bits[1]) {
+  a: bits[1] = input_port(name=a, id=4)
+  b: bits[1] = input_port(name=b, id=5)
+  left: (bits[1], bits[1]) = tuple(a, b, id=6)
+  right: (bits[1], bits[1]) = tuple(b, a, id=7)
+  both: (bits[1], bits[1]) = sel(b, cases=[left, right], id=8)
+  sibling: bits[1] = tuple_index(both, index=0, id=9)
+  first: bits[1] = invoke(left, sibling, to_apply=pick, id=10)
+  second: bits[1] = invoke(left, a, to_apply=pick, id=11)
+  combined: bits[1] = or(first, second, id=12)
+  y: () = output_port(combined, name=y, id=13)
+  z: () = output_port(sibling, name=z, id=14)
+}"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let dependencies = block_output_dependencies(&package, "stage").unwrap();
+        let deps = &dependencies["stage"];
+        let mut block = package.get_top_block().unwrap().clone();
+        let functions = [package.get_fn("pick").unwrap()];
+        let original = block.nodes.len();
+        // y ignores the select and z can already use it whole.
+        let mut lowering = BlockOutputLowering::new(deps, 1);
+        lowering.project_fields(&mut block).unwrap();
+        let variants = lowering.specialize_calls(&mut block, &functions).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(block.nodes.len(), original);
+        let f = &variants[0];
+        assert_eq!(f.params.as_slice(), &[f.ret_node_ref.unwrap()]);
+        let a = block.input_ports().next().unwrap();
+        let calls = block.nodes.iter().filter(|node| {
+            matches!(&node.payload, NodePayload::Invoke { to_apply, operands }
+                if to_apply == &f.name && operands == &[a])
+        });
+        assert_eq!(calls.count(), 2);
+    }
+
+    // Verifies: A nested call takes a shared subtuple.
+    // Catches: Copying inner results or passing a redundant field.
+    #[test]
+    fn restricted_outer_preserves_available_nested_call() {
+        let source = r#"package available
+fn taps(t: (bits[1], bits[1]) id=1, x: bits[1] id=2) -> ((bits[1], bits[1]), bits[1]) {
+  tap: bits[1] = not(x, id=3)
+  ret result: ((bits[1], bits[1]), bits[1]) = tuple(t, tap, id=4)
+}
+fn outer(p: (bits[1], (bits[1], bits[1])) id=5, x: bits[1] id=6) -> ((bits[1], bits[1]), bits[1]) {
+  t: (bits[1], bits[1]) = tuple_index(p, index=1, id=7)
+  n: bits[1] = not(x, id=8)
+  inner: ((bits[1], bits[1]), bits[1]) = invoke(t, n, to_apply=taps, id=9)
+  both: (bits[1], bits[1]) = tuple_index(inner, index=0, id=10)
+  tap: bits[1] = tuple_index(inner, index=1, id=11)
+  head: bits[1] = tuple_index(t, index=0, id=12)
+  combined: bits[1] = xor(tap, head, id=13)
+  ret result: ((bits[1], bits[1]), bits[1]) = tuple(both, combined, id=14)
+}
+top block Top(t: (bits[1], bits[1]), x: bits[1], u: bits[1], y: ((bits[1], bits[1]), bits[1])) {
+  t: (bits[1], bits[1]) = input_port(name=t, id=15)
+  x: bits[1] = input_port(name=x, id=16)
+  u: bits[1] = input_port(name=u, id=17)
+  p: (bits[1], (bits[1], bits[1])) = tuple(u, t, id=18)
+  result: ((bits[1], bits[1]), bits[1]) = invoke(p, x, to_apply=outer, id=19)
+  y: () = output_port(result, name=y, id=20)
+}"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let deps = block_output_dependencies(&package, "Top").unwrap();
+        let mut block = package.get_top_block().unwrap().clone();
+        let functions = ["taps", "outer"].map(|name| package.get_fn(name).unwrap());
+        let mut lowering = BlockOutputLowering::new(&deps["Top"], 9);
+        let variants = lowering.specialize_calls(&mut block, &functions).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].params.len(), 2);
+        assert_eq!(
+            block.nodes.len(),
+            package.get_top_block().unwrap().nodes.len()
+        );
     }
 
     #[test]
