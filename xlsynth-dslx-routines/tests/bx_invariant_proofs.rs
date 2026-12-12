@@ -433,6 +433,15 @@ fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dy
 }
 
 #[test]
+fn weighted_lru_flow_mux_counts_only_accepted_transfers() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_weighted_lru_invariant",
+        &["single_lane", "handshake_and_service", "weighted_shares"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn weighted_flow_mux_routes_handshakes_and_preserves_stalled_priority() -> Result<(), Box<dyn Error>>
 {
     prove_invariants(
