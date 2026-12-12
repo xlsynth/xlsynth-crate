@@ -10,6 +10,14 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn weighted_lru_reaches_its_service_bound() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "arb_weighted_lru_test",
+        &["reaches_the_eight_loss_bound", "singleton_follows_request"],
+    )
+}
+
+#[test]
 fn ram_initializer_aborts_and_restarts() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("ram_initializer_test", &["abort_and_restart"])
 }

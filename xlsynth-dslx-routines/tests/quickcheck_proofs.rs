@@ -191,6 +191,15 @@ fn arb_lru_preserves_total_order_and_advances_waiting_requesters() {
 }
 
 #[test]
+fn arb_weighted_lru_preserves_order_and_serves_weighted_shares() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("arb_weighted_lru_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn arb_multi_rr_grants_match_circular_order() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_multi_rr_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

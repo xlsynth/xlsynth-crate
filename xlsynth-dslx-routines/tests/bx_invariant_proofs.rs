@@ -400,6 +400,15 @@ fn multi_round_robin_tracks_order_and_bounds_waiting() -> Result<(), Box<dyn Err
 }
 
 #[test]
+fn weighted_lru_tracks_order_and_credits_and_bounds_enabled_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_weighted_lru_invariant",
+        &["single_requester", "three_requesters", "weighted_shares"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_weighted_rr_invariant",
