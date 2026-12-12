@@ -131,6 +131,7 @@ fn bind_instances(
             orient,
             cell,
         });
+        let mut connected = BTreeSet::new();
         let mut pins = BTreeSet::new();
         let lib = &library.cells[cell];
         for conn in &inst.connections {
@@ -166,6 +167,7 @@ fn bind_instances(
                 shape.geometry.pins.contains_key(port),
                 "missing rectangular LEF pin geometry for {master}.{port}"
             );
+            connected.insert(bit.index());
             let wire = &mut wires[bit.index()];
             wire.clock |= pin.is_clocking_pin
                 || lib
@@ -188,6 +190,7 @@ fn bind_instances(
         instances.push(Instance {
             name: name.to_owned(),
             fixed: fixed.map(|f| f.at),
+            nets: connected.into_iter().collect(),
         });
     }
 
@@ -314,5 +317,6 @@ pub(super) fn bind_netlist(
         wire_caps: vec![0.; wires.len()],
         wires,
         layout,
+        refinement_moves: 0,
     })
 }

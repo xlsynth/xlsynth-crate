@@ -14,6 +14,7 @@ use crate::liberty_model::Library;
 use crate::netlist::parse::{Net, NetlistModule};
 use anyhow::{Result, ensure};
 use serde::Serialize;
+use std::collections::BTreeSet;
 use string_interner::{StringInterner, backend::StringBackend, symbol::SymbolU32};
 
 mod binding;
@@ -24,12 +25,13 @@ mod layout;
 mod lef;
 mod legalize;
 mod place;
+mod refine;
 mod tokens;
 mod tree;
 
 use grid::{FREE, Footprint, Grid};
 pub use inputs::{PhysicalConfig, PhysicalInputs};
-use layout::Layout;
+use layout::{Layout, MoveUndo};
 use lef::Master;
 
 type Point = [f64; 2];
@@ -52,6 +54,8 @@ pub struct PlacementReport {
     /// Wire-only capacitance of the same nets, excluding receiver and external
     /// loads.
     pub wire_capacitance_ff: f64,
+    /// Number of committed local moves, including in-place mirrors.
+    pub refinement_moves: usize,
 }
 
 /// A connected signal terminal. Pin names stay valid under a compatible
@@ -85,11 +89,12 @@ impl Wire {
     }
 }
 
-/// A mapped instance and its optional fixed location.
+/// A mapped instance and the distinct nets touching its pins.
 #[derive(Debug)]
 struct Instance {
     name: String,
     fixed: Option<[i64; 2]>,
+    nets: Vec<usize>,
 }
 
 /// Static properties indexed by Liberty master. A single implant class is
@@ -118,6 +123,14 @@ pub struct Placement {
     wires: Vec<Wire>,
     layout: Layout,
     wire_caps: Vec<f64>,
+    refinement_moves: usize,
+}
+
+/// Original poses, row state and wire loads for one reversible edit.
+#[derive(Debug)]
+pub(in crate::netlist) struct PhysicalUndo {
+    moves: MoveUndo,
+    caps: Vec<(usize, f64)>,
 }
 
 impl Placement {
@@ -134,6 +147,7 @@ impl Placement {
         let targets = design.targets();
         design.legalize(&targets)?;
         design.refresh_all()?;
+        design.refinement_moves = design.refinement()?.len();
         design.verify()?;
         Ok(design)
     }
@@ -170,14 +184,20 @@ impl Placement {
         ]
     }
 
-    fn length(&self, wire: &Wire) -> f64 {
+    /// Compute the full pin tree in DEF database units, including fractional
+    /// pin offsets from the cell geometry.
+    fn length_dbu(&self, wire: &Wire) -> f64 {
         let points: Vec<_> = wire
             .pins
             .iter()
             .map(|p| self.pin_point(p))
             .chain(wire.ports.iter().map(|p| p.point))
             .collect();
-        tree::length(&points) / self.units as f64
+        tree::length(&points)
+    }
+
+    fn length(&self, wire: &Wire) -> f64 {
+        self.length_dbu(wire) / self.units as f64
     }
 
     fn estimate(&self, net: usize) -> Result<f64> {
@@ -199,6 +219,40 @@ impl Placement {
             self.wire_caps[i] = self.estimate(i)?;
         }
         Ok(())
+    }
+
+    /// Refresh each affected net once and save only loads that changed.
+    fn refresh(&mut self, moves: MoveUndo) -> Result<PhysicalUndo> {
+        let mut nets = BTreeSet::new();
+        for &(i, _) in &moves.poses {
+            nets.extend(self.instances[i].nets.iter().copied());
+        }
+        let mut undo = PhysicalUndo {
+            moves,
+            caps: Vec::new(),
+        };
+        for net in nets {
+            let cap = match self.estimate(net) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.rollback(undo);
+                    return Err(e);
+                }
+            };
+            if cap != self.wire_caps[net] {
+                undo.caps.push((net, self.wire_caps[net]));
+                self.wire_caps[net] = cap;
+            }
+        }
+        Ok(undo)
+    }
+
+    /// Restore the layout and wire loads from before this edit.
+    pub(in crate::netlist) fn rollback(&mut self, undo: PhysicalUndo) {
+        self.restore(undo.moves);
+        for (net, cap) in undo.caps {
+            self.wire_caps[net] = cap;
+        }
     }
 
     /// Check constraints and recompute all normalized wire capacitances.
@@ -226,6 +280,7 @@ impl Placement {
             estimated_nets: self.wires.iter().filter(|w| w.estimated()).count(),
             tree_length_um: wire_capacitance_ff / self.ff_per_um,
             wire_capacitance_ff,
+            refinement_moves: self.refinement_moves,
         }
     }
 }
