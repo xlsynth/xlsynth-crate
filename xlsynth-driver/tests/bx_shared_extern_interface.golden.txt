@@ -1,0 +1,174 @@
+import Std
+
+-- Public data pins in BX declaration order.
+-- sync_high_v1: observe after one synchronous high reset edge, then hold reset low.
+
+open _root_.Function renaming comp_def -> L.Function.comp_def
+open _root_ renaming Repr -> L.Repr
+local notation "L.BitVec" => _root_.BitVec
+local notation "L.BitVec.eq_of_toNat_eq" => _root_.BitVec.eq_of_toNat_eq
+local notation "L.BitVec.isLt" => _root_.BitVec.isLt
+local notation "L.BitVec.ofBool" => _root_.BitVec.ofBool
+local notation "L.BitVec.toNat" => _root_.BitVec.toNat
+local notation "L.Bool" => _root_.Bool
+local notation "L.Nat" => _root_.Nat
+local notation "L.Or.inl" => _root_.Or.inl
+local notation "L.Or.inr" => _root_.Or.inr
+
+namespace XLS.«left»
+
+abbrev «Tag» := L.BitVec 9
+
+end XLS.«left»
+
+namespace XLS.«right»
+
+abbrev «Tag» := L.BitVec 9
+
+end XLS.«right»
+
+namespace XLS.«left»
+
+abbrev «Reply» := L.BitVec 9
+
+end XLS.«left»
+
+namespace XLS.«right»
+
+abbrev «Reply» := L.BitVec 9
+
+end XLS.«right»
+
+namespace XlsCodec
+
+attribute [local simp] L.Function.comp_def
+
+
+def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
+def decodeBool (b : L.BitVec 1) : L.Bool := b == 1
+
+theorem one_bit_cases (b : L.BitVec 1) : b = 0 ∨ b = 1 := by
+  have bound := L.BitVec.isLt b
+  have alternatives : L.BitVec.toNat b = 0 ∨ L.BitVec.toNat b = 1 := by omega
+  rcases alternatives with zero | one
+  · exact L.Or.inl (L.BitVec.eq_of_toNat_eq (by simpa using zero))
+  · exact L.Or.inr (L.BitVec.eq_of_toNat_eq (by simpa using one))
+
+@[simp] theorem decode_encodeBool (b : L.Bool) : decodeBool (encodeBool b) = b := by
+  cases b <;> rfl
+@[simp] theorem encode_decodeBool (b : L.BitVec 1) : encodeBool (decodeBool b) = b := by
+  rcases one_bit_cases b with rfl | rfl <;> rfl
+
+namespace «left::Tag»
+
+def encode (x : _root_.XLS.«left».«Tag») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«left».«Tag» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«left».«Tag») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «left::Tag»
+
+namespace «right::Tag»
+
+def encode (x : _root_.XLS.«right».«Tag») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«right».«Tag» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«right».«Tag») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «right::Tag»
+
+namespace «left::Reply»
+
+def encode (x : _root_.XLS.«left».«Reply») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«left».«Reply» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«left».«Reply») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «left::Reply»
+
+namespace «right::Reply»
+
+def encode (x : _root_.XLS.«right».«Reply») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«right».«Reply» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«right».«Reply») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «right::Reply»
+
+end XlsCodec
+namespace Interface
+
+namespace Raw
+
+structure Input where
+  Constructors.mk ::
+  «id» : L.BitVec 9
+  «mask» : L.BitVec 9
+  deriving L.Repr
+
+structure Output where
+  Constructors.mk ::
+  «out» : L.BitVec 9
+  deriving L.Repr
+
+end Raw
+
+attribute [local simp] L.Function.comp_def
+
+structure Input where
+  Constructors.mk ::
+  «id» : _root_.XLS.«left».«Tag»
+  «mask» : L.BitVec 9
+  deriving L.Repr
+
+def encodeInput (x : Input) : Raw.Input :=
+  { «id» := x.«id», «mask» := x.«mask» }
+
+def decodeInput (x : Raw.Input) : Input :=
+  { «id» := x.«id», «mask» := x.«mask» }
+
+@[simp] theorem decode_encodeInput (x : Input) : decodeInput (encodeInput x) = x := by
+  simp [decodeInput, encodeInput]
+
+@[simp] theorem encode_decodeInput (x : Raw.Input) : encodeInput (decodeInput x) = x := by
+  simp [decodeInput, encodeInput]
+
+structure Output where
+  Constructors.mk ::
+  «out» : _root_.XLS.«left».«Reply»
+  deriving L.Repr
+
+def encodeOutput (x : Output) : Raw.Output :=
+  { «out» := x.«out» }
+
+def decodeOutput (x : Raw.Output) : Output :=
+  { «out» := x.«out» }
+
+@[simp] theorem decode_encodeOutput (x : Output) : decodeOutput (encodeOutput x) = x := by
+  simp [decodeOutput, encodeOutput]
+
+@[simp] theorem encode_decodeOutput (x : Raw.Output) : encodeOutput (decodeOutput x) = x := by
+  simp [decodeOutput, encodeOutput]
+
+-- Adapt an existing tuple-based property to the named trace.
+def onRaw (run : (L.Nat → Input) → L.Nat → Output)
+    (xs : L.Nat → Raw.Input) (t : L.Nat) : Raw.Output :=
+  encodeOutput (run (fun i => decodeInput (xs i)) t)
+
+end Interface
