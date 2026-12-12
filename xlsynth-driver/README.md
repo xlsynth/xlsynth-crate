@@ -3896,11 +3896,18 @@ word-level Lean definitions. The generated module exposes a typed `eval`
 and a single-bitvector adapter `evalPacked`. Export runs entirely in Rust.
 
 - `<IR>` is a package-form IR file.
-- `--output-dir <DIR>` is required. The command writes only the generated
+- `--output-dir <DIR>` is required. By default, the command writes one generated
   module beneath this directory. The module imports `XlsynthLean.IR`.
 - `--top <FUNCTION>` overrides the package top. A package without a top
   uses its sole function or requires an explicit selection.
 - `--module <NAME>` sets the dotted Lean module name (default `Generated.Function`).
+- `--partition-size <NODES>` partitions functions with more than this many nodes.
+  The exporter writes typed fragments under the selected module's directory and
+  `XlsynthLean/IRPartition.lean`. Compile the dotted module names in the
+  module directory's `build-groups.json` after `XlsynthLean.IR`. Groups run
+  in order, and modules within each group can compile concurrently.
+- `--proof-only` emits noncomputable definitions. Use this for kernel-checked
+  proofs that do not require executable code. The default emits executable definitions.
 
 For a new project, compile the shared library once. From the repository root,
 use the Lean version pinned in `xlsynth-lean/lean/lean-toolchain` for both
