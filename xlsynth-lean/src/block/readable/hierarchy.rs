@@ -17,6 +17,7 @@ use super::{
 use crate::block::{
     CompiledBx, library_notation,
     project::{RawModels, module_component, module_path, raw_module, typed_module},
+    runs,
     source_type_emission::{BOOL_REPRESENTATION, names::declaring_name},
     source_types::split_dslx_name,
 };
@@ -245,6 +246,7 @@ theorem assertions_eq (q : State) (x : Input) :
 
 "#
     )?;
+    runs::write_instance_run(out, &child, field);
     writeln!(out, "end {instance}\nend {typed}")?;
     Ok(())
 }

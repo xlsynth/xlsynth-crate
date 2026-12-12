@@ -154,9 +154,23 @@ first field of `pair(a, b) = (a, b)` needs only `a`. The block and its
 new helpers together may add up to 100,000 IR nodes and copy up to
 1,000,000 source positions.
 
+For example, suppose `Reg.holdFor` proves a register holds its initial state
+while reset and write enable are inactive. The parent supplies this condition
+on the actual input sequence. The shared library handles induction over edges.
+
+```lean
+theorem leftHolds (q : State) (xs : Nat → Input) (n : Nat)
+    (h : ∀ t < n, Reg.idle (Instances.left.inputs q xs t)) :
+    (trace q xs n).left = q.left :=
+  (Instances.left.trace_eq q xs n).trans (Reg.holdFor _ _ n h)
+```
+
+See the [register and parent proofs](tests/fixtures/hierarchy) and the
+[test that compiles them separately](tests/hierarchy.rs). The per-cycle
+`trace_output` and `trace_assertions` lemmas also cover cycle zero.
 All checks are data, including checks in instances whose outputs go unused.
 Project comments and unnamed assertion fields use the zero-based node index
-within the block.
+within the block. Trace keys retain the original IR names and text IDs.
 Project export rejects opaque and external instances, foreign helper
 implementations, inout ports and asynchronous reset. Lean checks the equations
 between generated models. The translation from XLS remains trusted.
@@ -752,8 +766,10 @@ XLSYNTH_LEAN=/path/to/lean/bin/lean \
 
 For a stateful block, `LeanEvaluator::eval_block_trace` takes an initial register
 state and one input vector per clock. Each result contains the outputs observed
-on that clock and the register values carried into the next clock. Ports and
-registers use declaration order. Each value has its declared XLS type, including
+on that clock, the register values carried into the next clock, and assertion
+results keyed by instance path and source check. Ports and local registers use
+declaration order. Descendant registers follow in instance order, recursively.
+Each value has its declared XLS type, including
 arrays, tuples, and bit vectors of any supported width (even `bits[0]`).
 
 To compare generated block traces against the PIR interpreter, run:

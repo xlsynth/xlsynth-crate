@@ -25,7 +25,7 @@ pub use contract::{SYNC_HIGH_V1, emit_extern_interface};
 
 pub use project::{emit_project, emit_project_as, raw_module, typed_module};
 pub use raw::{LeanBlockBundle, emit, write_to};
-pub(crate) use raw::{identifier, source_record_value};
+pub(crate) use raw::{assertion_field, identifier, instance_fields, source_record_value};
 
 /// The block and its package-level context used during emission.
 pub(crate) struct BlockContext<'a> {

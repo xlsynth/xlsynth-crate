@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+
+block Swap(clk, left_en: bool, right_en: bool) -> (bool, bool) {
+    let next_left: bool;
+    let left = Reg(left_en, next_left);
+    let right = Reg(right_en, left);
+    next_left = right;
+    (left, right)
+}
