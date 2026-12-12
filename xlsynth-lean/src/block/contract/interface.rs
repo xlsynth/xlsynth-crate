@@ -5,7 +5,7 @@
 use std::{collections::BTreeSet, fmt::Write};
 
 use anyhow::{Result, bail, ensure};
-use xlsynth_bx::ast::{Param, Type};
+use xlsynth_bx::ast::{ExternBlock, Param};
 
 use super::ExternContract;
 use crate::block::{
@@ -26,19 +26,27 @@ pub(super) struct Interface {
     result: Option<SourceType>,
 }
 
-/// Keep the first spelling on the pin and emit names reachable through any
-/// agreeing declaration, so a specification can use each library's aliases.
-fn collect_spellings<'a>(
+/// Collect one signature in isolation. Different pins in that signature
+/// may share a struct specialization and need to agree on its field types.
+fn collect_signature(
     types: &BxTypes<'_>,
-    checked: &Type,
-    mut written: impl Iterator<Item = &'a Type>,
+    checked: &ExternBlock,
+    written: Option<&ExternBlock>,
     declarations: &mut Vec<TypeDecl>,
-) -> Result<SourceType> {
-    let selected = types.collect(checked, written.next(), declarations)?;
-    for annotation in written {
-        types.collect(checked, Some(annotation), declarations)?;
-    }
-    Ok(selected)
+) -> Result<(Vec<StructField>, SourceType)> {
+    let inputs = checked
+        .params
+        .iter()
+        .map(|param| {
+            let annotation = written.and_then(|b| b.params.iter().find(|p| p.name == param.name));
+            Ok(StructField {
+                name: param.name.clone(),
+                source_type: types.collect(&param.ty, annotation.map(|p| &p.ty), declarations)?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    let result = types.collect(&checked.result, written.map(|b| &b.result), declarations)?;
+    Ok((inputs, result))
 }
 
 impl Interface {
@@ -51,35 +59,20 @@ impl Interface {
             type_use: TypeUse::Contract,
         };
         let decl = contract.decl;
-        let written = &contract.written;
+        let mut written = contract.written.iter().copied();
         let mut declarations = Vec::new();
-        let inputs = decl
-            .params
-            .iter()
-            .map(|param| {
-                let annotations = written.iter().filter_map(|b| {
-                    b.params
-                        .iter()
-                        .find(|p| p.name == param.name)
-                        .map(|p| &p.ty)
-                });
-                Ok(StructField {
-                    name: param.name.clone(),
-                    source_type: collect_spellings(
-                        &types,
-                        &param.ty,
-                        annotations,
-                        &mut declarations,
-                    )?,
-                })
-            })
-            .collect::<Result<_>>()?;
-        let result = collect_spellings(
-            &types,
-            &decl.result,
-            written.iter().map(|b| &b.result),
-            &mut declarations,
-        )?;
+        let (inputs, result) = collect_signature(&types, decl, written.next(), &mut declarations)?;
+        // Other declarations contribute names in dependency order. Keep the
+        // first signature's spelling even inside a shared result struct.
+        for other in written {
+            let mut additional = Vec::new();
+            collect_signature(&types, decl, Some(other), &mut additional)?;
+            for ty in additional {
+                if !declarations.iter().any(|d| d.name() == ty.name()) {
+                    declarations.push(ty);
+                }
+            }
+        }
         // BX exposes a result struct's fields as individual pins. Keep its
         // nominal type even when the result also occurs inside another record.
         let emitter = SourceTypeEmitter {

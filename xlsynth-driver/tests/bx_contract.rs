@@ -237,32 +237,33 @@ pub block pass(clk, x: u9) -> u9 {
 }
 
 // Verifies: Both libraries' names remain usable in one Lean specification.
-// Catches: Import order choosing the pin order, its spelling or which aliases
-// exist.
+// Catches: Import order changing pin order or spelling, including a field
+// of a shared result struct, and silently accepting a conflicting pin.
 #[test]
 #[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn shared_extern_aliases_are_independent_of_import_order() -> Result<()> {
     let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    for (library, pins) in [
-        ("left", "id: Tag, mask: u9"),
-        ("right", "mask: u9, id: Tag"),
-    ] {
+    fs::write(root.join("bus.bx"), "pub struct Response<T> { value: T }")?;
+    let library = |name: &str, pins: &str| {
         fs::write(
-            root.join(format!("{library}.bx")),
+            root.join(format!("{name}.bx")),
             format!(
-                r#"type Tag = u9;
+                r#"use bus;
+type Tag = u9;
 type Reply = u9;
-extern block delay(clk, rst, {pins}) -> Reply;
+extern block delay(clk, rst, {pins}) -> bus::Response<Reply>;
 pub block pass(clk, x: u9) -> u9 {{
     let y = delay(x, x);
-    y
+    y.value
 }}
 "#
             ),
-        )?;
-    }
+        )
+    };
+    library("left", "id: Tag, mask: u9")?;
+    library("right", "mask: u9, id: Tag")?;
     // Calling both wrappers keeps both declarations in the checked module.
     let generate = |imports: &str| -> Result<String> {
         fs::write(
@@ -288,12 +289,17 @@ pub block top(clk, x: u9) -> (u9, u9) {{
             r#"{interface}
 example (i : Interface.Input) : XLS.left.Tag := i.id
 example (i : Interface.Input) : XLS.right.Tag := i.id
-example (o : Interface.Output) : XLS.left.Reply := o.out
-example (o : Interface.Output) : XLS.right.Reply := o.out
+example (o : Interface.Output) : XLS.left.Reply := o.value
+example (o : Interface.Output) : XLS.right.Reply := o.value
 "#
         ),
     )?;
     stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    library("right", "other: u9, id: Tag")?;
+    rejected(
+        driver(root, INTERFACE).output()?,
+        "conflicting declarations of extern block 'delay'",
+    );
     Ok(())
 }
 
