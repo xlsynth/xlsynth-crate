@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+
+pub struct Output<W: u32, N: u32> {
+    out_valid_next: bool,
+    out: bits[W],
+    out_valid_next_stages: bits[N + 1],
+    out_stages: bits[W * (N + 1)],
+}
+
+// The announcement precedes its payload by one cycle. This stage's own
+// registered announcement enables capture, even on an edge that clears it.
+block stage<W: u32>(clk, valid_next: bool, data: bits[W]) -> (bool, bits[W]) {
+    reg valid_q: bool = false;
+    reg data_q: bits[W];
+    valid_q := valid_next;
+    if valid_q {
+        data_q := data;
+    }
+    (valid_q, data_q)
+}
+
+// Tap zero is live in the low bits. N = 0 creates no registers.
+#[allow(combinational_block)]
+pub block br_delay_valid_next<N: u32 = {0}, W: u32>
+    (clk, in_valid_next: bool, in: bits[W]) -> Output<W, N> {
+    const_assert!(W >= 1);
+    let live = Output<W, N> {
+        out_valid_next: in_valid_next, out: in,
+        out_valid_next_stages: in_valid_next as bits[N + 1],
+        out_stages: in as bits[W * (N + 1)],
+    };
+    let taps = unroll_for! (i, prev): (u32, Output<W, N>) in 0..N {
+        let (valid, data) = stage(prev.out_valid_next, prev.out);
+        Output<W, N> {
+            out_valid_next: valid, out: data,
+            out_valid_next_stages: bit_slice_update(prev.out_valid_next_stages, i + 1, valid),
+            out_stages: bit_slice_update(prev.out_stages, (i + 1) * W, data),
+        }
+    }(live);
+    assert!(taps.out_valid_next_stages[0+:u1] == in_valid_next &&
+            taps.out_stages[0+:bits[W]] == in, "live_input_tap");
+    assert!(taps.out_valid_next_stages[N+:u1] == taps.out_valid_next &&
+            taps.out_stages[(N * W)+:bits[W]] == taps.out, "last_tap_drives_output");
+    taps
+}
+
+#[test]
+block announced_data_and_reset() {
+    reg announce: bool;
+    reg data: u8;
+    let line = br_delay_valid_next<2>(announce, data);
+    announce := false;
+    data := u8:0;
+    tick!(rst: true);
+    announce := true;
+    tick!();
+    data := u8:0x12;
+    tick!();
+    data := u8:0x34;
+    assert_eq(line.out_valid_next_stages, u3:0b111);
+    // Both captures still happen while the announcements clear.
+    tick!(rst: true);
+    announce := false;
+    data := u8:0x56;
+    assert_eq(line.out_valid_next_stages, u3:0);
+    assert_eq(line.out_stages, u24:0x12_34_56);
+    data := u8:0x78;
+    tick!();
+    assert_eq(line.out_stages, u24:0x12_34_78);
+}
+
+#[invariant]
+block zero_stage_bypass(clk, in_valid_next: bool, in: u8) -> bool {
+    let line = br_delay_valid_next<0>(in_valid_next, in);
+    line.out_valid_next == in_valid_next && line.out == in &&
+    line.out_valid_next_stages == in_valid_next && line.out_stages == in
+}
+
+// Predict both payloads from the visible taps before every edge, including
+// reset. No assumption about the initial payloads or bubble values is needed.
+#[invariant]
+block two_stage_history(clk, rst, in_valid_next: bool, in: u8) -> bool {
+    let line = br_delay_valid_next<2>(in_valid_next, in);
+    let first = line.out_stages[8+:u8];
+    reg history: u2 = 0;
+    reg expected_first: u8;
+    reg expected_second: u8;
+    history := history[0+:u1] ++ in_valid_next;
+    expected_first := if line.out_valid_next_stages[1+:u1] { in } else { first };
+    expected_second := if line.out_valid_next { first } else { line.out };
+    line.out_valid_next_stages == (history ++ in_valid_next) &&
+    line.out_valid_next == history[1+:u1] && line.out == expected_second &&
+    line.out_stages == (expected_second ++ expected_first ++ in)
+}
