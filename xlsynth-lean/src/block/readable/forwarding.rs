@@ -42,15 +42,15 @@ impl Presentation<'_> {
                     );
                 }
                 NodePayload::RegisterRead { register } => {
-                    let Some(ty) = self.interface.registers.get(register) else {
-                        return Ok(None);
-                    };
-                    let index = graph
+                    let field = self
+                        .interface
                         .registers
-                        .iter()
-                        .position(|r| &r.name == register)
+                        .get(register)
                         .context("checked register read")?;
-                    break (format!("q.{}", self.register_fields[index]), ty);
+                    break (
+                        format!("q.{}", identifier(&field.name)?),
+                        &field.source_type,
+                    );
                 }
                 // Computed wires retain the ordinary decoded result.
                 _ => return Ok(None),
@@ -136,18 +136,16 @@ impl Presentation<'_> {
             else {
                 continue;
             };
-            if let Some(target) = self.interface.registers.get(register) {
-                let index = graph
-                    .registers
-                    .iter()
-                    .position(|r| &r.name == register)
-                    .context("checked register write")?;
-                let field = &self.register_fields[index];
-                if let Some(source) =
-                    self.forwarded_field(*arg, target, &format!("decoded.next.{field}"))?
-                {
-                    state.push(format!("{} := {source}", lean::storage_field(field)));
-                }
+            let target = self
+                .interface
+                .registers
+                .get(register)
+                .context("checked register write")?;
+            let field = identifier(&target.name)?;
+            if let Some(source) =
+                self.forwarded_field(*arg, &target.source_type, &format!("decoded.next.{field}"))?
+            {
+                state.push(format!("{} := {source}", lean::storage_field(&field)));
             }
         }
         if !state.is_empty() {

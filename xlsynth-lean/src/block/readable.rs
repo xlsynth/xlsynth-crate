@@ -17,7 +17,7 @@ use xlsynth_pir::ir::{self, NodePayload, NodeRef};
 
 use crate::block::{
     BlockContext,
-    raw::{self as lean, LeanBlockBundle, identifier, lean_type},
+    raw::{self as lean, LeanBlockBundle, identifier},
     source_type_emission::{
         SourceTypeEmitter, names, product_element, product_type, product_value,
     },
@@ -33,7 +33,6 @@ struct Presentation<'a> {
     types: SourceTypeEmitter<'a>,
     callables: &'a CallableNames<'a>,
     interface: &'a StatefulInterface,
-    register_fields: Vec<String>,
 }
 
 /// Emit source types before the clock equations that call the checked helpers.
@@ -68,12 +67,6 @@ pub(super) fn emit(
         },
         interface,
         callables: &callables,
-        register_fields: block
-            .graph
-            .registers
-            .iter()
-            .map(|r| identifier(&r.name))
-            .collect::<Result<_>>()?,
     };
     let mut generated = lean::emit_checked(block, BLOCK_NAMESPACE, &presentation)?;
     generated.push_str(&callables.helper_aliases);
@@ -95,24 +88,18 @@ pub(super) fn emit(
 }
 
 impl Presentation<'_> {
-    fn register_type(&self, register: &str) -> Result<Option<SourceType>> {
-        Ok(self.interface.registers.get(register).cloned())
-    }
-
     fn executable(&self) -> Result<String> {
         let block = self.block;
         let mut out = String::from("import Generated\n\nnamespace XlsReadable\n\n");
         let mut fields = Vec::new();
         let mut preceding = BTreeSet::new();
-        for (field, register) in self.register_fields.iter().zip(&block.graph.registers) {
-            let ty = if let Some(ty) = self.register_type(&register.name)? {
-                self.types
-                    .source_type_with_shadowing(&ty, &|name| preceding.contains(name))?
-            } else {
-                lean_type(&register.ty)?
-            };
-            preceding.insert(field.trim_matches(['«', '»']));
-            fields.push((field.clone(), ty));
+        for register in &block.graph.registers {
+            let field = &self.interface.registers[&register.name];
+            let ty = self
+                .types
+                .source_type_with_shadowing(&field.source_type, &|name| preceding.contains(name))?;
+            preceding.insert(field.name.as_str());
+            fields.push((identifier(&field.name)?, ty));
         }
         out.push_str(&lean::source_record("State", &fields)?);
         let interface = self.interface;
@@ -208,50 +195,6 @@ impl Presentation<'_> {
     /// These conversions run at the public evaluation boundary. Proofs of
     /// their inverse laws live in ReadableRepresentation.
     fn write_representation(&self, out: &mut String) -> Result<()> {
-        let encoded = self
-            .block
-            .graph
-            .registers
-            .iter()
-            .enumerate()
-            .map(|(index, r)| {
-                Ok((
-                    identifier(&r.name)?,
-                    self.types.convert(
-                        self.register_type(&r.name)?.as_ref(),
-                        &format!("q.{}", self.register_fields[index]),
-                        true,
-                    )?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let decoded = self
-            .block
-            .graph
-            .registers
-            .iter()
-            .enumerate()
-            .map(|(index, r)| {
-                Ok((
-                    self.register_fields[index].clone(),
-                    self.types.convert(
-                        self.register_type(&r.name)?.as_ref(),
-                        &format!("q.{}", identifier(&r.name)?),
-                        false,
-                    )?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        writeln!(
-            out,
-            "def encodeState (q : State) : XlsBlock.State :=\n  {}\n",
-            lean::source_record_value(&encoded)
-        )?;
-        writeln!(
-            out,
-            "def decodeState (q : XlsBlock.State) : State :=\n  {}\n",
-            lean::source_record_value(&decoded)
-        )?;
         let interface = self.interface;
         for encode in [true, false] {
             let (operation, from, to) = if encode {
@@ -259,6 +202,33 @@ impl Presentation<'_> {
             } else {
                 ("decode", "XlsBlock.", "")
             };
+            let state = self
+                .block
+                .graph
+                .registers
+                .iter()
+                .map(|register| {
+                    let field = &interface.registers[&register.name];
+                    let (from, to) = if encode {
+                        (&field.name, &register.name)
+                    } else {
+                        (&register.name, &field.name)
+                    };
+                    Ok((
+                        identifier(to)?,
+                        self.types.convert(
+                            Some(&field.source_type),
+                            &format!("q.{}", identifier(from)?),
+                            encode,
+                        )?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            writeln!(
+                out,
+                "def {operation}State (q : {from}State) : {to}State :=\n  {}\n",
+                lean::source_record_value(&state)
+            )?;
             let inputs = self
                 .block
                 .graph

@@ -104,7 +104,8 @@ pub(super) struct StatefulInterface {
     /// readable calls.
     pub(super) helpers: BTreeMap<String, HelperSignature>,
     pub(super) inputs: BTreeMap<String, SourceType>,
-    pub(super) registers: BTreeMap<String, SourceType>,
+    /// Physical register name to the BX field exposed in typed state.
+    pub(super) registers: BTreeMap<String, StructField>,
     pub(super) outputs: Vec<SourceType>,
 }
 

@@ -375,19 +375,20 @@ impl CompiledBx {
                 _ => None,
             })
             .collect();
+        let checked_registers = checked.statements.iter().filter_map(|s| match &s.kind {
+            CheckedStmtKind::Reg {
+                name, ir_name, ty, ..
+            } => Some((name, ir_name.as_deref().unwrap_or(name), ty)),
+            _ => None,
+        });
         let registers = check(
             "register",
-            checked
-                .statements
-                .iter()
-                .filter_map(|s| match &s.kind {
-                    CheckedStmtKind::Reg { name, ty, .. } => Some((name, ty)),
-                    _ => None,
-                })
-                .map(|(name, ty)| {
+            checked_registers
+                .clone()
+                .map(|(name, ir_name, ty)| {
                     read_type(
                         "register",
-                        name,
+                        ir_name,
                         ty,
                         WrittenType::new(written_registers.get(name).copied().unwrap_or(ty)),
                         &mut declarations,
@@ -402,6 +403,16 @@ impl CompiledBx {
             &declarations,
         )?
         .into_iter()
+        .zip(checked_registers)
+        .map(|((ir_name, source_type), (name, _, _))| {
+            (
+                ir_name,
+                StructField {
+                    name: name.clone(),
+                    source_type,
+                },
+            )
+        })
         .collect();
         let written_result = self.written_type(WrittenType::new(&source.result));
         let outputs = if let Some(import) = self
