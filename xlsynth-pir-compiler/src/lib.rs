@@ -6,6 +6,7 @@
 
 pub mod aot;
 pub mod block;
+pub mod expr;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -344,7 +345,7 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
-    module: Option<JITModule>,
+    _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
@@ -497,8 +498,7 @@ impl PirFunctionCompiler {
             NodeSchedule::Interpreter => &[("opt_level", "speed")][..],
             NodeSchedule::PressureAware => &[],
         };
-        let mut builder = JITBuilder::with_flags(flags, default_libcall_names())
-            .map_err(|error| CompilerError::Backend(error.to_string()))?;
+        let mut builder = jit_builder(flags)?;
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
@@ -568,8 +568,10 @@ impl PirFunctionCompiler {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
         })?;
 
-        let (mut module, function_ids) = Self::jit_module(&planned, top, schedule)?;
-        define_planned_functions(&mut module, &planned, &function_ids)?;
+        let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
+        let mut code = JitCode(Some(module));
+        let module = code.0.as_mut().unwrap();
+        define_planned_functions(module, &planned, &function_ids)?;
         module
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -580,7 +582,7 @@ impl PirFunctionCompiler {
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
-            module: Some(module),
+            _code: code,
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
             result_layout: top_plan.result_layout.clone(),
@@ -1384,12 +1386,21 @@ fn normalize_host_aot_triple(mut triple: Triple) -> Triple {
     triple
 }
 
-impl Drop for PirFunctionCompiler {
+/// Configure the native JIT and platform library calls shared by all frontends.
+fn jit_builder(flags: &[(&str, &str)]) -> Result<JITBuilder, CompilerError> {
+    JITBuilder::with_flags(flags, default_libcall_names())
+        .map_err(|error| CompilerError::Backend(error.to_string()))
+}
+
+/// Owns executable memory throughout compilation and every borrowed call.
+struct JitCode(Option<JITModule>);
+
+impl Drop for JitCode {
     fn drop(&mut self) {
-        let Some(module) = self.module.take() else {
+        let Some(module) = self.0.take() else {
             return;
         };
-        // SAFETY: the entrypoint is private and all safe calls borrow `self`,
+        // SAFETY: all entrypoints are private and borrow the code owner,
         // so dropping this owner cannot overlap an invocation of its code.
         unsafe { module.free_memory() };
     }
