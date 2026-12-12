@@ -9,9 +9,15 @@ placement is selected by the library.
 
 Use `netlist::sta::physical::PhysicalInputs::load` for paths or
 `PhysicalInputs::parse` for already resolved text and a `PhysicalConfig`.
+Pass these inputs to one of the following entry points.
 
-Use `netlist::sta::physical::Placement::place` to place the mapped module
-with its masters held fixed. `Placement::verify` checks the result.
+- `netlist::sta::physical::Placement::place` keeps masters fixed. This is also
+  the placement path when the caller disables final resizing.
+- `netlist::resize::resize_netlist_physical` returns a `ResizeReport` and a
+  verified `Placement`. It updates the module only after the final independent
+  full timing check and area check succeed.
+- `netlist::resize::resize_netlist` preserves the stock API and behavior. It
+  has no physical file dependencies.
 
 `Placement::report` summarizes occupancy and estimates. `placement_def` and
 `estimated_spef` borrow the committed state. The implementation never needs to
@@ -30,6 +36,11 @@ Each net has one grounded wire capacitor at its driver. A zero-ohm
 `*RES` entry connects each sink to the driver. These ideal connections
 preserve the lumped load without modeling wire resistance or coupling.
 Receiver capacitance comes from the timing library.
+
+The library tests cover row legality, same-size replacements with different
+pin geometry, neighbor movement and the global refinement transaction.
+Rejected edits, failed propagation and work limits must restore placement
+and timing together. Accepted edits must agree with a full recomputation.
 
 ## Inputs and supported constraints
 
@@ -66,8 +77,8 @@ before reflecting the drawing into the oriented placement box.
 
 The checker rebuilds every rectangle against the immutable site map. It
 checks row compatibility, orientation, occupancy, excluded regions and the
-supported horizontal spacing constraints. It recomputes the wire loads
-from the placed pin locations.
+supported horizontal spacing constraints. It also verifies the final master
+indices and recomputes all wire loads without using the incremental journal.
 
 When binding the mapped netlist, the placer groups masters by the set of
 implant layers in their LEF OBS. Each class shares a minimum run length
@@ -105,7 +116,27 @@ solution. It does not prove infeasibility.
    Prim. Above 64, use an octant sweep followed by Kruskal. Both compute
    the same metric. Dangling drivers, ideal inputs and clocks are excluded
    from timing wire loads. Clock classification comes from Liberty pin and
-   gate roles.
+   gate roles. The timing kernel adds receiver and external capacitances once.
+1. **Atomic sizing.** Try a compatible master at the incumbent position,
+   then horizontal neighbor compaction and bounded nearby positions.
+   Recheck spacing and pin locations even for a same-size replacement.
+   Recompute every net touching a changed cell or displaced neighbor. Seed
+   incremental STA with the drivers of all altered loads. The existing
+   electrical veto, timing comparison, tie-breakers, area limits and work
+   accounting decide the outcome. An infeasible trial, veto, error or
+   exhausted budget restores the old state, including row witnesses.
+1. **Refinement.** After a productive first timing round, a further global
+   sweep may run if the phase has remaining rounds and work. It must pass
+   the same electrical and timing improvement tests and consumes the same
+   timing budget. The entire sweep rolls back on failure. Area recovery
+   uses the resulting fixed timing checkpoint.
+
+This first integration keeps topology fixed. It does not move fanout
+optimization into physical synthesis, introduce a new placement-driven
+cell objective or optimize a downstream slack or power score. Compare
+candidate netlists under identical external conditions. Timing from a
+zero-wire run and a run with estimated loads has different boundary
+conditions.
 
 ## Initial placement parameters
 
@@ -151,8 +182,8 @@ These lengths estimate connectivity before routing.
 ## Algorithm background
 
 These are standard algorithm families. The particular deterministic
-tie-breakers, search bounds and spacing approximation are implementation
-choices.
+tie-breakers, search bounds, spacing approximation and transaction
+integration are implementation choices.
 
 - J. M. Kleinhans et al., *GORDIAN: VLSI placement by quadratic programming
   and slicing optimization*, IEEE TCAD, 1991.
@@ -161,7 +192,8 @@ choices.
   2004\.
 - P. Spindler, U. Schlichtmann and F. M. Johannes, *Abacus: fast legalization
   of standard cell circuits with minimal movement*, ISPD, 2008. Background
-  for row legalization. Here the search uses nearest free sites.
+  for row legalization. Here the search uses nearest free sites and bounded
+  chain shifts.
 - H. Zhou, N. Shenoy and W. Nicholls, *Efficient minimum spanning tree
   construction without Delaunay triangulation*, Information Processing
   Letters, 2002.

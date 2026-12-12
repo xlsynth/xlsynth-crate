@@ -1250,6 +1250,7 @@ impl PreparedStaLibrary<'_> {
             options,
             StaAnalysisMode::CombinationalOnly,
             None,
+            None,
         )
     }
 
@@ -1323,6 +1324,7 @@ impl PreparedStaLibrary<'_> {
                 launch_register_instances: &launch_register_instances,
             },
             probes,
+            None,
         )
     }
 }
@@ -1483,6 +1485,7 @@ fn analyze_max_arrival_proto_with_mode(
     options: StaOptions,
     analysis_mode: StaAnalysisMode<'_>,
     probes: Option<(&[NetBit], &mut Vec<Option<f64>>)>,
+    wire_caps: Option<&[f64]>,
 ) -> Result<StaReport> {
     if !options.primary_input_transition.is_finite() {
         return Err(anyhow!(
@@ -1512,6 +1515,11 @@ fn analyze_max_arrival_proto_with_mode(
     options.wire_load.validate()?;
     let library = lib.library;
     let normalized = NormalizedNetlistModule::new(module, nets, interner)?;
+    if wire_caps.is_some_and(|caps| caps.len() != normalized.bit_count()) {
+        return Err(anyhow!(
+            "wire capacitance table does not match normalized netlist"
+        ));
+    }
     let instance_count = normalized.instances.len();
     let bit_count = normalized.bit_count();
     let assign_analysis = analyze_assign_sources(&normalized, nets, interner)?;
@@ -1836,6 +1844,9 @@ fn analyze_max_arrival_proto_with_mode(
             options
                 .wire_load
                 .add_to(cap, bit_loads[bit].len(), has_resolved_module_output[bit])?;
+            if let Some(caps) = wire_caps {
+                physical::add_wire_load(cap, caps[bit])?;
+            }
         }
     }
 
@@ -6953,13 +6964,14 @@ endmodule
             sta.prepared_library().functional_check(1, 2).unwrap() as *const FunctionalTimingCheck
         );
 
-        let prepared = sta.into_prepared_library();
+        let (prepared, _) = sta.into_parts();
         incremental::measure_boundary_delays_with_library(
             &module,
             &nets,
             &interner,
             &prepared,
             StaOptions::default(),
+            None,
         )?;
         assert_eq!(
             formula,
