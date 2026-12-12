@@ -5,6 +5,7 @@
 
 pub mod aot;
 pub mod block;
+pub mod expr;
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -343,7 +344,7 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
-    module: Option<JITModule>,
+    _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
@@ -490,8 +491,7 @@ impl PirFunctionCompiler {
             CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
         })?;
 
-        let mut builder = JITBuilder::new(default_libcall_names())
-            .map_err(|error| CompilerError::Backend(error.to_string()))?;
+        let mut builder = jit_builder(&[])?;
         builder.symbol(
             "xlsynth_pir_record_assert",
             xlsynth_pir_record_assert as *const u8,
@@ -524,9 +524,10 @@ impl PirFunctionCompiler {
             "xlsynth_pir_runtime_wide_mulp",
             xlsynth_pir_runtime_wide_mulp as *const u8,
         );
-        let mut module = JITModule::new(builder);
+        let mut code = JitCode(Some(JITModule::new(builder)));
+        let module = code.0.as_mut().unwrap();
         let pointer_type = module.target_config().pointer_type();
-        let signature = compiled_function_signature(&mut module, pointer_type);
+        let signature = compiled_function_signature(module, pointer_type);
         let mut function_ids = HashMap::new();
         for (index, function_name) in planned.function_names.iter().enumerate() {
             let is_top = function_name == &top.name;
@@ -553,9 +554,9 @@ impl PirFunctionCompiler {
             let mut context = module.make_context();
             context.func.signature = signature.clone();
             let runtime_callbacks =
-                declare_runtime_callbacks(&mut module, &mut context.func, pointer_type)?;
+                declare_runtime_callbacks(module, &mut context.func, pointer_type)?;
             let function_targets =
-                declare_jit_function_targets(&mut module, &mut context.func, &function_ids);
+                declare_jit_function_targets(module, &mut context.func, &function_ids);
 
             let mut function_builder_context = FunctionBuilderContext::new();
             {
@@ -590,7 +591,7 @@ impl PirFunctionCompiler {
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
-            module: Some(module),
+            _code: code,
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
             result_layout: top_plan.result_layout.clone(),
@@ -1358,12 +1359,21 @@ fn normalize_host_aot_triple(mut triple: Triple) -> Triple {
     triple
 }
 
-impl Drop for PirFunctionCompiler {
+/// Configure the native JIT and platform library calls shared by all frontends.
+fn jit_builder(flags: &[(&str, &str)]) -> Result<JITBuilder, CompilerError> {
+    JITBuilder::with_flags(flags, default_libcall_names())
+        .map_err(|error| CompilerError::Backend(error.to_string()))
+}
+
+/// Owns executable memory throughout compilation and every borrowed call.
+struct JitCode(Option<JITModule>);
+
+impl Drop for JitCode {
     fn drop(&mut self) {
-        let Some(module) = self.module.take() else {
+        let Some(module) = self.0.take() else {
             return;
         };
-        // SAFETY: the entrypoint is private and all safe calls borrow `self`,
+        // SAFETY: all entrypoints are private and borrow the code owner,
         // so dropping this owner cannot overlap an invocation of its code.
         unsafe { module.free_memory() };
     }
