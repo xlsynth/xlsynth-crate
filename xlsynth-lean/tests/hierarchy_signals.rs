@@ -42,16 +42,20 @@ fn compile(source: &str) -> Result<CompiledBx> {
     )
 }
 
-/// Identity alone would also hold if the exporter copied the gates.
+/// Check the independently parsed physical project and the checked BX
+/// project. Identity alone would also hold if the exporter copied the gates.
 fn check_same_cycle(bx: &CompiledBx) -> Result<()> {
     let saved = bx.package().to_string();
     let package = Parser::new(&saved).parse_and_validate_package()?;
     let top = package.get_top_block().unwrap();
     assert_eq!(top.instantiations.len(), 1);
     let raw = emit_project(&package, top)?;
-    let parent = bundle_source::bundle_file(&raw, "XlsRaw/Parent.lean");
-    assert!(parent.contains("XlsRaw.Inverters.signals"));
-    assert!(!parent.contains("BitVec.not"));
+    let typed = bx.emit_readable_project(None)?;
+    for bundle in [&raw, &typed] {
+        let parent = bundle_source::bundle_file(bundle, "XlsRaw/Parent.lean");
+        assert!(parent.contains("XlsRaw.Inverters.signals"));
+        assert!(!parent.contains("BitVec.not"));
+    }
 
     #[cfg(feature = "lean-tests")]
     {
@@ -72,6 +76,22 @@ end XlsRaw.Parent
 "#,
         )?;
         block_project::compile_shared(root.path(), &raw, &client)?;
+        let client = root.path().join("Typed.lean");
+        std::fs::write(
+            &client,
+            r#"import XlsTyped.Parent
+import Physical
+namespace XlsTyped.Parent
+example (s : State) : s = ⟨s.gates⟩ := rfl
+example (s : State) (x : Input) : observe s x = x.q := by
+  rw [← decode_encode_output (observe s x), encoded_observe]
+  change XlsCodec.decodeBool (XlsRaw.Parent.observe (encodeState s) (encodeInput x)).out = x.q
+  rw [XlsRaw.Parent.series]
+  exact XlsCodec.decode_encodeBool x.q
+end XlsTyped.Parent
+"#,
+        )?;
+        block_project::compile_shared(root.path(), &typed, &client)?;
     }
     Ok(())
 }

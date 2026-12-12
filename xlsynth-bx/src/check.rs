@@ -3145,6 +3145,19 @@ fn check_sources_impl(
     };
     if let Some(sources) = import_check.captured_sources {
         *sources = resolver.take_sources();
+        sources.types.specializations = structs
+            .instances
+            .into_iter()
+            .map(|(key, instance)| {
+                (
+                    key,
+                    crate::import_structs::BxSpecialization {
+                        template: instance.template.name.clone(),
+                        arguments: instance.args,
+                    },
+                )
+            })
+            .collect();
     }
     checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import)?;
     Ok(Some(checked))

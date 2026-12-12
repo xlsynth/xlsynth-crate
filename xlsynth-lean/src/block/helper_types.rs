@@ -204,51 +204,17 @@ fn merge_declarations(
     }
     // BX can refer to the imported spelling inside another record or aggregate.
     // Keep that spelling, but use its checked declaration kind throughout.
-    fn restore_alias(ty: &mut SourceType, aliases: &BTreeSet<String>) {
-        match ty {
-            SourceType::Struct { name } if aliases.contains(name) => {
+    if !aliases.is_empty() {
+        let declarations = merged.iter_mut().chain(replaced.iter_mut().map(|(d, _)| d));
+        interface.visit_nominal_types(declarations, |ty| {
+            if let SourceType::Struct { name } = ty
+                && aliases.contains(name)
+            {
                 *ty = SourceType::Alias {
                     name: std::mem::take(name),
                 };
             }
-            SourceType::Tuple { members } => {
-                for ty in members {
-                    restore_alias(ty, aliases);
-                }
-            }
-            SourceType::Array { element, .. } => restore_alias(element, aliases),
-            _ => {}
-        }
-    }
-    if !aliases.is_empty() {
-        for decl in merged
-            .iter_mut()
-            .chain(replaced.iter_mut().map(|(decl, _)| decl))
-        {
-            match decl {
-                TypeDecl::Struct { fields, .. } => {
-                    for field in fields {
-                        restore_alias(&mut field.source_type, &aliases);
-                    }
-                }
-                TypeDecl::Alias { target, .. } => restore_alias(target, &aliases),
-                TypeDecl::Enum { .. } => {}
-            }
-        }
-        for ty in interface
-            .inputs
-            .values_mut()
-            .chain(interface.registers.values_mut().map(|f| &mut f.source_type))
-            .chain(&mut interface.outputs)
-        {
-            restore_alias(ty, &aliases);
-        }
-        for sig in interface.helpers.values_mut() {
-            for (_, ty) in &mut sig.params {
-                restore_alias(ty, &aliases);
-            }
-            restore_alias(&mut sig.result, &aliases);
-        }
+        });
     }
     for (old, index) in replaced {
         let new = &merged[index];
@@ -382,6 +348,24 @@ pub(super) fn imported_struct(
     let ty = catalogue.annotation_type(&source.annotation)?;
     *declarations = catalogue.declarations;
     Ok(ty)
+}
+
+/// A block parameter bound to an imported struct has a checked type but no
+/// import spelling. Recover its owner and bindings, ignoring witness aliases.
+pub(super) fn imported_instance(
+    source: &xlsynth_bx::LinkedStruct,
+    declarations: &mut Vec<TypeDecl>,
+) -> Result<SourceType> {
+    let mut catalogue = Catalogue::new(&source.module, Some(&source.module_names), BTreeSet::new());
+    let ty = catalogue
+        .context
+        .type_info
+        .get_type_for_type_annotation(&source.annotation)
+        .context("imported type argument has no checked native type")?;
+    catalogue.declarations = std::mem::take(declarations);
+    let resolved = catalogue.checked_nominal_type(&ty)?;
+    *declarations = catalogue.declarations;
+    Ok(resolved)
 }
 
 impl<'a> Catalogue<'a> {

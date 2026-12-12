@@ -12,6 +12,9 @@ use crate::ast::{
     Type,
 };
 use crate::builtin::BuiltinOp;
+use crate::bx_import::library_item;
+use crate::import_structs::LinkedStructs;
+pub(super) use crate::typed::BoundParametricArgument as BoundStructArgument;
 use crate::typed::{BoundParametricValue, TypedExpr, bits};
 
 use super::counted_for::CarryContext;
@@ -30,13 +33,6 @@ use super::{
 pub(super) struct StructInstance<'m> {
     pub(super) template: &'m StructDef,
     pub(super) args: Vec<BoundStructArgument>,
-}
-
-/// One concrete argument at its position in the struct declaration.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum BoundStructArgument {
-    Type(Type),
-    Value(BoundParametricValue),
 }
 
 /// The explicit prefix and field evidence used to bind the remaining formals.
@@ -170,24 +166,25 @@ impl StructName {
     }
 
     fn append_argument(&mut self, argument: &BoundStructArgument) -> Result<(), String> {
-        match argument {
-            BoundStructArgument::Type(ty) => self.append(format_args!("{ty}")),
-            BoundStructArgument::Value(bound) => self.append_binding(bound),
-        }
+        let (ty, value) = argument.type_and_value();
+        self.append_binding(ty, value)
     }
 
     /// Keep legacy u32 names and include the nominal type of other values.
-    fn append_binding(&mut self, bound: &BoundParametricValue) -> Result<(), String> {
-        if bound.ty == Type::Bool {
+    fn append_binding(&mut self, ty: &Type, value: Option<&IrValue>) -> Result<(), String> {
+        let Some(value) = value else {
+            return self.append(format_args!("{ty}"));
+        };
+        if *ty == Type::Bool {
             return self.append(format_args!(
                 "{}",
-                bound.value.to_bool().map_err(|e| e.to_string())?
+                value.to_bool().map_err(|e| e.to_string())?
             ));
         }
-        if bound.ty != dimension_type() {
-            self.append(format_args!("{}:", bound.ty))?;
+        if *ty != dimension_type() {
+            self.append(format_args!("{ty}:"))?;
         }
-        self.append_value(&bound.value)
+        self.append_value(value)
     }
 
     /// Stream aggregate elements so the specialization-name limit applies
@@ -212,6 +209,67 @@ impl StructName {
             self.append_value(element)?;
         }
         self.append(format_args!("{close}"))
+    }
+}
+
+impl LinkedStructs {
+    /// Render a BX specialization for use across independent compilations.
+    ///
+    /// The template retains its linker prefix, if any. Every nominal argument
+    /// uses its declaring module, including types nested in aggregate or value
+    /// arguments. Use the original checked key for lookup. Other declarations
+    /// have no BX specialization and return `None`.
+    pub fn bx_specialization_name(&self, key: &str, root: &str) -> Result<Option<String>, String> {
+        let Some(instance) = self.specializations.get(key) else {
+            return Ok(None);
+        };
+        let mut name = StructName::default();
+        name.append(format_args!("{}<", instance.template))?;
+        for (index, binding) in instance.arguments.iter().enumerate() {
+            if index != 0 {
+                name.append(format_args!(", "))?;
+            }
+            let (ty, value) = binding.type_and_value();
+            let mut ty = ty.clone();
+            self.qualify_argument_type(&mut ty, root)?;
+            name.append_binding(&ty, value)?;
+        }
+        name.append(format_args!(">"))?;
+        Ok(Some(name.0))
+    }
+
+    /// Rewrite only nominal leaves of a checked argument, retaining BX's
+    /// usual spelling for primitives, tuple positions and array sizes.
+    fn qualify_argument_type(&self, ty: &mut Type, root: &str) -> Result<(), String> {
+        match ty {
+            Type::Named(key) | Type::Enum { name: key, .. } => {
+                if let Some(declaration) = self.declaring_names.get(key) {
+                    key.clone_from(declaration);
+                } else {
+                    let specialized = self.bx_specialization_name(key, root)?;
+                    let name = specialized.as_deref().unwrap_or(key);
+                    if let Some((owner, local)) = library_item(name) {
+                        *key = format!("{owner}::{local}");
+                    } else if specialized.is_some() || !name.contains("::") {
+                        *key = format!("{root}::{name}");
+                    }
+                    // Other DSLX names already carry their declaring module.
+                }
+            }
+            Type::Array { element, .. } => self.qualify_argument_type(element, root)?,
+            Type::Tuple(items) => {
+                for item in items {
+                    self.qualify_argument_type(item, root)?;
+                }
+            }
+            Type::Bits { .. } | Type::Bool => { /* Primitive names have no owner. */ }
+            _ => {
+                return Err(format!(
+                    "expected a concrete struct argument type, got {ty}"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

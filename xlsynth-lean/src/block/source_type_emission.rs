@@ -22,6 +22,8 @@ use names::{declaring_name, module_identifier, source_type_in, write_struct};
 pub(super) struct SourceTypeEmitter<'a> {
     pub(super) declarations: &'a [TypeDecl],
     pub(super) bx_namespace: &'a str,
+    /// Shared projects import the Boolean codec and qualify each nominal codec.
+    pub(super) project: bool,
 }
 
 /// Project an element from a physical XLS tuple, whose final pair ends in unit.
@@ -62,6 +64,17 @@ pub(super) fn generated_enum_member(member: &str) -> bool {
 }
 
 impl SourceTypeEmitter<'_> {
+    /// Project codecs include the declaring owner even for root BX types.
+    /// A standalone child and an importing parent then use the same names.
+    fn codec_name(&self, key: &str) -> Result<String> {
+        if self.project {
+            let (owner, local) = declaring_name(self.bx_namespace, key);
+            identifier(&format!("{owner}::{local}"))
+        } else {
+            type_identifier(key)
+        }
+    }
+
     /// Resolve a nominal reference within the checked catalogue.
     pub(super) fn declaration(&self, name: &str) -> Result<&TypeDecl> {
         self.declarations
@@ -154,7 +167,7 @@ impl SourceTypeEmitter<'_> {
                 | SourceType::Alias { name },
             ) => Ok(format!(
                 "(XlsCodec.{}.{operation} ({value}))",
-                type_identifier(name)?
+                self.codec_name(name)?
             )),
         }
     }
@@ -246,13 +259,14 @@ impl SourceTypeEmitter<'_> {
     ///
     /// Derive instances for the underlying inductive types and structures in
     /// the `XlsCodec` namespace to keep instance names out of DSLX namespaces.
-    pub(super) fn write_types(&self, out: &mut String) -> Result<()> {
+    pub(super) fn write_types(&self, out: &mut String, declarations: &[TypeDecl]) -> Result<()> {
         // Deriving beside Packet would occupy its module's source name
         // instReprPacket. Generate instances in XlsCodec in dependency order.
         let mut instances = String::new();
         // Source members and generated codecs have disjoint namespaces. A
         // source field named `encode` must remain an ordinary record field.
-        for declaration in self.declarations {
+        let local_names = (!self.project).then_some(self.declarations);
+        for declaration in declarations {
             let (module, local) = declaring_name(self.bx_namespace, declaration.name());
             let namespace = module_identifier(module)?;
             let name = names::declaration_identifier(module, local, "type")?;
@@ -263,14 +277,8 @@ impl SourceTypeEmitter<'_> {
                     self.write_enum(out, original, &namespace, &name)?,
                 )),
                 TypeDecl::Struct { fields, .. } => {
-                    let backing = write_struct(
-                        out,
-                        self.bx_namespace,
-                        module,
-                        local,
-                        fields,
-                        self.declarations,
-                    )?;
+                    let backing =
+                        write_struct(out, self.bx_namespace, module, local, fields, local_names)?;
                     Some(("L.Repr", backing))
                 }
                 TypeDecl::Alias { target, .. } => {
@@ -280,27 +288,39 @@ impl SourceTypeEmitter<'_> {
                         source_type_in(
                             self.bx_namespace,
                             target,
-                            Some((module, self.declarations)),
-                            &|_| false
+                            local_names.map(|names| (module, names)),
+                            &|_| local_names.is_none()
                         )?
                     )?;
                     None
                 }
             };
             if let Some((classes, target)) = derived {
+                if self.project {
+                    writeln!(
+                        instances,
+                        "namespace {}",
+                        self.codec_name(declaration.name())?
+                    )?;
+                }
                 writeln!(
                     instances,
                     "deriving instance {classes} for _root_.{namespace}.{target}"
                 )?;
+                if self.project {
+                    writeln!(instances, "end {}", self.codec_name(declaration.name())?)?;
+                }
             }
             writeln!(out, "end {namespace}\n")?;
         }
         out.push_str("namespace XlsCodec\n\nattribute [local simp] L.Function.comp_def\n\n");
         out.push_str(&instances);
         out.push('\n');
-        out.push_str(BOOL_REPRESENTATION);
-        for declaration in self.declarations {
-            let name = type_identifier(declaration.name())?;
+        if !self.project {
+            out.push_str(BOOL_REPRESENTATION);
+        }
+        for declaration in declarations {
+            let name = self.codec_name(declaration.name())?;
             let nominal = self.named_type(declaration.name())?;
             // Always root type names inside codec namespaces.
             let source_type = self.source_type_with_shadowing(&nominal, &|_| true)?;
@@ -478,7 +498,7 @@ fn physical_pattern(ty: &Type, serial: &mut usize) -> String {
 }
 
 /// Shared Boolean codecs and finite-bit lemmas used by generated source types.
-const BOOL_REPRESENTATION: &str = r#"def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
+pub(super) const BOOL_REPRESENTATION: &str = r#"def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
 def decodeBool (b : L.BitVec 1) : L.Bool := b == 1
 
 theorem one_bit_cases (b : L.BitVec 1) : b = 0 ∨ b = 1 := by
