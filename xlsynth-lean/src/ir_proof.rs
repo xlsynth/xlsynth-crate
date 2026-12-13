@@ -10,11 +10,12 @@ use std::path::Path;
 
 use xlsynth_pir::ir::Package;
 
-use crate::support::{IR_SUPPORT, write_file};
+use crate::support::{IR_SUPPORT, Module, write_file};
 use crate::{LeanError, LeanFunction, LeanModuleName, export_ir_function};
 
-/// Trusted word-level proof libraries supplied by the checker.
-pub(crate) const FIXED_IR_PROOF_FILES: &[(&str, &[u8])] = &[
+/// Trusted proof libraries in dependency order. Importing IRDecompose also
+/// requires IRProof. Neither is needed to build the generated target.
+pub(crate) const FIXED_IR_PROOF_FILES: &[Module] = &[
     (
         "XlsynthLean/IRProof.lean",
         include_bytes!("../lean/XlsynthLean/IRProof.lean"),

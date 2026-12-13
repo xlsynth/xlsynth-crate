@@ -850,6 +850,19 @@ compiled target to check the theorem, its defining module, and the wrapper's
 reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
 for allowed assumptions and the IR option to reject native checks.
 
+An addition proof that imports only `Target` skips both tactic builds.
+If the proof or any declared helper imports `XlsynthLean.IRProof`, the
+checker builds that module. Importing `XlsynthLean.IRDecompose` builds
+both. The checker builds them separately from bundled sources and a copy
+of the original compiled IR module. It saves the results for independent
+verification before compiling the proof.
+
+Both sources remain in the work directory. A later client importing a
+previously unused tactic must compile it and its dependencies first, or
+add the import to the proof and rerun the checker. Keep tactic imports
+out of the generated models and `Target.lean`. Those modules now compile
+before the tactics.
+
 Vector packing combines ranges of elements, with index zero in the low
 bits as before. Proofs that relied on reducing `Packed.pack` directly to
 a fold may need to import `XlsynthLean.IRProof` and use
@@ -961,6 +974,18 @@ simplification, use `first` to try another tactic on failure.
 
 See the [examples](tests/fixtures/ProjectBitExamples.lean) for a whole-word proof and
 a fallback that uses a hypothesis.
+
+Generated models and `Target` no longer bring in all of `Std` through
+`XlsynthLean.IR`. If a client uses names it used to get this way, add
+`import Std` or import the individual modules that define those names.
+
+`IRProof` and `IRDecompose` import only the Lean modules they use.
+The `bv_decide` tactic remains available. If your proof uses its elaborator
+API, add `import Lean.Elab.Tactic.BVDecide`. For other missing names,
+import the module that defines them. For example, add
+`import Lean.Elab.Tactic.Conv` for `Lean.Elab.Tactic.Conv.getLhs`.
+The checker uses the helpers bundled with the driver. Regenerate the
+target with that driver to use the same helpers in your editor.
 
 ### Factoring a proof at helper calls
 

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::LeanError;
 
-type Module = (&'static str, &'static [u8]);
+pub(crate) type Module = (&'static str, &'static [u8]);
 
 const AIG: Module = (
     "XlsynthLean/Aig.lean",
@@ -24,7 +24,8 @@ pub(crate) const IR: Module = (
     "XlsynthLean/IR.lean",
     include_bytes!("../lean/XlsynthLean/IR.lean"),
 );
-const TOOLCHAIN: Module = ("lean-toolchain", include_bytes!("../lean/lean-toolchain"));
+pub(crate) const TOOLCHAIN_PATH: &str = "lean-toolchain";
+const TOOLCHAIN: Module = (TOOLCHAIN_PATH, include_bytes!("../lean/lean-toolchain"));
 
 /// The modules a consumer needs, in Lean compilation order, plus the common
 /// toolchain pin.

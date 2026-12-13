@@ -1,7 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0
 
-import Std
-
 /-! Operations shared by generated Lean models, including block runs, bit packing and array bounds.
 The array lemmas relate the raw model's index and update operations to the vector operations
 used in readable block equations. -/

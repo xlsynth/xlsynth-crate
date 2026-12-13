@@ -10,7 +10,7 @@ use xlsynth_g8r::aig::GateFn;
 use crate::gate_fn::export_gate_fn_aag;
 use crate::ir_proof::FIXED_IR_PROOF_FILES;
 use crate::process::{resolve_lean_executable, run_lean_process};
-use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, write_file};
+use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, Module, TOOLCHAIN_PATH, write_file};
 use crate::{InterfaceDirection, LeanError, LeanModuleName};
 
 mod block;
@@ -288,18 +288,16 @@ pub fn run_ir_function_equivalence_proof_with_policy(
     work_root: &Path,
     policy: LeanIrAxiomPolicy,
 ) -> Result<LeanProofOutput, LeanProofFailure> {
-    let proof_modules = [
-        "XlsynthLean/IRProof.lean",
-        "XlsynthLean/IRDecompose.lean",
-        "Generated/Lhs.lean",
-        "Generated/Rhs.lean",
-        "Target.lean",
-    ];
+    let target_modules = ["Generated/Lhs.lean", "Generated/Rhs.lean", "Target.lean"];
     let modules = IR_SUPPORT
         .module_paths()
-        .chain(proof_modules)
+        .chain(target_modules)
         .collect::<Vec<_>>();
-    let artifacts = IR_SUPPORT.paths().chain(proof_modules).collect::<Vec<_>>();
+    let artifacts = IR_SUPPORT
+        .paths()
+        .chain(target_modules)
+        .chain(FIXED_IR_PROOF_FILES.iter().map(|&(path, _)| path))
+        .collect::<Vec<_>>();
     run_prepared_proof(
         lean_executable,
         target_root,
@@ -334,7 +332,7 @@ fn run_prepared_proof(
         ProofInputs::Aig(_) => &[][..],
         ProofInputs::Ir(..) => FIXED_IR_PROOF_FILES,
     };
-    copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
+    let deferred = copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
     run_with_diagnostics(&lean_executable, &work_root, |result| {
         let generated_modules = modules.iter().map(PathBuf::from).collect::<Vec<_>>();
         for relative in &generated_modules {
@@ -351,6 +349,7 @@ fn run_prepared_proof(
             &work_root,
             &generated_modules,
             proof_sources,
+            deferred,
             result,
         )
     })
@@ -387,15 +386,33 @@ fn check_proof_against_target(
     work: &Path,
     target_modules: &[PathBuf],
     proof_sources: ProofInputs<'_>,
+    deferred: DeferredProofLibraries,
     result: &mut LeanProofOutput,
 ) -> Result<(), LeanError> {
     let ir_selection = match proof_sources {
         ProofInputs::Aig(_) => None,
         ProofInputs::Ir(ir, policy) => Some((&ir.theorem, policy)),
     };
-    let target_objects = read_compiled_modules(work, target_modules)?;
+    let mut target_objects = read_compiled_modules(work, target_modules)?;
     let mut proof_modules = stage_proof_sources(proof_sources, work, target_modules)?;
-    for relative in order_proof_modules(lean, work, &mut proof_modules, target_modules)? {
+    let order = order_proof_modules(
+        lean,
+        work,
+        &mut proof_modules,
+        target_modules,
+        deferred.sources,
+    )?;
+    if !order.libraries.is_empty() {
+        compile_ir_libraries(
+            lean,
+            work,
+            order.libraries,
+            &deferred.toolchain_pin,
+            &mut target_objects,
+            result,
+        )?;
+    }
+    for relative in order.modules {
         compile_module(lean, work, &relative, "user proof compilation", result)?;
     }
     verify_compiled_proof(
@@ -406,6 +423,39 @@ fn check_proof_against_target(
         ir_selection,
         result,
     )
+}
+
+/// Discovery selects libraries, but no files from the proof directory can
+/// supply their trusted inputs. Use the original IR module and toolchain pin.
+fn compile_ir_libraries(
+    lean: &Path,
+    work_root: &Path,
+    libraries: &[Module],
+    toolchain: &[u8],
+    target_objects: &mut BTreeMap<PathBuf, Vec<u8>>,
+    result: &mut LeanProofOutput,
+) -> Result<(), LeanError> {
+    let build = tempfile::tempdir().map_err(LeanError::TemporaryDirectory)?;
+    let root = build.path();
+    write_file(root, Path::new(TOOLCHAIN_PATH), toolchain)?;
+    for (path, bytes) in target_objects.iter() {
+        if path.starts_with("XlsynthLean") {
+            write_file(root, path, bytes)?;
+        }
+    }
+    let mut modules = Vec::new();
+    for &(name, source) in libraries {
+        let path = Path::new(name);
+        write_file(root, path, source)?;
+        compile_module(lean, root, path, "IR proof library compilation", result)?;
+        modules.push(path.to_path_buf());
+    }
+    let objects = read_compiled_modules(root, &modules)?;
+    for (path, bytes) in &objects {
+        write_file(work_root, path, bytes)?;
+    }
+    target_objects.extend(objects);
+    Ok(())
 }
 
 /// Reads the public .olean and any split module parts that Lean emitted.
@@ -576,13 +626,22 @@ fn prepare_empty_work_directory(root: &Path) -> Result<(), LeanError> {
     Ok(())
 }
 
-/// Copies only the fixed artifacts for the selected target kind.
+/// Inputs for trusted libraries that may be compiled after proof discovery.
+/// Block proofs have no deferred libraries because the spec may import them.
+#[derive(Default)]
+struct DeferredProofLibraries {
+    sources: &'static [Module],
+    toolchain_pin: Vec<u8>,
+}
+
+/// Capture the toolchain pin before Lean sees any candidate sources.
 fn copy_prepared_target(
     source_root: &Path,
     work_root: &Path,
     artifacts: &[&str],
-    fixed_files: &[(&str, &[u8])],
-) -> Result<(), LeanError> {
+    fixed_files: &'static [Module],
+) -> Result<DeferredProofLibraries, LeanError> {
+    let mut toolchain = Vec::new();
     for relative in artifacts {
         if let Some((_, contents)) = fixed_files.iter().find(|(path, _)| path == relative) {
             write_file(work_root, Path::new(relative), contents)?;
@@ -595,8 +654,14 @@ fn copy_prepared_target(
             source,
         })?;
         write_file(work_root, Path::new(relative), &contents)?;
+        if *relative == TOOLCHAIN_PATH {
+            toolchain = contents;
+        }
     }
-    Ok(())
+    Ok(DeferredProofLibraries {
+        sources: fixed_files,
+        toolchain_pin: toolchain,
+    })
 }
 
 /// Stages the declared modules and generates the fixed root theorem.
@@ -796,23 +861,39 @@ fn stage_tactics(
     Ok(available)
 }
 
-/// Append imported tactics to the replay list, keeping the IR entry first.
-/// Return the separate dependency order needed for compilation.
+/// The checker builds the trusted libraries in isolation, then compiles the
+/// declared proof modules in dependency order.
+struct ProofOrder {
+    libraries: &'static [Module],
+    modules: Vec<PathBuf>,
+}
+
+/// Order every declared proof module, including helpers the entry does not
+/// import. An import of a fixed library requires all earlier libraries too.
+/// Append other tactics to the replay list, keeping the IR entry first.
 fn order_proof_modules(
     lean_executable: &Path,
     work_root: &Path,
     proof_modules: &mut Vec<PathBuf>,
     generated_modules: &[PathBuf],
-) -> Result<Vec<PathBuf>, LeanError> {
+    libraries: &'static [Module],
+) -> Result<ProofOrder, LeanError> {
     let canonical_root = fs::canonicalize(work_root).map_err(|source| LeanError::Io {
         operation: "canonicalizing proof work directory",
         path: work_root.to_path_buf(),
         source,
     })?;
     let mut proof_set = proof_modules.iter().cloned().collect::<BTreeSet<_>>();
-    let generated_set = generated_modules.iter().cloned().collect::<BTreeSet<_>>();
+    // Keep target libraries out of proof replay even when they have
+    // only been staged as source.
+    let generated_set = generated_modules
+        .iter()
+        .cloned()
+        .chain(libraries.iter().map(|(path, _)| PathBuf::from(path)))
+        .collect::<BTreeSet<_>>();
     let mut available = stage_tactics(work_root, &generated_set)?;
     let mut pending = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    let mut required = 0;
     let mut next = 0;
     while let Some(relative) = proof_modules.get(next).cloned() {
         next += 1;
@@ -844,6 +925,11 @@ fn order_proof_modules(
             }
             if proof_set.contains(dependency) {
                 dependencies.insert(dependency.to_path_buf());
+            } else if let Some(i) = libraries
+                .iter()
+                .position(|(p, _)| Path::new(p) == dependency)
+            {
+                required = required.max(i + 1);
             } else if !generated_set.contains(dependency) {
                 return Err(LeanError::InvalidProofSources(format!(
                     "{} imports undeclared proof module {}",
@@ -878,7 +964,10 @@ fn order_proof_modules(
             ordered.push(module);
         }
     }
-    Ok(ordered)
+    Ok(ProofOrder {
+        libraries: &libraries[..required],
+        modules: ordered,
+    })
 }
 
 /// Compiles one module and appends its diagnostics to the successful-run
@@ -1000,12 +1089,15 @@ mod tests {
         write_file(root, Path::new("Helper.lean"), b"import XlsynthTactics\n").unwrap();
         // One bundled module is also an explicitly supplied proof helper.
         super::stage_tactics(root, &Default::default()).unwrap();
-        let mut replay = vec![
+        let supplied = [
             "Entry.lean".into(),
             "Helper.lean".into(),
             "XlsynthTactics/KernelRfl.lean".into(),
         ];
-        order_proof_modules(&lean, root, &mut replay, &[]).unwrap();
+        // AIG proofs replay the IR tactics along with the other helpers.
+        let mut replay = supplied.to_vec();
+        let order = order_proof_modules(&lean, root, &mut replay, &[], &[]).unwrap();
+        assert!(order.libraries.is_empty());
 
         // A module omitted from replay would be treated as a trusted import.
         assert_eq!(replay[0], Path::new("Entry.lean"));
@@ -1019,6 +1111,22 @@ mod tests {
         for module in ["IR", "IRProof", "IRDecompose"] {
             assert!(replay.contains(&PathBuf::from(format!("XlsynthLean/{module}.lean"))));
         }
+
+        // The same imports in an IR proof select both deferred libraries
+        // for isolated compilation. All other tactics still undergo replay.
+        let mut expected_ir_replay = replay;
+        expected_ir_replay.retain(|path| !path.starts_with("XlsynthLean"));
+        let mut replay = supplied.to_vec();
+        let order = order_proof_modules(
+            &lean,
+            root,
+            &mut replay,
+            &[super::IR.0.into()],
+            super::FIXED_IR_PROOF_FILES,
+        )
+        .unwrap();
+        assert_eq!(order.libraries.len(), 2);
+        assert_eq!(replay, expected_ir_replay);
     }
 
     #[test]

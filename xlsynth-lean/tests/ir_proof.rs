@@ -127,6 +127,11 @@ fn checks_ir_proofs_and_rejects_unproved_assumptions() {
             .join("good/XlsynthTactics/KernelRfl.olean")
             .exists()
     );
+    let libraries = dir.path().join("good/XlsynthLean");
+    for module in ["IRProof", "IRDecompose"] {
+        assert!(libraries.join(format!("{module}.lean")).is_file());
+        assert!(!libraries.join(format!("{module}.olean")).exists());
+    }
 
     fs::write(
         &sources.module,
@@ -491,6 +496,8 @@ theorem add_commutes : Target.Equivalent := by
         modules: vec![plain],
     };
     run_ir_function_equivalence_proof(&lean, &target, &sources, &root.join("work")).unwrap();
+    assert!(root.join("work/XlsynthLean/IRProof.olean").is_file());
+    assert!(!root.join("work/XlsynthLean/IRDecompose.olean").exists());
 
     // Importing a theorem does not make it a declaration of the selected
     // module.
@@ -506,6 +513,50 @@ theorem add_commutes : Target.Equivalent := by
             .contains("add_commutes must be declared by module OnlyImports"),
         "unexpected error: {failure}",
     );
+}
+
+/// Even a helper the proof does not import must compile. Only the driver
+/// supplies the two trusted tactic libraries it needs.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn builds_bundled_libraries_for_an_unreferenced_helper() {
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    let pkg = Parser::new(IDENTITY).parse_and_validate_package().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("target");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    for module in ["IRProof", "IRDecompose"] {
+        fs::write(
+            target.join(format!("XlsynthLean/{module}.lean")),
+            "invalid Lean source",
+        )
+        .unwrap();
+    }
+    let sources = LeanIrProofSources {
+        root: root.into(),
+        module: root.join("Identity.lean"),
+        theorem: LeanTheoremName::new("identity_proof").unwrap(),
+        modules: vec![root.join("Helper.lean")],
+    };
+    fs::write(
+        &sources.module,
+        "import Target\ntheorem identity_proof : Target.Equivalent := by intro first second; rfl\n",
+    )
+    .unwrap();
+    fs::write(
+        &sources.modules[0],
+        "import XlsynthLean.IRDecompose\n#check XlsynthLean.IR.sliceCalls\n",
+    )
+    .unwrap();
+    let work = root.join("checked");
+    run_ir_function_equivalence_proof(&lean, &target, &sources, &work).unwrap();
+    assert!(work.join("Helper.olean").is_file());
+    assert!(work.join("XlsynthLean/IRProof.olean").is_file());
+    assert!(work.join("XlsynthLean/IRDecompose.olean").is_file());
 }
 
 // Verifies: Each routing call's contract uses its own control operand.
