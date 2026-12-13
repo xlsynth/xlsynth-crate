@@ -79,6 +79,8 @@ use string_interner::symbol::SymbolU32;
 use string_interner::{StringInterner, backend::StringBackend};
 
 pub mod incremental;
+#[cfg(test)]
+mod physical;
 
 /// Limits the size of each cached truth table and contextual coverage check.
 const MAX_FUNCTIONAL_TIMING_INPUTS: usize = 5;

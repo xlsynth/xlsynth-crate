@@ -26,6 +26,8 @@ fn check_spdx_identifier(file_path: &Path) -> bool {
         || filename.ends_with(".py")
         || filename.ends_with(".sh")
         || filename.ends_with(".textproto")
+        || filename.ends_with(".lef")
+        || filename.ends_with(".def")
         || filename == "requirements.txt"
     {
         "#"
@@ -263,6 +265,23 @@ fn test_accepts_textproto_spdx_comment() {
         "unexpected missing SPDX files: {:?}",
         missing_spdx_files
     );
+}
+
+#[test]
+fn test_checks_lef_and_def_spdx_comments() -> io::Result<()> {
+    for name in ["cells.lef", "floorplan.def"] {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join(name);
+        fs::write(
+            &file,
+            "# SPDX-License-Identifier: Apache-2.0\nVERSION 5.8 ;\n",
+        )?;
+        assert!(find_missing_spdx_files(dir.path()).is_empty());
+
+        fs::write(&file, "VERSION 5.8 ;\n")?;
+        assert_eq!(find_missing_spdx_files(dir.path()), vec![file]);
+    }
+    Ok(())
 }
 
 #[test]
