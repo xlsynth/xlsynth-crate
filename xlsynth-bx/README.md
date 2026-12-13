@@ -592,6 +592,40 @@ BX recognizes the derive on structs from both `.bx` and `.x` modules. To
 use a handwritten DSLX `to_bits` implementation, call an exported DSLX
 function that invokes the method.
 
+### Unpacking a struct with FromBits
+
+Put `#[derive(FromBits)]` on a struct to unpack an unsigned value with
+exactly `bit_count<Self>()` bits. You can derive either conversion alone
+or list both in one attribute.
+
+```text
+#[derive(ToBits, FromBits)]
+struct Header { kind: u3, urgent: bool, tag: u4 }
+
+const H = Header::from_bits(u8:0xb2);
+const_assert!(H == Header { kind: 5, urgent: true, tag: 2 });
+const_assert!(H.to_bits() == u8:0xb2);
+```
+
+The decoder reads fields from the most significant end in the same order
+as `to_bits()`. For a parametric struct, use a concrete type such as
+`Word<8>::from_bits(x)`. Use `map(bytes, Header::from_bits)` to decode an
+array. A field named `from_bits` can be read normally but conflicts with
+the derived function.
+
+Every input must decode to a valid value. Each enum in the target type,
+including inside tuples, arrays and nested structs, must cover every bit
+pattern. For example, a `u2` enum needs four distinct encodings. Aliases
+for the same encoding count once. When both derives are listed, the first
+call to either conversion checks enum coverage. To pack a struct with
+sparse enums, derive `ToBits` alone.
+
+Each nested struct that the decoder constructs must also derive
+`FromBits`. BX recognizes the derive on imported `.bx` structs and on
+`.x` declarations that list only the builtin bit conversions. The pinned
+DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
+handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal
@@ -1405,7 +1439,7 @@ accepted transactions and check the head through stalls as in the
 
 ## Compile and link
 
-Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
+Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};

@@ -18,6 +18,8 @@ mod bits_array_casts;
 mod builtins;
 #[path = "frontend/counted_for.rs"]
 mod counted_for;
+#[path = "frontend/derive_from_bits.rs"]
+mod derive_from_bits;
 #[path = "frontend/derive_to_bits.rs"]
 mod derive_to_bits;
 #[path = "support/directed_expr_eval.rs"]

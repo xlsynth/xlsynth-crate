@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::from_bits::DecoderUse;
 use super::{
     BodyChecker, K, MAX_ELABORATION_DEPTH, StructTable, unknown_declaration, validate_bit_width,
 };
@@ -130,6 +131,12 @@ impl BodyChecker<'_, '_> {
         let layout = PackedLayout::for_type(&value.ty, self.structs, &mut records)?;
         validate_bit_width(layout.width)?;
         self.charge_expansion("to_bits()", layout.work.saturating_add(1))?;
+        let decoders = records
+            .keys()
+            .map(|&index| &self.structs.definitions[index])
+            .filter(|def| def.derives_from_bits);
+        self.structs
+            .check_from_bits(decoders, DecoderUse::CoverageOnly)?;
         for (index, record) in records {
             self.resolver
                 .check_to_bits_derive(&self.structs.definitions[index].name, record.width)?;

@@ -14,7 +14,9 @@ use crate::ast::{
     TestStmtKind, Type, TypeAlias, TypeParametricDeclaration, UnrollFor, UnrollMap, WidthSliceType,
     align_call_parametrics,
 };
-use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
+use crate::ast::{
+    ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
+};
 use crate::check::{BUILTIN_PREFIX, is_call_builtin};
 use crate::parser::MAX_SYNTAX_DEPTH;
 
@@ -89,6 +91,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             name: names.declared(&def.name),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             type_params: def.type_params.clone(),
             value_parametrics,
             fields: scope.fields(&def.fields)?,
@@ -450,9 +453,11 @@ impl<'a> Scope<'a> {
         at: Option<usize>,
         kind: ReferenceKind<'_>,
     ) -> Result<String, String> {
-        // The parser binds these two private names in the generated step call.
-        if matches!(name, FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME)
-            && self.locals.get(name) == Some(&Local::Lexical)
+        // The parser binds these private names in generated fold and map calls.
+        if matches!(
+            name,
+            FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME | MAP_BITS_ELEMENT_NAME
+        ) && self.locals.get(name) == Some(&Local::Lexical)
         {
             return Ok(name.to_owned());
         }

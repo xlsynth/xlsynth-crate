@@ -24,7 +24,9 @@ use crate::ast::{
     StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
     UnrollFor, UnrollMap, UnrollSpans, UsePath, WidthSliceType,
 };
-use crate::ast::{ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, ScopeStatement};
+use crate::ast::{
+    ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
+};
 
 /// Bound recursive syntax, including DSLX use trees generated from a BX AST.
 pub(crate) const MAX_SYNTAX_DEPTH: usize = 64;
@@ -449,8 +451,21 @@ enum DeclarationAttributes {
     Invariant,
     Ordinary {
         allowed_warnings: BTreeSet<BxWarningKind>,
-        derives_to_bits: bool,
+        derives: BitMethods,
     },
+}
+
+/// Packing and unpacking are independent methods on a struct.
+#[derive(Clone, Copy, Default)]
+struct BitMethods {
+    to_bits: bool,
+    from_bits: bool,
+}
+
+impl BitMethods {
+    fn any(self) -> bool {
+        self.to_bits || self.from_bits
+    }
 }
 
 /// Decode one DSLX byte character and return its value and token length.
@@ -527,8 +542,8 @@ fn decode_byte_string(text: &str) -> Result<Vec<u8>, String> {
 /// distinguish these calls from tuples of comparisons on imported constants,
 /// distinguish an imported `zero!<callback>()` from the intrinsic
 /// `zero!<Type>()`, resolve an imported type name in a block call, parse type
-/// arguments to imported BX structs, or distinguish `map(xs, head::to_bits)`
-/// on a directly imported type from a module function.
+/// arguments to imported BX structs, or distinguish `head::from_bits` and
+/// `head::to_bits` on a directly imported type from module functions.
 /// Syntax diagnostics carry one-based line and column.
 pub fn parse_module(source: &str) -> Result<Module, String> {
     parse_module_tracking(source, false)
@@ -727,7 +742,7 @@ struct Parser<'s> {
     callable_templates: BTreeMap<String, TemplateBinding>,
     /// Local and imported structs that accept at least one type argument.
     type_structs: BTreeMap<String, StructArgumentGrammar>,
-    /// Names that can supply a type argument or a `Head::to_bits` callback.
+    /// Names that can supply a type argument or a derived bit conversion.
     qualified_heads: BTreeMap<String, QualifiedHead>,
     /// Module aliases and use bindings that can start a named literal
     /// annotation.
@@ -984,14 +999,21 @@ enum MapOperandSyntax {
 enum MapCallbackSyntax {
     Ordinary,
     SpecializedFunction,
-    ToBits { separator: usize },
+    BitMethod { separator: usize },
+}
+
+/// Both conversions can be map callbacks. Only unpacking has associated call
+/// syntax.
+enum BitMethodUse {
+    Call,
+    MapCallback,
 }
 
 /// Distinguishes type names and qualified extern callbacks during parsing.
 #[derive(Clone, Copy, Default)]
 struct QualifiedHead {
     is_type: bool,
-    has_extern_to_bits: bool,
+    extern_methods: BitMethods,
 }
 
 /// Source distinctions needed for DSLX postfix and comparison precedence.
@@ -1494,12 +1516,16 @@ impl<'s> Parser<'s> {
                             .is_type = true;
                     } else if token.text == "fn"
                         && self.peek(1) == "::"
-                        && self.peek(2) == "to_bits"
+                        && matches!(self.peek(2), "to_bits" | "from_bits")
                     {
-                        self.qualified_heads
+                        let method = self.peek(2);
+                        let methods = &mut self
+                            .qualified_heads
                             .entry(self.peek(0).to_owned())
                             .or_default()
-                            .has_extern_to_bits = true;
+                            .extern_methods;
+                        methods.to_bits |= method == "to_bits";
+                        methods.from_bits |= method == "from_bits";
                     }
                     if self.peek(0) == "map"
                         && matches!(
@@ -1551,11 +1577,12 @@ impl<'s> Parser<'s> {
         &mut self,
         templates: Option<&BTreeMap<String, CallArgumentGrammar>>,
     ) -> Result<Module, String> {
-        if self
-            .tokens
-            .iter()
-            .any(|token| matches!(token.text, "<" | "map" | "fold" | "rfold" | "use" | "match"))
-        {
+        if self.tokens.iter().any(|token| {
+            matches!(
+                token.text,
+                "<" | "map" | "fold" | "rfold" | "use" | "match" | "from_bits"
+            )
+        }) {
             let mut imports = BTreeMap::new();
             self.scan_module_bindings(|mut path, start| {
                 let name = path.components.pop().expect("parsed use leaf");
@@ -1587,7 +1614,7 @@ impl<'s> Parser<'s> {
         let mut use_bindings = BTreeSet::new();
         while !self.peek(0).is_empty() {
             let first_declaration = module.declaration_order.len();
-            let (mut allowed_warnings, derives_to_bits) = match self.attributes(&mut module)? {
+            let (mut allowed_warnings, derives) = match self.attributes(&mut module)? {
                 DeclarationAttributes::Test { quickcheck } => {
                     let test = self.with_name_scope(|p| p.test_declaration(quickcheck))?;
                     module.declaration_order.push(test.name.clone());
@@ -1625,15 +1652,15 @@ impl<'s> Parser<'s> {
                 }
                 DeclarationAttributes::Ordinary {
                     allowed_warnings,
-                    derives_to_bits,
-                } => (allowed_warnings, derives_to_bits),
+                    derives,
+                } => (allowed_warnings, derives),
             };
-            if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives_to_bits {
+            if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives.any() {
                 break;
             }
             let public = self.eat("pub");
-            if derives_to_bits && self.peek(0) != "struct" {
-                return Err(self.error("#[derive(ToBits)] requires a struct declaration"));
+            if derives.any() && self.peek(0) != "struct" {
+                return Err(self.error("#[derive(...)] requires a struct declaration"));
             }
             let declares_type = matches!(self.peek(0), "enum" | "struct" | "type");
             let is_const_assert = self.peek(0) == "const_assert!";
@@ -1675,7 +1702,7 @@ impl<'s> Parser<'s> {
                 module.declaration_order.push(def.name.clone());
                 module.type_aliases.push(def);
             } else if self.eat("struct") {
-                let def = self.with_name_scope(|p| p.struct_def(public, derives_to_bits))?;
+                let def = self.with_name_scope(|p| p.struct_def(public, derives))?;
                 // A parametric struct shadows the map builtin from its
                 // declaration.
                 self.block_map_shadowed |= def.name == "map";
@@ -1802,7 +1829,7 @@ impl<'s> Parser<'s> {
     /// declaration.
     fn attributes(&mut self, module: &mut Module) -> Result<DeclarationAttributes, String> {
         let mut allowed = BTreeSet::new();
-        let mut derives_to_bits = false;
+        let mut derives = BitMethods::default();
         while self.eat("#") {
             let module_attribute = self.eat("!");
             self.expect("[")?;
@@ -1844,22 +1871,28 @@ impl<'s> Parser<'s> {
                 return Err(self.error(&format!("use #![{name}] at module scope")));
             }
             if self.eat("derive") {
-                if derives_to_bits {
+                if derives.any() {
                     return Err(self.error("duplicate #[derive(...)] attribute"));
                 }
                 self.expect("(")?;
-                self.expect("ToBits")?;
-                while self.eat(",") {
-                    self.expect("ToBits")?;
+                loop {
+                    match self.peek(0) {
+                        "ToBits" => derives.to_bits = true,
+                        "FromBits" => derives.from_bits = true,
+                        _ => return Err(self.error("expected 'ToBits' or 'FromBits'")),
+                    }
+                    self.pos += 1;
+                    if !self.eat(",") {
+                        break;
+                    }
                 }
                 self.expect(")")?;
                 self.expect("]")?;
-                derives_to_bits = true;
                 continue;
             }
             if matches!(name, "test" | "quickcheck" | "invariant") {
-                if derives_to_bits {
-                    return Err(self.error("#[derive(ToBits)] requires a struct declaration"));
+                if derives.any() {
+                    return Err(self.error("#[derive(...)] requires a struct declaration"));
                 }
                 self.pos += 1;
                 if !allowed.is_empty() {
@@ -1896,7 +1929,7 @@ impl<'s> Parser<'s> {
         }
         Ok(DeclarationAttributes::Ordinary {
             allowed_warnings: allowed,
-            derives_to_bits,
+            derives,
         })
     }
 
@@ -2024,7 +2057,7 @@ impl<'s> Parser<'s> {
 
     /// Parse an aggregate declaration and its interleaved type and value
     /// formals.
-    fn struct_def(&mut self, public: bool, derives_to_bits: bool) -> Result<StructDef, String> {
+    fn struct_def(&mut self, public: bool, derives: BitMethods) -> Result<StructDef, String> {
         let name = self.ident()?;
         let mut type_params = Vec::new();
         let mut value_parametrics = Vec::new();
@@ -2073,7 +2106,8 @@ impl<'s> Parser<'s> {
         Ok(StructDef {
             name,
             public,
-            derives_to_bits,
+            derives_to_bits: derives.to_bits,
+            derives_from_bits: derives.from_bits,
             type_params,
             value_parametrics,
             fields,
@@ -4428,6 +4462,16 @@ impl<'s> Parser<'s> {
             self.pos += 1;
             return Ok(ParsedExpr::leaf(Expr::ByteString(bytes)));
         }
+        if let Some(separator) = self.bit_method_separator(0, BitMethodUse::Call) {
+            let owner = self.bit_method_owner(separator)?;
+            self.expect("::")?;
+            self.expect("from_bits")?;
+            return self.type_builtin_arguments(
+                "from_bits".to_owned(),
+                vec![owner.value],
+                owner.depth,
+            );
+        }
         let name = if fixed_width_qualifier {
             self.pos += 2;
             let member = self.take_identifier(is_use_identifier)?;
@@ -4682,6 +4726,16 @@ impl<'s> Parser<'s> {
             height = height.max(ty.depth);
             Ok(ty.value)
         })?;
+        self.type_builtin_arguments(name, types, height)
+    }
+
+    /// Parse value arguments after the explicit types or associated type.
+    fn type_builtin_arguments(
+        &mut self,
+        name: String,
+        types: Vec<Type>,
+        mut height: usize,
+    ) -> Result<ParsedExpr, String> {
         self.expect("(")?;
         let args = self.list(")", |parser| {
             let arg = parser.expr()?;
@@ -4935,6 +4989,11 @@ impl<'s> Parser<'s> {
         };
         let close = self.tokens[end].text;
         let next = self.tokens[end + 1].text;
+        if next == "::" && matches!(self.tokens[end + 2].text, "to_bits" | "from_bits") {
+            // Commas inside the receiver type belong to the specialization,
+            // even in a tuple or another call's argument list.
+            return Some(end);
+        }
         if next == "[" && self.dimensions_before_colon(end + 1) {
             // An annotated array can start with a struct application whose
             // arguments have their own commas, e.g. Pair<A, B>[2]:[p, ...].
@@ -5224,8 +5283,8 @@ impl<'s> Parser<'s> {
             return self.aggregate(args, |args| Expr::Call { name: target, args });
         }
         self.expect(",")?;
-        let mapped = if let MapCallbackSyntax::ToBits { separator } = callback {
-            self.grouped_callback(|p| p.map_to_bits(target, iterable, separator))?
+        let mapped = if let MapCallbackSyntax::BitMethod { separator } = callback {
+            self.grouped_callback(|p| p.map_bit_method(target, iterable, separator))?
         } else if matches!(callback, MapCallbackSyntax::SpecializedFunction) {
             self.grouped_callback(|p| p.specialized_named_map(target, iterable))?
         } else if !lambda {
@@ -5273,87 +5332,125 @@ impl<'s> Parser<'s> {
         while self.peek(offset) == "(" {
             offset += 1;
         }
-        let head = self.peek(offset);
-        if !is_value_identifier(head) {
+        if !is_value_identifier(self.peek(offset)) {
             return MapCallbackSyntax::Ordinary;
         }
-        offset += 1;
-        let to_bits = |separator| {
-            self.peek(separator) == "::"
-                && self.peek(separator + 1) == "to_bits"
-                && matches!(self.peek(separator + 2), "," | ")")
-                // A user function can receive an enum member spelled Type::to_bits.
-                && !self.map_shadowed()
-        };
-        let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
-        let visible_extern = bindings.has_extern_to_bits
-            && (self.forward_callables
-                || self.visible_names.contains_key(&format!("{head}::to_bits")));
-        let associated = !visible_extern
-            && (bindings.is_type
-                || self.has_type_parameter(head)
-                || self.visible_name(head) == Some(NameKind::LocalType));
-        if to_bits(offset) && associated {
-            return MapCallbackSyntax::ToBits {
-                separator: self.pos + offset,
-            };
+        // A user function can receive an enum member spelled Type::to_bits.
+        if !self.map_shadowed()
+            && let Some(separator) = self.bit_method_separator(offset, BitMethodUse::MapCallback)
+        {
+            return MapCallbackSyntax::BitMethod { separator };
         }
-        if self.peek(offset) == "::" && self.peek(offset + 1) != "<" {
-            offset += 2;
-            if to_bits(offset) {
-                return MapCallbackSyntax::ToBits {
-                    separator: self.pos + offset,
-                };
-            }
-        }
-        if self.peek(offset) == "::" && self.peek(offset + 1) == "<" {
-            offset += 1;
-        }
-        if self.peek(offset) == "<" {
-            let angle = self.pos + offset;
-            if self.parametric_arguments_end(angle, &[",", ")"]).is_some() {
-                return MapCallbackSyntax::SpecializedFunction;
-            }
-            if let Some(end) = self.type_arguments_end(angle)
-                && to_bits(end + 1 - self.pos)
-            {
-                return MapCallbackSyntax::ToBits { separator: end + 1 };
-            }
+        let offset = self.qualified_tail_offset(offset);
+        if self.peek(offset) == "<"
+            && self
+                .parametric_arguments_end(self.pos + offset, &[",", ")"])
+                .is_some()
+        {
+            return MapCallbackSyntax::SpecializedFunction;
         }
         MapCallbackSyntax::Ordinary
     }
 
+    /// Skip an optional module qualifier and the separator in `Name::<...>`.
+    fn qualified_tail_offset(&self, start: usize) -> usize {
+        let mut offset = start + 1;
+        if self.peek(offset) == "::" && self.peek(offset + 1) != "<" {
+            offset += 2;
+        }
+        if self.peek(offset) == "::" && self.peek(offset + 1) == "<" {
+            offset += 1;
+        }
+        offset
+    }
+
+    /// Locate the final path separator in a derived call or callback.
+    /// A bare head must resolve to a type, whereas an explicit specialization
+    /// or a module-qualified type is already unambiguous.
+    fn bit_method_separator(&self, start: usize, usage: BitMethodUse) -> Option<usize> {
+        let method_at = |offset| {
+            self.peek(offset) == "::"
+                && match usage {
+                    BitMethodUse::Call => {
+                        self.peek(offset + 1) == "from_bits" && self.peek(offset + 2) == "("
+                    }
+                    BitMethodUse::MapCallback => {
+                        matches!(self.peek(offset + 1), "to_bits" | "from_bits")
+                            && matches!(self.peek(offset + 2), "," | ")")
+                    }
+                }
+        };
+        let offset = start + 1;
+        if method_at(offset) {
+            let head = self.peek(start);
+            let method = self.peek(offset + 1);
+            let bindings = self.qualified_heads.get(head).copied().unwrap_or_default();
+            let has_extern = if method == "to_bits" {
+                bindings.extern_methods.to_bits
+            } else {
+                bindings.extern_methods.from_bits
+            };
+            let visible_extern = has_extern
+                && (self.forward_callables
+                    || self
+                        .visible_names
+                        .contains_key(&format!("{head}::{method}")));
+            let associated = !visible_extern
+                && (bindings.is_type
+                    || self.has_type_parameter(head)
+                    || self.visible_name(head) == Some(NameKind::LocalType));
+            return associated.then_some(self.pos + offset);
+        }
+        let mut offset = self.qualified_tail_offset(start);
+        if self.peek(offset) == "<" {
+            offset = self.struct_arguments_end(self.pos + offset)? + 1 - self.pos;
+        }
+        method_at(offset).then_some(self.pos + offset)
+    }
+
+    /// A simple head must leave the method's separator unconsumed.
+    fn bit_method_owner(&mut self, separator: usize) -> Result<ParsedType, String> {
+        if self.pos + 1 == separator {
+            let name = self.take_identifier(is_value_identifier)?;
+            if self.in_discarded_function_dimension() {
+                self.record_overwritten_type(&name)?;
+            }
+            Ok(ParsedType {
+                value: Type::Named(name),
+                depth: 0,
+            })
+        } else {
+            self.type_atom(self.dslx_value_grammar())
+        }
+    }
+
     /// Elaborate an associated method reference as a typed unary map lambda.
-    fn map_to_bits(
+    fn map_bit_method(
         &mut self,
         target: String,
         iterable: ParsedExpr,
         separator: usize,
     ) -> Result<ParsedExpr, String> {
-        let receiver = if self.pos + 1 == separator {
-            ParsedType {
-                value: Type::Named(self.take_identifier(is_value_identifier)?),
-                depth: 0,
-            }
-        } else {
-            self.type_atom(self.dslx_value_grammar())?
-        };
+        let owner = self.bit_method_owner(separator)?;
         self.expect("::")?;
-        self.expect("to_bits")?;
+        let name = self.take_identifier(is_function_identifier)?;
         let (iterable, height) = iterable.into_iterable();
-        // Only the generated body sees this binder. The receiver type and
-        // iterable still resolve in the surrounding scope.
-        let parameter = "receiver".to_owned();
+        let (parameter_type, types) = if name == "to_bits" {
+            (Some(owner.value), Vec::new())
+        } else {
+            (None, vec![owner.value])
+        };
+        let parameter = MAP_BITS_ELEMENT_NAME.to_owned();
         self.compose(
-            height.max(receiver.depth).max(2),
+            height.max(owner.depth).max(2),
             Expr::Map(Box::new(MapExpr {
                 target,
                 iterable,
-                parameter_type: Some(receiver.value),
+                parameter_type,
                 result_type: None,
                 body: Expr::TypeBuiltin {
-                    name: "to_bits".to_owned(),
-                    types: Vec::new(),
+                    name,
+                    types,
                     args: vec![Expr::Name(parameter.clone())],
                 },
                 parameter,
@@ -5746,15 +5843,7 @@ impl<'s> Parser<'s> {
             };
             index = after;
         } else if is_value_identifier(self.peek(0)) {
-            index += 1;
-            if self.tokens[index].text == "::" && self.tokens[index + 1].text != "<" {
-                index += 2;
-            }
-            if self.tokens.get(index).is_some_and(|t| t.text == "::")
-                && self.tokens[index + 1].text == "<"
-            {
-                index += 1;
-            }
+            index = self.pos + self.qualified_tail_offset(0);
             if self.tokens.get(index).is_some_and(|t| t.text == "<") {
                 let Some(end) = self.struct_arguments_end(index) else {
                     return false;
@@ -9552,6 +9641,85 @@ fn pack(x: Sample) -> (u8, u8) { (x.to_bits(), to_bits(x)) }
             "fn f(x: Sample) -> u8 { x.to_bits(x) }",
         ] {
             assert!(parse_module(source).is_err(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn derived_from_bits_preserves_fields_and_ordinary_calls() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+#[derive(FromBits, ToBits)]
+struct S { from_bits: u8 }
+#[derive(FromBits)] struct Decode { v: u8 }
+fn from_bits(x: u8) -> u8 { x }
+fn unpack(x: u8) -> (u8, u8, u8) {
+    (S::from_bits(x).from_bits, from_bits(x), helpers::from_bits(x))
+}
+fn generic<T: type>(x: u8) -> T { T::from_bits(x) }
+extern fn S::from_bits(x: u8) -> u8;
+block ordinary(clk, x: u8) -> u8 { S::from_bits(x) }
+"#,
+        )?;
+        assert!(module.structs[0].derives_to_bits && module.structs[0].derives_from_bits);
+        assert!(!module.structs[1].derives_to_bits && module.structs[1].derives_from_bits);
+        let Expr::Tuple(values) = &module.functions[1].body else {
+            panic!("expected three calls");
+        };
+        let Expr::Field { value, name } = &values[0] else {
+            panic!("expected a field projection");
+        };
+        assert_eq!(name, "from_bits");
+        for (call, target) in [(value.as_ref(), "S"), (&module.functions[2].body, "T")] {
+            assert!(matches!(call, Expr::TypeBuiltin { name, types, args }
+                if name == "from_bits" && types == &[Type::Named(target.into())]
+                && args == &names(["x"])));
+        }
+        assert!(matches!(&values[1], Expr::Call { name, .. } if name == "from_bits"));
+        assert!(matches!(&values[2], Expr::Call { name, .. } if name == "helpers::from_bits"));
+        assert!(
+            matches!(&module.blocks[0].output, Expr::Call { name, .. } if name == "S::from_bits")
+        );
+        for source in [
+            "#[derive(FromBits)] type Alias = u8;",
+            "#[derive(FromBits,)] struct S {}",
+            "#[derive(FromBits)] #[derive(ToBits)] struct S {}",
+            "#[derive(ToBits, Other)] struct S {}",
+        ] {
+            assert!(parse_module(source).is_err(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn associated_from_bits_call_and_map_keep_the_same_specialization() -> Result<(), String> {
+        let module = parse_module(
+            r#"
+use lib;
+fn decode(x: u8) -> lib::Pair<3, 5> { lib::Pair<3, 5>::from_bits(x) }
+fn many(xs: u8[2]) -> lib::Pair<3, 5>[2] { map(xs, ((lib::Pair::<3, 5>::from_bits))) }
+"#,
+        )?;
+        let Expr::Map(map) = &module.functions[1].body else {
+            panic!("expected associated function");
+        };
+        assert!(map.parameter_type.is_none());
+        for (call, argument) in [
+            (&module.functions[0].body, "x"),
+            (&map.body, map.parameter.as_str()),
+        ] {
+            let Expr::TypeBuiltin { name, types, args } = call else {
+                panic!("expected a typed decoder");
+            };
+            assert_eq!(name, "from_bits");
+            assert_eq!(
+                types,
+                &[Type::Applied {
+                    name: "lib::Pair".into(),
+                    args: vec![3, 5]
+                }]
+            );
+            assert_eq!(args, &names([argument]));
         }
         Ok(())
     }

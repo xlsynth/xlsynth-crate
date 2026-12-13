@@ -114,6 +114,7 @@ impl OutlineGraph {
                                 name: canonical.clone(),
                                 public: public.is_some(),
                                 derives_to_bits: false,
+                                derives_from_bits: false,
                                 type_params: Vec::new(),
                                 value_parametrics: Vec::new(),
                                 fields,

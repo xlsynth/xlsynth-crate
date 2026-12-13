@@ -820,7 +820,9 @@ impl<'a> Graph<'a> {
     ) -> Result<Module, String> {
         let mut names = BTreeMap::new();
         let mut type_structs = BTreeMap::new();
-        if source.contains('<') || source.contains("to_bits") && source.contains("::") {
+        if source.contains('<')
+            || (source.contains("to_bits") || source.contains("from_bits")) && source.contains("::")
+        {
             for path in uses {
                 let head = path.binding().expect("validated use");
                 match &bindings[head] {
