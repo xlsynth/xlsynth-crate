@@ -99,6 +99,7 @@ pub const DELAY_BLOCK_BX: &str = include_str!("dslx/delay_block.bx");
 pub const DELAY_VALID_DSLX: &str = include_str!("dslx/delay_valid.x");
 pub const DELAY_VALID_BLOCK_BX: &str = include_str!("dslx/delay_valid_block.bx");
 pub const DELAY_VALID_NR_BLOCK_BX: &str = include_str!("dslx/delay_valid_nr_block.bx");
+pub const PIPELINE_CHECK_BX: &str = include_str!("dslx/pipeline_check.bx");
 pub const ECC_SED_DECODER_DSLX: &str = include_str!("dslx/ecc_sed_decoder.x");
 pub const ECC_SED_DECODER_BLOCK_BX: &str = include_str!("dslx/ecc_sed_decoder_block.bx");
 pub const ECC_SED_ENCODER_DSLX: &str = include_str!("dslx/ecc_sed_encoder.x");
@@ -707,6 +708,14 @@ pub fn delay_valid_nr_block_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/delay_valid_nr_block.bx"
+    ))
+}
+
+/// Returns the BX module for checking fixed-latency pipeline results.
+pub fn pipeline_check_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/pipeline_check.bx"
     ))
 }
 
