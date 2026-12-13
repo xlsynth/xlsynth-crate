@@ -1,0 +1,76 @@
+import Generated
+
+open _root_ renaming Repr -> L.Repr
+local notation "L.BitVec" => _root_.BitVec
+local notation "L.True" => _root_.True
+local notation "L.Vector" => _root_.Vector
+local notation "L.Vector.map" => _root_.Vector.map
+
+namespace XlsReadable
+
+structure State where
+  Constructors.mk ::
+  deriving L.Repr
+
+structure Input where
+  Constructors.mk ::
+  «w» : XLS.«words».«Public»
+  «r» : L.Vector (XLS.«words».«Private») 2
+  deriving L.Repr
+
+abbrev Output := L.BitVec 8
+abbrev Assertions := XlsBlock.Assertions
+
+structure Evaluation where
+  Constructors.mk ::
+  next : State
+  output : Output
+  assertions : Assertions
+  deriving L.Repr
+
+def encodeState (q : State) : XlsBlock.State :=
+  {  }
+
+def decodeState (q : XlsBlock.State) : State :=
+  {  }
+
+def encodeInput (x : Input) : XlsBlock.Input :=
+  { «w» := (XlsCodec.«words::Public».encode (x.«w»)), «r» := (L.Vector.map (fun item => (XlsCodec.«words::Private».encode (item))) (x.«r»)) }
+
+def encodeOutput (x : Output) : XlsBlock.Output :=
+  { «out» := (x) }
+
+def decodeInput (x : XlsBlock.Input) : Input :=
+  { «w» := (XlsCodec.«words::Public».decode (x.«w»)), «r» := (L.Vector.map (fun item => (XlsCodec.«words::Private».decode (item))) (x.«r»)) }
+
+def decodeOutput (x : XlsBlock.Output) : Output :=
+  x.«out»
+
+def encodeAssertions (x : Assertions) : XlsBlock.Assertions := x
+def decodeAssertions (x : XlsBlock.Assertions) : Assertions := x
+
+def encodeEvaluation (e : Evaluation) : XlsBlock.Evaluation :=
+  ⟨encodeState e.next, encodeOutput e.output, encodeAssertions e.assertions⟩
+def decodeEvaluation (e : XlsBlock.Evaluation) : Evaluation :=
+  ⟨decodeState e.next, decodeOutput e.output, decodeAssertions e.assertions⟩
+
+def eval (q : State) (x : Input) : Evaluation :=
+  decodeEvaluation (_root_.XlsBlock.eval (encodeState q) (encodeInput x))
+
+theorem eval_eq_decoded (q : State) (x : Input) :
+    eval q x = decodeEvaluation (_root_.XlsBlock.eval (encodeState q) (encodeInput x)) := rfl
+
+def step (q : State) (x : Input) : State := (eval q x).next
+def observe (q : State) (x : Input) : Output := (eval q x).output
+def assertions (q : State) (x : Input) : Assertions := (eval q x).assertions
+
+def assertionsHold (q : State) (x : Input) : Prop :=
+  let checks := assertions q x
+  L.True
+
+def reset (q : State) (x : Input) : Evaluation :=
+  eval q x
+
+end XlsReadable
+
+abbrev XLS.«design».«demo» := _root_.XlsReadable.eval

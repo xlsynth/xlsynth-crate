@@ -424,9 +424,10 @@ pub type Entries = Private[2];
         // Lean treats Public and Private as equal. Only the direct port
         // names Public, even when BX uses that name for the checked struct.
         if pins == private_pins {
-            let generated = bundle_file(&bundle, "ReadableGenerated.lean");
-            assert!(generated.contains("«w» : XLS.«words».«Public»"));
-            assert!(generated.contains("«r» : L.Vector (XLS.«words».«Private») 2"));
+            pretty_assertions::assert_eq!(
+                bundle_file(&bundle, "ReadableGenerated.lean"),
+                include_str!("goldens/imported_array_aliases.txt")
+            );
         }
         bundle.files.push((
             "Client.lean".into(),
