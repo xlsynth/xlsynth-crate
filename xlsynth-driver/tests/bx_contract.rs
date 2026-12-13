@@ -206,28 +206,9 @@ pub struct Envelope<T> {
         "use bus; extern block delay(clk, rst, id: bus::LaneId) -> bus::Envelope<bus::Tag>;",
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
-    // Lean accepts all three spellings as BitVec 9. Check the declarations
-    // themselves before asking Lean to elaborate the same interface.
-    for fields in [
-        r#"  «lane» : «LaneId»
-  «tag» : «Tag»
-  «raw» : L.BitVec 9
-  «valid» : L.BitVec 1
-  «offset» : L.BitVec 9
-"#,
-        r#"  «lane» : «LaneId»
-  «tag» : «Tag»
-  «raw» : L.BitVec 9
-  «packet» : XLS.«protocol».«Packet»
-  «remote» : XLS.«protocol».«Tag»
-"#,
-        "  «id» : _root_.XLS.«bus».«LaneId»\n",
-    ] {
-        assert!(
-            interface.contains(fields),
-            "missing:\n{fields}\n{interface}"
-        );
-    }
+    // Lean treats LaneId, Tag and bare u9 as BitVec 9. The golden also checks
+    // which name the generator uses on each field.
+    compare_golden_text(&interface, "tests/bx_imported_field_aliases.golden.txt");
     fs::write(
         root.join("Interface.lean"),
         format!(
