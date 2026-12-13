@@ -36,6 +36,7 @@ pub(crate) use builtin_calls::{BUILTIN_PREFIX, is_call_builtin};
 mod callables;
 mod counted_for;
 mod enums;
+mod from_bits;
 mod function_specializations;
 mod generic_blocks;
 mod generic_inputs;
@@ -1797,6 +1798,9 @@ struct TypeShape {
     /// Sum of the IR type sizes of fields projected by a recursive tuple
     /// select. Array leaves are selected as single wires.
     projected_type_nodes: usize,
+    /// Sum of the result type sizes when constructing every aggregate and
+    /// scalar individually, including each array element in a derived decoder.
+    constructor_work: usize,
     /// Nodes in the source type copied during substitution.
     source_nodes: usize,
     /// Bytes in nominal names retained when this type is copied.
@@ -2115,6 +2119,7 @@ impl TypeShape {
         depth: 0,
         ir_nodes: 1,
         projected_type_nodes: 0,
+        constructor_work: 1,
         source_nodes: 1,
         name_bytes: 0,
     };
@@ -2159,6 +2164,10 @@ impl TypeShape {
                     depth: child.depth + 1,
                     ir_nodes: child.ir_nodes.saturating_add(1),
                     projected_type_nodes: 0,
+                    constructor_work: child
+                        .ir_nodes
+                        .saturating_add(1)
+                        .saturating_add(size.saturating_mul(child.constructor_work)),
                     source_nodes: child.source_nodes.saturating_add(1),
                     name_bytes: child.name_bytes,
                 }
@@ -2238,6 +2247,12 @@ impl TypeShape {
                 .checked_add(child.flat_bits)
                 .ok_or("packed type width overflow")?;
             shape.ir_nodes = shape.ir_nodes.saturating_add(child.ir_nodes);
+            // Each field contributes both its own construction and its
+            // copy in the resulting tuple's type.
+            shape.constructor_work = shape
+                .constructor_work
+                .saturating_add(child.ir_nodes)
+                .saturating_add(child.constructor_work);
             shape.projected_type_nodes = shape
                 .projected_type_nodes
                 .saturating_add(child.ir_nodes)
@@ -2668,6 +2683,7 @@ fn check_sources_impl(
             name: def.name.clone(),
             public: def.public,
             derives_to_bits: def.derives_to_bits,
+            derives_from_bits: def.derives_from_bits,
             // Reserve local indices before reflection appends imported layouts.
             fields: Vec::new(),
             value_parametrics: Vec::new(),

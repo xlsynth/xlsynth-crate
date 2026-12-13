@@ -424,6 +424,79 @@ fn assert_import_rejected(module: &str, body: &str, result: &str, options: &Impo
 }
 
 #[test]
+fn imported_from_bits_uses_the_specialized_dslx_layout() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "wire.x",
+        r#"
+pub enum Flag : u1 { OFF = 0, ON = 1 }
+#[derive(ToBits, FromBits)]
+pub struct Word<N: u32> { value: uN[N] }
+#[derive(FromBits)]
+pub struct Header { flag: Flag, words: Word<3>[2] }
+pub type Alias = Header;
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    check_source_with_options(
+        r#"
+use wire;
+use wire::Header;
+#[derive(ToBits, FromBits)]
+struct Foo<N: u32> { flag: wire::Flag, words: wire::Word<N>[2] }
+const F = Foo<3>::from_bits(u7:0b1_010_110);
+const_assert!(F.flag == wire::Flag::ON);
+const_assert!(F.words[0].value == 2 && F.words[1].value == 6);
+const_assert!(Foo<4>::from_bits(u9:0x182).to_bits() == u9:0x182);
+const H: Header = wire::Alias::from_bits(F.to_bits());
+const_assert!(H.words == F.words && H.flag == F.flag);
+const_assert!(wire::Word<3>::from_bits(u3:6) == H.words[1]);
+"#,
+        &options,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn imported_from_bits_does_not_replace_handwritten_or_shadowed_decoders()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    let options = search_paths(&[root.path()]);
+    for (traits, extra) in [
+        ("FromBits", "trait FromBits {}"),
+        (
+            "FromBits",
+            "impl S { fn from_bits(x: u8) -> Self { S { a: !x } } }",
+        ),
+        ("Unknown, FromBits", ""),
+        (
+            "ToBits, FromBits",
+            "trait ToBits { fn from_bits(x: u8) -> Self; }",
+        ),
+        (
+            "FromBits, ToBits",
+            "impl S { fn to_bits(self) -> u8 { !self.a } }",
+        ),
+    ] {
+        let native =
+            format!("#![feature(traits)]\n#[derive({traits})] pub struct S {{ a: u8 }}\n{extra}");
+        write_module(root.path(), "records.x", &native)?;
+        check_source_with_options("use records; fn get(s: records::S) -> u8 { s.a }", &options)?;
+        let error = check_source_with_options(
+            "use records; fn unpack(x: u8) -> records::S { records::S::from_bits(x) }",
+            &options,
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("does not derive FromBits"),
+            "{native}\n{error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn imported_to_bits_uses_native_trait_resolution() -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
     let options = search_paths(&[root.path()]);

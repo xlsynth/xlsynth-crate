@@ -139,9 +139,8 @@ pub(crate) struct ImportedTypeDeclarations {
     pub(crate) sums: BTreeSet<String>,
     pub(crate) struct_parametrics: BTreeMap<String, WrittenStructTemplate>,
     pub(crate) function_signatures: BTreeMap<String, WrittenFunctionSignature>,
-    /// Structs whose derive list names ToBits and whose impl permits the
-    /// method.
-    pub(crate) derives_to_bits: BTreeMap<String, ToBitsDerive>,
+    /// Bit conversions available from each struct's derive list.
+    pub(crate) bit_derives: BTreeMap<String, BitDerives>,
 }
 
 impl ImportedTypeDeclarations {
@@ -231,6 +230,52 @@ fn supported_type(ty: &Type) -> bool {
 pub(crate) enum ToBitsDerive {
     Builtin,
     CheckNative,
+}
+
+/// Bit conversions that BX can supply for a reflected DSLX declaration.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BitDerives {
+    pub(crate) to_bits: Option<ToBitsDerive>,
+    pub(crate) from_bits: bool,
+}
+
+impl BitDerives {
+    /// The pinned compiler accepts FromBits in declarations but cannot
+    /// instantiate it. BX can decode layouts when all traits are known.
+    fn from_list(args: &[Token<'_>]) -> Option<Self> {
+        let builtin = args
+            .iter()
+            .all(|t| matches!(t.text, "," | "ToBits" | "FromBits"));
+        let to_bits = args
+            .iter()
+            .any(|t| t.text == "ToBits")
+            .then_some(if builtin {
+                ToBitsDerive::Builtin
+            } else {
+                // DSLX can resolve other traits such as module-local markers.
+                ToBitsDerive::CheckNative
+            });
+        let from_bits = builtin && args.iter().any(|t| t.text == "FromBits");
+        (to_bits.is_some() || from_bits).then_some(Self { to_bits, from_bits })
+    }
+
+    /// A handwritten function conflicts with the whole derive list. Ignore
+    /// names in nested scopes such as function-local type aliases.
+    fn conflicts(self, tokens: &[Token<'_>]) -> bool {
+        let mut braces = 0;
+        tokens.windows(2).any(|pair| {
+            match pair[0].text {
+                "{" => braces += 1,
+                "}" => braces -= 1,
+                "fn" | "type" | "const" if braces == 1 => {
+                    return self.to_bits.is_some() && pair[1].text == "to_bits"
+                        || self.from_bits && pair[1].text == "from_bits";
+                }
+                _ => { /* Other tokens neither open scopes nor declare members. */ }
+            }
+            false
+        })
+    }
 }
 
 pub(crate) fn outline_import(
@@ -376,8 +421,9 @@ fn parse_outline_with_functions<'s>(
     let mut module = DslxOutline::default();
     let mut uses = Vec::new();
     let mut pending_domain = None;
-    let mut pending_to_bits = None;
+    let mut pending_derives = None;
     let mut local_to_bits_trait = false;
+    let mut local_from_bits_trait = false;
     while !parser.peek(0).is_empty() {
         if parser.eat("#") {
             if let Some(imported) = &mut imported {
@@ -400,21 +446,12 @@ fn parse_outline_with_functions<'s>(
                 && open.text == "("
                 && close.text == ")"
             {
-                // DSLX validates every trait in a derive list when the method
-                // is used. Other traits may be valid module-local markers.
-                if args.iter().any(|t| t.text == "ToBits") {
-                    pending_to_bits =
-                        Some(if args.iter().all(|t| matches!(t.text, "," | "ToBits")) {
-                            ToBitsDerive::Builtin
-                        } else {
-                            ToBitsDerive::CheckNative
-                        });
-                }
+                pending_derives = BitDerives::from_list(args);
             }
             continue;
         }
         let domain = pending_domain.take();
-        let derives_to_bits = pending_to_bits.take();
+        let derives = pending_derives.take();
         let public = parser.eat("pub");
         let declaration_position = parser.position_at(parser.tokens[parser.pos].start);
         if let Some(imported) = &mut imported {
@@ -479,8 +516,8 @@ fn parse_outline_with_functions<'s>(
                         OutlineKind::Alias(ty)
                     }
                     "struct" => {
-                        if let (Some(derive), Some(imported)) = (derives_to_bits, &mut imported) {
-                            imported.derives_to_bits.insert(name.clone(), derive);
+                        if let (Some(derives), Some(imported)) = (derives, &mut imported) {
+                            imported.bit_derives.insert(name.clone(), derives);
                         }
                         parser.expect("{")?;
                         let fields = parser.list("}", |p| {
@@ -616,17 +653,16 @@ fn parse_outline_with_functions<'s>(
                 }
                 let start = parser.pos;
                 parser.skip_outline_item(true)?;
-                // Only direct impl members can conflict with the generated
-                // method. A nested function-local type or constant is harmless.
                 if let Some(imported) = &mut imported
-                    && imported.derives_to_bits.contains_key(&owner)
-                    && impl_declares_to_bits(&parser.tokens[start..parser.pos])
+                    && let Some(derives) = imported.bit_derives.get(&owner)
+                    && derives.conflicts(&parser.tokens[start..parser.pos])
                 {
-                    imported.derives_to_bits.remove(&owner);
+                    imported.bit_derives.remove(&owner);
                 }
             }
             "trait" => {
                 local_to_bits_trait |= parser.peek(1) == "ToBits";
+                local_from_bits_trait |= parser.peek(1) == "FromBits";
                 parser.skip_outline_item(true)?;
             }
             "const" => {
@@ -644,28 +680,18 @@ fn parse_outline_with_functions<'s>(
     // Native trait lookup checks named traits of the declaring module before
     // builtin stubs, independent of source order. A use or import alias does
     // not declare a trait.
-    if local_to_bits_trait && let Some(imported) = imported {
-        imported
-            .derives_to_bits
-            .values_mut()
-            .for_each(|derive| *derive = ToBitsDerive::CheckNative);
+    if let Some(imported) = imported {
+        for derives in imported.bit_derives.values_mut() {
+            if local_to_bits_trait && derives.to_bits.is_some()
+                || local_from_bits_trait && derives.from_bits
+            {
+                derives.to_bits = derives.to_bits.map(|_| ToBitsDerive::CheckNative);
+                derives.from_bits = false;
+            }
+        }
     }
     module.uses = uses.into_iter().map(|path| path.components).collect();
     Ok(module)
-}
-
-/// An impl's value and type members share the generated method's name.
-fn impl_declares_to_bits(tokens: &[Token<'_>]) -> bool {
-    let mut braces = 0;
-    tokens.windows(2).any(|pair| {
-        match pair[0].text {
-            "{" => braces += 1,
-            "}" => braces -= 1,
-            "fn" | "type" | "const" if braces == 1 => return pair[1].text == "to_bits",
-            _ => { /* Other tokens do not open a scope or declare a member. */ }
-        }
-        false
-    })
 }
 
 /// DSLX accepts arbitrary strings for derived fuzz-domain names. Keep the

@@ -235,6 +235,8 @@ pub struct StructDef {
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
     /// receiver and nested field types are validated on use.
     pub derives_to_bits: bool,
+    /// The declaration requests an associated decoder for every bit pattern.
+    pub derives_from_bits: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Compile-time values in declaration order.
@@ -714,7 +716,7 @@ pub enum Expr {
     },
     /// An all-zero value of the specified type, including aggregate types.
     Zero(Type),
-    /// A DSLX builtin invocation or a derived `to_bits` method call.
+    /// A DSLX builtin invocation or a derived `to_bits` or `from_bits` call.
     TypeBuiltin {
         name: String,
         types: Vec<Type>,
@@ -1088,6 +1090,9 @@ pub struct FoldCallback {
 /// Hygienic arguments in the generated loop body for a named fold callback.
 pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
 pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
+
+/// A generated map argument must not shadow names in the decoder's type.
+pub(crate) const MAP_BITS_ELEMENT_NAME: &str = "$map_bits_element";
 
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]

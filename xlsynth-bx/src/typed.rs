@@ -209,6 +209,13 @@ impl CheckedEnum {
         self.values.len()
     }
 
+    /// Compare the distinct encodings with 2^width without shifting by a
+    /// potentially larger width than the host word.
+    pub(crate) fn covers_all_patterns(&self) -> bool {
+        let count = self.values.len();
+        count.is_power_of_two() && count.trailing_zeros() as usize == self.width
+    }
+
     pub(crate) fn contains(&self, value: &IrBits) -> bool {
         self.values.contains(value)
     }

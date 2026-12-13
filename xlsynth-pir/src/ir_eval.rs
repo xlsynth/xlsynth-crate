@@ -992,7 +992,7 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             }
         }
         ir::NodePayload::BitSlice { start, width, .. } => {
-            let arg_bits: IrBits = operand_values[0].to_bits().unwrap();
+            let arg_bits = operand_values[0].as_bits().unwrap();
             let bit_count = arg_bits.get_bit_count();
             assert!(
                 start.checked_add(width).is_some_and(|end| end <= bit_count),

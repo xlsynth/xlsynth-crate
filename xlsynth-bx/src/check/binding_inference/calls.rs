@@ -1296,6 +1296,26 @@ impl<'m> BindingInference<'_, 'm> {
     ) -> Term {
         match (name, types, args) {
             ("all_ones!", [ty], []) => self.concrete(ty),
+            ("from_bits", [target], [input]) => {
+                let result = self.concrete(target);
+                // A literal bound earlier in the function receives the same
+                // width as a literal written directly in the decoder call.
+                let mut remaining = crate::check::MAX_TYPE_SIZE;
+                let mut private = false;
+                let width = self
+                    .scalar_probe_type(result, &mut remaining, &mut private)
+                    .and_then(|ty| {
+                        let Type::Named(name) = ty else { return None };
+                        let structs = if private {
+                            &self.type_probe.as_ref()?.structs
+                        } else {
+                            &*self.structs
+                        };
+                        Some(structs.named_shape(&name).ok()?.flat_bits)
+                    });
+                self.require_bits(*input, Some(false), width);
+                result
+            }
             ("bit_count" | "element_count", [ty], []) => {
                 self.concrete(ty);
                 self.canonical(&Type::unsigned(32))
