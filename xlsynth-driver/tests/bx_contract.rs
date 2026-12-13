@@ -244,7 +244,7 @@ pub block pass(clk, x: u9) -> u9 {
         "use bus; pub block top(clk, x: u9) -> u9 { let y = bus::pass(x); y }",
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
-    assert!(interface.contains("  «id» : _root_.XLS.«bus».«Tag»\n"));
+    compare_golden_text(&interface, "tests/bx_retained_extern_interface.golden.txt");
     Ok(())
 }
 
