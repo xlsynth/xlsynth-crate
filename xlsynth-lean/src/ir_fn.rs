@@ -18,10 +18,13 @@ use xlsynth_pir::ir_utils::compact_and_toposort_in_place;
 use xlsynth_pir::ir_verify::verify_package;
 
 use crate::local_expr::{
-    LeanOperand, LocalRenderer, RenderError, bit_width, write_elaboration_limits,
+    LeanOperand, LocalRenderer, RenderError, bit_width, write_body_elaboration_limits,
 };
 use crate::support::write_file;
 use crate::{LeanError, LeanModuleName};
+
+mod arrays;
+mod partition;
 
 const MODULE_HEADER: &str = "-- SPDX-License-Identifier: Apache-2.0\nimport XlsynthLean.IR\n\n";
 
@@ -85,7 +88,20 @@ pub fn export_ir_function(
     let ns = module_name.lean_identifier();
     let mut source =
         format!("{MODULE_HEADER}namespace {ns}\nset_option linter.unusedVariables false\n\n");
-    write_elaboration_limits(&mut source, functions.iter().map(|f| &f.graph));
+    // A long chain is now several declarations. Parameter binders and
+    // Packed instances can still be large even for a short calculation.
+    write_body_elaboration_limits(
+        &mut source,
+        functions.iter().map(|f| {
+            let params = f.param_nodes().count() + 1;
+            let size = if f.nodes.len().saturating_sub(params) <= partition::MAX_LEAF_OPERATIONS {
+                f.nodes.len()
+            } else {
+                params.max(partition::MAX_LEAF_OPERATIONS)
+            };
+            (&f.graph, size)
+        }),
+    );
     for f in &functions {
         emit_function(&mut source, f, &|name| Ok(function_name(name)))?;
     }
@@ -214,11 +230,8 @@ fn check_supported(f: &IrFn, node: &Node) -> Result<(), LeanError> {
     })
 }
 
-/// Emits a verified function in dependency order with one typed let per
-/// computation.
-///
-/// Each operand refers to its producer's binding by node ID. Two invokes of the
-/// same callee with identical operands still bind distinct results.
+/// Emit a verified function in dependency order. Each invoke has its own
+/// binding, even when two applications share the same callee and operands.
 pub(crate) fn emit_function(
     out: &mut String,
     f: &IrFn,
@@ -231,49 +244,309 @@ pub(crate) fn emit_function(
         .map(|p| format!(" (n{} : {})", p.text_id, renderer.lean_type(&p.ty)))
         .collect::<String>();
     let result_type = renderer.lean_type(&f.ret_ty);
-    let name = |r: NodeRef| LeanOperand::Atom(format!("n{}", f.get_node(r).text_id));
-    writeln!(out, "def {function}{signature} : {result_type} :=").unwrap();
-    for (index, n) in f.nodes.iter().enumerate() {
-        let e = match &n.payload {
-            P::Nil | P::Param => continue,
-            P::Map { array, to_apply } => {
-                format!(
-                    "Vector.map {} {}",
-                    callee_name(to_apply)?,
-                    name(*array).into_argument()
-                )
-            }
-            P::Invoke { to_apply, operands } => {
-                invoke_expr(callee_name(to_apply)?, operands.iter().copied().map(name))
-            }
-            _ => renderer
-                .local_rhs(f, NodeRef { index }, |r| {
-                    Ok::<_, std::convert::Infallible>(name(r))
-                })
-                .map_err(|error| match error {
-                    RenderError::Unsupported => LeanError::UnsupportedIr {
-                        function: f.name.clone(),
-                        op: n.payload.get_operator().to_owned(),
-                        id: n.text_id,
-                        reason: "no word-level translation",
-                    },
-                    RenderError::Invalid(reason) => LeanError::InvalidIr(reason),
-                    RenderError::Operand(never) => match never {},
-                })?,
-        };
-        let ty = renderer.lean_type(&n.ty);
-        writeln!(out, "  let n{} : {ty} := {e}", n.text_id).unwrap();
+    let header = format!("def {function}{signature} : {result_type} :=\n");
+    let (scheduled, operations) = arrays::schedule(f)?;
+    if operations.len() > partition::GROUPS_PER_LEAF {
+        return partition::emit(out, scheduled, callee_name, &function, &header, &operations);
     }
-    let result = f.ret_node_ref.expect("verified return");
-    writeln!(out, "  {}\n", name(result).into_argument()).unwrap();
+    let f = scheduled.as_ref();
+    let local = |r: NodeRef| format!("n{}", f.get_node(r).text_id);
+    out.push_str(&header);
+    emit_bindings(out, f, &operations, callee_name, &local, &|_| None)?;
+    writeln!(out, "  {}\n", local(f.ret_node_ref.unwrap())).unwrap();
     Ok(())
+}
+
+/// Emit the local bindings of one definition.
+fn emit_bindings(
+    out: &mut String,
+    f: &IrFn,
+    operations: &[NodeRef],
+    callee_name: &dyn Fn(&str) -> Result<String, LeanError>,
+    variable: &dyn Fn(NodeRef) -> String,
+    table: &dyn Fn(NodeRef) -> Option<String>,
+) -> Result<(), LeanError> {
+    for &reference in operations {
+        out.push_str("  ");
+        emit_binding(out, f, reference, callee_name, variable, table)?;
+        out.push('\n');
+    }
+    Ok(())
+}
+
+fn emit_binding(
+    out: &mut String,
+    f: &IrFn,
+    reference: NodeRef,
+    callee_name: &dyn Fn(&str) -> Result<String, LeanError>,
+    variable: &dyn Fn(NodeRef) -> String,
+    table: &dyn Fn(NodeRef) -> Option<String>,
+) -> Result<(), LeanError> {
+    let name = |r| LeanOperand::Atom(variable(r));
+    let n = f.get_node(reference);
+    let e = match &n.payload {
+        P::Map { array, to_apply } => {
+            format!(
+                "Vector.map {} {}",
+                callee_name(to_apply)?,
+                name(*array).into_argument()
+            )
+        }
+        P::Invoke { to_apply, operands } => {
+            invoke_expr(callee_name(to_apply)?, operands.iter().copied().map(name))
+        }
+        _ => {
+            let cases = table(reference).map(|items| format!("(List.toArray ({items} []))"));
+            local_rhs(f, reference, cases, name)?
+        }
+    };
+    let ty = LocalRenderer::Function.lean_type(&n.ty);
+    write!(out, "let {} : {ty} := {e}", variable(reference)).unwrap();
+    Ok(())
+}
+
+fn local_rhs(
+    f: &IrFn,
+    reference: NodeRef,
+    table: Option<String>,
+    operand: impl Fn(NodeRef) -> LeanOperand,
+) -> Result<String, LeanError> {
+    let n = f.get_node(reference);
+    LocalRenderer::Function
+        .local_rhs(f, reference, table, |r| {
+            Ok::<_, std::convert::Infallible>(operand(r))
+        })
+        .map_err(|error| match error {
+            RenderError::Unsupported => LeanError::UnsupportedIr {
+                function: f.name.clone(),
+                op: n.payload.get_operator().to_owned(),
+                id: n.text_id,
+                reason: "no word-level translation",
+            },
+            RenderError::Invalid(reason) => LeanError::InvalidIr(reason),
+            RenderError::Operand(never) => match never {},
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_expr::write_elaboration_limits;
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir::ir_utils::direct_function_references;
+
+    const FOLD_INPUTS: &str = "top fn f(w0: bits[8] id=1, a0: bits[8] id=2) -> bits[8] {";
+
+    // Save a batch of running words before folding them into the accumulator.
+    fn fold_source(inputs: &str, batch: usize, word_first: bool) -> String {
+        let mut ir = format!("package fold\n{inputs}\n");
+        let mut steps = String::new();
+        for i in 1..=192 {
+            let prev = i - 1;
+            let id = 2 * i + 1;
+            writeln!(ir, "w{i}: bits[8] = add(w{prev}, a0, id={id})").unwrap();
+            let args = if word_first {
+                format!("w{i}, a{prev}")
+            } else {
+                format!("a{prev}, w{i}")
+            };
+            let ret = if i == 192 { "ret " } else { "" };
+            writeln!(steps, "{ret}a{i}: bits[8] = xor({args}, id={})", id + 1).unwrap();
+            if i % batch == 0 || i == 192 {
+                ir.push_str(&steps);
+                steps.clear();
+            }
+        }
+        ir.push('}');
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let name = LeanModuleName::new("Fold").unwrap();
+        export_ir_function(&pkg, None, &name)
+            .unwrap()
+            .lean_source()
+            .to_owned()
+    }
+
+    #[test]
+    fn keep_fold_products_small_in_either_operand_order() {
+        let delayed = fold_source(FOLD_INPUTS, 192, false);
+        let immediate = fold_source(FOLD_INPUTS, 1, true);
+        for source in [delayed, immediate] {
+            assert!(source.contains("def xls_segment_"));
+            // The key, running word and accumulator fit in two pairs.
+            assert!(source.matches("def xls_pair_").count() <= 2);
+        }
+    }
+
+    #[test]
+    fn keep_batched_fold_when_result_order_would_delay_more_words() {
+        // Both orders exceed one group's width. Following the last word
+        // first would build all 192 before the first XOR, instead of 65.
+        let source = fold_source(FOLD_INPUTS, 65, true);
+        let (_, second) = source.split_once("def xls_segment_1_2 :").unwrap();
+        assert!(second.split("\n\n").next().unwrap().contains(" ^^^ "));
+    }
+
+    #[test]
+    fn keep_call_order_even_when_the_fold_could_be_narrower() {
+        let inputs = "fn seed(x: bits[8] id=901) -> bits[8] {
+  ret s: bits[8] = neg(x, id=902)
+}
+fn key(x: bits[8] id=903) -> bits[8] {
+  ret k: bits[8] = not(x, id=904)
+}
+top fn f(x: bits[8] id=905) -> bits[8] {
+  w0: bits[8] = invoke(x, to_apply=seed, id=1)
+  a0: bits[8] = invoke(x, to_apply=key, id=2)";
+        let source = fold_source(inputs, 192, false);
+        let (_, body) = source.split_once("namespace ir_f\n").unwrap();
+        // A result-first traversal would visit the accumulator call first.
+        assert!(body.find("ir_seed").unwrap() < body.find("ir_key").unwrap());
+    }
+
+    #[test]
+    fn builds_ready_array_pieces_before_later_elements() {
+        // The suffix is ready before b. Both b and the result also need a.
+        let first = ["b"; 32].join(", ");
+        let last = ["a"; 33].join(", ");
+        let ir = format!(
+            "package pieces
+top fn f(x: bits[8] id=1) -> (bits[8][65], bits[8]) {{
+  a: bits[8] = neg(x, id=2)
+  b: bits[8] = not(a, id=3)
+  words: bits[8][65] = array({first}, {last}, id=4)
+  ret result: (bits[8][65], bits[8]) = tuple(words, a, id=5)
+}}"
+        );
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let name = LeanModuleName::new("Pieces").unwrap();
+        let module = export_ir_function(&pkg, None, &name).unwrap();
+        let (before, after) = module.lean_source().split_once("let n3 :").unwrap();
+        for len in [16, 17] {
+            assert!(before.contains(&format!("#[{}].toVector", vec!["n2"; len].join(", "))));
+        }
+        assert!(before.contains("_root_.Vector.append "));
+        assert!(after.contains(&format!("#[{}].toVector", ["n3"; 32].join(", "))));
+    }
+
+    #[test]
+    fn pack_an_array_with_its_last_producer_at_the_group_boundary() {
+        let mut ir = String::from("package lanes\ntop fn f(x: bits[8] id=1) -> bits[8][32] {\n");
+        let mut lanes = Vec::new();
+        for i in 0..32 {
+            writeln!(ir, "k{i}: bits[8] = literal(value={i}, id={})", 2 * i + 2).unwrap();
+            writeln!(ir, "v{i}: bits[8] = add(x, k{i}, id={})", 2 * i + 3).unwrap();
+            lanes.push(format!("v{i}"));
+        }
+        writeln!(
+            ir,
+            "ret row: bits[8][32] = array({}, id=66)\n}}",
+            lanes.join(", ")
+        )
+        .unwrap();
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let name = LeanModuleName::new("Lanes").unwrap();
+        let module = export_ir_function(&pkg, None, &name).unwrap();
+        // The array is the 65th binding. Splitting here would pass all
+        // 32 words to a second definition just to build the vector.
+        assert!(!module.lean_source().contains("def xls_segment_"));
+    }
+
+    #[test]
+    fn keep_single_use_constructors_with_their_inputs() {
+        // Two ordinary operations per element fill a group. The tuple or
+        // inner array should not force the last lanes into a second leaf.
+        for (ty, op) in [("(bits[8], bits[8])", "tuple"), ("bits[8][2]", "array")] {
+            let mut ir = format!("package lanes\ntop fn f(x: bits[8] id=1) -> {ty}[32] {{\n");
+            let mut lanes = Vec::new();
+            for i in 0..32 {
+                let id = 3 * i + 2;
+                writeln!(ir, "k{i}: bits[8] = literal(value={i}, id={id})").unwrap();
+                writeln!(ir, "v{i}: bits[8] = add(x, k{i}, id={})", id + 1).unwrap();
+                writeln!(ir, "p{i}: {ty} = {op}(k{i}, v{i}, id={})", id + 2).unwrap();
+                lanes.push(format!("p{i}"));
+            }
+            writeln!(
+                ir,
+                "ret row: {ty}[32] = array({}, id=98)\n}}",
+                lanes.join(", ")
+            )
+            .unwrap();
+            let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+            let name = LeanModuleName::new("Lanes").unwrap();
+            let module = export_ir_function(&pkg, None, &name).unwrap();
+            assert!(!module.lean_source().contains("def xls_segment_"));
+        }
+    }
+
+    #[test]
+    fn schedule_large_arrays_in_result_order_unless_they_can_have_effects() {
+        // The last producer feeds the first and last lanes. It should be
+        // emitted once, ahead of the first piece. Keep even unused values.
+        for call in [false, true] {
+            let mut ir = String::from(
+                "package backwards
+fn helper(x: bits[8] id=1) -> bits[8] {
+  ret n: bits[8] = neg(x, id=2)
+}
+top fn f(x: bits[8] id=3) -> bits[8][65] {
+  unused: bits[8] = not(x, id=4)
+",
+            );
+            let op = if call {
+                "invoke(x, to_apply=helper"
+            } else {
+                "neg(x"
+            };
+            let mut lanes = Vec::new();
+            for i in 0..64 {
+                writeln!(ir, "v{i}: bits[8] = {op}, id={})", i + 5).unwrap();
+                lanes.push(format!("v{i}"));
+            }
+            lanes.reverse();
+            writeln!(
+                ir,
+                "ret a: bits[8][65] = array({}, v63, id=69)\n}}",
+                lanes.join(", ")
+            )
+            .unwrap();
+            let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+            let (graph, order) = arrays::schedule(pkg.get_fn("f").unwrap()).unwrap();
+            let producers = order
+                .iter()
+                .map(|&r| graph.get_node(r).text_id)
+                .filter(|&id| id < 69)
+                .collect::<Vec<_>>();
+            let expected: Vec<_> = if call {
+                (4..=68).collect()
+            } else {
+                (4..=68).rev().collect()
+            };
+            assert_eq!(producers, expected);
+        }
+    }
+
+    #[test]
+    fn splitting_arrays_does_not_raise_lean_limits() {
+        // Counting the extra pieces and joins as original nodes would
+        // push this graph past the threshold for raising maxRecDepth.
+        let params = (0..128)
+            .map(|i| format!("x{i}: bits[8] id={}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut ir = format!("package limits\ntop fn f({params}) -> bits[8][2048] {{\n");
+        for i in 0..64 {
+            writeln!(ir, "a{i}: bits[8] = add(x{i}, x{}, id={})", i + 64, i + 129).unwrap();
+        }
+        let words = (0..2048)
+            .map(|i| format!("a{}", i % 64))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(ir, "ret words: bits[8][2048] = array({words}, id=193)\n}}").unwrap();
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let name = LeanModuleName::new("Limits").unwrap();
+        let module = export_ir_function(&pkg, None, &name).unwrap();
+        assert!(!module.lean_source().contains("set_option maxRecDepth"));
+    }
 
     #[test]
     fn enclosing_exporter_owns_limits_for_helpers_and_packed_wrapper() {
@@ -358,7 +631,7 @@ top block consumer(x: bits[4], a: bits[4][2], y: bits[8], ys: bits[8][2]) {
         // row binder named v0 would capture the caller's inner index.
         let update = package.get_fn("update").unwrap();
         let rhs = LocalRenderer::Block
-            .local_rhs(update, update.ret_node_ref.unwrap(), |r| {
+            .local_rhs(update, update.ret_node_ref.unwrap(), None, |r| {
                 Ok::<_, std::convert::Infallible>(LeanOperand::Atom(
                     update.get_node(r).name.clone().unwrap(),
                 ))

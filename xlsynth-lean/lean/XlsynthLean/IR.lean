@@ -27,6 +27,17 @@ theorem run_project (step : σ → ι → σ) (childStep : τ → κ → τ)
     exact (edge (run step initial xs t) (xs t)).trans
       (congrArg (fun q => childStep q (input (run step initial xs t) (xs t))) ih)
 
+/-- A group of local computations in one exported function. The input and
+output carry exactly the wires needed by later groups. Projecting the function
+inside a composition exposes its body to simplification under the input binder. -/
+structure Segment (α β : Type) where
+  run : α → β
+
+/-- Compose adjacent groups. Each child has its own input binder, so rewriting
+can simplify both bodies without substituting intermediate wire values. -/
+def joinAt {α β γ : Type} (x : α) (parts : (α → β) × (β → γ)) : γ :=
+  parts.2 (parts.1 x)
+
 /-- The LSB-first bit layout used at the evaluator boundary and by aggregate one-hot select. -/
 class Packed (α : Type) where
   width : Nat

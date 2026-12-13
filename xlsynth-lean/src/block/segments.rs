@@ -15,6 +15,7 @@ use xlsynth_pir::{
 };
 
 use super::{BlockContext, raw};
+use crate::segments::{Stage, bundle, bundle_reusing};
 
 /// Maximum number of graph computations emitted as nested lets in one leaf.
 ///
@@ -151,7 +152,7 @@ impl Segments {
         let types = (0..self.cuts.len())
             .map(|cut| self.cut_type(block, cut))
             .collect::<Result<Vec<_>>>()?;
-        for stage in self.stages() {
+        for stage in self.root().postorder() {
             writeln!(
                 out,
                 "def {} (w : {}){} : {} :=",
@@ -185,101 +186,6 @@ impl Segments {
         }
     }
 
-    /// Visit children before their parent so each emitted reference resolves in
-    /// Lean.
-    pub(super) fn stages(&self) -> Vec<Stage> {
-        fn visit(stage: Stage, ordered: &mut Vec<Stage>) {
-            if let Some((left, right)) = stage.children() {
-                visit(left, ordered);
-                visit(right, ordered);
-            }
-            ordered.push(stage);
-        }
-        let mut ordered = Vec::with_capacity(2 * self.leaves.len() - 1);
-        visit(self.root(), &mut ordered);
-        ordered
-    }
-}
-
-/// Half-open range of consecutive leaves evaluated by one Lean definition.
-#[derive(Clone, Copy)]
-pub(super) struct Stage {
-    pub(super) start: usize,
-    pub(super) end: usize,
-}
-
-impl Stage {
-    /// Name the stage by the half-open range of leaves it evaluates.
-    pub(super) fn name(self) -> String {
-        format!("xls_segment_{}_{}", self.start, self.end)
-    }
-
-    /// Split a non-leaf stage at the middle cut, which connects the two
-    /// children.
-    pub(super) fn children(self) -> Option<(Self, Self)> {
-        let mid = self.start + (self.end - self.start) / 2;
-        (mid != self.start).then_some((
-            Self {
-                start: self.start,
-                end: mid,
-            },
-            Self {
-                start: mid,
-                end: self.end,
-            },
-        ))
-    }
-}
-
-/// Render the balanced product of crossing wires, leaving each wire's XLS shape
-/// intact.
-fn bundle(
-    fields: &[NodeRef],
-    empty: &str,
-    separator: &str,
-    render: &impl Fn(NodeRef) -> Result<String>,
-) -> Result<String> {
-    bundle_reusing(fields, empty, separator, render, &|_| None)
-}
-
-/// Render a bundle, letting the caller supply a whole product for any matching
-/// subtree.
-fn bundle_reusing(
-    fields: &[NodeRef],
-    empty: &str,
-    separator: &str,
-    render: &impl Fn(NodeRef) -> Result<String>,
-    subtree: &impl Fn(&[NodeRef]) -> Option<String>,
-) -> Result<String> {
-    match fields {
-        [] => Ok(empty.to_string()),
-        [field] => render(*field),
-        _ => {
-            if let Some(existing) = subtree(fields) {
-                return Ok(existing);
-            }
-            let (left, right) = fields.split_at(fields.len() / 2);
-            Ok(format!(
-                "({}{}{})",
-                bundle_reusing(left, empty, separator, render, subtree)?,
-                separator,
-                bundle_reusing(right, empty, separator, render, subtree)?
-            ))
-        }
-    }
-}
-
-/// Pack ordered cut wires as a Lean value with the same nesting as `cut_type`.
-///
-/// An empty cut is unit and a singleton is the wire itself.
-pub(super) fn bundle_value(
-    fields: &[NodeRef],
-    render: impl Fn(NodeRef) -> Result<String>,
-) -> Result<String> {
-    bundle(fields, "()", ", ", &render)
-}
-
-impl Segments {
     /// Forward an unchanged product directly from the input when its wires
     /// occupy exactly the same balanced subtree in the output.
     pub(super) fn leaf_result(

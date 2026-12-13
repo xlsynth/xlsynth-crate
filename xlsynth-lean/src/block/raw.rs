@@ -22,8 +22,9 @@ use xlsynth_pir::{
 
 use crate::LeanModuleName;
 use crate::block::BlockContext;
-use crate::block::segments::{Segments, Stage, bundle_value, is_interface_projection, projection};
+use crate::block::segments::{Segments, is_interface_projection, projection};
 use crate::local_expr::{LeanOperand, LocalRenderer, RenderError, write_body_elaboration_limits};
+use crate::segments::{Stage, bundle_value};
 use crate::support::write_file;
 
 mod hierarchy;
@@ -1188,7 +1189,7 @@ fn node_expression(
         | NodePayload::AfterAll(_) => Ok("()".to_string()),
         NodePayload::Assert { token, .. } => Ok(operand(*token)?.into_argument()),
         other => LocalRenderer::Block
-            .local_rhs(graph, reference, operand)
+            .local_rhs(graph, reference, None, operand)
             .map_err(|error| match error {
                 RenderError::Operand(error) => error,
                 RenderError::Invalid(reason) => anyhow::anyhow!("{reason}"),
