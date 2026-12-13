@@ -14,6 +14,14 @@ operate directly on xlsynth-only extension ops. Any flow that hands IR to
 upstream XLS must first desugar the extension ops, or emit upstream-compatible
 FFI wrappers for flows that intentionally preserve an external-call boundary.
 
+Use `Package::emit_ir` to choose how a package crosses a tool boundary.
+`IrFormat::Pir` preserves extension syntax, like `Package::to_string()`.
+`IrFormat::XlsCompatible` lowers arithmetic extensions to ordinary XLS nodes.
+`IrFormat::XlsCompatibleWithFfi` preserves these operations through XLS
+optimization as FFI helpers. Both XLS formats reject external block bindings
+and bidirectional nets because upstream XLS cannot represent them.
+The original package remains available for further PIR transformations.
+
 The central implementation points are:
 
 - [Node payload definitions](../src/ir.rs)

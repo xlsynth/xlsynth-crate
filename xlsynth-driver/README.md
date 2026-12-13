@@ -434,7 +434,7 @@ xlsynth-driver gv2block \
 
 ### `bx2ir`: BX to Block IR
 
-Compiles a `.bx` file to an XLS block IR package on stdout. A BX pipeline
+Compiles a `.bx` file to a block IR package on stdout. A BX pipeline
 declares the registers between stages and can use blocks and functions from BX
 libraries or call imported DSLX functions for the combinational work. The emitted
 blocks inline function calls recursively and preserve block instances and registers.
@@ -458,6 +458,10 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
+- `--ir-format=xls-compatible` (default) emits IR for upstream XLS tools.
+  It lowers supported extension operations and reports an error for
+  unsupported constructs. Use `--ir-format=pir` to preserve PIR extensions
+  for xlsynth tools.
 - `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching

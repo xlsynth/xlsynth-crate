@@ -52,9 +52,9 @@ use xlsynth_mcmc::McmcStats as SharedMcmcStats;
 use xlsynth_mcmc::metropolis_accept;
 use xlsynth_mcmc::multichain::{ChainRole, ChainStrategy, SegmentOutcome, SegmentRunParams};
 use xlsynth_mcmc::multichain::{SegmentRunner, run_multichain};
-use xlsynth_pir::desugar_extensions::{self, ExtensionEmitMode};
 use xlsynth_pir::ir::FileTable as PirFileTable;
 use xlsynth_pir::ir::Fn as IrFn;
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir::Package as PirPackage;
 use xlsynth_pir::ir::PackageMember as PirPackageMember;
 use xlsynth_pir::ir::Type as PirType;
@@ -232,10 +232,10 @@ impl ExtensionCostingMode {
         }
     }
 
-    fn extension_emit_mode(self) -> ExtensionEmitMode {
+    fn ir_format(self) -> IrFormat {
         match self {
-            ExtensionCostingMode::Preserve => ExtensionEmitMode::AsFfiFunction,
-            ExtensionCostingMode::Desugar => ExtensionEmitMode::Desugared,
+            ExtensionCostingMode::Preserve => IrFormat::XlsCompatibleWithFfi,
+            ExtensionCostingMode::Desugar => IrFormat::XlsCompatible,
         }
     }
 }
@@ -531,11 +531,9 @@ pub(crate) fn optimize_pir_package_via_xls_with_extension_mode(
     top: &str,
     extension_costing_mode: ExtensionCostingMode,
 ) -> Result<PirPackage> {
-    let wrapped_ir_text = desugar_extensions::emit_package_with_extension_mode(
-        pkg,
-        extension_costing_mode.extension_emit_mode(),
-    )
-    .map_err(|e| anyhow::anyhow!("emit_package_with_extension_mode failed: {}", e))?;
+    let wrapped_ir_text = pkg
+        .emit_ir(extension_costing_mode.ir_format())
+        .map_err(|e| anyhow::anyhow!("IR emission failed: {}", e))?;
 
     let ir_pkg = IrPackage::parse_ir(&wrapped_ir_text, None)
         .map_err(|e| anyhow::anyhow!("IrPackage::parse_ir failed: {:?}", e))?;

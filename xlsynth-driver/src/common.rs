@@ -6,10 +6,27 @@ use std::io::Write;
 use std::process;
 use std::process::Command;
 use xlsynth_aug_opt::AugOptOptions;
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
+
+pub fn ir_format_arg() -> Arg {
+    Arg::new("ir-format")
+        .long("ir-format")
+        .value_parser(["xls-compatible", "pir"])
+        .default_value("xls-compatible")
+        .help("Emit IR for upstream XLS or preserve PIR extensions")
+}
+
+pub fn parse_ir_format(matches: &ArgMatches) -> IrFormat {
+    match matches.get_one::<String>("ir-format").map(String::as_str) {
+        Some("xls-compatible") => IrFormat::XlsCompatible,
+        Some("pir") => IrFormat::Pir,
+        _ => unreachable!("clap validates the IR format"),
+    }
+}
 
 /// Defines the shared node budget for commands that expand maps and loops for
 /// RTL.

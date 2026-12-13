@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::desugar_extensions::{ExtensionEmitMode, emit_package_with_extension_mode};
-use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::ir::{IrFormat, NodePayload};
 use xlsynth_pir::ir_eval::eval_fn;
 use xlsynth_pir::ir_parser::Parser;
 
@@ -60,7 +59,7 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
         let mut p = Parser::new(ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction).unwrap();
+    let wrapped = pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
         "expected ffi_proto attribute in wrapped text:\n{}",
@@ -91,8 +90,7 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
             .iter()
             .any(|n| matches!(n.payload, NodePayload::ExtCarryOut { .. }))
     );
-    let rewrapped =
-        emit_package_with_extension_mode(&wrapped_pkg, ExtensionEmitMode::AsFfiFunction).unwrap();
+    let rewrapped = wrapped_pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
     assert_eq!(rewrapped, wrapped);
 
     let xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped, None).expect("xls parse wrapped");
@@ -110,8 +108,7 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
     };
     assert_eq!(reparsed.members.len(), 1);
     assert!(reparsed.get_fn("__pir_ext__ext_carry_out__w8").is_none());
-    let rewrapped_xls =
-        emit_package_with_extension_mode(&reparsed, ExtensionEmitMode::AsFfiFunction).unwrap();
+    let rewrapped_xls = reparsed.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
     assert_eq!(rewrapped_xls, xls_text);
 }
 

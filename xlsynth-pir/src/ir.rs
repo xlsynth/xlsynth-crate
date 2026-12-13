@@ -1753,6 +1753,18 @@ pub enum MemberType {
     Block,
 }
 
+/// Textual IR to produce at a package boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrFormat {
+    /// Lossless PIR text, including extension operations and declarations.
+    Pir,
+    /// Upstream XLS IR with extension operations lowered to ordinary nodes.
+    XlsCompatible,
+    /// Upstream XLS IR with extension operations encoded as FFI helpers
+    /// so the PIR parser can recover them after XLS optimization.
+    XlsCompatibleWithFfi,
+}
+
 #[derive(Debug, Clone)]
 pub struct Package {
     pub name: String,

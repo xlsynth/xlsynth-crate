@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::desugar_extensions::{ExtensionEmitMode, emit_package_with_extension_mode};
-use xlsynth_pir::ir::{ExtNaryAddArchitecture, ExtNaryAddTerm, Fn, NodePayload};
+use xlsynth_pir::ir::{ExtNaryAddArchitecture, ExtNaryAddTerm, Fn, IrFormat, NodePayload};
 use xlsynth_pir::ir_eval::eval_fn;
 use xlsynth_pir::ir_parser::Parser;
 
@@ -270,7 +269,8 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         let mut p = Parser::new(ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction)
+    let wrapped = pkg
+        .emit_ir(IrFormat::XlsCompatibleWithFfi)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
@@ -327,9 +327,9 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         .count();
     assert_eq!(ext_count, 1, "expected ext_nary_add to be reconstructed");
 
-    let wrapped_again =
-        emit_package_with_extension_mode(&wrapped_pkg, ExtensionEmitMode::AsFfiFunction)
-            .expect("re-emit ffi-wrapped text");
+    let wrapped_again = wrapped_pkg
+        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .expect("re-emit ffi-wrapped text");
     assert_eq!(wrapped_again, wrapped);
 }
 
@@ -346,7 +346,8 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         let mut p = Parser::new(ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction)
+    let wrapped = pkg
+        .emit_ir(IrFormat::XlsCompatibleWithFfi)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("to_apply=__pir_ext__ext_nary_add__outw6__ops3_5_9"),
@@ -393,7 +394,8 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[4] id=3) -> bits[6] {
         let mut p = Parser::new(ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction)
+    let wrapped = pkg
+        .emit_ir(IrFormat::XlsCompatibleWithFfi)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains(
@@ -422,7 +424,8 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[4] id=3) -> bits[6] {
     let orig_terms = get_ext_nary_add_terms(pkg.get_fn("f").expect("fn f present"));
     assert_eq!(wrapped_terms, orig_terms);
     assert_eq!(
-        emit_package_with_extension_mode(&wrapped_pkg, ExtensionEmitMode::AsFfiFunction)
+        wrapped_pkg
+            .emit_ir(IrFormat::XlsCompatibleWithFfi)
             .expect("re-emit ffi-wrapped text"),
         wrapped
     );

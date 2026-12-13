@@ -2,7 +2,7 @@
 
 use xlsynth::IrPackage;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_package;
-use xlsynth_pir::desugar_extensions::emit_package_as_xls_ir_text;
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_prover::prover::prove_ir_equiv;
 use xlsynth_prover::prover::types::{AssertionSemantics, EquivParallelism, EquivResult, ProverFn};
@@ -21,7 +21,9 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         p.parse_and_validate_package().expect("parse/validate")
     };
 
-    let exported = emit_package_as_xls_ir_text(&pkg).expect("export desugaring");
+    let exported = pkg
+        .emit_ir(IrFormat::XlsCompatible)
+        .expect("export desugaring");
     assert!(
         !exported.contains("ext_nary_add"),
         "export should not contain ext_nary_add:\n{}",

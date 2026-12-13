@@ -6,12 +6,10 @@ use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
-use xlsynth_pir::desugar_extensions::{
-    ExtensionEmitMode, desugar_extensions_in_package, emit_package_with_extension_mode,
-};
+use xlsynth_pir::desugar_extensions::{desugar_extensions_in_graph, desugar_extensions_in_package};
 use xlsynth_pir::ir::{
-    Block, InstantiationKind, MemberType, NodePayload, OpaqueExternPort, OpaqueExternPortKind,
-    Package, PackageMember, Type,
+    Block, InstantiationKind, IrFormat, MemberType, NodePayload, OpaqueExternPort,
+    OpaqueExternPortKind, Package, PackageMember, Type,
 };
 use xlsynth_pir::ir_builder::FunctionBatch;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
@@ -962,6 +960,68 @@ top block parent() {
 }
 
 #[test]
+fn xls_formats_reject_external_block_bindings_without_dropping_them() {
+    for binding in [
+        "block=model, kind=behavioral_extern_block",
+        "module_name=vendor_cell, ports={}, kind=opaque_extern_block",
+    ] {
+        let text = format!(
+            "package bindings\n\nblock model() {{\n}}\n\ntop block wrapper() {{\n  instantiation u({binding})\n}}\n"
+        );
+        let package = Parser::new(&text).parse_and_verify_package().unwrap();
+        for format in [IrFormat::XlsCompatible, IrFormat::XlsCompatibleWithFfi] {
+            let error = package.emit_ir(format).unwrap_err().to_string();
+            assert!(error.contains("wrapper.u"), "{error}");
+        }
+        assert_eq!(package.emit_ir(IrFormat::Pir).unwrap(), text);
+    }
+}
+
+#[test]
+fn xls_emission_orders_dependencies_after_in_place_lowering() {
+    let mut package = Parser::new(
+        r#"package arithmetic
+
+top fn carry(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(a, b, c, id=4)
+}
+"#,
+    )
+    .parse_and_verify_package()
+    .unwrap();
+    desugar_extensions_in_graph(package.members[0].graph_mut()).unwrap();
+    assert!(!package.uses_pir_extensions());
+    for format in [IrFormat::XlsCompatible, IrFormat::XlsCompatibleWithFfi] {
+        let text = package.emit_ir(format).unwrap();
+        xlsynth::IrPackage::parse_ir(&text, None).unwrap();
+    }
+}
+
+#[test]
+fn xls_emission_allocates_extension_ids_across_the_package() {
+    let text = r#"package multi
+
+fn carry(a: bits[8] id=1, b: bits[8] id=2, c: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(a, b, c, id=4)
+}
+
+top block add(x: bits[8], y: bits[8], cin: bits[1], cout: bits[1]) {
+  x: bits[8] = input_port(name=x, id=5)
+  y: bits[8] = input_port(name=y, id=6)
+  cin: bits[1] = input_port(name=cin, id=7)
+  r: bits[1] = ext_carry_out(x, y, cin, id=8)
+  cout: () = output_port(r, name=cout, id=9)
+}
+"#;
+    let pkg = Parser::new(text).parse_and_verify_package().unwrap();
+    let exported = pkg.emit_ir(IrFormat::XlsCompatible).unwrap();
+    let lowered = Parser::new(&exported).parse_and_verify_package().unwrap();
+    assert!(!lowered.uses_pir_extensions());
+    assert_standard_package(&lowered);
+    assert_eq!(pkg.emit_ir(IrFormat::Pir).unwrap(), text);
+}
+
+#[test]
 fn extern_block_builder_keeps_named_parameter_overrides() {
     let mut package = BlockBuilder::new("model")
         .build_package("extern_models")
@@ -1576,11 +1636,8 @@ fn open_inout_keeps_its_interface_and_is_rejected_by_two_state_backends() {
             .expect("inout transition projection");
         assert!(error.contains("inout"), "{error}");
     }
-    for mode in [
-        ExtensionEmitMode::Desugared,
-        ExtensionEmitMode::AsFfiFunction,
-    ] {
-        let error = emit_package_with_extension_mode(&package, mode).unwrap_err();
+    for mode in [IrFormat::XlsCompatible, IrFormat::XlsCompatibleWithFfi] {
+        let error = package.emit_ir(mode).unwrap_err();
         assert!(error.to_string().contains("inout"), "{error}");
     }
 }
@@ -1644,12 +1701,10 @@ fn unobserved_private_net_read_is_unsupported_even_without_public_ports() {
         .err()
         .expect("transition projection must reject a private net");
     assert!(transition_error.contains(diagnostic), "{transition_error}");
-    for mode in [
-        ExtensionEmitMode::Desugared,
-        ExtensionEmitMode::AsFfiFunction,
-    ] {
+    for mode in [IrFormat::XlsCompatible, IrFormat::XlsCompatibleWithFfi] {
         assert!(
-            emit_package_with_extension_mode(&package, mode)
+            package
+                .emit_ir(mode)
                 .unwrap_err()
                 .to_string()
                 .contains(diagnostic)

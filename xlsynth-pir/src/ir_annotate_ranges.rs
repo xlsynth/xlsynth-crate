@@ -5,7 +5,6 @@ use std::cmp::Ordering;
 use crate::{IrBits, IrFormatPreference};
 use xlsynth::IrAnalysis;
 
-use crate::desugar_extensions;
 use crate::ir;
 use crate::ir_parser;
 use crate::ir_range_info::{Interval, IrRangeInfo};
@@ -94,8 +93,9 @@ pub fn annotate_ranges_in_package_ir_text(
         .map_err(|e| format!("PIR parse/validate failed: {e}"))?;
 
     // libxls does not understand PIR extensions; desugar before analysis.
-    desugar_extensions::desugar_extensions_in_package(&mut pir_package)
-        .map_err(|e| format!("desugar_extensions_in_package failed: {e}"))?;
+    pir_package
+        .prepare_for_emission(ir::IrFormat::XlsCompatible)
+        .map_err(|e| format!("preparing IR for libxls failed: {e}"))?;
 
     let top_fn_name: String = match top {
         Some(name) => name.to_string(),

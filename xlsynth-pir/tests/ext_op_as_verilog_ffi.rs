@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_pir::desugar_extensions::{ExtensionEmitMode, emit_package_with_extension_mode};
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser::{ParseOrValidateError, Parser};
 
 fn assert_wrapped_text_round_trips_via_pir(
@@ -24,8 +24,7 @@ fn assert_wrapped_text_round_trips_via_pir(
         "expected caller function '{}' to remain after parse",
         caller_name
     );
-    let wrapped_text =
-        emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction).unwrap();
+    let wrapped_text = pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
     assert_eq!(wrapped_text, ir_text);
     pkg
 }
@@ -129,8 +128,7 @@ fn caller(x: bits[4] id=3) -> bits[3] {
             caller.get_node(caller.ret_node_ref.unwrap()).payload,
             xlsynth_pir::ir::NodePayload::ExtClz { .. }
         ));
-        let emitted =
-            emit_package_with_extension_mode(&package, ExtensionEmitMode::AsFfiFunction).unwrap();
+        let emitted = package.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
         let round_trip = Parser::new(&emitted).parse_and_validate_package().unwrap();
         assert_eq!(round_trip.to_string(), package.to_string());
     }
