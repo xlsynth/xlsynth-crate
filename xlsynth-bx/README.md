@@ -1337,6 +1337,49 @@ binary versus one-hot detector, and parity machine with an unreachable state.
 Each harness imports the two DSLX step functions and compares their outputs
 on a shared input stream. [Observational equivalence case studies](../xlsynth-driver/examples/bx-observational-equivalence/README.md)
 
+### Comparing a fixed-latency pipeline with a function
+
+Use [`matches_after<N>`](../xlsynth-dslx-routines/src/dslx/pipeline_check.bx)
+in an invariant when the pipeline advances on every clock. Compute the
+reference result from the current inputs. The checker delays that result and
+the input valid bit by `N` cycles, including bubbles. It checks output validity
+on every sample, so dropping a result fails even if the pipeline never raises
+output valid. It compares the payload only when a result is due.
+
+For example, the [SECDED decoder proof](../xlsynth-dslx-routines/tests/pipeline_check_invariant.bx)
+compares a pipeline with input, syndrome and output registers against a
+pure DSLX function. The checker infers the payload type from the arguments.
+
+```text
+use ecc_secded_decoder::{Decoded, ecc_secded_decode};
+use ecc_secded_decoder_block::br_ecc_secded_decoder;
+use pipeline_check::matches_after;
+
+#[invariant]
+block three_stage_decoder(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let out = br_ecc_secded_decoder<5, true, true, true>(valid, data, parity);
+    let expected = ecc_secded_decode(data, parity);
+    let actual = Decoded<5> {
+        codeword: out.dec_codeword, ce: out.dec_error_ce, due: out.dec_error_due,
+        syndrome: out.dec_error_syndrome, data: out.dec_data,
+    };
+    let ok = matches_after<3>(valid, expected, out.dec_valid, actual);
+    ok
+}
+```
+
+Run the checked-in example from the repository root with a Bitwuzla-enabled driver.
+
+```shell
+xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/pipeline_check_invariant.bx \
+  --dslx-path xlsynth-dslx-routines/src/dslx --invariant three_stage_decoder
+```
+
+A reset edge clears pending validity. With `N = 0`, the checker compares the
+live signals even during reset. For a pipeline with backpressure, track
+accepted transactions and check the head through stalls as in the
+[flow buffer proof](../xlsynth-dslx-routines/tests/flow_buffer_invariant.bx).
+
 ### Clocked testing and proof glossary
 
 | Term | Meaning in BX |
@@ -1464,6 +1507,10 @@ takes precedence over a BX file with the same logical path. The driver also
 searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
+
+See [Using the BX routines](../xlsynth-dslx-routines/README.md#using-the-bx-routines)
+for how to get this repository's blocks and proof helpers and configure a
+project to import them.
 
 ### Using DSLX modules and members
 

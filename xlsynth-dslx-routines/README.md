@@ -1,5 +1,39 @@
 # xlsynth-dslx-routines
 
+## Using the BX routines
+
+The driver reads the [BX and DSLX library sources](src/dslx) from disk.
+Installing `xlsynth-driver` leaves these sources out. This workspace crate
+is unpublished and has no executable to install with `cargo install`.
+
+**From this checkout**, pass `--dslx-path xlsynth-dslx-routines/src/dslx`
+from the repository root. For example, the [pipeline proof](../xlsynth-bx/README.md#comparing-a-fixed-latency-pipeline-with-a-function)
+imports `use pipeline_check::matches_after;` to compare a block hierarchy with
+a pure function.
+
+**For another project**, pin a revision of
+[`xlsynth-crate`](https://github.com/xlsynth/xlsynth-crate) alongside the
+driver version you use. For example, keep a Git submodule at
+`third_party/xlsynth-crate` and put this in `xlsynth-toolchain.toml` in the
+directory where you run the driver.
+
+```toml
+[toolchain.dslx]
+dslx_path = ["third_party/xlsynth-crate/xlsynth-dslx-routines/src/dslx"]
+```
+
+You can also vendor the `src/dslx` directory and point `dslx_path` at that
+copy. Keep the `.bx` and `.x` files together because blocks can import both.
+If you only need [`pipeline_check.bx`](src/dslx/pipeline_check.bx), copy it
+beside your proof. It has no other imports. An explicit `--dslx-path`
+replaces the configured list for that invocation.
+
+**From Rust**, use a path or pinned Git dependency on this crate. Add
+`xlsynth_dslx_routines::dslx_dir()` to `ImportOptions::additional_search_paths`
+when the source tree is available. To ship the checker with a binary, write
+the embedded `xlsynth_dslx_routines::PIPELINE_CHECK_BX` to `pipeline_check.bx`
+in an import directory.
+
 ## Comparing DSLX routines with four-state RTL
 
 **The guarantee we want for a valid-guarded block is that, after reset, every valid observation is independent of uninitialized storage and invalid input payloads.** A register may hold an unknown word. What matters is whether that word can affect control or become visible as valid data, on this cycle or a later one.

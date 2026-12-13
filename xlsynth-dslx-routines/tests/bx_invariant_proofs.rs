@@ -44,6 +44,15 @@ fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn pipeline_check_matches_fixed_latency_transactions() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "pipeline_check_invariant",
+        &["same_cycle", "two_cycle_contract", "three_stage_decoder"],
+        NonZeroUsize::new(3).unwrap(),
+    )
+}
+
+#[test]
 fn ecc_secded_decoder_pipelines_received_words_and_errors() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "ecc_secded_decoder_invariant",
