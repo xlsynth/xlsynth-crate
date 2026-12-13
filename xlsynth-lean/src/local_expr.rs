@@ -2,7 +2,7 @@
 
 //! Lean expressions for local values in a PIR function or block graph.
 //!
-//! Function models use ordinary Lean operators and field notation. Block
+//! Function models use Lean's bit-vector operations and field notation. Block
 //! models also have source-named binders, so the renderer spells library
 //! operations explicitly using aliases supplied by the enclosing block file.
 
@@ -15,8 +15,8 @@ const VECTOR_LITERAL_LIMIT: usize = 64;
 
 /// A Lean operand with the grouping needed for a projection or operator.
 ///
-/// Function nodes refer to local bindings by name. A block equation can inline
-/// a whole expression, which needs parentheses when used as an operand.
+/// An expression substituted for a local binding needs parentheses when
+/// used as an operand.
 pub(crate) enum LeanOperand {
     Atom(String),
     Expression(String),
@@ -337,8 +337,9 @@ impl LocalRenderer {
     fn binary<E>(self, op: Binop, a: &str, b: &str, w: usize) -> Result<String, RenderError<E>> {
         let root = self.root();
         Ok(match op {
-            Binop::Add => self.infix("add", "+", a, b),
-            Binop::Sub => self.infix("sub", "-", a, b),
+            // Explicit word operations avoid repeated operator resolution.
+            Binop::Add => format!("{root}BitVec.add {a} {b}"),
+            Binop::Sub => format!("{root}BitVec.sub {a} {b}"),
             Binop::Umul | Binop::Smul => {
                 let resize = if op == Binop::Umul {
                     "setWidth"
@@ -483,15 +484,15 @@ impl LocalRenderer {
             }
             P::Nary(NaryOp::Concat, rs) if rs.is_empty() => "0".to_owned(),
             P::Nary(op, rs) => {
-                let (named, infix) = match op {
-                    NaryOp::And | NaryOp::Nand => ("L.BitVec.and ", " &&& "),
-                    NaryOp::Or | NaryOp::Nor => ("L.BitVec.or ", " ||| "),
-                    NaryOp::Xor => ("L.BitVec.xor ", " ^^^ "),
-                    NaryOp::Concat => ("L.BitVec.append ", " ++ "),
+                let named = match op {
+                    NaryOp::And | NaryOp::Nand => "and",
+                    NaryOp::Or | NaryOp::Nor => "or",
+                    NaryOp::Xor => "xor",
+                    NaryOp::Concat => "append",
                 };
-                let args = match self {
-                    Self::Function => balanced(&names(rs)?, "", infix),
-                    Self::Block => balanced(&names(rs)?, named, " "),
+                let args = match (self, op) {
+                    (Self::Function, NaryOp::Concat) => balanced(&names(rs)?, "", " ++ "),
+                    _ => balanced(&names(rs)?, &format!("{root}BitVec.{named} "), " "),
                 };
                 if matches!(op, NaryOp::Nand | NaryOp::Nor) {
                     self.complement(&format!("({args})"))

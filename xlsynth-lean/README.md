@@ -654,6 +654,23 @@ low end. Within a tuple its last field is least significant, and within an
 array its first element is least significant. Every array dimension in the
 selected function and its callees must have positive length.
 
+Generated functions call `BitVec.add`, `BitVec.sub`, `BitVec.and`,
+`BitVec.or` and `BitVec.xor` directly. This saves Lean work on large
+models. After regeneration a proof that rewrites `+` or uses a
+`simp only` rule for `-` can stop matching. Add `BitVec.add_eq` and
+`BitVec.sub_eq` to the simplification rules to restore the usual
+notation. For a repeated rewrite it can be cheaper to give the library
+lemma the exact type used by the model.
+
+```lean
+private theorem sub_as_add {w : Nat} (x y : BitVec w) :
+    BitVec.sub x y = BitVec.add x (-y) := BitVec.sub_eq_add_neg x y
+```
+
+Now `simp only [sub_as_add, BitVec.neg_neg]` can simplify subtraction
+of a negated word in one pass. A proof that rewrites addition as a
+function should match `@BitVec.add w` instead of `HAdd.hAdd`.
+
 The exporter supports pure arithmetic (including mixed-width signed and
 unsigned multiply), bitwise operations, comparisons, shifts, reductions,
 slices and updates, extensions, encoding/decoding, ordinary, priority and
@@ -689,7 +706,11 @@ Groups that match exactly can reuse a definition. Each application retains
 its own arguments. For short functions that would pass many intermediate
 values between definitions, the exporter keeps those values local. It can
 group the local bindings into several Lean elaboration steps within the
-same definition.
+same definition. In a long chain, the exporter can put several consecutive
+word operations in one expression when each intermediate has just one use.
+For example, an addition followed by subtraction can become
+`BitVec.sub y (BitVec.add x y)`. An operation inside another expression
+has no local binding of its own.
 
 A pure function might compute thousands of words before using any of
 them. The exporter can interleave those calculations with their consumers
@@ -912,12 +933,34 @@ with `conv` and run `xls_open`.
 Lean metaprograms that used `exportedNodes` or the declaration names in
 `CallSlice.downstream` can inspect local expressions inside a callback. For example,
 `XlsynthLean.IR.sliceCalls stage helper fun s => pure s.calls.size`
-counts reachable calls. In the callback, `s.output` is the stage result,
-`s.bindings` are its local lets, and each site in `s.calls` pairs a local
+counts reachable direct calls to the helper. In the callback, `s.output`
+is the stage result, `s.bindings` are its local lets, and each site in `s.calls` pairs a local
 result with its typed application. `s.downstream` lists other reachable
 bindings that depend on a selected result, including calls to other helpers.
 Use these expressions in the callback's local context, or close an expression with
 `mkLetFVars s.bindings` before returning it. Calls follow binding order.
+
+For a large stage, use
+`XlsynthLean.IR.sliceCalls (expandChains := false) stage helper fun s => pure s.calls.size`
+to count direct calls to another XLS function. Like `xls_cut`, this can
+leave an entire chain of arithmetic in one binding or in the output.
+For example, after a helper call followed by 65 additions, the slice can
+contain the call and just one downstream binding.
+
+Use the default expansion to search for a nested operator. For example,
+`BitVec.add (BitVec.sub x k) k` has just one binding, headed by addition.
+Querying `BitVec.sub` gives no site in `s.calls` for that subtraction.
+This callback finds it and skips unused bindings.
+
+```lean
+XlsynthLean.IR.sliceCalls stage ``BitVec.sub fun s => do
+  let hasSub := fun (e : Lean.Expr) => (e.find? (·.isAppOfArity ``BitVec.sub 3)).isSome
+  if hasSub s.output then return true
+  for binding in s.reachable do
+    if hasSub (← binding.fvarId!.getDecl).value then return true
+  return false
+```
+
 When migrating a proof that distinguishes independent calls by number, check
 which arguments correspond to each numbered hypothesis.
 The routing example applies distinct contracts on the two sides of an

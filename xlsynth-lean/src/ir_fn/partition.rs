@@ -13,9 +13,9 @@ use std::fmt::Write as _;
 use xlsynth_pir::ir::{Fn as IrFn, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use super::{emit_binding, emit_bindings};
+use super::{emit_binding, emit_bindings, local_rhs, word_operation};
 use crate::LeanError;
-use crate::local_expr::LocalRenderer;
+use crate::local_expr::{LeanOperand, LocalRenderer};
 use crate::segments::Stage;
 
 mod products;
@@ -109,8 +109,8 @@ fn has_wide_live_set(f: &IrFn, ops: &[NodeRef]) -> bool {
 }
 
 /// A single result may stand for these operations in a cut. Each step
-/// uses the previous result, has no other consumer inside the chain, and
-/// actually reads every input in Lean. In particular an array update with
+/// consumes the previous result once and can transform a side input
+/// before using it. Every input must be read in Lean. An array update with
 /// an empty index path can ignore its old array, so it cannot be treated
 /// as depending on all its PIR operands here.
 struct Chain {
@@ -138,8 +138,29 @@ fn chains(f: &IrFn, ops: &[NodeRef], uses: &[usize]) -> Option<Vec<Chain>> {
                 P::Nary(_, args) if args.len() == 2 => (),
                 _ => break,
             }
-            let args = operands(payload);
             let previous = (end > start).then(|| ops[end - 1]);
+            let mut args = operands(payload);
+            let mut step = 1;
+            // Treat sub(p, neg(key)) like add(p, key) for chain discovery.
+            // At the first step the consumer determines input order. The
+            // leaf still emits both operations in their original order.
+            if let P::Unop(_, input) = payload
+                && word_operation(payload)
+                && previous != Some(*input)
+                && (previous.is_none() || inputs.contains(input))
+                && uses[ops[end].index] == 1
+                && let Some(&next) = ops.get(end + 1)
+                && word_operation(&f.get_node(next).payload)
+            {
+                let mut reads = operands(&f.get_node(next).payload);
+                if reads.len() == 2
+                    && let Some(side) = reads.iter_mut().find(|r| **r == ops[end])
+                {
+                    *side = *input;
+                    args = reads;
+                    step = 2;
+                }
+            }
             if previous.is_some_and(|p| uses[p.index] != 1 || !args.contains(&p)) {
                 break;
             }
@@ -153,7 +174,7 @@ fn chains(f: &IrFn, ops: &[NodeRef], uses: &[usize]) -> Option<Vec<Chain>> {
                 inputs.truncate(old_len);
                 break;
             }
-            end += 1;
+            end += step;
         }
         end = end.max(start + 1);
         let leaves = if end - start > GROUPS_PER_LEAF {
@@ -380,14 +401,49 @@ impl Export<'_> {
         format!("n{}", self.f.get_node(node).text_id)
     }
 
+    /// Nest short, single-use expressions. Before transforming a side
+    /// input, bind the previous result so the next step can still read it.
+    fn chain_bindings(
+        &self,
+        out: &mut String,
+        ops: &[NodeRef],
+        variable: &dyn Fn(NodeRef) -> String,
+    ) -> Result<(), LeanError> {
+        const MAX_EXPRESSION_OPS: usize = 8;
+        let word = |r: NodeRef| word_operation(&self.f.get_node(r).payload);
+        for run in ops.chunk_by(|&a, &b| {
+            word(a) && word(b) && !matches!(self.f.get_node(b).payload, P::Unop(_, r) if r != a)
+        }) {
+            for group in run.chunks(MAX_EXPRESSION_OPS) {
+                if group.len() == 1 {
+                    emit_bindings(out, self.f, group, self.callee, variable, &|_| None)?;
+                    continue;
+                }
+                let name = |r| LeanOperand::Atom(variable(r));
+                let mut term = local_rhs(self.f, group[0], None, name)?;
+                for pair in group.windows(2) {
+                    term = local_rhs(self.f, pair[1], None, |r| {
+                        if r == pair[0] {
+                            LeanOperand::Expression(term.clone())
+                        } else {
+                            name(r)
+                        }
+                    })?;
+                }
+                writeln!(out, "  let {} := {term}", variable(*group.last().unwrap())).unwrap();
+            }
+        }
+        Ok(())
+    }
+
     fn leaf(
         &self,
         ops: &[NodeRef],
         tables: &Tables,
         wires: &Ports,
-        incoming: Layout,
-        outgoing: Layout,
+        (incoming, outgoing): (Layout, Layout),
         result_type: &str,
+        chain: bool,
     ) -> Result<String, LeanError> {
         let inputs = incoming.leaf_inputs(&wires.input);
         // Names relative to this leaf let identical typed definitions share
@@ -405,14 +461,14 @@ impl Export<'_> {
             )
             .unwrap();
         }
-        emit_bindings(
-            &mut body,
-            self.f,
-            ops,
-            self.callee,
-            &|r| value(Field::from(r)),
-            &|r| tables.root(r).map(value),
-        )?;
+        let variable = |r| value(Field::from(r));
+        if chain {
+            self.chain_bindings(&mut body, ops, &variable)?;
+        } else {
+            emit_bindings(&mut body, self.f, ops, self.callee, &variable, &|r| {
+                tables.root(r).map(value)
+            })?;
+        }
         let result = outgoing.value(&wires.output, value);
         write!(body, "  {result}").unwrap();
         Ok(body)
@@ -427,10 +483,10 @@ impl Export<'_> {
         ns: &str,
         leaves: &[Vec<NodeRef>],
         result: NodeRef,
-        inputs: Option<&[NodeRef]>,
+        chain_inputs: Option<&[NodeRef]>,
     ) -> Result<String, LeanError> {
         let tables = Tables::new(self.f, leaves);
-        let Plan { ports, ranks } = plan(leaves, self.f, result, &tables, inputs);
+        let Plan { ports, ranks } = plan(leaves, self.f, result, &tables, chain_inputs);
         let root = Stage {
             start: 0,
             end: leaves.len(),
@@ -455,10 +511,10 @@ impl Export<'_> {
             } else {
                 interior
             };
-            let a = incoming.ty(&wires.input, &ty, &mut types, out);
-            let b = interior.ty(&wires.output, &ty, &mut types, out);
+            let input_type = incoming.ty(&wires.input, &ty, &mut types, out);
+            let output_type = interior.ty(&wires.output, &ty, &mut types, out);
             let term = if let Some((left, right)) = stage.children() {
-                let mid = interior.ty(&wires.middle, &ty, &mut types, out);
+                let middle_type = interior.ty(&wires.middle, &ty, &mut types, out);
                 let first = adapt(
                     &ports[&left],
                     &names[&left],
@@ -466,7 +522,7 @@ impl Export<'_> {
                     &wires.middle,
                     incoming,
                     interior,
-                    &a,
+                    &input_type,
                 );
                 let second = adapt(
                     &ports[&right],
@@ -475,13 +531,21 @@ impl Export<'_> {
                     &wires.output,
                     interior,
                     interior,
-                    &mid,
+                    &middle_type,
                 );
                 format!("fun w => _root_.XlsynthLean.IR.joinAt w ({first}, {second})")
             } else {
-                self.leaf(&leaves[stage.start], &tables, wires, incoming, interior, &b)?
+                self.leaf(
+                    &leaves[stage.start],
+                    &tables,
+                    wires,
+                    (incoming, interior),
+                    &output_type,
+                    chain_inputs.is_some(),
+                )?
             };
-            let body = format!("_root_.XlsynthLean.IR.Segment ({a}) ({b}) := ⟨{term}⟩");
+            let body =
+                format!("_root_.XlsynthLean.IR.Segment ({input_type}) ({output_type}) := ⟨{term}⟩");
             let name = definitions.entry(body).or_insert_with_key(|body| {
                 let name = stage.name();
                 writeln!(out, "@[reducible] def {name} : {body}\n").unwrap();
@@ -717,8 +781,8 @@ mod tests {
         // Changing a single subtraction in one repeated leaf creates
         // one new body. Its parents must also use the new definition.
         assert_eq!(
-            changed.matches("  let n").count(),
-            same.matches("  let n").count() + GROUPS_PER_LEAF
+            changed.matches("BitVec.sub ").count(),
+            same.matches("BitVec.sub ").count() + GROUPS_PER_LEAF
         );
         assert!(same.contains("def xls_segment_1_2 "));
         assert!(!same.contains("def xls_segment_5_6 "));
@@ -804,15 +868,17 @@ mod tests {
             let exported = export_ir_function(&package, None, &name).unwrap();
             let source = exported.lean_source();
             let (first, second) = source.split_once("def xls_segment_1_2").unwrap();
-            assert_eq!(
-                first.matches("  let ").count(),
-                if with_neg { 128 } else { 64 }
-            );
-            assert_eq!(
-                second.matches("  let ").count(),
-                if with_neg { 2 } else { 1 }
-            );
+            let op = if with_neg {
+                "BitVec.sub "
+            } else {
+                "BitVec.add "
+            };
+            assert_eq!(first.matches(op).count(), 64);
+            assert_eq!(second.matches(op).count(), 1);
             assert!(second.contains("IR.joinAt w "));
+            // The first negation reads y first, but the subtraction
+            // takes x first. Both recurrences must receive (x, y).
+            assert!(second.contains("ir_step.chain_0.xls_segment_0_2.run (n1, n2)"));
         }
     }
 
@@ -833,7 +899,15 @@ mod tests {
             .lean_source()
             .split_once("def xls_segment_1_2")
             .unwrap();
-        assert_eq!(first.matches("  let ").count(), MAX_LEAF_OPERATIONS);
+        let count = |s: &str| {
+            s.lines()
+                .filter(|line| line.starts_with("  let "))
+                .map(|line| line.matches('-').count())
+                .sum::<usize>()
+        };
+        assert_eq!(count(first), MAX_LEAF_OPERATIONS);
+        assert_eq!(count(second), 1);
+        assert!(first.matches("  let ").count() < MAX_LEAF_OPERATIONS);
         assert_eq!(second.matches("  let ").count(), 1);
     }
 }

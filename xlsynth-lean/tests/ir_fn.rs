@@ -30,6 +30,27 @@ top fn entry() -> bits[8][0] {
 const MAP: &str = include_str!("fixtures/word_map.ir");
 
 #[test]
+fn rejects_incorrect_widths_even_when_lean_could_infer_a_usable_word() {
+    // Slicing off the low bit works at either width. Only the intermediate
+    // operation's declared width is inconsistent with its operands.
+    let module = LeanModuleName::new("Generated.Function").unwrap();
+    for op in ["add(x, x, id=2)", "reverse(x, id=2)", "xor(x, x, id=2)"] {
+        let ir = format!(
+            "package widths
+top fn entry(x: bits[8] id=1) -> bits[1] {{
+  value: bits[16] = {op}
+  ret low: bits[1] = bit_slice(value, start=0, width=1, id=3)
+}}"
+        );
+        let package = Parser::new(&ir).parse_package().unwrap();
+        assert!(matches!(
+            export_ir_function(&package, None, &module),
+            Err(LeanError::InvalidIr(_))
+        ));
+    }
+}
+
+#[test]
 fn emits_typed_lean_for_array_map() {
     let pkg = Parser::new(MAP).parse_and_validate_package().unwrap();
     let module = LeanModuleName::new("Generated.Function").unwrap();
@@ -236,6 +257,54 @@ fn evaluates_a_long_chain_of_shared_additions() {
         writeln!(ir, "  {prefix}n{i}: bits[16] = add(n{}, n1, id={i})", i - 1).unwrap();
     }
     ir.push_str("}\n");
+    check_differential(&ir);
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn evaluates_nested_word_operands_and_shared_results() {
+    let mut ir = String::from(
+        "package words\ntop fn step(x: bits[8] id=1, key: bits[8] id=2) -> bits[8] {\n",
+    );
+    let mut previous = "x".to_owned();
+    for i in 0..81 {
+        writeln!(ir, "  a{i}: bits[8] = add({previous}, key, id={})", i + 3).unwrap();
+        previous = format!("a{i}");
+    }
+    // Modulo reads its divisor twice in Lean. After it, subtraction must
+    // keep its computed operand on the right. The final addition shares it.
+    ir.push_str(
+        "  rem: bits[8] = umod(key, a80, id=84)\n\
+         r: bits[8] = reverse(rem, id=85)\n\
+         d: bits[8] = sub(key, r, id=86)\n\
+         ret out: bits[8] = add(d, d, id=87)\n}\n",
+    );
+    check_differential(&ir);
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn evaluates_transformed_operands_across_a_leaf_boundary() {
+    let mut ir = String::from(
+        "package words\ntop fn step(x: bits[8] id=1, key: bits[8] id=2) -> bits[8] {\n\
+         a0: bits[8] = add(x, key, id=3)\n",
+    );
+    // The first leaf ends after k40. Both the running word and k40
+    // must cross the cut. Subtraction makes operand order observable.
+    for i in 1..=42 {
+        let id = i * 4;
+        writeln!(ir, "r{i}: bits[8] = reverse(a{}, id={id})", i - 1).unwrap();
+        writeln!(ir, "p{i}: bits[8] = not(r{i}, id={})", id + 1).unwrap();
+        writeln!(ir, "k{i}: bits[8] = neg(key, id={})", id + 2).unwrap();
+        let operands = if i % 2 == 0 {
+            format!("k{i}, p{i}")
+        } else {
+            format!("p{i}, k{i}")
+        };
+        writeln!(ir, "a{i}: bits[8] = sub({operands}, id={})", id + 3).unwrap();
+    }
+    // The second use of k42 prevents nesting it inside a42.
+    ir.push_str("ret out: bits[8] = xor(a42, k42, id=172)\n}\n");
     check_differential(&ir);
 }
 

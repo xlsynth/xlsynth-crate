@@ -586,8 +586,8 @@ fn check_duplicate_calls(lhs: &str) -> String {
     )
 }
 
-// A cut can leave the additions folded. Inspection must expose every use
-// of the helper result, including the additions inside the recurrence.
+// A cut can leave arithmetic folded. Inspection must expose the helper's
+// result and operators nested inside other bindings that use it.
 #[cfg(feature = "lean-tests")]
 #[test]
 fn inspects_each_operation_after_a_helper_call() {
@@ -599,20 +599,58 @@ fn inspects_each_operation_after_a_helper_call() {
     );
     for id in 5..=69 {
         let ret = if id == 69 { "ret " } else { "" };
-        writeln!(ir, "  {ret}a{id}: bits[8] = add(a{}, x, id={id})", id - 1).unwrap();
+        let op = if id == 5 { "sub" } else { "add" };
+        writeln!(ir, "  {ret}a{id}: bits[8] = {op}(a{}, x, id={id})", id - 1).unwrap();
     }
     ir.push_str("}\n");
     let proof = r#"import Target
 import XlsynthLean.IRDecompose
 open Lean Meta Elab Tactic
 
+private def unused (x : BitVec 8) : BitVec 8 :=
+  let _dead := BitVec.sub x x
+  x
+
+private def usesSub (stage : Expr) : MetaM Bool :=
+  XlsynthLean.IR.sliceCalls stage ``BitVec.sub fun s => do
+    unless s.calls.isEmpty do throwError "unexpected direct subtraction"
+    let hasSub := fun (e : Lean.Expr) => (e.find? (·.isAppOfArity ``BitVec.sub 3)).isSome
+    if hasSub s.output then return true
+    for binding in s.reachable do
+      if hasSub (← binding.fvarId!.getDecl).value then return true
+    return false
+
 theorem inspected : Target.Equivalent := by
   intro x
   run_tac withMainContext do
     let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    unless ← usesSub app do throwError "missing nested subtraction"
+    if ← usesSub (mkApp (mkConst ``unused) app.appArg!) then
+      throwError "unused subtraction marked reachable"
     XlsynthLean.IR.sliceCalls app ``Generated.Lhs.ir_helper fun s => do
-      unless s.calls.size == 1 && s.downstream.size == 65 do
-        throwError "expected one helper call and 65 downstream additions"
+      let [site] := s.calls.toList | throwError "expected one helper call"
+      let mut last := site.result
+      let mut count := 0
+      for binding in s.downstream do
+        let mut rhs := (← binding.fvarId!.getDecl).value.consumeMData
+        while rhs.isAppOfArity ``BitVec.add 3 do
+          count := count + 1
+          rhs := (rhs.getArg! 1).consumeMData
+        if last == site.result then
+          unless rhs.isAppOfArity ``BitVec.sub 3 do throwError "expected initial subtraction"
+          rhs := (rhs.getArg! 1).consumeMData
+        unless rhs == last do throwError "broken addition chain"
+        last := binding
+      unless count == 64 && (s.output.find? (· == last)).isSome do
+        throwError "expected 64 additions after subtracting from the helper result"
+    XlsynthLean.IR.sliceCalls (expandChains := false) app ``Generated.Lhs.ir_helper fun s => do
+      let #[site] := s.calls | throwError "expected the same helper call"
+      let #[chain] := s.downstream | throwError "expected one folded chain"
+      let rhs := (← chain.fvarId!.getDecl).value
+      unless (rhs.find? (· == site.result)).isSome && s.output == chain do
+        throwError "expected the chain to carry the call result to the output"
+      unless ← isDefEq (← mkLetFVars s.bindings s.output) app do
+        throwError "the folded slice does not reconstruct the stage"
   rfl
 "#;
     let model = check_model_equivalence(&ir, &ir, proof, "inspected");
