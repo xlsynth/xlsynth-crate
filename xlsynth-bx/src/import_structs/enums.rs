@@ -77,7 +77,7 @@ impl ImportedStructs {
             }
             let name = export.unwrap_or_else(|| private_name(subject));
             if self.capture.is_some() {
-                self.written_types
+                self.linked_types
                     .record_declaration(&name, subject, &identifier);
             }
             (

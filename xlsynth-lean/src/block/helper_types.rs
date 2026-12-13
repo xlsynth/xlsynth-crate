@@ -367,36 +367,32 @@ impl ModuleContext {
     }
 }
 
-/// Collect an interface annotation before transparent aliases are erased.
-pub(super) fn imported_type(
-    source: &xlsynth_bx::LinkedType,
-    type_use: TypeUse,
-    declarations: &mut Vec<TypeDecl>,
-) -> Result<SourceType> {
-    let mut catalogue = Catalogue::new(&source.module, Some(&source.module_names), BTreeSet::new());
-    catalogue.type_use = type_use;
-    catalogue.declarations = std::mem::take(declarations);
-    let ty = catalogue.annotation_type(&source.annotation)?;
-    *declarations = catalogue.declarations;
-    Ok(ty)
+/// A written annotation or the checked struct of an expanded aggregate.
+pub(super) enum ImportedType<'a> {
+    Written(&'a xlsynth_bx::LinkedType),
+    Struct(&'a dslx::Type, &'a ImportNames),
 }
 
-/// A block parameter bound to an imported struct has a checked type but no
-/// import spelling. Recover its owner and bindings, ignoring witness aliases.
-pub(super) fn imported_instance(
-    source: &xlsynth_bx::LinkedStruct,
-    declarations: &mut Vec<TypeDecl>,
-) -> Result<SourceType> {
-    let mut catalogue = Catalogue::new(&source.module, Some(&source.module_names), BTreeSet::new());
-    let ty = catalogue
-        .context
-        .type_info
-        .get_type_for_type_annotation(&source.annotation)
-        .context("imported type argument has no checked native type")?;
-    catalogue.declarations = std::mem::take(declarations);
-    let resolved = catalogue.checked_nominal_type(&ty)?;
-    *declarations = catalogue.declarations;
-    Ok(resolved)
+impl ImportedType<'_> {
+    pub(super) fn collect(
+        self,
+        type_use: TypeUse,
+        declarations: &mut Vec<TypeDecl>,
+    ) -> Result<SourceType> {
+        let (module, names) = match self {
+            Self::Written(source) => (source.module.clone(), &source.module_names),
+            Self::Struct(ty, names) => (ty.get_typechecked_module(), names),
+        };
+        let mut catalogue = Catalogue::new(&module, Some(names), BTreeSet::new());
+        catalogue.type_use = type_use;
+        catalogue.declarations = std::mem::take(declarations);
+        let ty = match self {
+            Self::Written(source) => catalogue.annotation_type(&source.annotation),
+            Self::Struct(ty, _) => catalogue.checked_nominal_type(ty),
+        }?;
+        *declarations = catalogue.declarations;
+        Ok(ty)
+    }
 }
 
 impl<'a> Catalogue<'a> {

@@ -264,7 +264,7 @@ pub struct CheckedSource {
     pub source: ast::Module,
     /// Checked declarations with concrete layouts and diagnostics.
     pub checked: CheckedModule,
-    /// DSLX annotations for imported types, including transparent aliases.
+    /// DSLX annotations for imported types and their checked struct instances.
     pub imported_types: LinkedTypes,
 }
 
@@ -341,7 +341,8 @@ pub struct CompiledModule {
     /// Original module subjects in the frozen DSLX import graph, including
     /// unused imports.
     pub imported_modules: BTreeSet<String>,
-    /// Written DSLX annotations and checked BX struct specialization bindings.
+    /// Written DSLX annotations, checked struct instances (including those
+    /// nested inside transparent aliases), and BX specialization bindings.
     pub imported_structs: LinkedStructs,
 }
 

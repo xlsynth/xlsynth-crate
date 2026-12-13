@@ -15,6 +15,7 @@ use xlsynth_bx::{
 };
 use xlsynth_pir::ir;
 
+use super::helper_types::ImportedType;
 use super::source_types::{
     EnumMember, SourceType, StatefulInterface, StructField, TypeDecl, TypeUse, resolve_aliases,
     source_shape, split_dslx_name,
@@ -177,6 +178,20 @@ impl BxTypes<'_> {
             declarations,
             false,
         )
+    }
+
+    /// Use the written alias when available and the checked struct otherwise.
+    fn imported_type(
+        &self,
+        ty: &Type,
+        written: Option<WrittenType<'_>>,
+    ) -> Option<ImportedType<'_>> {
+        let imports = self.imports?;
+        if let Some(source) = written.and_then(|w| imports.get(w.ty, ty)) {
+            return Some(ImportedType::Written(source));
+        }
+        let (record, names) = imports.checked_struct(ty)?;
+        Some(ImportedType::Struct(record, names))
     }
 
     /// Follow transparent BX aliases back to the spelling used at their
@@ -549,7 +564,7 @@ impl CompiledBx {
                         "register",
                         ir_name,
                         ty,
-                        written_registers.get(name).map(|ty| WrittenType::new(ty)),
+                        written_registers.get(name).copied().map(WrittenType::new),
                         &mut declarations,
                     )
                 })
@@ -574,42 +589,42 @@ impl CompiledBx {
         })
         .collect();
         let written_result = types.written_type(WrittenType::new(&source.result));
-        let outputs = if let Some(ty) = types.import_type(
-            Some(written_result.ty),
-            &checked.result,
-            &mut declarations,
-            shared,
-        )? {
-            let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
-                bail!("expected imported BX result struct {}", source.result);
+        let outputs =
+            if let Some(import) = types.imported_type(&checked.result, Some(written_result)) {
+                let ty = import.collect(TypeUse::Readable, &mut declarations)?;
+                let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
+                    bail!("expected imported BX result struct {}", source.result);
+                };
+                let fields = declarations
+                    .iter()
+                    .find_map(|d| match d {
+                        TypeDecl::Struct { name: n, fields } if *n == name => Some(fields),
+                        _ => None,
+                    })
+                    .with_context(|| format!("missing imported BX result struct {name}"))?;
+                fields
+                    .iter()
+                    .map(|f| (f.name.clone(), f.source_type.clone()))
+                    .collect()
+            } else {
+                let fields = types.written_fields(written_result);
+                checked
+                    .output_ports
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        let written = match (written_result.ty, &fields) {
+                            (Type::Tuple(items), _) => Some(WrittenType::new(&items[i])),
+                            (_, Some(fields)) => Some(fields.field(i)),
+                            // An imported tuple alias has no BX annotation for
+                            // each of the output pins into which it was split.
+                            _ if matches!(checked.result, Type::Tuple(_)) => None,
+                            _ => Some(written_result),
+                        };
+                        read_type("output", &p.name, &p.ty, written, &mut declarations)
+                    })
+                    .collect::<Result<_>>()?
             };
-            let fields = declarations
-                .iter()
-                .find_map(|d| match d {
-                    TypeDecl::Struct { name: n, fields } if *n == name => Some(fields),
-                    _ => None,
-                })
-                .with_context(|| format!("missing imported BX result struct {name}"))?;
-            fields
-                .iter()
-                .map(|f| (f.name.clone(), f.source_type.clone()))
-                .collect()
-        } else {
-            let fields = types.written_fields(written_result);
-            checked
-                .output_ports
-                .iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    let written = match (written_result.ty, &fields) {
-                        (Type::Tuple(items), _) => WrittenType::new(&items[i]),
-                        (_, Some(fields)) => fields.field(i),
-                        _ => written_result,
-                    };
-                    read_type("output", &p.name, &p.ty, Some(written), &mut declarations)
-                })
-                .collect::<Result<_>>()?
-        };
         let outputs = check(
             "output",
             outputs,
@@ -634,29 +649,6 @@ impl CompiledBx {
 }
 
 impl BxTypes<'_> {
-    /// Use the written annotation where available. A specialization can
-    /// instead bind a parameter to a checked native struct. Resolve it
-    /// before splitting a struct result into its individual output ports.
-    fn import_type(
-        &self,
-        written: Option<&Type>,
-        ty: &Type,
-        declarations: &mut Vec<TypeDecl>,
-        shared: bool,
-    ) -> Result<Option<SourceType>> {
-        let Some(imports) = self.imports else {
-            return Ok(None);
-        };
-        if let Some(import) = written.and_then(|w| imports.get(w, ty)) {
-            return super::helper_types::imported_type(import, self.type_use, declarations)
-                .map(Some);
-        }
-        if shared && let Some(import) = imports.instance_witness(ty) {
-            return super::helper_types::imported_instance(import, declarations).map(Some);
-        }
-        Ok(None)
-    }
-
     /// Find a BX struct's written fields in declaration order, including for
     /// templates.
     fn written_fields<'a>(&'a self, application: WrittenType<'a>) -> Option<WrittenFields<'a>> {
@@ -690,14 +682,7 @@ fn bx_type(
     declarations: &mut Vec<TypeDecl>,
     shared: bool,
 ) -> Result<SourceType> {
-    // A checked field may bear an alias chosen from the current import
-    // graph. In a shared model only an actual annotation selects an alias.
-    let written = written
-        .or_else(|| (!shared).then(|| WrittenType::new(ty)))
-        .map(|w| module.written_type(w));
-    if let Some(ty) = module.import_type(written.map(|w| w.ty), ty, declarations, shared)? {
-        return Ok(ty);
-    }
+    let written = written.map(|w| module.written_type(w));
     if module.type_use == TypeUse::Contract
         && let Some(Type::Named(name)) = written.map(|w| w.ty)
         && let Some(alias) = module.source.type_aliases.iter().find(|a| a.name == *name)
@@ -716,6 +701,9 @@ fn bx_type(
             });
         }
         return Ok(SourceType::Alias { name: name.clone() });
+    }
+    if let Some(import) = module.imported_type(ty, written) {
+        return import.collect(module.type_use, declarations);
     }
     Ok(match ty {
         Type::Bits { width, .. } if module.type_use == TypeUse::Contract => {
