@@ -165,9 +165,6 @@ extern block delay(clk, rst, job: Work, remote: Request,
 "#,
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
-    // The local alias and its imported target are transparent to Lean.
-    assert!(interface.contains("abbrev «Request» := XLS.«protocol».«Message»\n"));
-    assert!(interface.contains("  «remote» : _root_.XLS.«tx».«Request»\n"));
     let checks = include_str!("fixtures/bx_contract/Imported.lean");
     fs::write(
         root.join("Interface.lean"),
@@ -176,8 +173,8 @@ extern block delay(clk, rst, job: Work, remote: Request,
     check_interface(root)
 }
 
-// Verifies: Imported fields retain their written aliases in Lean.
-// Catches: Confusing two aliases with each other or with bare bits.
+// Verifies: Pins and struct fields retain their written aliases in Lean.
+// Catches: Dropping an alias or its codec when two names mean the same type.
 #[test]
 #[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
 fn imported_field_aliases_keep_their_written_spelling() -> Result<()> {
@@ -189,8 +186,10 @@ fn imported_field_aliases_keep_their_written_spelling() -> Result<()> {
         r#"pub type LaneId = u9;
 pub type Tag = u9;
 pub struct Packet { lane: LaneId, tag: Tag, raw: u9, valid: bool, offset: s9 }
+pub type Message = Packet;
 "#,
     )?;
+    fs::write(root.join("ids.bx"), "pub type Tag = u9;")?;
     fs::write(
         root.join("bus.bx"),
         r#"use protocol;
@@ -203,11 +202,18 @@ pub struct Envelope<T> {
     )?;
     fs::write(
         root.join("api.bx"),
-        "use bus; extern block delay(clk, rst, id: bus::LaneId) -> bus::Envelope<bus::Tag>;",
+        r#"use bus;
+use ids;
+use protocol;
+type Request = protocol::Message;
+struct Grant { tag: ids::Tag }
+extern block delay(clk, rst, id: bus::LaneId, message: Request, grant: Grant)
+    -> bus::Envelope<bus::Tag>;
+"#,
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
-    // Lean treats LaneId, Tag and bare u9 as BitVec 9. The golden also checks
-    // which name the generator uses on each field.
+    // Lean accepts interchangeable aliases. Check the names on the pins,
+    // fields and codec calls together, then compile a client using them.
     compare_golden_text(&interface, "tests/bx_imported_field_aliases.golden.txt");
     fs::write(
         root.join("Interface.lean"),
@@ -216,6 +222,8 @@ pub struct Envelope<T> {
 example (o : Interface.Output) : XLS.bus.Tag := o.tag
 example (o : Interface.Output) : XLS.protocol.Tag := o.packet.tag
 example (i : Interface.Raw.Input) : BitVec 9 := i.id
+example (i : Interface.Input) : XLS.tx.Request := i.message
+example (i : Interface.Input) : XLS.ids.Tag := i.grant.tag
 "#
         ),
     )?;
@@ -549,10 +557,6 @@ pub block delay(clk, fallback: Request, request: Request) -> Response {{
                 "delay",
             ],
         ))?;
-        assert_eq!(
-            interface.lines().find(|line| line.starts_with("  «tag» :")),
-            Some("  «tag» : XLS.«ids».«Tag»")
-        );
         let ir = format!("{work}.ir");
         fs::write(
             root.join(&ir),
@@ -570,6 +574,7 @@ pub block delay(clk, fallback: Request, request: Request) -> Response {{
             generated.join("Pins.lean"),
             format!(
                 r#"import Target
+example (g : XLS.tx.Grant) : XLS.ids.Tag := g.tag
 example : (Binding.input 0 (Spec.sample .FREE)).request = (({free}, 1, ()), 1, ()) := rfl
 example : (Binding.input 0 (Spec.sample .DEQUEUE)).request = (({dequeue}, 1, ()), 1, ()) := rfl
 "#

@@ -22,12 +22,6 @@ abbrev «LaneId» := L.BitVec 9
 
 end XLS.«bus»
 
-namespace XLS.«bus»
-
-abbrev «Tag» := L.BitVec 9
-
-end XLS.«bus»
-
 namespace XLS.«protocol»
 
 abbrev «LaneId» := L.BitVec 9
@@ -53,6 +47,39 @@ structure «Packet» where
 
 end XLS.«protocol»
 
+namespace XLS.«protocol»
+
+abbrev «Message» := «Packet»
+
+end XLS.«protocol»
+
+namespace XLS.«tx»
+
+abbrev «Request» := XLS.«protocol».«Message»
+
+end XLS.«tx»
+
+namespace XLS.«ids»
+
+abbrev «Tag» := L.BitVec 9
+
+end XLS.«ids»
+
+namespace XLS.«tx»
+
+-- Source struct tx::Grant { tag }
+structure «Grant» where
+  Constructors.mk ::
+  «tag» : XLS.«ids».«Tag»
+
+end XLS.«tx»
+
+namespace XLS.«bus»
+
+abbrev «Tag» := L.BitVec 9
+
+end XLS.«bus»
+
 namespace XLS.«bus»
 
 -- Source struct bus::Envelope<u9> { lane, tag, raw, packet, remote }
@@ -71,6 +98,7 @@ namespace XlsCodec
 attribute [local simp] L.Function.comp_def
 
 deriving instance L.Repr for _root_.XLS.«protocol».«Packet»
+deriving instance L.Repr for _root_.XLS.«tx».«Grant»
 deriving instance L.Repr for _root_.XLS.«bus».«Envelope<u9>»
 
 def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
@@ -100,19 +128,6 @@ def decode (x : L.BitVec 9) : _root_.XLS.«bus».«LaneId» := x
   simp [decode, encode]
 
 end «bus::LaneId»
-
-namespace «bus::Tag»
-
-def encode (x : _root_.XLS.«bus».«Tag») : L.BitVec 9 := x
-def decode (x : L.BitVec 9) : _root_.XLS.«bus».«Tag» := x
-
-@[simp] theorem decode_encode (x : _root_.XLS.«bus».«Tag») : decode (encode x) = x := by
-  simp [decode, encode]
-
-@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
-  simp [decode, encode]
-
-end «bus::Tag»
 
 namespace «protocol::LaneId»
 
@@ -158,6 +173,76 @@ def decode (x : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVe
 
 end «protocol::Packet»
 
+namespace «protocol::Message»
+
+def encode (x : _root_.XLS.«protocol».«Message») : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit) := (XlsCodec.«protocol::Packet».encode (x))
+def decode (x : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit)) : _root_.XLS.«protocol».«Message» := (XlsCodec.«protocol::Packet».decode (x))
+
+@[simp] theorem decode_encode (x : _root_.XLS.«protocol».«Message») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit)) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «protocol::Message»
+
+namespace «Request»
+
+def encode (x : _root_.XLS.«tx».«Request») : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit) := (XlsCodec.«protocol::Message».encode (x))
+def decode (x : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit)) : _root_.XLS.«tx».«Request» := (XlsCodec.«protocol::Message».decode (x))
+
+@[simp] theorem decode_encode (x : _root_.XLS.«tx».«Request») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit)) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «Request»
+
+namespace «ids::Tag»
+
+def encode (x : _root_.XLS.«ids».«Tag») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«ids».«Tag» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«ids».«Tag») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «ids::Tag»
+
+namespace «Grant»
+
+def encode (x : _root_.XLS.«tx».«Grant») : (L.BitVec 9 × L.Unit) :=
+  (x.«tag», ())
+
+def decode (x : (L.BitVec 9 × L.Unit)) : _root_.XLS.«tx».«Grant» :=
+  { «tag» := (x).1 }
+
+@[simp] theorem decode_encode (x : _root_.XLS.«tx».«Grant») : decode (encode x) = x := by
+  cases x
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : (L.BitVec 9 × L.Unit)) : encode (decode x) = x := by
+  rcases x with ⟨value0, ⟨⟩⟩
+  simp [decode, encode]
+
+end «Grant»
+
+namespace «bus::Tag»
+
+def encode (x : _root_.XLS.«bus».«Tag») : L.BitVec 9 := x
+def decode (x : L.BitVec 9) : _root_.XLS.«bus».«Tag» := x
+
+@[simp] theorem decode_encode (x : _root_.XLS.«bus».«Tag») : decode (encode x) = x := by
+  simp [decode, encode]
+
+@[simp] theorem encode_decode (x : L.BitVec 9) : encode (decode x) = x := by
+  simp [decode, encode]
+
+end «bus::Tag»
+
 namespace «bus::Envelope<u9>»
 
 def encode (x : _root_.XLS.«bus».«Envelope<u9>») : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit) × L.BitVec 9 × L.Unit) :=
@@ -184,6 +269,8 @@ namespace Raw
 structure Input where
   Constructors.mk ::
   «id» : L.BitVec 9
+  «message» : (L.BitVec 9 × L.BitVec 9 × L.BitVec 9 × L.BitVec 1 × L.BitVec 9 × L.Unit)
+  «grant» : (L.BitVec 9 × L.Unit)
   deriving L.Repr
 
 structure Output where
@@ -202,13 +289,15 @@ attribute [local simp] L.Function.comp_def
 structure Input where
   Constructors.mk ::
   «id» : _root_.XLS.«bus».«LaneId»
+  «message» : _root_.XLS.«tx».«Request»
+  «grant» : _root_.XLS.«tx».«Grant»
   deriving L.Repr
 
 def encodeInput (x : Input) : Raw.Input :=
-  { «id» := x.«id» }
+  { «id» := x.«id», «message» := (XlsCodec.«Request».encode (x.«message»)), «grant» := (XlsCodec.«Grant».encode (x.«grant»)) }
 
 def decodeInput (x : Raw.Input) : Input :=
-  { «id» := x.«id» }
+  { «id» := x.«id», «message» := (XlsCodec.«Request».decode (x.«message»)), «grant» := (XlsCodec.«Grant».decode (x.«grant»)) }
 
 @[simp] theorem decode_encodeInput (x : Input) : decodeInput (encodeInput x) = x := by
   simp [decodeInput, encodeInput]
