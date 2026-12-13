@@ -119,7 +119,7 @@ impl DslxLink {
             .into_iter()
             .map(|(original, sig)| (self.symbols[&original].clone(), sig))
             .collect();
-        merge_declarations(declarations, catalogue.declarations, interface)?;
+        merge_declarations(declarations, catalogue.declarations)?;
         for function in &block.helpers {
             if let Some(sig) = catalogue.helpers.get(&function.name) {
                 ensure!(
@@ -168,63 +168,29 @@ pub(super) fn qualify_ambiguous_helpers(helpers: &mut BTreeMap<String, HelperSig
 /// Merge the checked DSLX declarations with types already collected for the
 /// block.
 ///
-/// A reflected BX struct may match a DSLX alias to a struct. Their ordered
-/// field names and types must agree after resolving aliases, even when the
-/// raw IR could represent both with the same tuple. Update references inside
-/// existing declarations and interfaces to use the checked alias.
-fn merge_declarations(
-    prior: &mut Vec<TypeDecl>,
-    incoming: Vec<TypeDecl>,
-    interface: &mut StatefulInterface,
-) -> Result<()> {
+/// Ports and helpers use the same DSLX declarations. A struct's fields
+/// can have different alias spellings, but their names, order, and resolved
+/// types must agree.
+fn merge_declarations(prior: &mut Vec<TypeDecl>, incoming: Vec<TypeDecl>) -> Result<()> {
     let mut replaced = Vec::new();
     let mut merged = incoming;
-    let mut aliases = BTreeSet::new();
     for decl in prior.drain(..) {
         if let Some(index) = merged.iter().position(|d| d.name() == decl.name()) {
             if decl != merged[index] {
-                if matches!(decl, TypeDecl::Struct { .. })
-                    && matches!(merged[index], TypeDecl::Alias { .. })
-                {
-                    aliases.insert(decl.name().to_owned());
-                }
                 replaced.push((decl, index));
             }
         } else {
             merged.push(decl);
         }
     }
-    // BX can refer to the imported spelling inside another record or aggregate.
-    // Keep that spelling, but use its checked declaration kind throughout.
-    if !aliases.is_empty() {
-        let declarations = merged.iter_mut().chain(replaced.iter_mut().map(|(d, _)| d));
-        interface.visit_nominal_types(declarations, |ty| {
-            if let SourceType::Struct { name } = ty
-                && aliases.contains(name)
-            {
-                *ty = SourceType::Alias {
-                    name: std::mem::take(name),
-                };
-            }
-        });
-    }
     for (old, index) in replaced {
         let new = &merged[index];
-        let mut target = new;
-        if let TypeDecl::Alias { target: ty, .. } = new
-            && let SourceType::Struct { name } = resolve_aliases(ty, &merged)?
-        {
-            target = merged
-                .iter()
-                .find(|d| d.name() == name)
-                .with_context(|| format!("unknown linked struct {name}"))?;
-        }
         let (
             TypeDecl::Struct {
                 fields: old_fields, ..
             },
             TypeDecl::Struct { fields, .. },
-        ) = (&old, target)
+        ) = (&old, new)
         else {
             bail!("conflicting declarations for linked type {}", new.name());
         };
@@ -244,10 +210,11 @@ fn merge_declarations(
     Ok(())
 }
 
-// Negative test: Reordered fields in an alias target must report a conflict.
+// Verifies: Linked declarations must agree on their kind and field order.
+// Catches: Accepting conflicting declarations with identical wire shapes.
 #[cfg(test)]
 #[test]
-fn linked_struct_alias_rejects_reordered_equal_width_fields() {
+fn linked_struct_rejects_alias_and_reordered_equal_width_fields() {
     let record = |name: &str, field_names: [&str; 2]| TypeDecl::Struct {
         name: name.into(),
         fields: field_names
@@ -258,7 +225,7 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
             })
             .collect(),
     };
-    let mut reflected = vec![record("Alias", ["zebra", "apple"])];
+    let mut reflected = vec![record("Alias", ["apple", "zebra"])];
     let checked = vec![
         record("Packet", ["apple", "zebra"]),
         TypeDecl::Alias {
@@ -268,17 +235,21 @@ fn linked_struct_alias_rejects_reordered_equal_width_fields() {
             },
         },
     ];
-    let mut interface = StatefulInterface {
-        bx_module: "machine".into(),
-        block_name: "counter".into(),
-        inputs: Default::default(),
-        outputs: Default::default(),
-        registers: Default::default(),
-        helpers: Default::default(),
-    };
-    let error = merge_declarations(&mut reflected, checked, &mut interface).unwrap_err();
-    assert_eq!(error.to_string(), "conflicting fields in linked type Alias");
+    let error = merge_declarations(&mut reflected, checked).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conflicting declarations for linked type Alias"
+    );
+
+    let mut reflected = vec![record("Packet", ["zebra", "apple"])];
+    let checked = vec![record("Packet", ["apple", "zebra"])];
+    let error = merge_declarations(&mut reflected, checked).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "conflicting fields in linked type Packet"
+    );
 }
+
 /// Source types and helper signatures recovered while visiting the DSLX call
 /// graph.
 ///

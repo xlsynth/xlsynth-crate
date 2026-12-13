@@ -156,14 +156,18 @@ pub enum Empty : u2 {}
 enum Status : u2 { WAIT = 0, DONE = 2 }
 enum State : u2 { rec = 0, FINISHED = 2, casesOn = 2 }
 type Flag = bool;
+type Request = protocol::Message;
 struct Work { phase: Status, mark: Flag }
 type Batch = (Work, Work[2]);
 struct Snapshot { packet: protocol::Packet, batch: Batch }
-extern block delay(clk, rst, job: Work, remote: protocol::Message,
+extern block delay(clk, rst, job: Work, remote: Request,
                    wide: protocol::Wide, empty: protocol::Empty, state: State, delta: s1) -> Snapshot;
 "#,
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
+    // The local alias and its imported target are transparent to Lean.
+    assert!(interface.contains("abbrev «Request» := XLS.«protocol».«Message»\n"));
+    assert!(interface.contains("  «remote» : _root_.XLS.«tx».«Request»\n"));
     let checks = include_str!("fixtures/bx_contract/Imported.lean");
     fs::write(
         root.join("Interface.lean"),

@@ -395,12 +395,20 @@ fn imported_array_elements_share_the_direct_struct() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
         dir.path().join("words.x"),
-        "pub struct Word<N: u32> { data: uN[N] }\npub type Row = Word<u32:8>[2];",
+        r#"
+pub struct Word<N: u32> { data: uN[N] }
+pub type Row = Word<u32:8>[2];
+struct Private { data: u8 }
+pub type Public = Private;
+pub type Entries = Private[2];
+"#,
     )?;
     // Compile separately so neither spelling can supply the other's link.
+    let private_pins = "w: words::Public, r: words::Entries";
     for pins in [
         "w: words::Word<{u32:8}>, r: words::Row",
         "r: words::Row, w: words::Word<8>",
+        private_pins,
     ] {
         let mut bundle = compile_bx(
             "design",
@@ -413,6 +421,13 @@ fn imported_array_elements_share_the_direct_struct() -> Result<()> {
             },
         )?
         .emit_readable(None)?;
+        // Lean treats Public and Private as equal. Only the direct port
+        // names Public, even when BX uses that name for the checked struct.
+        if pins == private_pins {
+            let generated = bundle_file(&bundle, "ReadableGenerated.lean");
+            assert!(generated.contains("«w» : XLS.«words».«Public»"));
+            assert!(generated.contains("«r» : L.Vector (XLS.«words».«Private») 2"));
+        }
         bundle.files.push((
             "Client.lean".into(),
             r#"import ReadableGenerated

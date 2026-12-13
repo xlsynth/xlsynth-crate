@@ -589,42 +589,42 @@ impl CompiledBx {
         })
         .collect();
         let written_result = types.written_type(WrittenType::new(&source.result));
-        let outputs =
-            if let Some(import) = types.imported_type(&checked.result, Some(written_result)) {
-                let ty = import.collect(TypeUse::Readable, &mut declarations)?;
-                let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
-                    bail!("expected imported BX result struct {}", source.result);
-                };
-                let fields = declarations
-                    .iter()
-                    .find_map(|d| match d {
-                        TypeDecl::Struct { name: n, fields } if *n == name => Some(fields),
-                        _ => None,
-                    })
-                    .with_context(|| format!("missing imported BX result struct {name}"))?;
-                fields
-                    .iter()
-                    .map(|f| (f.name.clone(), f.source_type.clone()))
-                    .collect()
-            } else {
-                let fields = types.written_fields(written_result);
-                checked
-                    .output_ports
-                    .iter()
-                    .enumerate()
-                    .map(|(i, p)| {
-                        let written = match (written_result.ty, &fields) {
-                            (Type::Tuple(items), _) => Some(WrittenType::new(&items[i])),
-                            (_, Some(fields)) => Some(fields.field(i)),
-                            // An imported tuple alias has no BX annotation for
-                            // each of the output pins into which it was split.
-                            _ if matches!(checked.result, Type::Tuple(_)) => None,
-                            _ => Some(written_result),
-                        };
-                        read_type("output", &p.name, &p.ty, written, &mut declarations)
-                    })
-                    .collect::<Result<_>>()?
+        let imported_result = types.imported_type(&checked.result, Some(written_result));
+        let outputs = if let Some(import) = imported_result {
+            let ty = import.collect(TypeUse::Readable, &mut declarations)?;
+            let SourceType::Struct { name } = resolve_aliases(&ty, &declarations)? else {
+                bail!("expected imported BX result struct {}", source.result);
             };
+            let fields = declarations
+                .iter()
+                .find_map(|d| match d {
+                    TypeDecl::Struct { name: n, fields } if *n == name => Some(fields),
+                    _ => None,
+                })
+                .with_context(|| format!("missing imported BX result struct {name}"))?;
+            fields
+                .iter()
+                .map(|f| (f.name.clone(), f.source_type.clone()))
+                .collect()
+        } else {
+            let fields = types.written_fields(written_result);
+            checked
+                .output_ports
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let written = match (written_result.ty, &fields) {
+                        (Type::Tuple(items), _) => Some(WrittenType::new(&items[i])),
+                        (_, Some(fields)) => Some(fields.field(i)),
+                        // An imported tuple alias has no BX annotation for
+                        // each of the output pins into which it was split.
+                        _ if matches!(checked.result, Type::Tuple(_)) => None,
+                        _ => Some(written_result),
+                    };
+                    read_type("output", &p.name, &p.ty, written, &mut declarations)
+                })
+                .collect::<Result<_>>()?
+        };
         let outputs = check(
             "output",
             outputs,
