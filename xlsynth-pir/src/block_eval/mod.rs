@@ -34,6 +34,8 @@
 mod observe;
 mod plan;
 mod prepare;
+mod wiring;
+pub use wiring::simplify_wiring;
 #[doc(hidden)]
 pub mod test_fixtures;
 

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
-use crate::ir::{Fn, NodePayload, Package, Type};
+use crate::ir::{Fn, NodePayload, NodeRef, Package, Type};
 use crate::ir_eval::{AssertionFailure, AssumptionFailure, CoverCount, TraceMessage};
 use crate::ir_value_utils::zero_ir_value_for_type;
 use crate::ir_verify::verify_package;
@@ -185,6 +185,32 @@ impl PreparedBlock {
                 cover_counts,
             })))
         }
+    }
+
+    /// Precompute write selection when no control bit can change it.
+    /// Multiple writes always go through the ordinary conflict checks.
+    pub fn fixed_write_sources(&self) -> Option<Vec<BlockRegisterSource<'static>>> {
+        self.prepared
+            .updates
+            .iter()
+            .map(|update| match (&update.reset, update.writes.as_slice()) {
+                (None, []) => Some(BlockRegisterSource::Hold),
+                (None, [write]) if write.enable.is_none() => {
+                    Some(BlockRegisterSource::Sample(write.data))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Pair each register's old-value parameter with each of its write-data
+    /// fields in the cycle result. Independent ports have distinct fields.
+    pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
+        let registers = &self.function().params[self.inputs().len()..];
+        registers
+            .iter()
+            .zip(&self.prepared.updates)
+            .flat_map(|(&old, update)| update.writes.iter().map(move |write| (old, write.data)))
     }
 
     /// Resolve all writes using reset and enable bits from the projected
