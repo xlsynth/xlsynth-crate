@@ -24,7 +24,7 @@ impl Projection {
         }
     }
 
-    fn at(node: NodeRef, fields: &[usize]) -> Self {
+    pub(super) fn at(node: NodeRef, fields: &[usize]) -> Self {
         Self {
             index: node.index,
             fields: fields.to_vec(),
@@ -82,6 +82,41 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
             get_fn,
             functions: HashMap::new(),
         }
+    }
+
+    /// Ordered parameter projections for a concrete function's result. The
+    /// same order determines both a restricted signature and its arguments.
+    pub(super) fn parameters(
+        &mut self,
+        function: &'p ir::Fn,
+        fields: &[usize],
+    ) -> Result<&[Projection], BuilderError> {
+        let name = function.name.as_str();
+        if !self
+            .functions
+            .get(name)
+            .is_some_and(|summary| summary.returns.contains_key(fields))
+        {
+            self.summarize_return(function, fields)?;
+        }
+        // Sort outermost field first so a tuple precedes all its
+        // descendants. Bind it once and read those fields locally.
+        let params = self
+            .functions
+            .get_mut(name)
+            .unwrap()
+            .returns
+            .get_mut(fields)
+            .unwrap();
+        params.sort_unstable_by(|a, b| {
+            a.index
+                .cmp(&b.index)
+                .then_with(|| a.fields.iter().rev().cmp(b.fields.iter().rev()))
+        });
+        params.dedup_by(|field, tuple| {
+            field.index == tuple.index && field.fields.ends_with(&tuple.fields)
+        });
+        Ok(params)
     }
 
     /// Follows a projection through structural operations. Other operations

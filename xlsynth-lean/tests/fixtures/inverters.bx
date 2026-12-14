@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+struct Wires { y: bool, z: bool }
+
+block Inverters(clk, a: bool, b: bool) -> Wires {
+    Wires { y: !a, z: !b }
+}
+
+pub block Parent(clk, q: bool) -> bool {
+    let b: bool;
+    let gates = Inverters(q, b);
+    b = gates.y;
+    gates.z
+}

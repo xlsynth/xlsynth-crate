@@ -747,12 +747,38 @@ inputs and old register values. Assertions are reported as results.
 
 ```shell
 xlsynth-driver ir-block-to-lean counter.ir --top counter --output Generated.lean
+xlsynth-driver ir-block-to-lean reg.ir --top Reg --project-dir lean
+xlsynth-driver ir-block-to-lean swap.ir --top Swap --project-dir lean --block-name linked_reg=Reg
 ```
 
 - `--top <NAME>` selects a block, overriding the declared package top. Without
   a top, a package containing exactly one block selects it automatically.
-- `--output <FILE>` writes the model to a file after successful generation.
-  The default is stdout.
+- `--output <FILE>` writes a leaf model to a file after successful generation.
+  The default is stdout. A block with instances requires `--project-dir`.
+- `--project-dir <DIR>` adds one physical Lean module per reachable block,
+  including the selected block. It cannot be combined with `--output`.
+- `--block-name <SYMBOL=NAME>` sets a shared name for a block in the selected
+  hierarchy. Repeat this option to rename more blocks. It requires
+  `--project-dir`. By default each block uses its IR symbol. In the example,
+  both packages export the register as `XlsRaw.Reg` in `XlsRaw/Reg.lean`.
+
+Project export compares all generated sources, including `XlsynthLean/IR.lean`
+and the `lean-toolchain` pin, against any existing files before writing to a
+shared project. A difference is an error, even if the child has the same name
+and ports. Matching files and handwritten proofs are left untouched.
+Model names escape case and punctuation so distinct symbols have distinct
+paths. For example, `Reg` and `reg` generate `XlsRaw.Reg` and
+`XlsRaw.B__reg`.
+
+The command generates source only. Build the imports before the modules
+that use them, and check the proofs in Lean. For the saved-IR example, from
+the project directory with `LEAN_PATH` including `.`, run
+
+```shell
+lean -o XlsynthLean/IR.olean XlsynthLean/IR.lean
+lean -o XlsRaw/Reg.olean XlsRaw/Reg.lean
+lean -o XlsRaw/Swap.olean XlsRaw/Swap.lean
+```
 
 ### `bx2gv`: BX to mapped gate-level netlist
 

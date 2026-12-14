@@ -52,16 +52,30 @@ impl Segments {
     /// Crossing a definition removes its wire and adds its operands. Even a
     /// large block with no leaf computations gets one leaf, so the root exists.
     pub(super) fn new(block: &BlockContext<'_>) -> Option<Self> {
+        Self::for_order(
+            block,
+            &ir_utils::get_topological_nodes(&block.graph.nodes),
+            &[],
+        )
+    }
+
+    /// Include the wires the caller exposes, even if they do not drive a
+    /// parent port. A signal cone uses just its subset of the block's order.
+    pub(super) fn for_order(
+        block: &BlockContext<'_>,
+        order: &[NodeRef],
+        results: &[NodeRef],
+    ) -> Option<Self> {
         let graph = &block.graph;
         // Small blocks keep a single equation body. Include port
         // and effect bindings in this check since they also nest in that form.
-        if graph.nodes.len() <= MAX_LEAF_OPERATIONS {
+        if order.len() <= MAX_LEAF_OPERATIONS {
             return None;
         }
-        let mut live = BTreeSet::new();
+        let mut live: BTreeSet<_> = results.iter().map(|wire| wire.index).collect();
         let mut leaves = Vec::new();
         let mut leaf = Vec::new();
-        for reference in ir_utils::get_topological_nodes(&graph.nodes) {
+        for &reference in order {
             match &graph.get_node(reference).payload {
                 NodePayload::InputPort { .. }
                 | NodePayload::RegisterRead { .. }

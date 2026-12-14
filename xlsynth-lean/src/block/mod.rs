@@ -13,6 +13,7 @@ mod bx;
 mod contract;
 mod helper_types;
 pub(crate) mod library_notation;
+mod project;
 mod raw;
 mod readable;
 mod segments;
@@ -21,6 +22,7 @@ mod source_types;
 pub use bx::{CompiledBx, compile_bx, compile_bx_with_dslx};
 pub use contract::{SYNC_HIGH_V1, emit_extern_interface};
 
+pub use project::{emit_project, emit_project_as, raw_module};
 pub use raw::{LeanBlockBundle, emit, write_to};
 pub(crate) use raw::{identifier, source_record_value};
 
@@ -46,6 +48,20 @@ impl<'a> BlockContext<'a> {
             graph.name,
             package.name
         );
+        let roots: Vec<_> = direct_function_references(graph).into_iter().collect();
+        let helpers = reachable_functions_in_dependency_order(package, &roots)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("resolving helpers of block {}", graph.name))?;
+        Self::with_helpers(package, graph, helpers)
+    }
+
+    /// Project export resolves helpers against one index for the entire
+    /// verified package.
+    fn with_helpers(
+        package: &'a ir::Package,
+        graph: &'a ir::Block,
+        helpers: Vec<&'a ir::Fn>,
+    ) -> Result<Self> {
         graph
             .reject_inouts("Lean block emission")
             .map_err(anyhow::Error::msg)?;
@@ -61,10 +77,6 @@ impl<'a> BlockContext<'a> {
         } else {
             Cow::Borrowed(graph)
         };
-        let roots: Vec<_> = direct_function_references(graph).into_iter().collect();
-        let helpers = reachable_functions_in_dependency_order(package, &roots)
-            .map_err(anyhow::Error::msg)
-            .with_context(|| format!("resolving helpers of block {}", graph.name))?;
         Ok(Self {
             package_name: &package.name,
             file_table: &package.file_table,

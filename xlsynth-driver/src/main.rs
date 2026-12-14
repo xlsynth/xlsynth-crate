@@ -2116,8 +2116,17 @@ fn main() {
                     Arg::new("output")
                         .long("output")
                         .value_name("FILE")
-                        .help("Write to a file instead of stdout"),
-                ),
+                        .help("Write a single leaf block to a file instead of stdout"),
+                )
+                .arg(
+                    Arg::new("project-dir")
+                        .long("project-dir")
+                        .value_name("DIR")
+                        .value_parser(clap::value_parser!(std::path::PathBuf))
+                        .conflicts_with("output")
+                        .help("Write importable models for the selected block and its children, reusing identical sources"),
+                )
+                .arg(ir_block_to_lean::block_name_arg()),
         )
         .subcommand(
             clap::Command::new("block2sv")

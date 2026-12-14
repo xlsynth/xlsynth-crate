@@ -275,6 +275,16 @@ fn ordered_functions<'a>(
             .ok_or_else(|| format!("reachable function '{name}' is missing from package"))
     };
 
+    visit_functions(roots, lookup, |f| direct_function_references(f).into_iter())
+}
+
+/// Visit callees before callers using the caller's symbol index and traversal
+/// order.
+pub(crate) fn visit_functions<'a, I: DoubleEndedIterator<Item = &'a str>>(
+    roots: &[&str],
+    lookup: impl Fn(&str) -> Result<&'a crate::ir::Fn, String>,
+    callees: impl Fn(&'a crate::ir::Fn) -> I,
+) -> Result<Vec<&'a crate::ir::Fn>, String> {
     enum Visit<'a> {
         Enter(&'a crate::ir::Fn),
         Emit(&'a crate::ir::Fn),
@@ -296,7 +306,7 @@ fn ordered_functions<'a>(
                     return Err(format!("recursive function reference to '{}'", f.name));
                 }
                 work.push(Visit::Emit(f));
-                for callee in direct_function_references(f).into_iter().rev() {
+                for callee in callees(f).rev() {
                     work.push(Visit::Enter(lookup(callee)?));
                 }
             }

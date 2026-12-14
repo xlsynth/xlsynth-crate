@@ -99,6 +99,52 @@ does not invent initial values for registers without reset values.
 Every assertion remains an observable result, including disconnected ones;
 assertions never constrain the model's input or old-state domain.
 
+### Import blocks and reuse proofs across designs
+
+Use project export for connected single-clock or combinational blocks, or
+to prove a leaf before building either of its parents.
+
+```rust
+let reg = xlsynth_lean::block::select_block(&package, Some("Reg"))?;
+xlsynth_lean::block::emit_project(&package, reg)?.write_shared(root)?;
+```
+
+Each concrete definition has its own module. For example, `XlsRaw.Swap`
+imports `XlsRaw.Reg` once, and its state contains separate `left` and
+`right` register states. To map linked symbols to shared names, use
+`emit_project_as`.
+
+Build `XlsynthLean.IR` and the bundle files in their supplied order. Put
+handwritten properties in a separate file importing the model they describe.
+For example, a proof about `Swap` imports both its model and a register
+proof module. No generated file imports handwritten proofs. When adding a
+second export, `write_shared` checks existing sources and support files
+byte for byte before creating any missing files. Shared assertion comments
+include the site and label. Diagnostic messages, which can contain source
+paths, remain in the IR and the leaf export. Equivalent but differently
+written models can fail this check. Rebuild from the agreed sources with
+the pinned Lean toolchain. The writer does not verify compiled artifacts.
+
+Within `Swap`, `Instances.left.input q x` and `Instances.left.output q x`
+give the actual wires at the left register. `step_eq`, `output_eq` and
+`assertions_eq` in that namespace equate them and the projected state and
+checks with the imported child. Each group of up to 16 outputs depends on
+the same set of inputs. Groups reuse definitions for shared calculations.
+This lets a child output drive another input of the same instance when the
+circuit has no combinational cycle. If a whole tuple or a function call
+requires an input too early, the exporter computes the needed fields and
+shares a helper definition for each restricted result. For example, the
+first field of `pair(a, b) = (a, b)` needs only `a`. The block and its
+new helpers together may add up to 100,000 IR nodes and copy up to
+1,000,000 source positions.
+
+All checks are data, including checks in instances whose outputs go unused.
+Project comments and unnamed assertion fields use the zero-based node index
+within the block.
+Project export rejects opaque and external instances, foreign helper
+implementations, inout ports and asynchronous reset. Lean checks the equations
+between generated models. The translation from XLS remains trusted.
+
 ### Compile a BX block
 
 BX declares each register, its reset value, the data inputs and the output

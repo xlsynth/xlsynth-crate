@@ -6,16 +6,17 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::IrValue;
+use crate::block_field_projections::materialize_tuple_fields;
 use crate::ir::{Block, Fn, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::remap_payload_with;
+use crate::ir_utils::{callees_in_node_order, remap_payload_with};
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
 
 // Deep chains can copy an ever-growing call stack into every intermediate
 // invoke. Bound provenance separately from the ordinary node expansion budget.
-const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
+pub(crate) const MAX_INLINE_SOURCE_POSITIONS: usize = 1_000_000;
 
 /// Inlines ordinary calls in every block, retaining the package's functions,
 /// block hierarchy, and register boundaries. Checks hierarchy dependencies
@@ -149,27 +150,99 @@ impl<'a> BlockInvokeInliner<'a> {
         self.expand_calls(name, Some(max_added_nodes))
     }
 
-    fn expand_calls(&mut self, name: &str, limit: Option<usize>) -> Result<Cow<'a, Block>, String> {
-        let &(_, block) = self
-            .blocks
+    /// Find concrete callees in dependency order, visiting siblings in
+    /// first-use order. A linker can rename a symbol without changing this
+    /// order. Reject foreign implementations even through nested calls.
+    pub fn concrete_callees(&self, name: &str) -> Result<Vec<&'a Fn>, String> {
+        let roots: Vec<_> = callees_in_node_order(self.block(name)?).collect();
+        crate::ir_inline::visit_functions(
+            &roots,
+            |target| {
+                self.functions[target]
+                    .ok_or_else(|| format!("block '{name}' invokes foreign function '{target}'"))
+            },
+            |f| callees_in_node_order(f),
+        )
+    }
+
+    /// Makes the dependencies of ordinary invokes and selected tuple fields
+    /// explicit for a scheduler that works on whole nodes. Instances remain
+    /// intact. All original node indices and disconnected effects survive.
+    ///
+    /// The returned graph can contain forward references. New text IDs are
+    /// local to this block so the graph is independent of its parents and
+    /// the order in which blocks are processed.
+    /// The budget bounds new nodes. Maps and counted loops remain intact.
+    pub fn expose_block_dependencies(
+        &self,
+        name: &str,
+        max_added_nodes: usize,
+    ) -> Result<Block, String> {
+        let block = self.block(name)?;
+        let mut last_id = block
+            .nodes
+            .iter()
+            .map(|node| node.text_id)
+            .max()
+            .unwrap_or(0);
+        let mut expanded = self
+            .append_calls(block, Some(max_added_nodes), false, &mut last_id)?
+            .into_owned();
+        let mut remaining = max_added_nodes - (expanded.nodes.len() - block.nodes.len());
+        materialize_tuple_fields(&mut expanded, || {
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or("tuple field projection exceeds the additional IR node budget")?;
+            last_id = last_id
+                .checked_add(1)
+                .ok_or("node IDs overflow while projecting tuple fields")?;
+            Ok(last_id)
+        })?;
+        Ok(expanded)
+    }
+
+    fn block(&self, name: &str) -> Result<&'a Block, String> {
+        self.blocks
             .get(name)
-            .ok_or_else(|| format!("block '{name}' not found"))?;
+            .map(|&(_, block)| block)
+            .ok_or_else(|| format!("block '{name}' not found"))
+    }
+
+    fn expand_calls(&mut self, name: &str, limit: Option<usize>) -> Result<Cow<'a, Block>, String> {
+        let mut last_id = self.last_id;
+        let mut expanded =
+            self.append_calls(self.block(name)?, limit, limit.is_some(), &mut last_id)?;
+        if let Cow::Owned(block) = &mut expanded {
+            block.compact_and_toposort()?;
+            forward_tuple_projections(&mut block.nodes);
+        }
+        self.last_id = last_id;
+        Ok(expanded)
+    }
+
+    /// Appends callee bodies without moving original nodes. The caller chooses
+    /// whether to restore storage order or keep indices for its own schedule.
+    fn append_calls(
+        &self,
+        block: &'a Block,
+        limit: Option<usize>,
+        unroll: bool,
+        last_id: &mut usize,
+    ) -> Result<Cow<'a, Block>, String> {
+        let name = &block.name;
         let Some(mut index) = block
             .nodes
             .iter()
-            .position(|node| is_expandable(&node.payload, limit.is_some()))
+            .position(|node| is_expandable(&node.payload, unroll))
         else {
             return Ok(Cow::Borrowed(block));
         };
         let mut expanded = block.clone();
         let mut names = block.occupied_names();
-        let mut last_id = self.last_id;
         let mut source_positions = 0;
-        // Appended callees may contain further calls. Each node is visited
-        // once; restore operand-before-user order only after the last
-        // call is expanded.
+        // Appended callees may contain further calls. Visit each node once.
         while index < expanded.nodes.len() {
-            if !is_expandable(&expanded.nodes[index].payload, limit.is_some()) {
+            if !is_expandable(&expanded.nodes[index].payload, unroll) {
                 index += 1;
                 continue;
             }
@@ -221,19 +294,16 @@ impl<'a> BlockInvokeInliner<'a> {
                     &call,
                     &mut expanded.nodes,
                     &mut names,
-                    &mut last_id,
+                    last_id,
                     &mut source_positions,
                 )?;
                 NodePayload::Unop(Unop::Identity, result)
             } else {
-                expand_iterations(&call, function, &mut expanded.nodes, &mut last_id)?
+                expand_iterations(&call, function, &mut expanded.nodes, last_id)?
             };
             expanded.nodes[index].replace_payload(replacement);
             index += 1;
         }
-        expanded.compact_and_toposort()?;
-        forward_tuple_projections(&mut expanded.nodes);
-        self.last_id = last_id;
         Ok(Cow::Owned(expanded))
     }
 }

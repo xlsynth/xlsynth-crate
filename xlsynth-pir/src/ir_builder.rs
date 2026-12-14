@@ -23,7 +23,10 @@ pub use block::{
     BInoutNet, BInstantiation, BRegister, BlockBuilder, BlockState, RegisterWriteOptions,
     ResetBehavior,
 };
-pub use block_cycles::verify_block_combinational_cycles;
+pub use block_cycles::{
+    BlockOutputLowering, OutputDependencies, block_output_dependencies,
+    verify_block_combinational_cycles,
+};
 pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
 
 static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
