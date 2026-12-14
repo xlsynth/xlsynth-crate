@@ -19,6 +19,10 @@ lean-tests = []
 name = "lean_eval"
 required-features = ["lean-tests"]
 
+[[example]]
+name = "ir_scale"
+test = true
+
 [dependencies]
 anyhow = "1"
 xlsynth = { path = "../xlsynth", version = "0.94.0" }

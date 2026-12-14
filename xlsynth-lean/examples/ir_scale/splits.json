@@ -1,0 +1,12 @@
+{
+  "_spdx": "SPDX-License-Identifier: Apache-2.0",
+  "jobs": 4,
+  "cases": [
+    {"family": "chain", "size": 159, "workflow": "model", "partition_size": 160},
+    {"family": "chain", "size": 160, "workflow": "model", "partition_size": 160},
+    {"family": "chain", "size": 161, "workflow": "model", "partition_size": 160},
+    {"family": "chain", "size": 255, "workflow": "model", "partition_size": 256},
+    {"family": "chain", "size": 256, "workflow": "model", "partition_size": 256},
+    {"family": "chain", "size": 257, "workflow": "model", "partition_size": 256}
+  ]
+}

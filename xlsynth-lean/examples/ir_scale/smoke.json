@@ -1,0 +1,28 @@
+{
+  "_spdx": "SPDX-License-Identifier: Apache-2.0",
+  "jobs": 4,
+  "cases": [
+    {"family": "pr", "size": 24, "workflow": "model"},
+    {"family": "pr", "size": 24, "workflow": "proof"},
+    {"family": "chain", "size": 24, "workflow": "model"},
+    {"family": "chain", "size": 24, "workflow": "proof"},
+    {"family": "wide", "size": 24, "workflow": "model"},
+    {"family": "wide", "size": 24, "workflow": "proof"},
+    {"family": "early", "size": 24, "workflow": "model"},
+    {"family": "early", "size": 24, "workflow": "proof"},
+    {"family": "lanes", "size": 24, "workflow": "model"},
+    {"family": "lanes", "size": 24, "workflow": "proof"},
+    {"family": "select", "size": 24, "workflow": "model"},
+    {"family": "select", "size": 24, "workflow": "proof"},
+    {"family": "aggregate", "size": 24, "workflow": "model"},
+    {"family": "aggregate", "size": 24, "workflow": "proof"},
+    {"family": "route", "size": 24, "workflow": "model"},
+    {"family": "route", "size": 24, "workflow": "proof"},
+    {"family": "duplicates", "size": 24, "workflow": "model"},
+    {"family": "duplicates", "size": 24, "workflow": "proof"},
+    {"family": "duplicates-control", "size": 0, "workflow": "model"},
+    {"family": "route-control", "size": 0, "workflow": "proof"},
+    {"family": "duplicates-control", "size": 0, "workflow": "proof"},
+    {"family": "route-swap", "size": 24, "workflow": "proof"}
+  ]
+}
