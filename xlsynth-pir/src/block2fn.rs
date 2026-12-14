@@ -261,6 +261,7 @@ pub fn replace_combinational_block_logic(
     block.name = template.name.clone();
     block.outer_attrs = template.outer_attrs.clone();
     block.inner_attrs = template.inner_attrs.clone();
+    block.validity = template.validity.clone();
     Ok(block)
 }
 

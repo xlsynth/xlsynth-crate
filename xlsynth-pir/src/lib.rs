@@ -61,6 +61,7 @@ pub mod range_analysis;
 pub mod simple_rebase;
 pub mod source_map;
 pub mod structural_similarity;
+pub mod validity;
 
 pub use xlsynth_ir_value::{ir_values, value};
 

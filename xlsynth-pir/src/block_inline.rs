@@ -7,6 +7,7 @@ use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
 use crate::ir_utils::{get_topological, remap_payload_with};
+use crate::validity::SignalKind;
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
 fn member_key(member: &PackageMember) -> (&str, MemberType) {
@@ -353,6 +354,21 @@ fn inline_single_instantiation(
             ty: reg.ty.clone(),
             reset_value: reg.reset_value.clone(),
         });
+    }
+    // Child ports cease to be observation boundaries. Only register pairs
+    // still name resources in the flattened block.
+    for rule in &callee.validity {
+        if rule.data.kind != SignalKind::Register || rule.guard.kind != SignalKind::Register {
+            continue;
+        }
+        let mut rule = rule.clone();
+        for path in [&mut rule.data, &mut rule.guard] {
+            path.name = register_name_map
+                .get(&path.name)
+                .ok_or_else(|| format!("block_inline: unknown validity register '{}'", path.name))?
+                .clone();
+        }
+        caller.validity.push(rule);
     }
 
     let mut max_text_id = caller
