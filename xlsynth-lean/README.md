@@ -764,6 +764,35 @@ exceed its recursion limit checking that step. `xls_open zeta` lets
 Lean check the change directly. Use plain `xls_open` when the names
 or the shared intermediate values help with the proof.
 
+When two functions differ by the same rewrite throughout a large graph,
+import `XlsynthLean.IRProof` and give `xls_congr` an equality between the
+operators themselves. For example, suppose one function uses addition and
+the other subtracts the negated second operand.
+
+```lean
+private theorem subtract_neg :
+    @BitVec.add 32 = (fun x y => BitVec.sub x (-y)) := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.neg_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_congr subtract_neg
+```
+
+This proves equality of the entire result, including any returned array.
+The tactic treats the left function as a function of the operator and
+applies Lean's `congrArg` once. It follows aliases and generated groups
+but leaves calls to other XLS functions and the arguments of the stage
+alone. The operator must occur exactly as written on the left of the
+law. After substitution, the tactic opens the groups and their reducible
+pair types on both sides. This lets Lean compare the same wiring even
+when the two models give its types different names. The comparison uses
+reducible definitions. It can reject a valid equality if, for example,
+swapping the operands also changes the order of the inputs to a group.
+Use `calc` with named intermediate functions if other rewrites are needed.
+Lean checks the proof as usual.
+
 Use `xls_cut` when a proof can proceed from a helper's contract without
 opening its implementation.
 

@@ -413,6 +413,68 @@ top fn rhs(first: bits[4] id=1, second: bits[4] id=2) -> bits[4] {
 import Plain
 import XlsynthLean.IRProof
 
+private theorem flip_add :
+    @BitVec.add 4 = (fun x y => BitVec.add y x) := by
+  funext x y
+  exact BitVec.add_comm x y
+
+private def innerSum : XlsynthLean.IR.Segment (BitVec 4 × BitVec 4) (BitVec 4) :=
+  ⟨fun p => BitVec.add p.1 p.2⟩
+
+-- A custom Nat numeral can still call a segment. This example also
+-- rewrites the partially applied outer addition.
+private def partialSum (x y : BitVec 4) :=
+  BitVec.add (BitVec.ofNat 4 (@OfNat.ofNat Nat (nat_lit 0) ⟨(innerSum.run (x, y)).toNat⟩))
+private def flippedSum (x y : BitVec 4) :=
+  fun z => BitVec.add z (BitVec.ofNat 4 (@OfNat.ofNat Nat (nat_lit 0) ⟨(BitVec.add y x).toNat⟩))
+
+private theorem flipsNested (x y : BitVec 4) : partialSum x y = flippedSum x y := by
+  xls_congr flip_add
+
+example (x y : BitVec 4) : partialSum x y = partialSum x y := by
+  fail_if_success xls_congr flip_add
+  rfl
+
+-- The operator prefix contains a product alias. Match that exact name
+-- even when the other side gives the same pair a different name.
+@[reducible] private def L := Bool × Bool
+@[reducible] private def R := Bool × Bool
+private def chooseL : XlsynthLean.IR.Segment Bool L :=
+  ⟨fun c => @cond L c (true, false) (false, true)⟩
+private def chooseR : XlsynthLean.IR.Segment Bool R :=
+  ⟨fun c => @cond R (!c) (false, true) (true, false)⟩
+
+private theorem flipCond (α : Type) : @cond α = fun c x y => @cond α (!c) y x := by
+  funext c x y
+  cases c <;> rfl
+
+private def left (c : Bool) := chooseL.run c
+private def right (c : Bool) := chooseR.run c
+example (c : Bool) : left c = right c := by
+  fail_if_success xls_congr flipCond R
+  -- On a long graph, unfolding the wire types at each use can exhaust
+  -- the heartbeat limit. Require both names to expand before comparison.
+  run_tac
+    Lean.Meta.withCanUnfoldPred (fun config info =>
+      if info.name == ``L || info.name == ``R then pure false
+      else Lean.Meta.canUnfoldDefault config info) do
+        Lean.Elab.Tactic.evalTactic (← `(tactic| xls_congr flipCond L))
+
+private def closedL := chooseL.run true
+private def closedR := chooseR.run true
+example : closedL = closedR := by
+  fail_if_success xls_congr flipCond R
+  xls_congr flipCond L
+
+example (a b : BitVec 4) : Generated.Lhs.eval a b = Generated.Rhs.eval a b := by
+  -- The operator is inside sum, so the outer call alone cannot match.
+  fail_if_success xls_congr flip_add
+  change Generated.Lhs.ir_sum a b = Generated.Rhs.eval a b
+  fail_if_success xls_congr Eq.refl (@BitVec.add 4)
+  first
+  | xls_congr (show @BitVec.add 4 = (fun x y => BitVec.add y x) from ?_)
+  | xls_congr flip_add
+
 theorem add_commutes : Target.Equivalent := by
   intro a b
   calc
@@ -675,8 +737,47 @@ fn check_model_equivalence(lhs: &str, rhs: &str, proof: &str, theorem: &str) -> 
         modules: vec![],
     };
     fs::write(&sources.module, proof).unwrap();
-    run_ir_function_equivalence_proof(&lean, &target, &sources, &root.path().join("work")).unwrap();
+    run_ir_function_equivalence_proof_with_policy(
+        &lean,
+        &target,
+        &sources,
+        &root.path().join("work"),
+        LeanIrAxiomPolicy::RejectNativeChecks,
+    )
+    .unwrap();
     fs::read_to_string(target.join("Generated/Lhs.lean")).unwrap()
+}
+
+// Addition and subtraction agree on one bit. The tactic must find the
+// operator inside generated groups to prove this change to every step.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn proves_an_operator_rewrite_through_generated_groups() {
+    let chain = |op: &str| {
+        let mut ir = String::from(
+            "package p\ntop fn chain(k: bits[1] id=1, v2: bits[1] id=2) -> bits[1] {\n",
+        );
+        for id in 3..=131 {
+            let last = if id == 131 { "ret " } else { "" };
+            let previous = id - 1;
+            writeln!(ir, "  {last}v{id}: bits[1] = {op}(v{previous}, k, id={id})").unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+private theorem add_eq_sub : @BitVec.add 1 = @BitVec.sub 1 := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.sub_eq_self]
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_congr add_eq_sub
+"#;
+    let model = check_model_equivalence(&chain("add"), &chain("sub"), proof, "equivalent");
+    assert!(model.contains("IR.joinAt"));
 }
 
 // Verifies: Opening a partitioned selection exposes the same calculation
