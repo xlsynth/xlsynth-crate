@@ -234,6 +234,17 @@ fn weighted_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn lru_flow_mux_idle_readiness_and_stalls() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_lru_test",
+        &[
+            "singleton_passes_ready_while_idle",
+            "idle_readiness_and_stalled_preemption",
+        ],
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_weighted_lru_test",
