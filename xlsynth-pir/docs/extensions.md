@@ -27,13 +27,28 @@ choose how to lower extension operations with the `extension_lowering` field.
 
 Both XLS lowerings reject external block bindings and bidirectional nets
 because upstream XLS cannot represent them.
-The original package remains available for further PIR transformations.
+Both emit all functions in dependency order before blocks, preserving the
+relative order of the blocks. `Package::emit_ir` keeps the original package
+available for further transformations. Use `Package::into_ir` when the
+caller can transfer ownership to avoid cloning the package.
+
+Cone and MFFC extraction leaves hashing to the caller. Use
+`extracted.package.into_hashed_ir(format)` to get the final text and its
+SHA-256 digest together. This replaces the `sha256_hex` field on
+`ExtractedCone` and `ExtractedMffc`.
+
+For serialized output, `ir_emit::format_generated_ir` distinguishes native
+XLS dumps from PIR source. Native dumps pass through unchanged for either
+XLS format. PIR output recovers generated helpers using the native dump's
+verbatim file paths. To expand existing wrappers, parse the package into PIR
+and then emit it with `IrFormat::XLS_COMPATIBLE`.
 
 The central implementation points are:
 
 - [Node payload definitions](../src/ir.rs)
 - [Parser and FFI-wrapper lift-back](../src/ir_parser.rs)
 - [Evaluator](../src/ir_eval.rs)
+- [Package and text emission](../src/ir_emit.rs)
 - [Desugaring and FFI-wrapper export](../src/desugar_extensions.rs)
 - [Prover translation](../../xlsynth-prover/src/prover/translate.rs)
 - [g8r lowering](../../xlsynth-g8r/src/gatify/ir2gate.rs)

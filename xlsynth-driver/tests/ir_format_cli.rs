@@ -4,6 +4,7 @@ use std::fs;
 use std::process::Command;
 
 use anyhow::Result;
+use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser::Parser;
 
 const DRIVER: &str = env!("CARGO_BIN_EXE_xlsynth-driver");
@@ -89,12 +90,13 @@ top fn carry(a: bits[8] id=1, b: bits[8] id=2, cin: bits[1] id=3) -> bits[1] {
 }
 
 #[test]
-fn native_optimizer_recovers_ffi_extensions_by_default() -> Result<()> {
+fn native_optimizer_preserves_xls_dumps_and_recovers_extensions_for_pir() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let wrapped = Parser::new(CARRY)
-        .parse_and_verify_package()?
-        .emit_ir(xlsynth_pir::ir::IrFormat::XLS_COMPATIBLE_WITH_FFI)?;
-    fs::write(dir.path().join("wrapped.ir"), wrapped)?;
+    let package = Parser::new(CARRY).parse_and_verify_package()?;
+    let wrapped = package.emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)?;
+    let native = xlsynth::IrPackage::parse_ir(&wrapped, None)?;
+    let dump = xlsynth::optimize_ir(&native, "carry")?.to_string();
+    fs::write(dir.path().join("wrapped.ir"), &wrapped)?;
     let optimize = |args: &[&str]| -> Result<String> {
         let output = Command::new(DRIVER)
             .current_dir(dir.path())
@@ -108,9 +110,25 @@ fn native_optimizer_recovers_ffi_extensions_by_default() -> Result<()> {
         );
         Ok(String::from_utf8(output.stdout)?)
     };
-    let result = optimize(&[])?;
-    assert_eq!(result, optimize(&["--ir-format=pir"])?);
-    assert!(result.contains("ext_carry_out("), "{result}");
+    assert_eq!(optimize(&[])?, format!("{CARRY}\n"));
+    assert_eq!(optimize(&["--ir-format=pir"])?, format!("{CARRY}\n"));
+
+    // Lowering applies only to PIR produced by the augmented optimizer.
+    // The native path must retain the exact dump, including existing helpers.
+    let xls = "--ir-format=xls-compatible";
+    assert_eq!(optimize(&[xls])?, dump);
+    for (flag, format) in [
+        ("--extension-lowering=desugar", IrFormat::XLS_COMPATIBLE),
+        (
+            "--extension-lowering=as-ffi",
+            IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ),
+    ] {
+        assert_eq!(optimize(&[xls, flag])?, dump);
+        let augmented = optimize(&["--aug-opt=true", xls, flag])?;
+        assert_eq!(augmented, format!("{}\n", package.emit_ir(format)?));
+        xlsynth::IrPackage::parse_ir(&augmented, None)?;
+    }
     Ok(())
 }
 

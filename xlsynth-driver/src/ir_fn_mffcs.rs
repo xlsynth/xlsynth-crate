@@ -5,6 +5,7 @@ use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use serde::Serialize;
 use std::io::Write;
+use xlsynth_pir::ir_emit::HashedIr;
 use xlsynth_pir::ir_fn_mffcs::{
     MffcConfig, enumerate_all_mffc_specs, extract_mffc, has_nonlocal_callee_refs,
     rank_and_select_mffc_specs,
@@ -166,6 +167,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
         ),
     };
 
+    let format = crate::common::parse_ir_format(matches);
     let mut emitted = 0usize;
     for (rank, spec) in ranked_specs.iter().enumerate() {
         if let Some(max) = cfg.max_mffcs {
@@ -208,8 +210,10 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
             }
         }
 
-        let text = crate::common::emit_ir(matches, &extracted.package);
-        let sha256 = xlsynth_pir::ir_utils::ir_text_sha256(&text);
+        let HashedIr { text, sha256 } = extracted
+            .package
+            .into_hashed_ir(format)
+            .unwrap_or_else(|e| crate::common::ir_output_error(e));
         let out_path = out_dir_path.join(format!("{sha256}.ir"));
         if !out_path.exists() {
             let mut out = match std::fs::File::create(&out_path) {

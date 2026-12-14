@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::process;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use clap::ArgMatches;
 
@@ -33,10 +34,10 @@ impl<'a> DslxIrOutputs<'a> {
 
     pub fn write(&self, unoptimized: impl FnOnce() -> String, optimized: &str) {
         if let Some(path) = self.unoptimized {
-            write_ir_output(path, &unoptimized(), self.format);
+            write_ir_output(path, GeneratedIr::NativeXls(&unoptimized()), self.format);
         }
         if let Some(path) = self.optimized {
-            write_ir_output(path, optimized, self.format);
+            write_ir_output(path, GeneratedIr::NativeXls(optimized), self.format);
         }
     }
 }

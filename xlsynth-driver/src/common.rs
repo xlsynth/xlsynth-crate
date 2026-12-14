@@ -7,7 +7,8 @@ use std::io::Write;
 use std::process;
 use std::process::Command;
 use xlsynth_aug_opt::AugOptOptions;
-use xlsynth_pir::ir::{ExtensionLowering, IrFormat, Package};
+use xlsynth_pir::ir::{IrFormat, Package};
+use xlsynth_pir::ir_emit::{GeneratedIr, format_generated_ir};
 use xlsynth_pir::ir_parser;
 
 // By default in the driver we treat warnings as errors.
@@ -24,34 +25,51 @@ pub fn ir_output_args() -> [Arg; 2] {
         Arg::new("extension-lowering")
             .long("extension-lowering")
             .value_parser(["desugar", "as-ffi"])
-            .help("Lower extension operations to ordinary nodes (default) or FFI helpers. Only valid with --ir-format=xls-compatible"),
+            .help("Lower PIR extensions to ordinary nodes (default) or FFI helpers. Requires --ir-format=xls-compatible. Native XLS output passes through unchanged."),
     ]
 }
 
+/// Resolve the shared IR flags, including the implicit PIR default.
 pub fn parse_ir_format(matches: &ArgMatches) -> IrFormat {
-    if matches.get_one::<String>("ir-format").unwrap() == "pir" {
-        return IrFormat::Pir;
-    }
-    let extension_lowering = match matches
+    let format = matches.get_one::<String>("ir-format").unwrap().as_str();
+    let lowering = matches
         .get_one::<String>("extension-lowering")
-        .map(String::as_str)
-    {
-        Some("as-ffi") => ExtensionLowering::AsFfi,
-        Some("desugar") | None => ExtensionLowering::Desugar,
-        _ => unreachable!("clap validates the lowering strategy"),
-    };
-    IrFormat::XlsCompatible { extension_lowering }
+        .map(String::as_str);
+    match (format, lowering) {
+        ("pir", None) => IrFormat::Pir,
+        ("pir", Some(_)) => clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "--extension-lowering requires --ir-format=xls-compatible\n",
+        )
+        .exit(),
+        ("xls-compatible", None | Some("desugar")) => IrFormat::XLS_COMPATIBLE,
+        ("xls-compatible", Some("as-ffi")) => IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        _ => unreachable!("clap validates format and lowering spellings"),
+    }
 }
 
-pub fn emit_ir(matches: &ArgMatches, package: &Package) -> String {
+pub fn emit_ir(matches: &ArgMatches, package: Package) -> String {
     package
-        .emit_ir(parse_ir_format(matches))
+        .into_ir(parse_ir_format(matches))
         .unwrap_or_else(|e| ir_output_error(e))
 }
 
-pub fn emit_ir_text<'a>(matches: &ArgMatches, text: &'a str) -> Cow<'a, str> {
-    xlsynth_pir::desugar_extensions::format_generated_ir(text, parse_ir_format(matches))
-        .unwrap_or_else(|e| ir_output_error(e))
+pub fn emit_ir_text(input: GeneratedIr<'_>, format: IrFormat) -> Cow<'_, str> {
+    format_generated_ir(input, format).unwrap_or_else(|e| ir_output_error(e))
+}
+
+/// Keep native XLS dumps byte-for-byte intact when exporting to upstream tools.
+pub fn write_generated_ir(matches: &ArgMatches, input: GeneratedIr<'_>) {
+    let format = parse_ir_format(matches);
+    let text = emit_ir_text(input, format);
+    if matches!(
+        (input, format),
+        (GeneratedIr::NativeXls(_), IrFormat::XlsCompatible { .. })
+    ) {
+        write_stdout(&text);
+    } else {
+        write_stdout_line(&text);
+    }
 }
 
 pub fn ir_output_error(error: impl std::fmt::Display) -> ! {

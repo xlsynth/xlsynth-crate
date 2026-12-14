@@ -104,6 +104,6 @@ pub fn handle_ir_rewrite(matches: &ArgMatches, _config: &Option<ToolchainConfig>
 
     write_stdout(&crate::common::emit_ir(
         matches,
-        outcome.rewritten_package(),
+        outcome.into_rewritten_package(),
     ));
 }

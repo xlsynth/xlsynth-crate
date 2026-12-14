@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_pir::desugar_extensions::format_ir_text;
 use xlsynth_pir::ir::IrFormat;
+use xlsynth_pir::ir_emit::format_ir_text;
 use xlsynth_pir::ir_parser::{ParseOrValidateError, Parser};
 
 fn assert_wrapped_text_round_trips_via_pir(

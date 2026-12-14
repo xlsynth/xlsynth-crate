@@ -6,14 +6,13 @@ use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::block_inline::inline_all_blocks_in_package;
 use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
-use xlsynth_pir::desugar_extensions::{
-    desugar_extensions_in_graph, desugar_extensions_in_package, format_ir_text,
-};
+use xlsynth_pir::desugar_extensions::{desugar_extensions_in_graph, desugar_extensions_in_package};
 use xlsynth_pir::ir::{
     Block, InstantiationKind, IrFormat, MemberType, NodePayload, OpaqueExternPort,
     OpaqueExternPortKind, Package, PackageMember, Type,
 };
 use xlsynth_pir::ir_builder::FunctionBatch;
+use xlsynth_pir::ir_emit::format_ir_text;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;

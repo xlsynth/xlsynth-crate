@@ -3,6 +3,7 @@
 use clap::ArgMatches;
 use xlsynth::IrPackage;
 use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use crate::common::parse_aug_opt_options;
 use crate::toolchain_config::ToolchainConfig;
@@ -55,5 +56,10 @@ pub fn handle_ir2opt(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         ..defaults
     };
     let text = ir2opt(input_path, top, config, aug_options);
-    println!("{}", crate::common::emit_ir_text(matches, &text));
+    let generated = if aug_options.enable {
+        GeneratedIr::Pir(&text)
+    } else {
+        GeneratedIr::NativeXls(&text)
+    };
+    crate::common::write_generated_ir(matches, generated);
 }

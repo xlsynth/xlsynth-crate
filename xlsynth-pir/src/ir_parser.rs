@@ -902,7 +902,10 @@ fn convert_ffi_invokes_to_extension_ops_in_graph(
     Ok(())
 }
 
-fn convert_ffi_invokes_to_extension_ops(pkg: &mut ir::Package) -> Result<(), ParseError> {
+/// Lift generated extension helpers after parsing either PIR or an XLS dump.
+pub(crate) fn convert_ffi_invokes_to_extension_ops(
+    pkg: &mut ir::Package,
+) -> Result<(), ParseError> {
     let mut wrappers: BTreeMap<String, WrappedExtensionSpec> = BTreeMap::new();
     for member in &pkg.members {
         let PackageMember::Function(f) = member else {

@@ -3,6 +3,7 @@
 use clap::ArgMatches;
 use xlsynth::{DslxConvertOptions, IrPackage};
 use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use crate::{
     common::{parse_aug_opt_options, parse_bool_flag_or},
@@ -162,5 +163,10 @@ pub fn handle_dslx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         aug_options,
         convert_tests,
     );
-    println!("{}", crate::common::emit_ir_text(matches, &text));
+    let generated = if aug_options.enable {
+        GeneratedIr::Pir(&text)
+    } else {
+        GeneratedIr::NativeXls(&text)
+    };
+    crate::common::write_generated_ir(matches, generated);
 }

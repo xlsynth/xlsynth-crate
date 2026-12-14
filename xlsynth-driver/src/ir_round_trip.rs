@@ -32,7 +32,7 @@ pub fn handle_ir_round_trip(matches: &ArgMatches) {
                 }
             }
         }
-        print!("{}", emit_ir(matches, &pkg));
+        print!("{}", emit_ir(matches, pkg));
     } else {
         // Treat as a standalone block (allowing outer attributes).
         let (mut block, is_top) = parser

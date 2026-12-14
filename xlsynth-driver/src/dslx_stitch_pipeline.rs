@@ -87,7 +87,7 @@ pub fn handle_dslx_stitch_pipeline(matches: &ArgMatches, config: &Option<Toolcha
             }
             pipeline
                 .emit_block_ir()?
-                .emit_ir(parse_ir_format(matches))
+                .into_ir(parse_ir_format(matches))
                 .map_err(|err| XlsynthError(err.to_string()))
         } else {
             pipeline.emit_rtl(&rtl_options)

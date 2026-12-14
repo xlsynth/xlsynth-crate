@@ -3,6 +3,7 @@
 //! IR function-to-block IR conversion using external `codegen_main`.
 
 use clap::ArgMatches;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use crate::toolchain_config::ToolchainConfig;
 use crate::tools::run_codegen_block_ir_to_string;
@@ -31,5 +32,5 @@ pub fn handle_ir_fn_to_block(matches: &ArgMatches, config: &Option<ToolchainConf
 
     // Note: If we later add a --keep_temps flag, we could `temp_dir.keep()`
     // here.
-    println!("{}", crate::common::emit_ir_text(matches, &block_ir));
+    crate::common::write_generated_ir(matches, GeneratedIr::NativeXls(&block_ir));
 }

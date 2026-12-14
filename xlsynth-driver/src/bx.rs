@@ -487,7 +487,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     };
     let (package, sources) = compile_input(matches, config, tracking)?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
-    let ir = package.emit_ir(parse_ir_format(matches))?;
+    let ir = package.into_ir(parse_ir_format(matches))?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
             .with_context(|| format!("failed to write BX source catalog '{path}'"))?;

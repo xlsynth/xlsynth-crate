@@ -4147,15 +4147,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         );
 
     let matches = cmd.get_matches();
+    // Validate even when no optional IR output was requested.
     if let Some((_, args)) = matches.subcommand()
         && args.try_contains_id("extension-lowering").unwrap_or(false)
-        && common::parse_ir_format(args) == xlsynth_pir::ir::IrFormat::Pir
     {
-        clap::Error::raw(
-            clap::error::ErrorKind::ArgumentConflict,
-            "--extension-lowering requires --ir-format=xls-compatible\n",
-        )
-        .exit();
+        common::parse_ir_format(args);
     }
 
     let start = std::time::Instant::now();

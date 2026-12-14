@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use xlsynth_g8r::netlist::gv2ir::{Gv2IrOptions, convert_gv2ir_paths_with_options};
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 pub fn handle_gv2ir(matches: &clap::ArgMatches) {
     let netlist_path = matches.get_one::<String>("netlist").unwrap();
@@ -23,7 +24,7 @@ pub fn handle_gv2ir(matches: &clap::ArgMatches) {
         Path::new(liberty_proto_path),
         &opts,
     ) {
-        Ok(ir_text) => println!("{}", crate::common::emit_ir_text(matches, &ir_text)),
+        Ok(ir_text) => crate::common::write_generated_ir(matches, GeneratedIr::Pir(&ir_text)),
         Err(e) => {
             eprintln!("Failed to convert netlist to IR: {:#}", e);
             std::process::exit(1);

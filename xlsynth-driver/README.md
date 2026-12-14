@@ -51,8 +51,19 @@ When the next step uses upstream XLS, pass `--ir-format=xls-compatible`
 to the producing command. To convert an existing PIR file, run
 `xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible > design.ir`.
 
-Ordinary native XLS output passes through unchanged in PIR mode, including
-procs. Generated FFI wrappers are converted back to PIR extension operations.
+`--extension-lowering` controls how the driver converts PIR operations to
+XLS. Both XLS strategies emit functions before their callers, followed by
+blocks in their original child-before-parent order. PIR preserves declaration
+order.
+
+When libxls or an upstream tool produces native XLS IR, `--ir-format=xls-compatible`
+passes the dump through unchanged, including existing FFI helpers. For example,
+`ir2opt wrapped.ir --top=main --ir-format=xls-compatible` keeps the helpers
+even with `--extension-lowering=desugar`. PIR output recovers the original
+extension operations. To explicitly expand those helpers, run
+`ir-round-trip wrapped.ir --ir-format=xls-compatible`. With `--aug-opt=true`,
+the optimizer returns PIR, so the requested lowering applies.
+
 Conversion uses the PIR parser for functions and blocks. For pipeline
 block dumps, `--output_block_ir_path` requires a toolchain with `codegen_main`.
 
@@ -869,7 +880,7 @@ steps individually. The standalone `ir2g8r` step requires registered child
 blocks with explicit clock ports to use the top block's clock port name.
 
 ```shell
-xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
+xlsynth-driver bx2ir mul_inc.bx --ir-format=xls-compatible > mul_inc.ir
 xlsynth-driver ir2opt mul_inc.ir --top mul_inc > mul_inc.opt.ir
 xlsynth-driver ir2g8r mul_inc.opt.ir > mul_inc.g8r
 xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
@@ -2524,7 +2535,10 @@ xlsynth-driver g8r-critical-path-table my_module.g8r my_module.ir --group-by-opc
 
 ### `ir-round-trip`
 
-Parses an IR file and writes it back to stdout. Useful for validating round-trip stability and (optionally) removing position metadata.
+Parses a package or standalone block and writes it back to stdout. The
+[IR output formats](#ir-output-formats) control how to emit the parsed IR.
+For packages, parsing recovers generated FFI wrappers before applying the
+selected format.
 
 - Positional arguments: `<ir_input_file>`
 - Option:

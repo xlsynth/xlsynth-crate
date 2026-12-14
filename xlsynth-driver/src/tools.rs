@@ -12,6 +12,7 @@ use clap::ArgMatches;
 use std::process;
 use std::process::Command;
 use xlsynth_pir::ir::IrFormat;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 /// Constructs the path to `binary_name` inside `tool_dir` and exits the process
 /// with an error if the binary does not exist.
@@ -53,7 +54,11 @@ pub fn emit_codegen(
                 vec![],
             )
         });
-        write_ir_output(path, &text, parse_ir_format(matches));
+        write_ir_output(
+            path,
+            GeneratedIr::NativeXls(&text),
+            parse_ir_format(matches),
+        );
         sv
     } else {
         generate(&flags)
@@ -61,9 +66,9 @@ pub fn emit_codegen(
     println!("{sv}");
 }
 
-pub fn write_ir_output(path: &str, text: &str, format: IrFormat) {
-    let formatted = xlsynth_pir::desugar_extensions::format_generated_ir(text, format)
-        .unwrap_or_else(|err| {
+pub fn write_ir_output(path: &str, input: GeneratedIr<'_>, format: IrFormat) {
+    let formatted =
+        xlsynth_pir::ir_emit::format_generated_ir(input, format).unwrap_or_else(|err| {
             report_cli_error_and_exit(
                 &format!("could not format IR for '{path}': {err}"),
                 None,

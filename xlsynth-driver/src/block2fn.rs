@@ -50,10 +50,10 @@ pub fn handle_block2fn(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
     let package = Package {
         name: result.package_name,
         file_table: FileTable::new(),
-        members: vec![PackageMember::Function(result.function.clone())],
         top: Some((result.function.name.clone(), MemberType::Function)),
+        members: vec![PackageMember::Function(result.function)],
     };
-    println!("{}", crate::common::emit_ir(matches, &package));
+    println!("{}", crate::common::emit_ir(matches, package));
 }
 
 fn parse_csv_kv(input: &str) -> Result<BTreeMap<String, IrBits>, String> {

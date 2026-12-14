@@ -25,5 +25,5 @@ pub fn handle_ir_strip_pos_data(matches: &clap::ArgMatches, _config: &Option<Too
     package.file_table.id_to_path.clear();
 
     // Emit IR without position data (nodes are printed without pos attributes).
-    print!("{}", crate::common::emit_ir(matches, &package));
+    print!("{}", crate::common::emit_ir(matches, package));
 }

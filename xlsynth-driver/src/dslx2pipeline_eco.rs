@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::ArgMatches;
+use xlsynth_pir::ir_emit::GeneratedIr;
 
 use crate::common::{
     CodegenFlags, PipelineSpec, extract_codegen_flags, extract_pipeline_spec, parse_bool_flag,
@@ -211,7 +212,7 @@ fn dslx2pipeline_eco(
     };
     // The patched block is the input to the final Verilog generator.
     if let Some(path) = block_to_verilog_flags.output_block_ir_path.take() {
-        write_ir_output(&path, &patched_ir, ir_outputs.format);
+        write_ir_output(&path, GeneratedIr::Pir(&patched_ir), ir_outputs.format);
     }
     let patched_sv =
         run_block_to_verilog(&patched_block_ir_path, &block_to_verilog_flags, tool_path);

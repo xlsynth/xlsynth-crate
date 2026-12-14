@@ -34,5 +34,5 @@ pub fn handle_ir_fn_rm_asserts(matches: &ArgMatches, _config: &Option<ToolchainC
     let outcome = remove_asserts_from_package(&pkg, target_fn).unwrap_or_else(|e| {
         report_cli_error_and_exit(&e.to_string(), Some("ir-fn-rm-asserts"), vec![])
     });
-    write_stdout(&crate::common::emit_ir(matches, &outcome.rewritten_package));
+    write_stdout(&crate::common::emit_ir(matches, outcome.rewritten_package));
 }

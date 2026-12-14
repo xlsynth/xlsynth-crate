@@ -14,14 +14,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Binop, Block, ExtNaryAddArchitecture, ExtNaryAddTerm, ExtensionLowering, FileTable, Fn,
-    ForeignFunctionData, IrFormat, Node, NodeGraph, NodePayload, NodeRef, OuterAttribute,
-    OuterAttributeKind, Package, PackageMember, Type, Unop,
+    Binop, ExtNaryAddArchitecture, ExtNaryAddTerm, Fn, ForeignFunctionData, Node, NodeGraph,
+    NodePayload, NodeRef, OuterAttribute, OuterAttributeKind, Package, PackageMember, Type, Unop,
 };
 use crate::ir_builder::{
     BuilderError, FnBuilder, NaryAddOptions, NaryAddTerm, NormalizeLeftOptions,
 };
-use crate::ir_parser::{Parser, emit_block};
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_place};
 use crate::ir_utils::{compact_and_toposort_in_place, remap_payload_with};
 use crate::math::ceil_log2;
@@ -33,7 +31,7 @@ pub struct DesugarError {
 }
 
 impl DesugarError {
-    fn new(msg: impl Into<String>) -> Self {
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
         Self { msg: msg.into() }
     }
 }
@@ -1174,7 +1172,7 @@ fn wrap_extensions_in_graph(
     Ok(changed)
 }
 
-fn wrap_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarError> {
+pub(crate) fn wrap_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarError> {
     for member in &pkg.members {
         member
             .reject_inouts("FFI emission")
@@ -1424,98 +1422,13 @@ pub fn desugar_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarErr
     Ok(())
 }
 
-// A graph rewrite may append dependencies after their users, even if no
-// extension operations remain. XLS requires definitions before uses.
-fn normalize_member(member: &mut PackageMember) -> Result<(), DesugarError> {
+/// Order dependencies before users even after a rewrite appends operands.
+pub(crate) fn normalize_member(member: &mut PackageMember) -> Result<(), DesugarError> {
     match member {
         PackageMember::Function(f) => compact_and_toposort_in_place(f),
         PackageMember::Block(block) => block.compact_and_toposort(),
     }
     .map_err(DesugarError::new)
-}
-
-impl Package {
-    /// Emit this package without changing its graph or the IDs in the source.
-    /// Both XLS formats reject structural extensions that have no upstream
-    /// representation. Use PIR for direct round trips and RTL generation.
-    pub fn emit_ir(&self, format: IrFormat) -> Result<String, DesugarError> {
-        let mut package = self.clone();
-        package.prepare_for_emission(format)?;
-        Ok(package.to_string())
-    }
-
-    /// Prepare an owned package for analysis that needs the exact emitted
-    /// graph.
-    pub(crate) fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
-        let IrFormat::XlsCompatible { extension_lowering } = format else {
-            return self.members.iter_mut().try_for_each(normalize_member);
-        };
-        for member in &self.members {
-            if let PackageMember::Block(block) = member
-                && let Some(inst) = block
-                    .instantiations
-                    .iter()
-                    .find(|i| i.kind.is_external_block())
-            {
-                return Err(DesugarError::new(format!(
-                    "external block instance '{}.{}' cannot be emitted as XLS-compatible IR",
-                    block.name, inst.name
-                )));
-            }
-        }
-        match extension_lowering {
-            ExtensionLowering::Desugar => desugar_extensions_in_package(self),
-            ExtensionLowering::AsFfi => wrap_extensions_in_package(self),
-        }
-    }
-}
-
-impl Block {
-    /// Emit one standalone block. An FFI helper needs a package to hold its
-    /// definition alongside the block.
-    pub fn emit_ir(&self, format: IrFormat, is_top: bool) -> Result<String, DesugarError> {
-        let mut package = Package {
-            name: self.name.clone(),
-            file_table: FileTable::new(),
-            members: vec![PackageMember::Block(self.clone())],
-            top: None,
-        };
-        package.prepare_for_emission(format)?;
-        let [PackageMember::Block(block)] = package.members.as_slice() else {
-            return Err(DesugarError::new(format!(
-                "FFI helpers for standalone block '{}' require a package. Emit a package or use desugaring.",
-                self.name
-            )));
-        };
-        Ok(emit_block(block, is_top))
-    }
-}
-
-/// Format IR already emitted by a backend. Ordinary XLS is valid PIR and
-/// can pass through verbatim, including procs outside the PIR parser's grammar.
-/// Packages with generated FFI helpers need parsing to recover extension ops.
-pub fn format_generated_ir(
-    text: &str,
-    format: IrFormat,
-) -> Result<std::borrow::Cow<'_, str>, String> {
-    if format == IrFormat::Pir && !text.contains(crate::ir_parser::PIR_EXTENSION_MARKER) {
-        return Ok(std::borrow::Cow::Borrowed(text));
-    }
-    format_ir_text(text, format).map(std::borrow::Cow::Owned)
-}
-
-/// Convert package or standalone block text into the requested format.
-/// Parsing a package recovers PIR operations from generated FFI helpers.
-pub fn format_ir_text(text: &str, format: IrFormat) -> Result<String, String> {
-    let mut parser = Parser::new(text);
-    if parser.starts_with_package() {
-        let package = parser.parse_package().map_err(|e| e.to_string())?;
-        package.emit_ir(format)
-    } else {
-        let (block, is_top) = parser.parse_block_with_top().map_err(|e| e.to_string())?;
-        block.emit_ir(format, is_top)
-    }
-    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

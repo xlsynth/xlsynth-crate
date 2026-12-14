@@ -75,10 +75,11 @@ pub struct ConeSpec {
     pub cut: Cut,
 }
 
+/// A Boolean cone and its extraction metadata, ready for filtering before
+/// emission.
 #[derive(Clone, Debug)]
 pub struct ExtractedCone {
     pub package: Package,
-    pub sha256_hex: String,
     pub sink: usize,
     pub cut: Cut,
     pub included_node_count: usize,
@@ -439,12 +440,8 @@ pub fn extract_bool_cone(
         top: Some(("cone".to_string(), MemberType::Function)),
     };
 
-    // Compute sha256 of the exact printed package text.
-    let sha256_hex = crate::ir_utils::ir_text_sha256(&package.to_string());
-
     ExtractedCone {
         package,
-        sha256_hex,
         sink,
         cut,
         included_node_count: included.len(),
@@ -558,8 +555,10 @@ top fn f(x: bits[8] id=1) -> bits[1] {
 
         let a = extract_bool_cone(f, Some(&pkg.file_table), &specs[0], &cfg);
         let b = extract_bool_cone(f, Some(&pkg.file_table), &specs[0], &cfg);
-        assert_eq!(a.sha256_hex, b.sha256_hex);
-        assert_eq!(a.package.to_string(), b.package.to_string());
+        assert_eq!(
+            a.package.into_hashed_ir(ir::IrFormat::Pir).unwrap(),
+            b.package.into_hashed_ir(ir::IrFormat::Pir).unwrap()
+        );
     }
 
     #[test]

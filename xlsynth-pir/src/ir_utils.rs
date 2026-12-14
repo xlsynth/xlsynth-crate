@@ -4,13 +4,13 @@
 
 use crate::IrValue;
 use crate::ir::{self, Binop, Fn, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type};
+use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Content address used by the cone and MFFC manifests. Hash the final text
 /// because each output format can produce a different graph.
 pub fn ir_text_sha256(text: &str) -> String {
-    use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(text.as_bytes()))
 }
 
