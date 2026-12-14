@@ -709,8 +709,11 @@ group the local bindings into several Lean elaboration steps within the
 same definition. In a long chain, the exporter can put several consecutive
 word operations in one expression when each intermediate has just one use.
 For example, an addition followed by subtraction can become
-`BitVec.sub y (BitVec.add x y)`. An operation inside another expression
-has no local binding of its own.
+`BitVec.sub y (BitVec.add x y)`. Different groups can also reuse the
+same short expression, passing their own two operands to it. `xls_open`
+and `sliceCalls` expose those operations at each use. An operation inside
+another expression has no local binding of its own. `xls_congr` can rewrite
+operators inside the shared expression.
 
 A pure function might compute thousands of words before using any of
 them. The exporter can interleave those calculations with their consumers

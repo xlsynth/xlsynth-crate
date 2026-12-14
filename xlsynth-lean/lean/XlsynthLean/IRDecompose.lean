@@ -64,6 +64,15 @@ private def groupRun? (e : Expr) : Option Expr := do
   guard (run.isAppOfArity ``Segment.run 4)
   return run
 
+/-- Recover the nested operations of one binding at its actual operands. -/
+private def openWordRun (env : Environment) (rhs : Expr) : Expr := Id.run do
+  let app := rhs.consumeMData
+  if app.getAppNumArgs == 2 then
+    if let some (.defnInfo info) := app.getAppFn.constName?.bind env.find? then
+      if info.type.isAppOfArity ``WordRun 1 then
+        return info.value.beta app.getAppArgs
+  return rhs
+
 /-- Recover original lets from the emitted composition, giving every use
     of a shared group fresh locals. Keep caller arguments abstract until
     transport projections are gone, even if a caller supplies a pair. -/
@@ -109,7 +118,7 @@ private partial def openGroups (body : Expr) (params args : Array Expr)
       bindings := bindings'
       locals := locals.push output
     else
-      let rhs := projectTerms rhs
+      let rhs := projectTerms (openWordRun (← getEnv) rhs)
       let ty := tail.letType!.instantiateRev locals
       let id ← mkFreshFVarId
       ctx := ctx.mkLetDecl id tail.letName! (ty.replaceFVars params args) (rhs.replaceFVars params args)

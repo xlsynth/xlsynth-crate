@@ -13,15 +13,17 @@ use std::fmt::Write as _;
 use xlsynth_pir::ir::{Fn as IrFn, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use super::{emit_binding, emit_bindings, local_rhs, word_operation};
+use super::{emit_binding, emit_bindings, word_operation};
 use crate::LeanError;
-use crate::local_expr::{LeanOperand, LocalRenderer};
+use crate::local_expr::LocalRenderer;
 use crate::segments::Stage;
 
 mod products;
 mod tables;
+mod words;
 use products::{Layout, adapt};
 use tables::Tables;
+use words::WordRuns;
 
 /// Bound nested lets even for a run consisting entirely of unary operations.
 pub(super) const MAX_LEAF_OPERATIONS: usize = 160;
@@ -468,41 +470,6 @@ impl Export<'_> {
         format!("n{}", self.f.get_node(node).text_id)
     }
 
-    /// Nest short, single-use expressions. Before transforming a side
-    /// input, bind the previous result so the next step can still read it.
-    fn chain_bindings(
-        &self,
-        out: &mut String,
-        ops: &[NodeRef],
-        variable: &dyn Fn(NodeRef) -> String,
-    ) -> Result<(), LeanError> {
-        const MAX_EXPRESSION_OPS: usize = 8;
-        let word = |r: NodeRef| word_operation(&self.f.get_node(r).payload);
-        for run in ops.chunk_by(|&a, &b| {
-            word(a) && word(b) && !matches!(self.f.get_node(b).payload, P::Unop(_, r) if r != a)
-        }) {
-            for group in run.chunks(MAX_EXPRESSION_OPS) {
-                if group.len() == 1 {
-                    emit_bindings(out, self.f, group, self.callee, variable, &|_| None)?;
-                    continue;
-                }
-                let name = |r| LeanOperand::Atom(variable(r));
-                let mut term = local_rhs(self.f, group[0], None, name)?;
-                for pair in group.windows(2) {
-                    term = local_rhs(self.f, pair[1], None, |r| {
-                        if r == pair[0] {
-                            LeanOperand::Expression(term.clone())
-                        } else {
-                            name(r)
-                        }
-                    })?;
-                }
-                writeln!(out, "  let {} := {term}", variable(*group.last().unwrap())).unwrap();
-            }
-        }
-        Ok(())
-    }
-
     fn leaf(
         &self,
         ops: &[NodeRef],
@@ -510,7 +477,7 @@ impl Export<'_> {
         wires: &Ports,
         (incoming, outgoing): (Layout, Layout),
         result_type: &str,
-        chain: bool,
+        runs: Option<&WordRuns>,
     ) -> Result<String, LeanError> {
         let inputs = incoming.leaf_inputs(&wires.input);
         // Names relative to this leaf let identical typed definitions share
@@ -529,8 +496,8 @@ impl Export<'_> {
             .unwrap();
         }
         let variable = |r| value(Field::from(r));
-        if chain {
-            self.chain_bindings(&mut body, ops, &variable)?;
+        if let Some(runs) = runs {
+            runs.bindings(&mut body, self, ops, &variable)?;
         } else {
             emit_bindings(&mut body, self.f, ops, self.callee, &variable, &|r| {
                 tables.root(r).map(value)
@@ -570,6 +537,11 @@ impl Export<'_> {
         let mut definitions = HashMap::new();
         let mut names = BTreeMap::<Stage, String>::new();
         writeln!(out, "namespace {ns}\n").unwrap();
+        let runs = if chain_inputs.is_some() {
+            Some(WordRuns::declare(out, self.f, leaves)?)
+        } else {
+            None
+        };
         let interior = Layout::Interior(&ranks);
         for stage in root.postorder() {
             let wires = &ports[&stage];
@@ -608,7 +580,7 @@ impl Export<'_> {
                     wires,
                     (incoming, interior),
                     &output_type,
-                    chain_inputs.is_some(),
+                    runs.as_ref(),
                 )?
             };
             let body =
@@ -905,6 +877,52 @@ mod tests {
             .unwrap()
             .lean_source()
             .to_owned()
+    }
+
+    #[test]
+    fn shared_runs_pass_the_actual_operands_in_order() {
+        let export = || {
+            unrolled(4 * GROUPS_PER_LEAF, |i, previous| {
+                if i % GROUPS_PER_LEAF == 8 + i / GROUPS_PER_LEAF {
+                    format!("key, {previous}")
+                } else {
+                    format!("{previous}, key")
+                }
+            })
+        };
+        let source = export();
+        assert_eq!(source, export());
+        // Each distinct leaf subtracts the key eight times in several
+        // positions. The one expression with a reversed subtraction must
+        // keep its own operands.
+        assert_eq!(source.matches("def xls_word_").count(), 1);
+        assert_eq!(source.matches("BitVec.sub ").count(), 8 + 4 * 8);
+    }
+
+    #[test]
+    fn repeated_uses_within_a_leaf_can_change_the_best_group_length() {
+        // Three distinct leaves each have two kinds of eight-step blocks.
+        // One recurs in full. Only the first half of the other recurs.
+        // Both lengths qualify. Changing the frequencies switches the winner.
+        for (full_copies, definitions, applications) in [(7, 1, 21), (1, 3, 27)] {
+            let source = unrolled(3 * GROUPS_PER_LEAF, |i, previous| {
+                let leaf = i / GROUPS_PER_LEAF;
+                let block = i % GROUPS_PER_LEAF / 8;
+                // Set bits mark the steps that subtract from the key.
+                let order = if block < full_copies {
+                    [0, 2]
+                } else {
+                    [4, 8 + 2 * leaf]
+                };
+                if order[i % 8 / 4] & (1 << (i % 4)) != 0 {
+                    format!("key, {previous}")
+                } else {
+                    format!("{previous}, key")
+                }
+            });
+            assert_eq!(source.matches("def xls_word_").count(), definitions);
+            assert_eq!(source.matches(":= xls_word_").count(), applications);
+        }
     }
 
     #[test]

@@ -822,6 +822,146 @@ theorem equivalent : Target.Equivalent := by
     assert!(model.contains("xls_segment_0_6"));
 }
 
+// Only the left model subtracts. Inspect three uses of eight subtractions.
+// A second shared expression uses both possible operand orders.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn inspects_and_rewrites_each_use_of_a_shared_word_expression() {
+    let chain = |subtract: bool| {
+        let mut ir = String::from(
+            "package p\ntop fn step(v0: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n",
+        );
+        // Each leaf has 64 binary operations and seven single-use negations.
+        let size = 3 * 71;
+        for i in 0..size {
+            let id = 3 + 2 * i;
+            let offset = i % 71;
+            let rhs = if offset < 8 || offset == 16 {
+                // At offset 16, subtract and then negate seven times.
+                // The middle leaf reverses the subtraction.
+                let word = format!("v{i}");
+                let (x, y) = if i == 71 + 16 {
+                    ("k", word.as_str())
+                } else {
+                    (word.as_str(), "k")
+                };
+                if subtract {
+                    format!("sub({x}, {y}")
+                } else {
+                    writeln!(ir, "  n{i}: bits[8] = neg({y}, id={id})").unwrap();
+                    format!("add({x}, n{i}")
+                }
+            } else if (17..24).contains(&offset) {
+                format!("neg(v{i}")
+            } else if offset == 8 + i / 71 {
+                // Vary the second expression so the leaves themselves differ.
+                format!("xor(v{i}, k")
+            } else {
+                format!("add(v{i}, k")
+            };
+            let last = if i + 1 == size { "ret " } else { "" };
+            writeln!(ir, "  {last}v{}: bits[8] = {rhs}, id={})", i + 1, id + 1).unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+open Lean Meta Elab Tactic
+
+-- Using the same operand order in all three leaves would give 152 or 142.
+#guard Generated.Lhs.eval 254 3 == (114 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (114 : BitVec 8)
+
+private theorem sub_as_add : @BitVec.sub 8 = (fun x y => BitVec.add x (-y)) := by
+  funext x y
+  simp only [BitVec.sub_eq, BitVec.add_eq, BitVec.sub_eq_add_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``BitVec.sub fun s => do
+      let #[a, b, c] := s.calls | throwError "expected three subtraction chains"
+      unless a.application != b.application && b.application != c.application do
+        throwError "expected a different input to each chain"
+      for site in s.calls do
+        let mut sub := site.application
+        for _ in [:8] do
+          unless sub.isAppOfArity ``BitVec.sub 3 && sub.appArg! == app.appArg! do
+            throwError "expected the caller's key on the right"
+          sub := (sub.getArg! 1).consumeMData
+        if site.result == a.result && sub != app.getArg! 0 then
+          throwError "expected the initial word on the left"
+  xls_congr sub_as_add
+"#;
+    let model = check_model_equivalence(&chain(true), &chain(false), proof, "equivalent");
+    assert!(model.contains("IR.WordRun 8"));
+    // Eight subtractions in one shared definition, one in the other.
+    assert_eq!(model.matches("BitVec.sub ").count(), 9);
+}
+
+// Each eight-operation sequence occurs in only one leaf pattern. Its first
+// four operations recur across all three. Rewriting them changes the grouping
+// on the right, where each negation reads the key.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_a_repeated_prefix_of_distinct_word_expressions() {
+    let make = |rewrite: bool| {
+        let mut ir = String::from(
+            "package p\ntop fn step(v0: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n",
+        );
+        for i in 0..192 {
+            let id = 3 + 2 * i;
+            let (op, key) = if i % 8 < 4 && rewrite {
+                writeln!(ir, "  n{i}: bits[8] = neg(k, id={id})").unwrap();
+                ("add", format!("n{i}"))
+            } else {
+                let op = if i % 8 < 4 {
+                    "sub"
+                } else if i % 8 == 4 + i / 64 {
+                    "xor"
+                } else {
+                    "add"
+                };
+                (op, "k".to_owned())
+            };
+            let ret = if i == 191 { "ret " } else { "" };
+            writeln!(
+                ir,
+                "  {ret}v{}: bits[8] = {op}(v{i}, {key}, id={})",
+                i + 1,
+                id + 1
+            )
+            .unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+open Lean Meta Elab Tactic
+
+#guard Generated.Lhs.eval 254 3 == (190 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (190 : BitVec 8)
+
+private theorem sub_as_add : @BitVec.sub 8 = (fun x y => BitVec.add x (-y)) := by
+  funext x y
+  simp only [BitVec.sub_eq, BitVec.add_eq, BitVec.sub_eq_add_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``BitVec.sub fun s => do
+      unless s.calls.size == 24 do throwError "expected 24 uses of the shared prefix"
+  xls_congr sub_as_add
+"#;
+    let model = check_model_equivalence(&make(false), &make(true), proof, "equivalent");
+    assert_eq!(model.matches("BitVec.sub ").count(), 4);
+}
+
 // Verifies: Opening a partitioned selection exposes the same calculation
 // as a short function sharing its literals. The period of three differs from
 // the 32-entry chunk size, so swapping adjacent pieces changes the result.

@@ -94,7 +94,7 @@ private def expandGroups (env : Environment) (body : Expr) (expandPairs := false
       if let some (.defnInfo info) := env.find? name then
         -- Visit a segment's lambda once, keeping its varying literals
         -- as arguments at each use.
-        if info.type.getForallBody.isAppOfArity ``Segment 2 then
+        if info.type.getForallBody.isAppOfArity ``Segment 2 || info.type.isAppOfArity ``WordRun 1 then
           return .visit info.value
         -- Two models can give the same bundle of wires different type names.
         -- Expose the product once instead of reducing each use during comparison.
