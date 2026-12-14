@@ -3,6 +3,7 @@
 use xlsynth_pir_compiler::CompilerError;
 use xlsynth_pir_compiler::expr::{Expr, Expr::*, FunctionDef, FunctionLib, Op::*};
 
+/// Build a function without local bindings for expression tests.
 fn define<'a>(name: &'a str, parameters: &'a [&'a str], result: Expr<'a>) -> FunctionDef<'a> {
     FunctionDef {
         name,
@@ -52,8 +53,12 @@ fn ordered_bindings_and_shared_calls_outlive_the_tree() {
 
 #[test]
 fn rounding_preserves_signed_zero_and_distinguishes_ties() {
-    let defs = [("away", Round), ("even", Even), ("narrow", F32)]
-        .map(|(name, op)| define(name, &["x"], Call(op, vec![Var("x")])));
+    let defs = [
+        ("away", RoundTiesAway),
+        ("even", RoundTiesEven),
+        ("narrow", RoundToF32),
+    ]
+    .map(|(name, op)| define(name, &["x"], Call(op, vec![Var("x")])));
     let lib = FunctionLib::compile(&defs).unwrap();
     for x in [
         0.,

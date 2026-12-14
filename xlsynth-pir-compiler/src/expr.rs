@@ -33,13 +33,17 @@ use std::sync::Mutex;
 
 /// A named `f64` function to compile with [`FunctionLib::compile`].
 ///
-/// Parameters and bindings share a namespace. Each `Expr::Var` must name
+/// Parameters and bindings share a namespace. Each [`Expr::Var`] must name
 /// a parameter or an earlier binding in this function.
 #[derive(Debug)]
 pub struct FunctionDef<'a> {
+    /// Unique key for [`FunctionLib::function`].
     pub name: &'a str,
+    /// Parameter names in the order [`Function::eval`] expects their values.
     pub parameters: &'a [&'a str],
+    /// Local names and their expressions, in evaluation order.
     pub bindings: Vec<(&'a str, Expr<'a>)>,
+    /// Expression evaluated after all bindings to produce the return value.
     pub result: Expr<'a>,
 }
 
@@ -51,9 +55,7 @@ pub enum Expr<'a> {
     Call(Op, Vec<Expr<'a>>),
 }
 
-/// Comparisons return `0.0` or `1.0`. Select chooses its second argument for a
-/// nonzero condition. Round breaks ties away from zero, Even toward the
-/// nearest even integer. F32 narrows to binary32 and widens back to binary64.
+/// Built-in operations on `f64` values. Comparisons return `0.0` or `1.0`.
 #[derive(Clone, Copy, Debug)]
 pub enum Op {
     Add,
@@ -66,10 +68,16 @@ pub enum Op {
     Max,
     Floor,
     Ceil,
-    Round,
-    Even,
-    F32,
+    /// Round to the nearest integer, breaking ties away from zero.
+    RoundTiesAway,
+    /// Round to the nearest integer, breaking ties toward the even integer.
+    RoundTiesEven,
+    /// Round to `f32` precision and widen the result back to `f64`.
+    RoundToF32,
+    /// Compute `x * y + z` with a single rounding.
     Fma,
+    /// Evaluate all three operands and return the second if the first is
+    /// nonzero, or the third otherwise.
     Select,
     Eq,
     Ne,
@@ -97,10 +105,14 @@ impl std::fmt::Debug for FunctionLib {
     }
 }
 
+/// Native signature shared by all expressions. The pointer addresses the
+/// arguments in parameter order, with the length checked by [`Function::eval`].
+type NativeExprFn = unsafe extern "C" fn(*const f64) -> f64;
+
 /// A private native entry point owned by the enclosing [`FunctionLib`].
 #[derive(Debug)]
 struct Entry {
-    invoke: unsafe extern "C" fn(*const f64) -> f64,
+    invoke: NativeExprFn,
     arity: usize,
 }
 
@@ -109,9 +121,14 @@ struct Entry {
 pub struct Function<'a>(&'a Entry);
 
 impl FunctionLib {
-    /// Compile 1 to 256 uniquely named functions together.
+    /// Validate and JIT-compile independent functions into a shared library.
     ///
-    /// Function, parameter and binding names must be 1 to 256 bytes long.
+    /// # Errors
+    /// Returns an error if a variable is out of scope, a constant is nonfinite,
+    /// an operator has the wrong arity, or Cranelift cannot compile the code.
+    ///
+    /// Supply 1 to 256 uniquely named functions. Names must be 1 to 256 bytes
+    /// long and unique within their scope.
     /// Each function allows up to 64 parameters and 4095 bindings. The
     /// bindings and result share a limit of 4096 expression nodes. Each
     /// expression tree may be at most 64 levels deep, counting the root.
@@ -156,27 +173,28 @@ impl FunctionLib {
             builder.append_block_params_for_function_params(block);
             builder.switch_to_block(block);
             builder.seal_block(block);
-            let base = builder.block_params(block)[0];
+            let args_ptr = builder.block_params(block)[0];
 
-            let mut vars = HashMap::new();
+            let mut scope = HashMap::new();
             for (i, &name) in def.parameters.iter().enumerate() {
-                let value =
-                    builder
-                        .ins()
-                        .load(types::F64, MemFlags::trusted(), base, (i * 8) as i32);
-                if name.is_empty() || name.len() > 256 || vars.insert(name, value).is_some() {
+                let offset = (i * size_of::<f64>()) as i32;
+                let value = builder
+                    .ins()
+                    .load(types::F64, MemFlags::trusted(), args_ptr, offset);
+                if name.is_empty() || name.len() > 256 || scope.insert(name, value).is_some() {
                     return Err(invalid("invalid or duplicate parameter"));
                 }
             }
-            let mut remaining = 4096;
+            let mut nodes_left = 4096;
             for (name, expr) in &def.bindings {
-                let value = lower(&mut builder, &vars, expr, &mut remaining, 0).map_err(invalid)?;
-                if name.is_empty() || name.len() > 256 || vars.insert(*name, value).is_some() {
+                let value =
+                    lower_expr(&mut builder, &scope, expr, &mut nodes_left, 0).map_err(invalid)?;
+                if name.is_empty() || name.len() > 256 || scope.insert(*name, value).is_some() {
                     return Err(invalid("invalid or duplicate binding"));
                 }
             }
-            let result =
-                lower(&mut builder, &vars, &def.result, &mut remaining, 0).map_err(invalid)?;
+            let result = lower_expr(&mut builder, &scope, &def.result, &mut nodes_left, 0)
+                .map_err(invalid)?;
             builder.ins().return_(&[result]);
             builder.finalize();
             module.define_function(id, &mut ctx).map_err(backend)?;
@@ -190,11 +208,7 @@ impl FunctionLib {
                 let address = module.get_finalized_function(id);
                 // SAFETY: every function has the C signature defined above.
                 // Only Function::eval invokes it, while borrowing the library.
-                let invoke = unsafe {
-                    std::mem::transmute::<*const u8, unsafe extern "C" fn(*const f64) -> f64>(
-                        address,
-                    )
-                };
+                let invoke = unsafe { std::mem::transmute::<*const u8, NativeExprFn>(address) };
                 Entry {
                     invoke,
                     arity: def.parameters.len(),
@@ -208,12 +222,12 @@ impl FunctionLib {
         })
     }
 
-    /// Resolve a function by its declared name.
+    /// Look up a function by its declared name.
     pub fn function(&self, name: &str) -> Option<Function<'_>> {
         self.function_at(*self.names.get(name)?)
     }
 
-    /// Resolve a function by its position in the input to `compile`.
+    /// Look up a function by its zero-based position in [`Self::compile`]'s input.
     #[inline]
     pub fn function_at(&self, index: usize) -> Option<Function<'_>> {
         self.entries.get(index).map(Function)
@@ -221,6 +235,7 @@ impl FunctionLib {
 }
 
 impl Function<'_> {
+    /// Return the number of arguments [`Self::eval`] expects.
     pub fn arity(self) -> usize {
         self.0.arity
     }
@@ -228,7 +243,7 @@ impl Function<'_> {
     /// Evaluate with one value per parameter, in declaration order.
     ///
     /// # Panics
-    /// Panics if the slice length differs from `arity()`.
+    /// Panics if the slice length differs from [`Self::arity`].
     #[inline]
     pub fn eval(self, args: &[f64]) -> f64 {
         assert_eq!(args.len(), self.0.arity, "wrong expression argument count");
@@ -238,36 +253,49 @@ impl Function<'_> {
     }
 }
 
-fn lower(
-    b: &mut FunctionBuilder<'_>,
-    vars: &HashMap<&str, Value>,
+/// Validate an expression and emit the Cranelift instructions for its `f64` value.
+///
+/// Each binding and the result start at depth zero. All of these trees
+/// draw from the same per-function node budget.
+fn lower_expr(
+    builder: &mut FunctionBuilder<'_>,
+    scope: &HashMap<&str, Value>,
     expr: &Expr<'_>,
-    remaining: &mut usize,
+    nodes_left: &mut usize,
     depth: usize,
 ) -> Result<Value, &'static str> {
-    if depth >= 64 || *remaining == 0 {
+    if depth >= 64 || *nodes_left == 0 {
         return Err("expression is too large or too deep");
     }
-    *remaining -= 1;
+    *nodes_left -= 1;
     let (op, args) = match expr {
-        Expr::Constant(v) if v.is_finite() => return Ok(b.ins().f64const(*v)),
+        Expr::Constant(v) if v.is_finite() => return Ok(builder.ins().f64const(*v)),
         Expr::Constant(_) => return Err("constant must be finite"),
-        Expr::Var(name) => return vars.get(name).copied().ok_or("unbound variable"),
+        Expr::Var(name) => return scope.get(name).copied().ok_or("unbound variable"),
         Expr::Call(op, args) => (*op, args),
     };
     if args.len() > 3 {
         return Err("too many operands");
     }
-    let mut values = Vec::with_capacity(args.len());
+    let mut operands = Vec::with_capacity(args.len());
     for arg in args {
-        values.push(lower(b, vars, arg, remaining, depth + 1)?);
+        operands.push(lower_expr(builder, scope, arg, nodes_left, depth + 1)?);
     }
-    Ok(match (op, values.as_slice()) {
-        (Add, &[x, y]) => b.ins().fadd(x, y),
-        (Sub, &[x, y]) => b.ins().fsub(x, y),
-        (Mul, &[x, y]) => b.ins().fmul(x, y),
-        (Div, &[x, y]) => b.ins().fdiv(x, y),
-        (Neg, &[x]) => b.ins().fneg(x),
+    emit_op(builder, op, &operands)
+}
+
+/// Check operand count and emit one built-in operation on lowered values.
+fn emit_op(
+    builder: &mut FunctionBuilder<'_>,
+    op: Op,
+    operands: &[Value],
+) -> Result<Value, &'static str> {
+    Ok(match (op, operands) {
+        (Add, &[x, y]) => builder.ins().fadd(x, y),
+        (Sub, &[x, y]) => builder.ins().fsub(x, y),
+        (Mul, &[x, y]) => builder.ins().fmul(x, y),
+        (Div, &[x, y]) => builder.ins().fdiv(x, y),
+        (Neg, &[x]) => builder.ins().fneg(x),
         (Eq | Ne | Lt | Le | Gt | Ge, &[x, y]) => {
             let cc = match op {
                 Eq => FloatCC::Equal,
@@ -278,39 +306,39 @@ fn lower(
                 Ge => FloatCC::GreaterThanOrEqual,
                 _ => unreachable!(),
             };
-            let flag = b.ins().fcmp(cc, x, y);
-            let yes = b.ins().f64const(1.0);
-            let no = b.ins().f64const(0.0);
-            b.ins().select(flag, yes, no)
+            let flag = builder.ins().fcmp(cc, x, y);
+            let yes = builder.ins().f64const(1.0);
+            let no = builder.ins().f64const(0.0);
+            builder.ins().select(flag, yes, no)
         }
-        (Abs, &[x]) => b.ins().fabs(x),
-        (Floor, &[x]) => b.ins().floor(x),
-        (Ceil, &[x]) => b.ins().ceil(x),
-        (Even, &[x]) => b.ins().nearest(x),
-        (Round, &[x]) => {
+        (Abs, &[x]) => builder.ins().fabs(x),
+        (Floor, &[x]) => builder.ins().floor(x),
+        (Ceil, &[x]) => builder.ins().ceil(x),
+        (RoundTiesEven, &[x]) => builder.ins().nearest(x),
+        (RoundTiesAway, &[x]) => {
             // Compare the exact fractional part. Adding 0.5 before
             // truncation rounds the predecessor of 0.5 up to 1.
-            let mag = b.ins().fabs(x);
-            let lower = b.ins().floor(mag);
-            let frac = b.ins().fsub(mag, lower);
-            let half = b.ins().f64const(0.5);
-            let up = b.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
-            let one = b.ins().f64const(1.0);
-            let upper = b.ins().fadd(lower, one);
-            let rounded = b.ins().select(up, upper, lower);
-            b.ins().fcopysign(rounded, x)
+            let mag = builder.ins().fabs(x);
+            let lower = builder.ins().floor(mag);
+            let frac = builder.ins().fsub(mag, lower);
+            let half = builder.ins().f64const(0.5);
+            let up = builder.ins().fcmp(FloatCC::GreaterThanOrEqual, frac, half);
+            let one = builder.ins().f64const(1.0);
+            let upper = builder.ins().fadd(lower, one);
+            let rounded = builder.ins().select(up, upper, lower);
+            builder.ins().fcopysign(rounded, x)
         }
-        (F32, &[x]) => {
-            let single = b.ins().fdemote(types::F32, x);
-            b.ins().fpromote(types::F64, single)
+        (RoundToF32, &[x]) => {
+            let single = builder.ins().fdemote(types::F32, x);
+            builder.ins().fpromote(types::F64, single)
         }
-        (Min, &[x, y]) => b.ins().fmin(x, y),
-        (Max, &[x, y]) => b.ins().fmax(x, y),
-        (Fma, &[x, y, z]) => b.ins().fma(x, y, z),
+        (Min, &[x, y]) => builder.ins().fmin(x, y),
+        (Max, &[x, y]) => builder.ins().fmax(x, y),
+        (Fma, &[x, y, z]) => builder.ins().fma(x, y, z),
         (Select, &[cond, x, y]) => {
-            let zero = b.ins().f64const(0.0);
-            let test = b.ins().fcmp(FloatCC::NotEqual, cond, zero);
-            b.ins().select(test, x, y)
+            let zero = builder.ins().f64const(0.0);
+            let test = builder.ins().fcmp(FloatCC::NotEqual, cond, zero);
+            builder.ins().select(test, x, y)
         }
 
         _ => return Err("wrong operand count"),
