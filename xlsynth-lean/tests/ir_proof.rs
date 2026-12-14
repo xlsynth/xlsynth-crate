@@ -264,12 +264,20 @@ fn failed_parallel_model_waits_for_its_sibling_and_stops_before_target() {
         .unwrap()
         .write_to(&target)
         .unwrap();
-    fs::write(target.join("Generated/Lhs.lean"), "#check missingLhs\n").unwrap();
-    fs::write(
-        target.join("Generated/Rhs.lean"),
-        "#eval IO.println \"completedRhs\"\n",
-    )
-    .unwrap();
+    for (model, source) in [
+        ("Lhs", "#check missingLhs\n"),
+        ("Rhs", "#eval IO.println \"completedRhs\"\n"),
+    ] {
+        // The real model processes report their own arguments before either
+        // diagnostic. This also catches an omitted limit on two-core hosts.
+        #[cfg(target_os = "linux")]
+        let source = format!(
+            r#"#eval do
+  IO.FS.writeBinFile "{model}.args" (← IO.FS.readBinFile "/proc/self/cmdline")
+{source}"#
+        );
+        fs::write(target.join(format!("Generated/{model}.lean")), source).unwrap();
+    }
     // Make Target compile even without Lhs so an unintended build leaves
     // evidence.
     fs::write(
@@ -302,6 +310,14 @@ fn failed_parallel_model_waits_for_its_sibling_and_stops_before_target() {
     assert!(failure.to_string().contains("missingLhs"), "{failure}");
     assert!(!failure.stdout.contains("completedRhs"));
     assert!(work.join("Generated/Rhs.olean").is_file());
+    #[cfg(target_os = "linux")]
+    for model in ["Lhs", "Rhs"] {
+        let args = fs::read(work.join(format!("{model}.args"))).unwrap();
+        assert!(
+            args.split(|&byte| byte == 0).any(|arg| arg == b"-j2"),
+            "{model} compiled without -j2"
+        );
+    }
     assert!(!work.join("Target.olean").exists());
     assert!(!work.join("Proof.lean").exists());
     assert!(!work.join("UserProof.lean").exists());

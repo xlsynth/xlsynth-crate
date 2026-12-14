@@ -1178,6 +1178,48 @@ mod tests {
         verify_compiled_proof, write_file,
     };
 
+    #[cfg(feature = "lean-tests")]
+    #[test]
+    fn delayed_ir_library_build_uses_the_captured_module_and_toolchain() {
+        let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pin = root.join(super::TOOLCHAIN_PATH);
+        let ir = Path::new("XlsynthLean/IR.lean");
+        let mut output = LeanProofOutput {
+            lean_version: String::new(),
+            native_checks_replayed: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        crate::support::write_toolchain(root).unwrap();
+        let toolchain = std::fs::read(&pin).unwrap();
+        let source = br#"def capturedPin := include_str "../lean-toolchain""#;
+        write_file(root, ir, source).unwrap();
+        compile_module(&lean, root, ir, "compiling test fixture", &mut output).unwrap();
+        let mut objects = read_compiled_modules(root, &[ir.to_path_buf()]).unwrap();
+
+        // Neither file is available after discovery.
+        let ir_object = root.join(ir.with_extension("olean"));
+        std::fs::remove_file(&ir_object).unwrap();
+        std::fs::remove_file(&pin).unwrap();
+        let library = br#"import XlsynthLean.IR
+example : capturedPin = (include_str "../lean-toolchain") := rfl
+"#;
+        super::compile_ir_libraries(
+            &lean,
+            root,
+            &[("XlsynthLean/IRProof.lean", library)],
+            &toolchain,
+            &mut objects,
+            &mut output,
+        )
+        .unwrap();
+        assert!(objects.contains_key(Path::new("XlsynthLean/IRProof.olean")));
+        assert!(!ir_object.exists());
+        assert!(!pin.exists());
+    }
+
     #[test]
     fn theorem_selector_accepts_names_and_rejects_lean_expressions() {
         for name in ["equivalent", "Adder.Proofs.eq'", "Adder.eq₁"] {
