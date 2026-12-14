@@ -17,6 +17,23 @@ theorem exchange (q : State) :
       _ = Reg.value (Instances.left.output q both) := Reg.writeCell q.right _
       _ = q.left.cell := by rw [Instances.left.output_eq, Reg.readCell]
 
+-- Keep both steps in the goal so the state argument selects the right call.
+theorem exchangeUnfoldRight (q : State) :
+    (step q both).left.cell = q.right.cell ∧ (step q both).right.cell = q.left.cell := by
+  rw [Instances.left.step_eq, Instances.right.step_eq]
+  conv in (Reg.step q.right _) => unfold Reg.step
+  constructor
+  · calc
+      _ = Reg.value (Instances.right.output q both) := Reg.writeCell q.left _
+      _ = q.right.cell := by rw [Instances.right.output_eq, Reg.readCell]
+  · -- Expose the right input so the left read can still use its lemma.
+    change (Reg.eval q.right
+      { rst := Reg.low, en := Reg.high, data := Reg.value (Instances.left.output q both) }).next.cell
+      = q.left.cell
+    rw [Instances.left.output_eq, Reg.readCell]
+    unfold Reg.eval
+    cases q.left.cell <;> rfl
+
 def initial : State := { left := { cell := Reg.low }, right := { cell := Reg.high } }
 
 example : (step initial both).left.cell = Reg.high ∧ (step initial both).right.cell = Reg.low :=

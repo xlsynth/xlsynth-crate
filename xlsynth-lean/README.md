@@ -175,6 +175,27 @@ Project export rejects opaque and external instances, foreign helper
 implementations, inout ports and asynchronous reset. Lean checks the equations
 between generated models. The translation from XLS remains trusted.
 
+#### Unfold one block instance
+
+`Swap` has two instances of `Reg`. With both writes enabled and reset inactive,
+each register takes the other's old value. To reuse the lemma for the left
+write and unfold the right write, start the swap proof with
+
+```lean
+rw [Instances.left.step_eq, Instances.right.step_eq]
+conv in (Reg.step q.right _) => unfold Reg.step
+```
+
+`rw` exposes both calls to `Reg.step` with their wired inputs. `conv in`
+selects the call with state `q.right`. The `_` matches any input.
+The left call still matches `Reg.writeCell`. The right call is now
+`(Reg.eval q.right (Instances.right.input q both)).next`.
+
+See `exchange` and `exchangeUnfoldRight` in
+[SwapProof.lean](tests/fixtures/hierarchy/SwapProof.lean) for two proofs of
+the same property. If you first use `constructor` to split the goal into
+one claim per instance, you can rewrite and unfold within a single branch.
+
 ### Compile a BX block
 
 BX declares each register, its reset value, the data inputs and the output

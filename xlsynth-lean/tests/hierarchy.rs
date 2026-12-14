@@ -172,7 +172,7 @@ example (s : Swap.State) (c : Counter.State) : Reg.State × Reg.State := (s.left
 
 -- Check the transitive axioms of both clients, including the instance proofs.
 run_cmd do
-  for decl in [``Swap.exchange, ``Swap.leftHolds, ``Counter.stopped,
+  for decl in [``Swap.exchange, ``Swap.exchangeUnfoldRight, ``Swap.leftHolds, ``Counter.stopped,
                ``Counter.Instances.count.trace_output, ``Counter.Instances.count.trace_assertions] do
     for ax in ← Lean.collectAxioms decl do
       unless [``propext, ``Classical.choice, ``Quot.sound].contains ax do
