@@ -16,6 +16,7 @@ use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::validity::{self, SignalKind, ValidityMap};
 use xlsynth_test_helpers::compare_golden_text;
 #[cfg(feature = "iverilog-tests")]
 use xlsynth_test_helpers::rtl_sim::{Icarus, Interface, LogicValue};
@@ -42,6 +43,54 @@ fn stdout(directory: &Path, arguments: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(String::from_utf8(output.stdout)?)
+}
+
+#[test]
+fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let block = r#"
+struct Response { valid: bool, data: u8 }
+block capture(clk, req: (bool, u8)) -> Response {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := req.0;
+    data := req.1;
+    Response { valid, data }
+}
+"#;
+    let path = root.join("capture.bx");
+    fs::write(&path, block)?;
+    let plain = stdout(root, &["bx2ir", "capture.bx"])?;
+    let rules = "validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });";
+    fs::write(&path, format!("{block}{rules}"))?;
+    let ir = stdout(
+        root,
+        &["bx2ir", "capture.bx", "--validity-out", "guards.json"],
+    )?;
+    assert_eq!(ir, plain);
+    let map: ValidityMap = serde_json::from_slice(&fs::read(root.join("guards.json"))?)?;
+    let mut package = Parser::new(&ir)
+        .parse_package()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
+    let block = package.get_block("capture").context("missing capture")?;
+    let resolved = validity::resolve(block, &block.validity).map_err(anyhow::Error::msg)?;
+    let [input, state, output] = resolved.as_slice() else {
+        anyhow::bail!("expected input, register and output rules");
+    };
+    assert_eq!(input.data.node, block.get_input_port("req").unwrap());
+    assert_eq!(input.data.path.indices, [1]);
+    assert_eq!(input.guard.path.indices, [0]);
+    assert_eq!(state.data.path.kind, SignalKind::Register);
+    assert_eq!(state.data.path.name, "data__1");
+    assert_eq!(state.guard.path.name, "valid__1");
+    assert_eq!(output.data.path.kind, SignalKind::Output);
+    assert_eq!(output.data.path.name, "data");
+    assert!(output.data.path.indices.is_empty());
+    assert_eq!(output.data.node, state.data.node);
+    assert_eq!(output.guard.node, state.guard.node);
+    Ok(())
 }
 
 #[test]

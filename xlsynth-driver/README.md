@@ -462,6 +462,12 @@ xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
   IR for `block2sv`.
+- `--validity-out <PATH>` writes a JSON map of
+  [payload guards](../xlsynth-bx/README.md#block-validity) keyed by emitted
+  IR block name. Each rule names a data signal and its guard using physical
+  input, register or output names and any remaining tuple indices. The map
+  omits unannotated blocks. Keep it with the matching IR. By default no
+  map is written. The IR text is the same either way.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.

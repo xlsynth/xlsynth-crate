@@ -214,6 +214,12 @@ pub fn bx2ir_command() -> Command {
                 "Write exact BX expression ranges as JSON and include source positions in IR",
             ),
         )
+        .arg(
+            Arg::new("validity-out")
+                .long("validity-out")
+                .value_name("JSON")
+                .help("Write payload guards keyed by physical IR block name as JSON"),
+        )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -491,6 +497,10 @@ fn report_warnings(
 
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let dest = matches.get_one::<String>("source-map-out");
+    let validity = matches.get_one::<String>("validity-out");
+    if validity.is_some() && validity == dest {
+        bail!("--validity-out and --source-map-out require different paths");
+    }
     let tracking = if dest.is_some() {
         Some(SourceTracking::Ranges)
     } else if matches.get_flag("source-positions") {
@@ -503,6 +513,11 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
             .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    }
+    if let Some(path) = validity {
+        let rules = xlsynth_pir::validity::catalog(&package);
+        fs::write(path, serde_json::to_vec_pretty(&rules)?)
+            .with_context(|| format!("failed to write BX validity declarations '{path}'"))?;
     }
     write_stdout(&package.to_string());
     Ok(())
