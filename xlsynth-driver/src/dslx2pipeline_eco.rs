@@ -210,9 +210,7 @@ fn dslx2pipeline_eco(
         ..codegen_flags.clone()
     };
     // The patched block is the input to the final Verilog generator.
-    if ir_outputs.format.is_some()
-        && let Some(path) = block_to_verilog_flags.output_block_ir_path.take()
-    {
+    if let Some(path) = block_to_verilog_flags.output_block_ir_path.take() {
         write_ir_output(&path, &patched_ir, ir_outputs.format);
     }
     let patched_sv =

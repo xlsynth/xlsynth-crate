@@ -23,21 +23,20 @@ For a full list of options, run `xlsynth-driver <subcommand> --help`.
 
 ## IR output formats
 
-Commands that write IR to stdout or to files accept two output options.
-They apply after the command's transformation. They do not change which
-input dialects a command can read.
+All commands that write IR to stdout or to files default to PIR. The
+output options apply after the command's transformation. They do not
+change which input dialects a command can read.
 
 | Output options | Result |
 | --- | --- |
-| `--ir-format=pir` | Preserve PIR extension operations and metadata. |
+| `--ir-format=pir` (default) | Preserve PIR extension operations and metadata. |
 | `--ir-format=xls-compatible` | Expand supported extensions into ordinary XLS nodes. |
 | `--ir-format=xls-compatible --extension-lowering=as-ffi` | Generate calls to FFI helpers so PIR can recover the operations after XLS optimization. |
 
 `--extension-lowering=desugar` is the default for XLS-compatible output.
-Either explicit lowering requires the effective format to be
-`xls-compatible`. Both lowerings reject external block bindings and
-bidirectional nets. A standalone block that needs FFI helpers must be
-emitted as part of a package.
+Both strategies require `--ir-format=xls-compatible` and reject external
+block bindings and bidirectional nets. A standalone block that needs FFI
+helpers must be emitted as part of a package.
 
 For example, convert a PIR package for use with XLS and then recover
 the extension operations.
@@ -48,22 +47,13 @@ xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible \
 xlsynth-driver ir-round-trip wrapped.ir --ir-format=pir > recovered.pir
 ```
 
-### Defaults by command
+When the next step uses upstream XLS, pass `--ir-format=xls-compatible`
+to the producing command. To convert an existing PIR file, run
+`xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible > design.ir`.
 
-- `pir` for `ir-round-trip`, `ir-rewrite`, `ir-strip-pos-data`, `block2fn`,
-  `ir-fn-cone-extract`, `ir-fn-rm-asserts`, `ir-prep-for-gates`,
-  `ir2gates --prepared-ir-out`, `ir-fn-mffcs`, `ir-bool-cones`,
-  `ir-structural-similarity`, `ir-localized-eco`, `ir-mcmc-opt` and
-  `ir-mcmc-minimize`.
-- `xls-compatible` for `bx2ir`, `aig2ir`, `g8r2ir-block`, `g8r2ir-fn`,
-  `gv2block`, `gv2ir`, `ir-inline`, `ir-fn-to-block`, `ir-annotate-ranges`,
-  `dslx-stitch-pipeline --output-format=block-ir`, and the requested IR
-  files from `dslx2pipeline`, `dslx2pipeline-eco`, `ir2pipeline` and `ir2combo`.
-- `dslx2ir` and `ir2opt` default to `xls-compatible` for native XLS and
-  `pir` with `--aug-opt=true`.
-
-Without either flag, native tools keep their original output text. Explicit
-conversion uses the PIR parser for functions and blocks. For pipeline
+Ordinary native XLS output passes through unchanged in PIR mode, including
+procs. Generated FFI wrappers are converted back to PIR extension operations.
+Conversion uses the PIR parser for functions and blocks. For pipeline
 block dumps, `--output_block_ir_path` requires a toolchain with `codegen_main`.
 
 Only generated IR results are formatted. Input copies, replay state,
@@ -508,10 +498,9 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
-- `--ir-format=xls-compatible` (default) emits IR for upstream XLS tools.
-  It lowers supported extension operations and reports an error for
-  unsupported constructs. Use `--ir-format=pir` to preserve PIR extensions
-  for xlsynth tools.
+- `--ir-format=pir` (default) preserves PIR extensions. Use
+  `--ir-format=xls-compatible` for upstream XLS tools. This lowers
+  supported extensions and reports an error for unsupported constructs.
 - `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching

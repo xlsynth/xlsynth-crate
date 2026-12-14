@@ -6,7 +6,7 @@ use clap::ArgMatches;
 
 use crate::common::{
     CodegenFlags, DEFAULT_WARNINGS_AS_ERRORS, PipelineSpec, enforce_extern_verilog_codegen_policy,
-    explicit_ir_format, extract_pipeline_spec, parse_bool_flag, parse_bool_flag_or,
+    extract_pipeline_spec, parse_bool_flag, parse_bool_flag_or, parse_ir_format,
     pipeline_codegen_flags_proto, scheduling_options_proto,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
@@ -19,7 +19,7 @@ use crate::tools::{
 pub(crate) struct DslxIrOutputs<'a> {
     unoptimized: Option<&'a String>,
     optimized: Option<&'a String>,
-    pub format: Option<xlsynth_pir::ir::IrFormat>,
+    pub format: xlsynth_pir::ir::IrFormat,
 }
 
 impl<'a> DslxIrOutputs<'a> {
@@ -27,7 +27,7 @@ impl<'a> DslxIrOutputs<'a> {
         Self {
             unoptimized: matches.get_one("output_unopt_ir"),
             optimized: matches.get_one("output_opt_ir"),
-            format: explicit_ir_format(matches),
+            format: parse_ir_format(matches),
         }
     }
 

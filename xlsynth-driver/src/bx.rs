@@ -205,7 +205,7 @@ pub fn bx_test_command() -> Command {
 
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to a block IR package"))
-        .args(ir_output_args("xls-compatible"))
+        .args(ir_output_args())
         .arg(
             Arg::new("source-positions")
                 .long("source-positions")

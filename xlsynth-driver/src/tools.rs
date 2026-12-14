@@ -4,8 +4,7 @@
 //! be provided to the driver.
 
 use crate::common::{
-    CodegenFlags, PipelineSpec, add_codegen_flags, explicit_ir_format, extract_codegen_flags,
-    format_ir_text,
+    CodegenFlags, PipelineSpec, add_codegen_flags, extract_codegen_flags, parse_ir_format,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
@@ -25,8 +24,7 @@ pub fn tool_path_or_exit(tool_dir: &str, binary_name: &str, pretty_name: &str) -
     path
 }
 
-/// Only redirect a requested block dump when the user selected a format.
-/// The generator always sees native IR and the destination is written once.
+/// Format a requested block dump after codegen so the generator sees native IR.
 pub fn emit_codegen(
     matches: &ArgMatches,
     config: Option<&ToolchainConfig>,
@@ -40,9 +38,7 @@ pub fn emit_codegen(
             vec![],
         );
     }
-    let sv = if let (Some(path), Some(format)) =
-        (&flags.output_block_ir_path, explicit_ir_format(matches))
-    {
+    let sv = if let Some(path) = &flags.output_block_ir_path {
         let dir = tempfile::tempdir().expect("create directory for block IR");
         let file = dir.path().join("output.block.ir");
         let sv = generate(&CodegenFlags {
@@ -57,7 +53,7 @@ pub fn emit_codegen(
                 vec![],
             )
         });
-        write_ir_output(path, &text, Some(format));
+        write_ir_output(path, &text, parse_ir_format(matches));
         sv
     } else {
         generate(&flags)
@@ -65,14 +61,15 @@ pub fn emit_codegen(
     println!("{sv}");
 }
 
-pub fn write_ir_output(path: &str, text: &str, format: Option<IrFormat>) {
-    let formatted = format_ir_text(text, format).unwrap_or_else(|err| {
-        report_cli_error_and_exit(
-            &format!("could not format IR for '{path}': {err}"),
-            None,
-            vec![],
-        )
-    });
+pub fn write_ir_output(path: &str, text: &str, format: IrFormat) {
+    let formatted = xlsynth_pir::desugar_extensions::format_generated_ir(text, format)
+        .unwrap_or_else(|err| {
+            report_cli_error_and_exit(
+                &format!("could not format IR for '{path}': {err}"),
+                None,
+                vec![],
+            )
+        });
     std::fs::write(path, formatted.as_bytes()).unwrap_or_else(|err| {
         report_cli_error_and_exit(
             &format!("could not write IR to '{path}': {err}"),

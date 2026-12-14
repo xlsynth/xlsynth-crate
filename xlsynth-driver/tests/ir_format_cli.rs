@@ -89,6 +89,32 @@ top fn carry(a: bits[8] id=1, b: bits[8] id=2, cin: bits[1] id=3) -> bits[1] {
 }
 
 #[test]
+fn native_optimizer_recovers_ffi_extensions_by_default() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let wrapped = Parser::new(CARRY)
+        .parse_and_verify_package()?
+        .emit_ir(xlsynth_pir::ir::IrFormat::XLS_COMPATIBLE_WITH_FFI)?;
+    fs::write(dir.path().join("wrapped.ir"), wrapped)?;
+    let optimize = |args: &[&str]| -> Result<String> {
+        let output = Command::new(DRIVER)
+            .current_dir(dir.path())
+            .args(["ir2opt", "wrapped.ir", "--top=carry"])
+            .args(args)
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let result = optimize(&[])?;
+    assert_eq!(result, optimize(&["--ir-format=pir"])?);
+    assert!(result.contains("ext_carry_out("), "{result}");
+    Ok(())
+}
+
+#[test]
 fn pir_rejects_explicit_extension_lowering_even_when_the_format_is_implicit() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("carry.ir");
@@ -111,14 +137,30 @@ fn pir_rejects_explicit_extension_lowering_even_when_the_format_is_implicit() ->
 }
 
 #[test]
-fn xls_default_accepts_lowering_and_preserves_range_annotations() -> Result<()> {
+fn range_annotations_preserve_extensions_by_default_and_support_ffi() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("carry.ir"), CARRY)?;
+    let pir = Command::new(DRIVER)
+        .current_dir(dir.path())
+        .args(["ir-annotate-ranges", "carry.ir"])
+        .output()?;
+    anyhow::ensure!(
+        pir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pir.stderr)
+    );
+    assert_eq!(
+        Parser::new(&String::from_utf8(pir.stdout)?)
+            .parse_and_verify_package()?
+            .to_string(),
+        CARRY
+    );
     let output = Command::new(DRIVER)
         .current_dir(dir.path())
         .args([
             "ir-annotate-ranges",
             "carry.ir",
+            "--ir-format=xls-compatible",
             "--extension-lowering=as-ffi",
         ])
         .output()?;

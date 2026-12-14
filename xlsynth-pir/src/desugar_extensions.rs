@@ -1491,6 +1491,19 @@ impl Block {
     }
 }
 
+/// Format IR already emitted by a backend. Ordinary XLS is valid PIR and
+/// can pass through verbatim, including procs outside the PIR parser's grammar.
+/// Packages with generated FFI helpers need parsing to recover extension ops.
+pub fn format_generated_ir(
+    text: &str,
+    format: IrFormat,
+) -> Result<std::borrow::Cow<'_, str>, String> {
+    if format == IrFormat::Pir && !text.contains(crate::ir_parser::PIR_EXTENSION_MARKER) {
+        return Ok(std::borrow::Cow::Borrowed(text));
+    }
+    format_ir_text(text, format).map(std::borrow::Cow::Owned)
+}
+
 /// Convert package or standalone block text into the requested format.
 /// Parsing a package recovers PIR operations from generated FFI helpers.
 pub fn format_ir_text(text: &str, format: IrFormat) -> Result<String, String> {

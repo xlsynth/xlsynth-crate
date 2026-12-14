@@ -714,7 +714,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2pipeline")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts DSLX to SystemVerilog")
                 .arg(
                     clap::Arg::new("output_unopt_ir")
@@ -744,7 +744,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx-stitch-pipeline")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Stitches DSLX pipeline stages")
                 .add_stitch_input_args("output_module_name")
                 .arg(
@@ -921,8 +921,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2ir")
-                .args(common::ir_output_args("xls-compatible"))
-                .mut_arg("ir-format", |arg| arg.default_value_if("aug_opt", "true", "pir"))
+                .args(common::ir_output_args())
                 .about("Converts DSLX to IR")
                 .add_dslx_input_args(false)
                 .arg(
@@ -1082,7 +1081,7 @@ fn main() {
         // ir2opt subcommand requires a top symbol
         .subcommand(
             clap::Command::new("ir-inline")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts IR to call-inlined IR")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1110,8 +1109,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2opt")
-                .args(common::ir_output_args("xls-compatible"))
-                .mut_arg("ir-format", |arg| arg.default_value_if("aug_opt", "true", "pir"))
+                .args(common::ir_output_args())
                 .about("Converts IR to optimized IR")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1151,7 +1149,7 @@ fn main() {
         .subcommand(
             xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_args(
                 clap::Command::new("ir-mcmc-opt")
-                    .args(common::ir_output_args("pir"))
+                    .args(common::ir_output_args())
                     .about("Optimizes PIR IR with MCMC and emits best artifacts"),
             )
             .arg(
@@ -1164,7 +1162,7 @@ fn main() {
         .subcommand(
             xlsynth_mcmc_pir::driver_cli::add_pir_mcmc_minimize_args(
                 clap::Command::new("ir-mcmc-minimize")
-                    .args(common::ir_output_args("pir"))
+                    .args(common::ir_output_args())
                     .about("Minimizes a stored PIR MCMC winning lineage to an earlier prefix"),
             ),
         )
@@ -1173,7 +1171,7 @@ fn main() {
         // takes either a --clock_period_ps or pipeline_stages flag
         .subcommand(
             clap::Command::new("ir2pipeline")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts IR to a pipeline")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1204,7 +1202,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2combo")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts IR to combinational SystemVerilog")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1234,7 +1232,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-fn-to-block")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts an IR function to Block IR (requires external toolchain)")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1537,7 +1535,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-rewrite")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Rewrites all IR nodes matching a query expression in a function")
                 .arg(
                     Arg::new("ir_input_file")
@@ -1674,7 +1672,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-structural-similarity")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Computes a depth-to-discrepancy histogram between two IR functions")
                 .arg(
                     Arg::new("lhs_ir_file")
@@ -1714,7 +1712,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-localized-eco")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Computes a localized ECO diff (old → new) and emits JSON edits and a summary")
                 .arg(
                     Arg::new("old_ir_file")
@@ -1779,7 +1777,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-round-trip")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Parses an IR file and writes it back out to stdout")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1799,7 +1797,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-annotate-ranges")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Reads an IR package and emits it with per-node range/known-bits annotations")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1811,7 +1809,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir-prep-for-gates")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Runs prep_for_gatify on IR and emits the residual PIR to stdout")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1825,7 +1823,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("ir2gates")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Converts IR to GateFn and emits it to stdout as JSON")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -1938,7 +1936,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("dslx2pipeline-eco")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Produces Verilog with minimal edits from baseline_unopt_ir to current DSLX, using greedy GED edits; accepts dslx2pipeline args + --baseline_unopt_ir")
                 .arg(
                     clap::Arg::new("output_unopt_ir")
@@ -2099,7 +2097,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("block2fn")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Inlines a block and converts it to a PIR function")
                 .arg(
                     Arg::new("block_ir")
@@ -2252,7 +2250,7 @@ fn main() {
         .subcommands(gv_proto::commands())
         .subcommand(
             clap::Command::new("gv2block")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts a gate-level netlist and Liberty proto to block IR")
                 .arg(
                     Arg::new("netlist")
@@ -2271,7 +2269,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("gv2ir")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts a gate-level netlist and Liberty proto to XLS IR")
                 .arg(
                     Arg::new("netlist")
@@ -2994,7 +2992,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("g8r2ir-block")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts a .g8r or .g8rbin SequentialGateFn design to an XLS block IR package on stdout.")
                 .arg(
                     clap::Arg::new("g8r_input_file")
@@ -3005,7 +3003,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("g8r2ir-fn")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Projects a clockless and register-free .g8r or .g8rbin SequentialGateFn design to an XLS function IR package on stdout.")
                 .arg(
                     clap::Arg::new("g8r_input_file")
@@ -3112,7 +3110,7 @@ fn main() {
         )
         .subcommand(
             clap::Command::new("aig2ir")
-                .args(common::ir_output_args("xls-compatible"))
+                .args(common::ir_output_args())
                 .about("Converts an AIGER file to an XLS IR package on stdout.")
                 .arg(
                     clap::Arg::new("aig_input_file")
@@ -3676,7 +3674,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-cone-extract")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Extracts the backward cone feeding a selected node down to primary inputs (function parameters)")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3698,7 +3696,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-mffcs")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Extracts ranked MFFCs (maximal fanout-free cones) from an IR function and writes selected cones to an output directory")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3753,7 +3751,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-fn-rm-asserts")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Removes assert operations from one IR function and DCEs the result")
                 .arg(
                     clap::Arg::new("ir_input_file")
@@ -3765,7 +3763,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-strip-pos-data")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Reads an .ir file and emits the same IR with all position data removed (file table and pos= attributes)")
                 .arg(
                     clap::Arg::new("ir_file")
@@ -3776,7 +3774,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         )
         .subcommand(
             clap::Command::new("ir-bool-cones")
-                .args(common::ir_output_args("pir"))
+                .args(common::ir_output_args())
                 .about("Extracts all k-feasible boolean cones (cuts with frontier <= K) feeding bits[1] nodes and writes them to an output directory")
                 .arg(
                     clap::Arg::new("ir_input_file")

@@ -14,13 +14,13 @@ use xlsynth_pir::ir_parser;
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
 
 /// Shared by commands that write IR on stdout or as a file.
-pub fn ir_output_args(default: &'static str) -> [Arg; 2] {
+pub fn ir_output_args() -> [Arg; 2] {
     [
         Arg::new("ir-format")
             .long("ir-format")
             .value_parser(["xls-compatible", "pir"])
-            .default_value(default)
-            .help("Emit IR for upstream XLS or preserve PIR extensions"),
+            .default_value("pir")
+            .help("Preserve PIR extensions and metadata or emit IR for upstream XLS"),
         Arg::new("extension-lowering")
             .long("extension-lowering")
             .value_parser(["desugar", "as-ffi"])
@@ -43,23 +43,6 @@ pub fn parse_ir_format(matches: &ArgMatches) -> IrFormat {
     IrFormat::XlsCompatible { extension_lowering }
 }
 
-/// Leave native tool output intact when no conversion was requested. This
-/// also preserves XLS constructs outside the PIR grammar, such as procs.
-pub fn explicit_ir_format(matches: &ArgMatches) -> Option<IrFormat> {
-    (matches.value_source("ir-format") == Some(clap::parser::ValueSource::CommandLine)
-        || matches.contains_id("extension-lowering"))
-    .then(|| parse_ir_format(matches))
-}
-
-pub fn format_ir_text(text: &str, format: Option<IrFormat>) -> Result<Cow<'_, str>, String> {
-    match format {
-        Some(format) => {
-            xlsynth_pir::desugar_extensions::format_ir_text(text, format).map(Cow::Owned)
-        }
-        None => Ok(Cow::Borrowed(text)),
-    }
-}
-
 pub fn emit_ir(matches: &ArgMatches, package: &Package) -> String {
     package
         .emit_ir(parse_ir_format(matches))
@@ -67,7 +50,8 @@ pub fn emit_ir(matches: &ArgMatches, package: &Package) -> String {
 }
 
 pub fn emit_ir_text<'a>(matches: &ArgMatches, text: &'a str) -> Cow<'a, str> {
-    format_ir_text(text, explicit_ir_format(matches)).unwrap_or_else(|e| ir_output_error(e))
+    xlsynth_pir::desugar_extensions::format_generated_ir(text, parse_ir_format(matches))
+        .unwrap_or_else(|e| ir_output_error(e))
 }
 
 pub fn ir_output_error(error: impl std::fmt::Display) -> ! {

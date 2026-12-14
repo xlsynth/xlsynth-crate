@@ -252,10 +252,12 @@ enum WrappedExtensionSpec {
     },
 }
 
+pub(crate) const PIR_EXTENSION_MARKER: &str = "xlsynth_pir_ext=";
+
 fn parse_wrapped_extension_spec_from_template(
     template: &str,
 ) -> Result<Option<WrappedExtensionSpec>, ParseError> {
-    let Some(marker_start) = template.find("xlsynth_pir_ext=") else {
+    let Some(marker_start) = template.find(PIR_EXTENSION_MARKER) else {
         return Ok(None);
     };
     let metadata_end = template[marker_start..]
