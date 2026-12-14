@@ -751,6 +751,32 @@ pub fn validate_package(p: &Package) -> Result<(), ValidationError> {
     verify_cycles_in_hierarchies_with_inouts(p)
 }
 
+/// Verifies the given functions as a package with no blocks or declared top.
+/// Checks run in the same order as [`super::verify_package`] on that package.
+/// Signatures are checked in the supplied order, then bodies in that order.
+/// This lets calls refer to later functions.
+pub fn verify_functions(ordered: &[&Fn]) -> Result<(), Box<ValidationError>> {
+    let mut functions = HashMap::new();
+    for &f in ordered {
+        if functions.insert(f.name.as_str(), f).is_some() {
+            return Err(Box::new(ValidationError::DuplicateMemberName(
+                f.name.clone(),
+            )));
+        }
+    }
+    // Validate even forward callees before using the verified lookup.
+    for &f in ordered {
+        validate_fn_signature(f)?;
+    }
+    let resolve = |name: &str| functions.get(name).copied();
+    let lookup = CalleeLookup::Verified(&resolve);
+    for &f in ordered {
+        validate_fn_body_with(f, Some(lookup))?;
+    }
+    validate_function_call_graph(ordered.iter().copied(), &functions)?;
+    validate_text_ids(ordered.iter().map(|f| &f.graph))
+}
+
 /// Checks all package invariants except hierarchical cycle analysis, which
 /// can use more precise dependencies after function calls are inlined.
 pub(crate) fn verify_package_structure(p: &Package) -> Result<(), ValidationError> {
@@ -789,10 +815,12 @@ pub(crate) fn verify_package_structure(p: &Package) -> Result<(), ValidationErro
 
     // Forward references can use any function in the package. Check parameter
     // indices before any caller reads them, once for this immutable snapshot.
-    for member in &p.members {
-        if let PackageMember::Function(f) = member {
-            validate_fn_signature(f)?;
-        }
+    let ordered = p.members.iter().filter_map(|member| match member {
+        PackageMember::Function(f) => Some(f),
+        PackageMember::Block(_) => None,
+    });
+    for f in ordered.clone() {
+        validate_fn_signature(f)?;
     }
     let resolve = |name: &str| functions.get(name).copied();
     let lookup = CalleeLookup::Verified(&resolve);
@@ -802,27 +830,26 @@ pub(crate) fn verify_package_structure(p: &Package) -> Result<(), ValidationErro
             PackageMember::Block(block) => validate_block_with(block, p, idx, lookup)?,
         }
     }
-    validate_function_call_graph(p, &functions)?;
+    validate_function_call_graph(ordered, &functions)?;
     verify_extern_block_models(&p.members, None)?;
+    validate_text_ids(p.members.iter().map(PackageMember::graph)).map_err(|error| *error)
+}
 
-    // Enforce package-wide uniqueness of node text ids (including parameter
-    // nodes).
-    let mut seen_ids: HashSet<usize> = HashSet::new();
-    for member in &p.members {
-        let f: &NodeGraph = match member {
-            PackageMember::Function(f) => f,
-            PackageMember::Block(block) => block,
-        };
+fn validate_text_ids<'a>(
+    graphs: impl Iterator<Item = &'a NodeGraph>,
+) -> Result<(), Box<ValidationError>> {
+    let mut seen_ids = HashSet::new();
+    for f in graphs {
         for node in &f.nodes {
             if matches!(node.payload, NodePayload::Nil) {
                 // The reserved sentinel is not emitted.
                 continue;
             }
             if !seen_ids.insert(node.text_id) {
-                return Err(ValidationError::DuplicateTextId {
+                return Err(Box::new(ValidationError::DuplicateTextId {
                     func: f.name.clone(),
                     text_id: node.text_id,
-                });
+                }));
             }
         }
     }
@@ -940,8 +967,8 @@ pub(crate) fn verify_cycles_in_hierarchies_with_inouts(p: &Package) -> Result<()
     Ok(())
 }
 
-fn validate_function_call_graph(
-    p: &Package,
+fn validate_function_call_graph<'a>(
+    ordered: impl Iterator<Item = &'a Fn>,
     functions: &HashMap<&str, &Fn>,
 ) -> Result<(), ValidationError> {
     fn visit(
@@ -969,10 +996,7 @@ fn validate_function_call_graph(
     }
 
     let mut visited = HashSet::new();
-    for member in &p.members {
-        let PackageMember::Function(function) = member else {
-            continue;
-        };
+    for function in ordered {
         visit(functions, function, &mut visited, &mut Vec::new())?;
     }
     Ok(())

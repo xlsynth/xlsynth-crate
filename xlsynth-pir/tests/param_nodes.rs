@@ -2,6 +2,7 @@
 
 //! Signature references are independent of node positions and textual IDs.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use xlsynth_pir::block2fn::combinational_block_to_fn;
@@ -13,12 +14,13 @@ use xlsynth_pir::ir_outline::outline;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_rebase_ids::rebase_fn_ids;
 use xlsynth_pir::ir_utils::{
-    compact_and_toposort_in_place, compact_and_toposort_with_mapping_in_place,
-    compact_graph_and_toposort_with_mapping_in_place, remap_payload_with,
+    compact_and_toposort, compact_and_toposort_in_place,
+    compact_and_toposort_with_mapping_in_place, compact_graph_and_toposort_with_mapping_in_place,
+    remap_payload_with,
 };
 use xlsynth_pir::ir_verify::{
     VerifyError, verify_block_in_package, verify_function, verify_function_in_package,
-    verify_function_signature, verify_package,
+    verify_function_signature, verify_functions, verify_package,
 };
 use xlsynth_pir::matching_ged::{MatchAction, NewNodeRef, OldNodeRef, compute_parameter_matches};
 use xlsynth_pir::node_hashing::compute_function_structural_hash;
@@ -139,6 +141,7 @@ fn graph_and_function_compaction_reject_invalid_operands_without_mutation() {
         let mut graph = function.graph.clone();
         let function_before = format!("{function:?}");
         let graph_before = format!("{graph:?}");
+        assert_eq!(compact_and_toposort(&function).unwrap_err(), expected);
         assert_eq!(
             compact_and_toposort_with_mapping_in_place(&mut function).unwrap_err(),
             expected
@@ -233,10 +236,59 @@ fn compaction_preserves_metadata_and_reports_every_node_mapping() {
             );
         }
     }
+    let Cow::Owned(rebuilt) = compact_and_toposort(&before).unwrap() else {
+        panic!("holes and reordered parameters require new storage");
+    };
+    assert_eq!(format!("{rebuilt:?}"), format!("{function:?}"));
+    let Cow::Borrowed(same) = compact_and_toposort(&function).unwrap() else {
+        panic!("already compact");
+    };
+    assert!(std::ptr::eq(same, &function));
+
+    // A second compaction must report every retained slot, including the
+    // sentinel and the unused parameter, without changing any metadata.
+    let before = format!("{function:?}");
+    let mapping = compact_and_toposort_with_mapping_in_place(&mut function).unwrap();
+    assert_eq!(mapping.len(), function.nodes.len());
+    for (index, mapped) in mapping.iter().enumerate() {
+        assert_eq!(*mapped, Some(NodeRef { index }));
+    }
+    assert_eq!(format!("{function:?}"), before);
+
     // Function construction may compact an unfinished graph without a return.
     function.ret_node_ref = None;
     compact_and_toposort_in_place(&mut function).unwrap();
     assert_eq!(function.ret_node_ref, None);
+}
+
+#[test]
+fn compaction_checks_the_last_operand_even_with_ordered_parameters() {
+    let mut function = interleaved_function();
+    compact_and_toposort_in_place(&mut function).unwrap();
+    let result = function.ret_node_ref.unwrap();
+    function.nodes[result.index].payload = NodePayload::Unop(Unop::Identity, result);
+    let before = format!("{function:?}");
+    assert_eq!(
+        compact_and_toposort_in_place(&mut function).unwrap_err(),
+        "cycle detected: result -> result"
+    );
+    assert_eq!(format!("{function:?}"), before);
+}
+
+#[test]
+fn ordered_operands_still_require_signature_order() {
+    let mut function = interleaved_function();
+    compact_and_toposort_in_place(&mut function).unwrap();
+    function.params.swap(0, 1);
+    let mapping = compact_and_toposort_with_mapping_in_place(&mut function).unwrap();
+    assert_eq!(mapping[1], Some(NodeRef { index: 2 }));
+    assert_eq!(mapping[2], Some(NodeRef { index: 1 }));
+    assert_eq!(function.params[0], NodeRef { index: 1 });
+    assert_eq!(function.params[1], NodeRef { index: 2 });
+    assert_eq!(
+        result_value(eval_fn(&function, &args())),
+        IrValue::make_ubits(8, 243).unwrap()
+    );
 }
 
 #[test]
@@ -411,9 +463,8 @@ fn layout_and_verifier_share_signature_checks() {
     unfinished.check_pir_layout_invariants().unwrap();
 }
 
-#[test]
-fn invalid_callee_signatures_return_errors_in_either_member_order() {
-    let package = Parser::new(
+fn caller_and_callee() -> ir::Package {
+    Parser::new(
         r#"package test
 top fn caller(x: bits[8] id=1) -> bits[8] {
   ret call: bits[8] = invoke(x, to_apply=callee, id=2)
@@ -424,7 +475,57 @@ fn callee(y: bits[8] id=3) -> bits[8] {
 "#,
     )
     .parse_package()
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn borrowed_functions_match_ordered_package_checks() {
+    let package = caller_and_callee();
+    let caller = package.get_fn("caller").unwrap().clone();
+    let callee = package.get_fn("callee").unwrap().clone();
+    let check = |functions: &[&ir::Fn]| {
+        let mut package = Parser::new("package test\n").parse_package().unwrap();
+        for &f in functions {
+            package.members.push(ir::PackageMember::Function(f.clone()));
+        }
+        let result = verify_functions(functions);
+        assert_eq!(result, verify_package(&package).map_err(Box::new));
+        result
+    };
+    check(&[]).unwrap();
+    check(&[&caller, &callee]).unwrap();
+    check(&[&caller]).unwrap_err();
+    check(&[&caller, &caller]).unwrap_err();
+
+    let mut duplicate = callee.clone();
+    duplicate.nodes[1].text_id = 1;
+    assert!(matches!(
+        *check(&[&caller, &duplicate]).unwrap_err(),
+        VerifyError::DuplicateTextId { .. }
+    ));
+
+    let mut recursive = caller.clone();
+    recursive.name = "callee".to_string();
+    assert!(matches!(
+        *check(&[&recursive]).unwrap_err(),
+        VerifyError::RecursiveFunctionReference { .. }
+    ));
+
+    // The later invalid signature must win over the earlier missing return.
+    let mut unfinished = caller;
+    unfinished.ret_node_ref = None;
+    check(&[&unfinished, &callee]).unwrap_err();
+    let mut invalid = callee;
+    invalid.params[0] = NodeRef { index: usize::MAX };
+    assert!(matches!(
+        *check(&[&unfinished, &invalid]).unwrap_err(),
+        VerifyError::MissingParamNode { .. }
+    ));
+}
+
+#[test]
+fn invalid_callee_signatures_return_errors_in_either_member_order() {
+    let package = caller_and_callee();
     verify_package(&package).unwrap();
     for index in [0, usize::MAX] {
         let mut invalid = package.clone();
