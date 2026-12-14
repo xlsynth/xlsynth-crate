@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![allow(block_reset_signal)]
+
+use arb_weight::weight_width;
+use arb_weighted_lru::{State, init};
+use flow_mux_weighted::{Output, outputs};
+use flow_mux_weighted_lru::transfer;
+
+// Expose the before-state for checking service across stalls and refills.
+// Synchronous reset restores lower-index priority and clears all balances.
+pub block flow_mux_weighted_lru_core<N: u32, W: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: u32>
+    (clk, cfg_weight: bits[weight_width(MAX_WEIGHT)][N], push_valid: bits[N],
+     push_data: bits[W][N], pop_ready: bool) -> (State<N, MAX_ACCUMULATED_WEIGHT>, Output<N, W>) {
+    const_assert!(N >= 2);
+    reg state: State<N, MAX_ACCUMULATED_WEIGHT> = init<N, MAX_ACCUMULATED_WEIGHT>();
+    let (output, next) = transfer<N, W, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>(
+        state, cfg_weight, push_valid, push_data, pop_ready);
+    state := next;
+    (state, output)
+}
+
+// The singleton has no arbitration state. Its explicit reset port keeps
+// the same interface as larger muxes. All handshake and data outputs
+// remain combinational during reset.
+#[allow(combinational_block)]
+pub block br_flow_mux_weighted_lru<N: u32 = {1}, W: u32 = {1}, MAX_WEIGHT: u32 = {1},
+                                   MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT}>
+    (clk, rst, cfg_weight: bits[weight_width(MAX_WEIGHT)][N], push_valid: bits[N],
+     push_data: bits[W][N], pop_ready: bool) -> Output<N, W> {
+    const_assert!(N >= 1 && W >= 1 && MAX_WEIGHT >= 1 && MAX_ACCUMULATED_WEIGHT >= MAX_WEIGHT);
+    let (_, output) = const if N == 1 {
+        (init<N, MAX_ACCUMULATED_WEIGHT>(), outputs<N, W>(push_valid, push_valid, push_data, pop_ready))
+    } else {
+        flow_mux_weighted_lru_core<N, W, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>(
+            cfg_weight, push_valid, push_data, pop_ready)
+    };
+    output
+}

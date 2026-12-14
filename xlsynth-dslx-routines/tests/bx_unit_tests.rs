@@ -234,6 +234,17 @@ fn weighted_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error
 }
 
 #[test]
+fn weighted_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_weighted_lru_test",
+        &[
+            "singleton_always_routes_data",
+            "stalled_preemption_and_eight_competing_pops",
+        ],
+    )
+}
+
+#[test]
 fn weighted_flow_mux_stalled_and_accepted_words() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_weighted_rr_test",

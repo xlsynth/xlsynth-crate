@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use arb_lru_model::{initial, pairs, valid};
+use arb_weighted_lru::State;
 use arb_weighted_lru_block::{arb_weighted_lru_core, br_arb_weighted_lru};
 use arb_weighted_lru_model::{competing_grants, step};
 
@@ -16,6 +17,14 @@ block single_requester(clk, rst, enable: bool, request: u1, weight: u1[1]) -> bo
 block three_requesters(clk, rst, enable: bool, request: u3, raw: u2[3]) -> bool {
     let weights = map(raw, |w| if w == 0 { 1 } else { w });
     let (state, grant) = arb_weighted_lru_core<3, 3, 4>(enable, request, weights);
+    let matches = order_and_service(state, enable, request, weights, grant);
+    matches
+}
+
+// Also used by the flow mux, with the offered lane as the grant and a
+// completed pop as the update. Stalled offers cannot consume service.
+pub block order_and_service(clk, state: State<3, 4>, enable: bool, request: u3,
+                            weights: u2[3], grant: u3) -> bool {
     reg rank: u2[3] = initial<3>();
     reg credit: u3[3] = zero!<u3[3]>();
     let (expected, order, remaining) = step<3, 3, 4>(rank, credit, enable, request, weights);
