@@ -14,7 +14,7 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn as IrFn, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use super::{emit_binding, emit_bindings, let_prefix, word_operation};
+use super::{emit_binding, let_prefix, word_operation};
 use crate::LeanError;
 use crate::local_expr::{LocalRenderer, WordUnary};
 use crate::segments::Stage;
@@ -25,7 +25,7 @@ mod tables;
 mod words;
 use literals::{LiteralLeaves, Slots};
 use products::{Layout, adapt};
-use tables::Tables;
+use tables::{Bindings, Tables};
 use words::WordRuns;
 
 /// Bound nested lets even for a run consisting entirely of unary operations.
@@ -503,7 +503,7 @@ impl Export<'_> {
             let i = ops.iter().position(|&op| op == r).unwrap();
             format!("n{i}")
         };
-        let value = |wire| tables.render(wire, &|w| inputs.get(&w).cloned(), &local);
+        let mut bindings = tables.bindings(self.f, inputs, &local);
         let mut body = String::from("fun w =>\n");
         if wires.input.len() > 1 {
             writeln!(
@@ -512,36 +512,33 @@ impl Export<'_> {
             )
             .unwrap();
         }
-        let variable = |r| value(Field::from(r));
         let mut slots = Slots::default();
         if let Some(runs) = runs {
-            runs.bindings(&mut body, self, ops, &variable)?;
+            runs.bindings(&mut body, self, ops, &|r| bindings.source(r))?;
         } else {
-            let table = |r| tables.root(r).map(value);
             let bind_unary = has_scalar_literal(self.f, ops);
             for &r in ops {
                 let node = self.f.get_node(r);
+                body.push_str("  ");
                 if let P::Literal(IrValue::Bits(bits)) = &node.payload {
-                    body.push_str("  ");
-                    let_prefix(&mut body, node, &variable(r));
+                    let_prefix(&mut body, node, &bindings.source(r));
                     slots.bind(&mut body, bits);
-                    body.push('\n');
                 } else if bind_unary
                     && let P::Unop(op, arg) = node.payload
                     && let Some(op) = WordUnary::from_pir(op)
                     && let Type::Bits(width) = node.ty
                 {
-                    body.push_str("  ");
-                    let_prefix(&mut body, node, &variable(r));
-                    slots.bind_unary(&mut body, &variable(arg), width, op);
-                    body.push('\n');
+                    let_prefix(&mut body, node, &bindings.source(r));
+                    slots.bind_unary(&mut body, &bindings.source(arg), width, op);
                 } else {
-                    emit_bindings(&mut body, self.f, &[r], self.callee, &variable, &table)?;
+                    self.binding(&mut body, r, &mut bindings, "\n  ")?;
                 }
+                body.push('\n');
             }
         }
-        let result = outgoing.value(&wires.output, value);
-        write!(body, "  {result}").unwrap();
+        body.push_str("  ");
+        let result = outgoing.value(&wires.output, |w| bindings.output(w, &mut body));
+        body.push_str(&result);
         Ok((body, slots))
     }
 
@@ -557,7 +554,13 @@ impl Export<'_> {
         result: NodeRef,
         chain_inputs: Option<&[NodeRef]>,
     ) -> Result<String, LeanError> {
-        let tables = Tables::new(self.f, leaves);
+        let mut tables = if chain_inputs.is_some() {
+            // Arithmetic recurrences contain no lookups.
+            Tables::default()
+        } else {
+            Tables::new(self.f, leaves)
+        };
+        tables.declare(self.f, ns, out);
         let Plan { ports, ranks } = plan(leaves, self.f, result, &tables, chain_inputs);
         let root = Stage {
             start: 0,
@@ -566,10 +569,7 @@ impl Export<'_> {
         let renderer = LocalRenderer::Function;
         let ty = |wire| match wire {
             Field::Source(index) => renderer.lean_type(&self.f.get_node(NodeRef { index }).ty),
-            Field::Table(i) => format!(
-                "(List ({0}) → List ({0}))",
-                renderer.lean_type(&self.f.get_node(tables.select(i)).ty)
-            ),
+            Field::Table(i) => tables.ty(i, self.f),
         };
         let mut types = HashMap::new();
         let mut definitions = HashMap::new();
@@ -661,18 +661,46 @@ impl Export<'_> {
         Ok(format!("{ns}.{}.run {input}", segments[&root]))
     }
 
-    fn plain(&self, out: &mut String, ops: &[NodeRef]) -> Result<(), LeanError> {
-        emit_bindings(out, self.f, ops, self.callee, &|r| self.local(r), &|_| None)
+    fn binding(
+        &self,
+        out: &mut String,
+        r: NodeRef,
+        bindings: &mut Bindings,
+        separator: &str,
+    ) -> Result<(), LeanError> {
+        let table = bindings.array(r, out, separator);
+        emit_binding(out, self.f, r, self.callee, &|r| bindings.source(r), table)
+    }
+
+    fn plain(
+        &self,
+        out: &mut String,
+        ops: &[NodeRef],
+        bindings: &mut Bindings,
+    ) -> Result<(), LeanError> {
+        for &r in ops {
+            out.push_str("  ");
+            self.binding(out, r, bindings, "\n  ")?;
+            out.push('\n');
+        }
+        Ok(())
     }
 
     fn local_body(
         &self,
         out: &mut String,
+        function: &str,
+        header: &str,
         ops: &[NodeRef],
         result: NodeRef,
     ) -> Result<(), LeanError> {
+        let mut tables = Tables::new(self.f, &[ops]);
+        tables.declare(self.f, function, out);
+        out.push_str(header);
+        let local = |r| self.local(r);
+        let mut bindings = tables.bindings(self.f, BTreeMap::new(), &local);
         if ops.len() <= MAX_LEAF_OPERATIONS {
-            self.plain(out, ops)?;
+            self.plain(out, ops, &mut bindings)?;
             writeln!(out, "  {}\n", self.local(result)).unwrap();
             return Ok(());
         }
@@ -683,7 +711,7 @@ impl Export<'_> {
             out.push_str("    refine (\n");
             for &op in chunk {
                 out.push_str("      ");
-                emit_binding(out, self.f, op, self.callee, &|r| self.local(r), &|_| None)?;
+                self.binding(out, op, &mut bindings, ";\n      ")?;
                 out.push_str(";\n");
             }
             out.push_str("      ?_)\n");
@@ -704,6 +732,9 @@ pub(super) fn emit(
     let f = scheduled.as_ref();
     let export = Export { f, callee };
     let result = f.ret_node_ref.unwrap();
+    if ops.len() <= GROUPS_PER_LEAF {
+        return export.local_body(out, function, header, ops, result);
+    }
     let mut wires = wire_uses(f, ops);
     // Keep calls visible in short callers and outline long recurrences.
     // For other functions, decide below whether to keep the bindings local.
@@ -715,9 +746,13 @@ pub(super) fn emit(
     {
         drop(wires);
         let mut body = header.to_owned();
+        let mut tables = Tables::new(f, &[ops]);
+        tables.declare(f, function, out);
+        let local = |r| export.local(r);
+        let mut bindings = tables.bindings(f, BTreeMap::new(), &local);
         let mut first = 0;
         for chain in chains {
-            export.plain(&mut body, &ops[first..chain.start])?;
+            export.plain(&mut body, &ops[first..chain.start], &mut bindings)?;
             let last = ops[chain.end - 1];
             let namespace = format!("{function}.chain_{}", chain.start);
             let term =
@@ -737,15 +772,14 @@ pub(super) fn emit(
             writeln!(body, "  let {} : {ty} := {term}", export.local(last)).unwrap();
             first = chain.end;
         }
-        export.plain(&mut body, &ops[first..])?;
+        export.plain(&mut body, &ops[first..], &mut bindings)?;
         writeln!(out, "{body}  {}\n", export.local(result)).unwrap();
     } else {
         let mut layout = None;
         if ops.len() <= LOCAL_LEAVES * MAX_LEAF_OPERATIONS {
             let leaves = function_leaves(f, ops, &wires.counts, &[]);
             if leaves.len() == 1 || prefer_local_bindings(f, &leaves, &wires.counts) {
-                out.push_str(header);
-                return export.local_body(out, ops, result);
+                return export.local_body(out, function, header, ops, result);
             }
             if wires.restarts.is_empty() {
                 layout = Some(leaves);

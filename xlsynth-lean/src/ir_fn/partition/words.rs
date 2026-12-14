@@ -12,7 +12,7 @@ use xlsynth_pir::ir_utils::operands;
 
 use super::Export;
 use crate::LeanError;
-use crate::ir_fn::{emit_bindings, local_rhs, word_operation};
+use crate::ir_fn::{emit_binding, local_rhs, word_operation};
 use crate::local_expr::LeanOperand;
 
 const MAX_EXPRESSION_OPS: usize = 8;
@@ -210,7 +210,9 @@ impl WordRuns {
         let f = export.f;
         for group in groups(f, ops, self.length) {
             if group.len() == 1 {
-                emit_bindings(out, f, group, export.callee, variable, &|_| None)?;
+                out.push_str("  ");
+                emit_binding(out, f, group[0], export.callee, variable, None)?;
+                out.push('\n');
                 continue;
             }
             let term = if !self.names.is_empty()

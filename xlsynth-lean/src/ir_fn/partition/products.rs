@@ -39,7 +39,7 @@ impl Layout<'_> {
         self,
         fields: &[Field],
         empty: &str,
-        existing: &impl Fn(&[Field]) -> Option<String>,
+        existing: &mut impl FnMut(&[Field]) -> Option<String>,
         pair: &mut impl FnMut(String, String) -> String,
     ) -> String {
         if fields.is_empty() {
@@ -55,11 +55,11 @@ impl Layout<'_> {
         pair(a, b)
     }
 
-    pub(super) fn value(self, fields: &[Field], value: impl Fn(Field) -> String) -> String {
+    pub(super) fn value(self, fields: &[Field], mut value: impl FnMut(Field) -> String) -> String {
         self.render(
             fields,
             "()",
-            &|group| match group {
+            &mut |group| match group {
                 [wire] => Some(value(*wire)),
                 _ => None,
             },
@@ -79,7 +79,7 @@ impl Layout<'_> {
         self.render(
             fields,
             "Unit",
-            &|group| match group {
+            &mut |group| match group {
                 [wire] => Some(ty(*wire)),
                 _ => None,
             },
@@ -131,7 +131,12 @@ impl Layout<'_> {
     }
 
     fn project(self, fields: &[Field], paths: &BTreeMap<&[Field], String>) -> String {
-        self.render(fields, "()", &|group| paths.get(group).cloned(), &mut tuple)
+        self.render(
+            fields,
+            "()",
+            &mut |group| paths.get(group).cloned(),
+            &mut tuple,
+        )
     }
 }
 

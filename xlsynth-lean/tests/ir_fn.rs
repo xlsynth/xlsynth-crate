@@ -387,15 +387,13 @@ fn evaluates_exhaustive_selector_and_masked_selectors_across_pieces() {
             ]
         });
         let model = check_differential_with_inputs(&ir, &inputs);
-        let table = if distinct == 64 {
-            // Two pieces per ordered list. Indexed and one-hot share a
-            // producer, but all three selectors consume their own table.
+        if distinct == 64 {
+            // The swapped positions separate both pieces of the priority table.
             assert_eq!(model.lean_source().matches(":: tail").count(), 4);
-            "List.toArray"
-        } else {
-            "Array.append"
-        };
-        assert_eq!(model.lean_source().matches(table).count(), 3);
+        }
+        // Indexed and one-hot use the same finished array even when their
+        // cases are local to a short function.
+        assert_eq!(model.lean_source().matches("List.toArray").count(), 2);
     }
 }
 

@@ -1180,6 +1180,191 @@ theorem equivalent : Target.Equivalent := by
     assert_eq!(model.matches("BitVec.sub ").count(), 4);
 }
 
+// Each 32-entry piece repeats the bits of a different number. All
+// operands are parameters, so no earlier group can build the table.
+fn dense_cases(bits: usize) -> Vec<&'static str> {
+    let mut cases = Vec::new();
+    for value in 0..(1 << bits) {
+        for i in 0..32 {
+            let set = value & (1 << (i % bits)) != 0;
+            cases.push(if set { "x" } else { "y" });
+        }
+    }
+    cases
+}
+
+// The first lookup uses 128 shared pieces. It must not prevent the next
+// two lookups from sharing one complete array at different indices.
+#[test]
+fn shares_a_later_array_even_when_the_first_lookup_has_many_shared_pieces() {
+    let mut cases = dense_cases(7);
+    let left = cases.join(", ");
+    cases.rotate_left(32);
+    let right = cases.join(", ");
+    let ir = format!(
+        r#"package dense
+top fn main(i: bits[16] id=1, x: bits[16] id=2, y: bits[16] id=3) -> bits[16] {{
+  a: bits[16] = sel(i, cases=[{left}], default=i, id=4)
+  b: bits[16] = sel(i, cases=[{right}], default=x, id=5)
+  c: bits[16] = sel(a, cases=[{right}], default=y, id=6)
+  ret s: bits[16] = add(b, c, id=7)
+}}"#
+    );
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let name = LeanModuleName::new("Generated.Function").unwrap();
+    let model = export_ir_function(&package, None, &name).unwrap();
+    assert_eq!(model.lean_source().matches("List.toArray").count(), 2);
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn proves_a_single_dense_lookup_with_two_case_wires() {
+    let cases = dense_cases(8).join(", ");
+    let ir = format!(
+        r#"package dense
+top fn main(i: bits[16] id=1, x: bits[16] id=2, y: bits[16] id=3) -> bits[16] {{
+  v: bits[16] = sel(i, cases=[{cases}], default=i, id=4)
+  ret s: bits[16] = add(v, x, id=5)
+}}"#
+    );
+    let rhs = ir.replace("add(v, x", "add(x, v");
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+#guard Generated.Lhs.eval 31 3 5 == (8 : BitVec 16)
+#guard Generated.Lhs.eval 32 3 5 == (6 : BitVec 16)
+#guard Generated.Rhs.evalPacked 0x000500031fff == (6 : BitVec 16)
+#guard Generated.Rhs.eval 8192 3 5 == (8195 : BitVec 16)
+
+theorem equivalent : Target.Equivalent := by
+  intro i x y
+  xls_congr (show @BitVec.add 16 = (fun a b => BitVec.add b a) from by
+    funext a b
+    exact BitVec.add_comm a b)
+"#;
+    check_model_equivalence(&ir, &rhs, proof, "equivalent");
+}
+
+fn rotated_lookups(mut cases: Vec<&str>, rotation: usize) -> String {
+    let left = cases.join(", ");
+    cases.rotate_left(rotation);
+    let right = cases.join(", ");
+    format!(
+        r#"package dense
+top fn main(i: bits[16] id=1, x: bits[16] id=2, y: bits[16] id=3) -> bits[16] {{
+  a: bits[16] = sel(i, cases=[{left}], default=i, id=4)
+  b: bits[16] = sel(i, cases=[{right}], default=i, id=5)
+  ret s: bits[16] = add(a, b, id=6)
+}}"#
+    )
+}
+
+// Only 16 pieces, but all 256 ordered pairs occur in both lookups.
+// Inlining the unnamed pairs could repeat thousands of list constructors.
+#[test]
+fn bounds_inline_constructors_for_repeated_pairs() {
+    let pieces = dense_cases(4);
+    let (chunks, _) = pieces.as_chunks::<32>();
+    let mut cases = Vec::new();
+    for a in chunks {
+        for b in chunks {
+            cases.extend_from_slice(a);
+            cases.extend_from_slice(b);
+        }
+    }
+    let ir = rotated_lookups(cases, 64);
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let name = LeanModuleName::new("Generated.Function").unwrap();
+    let model = export_ir_function(&package, None, &name).unwrap();
+    let constructors = model.lean_source().matches(" :: ").count();
+    assert!(constructors <= pieces.len(), "{constructors} constructors");
+}
+
+// Rotating by one piece shares all 512 pieces but none of their pairs.
+// Naming every piece in the caller exhausts Lean's default recursion depth.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn proves_two_dense_lookups_with_rotated_pieces() {
+    let ir = rotated_lookups(dense_cases(9), 32);
+    let rhs = ir.replace("add(a, b", "add(b, a");
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+#guard Generated.Lhs.eval 0 3 5 == (8 : BitVec 16)
+#guard Generated.Lhs.eval 31 3 5 == (10 : BitVec 16)
+#guard Generated.Lhs.eval 8200 3 5 == (6 : BitVec 16)
+#guard Generated.Rhs.evalPacked 0x000500033fff == (8 : BitVec 16)
+#guard Generated.Rhs.eval 16384 3 5 == (32768 : BitVec 16)
+
+theorem equivalent : Target.Equivalent := by
+  intro i x y
+  xls_congr (show @BitVec.add 16 = (fun a b => BitVec.add b a) from by
+    funext a b
+    exact BitVec.add_comm a b)
+"#;
+    let model = check_model_equivalence(&ir, &rhs, proof, "equivalent");
+    assert!(!model.contains("set_option maxRecDepth"));
+}
+
+// A complete table also supplies the first half of a longer lookup.
+// Both helper results must remain visible even though the arrays are shared.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_distinct_calls_in_a_shared_selector_prefix() {
+    let prefix = format!("{}{}", "a, x, ".repeat(16), "x, b, ".repeat(16));
+    let prefix = prefix.trim_end_matches(", ");
+    let mut ir = format!(
+        r#"package overlap
+fn helper(x: bits[8] id=1) -> bits[8] {{
+  ret n: bits[8] = not(x, id=2)
+}}
+top fn main(i: bits[8] id=3, x: bits[8] id=4) -> bits[8] {{
+  a: bits[8] = invoke(x, to_apply=helper, id=5)
+  b: bits[8] = invoke(x, to_apply=helper, id=6)
+  u: bits[8] = sel(i, cases=[{prefix}], default=x, id=7)
+"#
+    );
+    // Make the prefix and its array cross a cut. None of these equal calls
+    // may become reachable just because the case builder is shared.
+    for id in 10..170 {
+        writeln!(ir, "  d{id}: bits[8] = invoke(x, to_apply=helper, id={id})").unwrap();
+    }
+    let suffix = ", u, v".repeat(32);
+    writeln!(
+        ir,
+        r#"  v: bits[8] = sel(i, cases=[{prefix}], default=i, id=170)
+  p: bits[8] = sel(i, cases=[{prefix}{suffix}], default=a, id=171)
+  ret r: bits[8] = add(p, v, id=172)
+}}"#
+    )
+    .unwrap();
+    let rhs = ir.replace("add(p, v", "add(v, p");
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+#guard Generated.Lhs.eval 63 3 == (248 : BitVec 8)
+#guard Generated.Lhs.eval 64 3 == (67 : BitVec 8)
+#guard Generated.Rhs.evalPacked 0x0341 == (130 : BitVec 8)
+#guard Generated.Rhs.eval 255 3 == (251 : BitVec 8)
+
+private theorem spec (x : BitVec 8) : Generated.Lhs.ir_helper x = ~~~x := rfl
+
+example (i x : BitVec 8) : Generated.Lhs.eval i x = Generated.Lhs.eval i x := by
+  xls_cut (Generated.Lhs.eval i x) at Generated.Lhs.ir_helper using spec expect 2
+  rfl
+
+theorem equivalent : Target.Equivalent := by
+  intro i x
+  conv => lhs; xls_open
+  conv => rhs; xls_open
+  apply BitVec.add_comm
+"#;
+    let model = check_model_equivalence(&ir, &rhs, proof, "equivalent");
+    assert!(model.contains("IR.joinAt"));
+    assert_eq!(model.matches("List.toArray").count(), 2);
+    assert_eq!(model.matches(":: tail").count(), 3);
+}
+
 // Verifies: Opening a partitioned selection exposes the same calculation
 // as a short function sharing its literals. The period of three differs from
 // the 32-entry chunk size, so swapping adjacent pieces changes the result.
