@@ -1272,7 +1272,7 @@ mod tests {
     fn verify_compiled_fixture(
         target: &str,
         replacement: Option<&str>,
-        proof: &str,
+        modules: &[(&str, &str)],
     ) -> Result<(), LeanError> {
         let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
         let dir = tempfile::tempdir().unwrap();
@@ -1290,19 +1290,17 @@ mod tests {
         };
 
         compile("Target.lean", target).unwrap();
-        let original = read_compiled_modules(root, &["Target.lean".into()]).unwrap();
+        let original = read_compiled_modules(root, &["Target.lean".into()])
+            .unwrap_or_else(|error| panic!("reading compiled target {target}: {error}"));
         if let Some(replacement) = replacement {
             compile("Target.lean", replacement).unwrap();
         }
-        compile("UserProof.lean", proof).unwrap();
-        verify_compiled_proof(
-            &lean,
-            root,
-            original,
-            &["UserProof.lean".into()],
-            None,
-            &mut output,
-        )
+        let mut paths = Vec::new();
+        for &(name, source) in modules {
+            compile(name, source).unwrap();
+            paths.push(name.into());
+        }
+        verify_compiled_proof(&lean, root, original, &paths, None, &mut output)
     }
 
     #[cfg(feature = "lean-tests")]
@@ -1312,7 +1310,10 @@ mod tests {
         let failure = verify_compiled_fixture(
             "axiom premise : True\nabbrev Target.Equivalent := (fun _ : True => True) premise",
             None,
-            "import Target\ntheorem UserProof.equivalent : True := True.intro",
+            &[(
+                "UserProof.lean",
+                "import Target\ntheorem UserProof.equivalent : True := True.intro",
+            )],
         )
         .unwrap_err();
         assert!(
@@ -1324,25 +1325,45 @@ mod tests {
     #[cfg(feature = "lean-tests")]
     #[test]
     fn rejects_a_precompiled_proof_for_a_different_target() {
-        // Its declared type has the correct name, but its proof body only
-        // typechecks against the second definition of Target.Equivalent.
-        let failure = verify_compiled_fixture(
-            "abbrev Target.Equivalent : Prop := (0 : Nat) = 1",
-            Some("abbrev Target.Equivalent : Prop := (0 : Nat) = 0"),
-            "import Target\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                &failure,
-                LeanError::ProcessFailed {
-                    operation: "equivalence check",
-                    stderr,
-                    ..
-                } if stderr.contains("while replaying declaration 'UserProof.equivalent'")
-                    && stderr.contains("declaration type mismatch")
+        let target = |root_rhs: u32, helper_rhs: u32| {
+            format!(
+                "abbrev Target.Equivalent : Prop := (0 : Nat) = {root_rhs}\n\
+                 abbrev Target.Other : Prop := (0 : Nat) = {helper_rhs}"
+            )
+        };
+        let matching = target(0, 0);
+        let modules = [
+            (
+                "Helper.lean",
+                "import Target\ntheorem Helper.unused : Target.Other := rfl",
             ),
-            "unexpected error: {failure}"
-        );
+            (
+                "UserProof.lean",
+                "import Helper\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
+            ),
+        ];
+        verify_compiled_fixture(&matching, None, &modules).unwrap();
+
+        // The declaration names match in every target. Replay must check even
+        // imported declarations that the selected theorem does not depend on.
+        for (original, declaration) in [
+            (target(1, 0), "UserProof.equivalent"),
+            (target(0, 1), "Helper.unused"),
+        ] {
+            let failure = verify_compiled_fixture(&original, Some(&matching), &modules)
+                .expect_err("accepted a proof compiled against a different target");
+            let context = format!("while replaying declaration '{declaration}'");
+            assert!(
+                matches!(
+                    &failure,
+                    LeanError::ProcessFailed {
+                        operation: "equivalence check",
+                        stderr,
+                        ..
+                    } if stderr.contains(&context) && stderr.contains("declaration type mismatch")
+                ),
+                "expected a replay failure for {declaration}, got: {failure}"
+            );
+        }
     }
 }
