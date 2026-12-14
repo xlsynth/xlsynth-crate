@@ -22,7 +22,7 @@ use crate::ast::{
     MatchPattern, Module, OutputCycles, Param, ParametricBinding, SourceFile, SourcePosition,
     SourceSpan, StageAnnotation, StatementOrigin, Stmt, StructArgument, StructDef,
     StructParametricKind, StructSplat, Type, TypeAlias, TypeParametricDeclaration, UnaryOp,
-    UnrollFor, UnrollMap, UnrollSpans, UsePath, WidthSliceType,
+    UnrollFor, UnrollMap, UnrollSpans, UsePath, ValidityPath, ValidityRule, WidthSliceType,
 };
 use crate::ast::{
     ConstAssert, FOLD_ACCUMULATOR_NAME, FOLD_ELEMENT_NAME, MAP_BITS_ELEMENT_NAME, ScopeStatement,
@@ -1612,6 +1612,7 @@ impl<'s> Parser<'s> {
     fn module(&mut self) -> Result<Module, String> {
         let mut module = Module::default();
         let mut use_bindings = BTreeSet::new();
+        let mut validity = BTreeMap::new();
         while !self.peek(0).is_empty() {
             let first_declaration = module.declaration_order.len();
             let (mut allowed_warnings, derives) = match self.attributes(&mut module)? {
@@ -1719,6 +1720,26 @@ impl<'s> Parser<'s> {
                 return Err(
                     self.error("expected block, const, enum, fn, struct, or type after pub")
                 );
+            } else if self.eat("validity!") {
+                if !allowed_warnings.is_empty() {
+                    return Err(self.error("a validity! declaration cannot have an attribute"));
+                }
+                self.expect("(")?;
+                let position = self.position_at(self.tokens[self.pos].start);
+                let name = self.ident()?;
+                self.expect(",")?;
+                self.expect("{")?;
+                let rules = self.list("}", Self::validity_rule)?;
+                self.eat(",");
+                self.expect(")")?;
+                self.expect(";")?;
+                if validity.insert(name.clone(), (position, rules)).is_some() {
+                    return Err(self.error_at_position(
+                        position,
+                        &format!("duplicate validity! declaration for block '{name}'"),
+                    ));
+                }
+                continue;
             } else if is_const_assert {
                 if !allowed_warnings.is_empty() {
                     return Err(self.error("a const_assert! declaration cannot have an attribute"));
@@ -1769,7 +1790,7 @@ impl<'s> Parser<'s> {
                 }
             } else {
                 return Err(self.error(
-                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, or use declaration",
+                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or validity! declaration",
                 ));
             }
             if !allowed_warnings.is_empty() {
@@ -1798,6 +1819,32 @@ impl<'s> Parser<'s> {
                     .map(|name| (name.clone(), kind)),
             );
         }
+        // Attach rules to the block so imports and specializations carry them
+        // without introducing a new module binding.
+        if !validity.is_empty() {
+            for block in &mut module.blocks {
+                if let Some((position, rules)) = validity.remove(&block.name) {
+                    if module.require_define_before_use
+                        && block.name_position.is_some_and(|p| p > position)
+                    {
+                        return Err(self.error_at_position(
+                            position,
+                            &format!(
+                                "define block '{}' before its validity! declaration",
+                                block.name
+                            ),
+                        ));
+                    }
+                    block.validity = rules;
+                }
+            }
+            if let Some((name, (position, _))) = validity.into_iter().min_by_key(|(_, (p, _))| *p) {
+                return Err(self.error_at_position(
+                    position,
+                    &format!("validity! requires a local block definition for '{name}'"),
+                ));
+            }
+        }
         if !module.tests.is_empty() || !module.invariants.is_empty() {
             let test_positions: BTreeMap<_, _> = module
                 .tests
@@ -1825,9 +1872,34 @@ impl<'s> Parser<'s> {
         Ok(module)
     }
 
+    /// Parse a payload and its guard without introducing a new BX keyword.
+    fn validity_rule(&mut self) -> Result<ValidityRule, String> {
+        let data = self.validity_path()?;
+        if !self.eat(":") && !self.eat("when") {
+            return Err(self.error("expected ':' or 'when' after validity! payload"));
+        }
+        let guard = self.validity_path()?;
+        Ok(ValidityRule { data, guard })
+    }
+
+    fn validity_path(&mut self) -> Result<ValidityPath, String> {
+        let start = self.tokens[self.pos].start;
+        let root = self.ident()?;
+        let mut fields = Vec::new();
+        while self.eat(".") {
+            fields.push(self.field_selector()?);
+        }
+        Ok(ValidityPath {
+            root,
+            fields,
+            span: self.span_since(start),
+        })
+    }
+
     /// Record file-wide attributes and identify warning allowances or a test
     /// declaration.
     fn attributes(&mut self, module: &mut Module) -> Result<DeclarationAttributes, String> {
+        let first_item = self.pos == 0;
         let mut allowed = BTreeSet::new();
         let mut derives = BitMethods::default();
         while self.eat("#") {
@@ -1837,7 +1909,7 @@ impl<'s> Parser<'s> {
             if module_attribute {
                 match name {
                     "allow" => {
-                        if !module.declaration_order.is_empty() {
+                        if !first_item {
                             return Err(self.error(
                                 "place #![allow(block_reset_signal)] before the first declaration",
                             ));
@@ -1854,7 +1926,7 @@ impl<'s> Parser<'s> {
                         module.require_block_timing = true;
                     }
                     "require_define_before_use" => {
-                        if !module.declaration_order.is_empty() {
+                        if !first_item {
                             return Err(self.error(
                                 "place #![require_define_before_use] before the first declaration",
                             ));
@@ -2818,6 +2890,7 @@ impl<'s> Parser<'s> {
             input_cycles,
             result: signature.result,
             output_cycles,
+            validity: Vec::new(),
             statements: body.statements,
             output: output.value,
         })
@@ -2977,6 +3050,20 @@ impl<'s> Parser<'s> {
     /// bracket.
     fn plain_dimension(&self, offset: usize) -> bool {
         number_token(self.peek(offset)) && self.peek(offset + 1) == "]"
+    }
+
+    /// Read a named field or a tuple index following a dot.
+    fn field_selector(&mut self) -> Result<String, String> {
+        if number_token(self.peek(0)) {
+            let offset = self.tokens[self.pos].start;
+            let index = u32::try_from(self.dimension()?)
+                .map_err(|_| self.error_at(offset, "tuple index must fit in u32"))?;
+            Ok(index.to_string())
+        } else if self.value_context == ValueContext::BlockLambda && self.eat("out") {
+            Ok("out".to_owned())
+        } else {
+            self.take_identifier(is_dslx_member_name)
+        }
     }
 
     /// Read a concrete bit width or array dimension without truncation.
@@ -4270,16 +4357,7 @@ impl<'s> Parser<'s> {
                 );
             }
             if self.eat(".") {
-                let name = if number_token(self.peek(0)) {
-                    let offset = self.tokens[self.pos].start;
-                    let index = u32::try_from(self.dimension()?)
-                        .map_err(|_| self.error_at(offset, "tuple index must fit in u32"))?;
-                    index.to_string()
-                } else if self.value_context == ValueContext::BlockLambda && self.eat("out") {
-                    "out".to_owned()
-                } else {
-                    self.take_identifier(is_dslx_member_name)?
-                };
+                let name = self.field_selector()?;
                 let projection = if name == "to_bits" && self.eat("(") {
                     self.expect(")")?;
                     Expr::TypeBuiltin {

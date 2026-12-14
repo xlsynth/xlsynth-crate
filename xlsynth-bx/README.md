@@ -51,6 +51,57 @@ Use `as` to unpack a bit value into a one-dimensional array of bits or to pack t
 
 BX uses the declared signedness in both hardware and constant expressions. For example, `([u4:8, u4:3] as s8) as s16` sign-extends to `-125`. Compiled DSLX hardware agrees. The pinned DSLX bytecode evaluator can lose the signed tag on an array cast and evaluate the same constant as `131`. BX preserves empty-array types in its IR. The pinned XLS IR interpreter and constant-folding pass can fail when they need to materialize an empty array value.
 
+### Block validity
+
+Use `validity!` to describe when a payload is meaningful. For the
+`transform_pipe` block above, the input, register and result each have
+their own valid bit.
+
+```text
+validity!(transform_pipe, {
+    x: valid_in,
+    data_q: valid_q,
+    out.data: out.valid,
+});
+```
+
+With `out.data: out.valid`, the valid bit always matters. When it is
+false, the consumer must tolerate any value of `out.data`, including one
+that changes from cycle to cycle. The spelling `out.data when out.valid`
+has the same meaning.
+
+Write at most one declaration per block in the file that defines it. Each
+side names a data input, a register, or the result (`out`), optionally
+followed by struct fields or tuple indices. Guards must have type `bool`
+or `u1`. Payloads cannot overlap or contain a guard. You can describe just
+the ports and leave internal state unspecified. If a block has an input
+or register named `out`, references to `out` in its rules are ambiguous
+and rejected.
+
+BX resolves the rules for each concrete block and exposes them through
+`CheckedBlock::validity` in source order. The checker validates paths and
+types. It does not prove that invalid data is unobservable, add assumptions
+to proofs, or change the generated hardware.
+
+In memory, each PIR block carries its rules in `block.validity`.
+`xlsynth_pir::validity::resolve(block, &block.validity)` finds the input
+nodes, register reads and output values in that graph. Lowering uses
+physical register names and splits the outermost result fields into
+individual output ports.
+
+Standard XLS IR does not store these rules. To pass them between tools,
+save the matching JSON file with the IR.
+
+```shell
+xlsynth-driver bx2ir transform.bx --validity-out transform.validity.json > transform.ir
+```
+
+Deserialize the file as `xlsynth_pir::validity::ValidityMap` and call
+`xlsynth_pir::validity::attach(&mut package, map)` to restore the rules.
+A pass that renames or removes signals must update or discard the affected
+rules. When PIR flattens a child instance, it renames register-to-register
+rules and drops rules that reference the eliminated child ports.
+
 ### Pure DSLX builtins
 
 Functions and blocks can call these builtins directly.

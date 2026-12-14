@@ -4,6 +4,7 @@
 //! enclosing hardware.
 
 mod sources;
+mod validity;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -947,6 +948,7 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         reset_behavior: ResetBehavior,
     ) -> Result<(BlockBuilder, CycleSources), BuilderError> {
         self.source = block.source.as_ref();
+        self.builder.set_validity(validity::lower(block));
         let mut resources = BlockResources::default();
         if let Some(clock) = &block.clock {
             self.builder.clock_port(clock)?;

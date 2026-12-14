@@ -54,6 +54,7 @@ mod test_program;
 mod timing;
 mod tuple_match;
 mod unroll;
+mod validity;
 mod value_parametrics;
 
 pub use crate::builtin::BuiltinOp;
@@ -65,8 +66,8 @@ use crate::typed::{
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap,
-    TypedMatchArm, TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
+    TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -2072,6 +2073,30 @@ impl StructTable<'_> {
             .get(name)
             .map(|(i, _)| &self.definitions[*i])
             .ok_or_else(|| unknown_declaration("struct", name))
+    }
+
+    /// Resolve a source selector to its physical tuple index and member type.
+    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<(usize, &'a Type), String> {
+        match ty {
+            Type::Tuple(items) => {
+                let index: usize = name
+                    .parse()
+                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
+                let ty = items
+                    .get(index)
+                    .ok_or_else(|| format!("tuple field {index} out of bounds"))?;
+                Ok((index, ty))
+            }
+            Type::Named(s) => self
+                .definition(s)?
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == name)
+                .map(|(index, field)| (index, &field.ty))
+                .ok_or_else(|| format!("unknown field '{s}.{name}'")),
+            other => Err(format!("cannot project field '{name}' from {other}")),
+        }
     }
 
     fn validate_type(&self, ty: &Type) -> Result<(), String> {
@@ -4256,6 +4281,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             result: interface.result.clone(),
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
+            validity: validity::check(block, interface, &c.regs, c.structs)?,
             timing_error: None,
             statements: c.statements,
             output,
@@ -5635,32 +5661,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Project a tuple element or named struct field from a value.
     fn project_field(&mut self, value: &Expr, name: &str) -> Result<(Type, K), String> {
         let v = self.expr(value, None)?;
-        let (index, ty) = match &v.ty {
-            Type::Tuple(items) => {
-                let index: usize = name
-                    .parse()
-                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
-                (
-                    index,
-                    items
-                        .get(index)
-                        .ok_or_else(|| format!("tuple field {index} out of bounds"))?
-                        .clone(),
-                )
-            }
-            Type::Named(s) => {
-                let fields = &self.structs.definition(s)?.fields;
-                let (i, p) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.name == name)
-                    .ok_or_else(|| format!("unknown field '{s}.{name}'"))?;
-                (i, p.ty.clone())
-            }
-            other => return Err(format!("cannot project field '{name}' from {other}")),
-        };
+        let (index, ty) = self.structs.field(&v.ty, name)?;
         Ok((
-            ty,
+            ty.clone(),
             K::TupleIndex {
                 value: Box::new(v),
                 index,

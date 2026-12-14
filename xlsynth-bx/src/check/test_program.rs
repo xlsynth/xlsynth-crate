@@ -181,6 +181,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 output_ports: super::output_ports(&result, &self.structs.definitions)?,
                 result,
                 output_cycles: None,
+                validity: Vec::new(),
                 timing_error: None,
                 statements,
                 output,

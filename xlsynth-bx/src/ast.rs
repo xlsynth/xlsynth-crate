@@ -1417,6 +1417,27 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
+/// A data input, register, or block result with optional field projections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityPath {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: SourceSpan,
+}
+
+impl fmt::Display for ValidityPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.root)?;
+        for field in &self.fields {
+            write!(f, ".{field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A payload is meaningful only when its guard is true.
+pub type ValidityRule<P = ValidityPath> = xlsynth_pir::validity::ValidityRule<P>;
+
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
@@ -1447,6 +1468,8 @@ pub struct Block {
     pub result: Type,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles<StageAnnotation>>,
+    /// Rules from this block's module-level `validity!` declaration.
+    pub validity: Vec<ValidityRule>,
     pub statements: Vec<Stmt>,
     pub output: Expr,
 }
