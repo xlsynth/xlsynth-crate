@@ -227,7 +227,7 @@ impl FunctionLib {
         self.function_at(*self.names.get(name)?)
     }
 
-    /// Look up a function by its zero-based position in [`Self::compile`]'s input.
+    /// Look up a function by its zero-based index in declaration order.
     #[inline]
     pub fn function_at(&self, index: usize) -> Option<Function<'_>> {
         self.entries.get(index).map(Function)
@@ -253,7 +253,7 @@ impl Function<'_> {
     }
 }
 
-/// Validate an expression and emit the Cranelift instructions for its `f64` value.
+/// Validate the expression and emit Cranelift IR for its `f64` value.
 ///
 /// Each binding and the result start at depth zero. All of these trees
 /// draw from the same per-function node budget.
