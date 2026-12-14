@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Checks clocked library blocks against inductive BX invariants with Bitwuzla.
+
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::Path;
@@ -38,6 +40,15 @@ fn counter_tracks_qualified_changes_and_loads() -> Result<(), Box<dyn Error>> {
         "counter_invariant",
         &["default_counter", "six_values", "nine_values"],
         NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn pipeline_check_matches_fixed_latency_transactions() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "pipeline_check_invariant",
+        &["same_cycle", "two_cycle_contract", "three_stage_decoder"],
+        NonZeroUsize::new(3).unwrap(),
     )
 }
 
@@ -125,6 +136,20 @@ fn ram_flops_tile_preserves_each_initialized_subword() -> Result<(), Box<dyn Err
     prove_invariants(
         "ram_flops_tile_invariant",
         &["single_entry", "full_write", "masked_writes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn ram_initializer_fills_each_row_in_order() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "ram_initializer_invariant",
+        &[
+            "depth2_width1",
+            "depth3_width5",
+            "depth4_width65",
+            "depth5_width8",
+        ],
         NonZeroUsize::MIN,
     )
 }
@@ -253,6 +278,20 @@ fn ecc_sed_decoder_pipelines_codewords_and_errors() -> Result<(), Box<dyn Error>
 }
 
 #[test]
+fn delay_taps_follow_the_input_history() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "delay_invariant",
+        &[
+            "default_bypass",
+            "one_stage",
+            "three_stages",
+            "three_stages_nr",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "delay_valid_invariant",
@@ -352,10 +391,28 @@ fn round_robin_tracks_enabled_grants() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn priority_round_robin_bounds_highest_priority_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_pri_rr_invariant",
+        &["two_requesters", "five_requesters", "five_priorities"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn multi_round_robin_tracks_order_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "arb_multi_rr_invariant",
         &["two_requesters", "partial_width", "full_width"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn weighted_lru_tracks_order_and_credits_and_bounds_enabled_losses() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "arb_weighted_lru_invariant",
+        &["single_requester", "three_requesters", "weighted_shares"],
         NonZeroUsize::MIN,
     )
 }
@@ -371,6 +428,15 @@ fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dy
             "unrolled_bounded_service",
             "pairwise_bounded_service",
         ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn weighted_lru_flow_mux_counts_only_accepted_transfers() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_weighted_lru_invariant",
+        &["single_lane", "handshake_and_service", "weighted_shares"],
         NonZeroUsize::MIN,
     )
 }
@@ -407,6 +473,25 @@ fn flop_fifos_preserve_the_queue_and_guard_invalid_data() -> Result<(), Box<dyn 
             "depth5_width5_bypass_registered",
             "depth5_width5_buffered_registered",
             "depth4_width5_bypass_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn push_credit_flop_fifo_conserves_credits_and_preserves_the_queue() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "fifo_flops_push_credit_invariant",
+        &[
+            "bypass",
+            "bypass_registered_push",
+            "bypass_registered_pop",
+            "bypass_registered_both",
+            "buffered",
+            "buffered_registered_push",
+            "buffered_registered_pop",
+            "buffered_registered_both",
+            "without_withhold",
         ],
         NonZeroUsize::MIN,
     )
@@ -508,6 +593,70 @@ fn tracker_linked_list_ctrl_preserves_fifo_order_and_ram_links() -> Result<(), B
             "interleaved_one_cycle",
             "interleaved_chained",
             "three_lists",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_reorder_preserves_ownership_order_and_cursor_range() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_invariant",
+        &[
+            "default_ring",
+            "odd_ring",
+            "even_ring",
+            "wide_ids",
+            "default_range",
+            "odd_range",
+            "even_range",
+            "wide_range",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_reorder_buffer_preserves_response_order_across_id_reuse() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_buffer_ctrl_1r1w_invariant",
+        &[
+            "default_bypass",
+            "direct_registered",
+            "one_cycle_bypass",
+            "one_cycle_registered",
+            "two_cycle_bypass",
+            "two_cycle_registered",
+            "early_reuse",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_reorder_buffer_flops_preserves_stalled_responses_across_id_reuse()
+-> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_reorder_buffer_flops_invariant",
+        &[
+            "default_bypass",
+            "default_registered",
+            "wide_bypass",
+            "wide_registered",
+        ],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "tracker_sequence_invariant",
+        &[
+            "default_single",
+            "wide_ids",
+            "odd_full_ring",
+            "even_full_ring",
         ],
         NonZeroUsize::MIN,
     )

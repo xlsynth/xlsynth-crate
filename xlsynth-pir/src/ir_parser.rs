@@ -1806,7 +1806,26 @@ impl Parser {
         }
     }
 
+    /// Parse one complete type, limiting nested tuple and array layers.
+    pub fn parse_complete_type(text: &str, max_depth: usize) -> Result<ir::Type, ParseError> {
+        let mut parser = Self::new(text);
+        let (ty, _) = parser.parse_type_with_depth(max_depth)?;
+        if !parser.at_eof() {
+            return Err(ParseError::new(format!(
+                "unexpected trailing text in type: {:?}",
+                parser.rest_of_line()
+            )));
+        }
+        Ok(ty)
+    }
+
     pub fn parse_type(&mut self) -> Result<ir::Type, ParseError> {
+        self.parse_type_with_depth(usize::MAX).map(|(ty, _)| ty)
+    }
+
+    /// Return the subtree depth so that trailing array dimensions share the
+    /// same nesting budget as the tuple fields they enclose.
+    fn parse_type_with_depth(&mut self, max_depth: usize) -> Result<(ir::Type, usize), ParseError> {
         self.drop_whitespace_and_comments();
         // First, parse the *base* type which may be a tuple, bits, or token.
         // Afterwards, we iteratively wrap the base type in `Array` layers for
@@ -1814,10 +1833,15 @@ impl Parser {
         // used by XLS IR where multidimensional array types are expressed as a
         // series of bracket-delimited sizes (e.g. `bits[8][4][2]`).
 
+        let depth_error = || ParseError::new("IR type exceeds the nesting limit".to_owned());
+        let mut depth = 0;
         let mut ty: ir::Type = if self.try_drop("(") {
+            let field_limit = max_depth.checked_sub(1).ok_or_else(depth_error)?;
+            depth = 1;
             let mut members = Vec::new();
             while !self.try_drop(")") {
-                let member = self.parse_type()?;
+                let (member, field_depth) = self.parse_type_with_depth(field_limit)?;
+                depth = depth.max(field_depth + 1);
                 members.push(Box::new(member));
                 if !self.try_drop(",") {
                     self.drop_or_error(")")?;
@@ -1829,16 +1853,7 @@ impl Parser {
             self.drop_or_error("[")?;
             let count = self.pop_number_usize_or_error("bit count")?;
             self.drop_or_error("]")?;
-            let mut bits_ty = ir::Type::Bits(count);
-            // `bits` types can also have array dimensions directly attached –
-            // handle those here before we fall through to the common suffix
-            // parsing loop below.
-            while self.try_drop("[") {
-                let count = self.pop_number_usize_or_error("array type size")?;
-                self.drop_or_error("]")?;
-                bits_ty = ir::Type::new_array(bits_ty, count);
-            }
-            bits_ty
+            ir::Type::Bits(count)
         } else if self.try_drop("token") {
             ir::Type::Token
         } else {
@@ -1848,10 +1863,11 @@ impl Parser {
             )));
         };
 
-        // Handle *additional* array dimensions that may follow the base type –
-        // this is required for cases like `((bits[2])[7][2]` where a tuple (or
-        // any base type) is wrapped in multiple array dimensions.
         while self.try_drop("[") {
+            if depth >= max_depth {
+                return Err(depth_error());
+            }
+            depth += 1;
             let count = self.pop_number_usize_or_error("array type size")?;
             self.drop_or_error("]")?;
             ty = ir::Type::Array(ArrayTypeData {
@@ -1860,7 +1876,7 @@ impl Parser {
             });
         }
 
-        Ok(ty)
+        Ok((ty, depth))
     }
 
     fn parse_param(&mut self, default_id: usize) -> Result<ir::Node, ParseError> {

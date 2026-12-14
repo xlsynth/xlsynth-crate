@@ -199,6 +199,45 @@ block apply(clk, xs: S[1]) -> u8[1] { map(xs, S::to_bits) }
 }
 
 #[test]
+fn from_bits_calls_and_maps_resolve_the_declaring_bx_type() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    write_module(
+        dir.path(),
+        "records.bx",
+        r#"
+#[derive(FromBits)] pub struct Word<N: u32> { value: uN[N] }
+#[derive(FromBits)] pub struct Byte { hi: Word<4>, lo: Word<4> }
+pub fn from_bits(x: u8) -> Byte { Byte::from_bits(!x) }
+"#,
+    )?;
+    let source = r#"
+use records;
+use records::Byte;
+type Alias = Byte;
+const XS = [u8:0xa3, u8:0x5c];
+const A = records::Byte::from_bits(XS[0]);
+const B = Alias::from_bits(XS[1]);
+const_assert!(A.hi.value == 10 && A.lo.value == 3);
+const_assert!(B.hi.value == 5 && B.lo.value == 12);
+const_assert!(records::from_bits(XS[0]) == B);
+const_assert!(map(XS, records::from_bits) == [B, A]);
+const_assert!(map(XS, Byte::from_bits) == [A, B]);
+const_assert!(map(XS, records::Byte::from_bits) == [A, B]);
+fn unpack<receiver: u32>(xs: uN[receiver][2]) -> records::Word<receiver>[2] {
+    map(xs, records::Word<receiver>::from_bits)
+}
+const_assert!(unpack<4>([u4:10, u4:3]) == [A.hi, A.lo]);
+fn decode<T: type>(x: u8) -> T { T::from_bits(x) }
+const_assert!(decode<Byte>(XS[0]) == A);
+#[allow(combinational_block)]
+block sample(clk, x: u8) -> Byte { Byte::from_bits(x) }
+"#;
+    let options = search_paths(&[dir.path()]);
+    compile_design(source, &options)?;
+    Ok(())
+}
+
+#[test]
 fn to_bits_map_callbacks_follow_bx_struct_identity_across_imports() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     write_module(

@@ -39,16 +39,15 @@ pub use parser::outline::{
     parse_dslx_outline,
 };
 pub use parser::parse_module;
-pub(crate) use test_runner::invariant::BxInvariantObligation;
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
 };
 pub use test_runner::{
-    BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport, BxTestResult,
-    BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport, prepare_quickcheck_proofs,
-    run_tests, run_tests_with_options, run_tests_with_quickcheck,
+    BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,
+    BxTestResult, BxTestRun, FourValuedReport, QuickCheckOptions, QuickCheckReport,
+    prepare_quickcheck_proofs, run_tests, run_tests_with_options, run_tests_with_quickcheck,
 };
 pub use typed::{BoundParametricArgument, BoundParametricValue};
 pub use warnings::{BxWarning, BxWarningKind};
@@ -78,7 +77,7 @@ pub fn compile(source: &str, package: Package, reset: ResetBehavior) -> Result<P
 }
 
 /// Parse BX source using imported declarations to distinguish parametric calls
-/// from comparisons and derived map callbacks from module functions.
+/// from comparisons and associated bit conversions from module functions.
 pub fn parse_module_with_options(
     source: &str,
     options: &ImportOptions<'_>,
@@ -286,7 +285,7 @@ pub fn compile_with_source(
     .map_err(bx_import::diagnostic)?;
     let mut modules = modules.into_iter();
     let mut imports = Vec::new();
-    let (package, block_symbols) = lower::lower_with_imports(&checked, package, reset, |linked| {
+    let lowered = lower::lower_with_imports(&checked, package, reset, |linked| {
         let module = modules.next().expect("one checked module per linked batch");
         let symbols: BTreeMap<_, _> = linked
             .into_iter()
@@ -304,8 +303,8 @@ pub fn compile_with_source(
     Ok(CompiledModule {
         source: linked_source.unwrap_or(source),
         checked,
-        block_symbols,
-        package,
+        block_symbols: lowered.block_symbols,
+        package: lowered.package,
         imports,
         imported_structs: sources.types,
         imported_modules: sources.modules,

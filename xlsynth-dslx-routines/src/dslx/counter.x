@@ -14,14 +14,11 @@ pub struct Output<V: u32> { value: bits[V], value_next: bits[V] }
 /// changes apply their net difference. Reinit selects initial_value as the
 /// base and REINIT_AND_CHANGE controls whether the changes apply to that base.
 ///
-/// Returns the output ports and the after-state. Synchronous reset loads
-/// initial_value into the register and leaves the combinational projection
-/// visible at value_next.
-pub fn counter_step
+/// Returns the output ports and the proposed after-state.
+pub fn transfer
     <V: u32, C: u32, WRAP: bool = {true}, REINIT_AND_CHANGE: bool = {true}, SATURATE: bool = {false}>
-    (max_value: bits[V], max_change: bits[C], value: bits[V], rst: bool, reinit: bool,
-     initial_value: bits[V], incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C])
-    -> (Output<V>, bits[V]) {
+    (max_value: bits[V], max_change: bits[C], value: bits[V], reinit: bool, initial_value: bits[V],
+     incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C]) -> (Output<V>, bits[V]) {
     const_assert!(C >= 1 && V >= C && !(WRAP && SATURATE));
 
     type Temp = bits[V + 1];
@@ -50,12 +47,18 @@ pub fn counter_step
         let period = max + 1;
         (if subtrahend > addend { total + period } else { total - period }) as bits[V]
     };
-    let next = if rst {
-        initial_value
-    } else if reinit || incr_valid || decr_valid {
-        value_next
-    } else {
-        value
-    };
+    let next = if reinit || incr_valid || decr_valid { value_next } else { value };
     (Output<V> { value, value_next }, next)
+}
+
+/// Compatibility entry point. Reset loads initial_value without changing
+/// the combinational projection at value_next.
+pub fn counter_step
+    <V: u32, C: u32, WRAP: bool = {true}, REINIT_AND_CHANGE: bool = {true}, SATURATE: bool = {false}>
+    (max_value: bits[V], max_change: bits[C], value: bits[V], rst: bool, reinit: bool,
+     initial_value: bits[V], incr_valid: bool, incr: bits[C], decr_valid: bool, decr: bits[C])
+    -> (Output<V>, bits[V]) {
+    let (ports, next) = transfer<V, C, WRAP, REINIT_AND_CHANGE, SATURATE>(
+        max_value, max_change, value, reinit, initial_value, incr_valid, incr, decr_valid, decr);
+    (ports, if rst { initial_value } else { next })
 }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Expand structural loops with a fresh lexical scope per iteration. Skipped
+//! bodies still resolve names without instantiating hardware.
+
 use super::generic_blocks::callback_argument_name;
 use super::struct_parametrics::StructWitness;
 use super::*;
@@ -684,6 +687,7 @@ impl BodyChecker<'_, '_> {
         check: impl FnOnce(&mut Self, &mut Vec<Shadowed>) -> Result<T, String>,
     ) -> Result<T, String> {
         self.iteration_path.push(ordinal);
+        let enclosing_span = self.statement_span;
         let mut saved = Vec::new();
         let result = (|| {
             if let Some(elements) = &mut input.elements {
@@ -693,6 +697,10 @@ impl BodyChecker<'_, '_> {
             check(self, &mut saved)
         })();
         self.leave_scope(saved);
+        // A failure belongs to the innermost statement still being checked.
+        if result.is_ok() {
+            self.statement_span = enclosing_span;
+        }
         self.iteration_path.pop();
         result
     }
@@ -707,6 +715,12 @@ impl BodyChecker<'_, '_> {
         structural: bool,
     ) -> Result<TypedExpr, String> {
         self.validate_loop_binders(&fold.element, &fold.accumulator)?;
+        self.check_loop_wires(
+            &[&fold.element, &fold.accumulator],
+            &fold.body,
+            fold.body_spans.as_deref(),
+            structural,
+        )?;
         let annotation = fold
             .annotation
             .as_ref()
@@ -760,6 +774,7 @@ impl BodyChecker<'_, '_> {
                     checker.bind_pattern(&fold.accumulator, carry, None, saved)?;
                     checker.unroll_bindings(
                         &fold.body,
+                        fold.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_for!",
@@ -795,6 +810,12 @@ impl BodyChecker<'_, '_> {
         structural: bool,
     ) -> Result<TypedExpr, String> {
         self.validate_source_pattern(&map.element)?;
+        self.check_loop_wires(
+            &[&map.element],
+            &map.body,
+            map.body_spans.as_deref(),
+            structural,
+        )?;
         let prepared = match &map.iterable {
             ForIterable::Array(Expr::Name(name)) => self.prepared_map_lanes.remove(name),
             _ => None,
@@ -850,6 +871,7 @@ impl BodyChecker<'_, '_> {
                 self.with_unroll_element(&mut input, &map.element, ordinal, |checker, saved| {
                     checker.unroll_bindings(
                         &map.body,
+                        map.body_spans.as_deref(),
                         structural,
                         ordinal,
                         "unroll_map!",
@@ -911,7 +933,8 @@ impl BodyChecker<'_, '_> {
         // Preparing an inner map here recurses along result edges.
         let (result, concrete) = stacker::maybe_grow(256 * 1024, 2 * 1024 * 1024, || {
             self.with_unroll_element(&mut input, &map.element, 0, |checker, saved| {
-                checker.unroll_bindings(&map.body, false, 0, "unroll_map!", saved)?;
+                checker.check_loop_wires(&[&map.element], &map.body, None, false)?;
+                checker.unroll_bindings(&map.body, None, false, 0, "unroll_map!", saved)?;
                 let mut result = checker.capture_iteration_result(saved, &map.result);
                 if let Cow::Owned(prepared) = checker.prepare_value(&result)? {
                     result = prepared;
@@ -995,17 +1018,59 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Elaborate lexical lets in source order while the input and optional
-    /// carry remain in scope. Structural lets can name a distinct child per
-    /// iteration.
+    /// carry remain in scope. Each iteration gets distinct children and wires.
     fn unroll_bindings(
         &mut self,
         statements: &[Stmt],
+        spans: Option<&BodySpans>,
         structural: bool,
         ordinal: usize,
         keyword: &str,
         saved: &mut Vec<Shadowed>,
     ) -> Result<(), String> {
-        for stmt in statements {
+        for (index, stmt) in statements.iter().enumerate() {
+            if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
+                self.statement_span = Some(*span);
+            }
+            if let Stmt::Wire { name, ty } = stmt {
+                let (ty, shape) = self.source_type_with_shape(ty)?;
+                self.expansion_budget().charge(
+                    ExpansionCost::RetainedLayout,
+                    shape.ir_nodes,
+                    "unrolled wire exceeds",
+                )?;
+                let key = format!("$wire_{}", self.unroll_binding_count);
+                self.unroll_binding_count += 1;
+                self.push_statement(CheckedStmtKind::Wire {
+                    name: key.clone(),
+                    ty: ty.clone(),
+                });
+                self.bind_scoped_value(
+                    name,
+                    TypedExpr {
+                        ty,
+                        kind: K::Name(key),
+                    },
+                    None,
+                    saved,
+                );
+                continue;
+            }
+            if let Stmt::DriveWire { name, value } = stmt {
+                // check_loop_wires reserves this binding through the driver.
+                let TypedExpr {
+                    ty,
+                    kind: K::Name(key),
+                } = self.loop_values[name].clone()
+                else {
+                    unreachable!("checked wire must have a distinct name");
+                };
+                let driver = self
+                    .wire_driver(key, name, &ty, value)
+                    .map_err(|e| format!("{keyword} iteration {ordinal}: {e}"))?;
+                self.push_statement(driver);
+                continue;
+            }
             if let Stmt::LetPattern(binding) = stmt {
                 let init = self
                     .pattern_initializer(binding, structural)
@@ -1021,7 +1086,7 @@ impl BodyChecker<'_, '_> {
             } = stmt
             else {
                 return Err(format!(
-                    "{keyword} bodies permit only let bindings before the result"
+                    "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));
             };
             let ty = ty.as_ref().map(|t| self.source_type(t)).transpose()?;
@@ -1044,8 +1109,90 @@ impl BodyChecker<'_, '_> {
             let value = self.share_loop_value(value, false);
             self.bind_scoped_value(name, value, widths, saved);
         }
+        if let Some(spans) = spans {
+            self.statement_span = Some(spans.output);
+        }
         Ok(())
     }
+
+    /// Check the structural site and attribute errors to the binding or driver.
+    fn check_loop_wires(
+        &mut self,
+        patterns: &[&BindingPattern],
+        body: &[Stmt],
+        spans: Option<&BodySpans>,
+        structural: bool,
+    ) -> Result<(), String> {
+        validate_loop_wires(patterns, body, structural && self.kind == BodyKind::Block).map_err(
+            |(index, message)| {
+                if let Some(span) = spans.and_then(|s| s.statements.get(index)) {
+                    self.statement_span = Some(*span);
+                }
+                message
+            },
+        )
+    }
+}
+
+/// Only wires declared in this body can be driven here. Check once before
+/// expansion, including for nested loops that will have no iterations.
+fn validate_loop_wires(
+    patterns: &[&BindingPattern],
+    body: &[Stmt],
+    allow_wires: bool,
+) -> Result<(), (usize, String)> {
+    let Some(first) = body
+        .iter()
+        .position(|s| matches!(s, Stmt::Wire { .. } | Stmt::DriveWire { .. }))
+    else {
+        return Ok(());
+    };
+    if !allow_wires {
+        return Err((
+            first,
+            "deferred wires require an unconditional structural block loop".into(),
+        ));
+    }
+    let mut values = BTreeSet::new();
+    for pattern in patterns {
+        pattern.visit_names(&mut |name| {
+            values.insert(name);
+        });
+    }
+    let mut wires = BTreeMap::new();
+    for (index, stmt) in body.iter().enumerate() {
+        match stmt {
+            Stmt::Wire { name, .. } => {
+                if name == "_" || wires.insert(name.clone(), false).is_some() {
+                    return Err((index, format!("duplicate name '{name}'")));
+                }
+            }
+            Stmt::DriveWire { name, .. } => {
+                record_wire_driver(&mut wires, name).map_err(|e| (index, e))?;
+            }
+            Stmt::Let { name, .. } => {
+                values.insert(name);
+            }
+            Stmt::LetPattern(binding) => {
+                binding.pattern.visit_names(&mut |name| {
+                    values.insert(name);
+                });
+            }
+            _ => { /* Other statements are rejected during body checking. */ }
+        }
+    }
+    for (index, stmt) in body.iter().enumerate() {
+        let Stmt::Wire { name, .. } = stmt else {
+            continue;
+        };
+        if values.contains(name.as_str()) {
+            return Err((index, format!("duplicate name '{name}'")));
+        }
+        if !wires[name] {
+            return Err((index, format!("wire '{name}' has no driver")));
+        }
+    }
+    Ok(())
 }
 
 /// Declaration kinds needed for type and match-pattern lookup during a
@@ -1530,10 +1677,22 @@ impl BodyChecker<'_, '_> {
         locals: &mut LexicalScope<'_>,
         structural: bool,
     ) -> Result<(), String> {
+        // Skipped nested loops still resolve driver targets. Whether the loop
+        // occupies a structural site matters only when it is selected.
+        validate_loop_wires(patterns, body, /* allow_wires= */ true).map_err(|(_, e)| e)?;
         for pattern in patterns {
             locals.bind_pattern(pattern);
         }
         for stmt in body {
+            if let Stmt::Wire { name, ty } = stmt {
+                self.check_type_names(ty, locals)?;
+                locals.bind_pattern_name(name);
+                continue;
+            }
+            if let Stmt::DriveWire { value, .. } = stmt {
+                self.check_expr_names(value, locals)?;
+                continue;
+            }
             if let Stmt::LetPattern(binding) = stmt {
                 self.validate_source_pattern(&binding.pattern)?;
                 if let Some(ty) = &binding.ty {
@@ -1545,7 +1704,7 @@ impl BodyChecker<'_, '_> {
             }
             let Stmt::Let { name, value, ty } = stmt else {
                 return Err(format!(
-                    "{keyword} bodies permit only let bindings before the result"
+                    "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));
             };
             if let Some(ty) = ty {

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Turn sampled assertions and array bounds contracts into Boolean proof
-//! results.
+//! Model hardware assertions and arbitrary out-of-range results in proof IR.
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::IrValue;
 use xlsynth_pir::block_invoke_inline::expand_iterations;
-use xlsynth_pir::dce::remove_dead_nodes;
+use xlsynth_pir::dce::{get_dead_nodes, remove_dead_nodes};
 use xlsynth_pir::ir::{
     Binop, Fn, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
@@ -15,21 +13,38 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
 use xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_in_place;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
-use xlsynth_pir::ir_utils::{compact_and_toposort_in_place, get_topological, operands};
+use xlsynth_pir::ir_utils::{compact_and_toposort_in_place, get_topological};
+use xlsynth_pir::{IrBits, IrValue};
 
 use super::proof::MAX_PROOF_WORK;
 
-/// The symbolic transition returns outputs, next state, an optional conjunction
-/// of block assertions, then (when needed) one bounds bit per preceding field.
-#[derive(Clone, Copy)]
+/// One arbitrary result for a potentially out-of-bounds marked access.
+/// Multiple calls to the same site share its node ID but have distinct slots.
+#[derive(Debug, Clone)]
+pub(super) struct Choice {
+    pub(super) ty: Type,
+    pub(super) node_id: usize,
+}
+
+/// The transition returns outputs, next state and an optional assertion bit.
+/// When choices exist, its additional inputs are one enable bit followed by
+/// the arbitrary results in signature order.
+#[derive(Clone)]
 pub(super) struct TransitionChecks {
-    pub(super) bounds_offset: Option<usize>,
+    pub(super) choices: Vec<Choice>,
     pub(super) assertion_index: Option<usize>,
 }
 
 impl TransitionChecks {
-    /// Retain the assertion cone as a result before instrumenting bounds, so
-    /// indices used only by assertions are checked on exactly the same edges.
+    /// Materialization cost of the arbitrary inputs for one evaluation.
+    pub(super) fn choice_work(&self) -> usize {
+        self.choices
+            .iter()
+            .map(|choice| crate::typed::value_layout_work(&choice.ty))
+            .fold(0, usize::saturating_add)
+    }
+
+    /// Include the hardware assertion cone before rewriting marked accesses.
     pub(super) fn prepare(package: &mut Package) -> Result<Self, String> {
         let top = package.get_top_fn().ok_or("missing proof transition")?;
         let Type::Tuple(fields) = &top.ret_ty else {
@@ -68,15 +83,13 @@ impl TransitionChecks {
             expose_assertions(package, predicates)?;
             Some(field_count)
         };
-        let result_count = field_count + usize::from(assertion_index.is_some());
         Ok(Self {
             assertion_index,
-            bounds_offset: instrument(package)?.then_some(result_count),
+            choices: instrument(package)?,
         })
     }
 
-    /// Match concrete tick sampling, including the physical reset mask for
-    /// linked blocks and for bounds in the predicate cone.
+    /// Match concrete tick sampling, including the physical reset mask.
     pub(super) fn edge_assertion(
         &self,
         builder: &mut FnBuilder,
@@ -87,10 +100,6 @@ impl TransitionChecks {
             return Ok(None);
         };
         let mut holds = builder.tuple_index(sampled, index)?;
-        if let Some(offset) = self.bounds_offset {
-            let valid = builder.tuple_index(sampled, offset + index)?;
-            holds = builder.and(holds, valid)?;
-        }
         if let Some(reset) = asserted_reset {
             holds = builder.or(reset, holds)?;
         }
@@ -125,17 +134,21 @@ fn expose_assertions(package: &mut Package, predicates: Vec<NodeRef>) -> Result<
     Ok(())
 }
 
-/// Returns true when it appends one bounds predicate per transition result
-/// field. Called functions return (value, all_bounds_ok) because concrete
-/// invocation evaluates their entire retained bodies, including operations
-/// outside the returned value's cone.
-fn instrument(package: &mut Package) -> Result<bool, String> {
+/// An instrumented callee with extra arguments at each executed call site.
+struct Callee<'a> {
+    source: &'a Fn,
+    choices: Vec<Choice>,
+}
+
+/// Rewrite bottom-up so each caller can pass fresh parameters to each
+/// invocation while the callee definition and its result type stay shared.
+fn instrument(package: &mut Package) -> Result<Vec<Choice>, String> {
     if !package
         .members
         .iter()
         .any(|m| m.graph().nodes.iter().any(|n| marked(&n.payload)))
     {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let top = package.get_top_fn().ok_or("missing proof transition")?;
     let mut allocation = ProofAllocation {
@@ -151,35 +164,34 @@ fn instrument(package: &mut Package) -> Result<bool, String> {
             executed.extend(source.nodes.iter().filter_map(executed_callee));
         }
     }
-    let mut checked = HashMap::new();
+    let mut callees = HashMap::new();
     let mut edits = HashMap::new();
     for source in ordered {
         if !executed.contains(source.name.as_str()) {
             edits.insert(source.name.clone(), None);
-        } else if source.nodes.iter().any(|n| {
-            marked(&n.payload) || executed_callee(n).is_some_and(|name| checked.contains_key(name))
+        } else if source.nodes.iter().any(|node| {
+            marked(&node.payload)
+                || empty_iteration_result(node).is_some()
+                || executed_callee(node).is_some_and(|name| callees.contains_key(name))
         }) {
-            let rewritten =
-                rewrite_function(source, source.name == top.name, &checked, &mut allocation)?;
-            checked.insert(source.name.as_str(), source);
-            edits.insert(source.name.clone(), Some(rewritten));
-        } else if source
-            .nodes
-            .iter()
-            .any(|n| empty_iteration_result(n).is_some())
-        {
-            // Keep the ordinary return signature when the only marked access
-            // is in an unexecuted body.
-            let mut f = source.clone();
-            for node in &mut f.nodes {
-                if let Some(result) = empty_iteration_result(node) {
-                    replace_operation(node, result);
-                }
+            let mut rewrite = Rewrite::new(source, &mut allocation);
+            rewrite.instrument(source, &callees)?;
+            if !rewrite.choices.is_empty() {
+                callees.insert(
+                    source.name.as_str(),
+                    Callee {
+                        source,
+                        choices: rewrite.choices,
+                    },
+                );
             }
-            edits.insert(source.name.clone(), Some(f));
+            edits.insert(source.name.clone(), Some(rewrite.f));
         }
     }
-    let has_bounds = checked.contains_key(top.name.as_str());
+    let choices = callees
+        .remove(top.name.as_str())
+        .map(|top| top.choices)
+        .unwrap_or_default();
     // Apply every edit together so an unsuccessful rewrite leaves the
     // original package intact.
     package
@@ -192,7 +204,7 @@ fn instrument(package: &mut Package) -> Result<bool, String> {
             Some(None) => false,
             None => true,
         });
-    Ok(has_bounds)
+    Ok(choices)
 }
 
 pub(super) fn marked(payload: &NodePayload) -> bool {
@@ -267,7 +279,7 @@ impl ProofAllocation {
         Ok(NodeRef { index })
     }
 
-    /// An empty conjunction is represented by None until a return needs a bit.
+    /// An empty conjunction needs no predicate node.
     fn conjunction(
         &mut self,
         f: &mut Fn,
@@ -292,8 +304,8 @@ impl ProofAllocation {
         source: &Fn,
         array: NodeRef,
         indices: &[NodeRef],
-        checks: &mut Vec<NodeRef>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<NodeRef>, String> {
+        let mut checks = Vec::new();
         let mut ty = source.get_node_ty(array);
         for &index in indices {
             let Type::Array(dim) = ty else {
@@ -302,6 +314,7 @@ impl ProofAllocation {
             let Type::Bits(width) = *source.get_node_ty(index) else {
                 return Err("expected a bits index".into());
             };
+            ty = &dim.element_type;
             let count = dim.element_count;
             if count == 0 {
                 checks.push(self.append(
@@ -311,54 +324,188 @@ impl ProofAllocation {
                 )?);
             } else if width >= (usize::BITS - count.leading_zeros()) as usize {
                 let limit =
-                    IrValue::make_ubits(width, u64::try_from(count).map_err(|e| e.to_string())?)
+                    IrBits::make_ubits(width, u64::try_from(count).map_err(|e| e.to_string())?)
                         .map_err(|e| e.to_string())?;
-                let limit = self.append(f, Type::Bits(width), NodePayload::Literal(limit))?;
+                if let NodePayload::Literal(IrValue::Bits(value)) = &source.get_node(index).payload
+                    && value.ult(&limit)
+                {
+                    continue;
+                }
+                let limit = self.append(
+                    f,
+                    Type::Bits(width),
+                    NodePayload::Literal(IrValue::Bits(limit)),
+                )?;
                 checks.push(self.append(
                     f,
                     Type::Bits(1),
                     NodePayload::Binop(Binop::Ult, index, limit),
                 )?);
             }
-            ty = &dim.element_type;
         }
+        self.conjunction(f, checks)
+    }
+}
+
+/// A single rewritten graph. All uses of a marked node see the same result.
+/// Only a separate execution of that node introduces another choice.
+struct Rewrite<'a> {
+    f: Fn,
+    allocation: &'a mut ProofAllocation,
+    reserved: HashSet<&'a str>,
+    enabled: Option<NodeRef>,
+    choices: Vec<Choice>,
+}
+
+impl<'a> Rewrite<'a> {
+    fn new(source: &'a Fn, allocation: &'a mut ProofAllocation) -> Self {
+        let mut f = source.clone();
+        for node in &mut f.nodes {
+            if let Some(result) = empty_iteration_result(node) {
+                replace_operation(node, result);
+            }
+        }
+        Self {
+            f,
+            allocation,
+            reserved: source
+                .nodes
+                .iter()
+                .filter_map(|n| n.name.as_deref())
+                .collect(),
+            enabled: None,
+            choices: Vec::new(),
+        }
+    }
+
+    /// Append in signature order. The allocated text ID distinguishes the
+    /// generated names from each other, even when callee node IDs repeat.
+    fn param(&mut self, ty: Type) -> Result<NodeRef, String> {
+        let param = self
+            .allocation
+            .append(&mut self.f, ty, NodePayload::Param)?;
+        let node = self.f.get_node_mut(param);
+        let mut name = format!("bx_choice_{}", node.text_id);
+        while self.reserved.contains(name.as_str()) {
+            name.push('_');
+        }
+        node.name = Some(name);
+        self.f.params.push(param);
+        Ok(param)
+    }
+
+    /// Ordinary calls retain their signature when no choice is needed.
+    fn enabled(&mut self) -> Result<NodeRef, String> {
+        if let Some(enabled) = self.enabled {
+            return Ok(enabled);
+        }
+        let enabled = self.param(Type::Bits(1))?;
+        self.enabled = Some(enabled);
+        Ok(enabled)
+    }
+
+    fn choice(&mut self, choice: &Choice) -> Result<NodeRef, String> {
+        self.allocation
+            .charge(crate::typed::value_layout_work(&choice.ty))?;
+        let param = self.param(choice.ty.clone())?;
+        self.choices.push(choice.clone());
+        Ok(param)
+    }
+
+    /// Use the ordinary unmarked operation unless arbitrary results are
+    /// enabled and some dimension is out of range. For an update the choice
+    /// covers the entire resulting array.
+    fn access(&mut self, source: &Fn, site: NodeRef, dead: bool) -> Result<(), String> {
+        let node = source.get_node(site);
+        let (array, indices) = match &mut self.f.get_node_mut(site).payload {
+            NodePayload::ArrayIndex {
+                array,
+                indices,
+                assumed_in_bounds,
+            }
+            | NodePayload::ArrayUpdate {
+                array,
+                indices,
+                assumed_in_bounds,
+                ..
+            } => {
+                *assumed_in_bounds = false;
+                (*array, indices.clone())
+            }
+            _ => unreachable!("marked array operation"),
+        };
+        if dead || node.ty.checked_bit_count() == Some(0) {
+            return Ok(());
+        }
+        let Some(valid) = self
+            .allocation
+            .check_indices(&mut self.f, source, array, &indices)?
+        else {
+            // Literal values or index widths guarantee that every index fits.
+            return Ok(());
+        };
+        let enabled = self.enabled()?;
+        let arbitrary = self.choice(&Choice {
+            ty: node.ty.clone(),
+            node_id: node.text_id,
+        })?;
+        let invalid = self.allocation.append(
+            &mut self.f,
+            Type::Bits(1),
+            NodePayload::Unop(Unop::Not, valid),
+        )?;
+        let selector = self.allocation.append(
+            &mut self.f,
+            Type::Bits(1),
+            NodePayload::Nary(NaryOp::And, vec![enabled, invalid]),
+        )?;
+        let payload = self.f.get_node(site).payload.clone();
+        let ordinary = self
+            .allocation
+            .append(&mut self.f, node.ty.clone(), payload)?;
+        replace_operation(
+            self.f.get_node_mut(site),
+            NodePayload::Sel {
+                selector,
+                cases: vec![ordinary, arbitrary],
+                default: None,
+            },
+        );
         Ok(())
     }
 
-    /// Projects the original value and its validity from one checked invoke.
-    fn check_invoke(&mut self, f: &mut Fn, site: NodeRef) -> Result<NodeRef, String> {
-        let node = f.get_node(site);
-        let ty = Type::Tuple(vec![Box::new(node.ty.clone()), Box::new(Type::Bits(1))]);
-        let payload = node.payload.clone();
-        let tuple = self.append(f, ty, payload)?;
-        replace_operation(
-            f.get_node_mut(site),
-            NodePayload::TupleIndex { tuple, index: 0 },
-        );
-        self.append(
-            f,
-            Type::Bits(1),
-            NodePayload::TupleIndex { tuple, index: 1 },
-        )
+    /// Share the enable bit but give each call its own independent choices.
+    fn invoke(&mut self, site: NodeRef, callee: &Callee<'_>) -> Result<(), String> {
+        let enabled = self.enabled()?;
+        let start = self.f.params.len();
+        for choice in &callee.choices {
+            self.choice(choice)?;
+        }
+        let NodePayload::Invoke { operands, .. } = &mut self.f.graph.nodes[site.index].payload
+        else {
+            unreachable!("expected an invoke");
+        };
+        operands.push(enabled);
+        operands.extend_from_slice(&self.f.params[start..]);
+        Ok(())
     }
 
-    /// Unrolls only iterations whose callee now returns an additional validity
-    /// bit. Each original iteration contributes its check, including those
-    /// before the final carry of a counted loop.
-    fn check_iterations(
+    /// Expand only maps and loops whose bodies require extra parameters.
+    fn iterations(
         &mut self,
-        f: &mut Fn,
         source: &Node,
         site: NodeRef,
-        callee: &Fn,
-        checks: &mut Vec<NodeRef>,
+        callee: &Callee<'_>,
     ) -> Result<(), String> {
         let unroll_work = match &source.payload {
             NodePayload::Map { .. } => {
                 let Type::Array(dim) = &source.ty else {
                     return Err("expected array map result".into());
                 };
-                dim.element_count.saturating_mul(3)
+                let lane = 1usize
+                    .saturating_add(crate::typed::ir_type_nodes(&callee.source.get_param(0).ty))
+                    .saturating_add(crate::typed::ir_type_nodes(&callee.source.ret_ty));
+                dim.element_count.saturating_mul(lane)
             }
             NodePayload::CountedFor {
                 trip_count,
@@ -366,18 +513,25 @@ impl ProofAllocation {
                 ..
             } => {
                 // Each generated call also copies every loop-invariant operand.
-                trip_count.saturating_mul(2usize.saturating_add(invariant_args.len()))
+                let iteration = 1usize
+                    .saturating_add(crate::typed::ir_type_nodes(&callee.source.ret_ty))
+                    .saturating_add(invariant_args.len());
+                trip_count.saturating_mul(iteration)
             }
             _ => unreachable!("unrolling only maps and counted loops"),
         };
-        self.charge(unroll_work)?;
-        let first = f.nodes.len();
-        let result = expand_iterations(source, callee, &mut f.nodes, &mut self.last_id)?;
-        replace_operation(f.get_node_mut(site), result);
-        for index in first..f.nodes.len() {
-            let inserted = &mut f.nodes[index].payload;
-            match inserted {
-                NodePayload::Invoke { .. } => checks.push(self.check_invoke(f, NodeRef { index })?),
+        self.allocation.charge(unroll_work)?;
+        let first = self.f.nodes.len();
+        let result = expand_iterations(
+            source,
+            callee.source,
+            &mut self.f.nodes,
+            &mut self.allocation.last_id,
+        )?;
+        replace_operation(self.f.get_node_mut(site), result);
+        for index in first..self.f.nodes.len() {
+            match &mut self.f.nodes[index].payload {
+                NodePayload::Invoke { .. } => self.invoke(NodeRef { index }, callee)?,
                 NodePayload::ArrayIndex {
                     assumed_in_bounds, ..
                 } => {
@@ -390,6 +544,29 @@ impl ProofAllocation {
         }
         Ok(())
     }
+
+    /// Analyze liveness once after replacing empty iterations. Rewrites
+    /// preserve original site references and only add edges to new nodes.
+    fn instrument(
+        &mut self,
+        source: &Fn,
+        callees: &HashMap<&str, Callee<'_>>,
+    ) -> Result<(), String> {
+        let dead: HashSet<_> = get_dead_nodes(&self.f).into_iter().collect();
+        for site in get_topological(source) {
+            let node = source.get_node(site);
+            if marked(&node.payload) {
+                self.access(source, site, dead.contains(&site))?;
+            } else if let Some(callee) = executed_callee(node).and_then(|name| callees.get(name)) {
+                if matches!(node.payload, NodePayload::Invoke { .. }) {
+                    self.invoke(site, callee)?;
+                } else {
+                    self.iterations(node, site, callee)?;
+                }
+            }
+        }
+        compact_and_toposort_in_place(&mut self.f)
+    }
 }
 
 /// Dotted default names must follow the new operator on serialization.
@@ -400,112 +577,6 @@ fn replace_operation(node: &mut Node, payload: NodePayload) {
     node.payload = payload;
 }
 
-/// Propagates checks through original operand edges before replacing any calls.
-/// This retains eager argument checks even for zero-trip loops and ignored
-/// parameters. The DAG shares a single validity expression per transition node.
-fn rewrite_function(
-    source: &Fn,
-    is_transition: bool,
-    checked: &HashMap<&str, &Fn>,
-    allocation: &mut ProofAllocation,
-) -> Result<Fn, String> {
-    let mut f = source.clone();
-    let ret = source.ret_node_ref.ok_or("missing proof function return")?;
-    let mut node_checks = vec![None; source.nodes.len()];
-    let mut body_checks = Vec::new();
-    for site in get_topological(source) {
-        // The transition returns a tuple for independent port/state samples.
-        if is_transition && site == ret {
-            continue;
-        }
-        let node = source.get_node(site);
-        let mut checks = Vec::new();
-        if is_transition {
-            checks.extend(
-                operands(&node.payload)
-                    .into_iter()
-                    .filter_map(|r| node_checks[r.index]),
-            );
-        }
-        match &node.payload {
-            NodePayload::ArrayIndex {
-                array,
-                indices,
-                assumed_in_bounds: true,
-            }
-            | NodePayload::ArrayUpdate {
-                array,
-                indices,
-                assumed_in_bounds: true,
-                ..
-            } => {
-                allocation.check_indices(&mut f, source, *array, indices, &mut checks)?;
-                match &mut f.get_node_mut(site).payload {
-                    NodePayload::ArrayIndex {
-                        assumed_in_bounds, ..
-                    }
-                    | NodePayload::ArrayUpdate {
-                        assumed_in_bounds, ..
-                    } => *assumed_in_bounds = false,
-                    _ => unreachable!("copy of annotated array operation"),
-                }
-            }
-            NodePayload::Invoke { to_apply, .. } if checked.contains_key(to_apply.as_str()) => {
-                checks.push(allocation.check_invoke(&mut f, site)?);
-            }
-            NodePayload::Map { to_apply: body, .. } | NodePayload::CountedFor { body, .. } => {
-                if let Some(result) = empty_iteration_result(node) {
-                    // Operand contracts were collected above, including
-                    // those of a discarded input array or invariant argument.
-                    replace_operation(f.get_node_mut(site), result);
-                } else if let Some(callee) = checked.get(body.as_str()) {
-                    allocation.check_iterations(&mut f, node, site, callee, &mut checks)?;
-                }
-            }
-            _ => { /* Ordinary operations contribute only their operands' contracts. */ }
-        }
-        if is_transition {
-            node_checks[site.index] = allocation.conjunction(&mut f, checks)?;
-        } else {
-            body_checks.extend(checks);
-        }
-    }
-    let always = allocation.append(
-        &mut f,
-        Type::Bits(1),
-        NodePayload::Literal(IrValue::bool(true)),
-    )?;
-    let fields = if is_transition {
-        let NodePayload::Tuple(values) = &source.get_node(ret).payload else {
-            return Err("expected transition to return its output and register tuple".into());
-        };
-        let mut fields = values.clone();
-        fields.extend(
-            values
-                .iter()
-                .map(|r| node_checks[r.index].unwrap_or(always)),
-        );
-        fields
-    } else {
-        vec![
-            ret,
-            allocation
-                .conjunction(&mut f, body_checks)?
-                .unwrap_or(always),
-        ]
-    };
-    f.ret_ty = Type::Tuple(
-        fields
-            .iter()
-            .map(|&r| Box::new(f.get_node_ty(r).clone()))
-            .collect(),
-    );
-    let ty = f.ret_ty.clone();
-    f.ret_node_ref = Some(allocation.append(&mut f, ty, NodePayload::Tuple(fields))?);
-    compact_and_toposort_in_place(&mut f)?;
-    Ok(f)
-}
-
 #[cfg(test)]
 mod tests {
     use super::instrument;
@@ -514,17 +585,18 @@ mod tests {
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
     use xlsynth_pir::ir_inline::package_with_reachable_callees;
     use xlsynth_pir::ir_parser::Parser;
+    use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
     use xlsynth_pir::ir_verify::verify_package;
 
     #[test]
     fn failed_transition_rewrite_preserves_prepared_callees() {
         let mut package = Parser::new(
             r#"package overflow
-fn read(i: bits[1] id=1) -> bits[1] {
+fn read(i: bits[2] id=1) -> bits[1] {
   table: bits[1][2] = literal(value=[0, 1], id=2)
   ret bit: bits[1] = array_index(table, indices=[i], assumed_in_bounds=true, id=3)
 }
-top fn step(i: bits[1] id=4) -> (bits[1]) {
+top fn step(i: bits[2] id=4) -> (bits[1]) {
   bit: bits[1] = invoke(i, to_apply=read, id=5)
   ret result: (bits[1]) = tuple(bit, id=6)
 }
@@ -534,9 +606,9 @@ top fn step(i: bits[1] id=4) -> (bits[1]) {
         .unwrap();
         let top = package.get_top_fn_mut().unwrap();
         let ret = top.ret_node_ref.unwrap();
-        // The callee needs two IDs for its literal true and return tuple. One
-        // further ID is available for the caller, which needs at least two.
-        top.get_node_mut(ret).text_id = usize::MAX - 3;
+        // The callee needs seven IDs. The caller then needs two more
+        // parameters, but only one ID remains.
+        top.get_node_mut(ret).text_id = usize::MAX - 8;
         let before = package.to_string();
         assert_eq!(
             instrument(&mut package).unwrap_err(),
@@ -546,7 +618,7 @@ top fn step(i: bits[1] id=4) -> (bits[1]) {
     }
 
     #[test]
-    fn empty_iterations_keep_operand_checks_without_expanding_their_bodies() {
+    fn empty_iterations_need_no_choices_or_body_expansion() {
         let original = Parser::new(r#"package skipped
 fn leaf(i: bits[24] id=1, acc: bits[1] id=2) -> bits[1] {
   table: bits[1][1] = literal(value=[0], id=3)
@@ -575,85 +647,132 @@ top fn transition(loop_i: bits[1] id=14, map_i: bits[1] id=15) -> (bits[1], bits
   ret fields: (bits[1], bits[2][0], bits[1]) = tuple(result, mapped, x, id=25)
 }
 "#).parse_and_validate_package().unwrap();
+        // Executing the same body exceeds the budget before unrolling.
+        let mut huge =
+            package_with_reachable_callees(&original, original.get_fn("outer_body").unwrap())
+                .unwrap();
+        assert_eq!(
+            instrument(&mut huge).unwrap_err(),
+            format!(
+                "bounds instrumentation exceeds the symbolic unrolling limit of {} work units",
+                super::MAX_PROOF_WORK
+            )
+        );
         let mut bounds_free =
             package_with_reachable_callees(&original, original.get_fn("empty_loop").unwrap())
                 .unwrap();
-        assert!(!instrument(&mut bounds_free).unwrap());
+        assert!(instrument(&mut bounds_free).unwrap().is_empty());
         verify_package(&bounds_free).unwrap();
         assert_eq!(bounds_free.members.len(), 1);
         assert_eq!(bounds_free.get_top_fn().unwrap().ret_ty, Type::Bits(1));
 
         let mut checked = original;
-        assert!(instrument(&mut checked).unwrap());
+        assert!(instrument(&mut checked).unwrap().is_empty());
         verify_package(&checked).unwrap();
         assert_eq!(checked.members.len(), 2);
         let transition = checked.get_top_fn().unwrap();
-        let empty_result = IrValue::make_array_typed(Type::Bits(2), &[]).unwrap();
-        for loop_i in [false, true] {
-            for map_i in [false, true] {
-                let args = [IrValue::bool(loop_i), IrValue::bool(map_i)];
-                let FnEvalResult::Success(result) = eval_fn_in_package(&checked, transition, &args)
-                else {
-                    panic!("expected bounds to be represented by result fields");
-                };
-                assert_eq!(
-                    result.value,
-                    IrValue::make_tuple(&[
-                        IrValue::bool(false),
-                        empty_result.clone(),
-                        IrValue::bool(false),
-                        IrValue::bool(!loop_i),
-                        IrValue::bool(!map_i),
-                        IrValue::bool(true),
-                    ])
-                );
-            }
-        }
+        let args = [IrValue::bool(true), IrValue::bool(true)];
+        let FnEvalResult::Success(result) = eval_fn_in_package(&checked, transition, &args) else {
+            panic!("empty iterations should not require extra arguments");
+        };
+        assert_eq!(
+            result.value,
+            IrValue::make_tuple(&[
+                IrValue::bool(false),
+                IrValue::make_array_typed(Type::Bits(2), &[]).unwrap(),
+                IrValue::bool(false),
+            ])
+        );
     }
 
     #[test]
-    fn counted_loop_checks_all_evaluated_arguments_and_body_contracts() {
+    fn invalid_update_can_replace_the_whole_array_when_enabled() {
         let mut checked = Parser::new(r#"package bounds
-fn body(i: bits[1] id=1, acc: bits[1] id=2, arg: bits[1] id=3, row: bits[2] id=4, col: bits[80] id=5) -> bits[1] {
-  table: bits[1][3][2] = literal(value=[[0, 0, 0], [0, 0, 0]], id=6)
-  dead: bits[1][3][2] = array_update(table, arg, indices=[row, col], assumed_in_bounds=true, id=7)
-  ret acc: bits[1] = param(name=acc, id=2)
-}
-top fn transition(row: bits[2] id=8, col: bits[80] id=9) -> (bits[1], bits[1], bits[1]) {
-  table: bits[1][2] = literal(value=[0, 0], id=10)
-  argument: bits[1] = array_index(table, indices=[row], assumed_in_bounds=true, id=11)
-  init: bits[1] = literal(value=0, id=12)
-  empty_with_arg: bits[1] = counted_for(init, trip_count=0, stride=1, body=body, invariant_args=[argument, row, col], id=13)
-  empty: bits[1] = counted_for(init, trip_count=0, stride=1, body=body, invariant_args=[init, row, col], id=14)
-  once: bits[1] = counted_for(init, trip_count=1, stride=1, body=body, invariant_args=[init, row, col], id=15)
-  ret fields: (bits[1], bits[1], bits[1]) = tuple(empty_with_arg, empty, once, id=16)
+top fn transition(row: bits[2] id=1, col: bits[80] id=2) -> (bits[1][3][2]) {
+  table: bits[1][3][2] = literal(value=[[0, 0, 0], [0, 0, 0]], id=3)
+  bit: bits[1] = literal(value=1, id=4)
+  updated: bits[1][3][2] = array_update(table, bit, indices=[row, col], assumed_in_bounds=true, id=5)
+  ret fields: (bits[1][3][2]) = tuple(updated, id=6)
 }
 "#).parse_and_validate_package().unwrap();
-        assert!(instrument(&mut checked).unwrap());
+        let choices = instrument(&mut checked).unwrap();
         verify_package(&checked).unwrap();
         let transition = checked.get_top_fn().unwrap();
-        for (row, col, argument_ok, body_ok) in [
-            (1, "bits[80]:2", true, true),
-            (2, "bits[80]:2", false, false),
-            (1, "bits[80]:0x10000000000000000", true, false),
+        let arbitrary = IrValue::parse_typed(
+            "[[bits[1]:1, bits[1]:0, bits[1]:0], [bits[1]:0, bits[1]:1, bits[1]:0]]",
+        )
+        .unwrap();
+        let valid = IrValue::parse_typed(
+            "[[bits[1]:0, bits[1]:0, bits[1]:0], [bits[1]:0, bits[1]:0, bits[1]:1]]",
+        )
+        .unwrap();
+        let original = zero_ir_value_for_type(&arbitrary.type_());
+        assert!(
+            matches!(choices.as_slice(), [choice] if choice.node_id == 5 && choice.ty == arbitrary.type_())
+        );
+        for (row, col, enabled, expected) in [
+            (1, "bits[80]:2", true, &valid),
+            (2, "bits[80]:2", true, &arbitrary),
+            (1, "bits[80]:0x10000000000000000", true, &arbitrary),
+            (2, "bits[80]:2", false, &original),
         ] {
             let args = [
                 IrValue::make_ubits(2, row).unwrap(),
                 IrValue::parse_typed(col).unwrap(),
+                IrValue::bool(enabled),
+                arbitrary.clone(),
             ];
             let FnEvalResult::Success(result) = eval_fn_in_package(&checked, transition, &args)
             else {
-                panic!("instrumented transition still has a failing annotation");
+                panic!("instrumented transition failed");
             };
+            assert_eq!(&result.value.get_element(0).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn calls_lanes_and_iterations_have_independent_choices_but_fanout_shares_one() {
+        let mut checked = Parser::new(r#"package bounds
+fn read(i: bits[1] id=1) -> bits[1] {
+  table: bits[1][1] = literal(value=[0], id=2)
+  ret read_bit: bits[1] = array_index(table, indices=[i], assumed_in_bounds=true, id=3)
+}
+fn body(i: bits[1] id=4, acc: bits[1] id=5, idx: bits[1] id=6) -> bits[1] {
+  bit: bits[1] = invoke(idx, to_apply=read, id=7)
+  ret next_bit: bits[1] = xor(acc, bit, id=8)
+}
+top fn transition(idx: bits[1] id=9) -> (bits[1], bits[1], bits[1][2], bits[1]) {
+  shared: bits[1] = invoke(idx, to_apply=read, id=10)
+  lanes: bits[1][2] = array(idx, idx, id=11)
+  mapped: bits[1][2] = map(lanes, to_apply=read, id=12)
+  init: bits[1] = literal(value=0, id=13)
+  loop_result: bits[1] = counted_for(init, trip_count=2, stride=1, body=body, invariant_args=[idx], id=14)
+  ret fields: (bits[1], bits[1], bits[1][2], bits[1]) = tuple(shared, shared, mapped, loop_result, id=15)
+}
+"#).parse_and_validate_package().unwrap();
+        let choices = instrument(&mut checked).unwrap();
+        verify_package(&checked).unwrap();
+        assert_eq!(choices.len(), 5);
+        assert!(
+            choices
+                .iter()
+                .all(|c| c.node_id == 3 && c.ty == Type::Bits(1))
+        );
+        let transition = checked.get_top_fn().unwrap();
+        for (invalid, enabled) in [(true, true), (false, true), (true, false)] {
+            let args = [invalid, enabled, true, false, true, true, false].map(IrValue::bool);
+            let FnEvalResult::Success(result) = eval_fn_in_package(&checked, transition, &args)
+            else {
+                panic!("instrumented transition failed");
+            };
+            let bit = IrValue::bool(invalid && enabled);
             assert_eq!(
                 result.value,
                 IrValue::make_tuple(&[
-                    IrValue::bool(false),
-                    IrValue::bool(false),
-                    IrValue::bool(false),
-                    IrValue::bool(argument_ok),
-                    IrValue::bool(true),
-                    IrValue::bool(body_ok),
+                    bit.clone(),
+                    bit.clone(),
+                    IrValue::make_array(&[IrValue::bool(false), bit.clone()]).unwrap(),
+                    bit,
                 ])
             );
         }

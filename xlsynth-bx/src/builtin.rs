@@ -2,6 +2,7 @@
 
 //! Pure DSLX builtin operations shared by IR lowering and constexpr evaluation.
 
+use std::sync::Arc;
 use xlsynth_pir::ir::{self, Type};
 use xlsynth_pir::ir_builder::{BValue, Builder, BuilderError, BuilderState, FnBuilder};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
@@ -11,13 +12,22 @@ use xlsynth_pir::{IrBits, IrValue};
 use crate::typed::constant_work;
 
 /// An operation with all type arguments and constexpr controls resolved.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum BuiltinOp {
     Rev,
     /// Pack a derived struct in declaration order. The checker counts the
     /// projections so constexpr evaluation can charge the same expansion.
     ToBits {
         work: usize,
+    },
+    /// Unpack into the concrete struct layout. Constant evaluation runs
+    /// without a struct table, so it shares this layout with IR lowering.
+    FromBits {
+        layout: Arc<Type>,
+        /// Type nodes owned by the slices and aggregate constructors.
+        work: usize,
+        /// Materialization units for the unpacked result.
+        value_work: usize,
     },
     Clz,
     Ctz,
@@ -72,11 +82,11 @@ pub enum BuiltinOp {
 impl BuiltinOp {
     /// Emit the hardware operation for a checked builtin in either builder.
     pub(crate) fn emit<S: BuilderState>(
-        self,
+        &self,
         builder: &mut Builder<S>,
         args: &[BValue],
     ) -> Result<BValue, BuilderError> {
-        match self {
+        match *self {
             Self::ToBits { .. } => {
                 let layout = builder.get_type(args[0])?.clone();
                 let mut leaves = Vec::new();
@@ -86,6 +96,12 @@ impl BuiltinOp {
                     [leaf] => Ok(*leaf),
                     _ => builder.concat(&leaves),
                 }
+            }
+            Self::FromBits { ref layout, .. } => {
+                let mut remaining = builder.get_type(args[0])?.bit_count();
+                let result = unpack_bits(builder, args[0], layout, &mut remaining)?;
+                debug_assert_eq!(remaining, 0);
+                Ok(result)
             }
             Self::Rev => builder.rev(args[0]),
             Self::Clz => builder.clz(args[0]),
@@ -169,10 +185,14 @@ impl BuiltinOp {
         }
     }
 
-    /// Account for temporary IR used to evaluate builtins that expand arrays.
-    pub(crate) fn evaluation_work(self, args: &[IrValue]) -> usize {
-        match self {
-            Self::ToBits { work } | Self::ArrayRev { work } | Self::Zip { work, .. } => work,
+    /// Account for temporary IR used to evaluate builtins that expand
+    /// aggregates.
+    pub(crate) fn evaluation_work(&self, args: &[IrValue]) -> usize {
+        match *self {
+            Self::ToBits { work }
+            | Self::FromBits { work, .. }
+            | Self::ArrayRev { work }
+            | Self::Zip { work, .. } => work,
             // Selector cases are scalar. Each lane emits an index and a
             // projection, followed by a single scalar selection result.
             Self::OneHotSel | Self::PrioritySel => args[1]
@@ -186,14 +206,20 @@ impl BuiltinOp {
 
     /// Measure concrete aggregate results before constructing temporary IR
     /// or copying any values. Array dimensions remain compact during costing.
-    pub(crate) fn aggregate_result_work(self, args: &[IrValue], charge_all: bool) -> Option<usize> {
+    pub(crate) fn aggregate_result_work(
+        &self,
+        args: &[IrValue],
+        charge_all: bool,
+    ) -> Option<usize> {
         match (self, args) {
-            (Self::ArraySlice { value_work, .. } | Self::Zip { value_work, .. }, _) => {
-                Some(value_work)
-            }
-            // Only slice and zip can grow beyond the already-bounded input
-            // values. Ordinary straight-line folding keeps its existing
-            // allowance for copying bounded operands.
+            (
+                Self::ArraySlice { value_work, .. }
+                | Self::FromBits { value_work, .. }
+                | Self::Zip { value_work, .. },
+                _,
+            ) => Some(*value_work),
+            // Ordinary straight-line folding keeps its existing allowance
+            // for the remaining operations on bounded operands.
             _ if !charge_all => None,
             (Self::ArrayRev { .. } | Self::ArrayUpdate { .. }, [array, ..]) => {
                 Some(constant_work(array))
@@ -210,8 +236,8 @@ impl BuiltinOp {
 
     /// Evaluate the same checked operations at compile time. DSLX constexpr
     /// update and cast reject inputs for which hardware still has a value.
-    pub(crate) fn evaluate(self, args: &[IrValue]) -> Option<IrValue> {
-        match self {
+    pub(crate) fn evaluate(&self, args: &[IrValue]) -> Option<IrValue> {
+        match *self {
             Self::ArrayUpdate { index_count } => {
                 let mut indexed = &args[0];
                 for index in args[1].as_elements().ok()?.iter().take(index_count) {
@@ -242,6 +268,38 @@ impl BuiltinOp {
             FnEvalResult::Success(result) => Some(result.value),
             FnEvalResult::Failure(_) => None,
         }
+    }
+}
+
+/// Consume the most significant remaining bits first, mirroring the traversal
+/// of `collect_bit_leaves`. Empty fields still need their own typed IR values.
+fn unpack_bits<S: BuilderState>(
+    builder: &mut Builder<S>,
+    input: BValue,
+    ty: &Type,
+    remaining: &mut usize,
+) -> Result<BValue, BuilderError> {
+    match ty {
+        Type::Bits(width) => {
+            *remaining -= width;
+            builder.bit_slice(input, *remaining, *width)
+        }
+        Type::Tuple(fields) => {
+            let values = fields
+                .iter()
+                .map(|field| unpack_bits(builder, input, field, remaining))
+                .collect::<Result<Vec<_>, _>>()?;
+            builder.tuple(&values)
+        }
+        Type::Array(array) => {
+            let values = (0..array.element_count)
+                .map(|_| unpack_bits(builder, input, &array.element_type, remaining))
+                .collect::<Result<Vec<_>, _>>()?;
+            builder.array((*array.element_type).clone(), &values)
+        }
+        Type::Token => Err(BuilderError::InvalidOperation(
+            "cannot unpack a token".into(),
+        )),
     }
 }
 

@@ -1283,6 +1283,7 @@ impl BodyChecker<'_, '_> {
             iterable: ForIterable::Array(Expr::Name(alias)),
             element: map.element.clone(),
             body: map.body.clone(),
+            body_spans: map.body_spans.clone(),
             result: map.result.clone(),
         })))
     }
@@ -1963,15 +1964,21 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
         mut hidden: Vec<(String, String)>,
     ) {
         for stmt in body {
-            // The checker accepts only lets in an unrolled body.
-            if let Stmt::Let { name, ty, value } = stmt {
-                if let Some(ty) = ty {
-                    rename_type(ty, aliases);
+            match stmt {
+                Stmt::Let { name, ty, value } => {
+                    if let Some(ty) = ty {
+                        rename_type(ty, aliases);
+                    }
+                    capture_names(value, aliases);
+                    hidden.extend(aliases.remove_entry(name));
                 }
-                capture_names(value, aliases);
-                hidden.extend(aliases.remove_entry(name));
-            } else if let Stmt::LetPattern(binding) = stmt {
-                capture_binding(binding, aliases, &mut hidden);
+                Stmt::LetPattern(binding) => capture_binding(binding, aliases, &mut hidden),
+                Stmt::Wire { name, ty } => {
+                    rename_type(ty, aliases);
+                    hidden.extend(aliases.remove_entry(name));
+                }
+                Stmt::DriveWire { value, .. } => capture_names(value, aliases),
+                _ => { /* Other statements are invalid in an unrolled body. */ }
             }
         }
         capture_names(result, aliases);

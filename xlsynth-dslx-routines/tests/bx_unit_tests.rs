@@ -1,8 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Runs clocked BX examples against the library blocks.
+
 use std::path::Path;
 
-use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, run_tests};
+use xlsynth_bx::{
+    BlockBackend, BxTestOptions, ImportOptions, ResetBehavior, empty_package,
+    run_tests_with_options,
+};
+
+#[test]
+fn weighted_lru_reaches_its_service_bound() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "arb_weighted_lru_test",
+        &["reaches_the_eight_loss_bound", "singleton_follows_request"],
+    )
+}
+
+#[test]
+fn ram_initializer_aborts_and_restarts() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("ram_initializer_test", &["abort_and_restart"])
+}
+
+#[test]
+fn tracker_reorder_buffer_flops_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_buffer_flops_test",
+        &["overwrite_stalled_response"],
+    )
+}
+
+#[test]
+fn tracker_reorder_buffer_survives_overwrite() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_buffer_ctrl_1r1w_test",
+        &["overwrite_reused_ids_while_stalled"],
+    )
+}
+
+#[test]
+fn tracker_reorder_retires_in_allocation_order() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_reorder_test",
+        &["out_of_order_completion_and_reuse"],
+    )
+}
+
+#[test]
+fn tracker_sequence_wraps_and_retires_in_order() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "tracker_sequence_test",
+        &[
+            "full_ring_from_nonzero_cursor",
+            "simultaneous_return_and_allocation",
+        ],
+    )
+}
 
 #[test]
 fn tracker_freelist_recycles_and_stages_ids() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,6 +141,14 @@ fn flop_fifo_preserves_capacity_and_pop_timing() -> Result<(), Box<dyn std::erro
 }
 
 #[test]
+fn flop_fifo_credit_delivery_and_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "fifo_flops_push_credit_test",
+        &["default_bypass_returns_credit", "one_row_and_sender_reset"],
+    )
+}
+
+#[test]
 fn credit_sender_grant_and_reset_timing() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "credit_sender_test",
@@ -115,6 +176,11 @@ fn push_credit_fifo_checks_credit_and_reset_timing() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn delay_lines_bypass_and_reset_during_traffic() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("delay_test", &["default_bypass", "reset_during_traffic"])
+}
+
+#[test]
 fn delay_valid_nr_clocked_bubbles() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests_at_path(
         xlsynth_dslx_routines::delay_valid_nr_block_path(),
@@ -139,6 +205,17 @@ fn grant_holder_clocked_tests() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn priority_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "arb_pri_rr_test",
+        &[
+            "shared_cursor_hold_and_reset",
+            "unused_encoding_matches_bedrock",
+        ],
+    )
+}
+
+#[test]
 fn lru_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_lru_test",
@@ -154,6 +231,17 @@ fn multi_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> 
 #[test]
 fn weighted_round_robin_clocked_grants() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests("arb_weighted_rr_test", &["idle_lane_refill_hold_and_reset"])
+}
+
+#[test]
+fn weighted_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_weighted_lru_test",
+        &[
+            "singleton_always_routes_data",
+            "stalled_preemption_and_eight_competing_pops",
+        ],
+    )
 }
 
 #[test]
@@ -203,13 +291,17 @@ fn run_clocked_tests_at_path(
         additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
         ..Default::default()
     };
-    let report = run_tests(
+    let report = run_tests_with_options(
         &source,
         path,
         empty_package(module),
         ResetBehavior::default(),
         &imports,
         true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Vastly),
+            ..Default::default()
+        },
     )?;
     let names: Vec<_> = report.tests.iter().map(|test| test.name.as_str()).collect();
     assert_eq!(names, expected);

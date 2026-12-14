@@ -13,8 +13,8 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior, SourceTracking,
-    compile_source_file, empty_package, prepare_quickcheck_proofs,
+    BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
+    SourceTracking, compile_source_file, empty_package, prepare_quickcheck_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
     run_tests_with_options,
 };
@@ -155,6 +155,13 @@ pub fn bx_test_command() -> Command {
     let command = Command::new("bx-test")
         .about("Runs unit tests, clocked QuickChecks and invariants in a BX file");
     add_bx_source_args(command)
+        .arg(
+            Arg::new("block-backend")
+                .long("block-backend")
+                .value_parser(["cranelift", "pir", "vastly"])
+                .default_value("cranelift")
+                .help("Simulator for #[test] and #[quickcheck] blocks"),
+        )
         .arg(crate::common::max_rtl_expansion_nodes_arg(Some(
             BxTestOptions::default().max_rtl_expansion_nodes,
         )))
@@ -180,10 +187,17 @@ pub fn bx_test_command() -> Command {
                 .help("QuickCheck random seed (default 0)"),
         )
         .arg(
+            Arg::new("cross-check-backend")
+                .long("cross-check-backend")
+                .value_parser(["cranelift", "pir", "vastly"])
+                .conflicts_with("cross-check-vastly")
+                .help("Compare clocked tests against a second simulator from identical concrete state"),
+        )
+        .arg(
             Arg::new("cross-check-vastly")
                 .long("cross-check-vastly")
                 .action(ArgAction::SetTrue)
-                .help("Compare each QuickCheck or invariant sample to RTL and report a separate run from unknown register state"),
+                .help("Legacy Vastly cross-check with additional X runs for QuickChecks and invariants"),
         )
 }
 
@@ -231,7 +245,7 @@ pub fn bx_prove_invariant_command() -> Command {
             .long("top")
             .value_name("BLOCK")
             .conflicts_with("invariant")
-            .help("Prove the inline assertions of this concrete block and its children, without an invariant harness"),
+            .help("Check inline assertions and the effects of marked array accesses on this block's outputs and registers"),
     )
     .arg(
         Arg::new("assertions")
@@ -486,6 +500,16 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
             asynchronous: false,
         };
         let defaults = BxTestOptions::default();
+        let backend = |flag| {
+            matches
+                .get_one::<String>(flag)
+                .map(|name| match name.as_str() {
+                    "cranelift" => BlockBackend::Cranelift,
+                    "pir" => BlockBackend::Pir,
+                    "vastly" => BlockBackend::Vastly,
+                    _ => unreachable!("clap validates the block backend"),
+                })
+        };
         let invariant_cycles = matches
             .get_one::<NonZeroUsize>("invariant-cycles")
             .copied()
@@ -498,6 +522,8 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
             &input.imports,
             input.warnings_as_errors,
             BxTestOptions {
+                block_backend: backend("block-backend").unwrap_or_default(),
+                cross_check_backend: backend("cross-check-backend"),
                 quickcheck: QuickCheckOptions {
                     trials: matches
                         .get_one::<NonZeroUsize>("quickcheck-trials")
@@ -564,7 +590,7 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
     })
 }
 
-/// Proves each clocked property and replays any solver counterexample in BX.
+/// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let choice = matches
         .get_one::<String>("solver")

@@ -502,6 +502,9 @@ Imported modules provide functions, blocks, types, and constants. Run
 
 ```shell
 xlsynth-driver bx-test counter.bx
+xlsynth-driver bx-test counter.bx --block-backend vastly
+xlsynth-driver bx-test counter.bx --cross-check-backend pir
+xlsynth-driver bx-test counter.bx --cross-check-backend vastly
 xlsynth-driver bx-test design.bx --dslx-path='lib;models' --link-ir=externs.ir
 ```
 
@@ -520,19 +523,39 @@ tests still run, and the command exits with a nonzero status if any test fails.
 - `--reset-active-low[=true|false]` configures reset polarity for the
   block hierarchy. The default is active-high. Tests use synchronous reset
   and `tick!(rst: true)` asserts reset at an edge with either polarity.
+- `--block-backend <cranelift|pir|vastly>` selects the primary simulator for
+  clocked unit tests and QuickCheck. The default is Cranelift. `pir` runs
+  the PIR interpreter. `vastly` runs generated SystemVerilog and checks
+  unknown power-up state. Unit tests start DUT registers at zero with
+  Cranelift or PIR, and at X with Vastly. Sampling an unknown value fails
+  a unit test. QuickCheck always runs seeded concrete trials. Vastly as
+  primary also reports a separate run from X for each trial.
+- `--cross-check-backend <cranelift|pir|vastly>` adds a second simulator,
+  disabled by default. Choose a different backend from the primary. Both
+  start from identical concrete registers (zero for unit tests, seeded for
+  QuickCheck) and compare samples, committed registers and whether an edge
+  assertion fired. Choosing Vastly as the peer does not trigger an X run.
+  As primary, Vastly still runs from X separately. Cranelift falls back
+  to PIR for unsupported types or operations only when running alone.
+  Invariants keep PIR as primary. If the requested peer is PIR, the
+  selected block backend becomes the peer for invariants.
 - `--quickcheck-trials <COUNT>` sets the positive number of concrete trials per
   QuickCheck or invariant block. The default is 100. A concrete failure stops that property.
 - `--invariant-cycles <COUNT>` sets the positive number of sampled cycles per
   invariant trial. The default is 16.
 - `--seed <U64>` seeds parameter and DUT register generation for each property.
   The default is 0. Rerun with the same seed and trial count to reproduce a failure.
-- `--cross-check-vastly` compares each QuickCheck or invariant sample against generated RTL
-  from identical concrete state and reports an additional four-valued run from
-  unknown DUT register state. By default both run in the PIR interpreter.
+- `--cross-check-vastly` is a legacy shorthand for selecting Vastly as the
+  peer and also reporting X runs for QuickCheck and invariants. It cannot
+  be combined with `--cross-check-backend`.
 - `--max-rtl-expansion-nodes <COUNT>` limits the additional IR nodes used to expand
-  maps, counted loops, and nested calls for each clocked unit test or Vastly
-  cross-check. Repeated hardware instances each count toward the limit. The
+  maps, counted loops, and nested calls in each test or property run with
+  Vastly. Repeated hardware instances each count toward the limit. The
   default is 16,777,216 nodes.
+
+Reset edges suppress hardware assertion failures and commit register updates.
+Unit tests, QuickCheck and invariant trials ignore `assumed_in_bounds`,
+clamping out-of-range reads and skipping out-of-range updates.
 
 See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
@@ -543,8 +566,10 @@ checks a counter against a reference using a randomly generated sequence of driv
 
 Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls
 each property's ticks into word-level IR and asks an SMT solver whether any
-legal stimulus and initial DUT register state can fail an assertion, violate
-an `assumed_in_bounds=true` array access, or return `false`. A property can
+legal stimulus and initial DUT register state can fail an assertion or
+return `false`. For `assumed_in_bounds=true`, it also checks whether
+substituting arbitrary results for out-of-range accesses can change a
+sampled value, an active hardware assertion or a committed register. A property can
 tick inside a loop over a fixed-size array. Stimulus
 can control reset, load enables, and the values sampled at each edge.
 
@@ -569,8 +594,11 @@ xlsynth-driver bx-prove-quickcheck design.bx --solver=bitwuzla --time-limit-ms=3
 - `--reset-active-low[=true|false]` configures synchronous reset polarity for
   the block hierarchy. The default is active-high.
 
-A disproof prints a concrete BX replay with the stimulus and initial register
-state. A solver that returns unknown, an unsupported property, or a property
+For a failed reference assertion or property, BX replays the original
+circuit and prints the stimulus trace. If only the bounds observability
+check fails, BX reports the solver's inputs, initial register values and
+arbitrary values for marked accesses without replay. A solver that
+returns unknown, an unsupported property, or a property
 that exceeds the expansion limit yields an inconclusive result. The command
 checks the remaining properties and exits successfully when it finds at least one and proves
 every property for the number of edges specified in its body. A clocked
@@ -585,8 +613,9 @@ defines the predicate for the current cycle. An induction proof establishes
 that it stays true on every legal execution from the specified initialization,
 for arbitrarily many cycles. In BMC mode, a successful result covers the
 sampled prefix. The command checks every named `#[lemma]` by default. An
-`Induct` tactic selects the lemmas for its proof. Both check the bounds of
-marked array accesses in the observations they use and in register updates.
+`Induct` tactic selects the lemmas for its proof. The prover checks that
+arbitrary out-of-range results of marked array operations cannot change
+the selected observations or any committed register.
 Both modes also check inline `assert!` statements in the selected hierarchy.
 Use `--top` for a direct proof without an invariant harness.
 
@@ -600,8 +629,9 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
 - `--top BLOCK` checks the conjunction of the inline assertions in a concrete
-  root block and its children. It ignores ordinary data outputs and requires
-  at least one assertion. Use a concrete wrapper to specialize a parametric
+  root block and its children. For marked array accesses, it compares
+  ordinary data outputs and committed registers. The block must contain
+  an assertion or a marked access. Use a concrete wrapper to specialize a parametric
   block. This option conflicts with `--invariant`. See the
   [inline assertion example](../xlsynth-bx/README.md#proving-inline-block-assertions).
 - `--assertions LABEL,...` requires `--top` and selects all instances of the
@@ -609,8 +639,9 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
 - `--invariant NAME` checks the private `#[invariant]` block with that exact
   name. By default the command checks every invariant in the input file.
 - `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the
-  block selected by `--invariant`. The `Induct` tactic uses induction mode and
-  checks a single clock step for every valid `--max-depth` setting.
+  block selected by `--invariant`. In induction mode, `Induct` checks one
+  clock step on the selected block. Each child used by `UseInvariant` is
+  proved independently by k-induction up to `--max-depth`.
 - `--max-depth <K>` sets the maximum induction depth or the number of BMC
   samples. The default is 16. When the block declares reset, its initial reset
   edge precedes the first sample.
@@ -618,8 +649,11 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
 - `--dslx-path`, `--dslx-stdlib-path`, `--link-ir`, `--warnings-as-errors`, and
   `--reset-active-low` have the same behavior as in `bx-test`.
 
-In direct induction and BMC, an initialized counterexample produces a replayed
-trace. An open induction step at the depth limit, an unsupported operation,
+In direct induction and BMC, BX replays a reachable reference failure on
+the original circuit. For an observability failure alone, BX reports the
+solver's initial register values, input frames and arbitrary values for
+marked accesses without replay. An open induction
+step at the depth limit, an unsupported operation,
 or a solver timeout yields an inconclusive result. Each property is reported
 separately. The command exits successfully when every selected property passes
 and at least one was checked. Three runnable examples compare DSLX state
@@ -3946,6 +3980,8 @@ invoke Lean.
 ### `g8r-lean-check`
 
 Runs a supplied Lean proof body against a directory from `g8r-lean-prepare`.
+See [Writing Lean proofs](../xlsynth-lean/README.md#writing-lean-proofs)
+for guidance on choosing tactics.
 
 ```shell
 xlsynth-driver g8r-lean-check \

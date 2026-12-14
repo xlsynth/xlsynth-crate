@@ -16,6 +16,7 @@ pub(crate) mod library_notation;
 mod raw;
 mod readable;
 mod segments;
+mod source_type_emission;
 mod source_types;
 pub use bx::{CompiledBx, compile_bx, compile_bx_with_dslx};
 pub use contract::{SYNC_HIGH_V1, emit_extern_interface};

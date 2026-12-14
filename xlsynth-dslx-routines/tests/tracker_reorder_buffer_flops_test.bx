@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use tracker_reorder_buffer_flops_block::br_tracker_reorder_buffer_flops;
+
+#[test]
+block overwrite_stalled_response() {
+    reg take: bool;
+    reg valid: bool;
+    reg id: u1;
+    reg word: u8;
+    reg ready: bool;
+    let direct = br_tracker_reorder_buffer_flops<2, 1, 8>(take, valid, id, word, ready);
+    let staged = br_tracker_reorder_buffer_flops<2, 1, 8, true>(take, valid, id, word, ready);
+    let pop = (direct.resp_pending, direct.reordered_resp_pop_valid, direct.reordered_resp_pop_data);
+    tick!(rst: true);
+    take := true;
+    ready := false;
+    valid := false;
+    tick!();
+    tick!();
+
+    // Complete ID 1 before ID 0. Neither mode can offer 1 first.
+    valid := true;
+    id := 1;
+    word := 11;
+    tick!();
+    id := 0;
+    word := 10;
+    assert_eq(direct.reordered_resp_pop_valid, false);
+    assert_eq(staged.reordered_resp_pop_valid, false);
+    tick!();
+    valid := false;
+    assert_eq(pop, (true, true, 10));
+    assert_eq(staged.reordered_resp_pop_valid, false);
+    tick!();
+
+    // The read freed ID 0. Take it again and overwrite its row while
+    // the consumer is still stalled on the first owner's response.
+    assert_eq((direct.alloc_valid, direct.alloc_entry_id), (true, 0));
+    assert_eq(staged, direct);
+    tick!();
+    take := false;
+    valid := true;
+    word := 20;
+    assert_eq(pop, (true, true, 10));
+    assert_eq(staged, direct);
+    tick!();
+    valid := false;
+    tick!();
+
+    ready := true;
+    assert_eq(pop, (true, true, 10));
+    assert_eq(staged, direct);
+    tick!();
+    assert_eq(pop, (true, true, 11));
+    assert_eq(staged, direct);
+    tick!();
+    assert_eq(pop, (true, true, 20));
+    assert_eq(staged, direct);
+    tick!();
+    assert_eq((direct.resp_pending, direct.reordered_resp_pop_valid), (false, false));
+    assert_eq((staged.resp_pending, staged.reordered_resp_pop_valid), (false, false));
+}

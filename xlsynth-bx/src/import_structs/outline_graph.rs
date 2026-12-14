@@ -17,7 +17,7 @@ use crate::ast::{StructDef, StructParametricKind, Type, UsePath};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::editor::EditorFiles;
 use crate::parser::outline::{
-    ImportedTypeDeclarations, ToBitsDerive, WrittenStructTemplate, outline_import,
+    BitDerives, ImportedTypeDeclarations, WrittenStructTemplate, outline_import,
 };
 use crate::parser::source_bytes::decode_dslx_source_with_offsets;
 use crate::parser::{CallArgumentGrammar, dslx_tokens};
@@ -863,11 +863,11 @@ impl OutlineGraph {
         Some(self.resolve_type(subject, ty))
     }
 
-    pub(super) fn to_bits_derive(&self, subject: &str, name: &str) -> Option<ToBitsDerive> {
+    pub(super) fn bit_derives(&self, subject: &str, name: &str) -> Option<BitDerives> {
         self.modules
             .get(subject)?
             .type_declarations
-            .derives_to_bits
+            .bit_derives
             .get(name)
             .copied()
     }

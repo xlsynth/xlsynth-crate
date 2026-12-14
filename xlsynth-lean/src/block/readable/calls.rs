@@ -3,7 +3,7 @@
 //! Emit a checked helper in its source types. The enclosed IR equations and
 //! their operands use physical values, including in compiler-outlined helpers.
 
-use super::{BLOCK_NAMESPACE, Presentation, SourceType, identifier, lean, source_type_in};
+use super::{BLOCK_NAMESPACE, Presentation, SourceType, identifier, lean};
 use anyhow::Result;
 use std::fmt::Write;
 use xlsynth_pir::ir;
@@ -15,15 +15,17 @@ impl lean::CheckedCalls for Presentation<'_> {
         };
         let mut call = self.callables.helpers[&signature.source_name].clone();
         for ((_, ty), arg) in signature.params.iter().zip(args) {
-            write!(call, " ({})", self.convert(Some(ty), arg, false)?)?;
+            write!(call, " ({})", self.types.convert(Some(ty), arg, false)?)?;
         }
         // Tuple encoding projects individual fields. Bind the call once so
         // every projection reads the same result, even for nested products.
         let result = if matches!(signature.result, SourceType::Tuple { .. }) {
-            let encoded = self.convert(Some(&signature.result), "result", true)?;
+            let encoded = self
+                .types
+                .convert(Some(&signature.result), "result", true)?;
             format!("(let result := {call}; {encoded})")
         } else {
-            self.convert(Some(&signature.result), &call, true)?
+            self.types.convert(Some(&signature.result), &call, true)?
         };
         Ok(Some(result))
     }
@@ -55,20 +57,21 @@ impl lean::CheckedCalls for Presentation<'_> {
                 "_root_" | "XlsCodec" => format!("«xls argument {param}»"),
                 _ => identifier(param)?,
             };
-            let ty_name = source_type_in(self.bx_namespace, ty, None, &shadowed)?;
+            let ty_name = self.types.source_type_with_shadowing(ty, &shadowed)?;
             write!(out, " ({binder} : {ty_name})")?;
             // The equation renderer introduces its own locals and lambda
             // binders. Spaces keep these wire names distinct from both those
             // names and source parameters such as v0 or xls_node_1_x.
             let wire = format!("«xls wire {param}»");
-            let encoded = self.convert(Some(ty), &binder, true)?;
+            let encoded = self.types.convert(Some(ty), &binder, true)?;
             writeln!(entry, "  let {wire} := {encoded}")?;
             physical_params.push(wire);
         }
         writeln!(
             out,
             " : {} :=",
-            source_type_in(self.bx_namespace, &signature.result, None, &shadowed)?
+            self.types
+                .source_type_with_shadowing(&signature.result, &shadowed)?
         )?;
         out.push_str(&entry);
         let result = lean::write_helper_equations(
@@ -81,7 +84,8 @@ impl lean::CheckedCalls for Presentation<'_> {
         writeln!(
             out,
             "  {}\n",
-            self.convert(Some(&signature.result), &result, false)?
+            self.types
+                .convert(Some(&signature.result), &result, false)?
         )?;
         if top_level {
             writeln!(out, "namespace {BLOCK_NAMESPACE}\n")?;

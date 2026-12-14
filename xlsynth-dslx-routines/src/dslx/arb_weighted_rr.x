@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import arb_rr;
+import arb_weight;
 import bit_scans;
-import counter;
 
 /// Bit width of an unsigned weight or balance with the given inclusive maximum.
-pub fn weight_width(maximum: u32) -> u32 { 32 - clz(maximum) }
+pub fn weight_width(maximum: u32) -> u32 { arb_weight::weight_width(maximum) }
 
 /// Round-robin history and the remaining service balance of each requester.
 pub struct State<N: u32, MAX_ACCUMULATED_WEIGHT: u32> {
@@ -56,21 +56,17 @@ fn pairwise_grant<N: u32>(request: bits[N], funded: bits[N], wrapped: bits[N]) -
 /// Weights in 1..=MAX_WEIGHT are the caller's contract. The current grant is
 /// independent of the live weights, reset, and update enable. For a single
 /// requester the grant follows the request and the after-state is the reset value.
-pub fn arb_weighted_rr_step
+pub fn transfer
     <N: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT},
      USE_PAIRWISE_ARB: bool = {false}>
-    (state: State<N, MAX_ACCUMULATED_WEIGHT>, rst: bool, enable_priority_update: bool,
-     request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    (state: State<N, MAX_ACCUMULATED_WEIGHT>, enable_priority_update: bool, request: bits[N],
+     request_weight: bits[weight_width(MAX_WEIGHT)][N])
     -> (bits[N], State<N, MAX_ACCUMULATED_WEIGHT>) {
     const_assert!(N >= 1 && MAX_WEIGHT >= 1 && MAX_ACCUMULATED_WEIGHT >= MAX_WEIGHT);
     if N == 1 {
         (request, arb_weighted_rr_init<N, MAX_ACCUMULATED_WEIGHT>())
     } else {
-        const A = weight_width(MAX_ACCUMULATED_WEIGHT);
-        const W = weight_width(MAX_WEIGHT);
-        let funded = for (i, mask): (u32, bits[N]) in 0..N {
-            bit_slice_update(mask, i, state.accumulated_weight[i] != 0)
-        }(bits[N]:0);
+        let funded = arb_weight::funded(state.accumulated_weight);
         let wrapped = bit_scans::prefix_or_msb(state.last_grant);
         let grant = if USE_PAIRWISE_ARB {
             pairwise_grant(request, funded, wrapped)
@@ -78,21 +74,22 @@ pub fn arb_weighted_rr_step
             unrolled_grant(request, funded, wrapped)
         };
         let advance = enable_priority_update && request != 0;
-        let refill = advance && (request & funded) == 0;
-        let balances = for (i, balances): (u32, bits[A][N]) in 0..N {
-            let (_, next) = counter::counter_step<A, W, false, true, true>(
-                MAX_ACCUMULATED_WEIGHT as bits[A], MAX_WEIGHT as bits[W],
-                state.accumulated_weight[i], rst, false, 0, refill, request_weight[i],
-                enable_priority_update && grant[i+:u1], 1);
-            update(balances, i, next)
-        }(state.accumulated_weight);
-        let last_grant = if rst {
-            arb_rr::arb_rr_init<N>()
-        } else if advance {
-            grant
-        } else {
-            state.last_grant
-        };
-        (grant, State<N, MAX_ACCUMULATED_WEIGHT> { last_grant, accumulated_weight: balances })
+        let accumulated_weight = arb_weight::transfer<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>(
+            state.accumulated_weight, enable_priority_update, request, grant, request_weight);
+        let last_grant = if advance { grant } else { state.last_grant };
+        (grant, State<N, MAX_ACCUMULATED_WEIGHT> { last_grant, accumulated_weight })
     }
+}
+
+/// Compatibility entry point. Reset restores the initial state without
+/// changing the combinational grant.
+pub fn arb_weighted_rr_step
+    <N: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT},
+     USE_PAIRWISE_ARB: bool = {false}>
+    (state: State<N, MAX_ACCUMULATED_WEIGHT>, rst: bool, enable_priority_update: bool,
+     request: bits[N], request_weight: bits[weight_width(MAX_WEIGHT)][N])
+    -> (bits[N], State<N, MAX_ACCUMULATED_WEIGHT>) {
+    let (grant, next) = transfer<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
+        state, enable_priority_update, request, request_weight);
+    (grant, if rst { arb_weighted_rr_init<N, MAX_ACCUMULATED_WEIGHT>() } else { next })
 }

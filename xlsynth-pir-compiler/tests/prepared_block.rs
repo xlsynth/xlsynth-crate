@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockValueKind, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalError, BlockValueKind, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::CompilerError;
 use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
@@ -116,6 +116,12 @@ fn output_and_register_commit_is_atomic_and_restore_discards_old_outputs() {
         })) if register == "r"
     ));
     assert!(matches!(
+        instance.tick_without_assertions(&[b.clone(), IrValue::bool(true), IrValue::bool(true)]),
+        Err(CompiledBlockError::Evaluation(
+            BlockEvalError::ConflictingWrites { .. }
+        ))
+    ));
+    assert!(matches!(
         instance.restore(&foreign),
         Err(CompiledBlockError::Evaluation(BlockEvalError::ForeignState))
     ));
@@ -139,5 +145,109 @@ fn output_and_register_commit_is_atomic_and_restore_discards_old_outputs() {
     assert_eq!(
         instance.snapshot().unwrap().values(),
         expected.next_state.values()
+    );
+}
+
+#[test]
+fn settling_samples_drives_and_current_registers_without_an_edge() {
+    let source = r#"package design
+top block dut(clk: clock, d: bits[1], out: bits[1]) {
+  reg q(bits[1])
+  d: bits[1] = input_port(name=d, id=1)
+  q: bits[1] = register_read(register=q, id=2)
+  w: () = register_write(d, register=q, id=3)
+  changed: bits[1] = xor(d, q, id=4)
+  out: () = output_port(changed, name=out, id=5)
+  t: token = after_all(id=6)
+  check: token = assert(t, d, message="d must be high at the edge", label="driven", id=7)
+  hit: () = cover(d, label="high", id=8)
+}"#;
+    let package = Parser::new(source).parse_and_validate_package().unwrap();
+    let code = CompiledBlock::compile(&package, "dut").unwrap();
+    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let low = [IrValue::bool(false)];
+    let high = [IrValue::bool(true)];
+
+    instance.settle(&low).unwrap();
+    assert_eq!(instance.output(0).unwrap(), low[0]);
+    instance.settle(&high).unwrap();
+    assert_eq!(instance.output(0).unwrap(), high[0]);
+    assert!(instance.settle(&[]).is_err());
+    assert!(matches!(
+        instance.tick(&low),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
+    ));
+    assert_eq!(instance.output(0).unwrap(), high[0]);
+    assert_eq!(instance.snapshot().unwrap().values(), low);
+
+    let edge = instance.tick(&high).unwrap();
+    assert!(matches!(&edge.cover_counts[..], [hit] if hit.count == 1));
+    assert_eq!(instance.output(0).unwrap(), high[0]);
+    instance.settle(&high).unwrap();
+    assert_eq!(instance.output(0).unwrap(), low[0]);
+    assert_eq!(instance.snapshot().unwrap().values(), high);
+}
+
+#[test]
+fn marked_child_read_clamps_during_settle_and_tick() {
+    let package = Parser::new(test_fixtures::CHILD_BOUNDS)
+        .parse_and_validate_package()
+        .unwrap();
+    let code = CompiledBlock::compile(&package, "parent").unwrap();
+    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let data = IrValue::parse_typed("[bits[8]:11, bits[8]:22]").unwrap();
+    let out_of_bounds = [data, IrValue::make_ubits(2, 2).unwrap()];
+    instance.settle(&out_of_bounds).unwrap();
+    assert_eq!(
+        instance.output(0).unwrap(),
+        IrValue::make_ubits(8, 0).unwrap()
+    );
+    instance.tick(&out_of_bounds).unwrap();
+    instance.settle(&out_of_bounds).unwrap();
+    assert_eq!(
+        instance.output(0).unwrap(),
+        IrValue::make_ubits(8, 22).unwrap()
+    );
+}
+
+#[test]
+fn masking_assertions_preserves_events_for_one_edge() {
+    let source = r#"package design
+fn lookup(i: bits[2] id=1) -> bits[8] {
+  t: token = after_all(id=2)
+  no: bits[1] = literal(value=0, id=3)
+  yes: bits[1] = literal(value=1, id=4)
+  check: token = assert(t, no, message="bad call", label="called", id=5)
+  tr: token = trace(check, yes, format="i={}", data_operands=[i], verbosity=0, id=6)
+  hit: () = cover(yes, label="lookup", id=7)
+  data: bits[8][2] = literal(value=[17, 29], id=8)
+  ret selected: bits[8] = array_index(data, indices=[i], assumed_in_bounds=true, id=9)
+}
+top block dut(clk: clock, i: bits[2], out: bits[8]) {
+  reg q(bits[8])
+  i: bits[2] = input_port(name=i, id=10)
+  q: bits[8] = register_read(register=q, id=11)
+  d: bits[8] = invoke(i, to_apply=lookup, id=12)
+  w: () = register_write(d, register=q, id=13)
+  out: () = output_port(q, name=out, id=14)
+}"#;
+    let package = Parser::new(source).parse_and_validate_package().unwrap();
+    let code = CompiledBlock::compile(&package, "dut").unwrap();
+    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let inputs = [IrValue::make_ubits(2, 3).unwrap()];
+    let edge = instance.tick_without_assertions(&inputs).unwrap();
+    assert!(matches!(&edge.trace_messages[..], [tr] if tr.message == "i=3"));
+    assert!(matches!(&edge.cover_counts[..], [hit] if hit.count == 1));
+    let saved = instance.snapshot().unwrap();
+    assert_eq!(saved.values(), [IrValue::make_ubits(8, 29).unwrap()]);
+    assert!(matches!(
+        instance.tick(&inputs),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)))
+            if matches!(&failure.assertion_failures[..], [a] if a.label == "called")
+    ));
+    assert_eq!(instance.snapshot().unwrap().values(), saved.values());
+    assert_eq!(
+        instance.output(0).unwrap(),
+        IrValue::make_ubits(8, 0).unwrap()
     );
 }

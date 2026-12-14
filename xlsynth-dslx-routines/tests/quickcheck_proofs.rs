@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Proves DSLX properties and transition contracts with Bitwuzla.
+
 use std::path::Path;
 
 #[test]
@@ -83,6 +85,15 @@ fn ram_flops_reads_and_writes_prove() {
 }
 
 #[test]
+fn ram_initializer_fills_an_arbitrary_array() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_initializer_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn ram_flops_tile_masked_writes_and_reads_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ram_flops_tile_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
@@ -97,6 +108,15 @@ fn fifo_flops_queue_transitions_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &path,
         &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn fifo_flops_push_credit_transitions_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("fifo_flops_push_credit_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
     );
 }
 
@@ -153,10 +173,28 @@ fn arb_rr_quickchecks_prove() {
 }
 
 #[test]
+fn arb_pri_rr_orders_requests_and_advances_highest_priority_contenders() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("arb_pri_rr_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn arb_lru_preserves_total_order_and_advances_waiting_requesters() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &tests.join("arb_lru_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn arb_weighted_lru_preserves_order_and_serves_weighted_shares() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("arb_weighted_lru_contract.x"),
         &[&tests, xlsynth_dslx_routines::dslx_dir()],
     );
 }
@@ -204,6 +242,15 @@ fn flow_valve_quickchecks_prove() {
 }
 
 #[test]
+fn weighted_lru_flow_mux_preserves_handshakes_and_weighted_service() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("flow_mux_weighted_lru_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
 fn weighted_flow_mux_handshake_and_arbitration_prove() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_mux_weighted_rr_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
@@ -224,6 +271,42 @@ fn flow_join_quickchecks_prove() {
 fn flow_join_select_multihot_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_dslx_routines::flow_join_select_multihot_path(),
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_reorder_preserves_ownership_and_cursor_range() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_reorder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_reorder_buffer_ctrl_1r1w_preserves_order_and_read_credits() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_reorder_buffer_ctrl_1r1w_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_reorder_buffer_flops_refines_queue_from_arbitrary_payloads() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("tracker_reorder_buffer_flops_contract.x"),
+        &[&tests, xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn tracker_sequence_allocates_distinct_free_ids_in_order() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tracker_sequence_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
         &[xlsynth_dslx_routines::dslx_dir()],
     );
 }
@@ -418,6 +501,15 @@ fn mul_seq_variant_quickchecks_prove() {
 #[test]
 fn ecc_sed_decoder_reports_odd_errors_and_forwards_received_data() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ecc_sed_decoder_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &path,
+        &[xlsynth_dslx_routines::dslx_dir()],
+    );
+}
+
+#[test]
+fn delay_taps_match_input_history_and_reset_fill() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/delay_contract.x");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &path,
         &[xlsynth_dslx_routines::dslx_dir()],

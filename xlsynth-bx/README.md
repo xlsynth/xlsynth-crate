@@ -375,7 +375,9 @@ The prover checks the assertions together using fresh legal inputs each cycle.
 It samples pre-edge values, respects statement guards, and skips assertions
 on reset edges. Registers without a reset value can start with arbitrary bits.
 For a clockless block the check covers all legal input combinations. A direct
-proof requires at least one assertion. For a parametric design, select a
+proof requires an assertion or an array access marked `assumed_in_bounds`.
+For marked accesses the prover also compares ordinary data outputs and
+committed registers. For a parametric design, select a
 concrete wrapper such as the
 [three-requester grant holder](../xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx).
 From the workspace root, run the following command with `--top grant_holder_3`
@@ -589,6 +591,40 @@ before using the named callback so the compiler has created the method.
 BX recognizes the derive on structs from both `.bx` and `.x` modules. To
 use a handwritten DSLX `to_bits` implementation, call an exported DSLX
 function that invokes the method.
+
+### Unpacking a struct with FromBits
+
+Put `#[derive(FromBits)]` on a struct to unpack an unsigned value with
+exactly `bit_count<Self>()` bits. You can derive either conversion alone
+or list both in one attribute.
+
+```text
+#[derive(ToBits, FromBits)]
+struct Header { kind: u3, urgent: bool, tag: u4 }
+
+const H = Header::from_bits(u8:0xb2);
+const_assert!(H == Header { kind: 5, urgent: true, tag: 2 });
+const_assert!(H.to_bits() == u8:0xb2);
+```
+
+The decoder reads fields from the most significant end in the same order
+as `to_bits()`. For a parametric struct, use a concrete type such as
+`Word<8>::from_bits(x)`. Use `map(bytes, Header::from_bits)` to decode an
+array. A field named `from_bits` can be read normally but conflicts with
+the derived function.
+
+Every input must decode to a valid value. Each enum in the target type,
+including inside tuples, arrays and nested structs, must cover every bit
+pattern. For example, a `u2` enum needs four distinct encodings. Aliases
+for the same encoding count once. When both derives are listed, the first
+call to either conversion checks enum coverage. To pack a struct with
+sparse enums, derive `ToBits` alone.
+
+Each nested struct that the decoder constructs must also derive
+`FromBits`. BX recognizes the derive on imported `.bx` structs and on
+`.x` declarations that list only the builtin bit conversions. The pinned
+DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
+handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
 
 ### Struct updates
 
@@ -982,7 +1018,7 @@ BX preserves the width of a let-bound value used as an iterable or seed. For a `
 
 If only the body supplies the signed type of an aggregate member, give the seed or the accumulator that type explicitly. For example, with `x: s8`, write `let q = for (_, c) in u8:0..u8:1 { [x] }([s8:-1]);`. An accumulator annotation of `(u8, s8[1])` also gives the inline seed `[0xff]` the intended signed element type.
 
-BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and clocked BX unit tests unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`; each emitted module counts once. Clocked BX tests default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
+BX lowers a nonempty loop to an XLS IR `counted_for` with a body function and invariant arguments for captured values. `bx2ir` preserves the loop for direct IR evaluation. `block2sv` and the Vastly simulator unroll it during RTL preparation. Direct `block2sv` runs have no default node cap. To bound expansion, pass `--max-rtl-expansion-nodes`. Each emitted module counts once. Vastly runs in `bx-test` default to 16,777,216 additional IR nodes, including nested helper calls and each copy in the flattened circuit. Set the same flag on `bx-test` or use `BxTestOptions::max_rtl_expansion_nodes` in Rust. Use `unroll_for!` for structural replication of child blocks.
 
 ```shell
 xlsynth-driver bx2ir checksum.bx > checksum.ir
@@ -1021,8 +1057,9 @@ clause belongs to `tick!`, much like `target:` in Rust’s
 [`log::info!(target: "sim", "tick")`](https://docs.rs/log/latest/log/macro.info.html).
 
 A stimulus declaration without an initializer starts at the typed zero.
-DUT registers retain their usual power-up behavior. Sampling a value that
-contains unknown bits fails the test.
+By default, Cranelift compiles the test circuit and starts every register
+in the device under test (DUT) at zero. Use `tick!(rst: true)` to load
+the declared synchronous reset values.
 
 This counter uses a table of `(Drive, u8)` pairs. The middle row disables
 the update and checks that the counter holds the previous total.
@@ -1061,10 +1098,37 @@ Run `xlsynth-driver bx-test counter.bx` to execute the tests declared in
 the second row to `6` makes `counter_steps` fail at that assertion. The
 diagnostic gives its source location, clock edge, and compared values.
 
-Clocked `#[test]` blocks use synchronous reset and the same SystemVerilog lowering as
-`block2sv`. The runner executes procedural `for` statements in a test on
-the host. RTL preparation expands value-producing counted loops and maps
-in the DUT, the test circuit, and their helpers.
+To check for reads of uninitialized state, run
+`xlsynth-driver bx-test counter.bx --block-backend vastly`. Vastly simulates
+the SystemVerilog generated by the same lowering as `block2sv`, with DUT
+registers initially unknown. Sampling a value with unknown bits fails the
+test. `--block-backend pir` runs the two-state PIR interpreter.
+
+Use `--cross-check-backend <cranelift|pir|vastly>` to compare against a
+different simulator. Unit tests compare from identical zeroed state.
+Vastly as primary also runs the test from X. Vastly as the peer runs
+only the concrete comparison. In Rust, set `BxTestOptions::block_backend`
+and optionally `BxTestOptions::cross_check_backend` using `BlockBackend`.
+
+These choices also apply to `#[quickcheck] block`. When running alone,
+Cranelift falls back to PIR for an unsupported type or operation, such as
+a zero-length array. A requested comparison fails if either engine cannot
+run. All backends use synchronous reset. The host executes procedural
+`for` statements. Only Vastly needs RTL expansion of counted loops and maps.
+
+On `tick!(rst: true)`, the runner applies register updates and suppresses
+hardware assertion failures throughout the hierarchy, including linked blocks
+without a reset port. The next ordinary `tick!()` checks hardware assertions
+again. Reading an output between edges does not sample hardware assertions.
+Procedural assertions in the test run at their source statements.
+
+Unit tests, QuickChecks and invariant trials ignore the IR annotation
+`assumed_in_bounds`.
+An out-of-range read selects the last element of the affected dimension.
+An out-of-range update leaves the array unchanged. To require a valid index
+in simulation, write an explicit assertion. BX removes the annotation from
+the simulation RTL it generates for Vastly. Production RTL can still use
+the annotation to omit clamping.
 
 ### Clocked QuickCheck properties
 
@@ -1091,36 +1155,47 @@ block counter_matches(trace: Drive[4]) -> bool {
 ```
 
 ```shell
-xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-vastly
+xlsynth-driver bx-test counter.bx --seed 42 --quickcheck-trials 100 --cross-check-backend vastly
 ```
 
-The PIR interpreter starts each trial with independently drawn bits in every
-DUT register, including registers with a synchronous reset value. A reset edge
-loads that value. Testbench stimulus registers use their declared initializers
-or typed zero. Enum parameters draw from their declared members. PIR checks
-hardware assertions on rising edges with the flattened block's reset
-deasserted. Procedural BX assertions sample at their source statement.
-If a hardware predicate depends on a linked array operation marked
-`assumed_in_bounds=true`, PIR checks that contract when sampling the
-predicate. A block-level `if` guards the assertion, while the array
-operation remains part of the predicate's combinational logic.
-When a linked IR function executes a hardware assertion, PIR also checks
-the bounds contracts in that invocation, including its executed loop iterations.
+The simulator options determine how each QuickCheck trial runs.
+
+| `--block-backend` | `--cross-check-backend` | Concrete trial | Additional run from X |
+| --- | --- | --- | --- |
+| `cranelift` (default) | omitted | Cranelift | None |
+| `pir` | omitted | PIR interpreter | None |
+| `vastly` | omitted | Vastly | Vastly |
+| `cranelift` or `pir` | a different backend | Compare both simulators | None |
+| `vastly` | `cranelift` or `pir` | Compare both simulators | Vastly |
+
+Concrete trials use the same seeded inputs and initial registers across
+simulators. The runner draws independent bits for every DUT register,
+including those with a synchronous reset value. A reset edge loads that
+value. Testbench stimulus registers use their declared initializers or
+typed zero. Enum parameters draw from their declared members.
+
 A failed concrete trial reports its seed, trial number, parameters, initial
 register values, and stimulus trace. If a clock edge fails, the trace includes
 the attempted tick and its reset setting.
 
-`--cross-check-vastly` first compares every sampled PIR value with generated
-RTL running from the same concrete register values. It also runs the RTL from
-all-X DUT register state with the same stimulus parameters. This second run
+The simulators compare every sampled value, whether an edge assertion fired
+and each register after a successful edge. With Vastly as primary,
+QuickCheck also runs the RTL from all-X DUT register state
+using the same stimulus parameters. This separate run
 reports true, false, or indeterminate. An indeterminate trial identifies the
 first procedural sample containing X or Z, including a snapshot or a branch
 condition. The four-valued counts are reported separately from the concrete
 property result. A failed concrete property, backend error, or concrete
 mismatch makes `bx-test` exit unsuccessfully. For the optional RTL run,
 maps and counted loops share the `--max-rtl-expansion-nodes` allowance per
-property harness, including nested body copies. The Vastly test
-harness samples hardware assertion predicates on the same edges as PIR.
+property harness, including nested body copies.
+
+`#[invariant]` trials use the PIR interpreter regardless of `--block-backend`.
+They compare against the requested peer. If the peer is PIR, they compare
+against the selected block backend instead. The legacy `--cross-check-vastly`
+option selects Vastly as peer and retains the separate X report for QuickCheck
+and invariants. Use only one cross-check flag.
+The simulator choice does not affect formal proofs.
 
 ### Bounded proofs for clocked properties
 
@@ -1148,18 +1223,38 @@ in `tick!(rst: drive.reset)` can itself be symbolic.
 
 A property that exceeds the static expansion limit is reported as inconclusive.
 The command continues checking the other properties in the file.
-For `array_index` and `array_update` marked `assumed_in_bounds=true`, the
-solver proves that every index fits its array dimension whenever the test
-samples the expression or clocks a register update that depends on it. This
-includes operations in called functions. A violated bound disproves the
-property even when the sampled values compare equal. Each `tick!()` checks
-inline block assertions and the bounds of their predicates when reset is
-inactive. Merely reading a port does not sample a hardware assertion.
+For IR marked `assumed_in_bounds=true`, BX builds an equivalence miter.
+Two copies of the transition receive the same inputs and current registers.
+The reference clamps out-of-range reads and leaves the array unchanged for
+out-of-range updates. If any index is out of range, the other copy may
+substitute any value of the operation's result type. For an update, this
+means the entire resulting array. In-range operations behave identically.
+
+A single node shares its symbolic value across all its consumers. Different
+calls, loop iterations and frames get independent values. The solver checks
+that the copies agree on samples taken by the test, active hardware
+assertions and every next register value on each tick. If a write is
+disabled or overridden by reset, only the committed value matters.
+An internal register difference fails this check even if the register
+would be overwritten before it reaches an output.
+
+For example, in `if enabled { table[i] } else { u8:0 }`, a marked,
+out-of-range read cannot affect the result if `enabled` is false. Likewise,
+`v ^ v` is zero for every choice of a shared value `v`. An explicit
+assertion that `i` is in range still has to hold whenever it is sampled.
+
 The bounded and inductive provers still reject assertions inside linked IR
 function bodies. Bounded proof also rejects partial-product multiplies
-(`umulp` and `smulp`). A solver counterexample is replayed through the
-concrete BX runner to report the failing observation, clock edge, and stimulus
-trace. The proof covers the edges executed by the property.
+(`umulp` and `smulp`). The proof covers the edges executed by the property.
+
+If a reference assertion or property fails, BX replays the original circuit
+to report the source location, failing check and stimulus trace. This takes
+precedence if the same counterexample also changes an observation.
+
+If only the observability check fails, BX reports the solver's inputs,
+initial state and arbitrary values directly, without replay. The report
+includes all symbolic choices. Only choices at out-of-range accesses can
+affect the result. The report does not identify which observation changed.
 
 ### Clocked invariants and helper lemmas
 
@@ -1257,28 +1352,74 @@ fn parity_equivalence() -> Result<(), String> {
 errors, and searches for imports alongside the fixture and in the supplied
 search paths. For prelinked IR, other reset settings, or bounded checking,
 pass a suite from `prepare_invariant_proofs` to `check_invariant_suite`. Each
-iteration returns the named result, including the replayed trace for a
+iteration returns the named result, including a counterexample for a
 reachable failure.
 
 Concrete trials and bounded proofs check the helpers and the trailing Boolean
-on every sampled cycle. They also check marked array accesses in each sampled
-expression and register update, including updates on the initial reset edge
-and the last edge of a bounded trace. A reachable failure identifies the
-failing predicate or array operation and the stimulus trace. An induction step
-that remains open at the depth limit is inconclusive. The word-level proof
-has the same linked-IR operation limits as bounded clocked QuickChecks.
+on every sampled cycle. Proofs also compare both executions for marked
+array accesses. All committed registers must agree, including on the
+initial reset and the last bounded edge. This lets the prover carry a
+single shared state to the next frame. As in QuickCheck proofs, only
+reference failures trigger a replay of the original circuit. For an
+observability failure alone, BX reports the solver's initial state, input
+frames and arbitrary values for the full query. An induction step that
+remains open at the depth limit is inconclusive. The word-level proof has
+the same linked-IR operation limits as bounded clocked QuickChecks.
 
 For runnable observational equivalence proofs, see the widened accumulator,
 binary versus one-hot detector, and parity machine with an unreachable state.
 Each harness imports the two DSLX step functions and compares their outputs
 on a shared input stream. [Observational equivalence case studies](../xlsynth-driver/examples/bx-observational-equivalence/README.md)
 
+### Comparing a fixed-latency pipeline with a function
+
+Use [`matches_after<N>`](../xlsynth-dslx-routines/src/dslx/pipeline_check.bx)
+in an invariant when the pipeline advances on every clock. Compute the
+reference result from the current inputs. The checker delays that result and
+the input valid bit by `N` cycles, including bubbles. It checks output validity
+on every sample, so dropping a result fails even if the pipeline never raises
+output valid. It compares the payload only when a result is due.
+
+For example, the [SECDED decoder proof](../xlsynth-dslx-routines/tests/pipeline_check_invariant.bx)
+compares a pipeline with input, syndrome and output registers against a
+pure DSLX function. The checker infers the payload type from the arguments.
+
+```text
+use ecc_secded_decoder::{Decoded, ecc_secded_decode};
+use ecc_secded_decoder_block::br_ecc_secded_decoder;
+use pipeline_check::matches_after;
+
+#[invariant]
+block three_stage_decoder(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
+    let out = br_ecc_secded_decoder<5, true, true, true>(valid, data, parity);
+    let expected = ecc_secded_decode(data, parity);
+    let actual = Decoded<5> {
+        codeword: out.dec_codeword, ce: out.dec_error_ce, due: out.dec_error_due,
+        syndrome: out.dec_error_syndrome, data: out.dec_data,
+    };
+    let ok = matches_after<3>(valid, expected, out.dec_valid, actual);
+    ok
+}
+```
+
+Run the checked-in example from the repository root with a Bitwuzla-enabled driver.
+
+```shell
+xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/pipeline_check_invariant.bx \
+  --dslx-path xlsynth-dslx-routines/src/dslx --invariant three_stage_decoder
+```
+
+A reset edge clears pending validity. With `N = 0`, the checker compares the
+live signals even during reset. For a pipeline with backpressure, track
+accepted transactions and check the head through stalls as in the
+[flow buffer proof](../xlsynth-dslx-routines/tests/flow_buffer_invariant.bx).
+
 ### Clocked testing and proof glossary
 
 | Term | Meaning in BX |
 | --- | --- |
 | Invariant trial | One run of an `#[invariant]` block with a chosen starting register state and a concrete sequence of inputs. `bx-test` generates these values and checks the invariant on each sampled cycle. |
-| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can any legal input make a sampled array index go out of bounds? |
+| Symbolic query | A question for the solver in which inputs or register values are variables. For example, can an out-of-range result change an observation? |
 | Property and predicate | A property is a claim about the circuit. A predicate is a Boolean expression that states a condition, such as `index < u2:3`. |
 | Clocked invariant | A property claimed to hold on every sampled cycle of every legal execution, however long the circuit runs. |
 | Harness | The test circuit BX builds to connect the design, drive its inputs, and expose the expressions the runner or prover needs to observe. |
@@ -1286,26 +1427,19 @@ on a shared input stream. [Observational equivalence case studies](../xlsynth-dr
 | Frame and trace | A frame describes the inputs and current register values at one point in execution. A trace records a starting state and the sequence of inputs and clock edges that follow. |
 | Sample and tick | Sampling reads a value using the current inputs and register state. A tick advances the clock and applies the register updates together. |
 | Guard | The condition that determines whether a procedural check executes. In `if enabled { assert!(ok); }`, the guard is `enabled`. |
-| Proof obligation | A condition the prover must establish. For a marked array access, every index must be smaller than its dimension's length whenever the access is checked. |
+| Proof obligation | A condition the prover must establish. For marked array accesses, arbitrary out-of-range results must leave the observations unchanged. |
 | Bounded model checking (BMC) | Checking whether any legal execution from initialization can violate a property within a specified number of cycles. |
 | Base check and induction step | The base checks the first `k` sampled cycles from legal initialization. The induction step asks whether the property holding for `k` consecutive cycles guarantees it holds on the next one. Together they can prove an invariant for all cycles. |
 | Helper lemma | An additional property marked `#[lemma]`. BX proves the helpers before using them in the main induction step. |
-| Counterexample and replay | A counterexample gives values that make a check fail. For a failure reachable from initialization, replay runs those values through the original circuit to locate the failing check or array access. |
+| Counterexample and replay | A counterexample gives values that make a check fail. BX replays reachable reference failures to locate the failing check. It reports bounds-only counterexamples directly. |
 | Transition function | A function that takes the current inputs and register values and returns the sampled outputs followed by the next register values. |
 | PIR transition package | The transition function and the functions it calls, stored in the project's Rust representation of XLS IR (PIR). |
 | Dependency cone | The operations and operands that feed a particular value. Two outputs of the same block can depend on different array accesses. |
-| Bounds instrumentation | Adding Boolean checks to the proof's transition function and its callees so the prover can verify accesses marked `assumed_in_bounds=true`. |
-| Contract projection | Selecting the Boolean bounds-check field that belongs to a particular output or next register value in the transition's result tuple. |
-
-For example, a transition that returns `(out, next_q)` can return
-`(out, next_q, out_in_bounds, next_q_in_bounds)` in the proof. Sampling
-`out` selects `out_in_bounds`. Clocking the update to `q` selects
-`next_q_in_bounds`. Each selection is a **contract projection**. The
-selected bit says whether all bounds checks associated with that value hold.
+| Equivalence miter | A solver query comparing two executions with shared inputs and state. For marked accesses, one execution allows arbitrary out-of-range results. |
 
 ## Compile and link
 
-Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
+Use `parse_module` to inspect BX syntax without reading imports. For a source file with library imports, `parse_module_with_options` uses the exported declarations to distinguish multi-callback template calls from comma-separated comparisons. It also resolves whether the qualifier in `head::from_bits(x)` or `map(xs, head::to_bits)` denotes a directly imported type or a module exporting a function. Pass the parsed module and the same search paths to `check_module_with_options` to inspect its checked declarations. The checker resolves BX and DSLX module imports and accepts signatures for prelinked externs. Pass the checked result to `lower_module`, or use `compile` for all three stages. Supply a PIR package containing your externs, or `empty_package("design")` when all calls use local definitions or imports.
 
 ```rust
 use xlsynth_bx::{compile, ResetBehavior};
@@ -1407,6 +1541,10 @@ takes precedence over a BX file with the same logical path. The driver also
 searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
+
+See [Using the BX routines](../xlsynth-dslx-routines/README.md#using-the-bx-routines)
+for how to get this repository's blocks and proof helpers and configure a
+project to import them.
 
 ### Using DSLX modules and members
 
@@ -1857,7 +1995,7 @@ Use the same call syntax for a BX block. By default, the child may be declared l
 
 ### Deferred wire bindings
 
-Declare a wire directly in a block body with `let name: Type;`. You can read
+Declare a wire with `let name: Type;` in a block body. You can read
 it after the declaration, including before its driver and when inferring a
 generic child block's type parameters. Supply exactly one unconditional
 driver with `name = value;`. The driver may be an `if` expression. For
@@ -1890,6 +2028,27 @@ at their participating source connections. When a block returns a struct from
 a pure helper, BX traces each selected field back to the inputs it uses. For
 a ready/valid stage, this lets registered data flow forward while ready flows
 back through the same two instances.
+
+Inside a block, `unroll_map!` and `unroll_for!` can declare and drive
+wires in the same places where they can instantiate children. Each iteration
+gets its own wire. Using `delay` above, the following block keeps a separate
+running total for each lane.
+
+```text
+pub block totals(clk, steps: u8[2]) -> u8[2] {
+    unroll_map! step in steps {
+        let next: u8;
+        let current = delay(next);
+        next = current + step;
+        current
+    }
+}
+```
+
+Declare the wire and supply its driver in the same loop body. A nested
+loop can read the wire, but cannot provide its driver. The wire's name
+goes out of scope at the end of the iteration. Ordinary `for` expressions
+and pure functions cannot declare wires.
 
 ### Generic blocks
 

@@ -5,6 +5,8 @@
 //! Prepare a block once and select its initial register values explicitly.
 //! Each step samples the data inputs and old register values, produces the
 //! pre-edge outputs, and returns the register state for the following cycle.
+//! Array reads clamp out-of-range indices and out-of-range updates leave
+//! the array unchanged, including operations marked `assumed_in_bounds`.
 //!
 //! ```
 //! use xlsynth_pir::{IrValue, block_eval::{BlockEvaluator, RegisterInit}, ir_parser::Parser};
@@ -118,7 +120,7 @@ pub struct BlockCycleResult {
 }
 
 /// Runtime contract failures and other diagnostics from the same evaluation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockRuntimeFailure {
     pub assertion_failures: Vec<AssertionFailure>,
     pub assumption_failures: Vec<BlockAssumptionFailure>,
@@ -144,7 +146,7 @@ impl fmt::Display for BlockValueKind {
 
 /// Preparation, interface or evaluation failure. A failed step leaves its input
 /// state intact.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum BlockEvalError {
     InvalidPackage(Box<VerifyError>),
     Preparation(String),

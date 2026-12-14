@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use delay_block::{br_delay, br_delay_nr};
+
+#[test]
+block default_bypass() {
+    reg word: u8;
+    let resettable = br_delay(word);
+    let plain = br_delay_nr(word);
+    word := 0xa5;
+    tick!(rst: true);
+    assert_eq(resettable.out, word);
+    assert_eq(plain.out, word);
+    word := 0x3c;
+    assert_eq(resettable.out_stages, word);
+    assert_eq(plain.out_stages, word);
+}
+
+#[test]
+block reset_during_traffic() {
+    reg word: u8;
+    let resettable = br_delay<2, 8, 0xa5>(word);
+    let plain = br_delay_nr<2>(word);
+    word := 0x12;
+    tick!(rst: true);
+    word := 0x34;
+    assert_eq(resettable.out_stages, 0xa5_a5_34);
+    // Only the first registered tap has filled on the reset-free line.
+    assert_eq(plain.out_stages[8+:u8], 0x12);
+    tick!();
+    word := 0x56;
+    assert_eq(resettable.out_stages, 0xa5_34_56);
+    assert_eq(plain.out_stages, 0x12_34_56);
+    tick!();
+    word := 0x78;
+    assert_eq(resettable.out, 0x34);
+    assert_eq(plain.out, 0x34);
+
+    // Reset refills both registered taps on one line. The other keeps shifting.
+    tick!(rst: true);
+    word := 0x9a;
+    assert_eq(resettable.out_stages, 0xa5_a5_9a);
+    assert_eq(plain.out_stages, 0x56_78_9a);
+}

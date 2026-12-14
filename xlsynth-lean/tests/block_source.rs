@@ -79,6 +79,28 @@ fn compile(source: &str) -> CompiledBx {
     .unwrap()
 }
 
+// The scalar output keeps the name out, so BX names the register out__1 in IR.
+#[test]
+fn readable_state_keeps_the_source_name_of_a_renamed_register() {
+    let bx = compile("pub block Reg(clk, d: bool) -> bool { reg out: bool; out := d; out }");
+    let bundle = bx.emit_readable(Some("Reg")).unwrap();
+    assert!(bundle_file(&bundle, "Generated.lean").contains("out__1"));
+    #[cfg(feature = "lean-tests")]
+    {
+        let mut bundle = bundle;
+        bundle.files.push((
+            "Client.lean".into(),
+            r#"import ReadableCorrespondence
+open XlsReadable
+example (q : State) : (encodeState q).out__1 = BitVec.ofBool q.out := rfl
+example (q : State) (x : Input) : (step q x).out = x.d := rfl
+"#
+            .into(),
+        ));
+        lean_bundle::check_bundle(&bundle).unwrap();
+    }
+}
+
 // Verifies: Without DSLX helpers the BX and saved-IR counter equations match.
 // Catches: Raw equations that depend on BX metadata absent from saved IR.
 #[test]

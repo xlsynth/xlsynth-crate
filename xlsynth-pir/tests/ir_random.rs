@@ -758,6 +758,52 @@ fn promised_in_bounds_indices_preserve_feed_forward_register_dependencies() {
 }
 
 #[test]
+fn greedy_block_wiring_covers_controls_then_register_data_then_outputs() {
+    let options = RandomBlockOptions {
+        min_input_ports: 2,
+        max_input_ports: 2,
+        min_output_ports: 1,
+        max_output_ports: 1,
+        max_registers: 1,
+        require_reset_on_all_registers: true,
+        function_options: RandomFnOptions {
+            max_bit_width: 1,
+            allow_arrays: false,
+            allow_tuples: false,
+            ..RandomFnOptions::default()
+        },
+        ..RandomBlockOptions::default()
+    };
+    // With no body operations the sources in order are in0, in1, rst, r0.
+    // Enable slot 1 picks in0. Greedy data picks in1, leaving r0.
+    let greedy = 1u64 << 63;
+    let bytes: Vec<_> = [greedy, greedy, 1]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    let block = generate_block(
+        &mut DepletableBytes::new(&bytes),
+        &options,
+        StopPolicy::ExactBodyNodes(0),
+    )
+    .unwrap()
+    .block;
+    let inputs: Vec<_> = block.input_ports().collect();
+    assert!(block.nodes.iter().any(|n| matches!(
+        n.payload, NodePayload::RegisterWrite {arg, load_enable: Some(en), reset: Some(rst), ..}
+        if en == inputs[0] && arg == inputs[1] && rst == inputs[2]
+    )));
+    let port = block.output_ports().next().unwrap();
+    let NodePayload::OutputPort { arg, .. } = block.get_node(port).payload else {
+        unreachable!()
+    };
+    assert!(matches!(
+        block.get_node(arg).payload,
+        NodePayload::RegisterRead { .. }
+    ));
+}
+
+#[test]
 fn short_wiring_headers_are_zero_padded_and_unused_slots_stay_reserved() {
     let options = RandomBlockOptions {
         min_input_ports: 2,

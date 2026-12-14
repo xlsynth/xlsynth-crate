@@ -235,6 +235,8 @@ pub struct StructDef {
     /// The declaration requests a derived DSLX `to_bits` method. Its concrete
     /// receiver and nested field types are validated on use.
     pub derives_to_bits: bool,
+    /// The declaration requests an associated decoder for every bit pattern.
+    pub derives_from_bits: bool,
     /// Type parameters in declaration order.
     pub type_params: Vec<String>,
     /// Compile-time values in declaration order.
@@ -714,7 +716,7 @@ pub enum Expr {
     },
     /// An all-zero value of the specified type, including aggregate types.
     Zero(Type),
-    /// A DSLX builtin invocation or a derived `to_bits` method call.
+    /// A DSLX builtin invocation or a derived `to_bits` or `from_bits` call.
     TypeBuiltin {
         name: String,
         types: Vec<Type>,
@@ -1089,6 +1091,9 @@ pub struct FoldCallback {
 pub(crate) const FOLD_ACCUMULATOR_NAME: &str = "$fold_carry";
 pub(crate) const FOLD_ELEMENT_NAME: &str = "$fold_element";
 
+/// A generated map argument must not shadow names in the decoder's type.
+pub(crate) const MAP_BITS_ELEMENT_NAME: &str = "$map_bits_element";
+
 /// An integer range or array value visited by a loop or map.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ForIterable {
@@ -1100,7 +1105,28 @@ pub enum ForIterable {
     Array(Expr),
 }
 
-/// A fold expanded once per element. Its local lets and result expression
+/// Diagnostic ranges for an unrolled body. They do not affect expression
+/// identity when a loop appears in a type dimension or other constexpr.
+#[derive(Clone, Debug, Default, Eq)]
+pub struct UnrollSpans(pub(crate) Option<Box<BodySpans>>);
+
+impl UnrollSpans {
+    pub(crate) fn as_deref(&self) -> Option<&BodySpans> {
+        self.0.as_deref()
+    }
+}
+
+impl PartialEq for UnrollSpans {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Hash for UnrollSpans {
+    fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// A fold expanded once per element. Its statements and result expression
 /// can use the element and accumulator bindings.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct UnrollFor {
@@ -1109,6 +1135,7 @@ pub struct UnrollFor {
     pub annotation: Option<(Type, Type)>,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
     pub seed: Expr,
 }
@@ -1120,6 +1147,7 @@ pub struct UnrollMap {
     pub element: BindingPattern,
     pub iterable: ForIterable,
     pub body: Vec<Stmt>,
+    pub body_spans: UnrollSpans,
     pub result: Expr,
 }
 

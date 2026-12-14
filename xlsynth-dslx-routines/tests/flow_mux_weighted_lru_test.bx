@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_weighted_lru_block::br_flow_mux_weighted_lru;
+
+#[test]
+block singleton_always_routes_data() {
+    reg valid: bool;
+    reg data: u8;
+    reg ready: bool;
+    let weights: u1[1] = [1];
+    let mux = br_flow_mux_weighted_lru<1, 8>(weights, valid, [data], ready);
+    tick!(rst: true);
+    ready := true;
+    valid := false;
+    data := 0xab;
+    assert_eq(mux.pop_valid_unstable, false);
+    assert_eq(mux.push_ready, false);
+    assert_eq(mux.pop_data_unstable, 0xab);
+    tick!();
+    ready := false;
+    valid := true;
+    data := 0xcd;
+    assert_eq(mux.pop_valid_unstable, true);
+    assert_eq(mux.push_ready, false);
+    assert_eq(mux.pop_data_unstable, 0xcd);
+    tick!();
+    ready := true;
+    assert_eq(mux.push_ready, true);
+    assert_eq(mux.pop_data_unstable, 0xcd);
+}
+
+#[test]
+block stalled_preemption_and_eight_competing_pops() {
+    reg valid: u3;
+    reg ready: bool;
+    let weights: u2[3] = [1, 3, 3];
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let mux = br_flow_mux_weighted_lru<3, 8, 3, 4>(weights, valid, data, ready);
+    tick!(rst: true);
+
+    // Two refills spend lane zero's credit and leave each idle lane with four.
+    valid := 0b001;
+    ready := true;
+    assert_eq(mux.push_ready, 0b001);
+    tick!();
+    assert_eq(mux.push_ready, 0b001);
+    tick!();
+
+    // Lane zero holds its word. First a funded lane and then an older
+    // funded lane arrive during the stall. Neither spends a credit yet.
+    ready := false;
+    assert_eq(mux.pop_data_unstable, 0xa0);
+    assert_eq(mux.push_ready, 0);
+    tick!();
+    valid := 0b101;
+    assert_eq(mux.pop_data_unstable, 0xc2);
+    assert_eq(mux.push_ready, 0);
+    tick!();
+    valid := 0b111;
+    assert_eq(mux.pop_data_unstable, 0xb1);
+    assert_eq(mux.push_ready, 0);
+    tick!();
+
+    // Stalls between transfers do not count against the service bound.
+    for _ in 0..4 {
+        ready := true;
+        assert_eq(mux.push_ready, 0b010);
+        assert_eq(mux.pop_data_unstable, 0xb1);
+        tick!();
+        ready := false;
+        assert_eq(mux.push_ready, 0);
+        assert_eq(mux.pop_data_unstable, 0xc2);
+        tick!();
+        ready := true;
+        assert_eq(mux.push_ready, 0b100);
+        assert_eq(mux.pop_data_unstable, 0xc2);
+        tick!();
+    }
+    assert_eq(mux.push_ready, 0b001);
+    assert_eq(mux.pop_data_unstable, 0xa0);
+    tick!();
+    assert_eq(mux.push_ready, 0b010);
+    tick!(rst: true);
+    assert_eq(mux.push_ready, 0b001);
+}

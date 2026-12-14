@@ -1310,8 +1310,10 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         // The pinned struct API omits derive attributes from its display.
         // Use the defining module's frozen outline for this exact declaration,
         // including private structs returned through aliases or projections.
-        let derive = subject.and_then(|subject| self.graph.to_bits_derive(subject, &identifier));
-        if derive == Some(ToBitsDerive::CheckNative)
+        let derives = subject
+            .and_then(|subject| self.graph.bit_derives(subject, &identifier))
+            .unwrap_or_default();
+        if derives.to_bits == Some(ToBitsDerive::CheckNative)
             && let Some(witness) = witness
         {
             self.pending_to_bits.insert(name.clone(), witness.clone());
@@ -1320,7 +1322,8 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             type_params: Vec::new(),
             name: name.clone(),
             public,
-            derives_to_bits: derive.is_some(),
+            derives_to_bits: derives.to_bits.is_some(),
+            derives_from_bits: derives.from_bits,
             value_parametrics: Vec::new(),
             fields,
         });

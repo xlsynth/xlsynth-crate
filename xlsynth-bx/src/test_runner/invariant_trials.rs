@@ -10,14 +10,15 @@ use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::lower_block_transition;
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{Package, Type};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
+use super::backends::{Concrete, ConcreteCircuit};
+use super::interpreted::PirCircuit;
 use super::invariant::{BxInvariantProof, InvariantHarness};
-use super::proof::check_block_expansion;
-use super::quickcheck::{Concrete, PirCircuit};
-use super::simulation::{Observed, Simulation};
+use super::proof::{check_block_expansion, describe_choices};
+use super::simulation::Observed;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
@@ -87,21 +88,54 @@ impl InvariantHarness {
 }
 
 impl BxInvariantProof {
-    /// Replay an initialized bounded counterexample and identify its first
-    /// failing sample.
+    /// Report the solver model directly for bounds-only failures. Replay
+    /// ordinary failures on the original circuit for source diagnostics.
     pub(crate) fn replay(&self, depth: usize, model: &[IrValue]) -> Result<String, String> {
         let harness = &self.harness;
-        let trace = Trace::from_model(harness, depth, model)?;
+        let input_count = harness.model_size(depth)?;
+        let frames = depth
+            .checked_add(usize::from(harness.reset_index.is_some()))
+            .ok_or("invariant trace length overflow")?;
+        let sites = &self.checks.choices;
+        let expected = frames
+            .checked_mul(sites.len())
+            .and_then(|n| n.checked_add(input_count))
+            .and_then(|n| n.checked_add(usize::from(!sites.is_empty())))
+            .ok_or("invariant trace length overflow")?;
+        if model.len() != expected {
+            return Err(format!(
+                "invariant model expects {expected} values, got {}",
+                model.len()
+            ));
+        }
+        let (inputs, extra) = model.split_at(input_count);
+        let trace = Trace::from_model(harness, depth, inputs)?;
+        if let Some((bounds_only, choices)) = extra.split_last() {
+            if bounds_only.type_() != Type::Bits(1) {
+                return Err("invalid bounds_only counterexample tag".into());
+            }
+            for (choice, value) in sites.iter().cycle().zip(choices) {
+                if choice.ty != value.type_() {
+                    return Err(format!(
+                        "invalid arbitrary value for node {}",
+                        choice.node_id
+                    ));
+                }
+            }
+            if bounds_only.bits_equals_u64_value(1) {
+                return Ok(format!(
+                    "{}: {}: observable assumed_in_bounds violation{}\n  {}",
+                    harness.path.display(),
+                    harness.program.name,
+                    trace.describe_inputs(harness, depth, false),
+                    describe_choices(sites, choices),
+                ));
+            }
+        }
         let mut pir =
-            PirCircuit::from_transition(&self.replay_hardware, harness.transition.clone())?;
-        pir.reset_trial(&trace.registers);
-        match trace.execute(
-            harness,
-            &mut Concrete {
-                pir: &mut pir,
-                rtl: None,
-            },
-        ) {
+            PirCircuit::from_transition(&self.replay_hardware.package, harness.transition.clone())?;
+        pir.reset_trial(&trace.registers)?;
+        match trace.execute(harness, &mut pir) {
             Err(failure) if matches!(failure.error, ExecutionError::Assertion(_)) => {
                 Ok(trace.describe(harness, &failure, false))
             }
@@ -163,7 +197,7 @@ impl<'a> Trace<'a> {
                 }
             }
             if let Some(level) = frame.get(data)
-                && level.type_() != xlsynth_pir::ir::Type::Bits(1)
+                && level.type_() != Type::Bits(1)
             {
                 return Err(format!("invalid invariant reset input: {level}"));
             }
@@ -216,9 +250,13 @@ impl<'a> Trace<'a> {
         for i in 0..self.cycles {
             let cycle = Some(i);
             Self::drive(harness, circuit, self.frame(i)).map_err(|e| failure(cycle, e.into()))?;
-            // Check lemmas before the main output. Direct block proofs have
-            // no observed outputs and check only the clock edge below.
-            let count = harness.transition.outputs.len();
+            // Only invariant outputs are Boolean obligations. Direct block
+            // output values are compared separately in the miter.
+            let count = if harness.output_predicates {
+                harness.transition.outputs.len()
+            } else {
+                0
+            };
             for index in (1..count).chain((count != 0).then_some(0)) {
                 let (label, position) = if index == 0 {
                     ("property", program.position)
@@ -275,18 +313,23 @@ impl<'a> Trace<'a> {
             | ExecutionError::Assertion(s)
             | ExecutionError::Unknown(s) => s,
         };
-        let kind = if harness.transition.outputs.is_empty() {
+        let kind = if !harness.output_predicates {
             "block"
         } else {
             "invariant"
         };
-        let mut text = format!(
-            "{}:{}:{}: {kind} '{}' at {where_at}: {message}",
+        format!(
+            "{}:{}:{}: {kind} '{}' at {where_at}: {message}{}",
             harness.path.display(),
             failure.position.line,
             failure.position.column,
-            program.name
-        );
+            program.name,
+            self.describe_inputs(harness, failure.cycle.map_or(0, |i| i + 1), from_x),
+        )
+    }
+
+    fn describe_inputs(&self, harness: &InvariantHarness, cycles: usize, from_x: bool) -> String {
+        let program = &harness.program;
         let regs = if from_x {
             "X".into()
         } else {
@@ -296,7 +339,7 @@ impl<'a> Trace<'a> {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        write!(text, "\n  power-up registers: [{regs}]").unwrap();
+        let mut text = format!("\n  power-up registers: [{regs}]");
         let mut append = |label: &str, values: &[IrValue]| {
             let mut fields = program
                 .params
@@ -315,10 +358,8 @@ impl<'a> Trace<'a> {
         if let Some(frame) = self.reset_inputs {
             append("initial reset edge", frame);
         }
-        if let Some(end) = failure.cycle {
-            for i in 0..=end {
-                append(&format!("cycle {i}"), self.frame(i));
-            }
+        for i in 0..cycles {
+            append(&format!("cycle {i}"), self.frame(i));
         }
         text
     }
@@ -333,6 +374,7 @@ pub(super) fn run(
     path: &Path,
     options: BxTestOptions,
 ) -> BxTestResult {
+    let options = options.for_invariant();
     let qc = options.quickcheck;
     let mut report = QuickCheckReport {
         seed: qc.seed,
@@ -344,26 +386,15 @@ pub(super) fn run(
         let flat = flatten_for_trials(hardware, &program.harness)?;
         let transition = lower_block_transition(&flat, &program.harness)?;
         let harness = InvariantHarness::from_transition(program, checked, transition, path)?;
-        let mut pir = PirCircuit::from_transition(&flat, harness.transition.clone())?;
-        let mut rtl = if qc.cross_check_vastly {
-            Some(Simulation::from_flattened(
-                &flat,
-                &program.harness,
-                options.max_rtl_expansion_nodes,
-            )?)
-        } else {
-            None
-        };
+        let compiled = options.compile(&flat, &program.harness)?;
+        let mut circuit = Concrete::new(&flat, compiled.as_ref(), options)?;
         let mut rng = Pcg64Mcg::seed_from_u64(qc.seed);
         let cycles = options.invariant_cycles.get();
         for trial in 1..=qc.trials.get() {
             let model = harness.draw_model(cycles, &mut rng)?;
             let trace = Trace::from_model(&harness, cycles, &model)?;
             report.trials = trial;
-            pir.reset_trial(&trace.registers);
-            if let Some(sim) = &mut rtl {
-                sim.reset_trial(Some(&trace.registers))?;
-            }
+            circuit.reset_trial(&trace.registers)?;
             let describe = |failure: &TrialFailure, x| {
                 format!(
                     "{}\n  seed {}, trial {trial}",
@@ -371,15 +402,10 @@ pub(super) fn run(
                     qc.seed
                 )
             };
-            let concrete = trace.execute(
-                &harness,
-                &mut Concrete {
-                    pir: &mut pir,
-                    rtl: rtl.as_mut(),
-                },
-            );
+            let concrete = trace.execute(&harness, &mut circuit);
             let failure = concrete.err().map(|e| describe(&e, false));
-            if let (Some(sim), Some(four)) = (&mut rtl, &mut report.four_valued) {
+            if let Some(four) = &mut report.four_valued {
+                let sim = circuit.rtl();
                 sim.reset_trial(None)?;
                 match trace.execute(&harness, sim) {
                     Ok(()) => four.passed += 1,
@@ -471,7 +497,10 @@ block observe(clk) -> bool {
             true,
         )?;
         let proof = suite.properties.into_iter().next().unwrap().proof?;
-        let query = proof.query(crate::BxInvariantObligation::Base, 1)?;
+        let query = proof.query(
+            crate::test_runner::invariant::BxInvariantObligation::Base,
+            1,
+        )?;
         let FnEvalResult::Success(result) =
             eval_fn_in_package(&query, query.get_top_fn().unwrap(), &[])
         else {

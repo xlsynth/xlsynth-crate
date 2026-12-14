@@ -109,7 +109,10 @@ pub fn transfer
         0
     } else if advance_rd {
         let incremented = ram_rd_addr + 1;
-        if incremented > last { incremented - (RAM_DEPTH as Addr) } else { incremented }
+        // Select the amount to subtract so synthesis can share the read
+        // enable across all pointer bits, including bit zero at odd depths.
+        let wrap = if incremented > last { RAM_DEPTH as Addr } else { 0 };
+        incremented - wrap
     } else {
         ram_rd_addr
     };

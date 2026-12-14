@@ -312,7 +312,7 @@ impl ImportedStructs {
         let layout = Layouts::lower_with(
             ty,
             &|name| self.named_layouts.get(name).map(|&i| &self.definitions[i]),
-            &mut self.constants.layouts,
+            Some(&mut self.constants.layouts),
         )
         .map_err(|e| e.to_string())?;
         crate::typed::check_value_materialization(&layout)?;

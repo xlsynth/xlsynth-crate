@@ -42,28 +42,28 @@ impl Presentation<'_> {
                     );
                 }
                 NodePayload::RegisterRead { register } => {
-                    let Some(ty) = self.interface.registers.get(register) else {
-                        return Ok(None);
-                    };
-                    let index = graph
+                    let field = self
+                        .interface
                         .registers
-                        .iter()
-                        .position(|r| &r.name == register)
+                        .get(register)
                         .context("checked register read")?;
-                    break (format!("q.{}", self.register_fields[index]), ty);
+                    break (
+                        format!("q.{}", identifier(&field.name)?),
+                        &field.source_type,
+                    );
                 }
                 // Computed wires retain the ordinary decoded result.
                 _ => return Ok(None),
             }
         };
         for index in indices.into_iter().rev() {
-            match self.unalias(ty)? {
+            match self.types.unalias(ty)? {
                 SourceType::Tuple { members } => {
                     field = product_element(&field, index, members.len(), true);
                     ty = &members[index];
                 }
                 SourceType::Struct { name } => {
-                    let TypeDecl::Struct { fields, .. } = self.declaration(name)? else {
+                    let TypeDecl::Struct { fields, .. } = self.types.declaration(name)? else {
                         unreachable!("validated struct declaration")
                     };
                     let member = &fields[index];
@@ -84,20 +84,20 @@ impl Presentation<'_> {
         decoded: &str,
     ) -> Result<Option<String>> {
         // Ordinary bits already reduce through the identity codec.
-        if matches!(self.unalias(target)?, SourceType::Bits { .. }) {
+        if matches!(self.types.unalias(target)?, SourceType::Bits { .. }) {
             return Ok(None);
         }
         let Some((field, ty)) = self.interface_field(wire)? else {
             return Ok(None);
         };
         if ty != target
-            && resolve_aliases(ty, self.declarations)?
-                != resolve_aliases(target, self.declarations)?
+            && resolve_aliases(ty, self.types.declarations)?
+                != resolve_aliases(target, self.types.declarations)?
         {
             return Ok(None);
         }
-        let encoded = self.convert(Some(target), &field, true)?;
-        let decoded_physical = self.convert(Some(target), "physical", false)?;
+        let encoded = self.types.convert(Some(target), &field, true)?;
+        let decoded_physical = self.types.convert(Some(target), "physical", false)?;
         Ok(Some(format!(
             "(preserveForward ({field}) ({decoded}) (by change ({field}) = (let physical := {encoded}; {decoded_physical}); simp))"
         )))
@@ -136,18 +136,16 @@ impl Presentation<'_> {
             else {
                 continue;
             };
-            if let Some(target) = self.interface.registers.get(register) {
-                let index = graph
-                    .registers
-                    .iter()
-                    .position(|r| &r.name == register)
-                    .context("checked register write")?;
-                let field = &self.register_fields[index];
-                if let Some(source) =
-                    self.forwarded_field(*arg, target, &format!("decoded.next.{field}"))?
-                {
-                    state.push(format!("{} := {source}", lean::storage_field(field)));
-                }
+            let target = self
+                .interface
+                .registers
+                .get(register)
+                .context("checked register write")?;
+            let field = identifier(&target.name)?;
+            if let Some(source) =
+                self.forwarded_field(*arg, &target.source_type, &format!("decoded.next.{field}"))?
+            {
+                state.push(format!("{} := {source}", lean::storage_field(&field)));
             }
         }
         if !state.is_empty() {

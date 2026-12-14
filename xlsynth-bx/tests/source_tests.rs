@@ -7,7 +7,10 @@ use support::search_paths;
 
 use tempfile::tempdir;
 
-use xlsynth_bx::{BxTestReport, ImportOptions, ResetBehavior, compile, empty_package, run_tests};
+use xlsynth_bx::{
+    BlockBackend, BxTestOptions, BxTestReport, ImportOptions, ResetBehavior, compile,
+    empty_package, run_tests, run_tests_with_options,
+};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 
 /// Run a self-contained source file with the default synchronous clock domain.
@@ -327,68 +330,31 @@ fn pure_test_skips_work_in_untaken_branches() -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn pure_tests_report_linked_bounds_failures_at_the_executed_statement() -> Result<(), String> {
-    let package = parse_xls_ir_package(
-        r#"package linked
+const MARKED_LOOKUP: &str = r#"package linked
 fn lookup(a: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
     ret selected: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
-}"#,
-    )
-    .map_err(|e| e.to_string())?;
+}"#;
+
+#[test]
+fn pure_tests_clamp_linked_reads_in_reached_statements_and_helpers() -> Result<(), String> {
+    let package = parse_xls_ir_package(MARKED_LOOKUP).map_err(|e| e.to_string())?;
     let source = r#"extern fn lookup(a: u8[2], i: u8) -> u8;
 const DATA: u8[2] = [u8:17, u8:29];
-#[test] fn out_of_bounds() {
+#[test] fn linked_reads() {
+    assert_eq({ let value = lookup(DATA, u8:0); value }, u8:17);
     for i in [u8:1, u8:2] {
         assert_eq(lookup(DATA, i), u8:29);
+        assert_eq(DATA[i], u8:29);
     }
-}
-#[test] fn unused_binding() {
-    let _ = lookup(DATA, u8:2);
-    assert!(true);
-}
-#[test] fn valid() {
-    if false { let _ = lookup(DATA, u8:2); }
-    assert_eq(lookup(DATA, u8:0), u8:17);
-    for i in [u8:2] { assert_eq(DATA[i], u8:29); }
-}
-#[test] fn nested_unused_binding() {
-    assert_eq({ let _ = lookup(DATA, u8:2); u8:7 }, u8:7);
-}
-#[test] fn condition_scope() {
-    if { let _ = lookup(DATA, u8:2); false } { assert!(false); }
-}
-#[test] fn iterable_scope() {
-    for _ in { let _ = lookup(DATA, u8:2); DATA } { assert!(true); }
-}
-#[test] fn skipped_scope() {
-    if false { assert_eq({ let _ = lookup(DATA, u8:2); u8:7 }, u8:7); }
-    assert_eq({ let value = lookup(DATA, u8:1); value }, u8:29);
-}
-fn last_item(index: u8) -> u8 {
-    let (.., last) = (u8:0, lookup(DATA, index), u8:7);
-    last
-}
-#[test] fn nested_wildcard() {
-    assert_eq({ let (v, (_, w)) = (u8:7, (lookup(DATA, u8:2), u8:1)); v + w }, u8:8);
-}
-#[test] fn helper_rest() {
-    assert_eq(last_item(u8:2), u8:7);
-}
-#[test] fn skipped_destructure() {
-    if false {
-        assert_eq({ let (_, v) = (lookup(DATA, u8:2), u8:7); v }, u8:7);
-        assert_eq(last_item(u8:2), u8:7);
-    }
-    assert_eq(last_item(u8:1), u8:7);
 }
 fn selected_lane<N: u32>(index: u8) -> u8[2] {
     unroll_map! lane in u32:0..u32:2 {
         const if lane == N { lookup(DATA, index) } else { u8:0 }
     }
 }
-#[test] fn read_other_lane() {
-    assert_eq(selected_lane<1>(u8:2)[0], u8:0);
+#[test] fn selected_lanes() {
+    assert_eq(selected_lane<1>(u8:2), [u8:0, u8:29]);
+    assert_eq(selected_lane<2>(u8:2), [u8:0, u8:0]);
 }
 fn choose_table<READ: bool>(en: bool, index: u8) -> u8[1] {
     let values = if en {
@@ -400,12 +366,10 @@ fn choose_table<READ: bool>(en: bool, index: u8) -> u8[1] {
     };
     values
 }
-#[test] fn skipped_lane() {
-    assert_eq(selected_lane<2>(u8:2), [u8:0, u8:0]);
+#[test] fn conditional_table() {
     assert_eq(choose_table<false>(false, u8:2), [u8:0]);
     assert_eq(choose_table<false>(true, u8:2), [u8:42]);
-    assert_eq(choose_table<true>(true, u8:1), [u8:29]);
-    if false { assert_eq(choose_table<true>(true, u8:2), [u8:9]); }
+    assert_eq(choose_table<true>(true, u8:2), [u8:29]);
 }"#;
     let report = run_tests(
         source,
@@ -415,47 +379,15 @@ fn choose_table<READ: bool>(en: bool, index: u8) -> u8[1] {
         &ImportOptions::default(),
         true,
     )?;
-    assert_eq!(report.tests.len(), 12);
-    assert_eq!(
-        report.tests[0].failure.as_deref(),
-        Some(
-            "suite.bx:5:9: test 'out_of_bounds': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-        )
-    );
-    assert_eq!(
-        report.tests[1].failure.as_deref(),
-        Some(
-            "suite.bx:9:5: test 'unused_binding': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-        )
-    );
-    assert_eq!(report.tests[2].failure, None);
-    for (index, line, name) in [
-        (3, 18, "nested_unused_binding"),
-        (4, 21, "condition_scope"),
-        (5, 24, "iterable_scope"),
-        (7, 35, "nested_wildcard"),
-        (8, 38, "helper_rest"),
-        (10, 53, "read_other_lane"),
-    ] {
-        assert_eq!(
-            report.tests[index].failure,
-            Some(format!(
-                "suite.bx:{line}:5: test '{name}': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-            ))
-        );
+    assert_eq!(report.tests.len(), 3);
+    for test in report.tests {
+        assert_eq!(test.failure, None, "{}", test.name);
     }
-    assert_eq!(report.tests[6].failure, None);
-    assert_eq!(report.tests[9].failure, None);
-    assert_eq!(report.tests[11].failure, None);
     Ok(())
 }
 
 #[test]
-fn pure_tests_execute_folded_and_discarded_unroll_array_factories() -> Result<(), String> {
-    let ir = r#"package linked
-fn lookup(a: bits[8][2] id=1, i: bits[8] id=2) -> bits[8] {
-    ret selected: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=3)
-}"#;
+fn pure_tests_link_folded_and_discarded_unroll_array_factories() -> Result<(), String> {
     for binding in [
         "let bad = lookup(DATA, index);",
         "let (_, keep) = (lookup(DATA, index), u8:0);",
@@ -476,22 +408,26 @@ fn folded() -> u8 {{
 #[test] block hardware() {{ assert_eq(folded(), u8:0); }}
 "#
             );
-            let package = parse_xls_ir_package(ir).map_err(|e| e.to_string())?;
-            let report = run_tests(
-                &source,
-                Path::new("suite.bx"),
-                package,
-                ResetBehavior::default(),
-                &ImportOptions::default(),
-                false,
-            )?;
+            let run = |package| {
+                run_tests(
+                    &source,
+                    Path::new("suite.bx"),
+                    package,
+                    ResetBehavior::default(),
+                    &ImportOptions::default(),
+                    false,
+                )
+            };
+            // The folded result is constant, but the pure test must retain
+            // the initializer and therefore still require the linked callee.
             assert_eq!(
-                report.tests[0].failure.as_deref(),
-                Some(
-                    "suite.bx:7:21: test 'pure': IR array_index at node 3 was out of bounds despite assumed_in_bounds=true"
-                ),
+                run(empty_package("suite")).unwrap_err(),
+                "suite.bx: extern fn 'lookup': no linked IR function for '__suite__lookup'",
                 "{source}"
             );
+            let package = parse_xls_ir_package(MARKED_LOOKUP).map_err(|e| e.to_string())?;
+            let report = run(package)?;
+            assert_eq!(report.tests[0].failure, None, "{source}");
             assert_eq!(report.tests[1].failure, None, "{source}");
         }
     }
@@ -571,6 +507,257 @@ type Pred = bool;
     assert_eq!(report.tests.len(), 3);
     for test in report.tests {
         assert_eq!(test.failure, None, "{}", test.name);
+    }
+    Ok(())
+}
+
+#[test]
+fn clocked_tests_mask_linked_assertions_and_ignore_bounds_hints() -> Result<(), String> {
+    let package = parse_xls_ir_package(
+        r#"package linked
+fn check(good: bits[1] id=1) -> bits[1] {
+  t: token = after_all(id=2)
+  checked: token = assert(t, good, message="bad value", label="value_ok", id=3)
+  ret value: bits[1] = identity(good, id=4)
+}
+fn lookup(xs: bits[8][2] id=5, i: bits[8] id=6) -> bits[8] {
+  ret selected: bits[8] = array_index(xs, indices=[i], assumed_in_bounds=true, id=7)
+}
+fn update(xs: bits[8][2] id=8, i: bits[8] id=9) -> bits[8][2] {
+  ret updated: bits[8][2] = array_update(xs, i, indices=[i], assumed_in_bounds=true, id=10)
+}
+block guarded(clk: clock, good: bits[1], out: bits[1]) {
+  good: bits[1] = input_port(name=good, id=11)
+  value: bits[1] = invoke(good, to_apply=check, id=12)
+  out: () = output_port(value, name=out, id=13)
+}"#,
+    )
+    .map_err(|e| e.to_string())?;
+    let source = r#"extern block guarded(clk, good: bool) -> bool;
+extern fn lookup(xs: u8[2], i: u8) -> u8;
+extern fn update(xs: u8[2], i: u8) -> u8[2];
+const DATA: u8[2] = [u8:17, u8:29];
+block counter(clk) -> u8 {
+    reg q: u8 = u8:12;
+    q := q + u8:1;
+    q
+}
+#[test] block recover() {
+    reg good: bool = false;
+    reg index: u8;
+    let value = guarded(good);
+    let q = counter();
+    tick!(rst: true);
+    assert_eq(q, u8:12);
+    assert_eq(value, false);
+    good := true;
+    index := u8:2;
+    tick!();
+    assert_eq(q, u8:13);
+    assert_eq(lookup(DATA, index), u8:29);
+    assert_eq(update(DATA, index), DATA);
+    index := u8:0;
+    tick!();
+    assert_eq(q, u8:14);
+    assert_eq(value, true);
+    assert_eq(lookup(DATA, index), u8:17);
+    assert_eq(update(DATA, index), [u8:0, u8:29]);
+}
+#[test] block after_reset() {
+    let value = guarded(false);
+    tick!(rst: true);
+    tick!();
+    assert_eq(value, false);
+}
+#[test] fn pure() {
+    assert_eq(lookup(DATA, u8:2), u8:29);
+    assert_eq(update(DATA, u8:2), DATA);
+}
+"#;
+    for block_backend in [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ] {
+        let label = match block_backend {
+            BlockBackend::Cranelift | BlockBackend::Pir => "value_ok",
+            // RTL lowering prefixes the label with the inlined call site.
+            BlockBackend::Vastly => "invoke_12_value_ok",
+        };
+        for active_low in [false, true] {
+            let report = run_tests_with_options(
+                source,
+                Path::new("linked.bx"),
+                package.clone(),
+                ResetBehavior {
+                    active_low,
+                    asynchronous: false,
+                },
+                &ImportOptions::default(),
+                true,
+                BxTestOptions {
+                    block_backend,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.tests[0].failure, None, "{block_backend:?}");
+            assert_eq!(
+                report.tests[1].failure,
+                Some(format!(
+                    "linked.bx:34:5: test 'after_reset' at tick 1: IR assertion '{label}' failed: bad value"
+                ))
+            );
+            assert_eq!(report.tests[2].failure, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn clocked_backend_selects_two_or_four_state_power_up() -> Result<(), String> {
+    let source = r#"block delay(clk) -> u8 {
+    reg q: u8 = u8:7;
+    q := u8:9;
+    q
+}
+#[test] block power_up() {
+    let q = delay();
+    assert_eq(q, u8:0);
+    tick!(rst: true);
+    assert_eq(q, u8:7);
+    tick!();
+    assert_eq(q, u8:9);
+}
+"#;
+    assert_eq!(run(source)?.tests[0].failure, None);
+    let backends = [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ];
+    for block_backend in backends {
+        for cross_check_backend in std::iter::once(None).chain(
+            backends
+                .into_iter()
+                .filter(|peer| *peer != block_backend)
+                .map(Some),
+        ) {
+            let report = run_tests_with_options(
+                source,
+                Path::new("suite.bx"),
+                empty_package("suite"),
+                ResetBehavior::default(),
+                &ImportOptions::default(),
+                true,
+                BxTestOptions {
+                    block_backend,
+                    cross_check_backend,
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.tests[0].failure.as_deref(),
+                (block_backend == BlockBackend::Vastly).then_some(
+                "suite.bx:8:5: test 'power_up' at tick 0: output 'out_0' contains unknown bits: 8'bxxxxxxxx"),
+                "{block_backend:?} vs {cross_check_backend:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_array_circuit_keeps_two_state_clock_semantics() -> Result<(), String> {
+    let source = r#"block delay(clk) -> u8 {
+    reg q: u8 = u8:7;
+    q := u8:9;
+    q
+}
+#[test] block empty_array() {
+    reg xs: u8[0];
+    let q = delay();
+    assert_eq(xs, u8[0]:[]);
+    assert_eq(q, u8:0);
+    tick!(rst: true);
+    assert_eq(q, u8:7);
+    tick!();
+    assert_eq(q, u8:9);
+}"#;
+    assert_eq!(run(source)?.tests[0].failure, None);
+    let report = run_tests_with_options(
+        source,
+        Path::new("suite.bx"),
+        empty_package("suite"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        BxTestOptions {
+            cross_check_backend: Some(BlockBackend::Pir),
+            ..Default::default()
+        },
+    )?;
+    assert!(
+        report.tests[0]
+            .failure
+            .as_ref()
+            .is_some_and(|e| e.contains("zero-length native"))
+    );
+    Ok(())
+}
+
+#[test]
+fn clocked_backends_replay_the_same_seeded_quickcheck_trial() -> Result<(), String> {
+    let source = r#"block latch_value(clk, en: bool, x: u8) -> u8 {
+    reg q: u8 = u8:7;
+    if en { q := x; }
+    q
+}
+#[quickcheck] block hold(x: u8) -> bool {
+    reg en: bool;
+    let q = latch_value(en, x);
+    assert_eq(en, false);
+    let before = q;
+    tick!();
+    assert_eq(q, before);
+    en := true;
+    tick!(rst: true);
+    assert_eq(q, u8:7);
+    tick!();
+    assert_eq(q, x);
+    if x < u8:32 { assert_eq(before, u8:0); }
+    true
+}"#;
+    for block_backend in [
+        BlockBackend::Cranelift,
+        BlockBackend::Pir,
+        BlockBackend::Vastly,
+    ] {
+        let report = run_tests_with_options(
+            source,
+            Path::new("trial.bx"),
+            empty_package("trial"),
+            ResetBehavior {
+                active_low: true,
+                asynchronous: false,
+            },
+            &ImportOptions::default(),
+            true,
+            BxTestOptions {
+                block_backend,
+                ..Default::default()
+            },
+        )?;
+        let test = &report.tests[0];
+        assert_eq!(test.quickcheck.as_ref().unwrap().trials, 2);
+        assert_eq!(
+            test.failure.as_deref(),
+            Some(
+                r#"trial.bx:18:20: test 'hold' at tick 3: assert_eq failed: actual bits[8]:211, expected bits[8]:0
+  seed 0, trial 2
+  inputs: [x=bits[8]:24]
+  concrete initial registers: [bx_inst_0__q=bits[8]:211]
+  stimulus trace: [en := bits[1]:0, tick!(), en := bits[1]:1, tick!(rst: true), tick!()]"#
+            ),
+            "{block_backend:?}"
+        );
     }
     Ok(())
 }

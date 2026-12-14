@@ -1495,6 +1495,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 name: name.clone(),
                 public: template.public,
                 derives_to_bits: template.derives_to_bits,
+                derives_from_bits: template.derives_from_bits,
                 fields,
                 value_parametrics: Vec::new(),
                 type_params: Vec::new(),

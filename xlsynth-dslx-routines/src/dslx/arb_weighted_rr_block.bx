@@ -4,7 +4,7 @@
 #![allow(block_reset_signal)]
 
 use arb_rr::arb_rr_init;
-use arb_weighted_rr::{State, arb_weighted_rr_init, arb_weighted_rr_step, weight_width};
+use arb_weighted_rr::{State, arb_weighted_rr_init, transfer, weight_width};
 
 pub struct Output<N: u32> { grant: bits[N] }
 
@@ -19,15 +19,16 @@ pub block arb_weighted_rr_core<N: u32, MAX_WEIGHT: u32, MAX_ACCUMULATED_WEIGHT: 
     reg accumulated_weight: bits[weight_width(MAX_ACCUMULATED_WEIGHT)][N] =
         zero!<bits[weight_width(MAX_ACCUMULATED_WEIGHT)][N]>();
     let state = State<N, MAX_ACCUMULATED_WEIGHT> { last_grant, accumulated_weight };
-    let (grant, next) = arb_weighted_rr_step<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
-        state, false, enable_priority_update, request, request_weight);
+    let (grant, next) = transfer<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT, USE_PAIRWISE_ARB>(
+        state, enable_priority_update, request, request_weight);
     last_grant := next.last_grant;
     accumulated_weight := next.accumulated_weight;
     (state, grant)
 }
 
 // A single requester passes straight through. Larger arbiters store the
-// previous grant and a service balance for each lane.
+// previous grant and a service balance for each lane. The explicit reset
+// port keeps the same interface for the combinational specialization.
 #[allow(combinational_block)]
 pub block br_arb_weighted_rr<N: u32 = {1}, MAX_WEIGHT: u32 = {1},
                              MAX_ACCUMULATED_WEIGHT: u32 = {MAX_WEIGHT}, USE_PAIRWISE_ARB: bool = {false}>

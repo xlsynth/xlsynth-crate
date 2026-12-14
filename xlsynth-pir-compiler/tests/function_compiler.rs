@@ -4,8 +4,8 @@ use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::{
-    AssumptionFailureKind, CompilerError, ExecutionContext, ExecutionOptions,
-    NativeTupleFieldLayout, NativeValueLayout, PirFunctionCompiler, ScalarLayout, WideBitsLayout,
+    CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
+    PirFunctionCompiler, ScalarLayout, WideBitsLayout,
 };
 
 fn compile(ir: &str) -> PirFunctionCompiler {
@@ -1439,11 +1439,11 @@ fn f(index: bits[2] id=1) -> bits[3] {
 }
 
 #[test]
-fn statically_safe_assumed_in_bounds_nodes_do_not_create_event_sites() {
+fn unused_marked_array_accesses_do_not_create_event_sites() {
     let compiler = compile(
         r#"package test
 
-fn f(a: bits[8][4] id=1, v: bits[8] id=2, i: bits[2] id=3) -> bits[8] {
+fn f(a: bits[8][4] id=1, v: bits[8] id=2, i: bits[3] id=3) -> bits[8] {
   dead_index: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=4)
   dead_update: bits[8][4] = array_update(a, v, indices=[i], assumed_in_bounds=true, id=5)
   ret out: bits[8] = identity(v, id=6)
@@ -1455,47 +1455,63 @@ fn f(a: bits[8][4] id=1, v: bits[8] id=2, i: bits[2] id=3) -> bits[8] {
 }
 
 #[test]
-fn assumed_in_bounds_array_violations_accumulate_for_retained_graph_nodes() {
+fn selecting_a_marked_out_of_bounds_read_returns_the_last_element() {
+    let package = Parser::new(
+        r#"package test
+
+fn f(en: bits[1] id=1, a: bits[8][2] id=2, i: bits[2] id=3) -> bits[8] {
+  bad: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=4)
+  zero: bits[8] = literal(value=0, id=5)
+  ret out: bits[8] = sel(en, cases=[zero, bad], id=6)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let function = package.get_fn("f").unwrap();
+    let compiler = PirFunctionCompiler::compile(function).unwrap();
+    for (en, expected) in [(false, 0), (true, 29)] {
+        let args = [IrValue::bool(en), array(8, &[17, 29]), bits(2, 3)];
+        let FnEvalResult::Success(interpreted) = eval_fn(function, &args) else {
+            panic!("marked read failed in the interpreter for en={en}");
+        };
+        let compiled = compiler
+            .run_ir_values_with_events(&args, ExecutionOptions::collect_all())
+            .unwrap();
+        assert_eq!(interpreted.value, bits(8, expected));
+        assert_eq!(compiled.value, interpreted.value);
+        assert!(compiled.events.assumption_failures.is_empty());
+        assert!(compiled.events.assertion_failures.is_empty());
+    }
+}
+
+#[test]
+fn marked_array_accesses_clamp_reads_and_ignore_out_of_bounds_writes() {
     let compiler = compile(
         r#"package test
 
-fn f(a: bits[8][2] id=1, v: bits[8] id=2, i: bits[2] id=3) -> bits[8] {
-  dead_index: bits[8] = array_index(a, indices=[i], assumed_in_bounds=true, id=4)
-  dead_update: bits[8][2] = array_update(a, v, indices=[i], assumed_in_bounds=true, id=5)
-  ret out: bits[8] = identity(v, id=6)
+fn f(a: bits[8][2][2] id=1, v: bits[8] id=2, i: bits[65] id=3) -> bits[8] {
+  updated: bits[8][2][2] = array_update(a, v, indices=[i, i], assumed_in_bounds=true, id=4)
+  row: bits[8][2] = array_index(updated, indices=[i], assumed_in_bounds=true, id=5)
+  ret out: bits[8] = array_index(row, indices=[i], assumed_in_bounds=true, id=6)
 }
 "#,
     );
-    let values = array(8, &[10, 11]);
-    let in_bounds = compiler
-        .run_ir_values_with_events(
-            &[values.clone(), bits(8, 99), bits(2, 1)],
-            ExecutionOptions::collect_all(),
-        )
-        .expect("in-bounds execution");
-    assert!(in_bounds.events.assumption_failures.is_empty());
-
-    let out_of_bounds = compiler
-        .run_ir_values_with_events(
-            &[values, bits(8, 99), bits(2, 3)],
-            ExecutionOptions::collect_all(),
-        )
-        .expect("out-of-bounds execution remains safe");
-    assert_eq!(out_of_bounds.value, bits(8, 99));
-    assert_eq!(
-        sorted(
-            out_of_bounds
-                .events
-                .assumption_failures
-                .iter()
-                .map(|failure| (failure.node_text_id, failure.kind))
-                .collect::<Vec<_>>()
-        ),
-        vec![
-            (4, AssumptionFailureKind::ArrayIndexOutOfBounds),
-            (5, AssumptionFailureKind::ArrayUpdateOutOfBounds),
-        ]
-    );
+    assert!(compiler.metadata().event_sites.is_empty());
+    let values =
+        IrValue::parse_typed("[[bits[8]:10, bits[8]:11], [bits[8]:12, bits[8]:13]]").unwrap();
+    for (index, expected) in [("bits[65]:1", 99), ("bits[65]:0x10000000000000000", 13)] {
+        let args = [
+            values.clone(),
+            bits(8, 99),
+            IrValue::parse_typed(index).unwrap(),
+        ];
+        let result = compiler
+            .run_ir_values_with_events(&args, ExecutionOptions::collect_all())
+            .unwrap();
+        assert_eq!(result.value, bits(8, expected));
+        assert!(result.events.assumption_failures.is_empty());
+    }
 }
 
 #[test]

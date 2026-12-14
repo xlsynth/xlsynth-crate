@@ -749,7 +749,23 @@ impl IrValue {
     /// element types of empty arrays. Callers can compare the parsed type
     /// against their interface to diagnose any mismatches.
     pub fn parse_typed_with_hint(text: &str, hint: Option<&Type>) -> Result<Self, ValueError> {
-        let mut parser = TypedValueParser::new(text);
+        Self::parse_typed_with_limits(text, hint, usize::MAX, usize::MAX)
+    }
+
+    /// Bound recursive aggregate parsing and the total bit storage requested
+    /// by typed literals, including widths encoded in a few decimal digits.
+    pub fn parse_typed_with_limits(
+        text: &str,
+        hint: Option<&Type>,
+        max_depth: usize,
+        max_bits: usize,
+    ) -> Result<Self, ValueError> {
+        let mut parser = TypedValueParser {
+            text,
+            offset: 0,
+            remaining_depth: max_depth,
+            remaining_bits: max_bits,
+        };
         let value = parser.parse_value(hint)?;
         parser.skip_whitespace();
         if !parser.is_at_end() {
@@ -1003,18 +1019,26 @@ fn group_from_right(digits: &str) -> String {
 struct TypedValueParser<'a> {
     text: &'a str,
     offset: usize,
+    remaining_depth: usize,
+    remaining_bits: usize,
 }
 
 impl<'a> TypedValueParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self { text, offset: 0 }
-    }
-
     fn parse_value(&mut self, hint: Option<&Type>) -> Result<IrValue, ValueError> {
         self.skip_whitespace();
         match self.peek_char() {
-            Some('[') => self.parse_array(hint),
-            Some('(') => self.parse_tuple(hint),
+            Some(c @ ('[' | '(')) => {
+                self.remaining_depth = self.remaining_depth.checked_sub(1).ok_or_else(|| {
+                    ValueError("typed value exceeds the nesting limit".to_owned())
+                })?;
+                let result = if c == '[' {
+                    self.parse_array(hint)
+                } else {
+                    self.parse_tuple(hint)
+                };
+                self.remaining_depth += 1;
+                result
+            }
             Some(_) if self.remaining().starts_with("token") => {
                 self.offset += "token".len();
                 Ok(IrValue::Token)
@@ -1088,6 +1112,10 @@ impl<'a> TypedValueParser<'a> {
         let width = width_text
             .parse::<usize>()
             .map_err(|error| ValueError(format!("invalid bits width {width_text:?}: {error}")))?;
+        self.remaining_bits = self
+            .remaining_bits
+            .checked_sub(width)
+            .ok_or_else(|| ValueError("typed value exceeds the bit storage limit".to_owned()))?;
         self.expect_char(']')?;
         self.expect_char(':')?;
         self.skip_whitespace();

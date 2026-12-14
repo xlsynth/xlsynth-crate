@@ -1021,6 +1021,14 @@ impl Builder<FunctionState> {
         if self.graph.nodes.len() != self.state.params.len() + 1 {
             return Err(BuilderError::ParameterAfterBody);
         }
+        self.append_param(name, ty)
+    }
+
+    /// Extends the function signature even after body nodes have been built.
+    /// This lets an unrolled proof introduce fresh symbolic inputs on demand.
+    /// Signature order follows insertion order and existing references stay
+    /// valid.
+    pub fn append_param(&mut self, name: &str, ty: Type) -> Result<BValue, BuilderError> {
         self.check_node_name(name, None)?;
         checked_flat_width(&ty)?;
         let node = NodeRef {
@@ -1774,6 +1782,23 @@ mod tests {
         assert_eq!(sum.node.index, 3);
         let function = builder.build(sum).unwrap();
         assert_eq!(evaluate(&function, &[bits(4, 3), bits(5, 0)]), bits(4, 6));
+    }
+
+    #[test]
+    fn parameters_appended_during_construction_roundtrip_in_signature_order() {
+        let mut builder = FnBuilder::new("late_input");
+        let a = builder.param("a", Type::Bits(4)).unwrap();
+        let twice = builder.add(a, a).unwrap();
+        let b = builder.append_param("b", Type::Bits(4)).unwrap();
+        let result = builder.sub(twice, b).unwrap();
+        let b_ref = builder.node(b).unwrap();
+        let function = builder.build(result).unwrap();
+        assert_eq!(function.params[1], b_ref);
+        let parsed = Parser::new(&function.to_string()).parse_fn().unwrap();
+        for f in [&function, &parsed] {
+            verify_function(f).unwrap();
+            assert_eq!(evaluate(f, &[bits(4, 3), bits(4, 1)]), bits(4, 5));
+        }
     }
 
     #[test]

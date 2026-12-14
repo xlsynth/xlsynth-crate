@@ -1,4 +1,4 @@
-# PIR Function Compiler vs Evaluator Fuzz Targets
+# PIR Compiler vs Evaluator Fuzz Targets
 
 Target name: `fuzz_pir_function_compiler_eval_equiv`
 
@@ -49,8 +49,8 @@ extension results such as `ext_normalize_left` and XLS partial-product
 multiply tuples, along with `after_all`, `cover`, `assert`, and `trace`.
 Generated packages may map unary functions over aggregate elements and use
 aggregate-valued `counted_for` carries.
-Generated array operations also exercise `assumed_in_bounds=true` and compare
-reported out-of-bounds assumption violations.
+Generated array operations also exercise `assumed_in_bounds=true`. Out-of-range
+reads must still clamp and out-of-range updates must leave the array unchanged.
 Observable event results are compared as unordered multisets because independent
 event nodes are not semantically ordered unless their token dependencies require it.
 Each compiled graph is exercised with 32 reproducible argument sets from the
@@ -61,7 +61,7 @@ Main additional failure modes surfaced:
 - Incorrect native array stride or `#[repr(C)]`-compatible tuple field layout.
 - Incorrect scratch materialization or recursive copying of aggregate values.
 - Incorrect out-of-bounds semantics for native array slice/update/index nodes.
-- Divergent assertion, assumption-violation, trace, or cover callback behavior.
+- Divergent assertion, trace, or cover callback behavior.
 
 Target name: `fuzz_pir_function_compiler_wide_eval_equiv`
 
@@ -78,7 +78,7 @@ periodically sampling the full wide range, so it exercises mixed narrow/wide
 graphs as well as genuinely large values. It also generates token-based
 `after_all`, `cover`, `assert`, and `trace` nodes and compares their observable
 runtime results. It also generates `assumed_in_bounds=true` array operations
-and compares reported out-of-bounds violations. The target enables every
+with the ordinary out-of-range semantics. The target enables every
 operation provided by the random PIR function generator, including
 `map` over arrays of wide values and `counted_for`.
 Each compiled graph is exercised with 32 reproducible argument sets from the
@@ -92,4 +92,27 @@ Main additional failure modes surfaced:
 - Incorrect runtime-helper semantics for wide multiply, divide, shifts,
   dynamic bit updates, encoding operations, or extension operations.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
-- Divergent assertion, assumption-violation, trace, or cover callback behavior involving wide data.
+- Divergent assertion, trace, or cover callback behavior involving wide data.
+
+## `fuzz_pir_block_compiler_eval_equiv`
+
+Run from `xlsynth-pir-compiler`.
+
+```bash
+cargo +nightly fuzz run --sanitizer none fuzz_pir_block_compiler_eval_equiv
+```
+
+This target generates synchronous blocks with feedback or pipeline registers,
+optional helper calls, load enables, resets, and scalar or aggregate values.
+The first eight input bytes seed the initial register values and 32 cycles of
+[mixed input vectors](../../FUZZ.md#shared-concrete-input-sampling). The remaining
+bytes select the topology and generate the package.
+
+Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
+a persistent `PreparedBlockInstance::tick` advance independently. The target
+compares pre-edge outputs, committed registers, traces, and coverage on every
+cycle. It also checks that settling between edges produces the expected
+outputs without changing registers. Failed assertions must produce the same
+diagnostics and leave the last outputs and register state intact. This catches
+incorrect native lowering and register updates even when the affected
+register never reaches an output.

@@ -480,7 +480,7 @@ pub mod native_aot_tests {
         const SCRATCH_BYTE_COUNT: usize = 2;
         const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
-            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![EventSiteMetadata { node_text_id: 5, kind: EventKind::Assumption(AssumptionFailureKind::ArrayUpdateOutOfBounds), label: None, message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 4, kind: EventKind::Assumption(AssumptionFailureKind::ArrayIndexOutOfBounds), label: None, message: None, format: None, verbosity: 0, operand_layouts: vec![] }] });
+            LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
         fn ensure_runtime_symbols_linked() {
             std::hint::black_box([

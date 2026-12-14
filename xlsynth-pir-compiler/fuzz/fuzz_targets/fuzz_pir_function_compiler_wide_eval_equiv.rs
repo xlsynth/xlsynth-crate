@@ -131,23 +131,10 @@ fuzz_target!(|data: &[u8]| {
                     ),
                     "PIR compiler/evaluator wide assertion mismatch\nIR:\n{ir_text}\nargs={args:?}"
                 );
-                assert_eq!(
-                    sorted(
-                        actual
-                            .events
-                            .assumption_failures
-                            .iter()
-                            .map(|failure| (failure.node_text_id, format!("{:?}", failure.kind)))
-                            .collect()
-                    ),
-                    sorted(
-                        expected
-                            .assumption_failures
-                            .iter()
-                            .map(|failure| (failure.node_text_id, format!("{:?}", failure.kind)))
-                            .collect()
-                    ),
-                    "PIR compiler/evaluator wide assumption mismatch\nIR:\n{ir_text}\nargs={args:?}"
+                assert!(
+                    actual.events.assumption_failures.is_empty()
+                        && expected.assumption_failures.is_empty(),
+                    "concrete execution unexpectedly reported assumption failures\nIR:\n{ir_text}\nargs={args:?}"
                 );
                 assert_eq!(
                     sorted(

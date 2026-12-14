@@ -9,12 +9,9 @@ pub struct Output<W: u32> { rd_data_valid: bool, rd_data: bits[W] }
 /// An asserted read or write requires an in-range address. At an in-range
 /// address, rd_data is driven even on idle reads.
 ///
-/// BYPASS forwards a matching valid write to the read port in the same
-/// cycle, including during reset. RESET_MEM gives synchronous reset priority
-/// over writes to the stored words. With RESET_MEM disabled, writes proceed
-/// during reset and an unwritten word has arbitrary contents.
-pub fn ram_flops_step<D: u32, W: u32, BYPASS: bool = {false}, RESET_MEM: bool = {false}>
-    (mem: bits[W][D], rst: bool, wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W],
+/// BYPASS forwards a matching valid write to the read port in the same step.
+pub fn transfer<D: u32, W: u32, BYPASS: bool = {false}>
+    (mem: bits[W][D], wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W],
      rd_addr_valid: bool, rd_addr: bits[ceillog2(D)]) -> (Output<W>, bits[W][D]) {
     const_assert!(D >= 2 && W >= 1);
     let rd_data = if BYPASS && wr_valid && wr_addr == rd_addr {
@@ -25,12 +22,17 @@ pub fn ram_flops_step<D: u32, W: u32, BYPASS: bool = {false}, RESET_MEM: bool = 
         // An idle read can carry an unused address encoding.
         0
     };
-    let next = if RESET_MEM && rst {
-        zero!<bits[W][D]>()
-    } else if wr_valid && (wr_addr as u32) < D {
-        update(mem, wr_addr, wr_data)
-    } else {
-        mem
-    };
+    let next = if wr_valid && (wr_addr as u32) < D { update(mem, wr_addr, wr_data) } else { mem };
     (Output<W> { rd_data_valid: rd_addr_valid, rd_data }, next)
+}
+
+/// Compatibility entry point for callers modeling synchronous array reset.
+/// Reset takes priority over writes only with RESET_MEM. Read and bypass
+/// outputs remain live. New BX blocks can use transfer and own reset locally.
+pub fn ram_flops_step<D: u32, W: u32, BYPASS: bool = {false}, RESET_MEM: bool = {false}>
+    (mem: bits[W][D], rst: bool, wr_valid: bool, wr_addr: bits[ceillog2(D)], wr_data: bits[W],
+     rd_addr_valid: bool, rd_addr: bits[ceillog2(D)]) -> (Output<W>, bits[W][D]) {
+    let (ports, next) =
+        transfer<D, W, BYPASS>(mem, wr_valid, wr_addr, wr_data, rd_addr_valid, rd_addr);
+    (ports, if RESET_MEM && rst { zero!<bits[W][D]>() } else { next })
 }
