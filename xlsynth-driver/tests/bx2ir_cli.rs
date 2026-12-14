@@ -1530,6 +1530,101 @@ block counter(clk, x: u8) -> Outputs {
     Ok(())
 }
 
+/// Both commands must reuse the register even when importing it changes its
+/// IR symbol and assertion location. The update and predicate must still match.
+#[test]
+fn lean_projects_share_a_checked_child_with_saved_ir() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let reg = r#"pub block Reg(clk, d: bool) -> bool {
+    reg q: bool = false;
+    assert!(d, "valid");
+    q := d;
+    q
+}"#;
+    let parent = r#"use ip::parts;
+pub block Parent(clk, x: bool) -> bool {
+    let stage = parts::Reg(x);
+    stage
+}"#;
+    fs::create_dir(root.join("ip"))?;
+    fs::write(root.join("ip/parts.bx"), reg)?;
+    fs::write(root.join("design.bx"), parent)?;
+    stdout(
+        root,
+        &[
+            "bx-to-lean",
+            "ip/parts.bx",
+            "--project-dir=lean",
+            "--bx-module=ip.parts",
+        ],
+    )?;
+    let project = root.join("lean");
+    let reg_path = project.join("XlsRaw/Reg.lean");
+    let raw_reg = fs::read_to_string(&reg_path)?;
+    let typed_reg = fs::read(project.join("XlsTyped/Reg.lean"))?;
+    assert!(!project.join("XlsRaw/Parent.lean").exists());
+
+    let saved = stdout(root, &["bx2ir", "design.bx"])?;
+    let package = Parser::new(&saved).parse_and_validate_package()?;
+    let linked = &package.get_top_block().unwrap().instantiations[0].block;
+    fs::write(root.join("saved.ir"), &saved)?;
+    fs::write(root.join("leaf.lean"), "keep")?;
+    let single = driver(
+        root,
+        &["ir-block-to-lean", "saved.ir", "--output=leaf.lean"],
+    )?;
+    assert!(!single.status.success());
+    assert!(String::from_utf8(single.stderr)?.contains("--project-dir"));
+    assert_eq!(fs::read_to_string(root.join("leaf.lean"))?, "keep");
+
+    let save_ir = [
+        "ir-block-to-lean",
+        "saved.ir",
+        "--project-dir=lean",
+        "--block-name",
+    ];
+    let collision = driver(
+        root,
+        &[&save_ir[..], &[&format!("{linked}=Parent")]].concat(),
+    )?;
+    assert!(!collision.status.success());
+    assert!(!project.join("XlsRaw/Parent.lean").exists());
+    stdout(root, &[&save_ir[..], &[&format!("{linked}=Reg")]].concat())?;
+    assert!(project.join("XlsRaw/Parent.lean").is_file());
+    let save_bx = ["bx-to-lean", "design.bx", "--project-dir=lean"];
+    stdout(root, &save_bx)?;
+    assert!(project.join("XlsTyped/Parent.lean").is_file());
+    assert!(saved.contains("assertion failed at"));
+    assert!(
+        raw_reg
+            .lines()
+            .any(|line| line.trim_start().starts_with("-- index=")
+                && line.ends_with("; label=valid"))
+    );
+
+    // Parent's own equations still match. Its imported dependency does not.
+    fs::write(
+        root.join("design.bx"),
+        format!("{parent}\nblock Second(clk, x: bool) -> bool {{ let p = Parent(x); p }}"),
+    )?;
+    for changed_reg in [
+        reg.replace("q := d;", "q := !d;"),
+        reg.replace("assert!(d,", "assert!(q,"),
+    ] {
+        fs::write(root.join("ip/parts.bx"), changed_reg)?;
+        let changed = driver(root, &[&save_bx[..], &["--top=Second"]].concat())?;
+        assert!(!changed.status.success());
+        let diagnostic = String::from_utf8(changed.stderr)?;
+        assert!(diagnostic.contains("Reg.lean"), "{diagnostic}");
+        assert_eq!(fs::read_to_string(&reg_path)?, raw_reg);
+        assert_eq!(fs::read(project.join("XlsTyped/Reg.lean"))?, typed_reg);
+        assert!(!project.join("XlsRaw/Second.lean").exists());
+        assert!(!project.join("XlsTyped/Second.lean").exists());
+    }
+    Ok(())
+}
+
 #[test]
 fn ambiguous_and_missing_top_fail_without_emitting_ir() -> Result<()> {
     let directory = tempfile::tempdir()?;

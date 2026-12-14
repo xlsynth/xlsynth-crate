@@ -251,7 +251,7 @@ pub struct CompiledModule {
     /// Original module subjects in the frozen DSLX import graph, including
     /// unused imports.
     pub imported_modules: BTreeSet<String>,
-    /// DSLX annotations for the written BX types and their concrete instances.
+    /// Written DSLX annotations and checked BX struct specialization bindings.
     pub imported_structs: LinkedStructs,
 }
 
