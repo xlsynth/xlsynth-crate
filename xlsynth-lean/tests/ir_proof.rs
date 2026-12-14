@@ -780,6 +780,48 @@ theorem equivalent : Target.Equivalent := by
     assert!(model.contains("IR.joinAt"));
 }
 
+// The negated parameter on the right briefly adds a live wire. Grouping
+// should still restart at the same reused sum on both sides.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_an_operator_at_an_isolated_fanout() {
+    let mut prefix =
+        String::from("package p\ntop fn f(v2: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n");
+    for id in 3..=258 {
+        let prev = id - 1;
+        writeln!(prefix, "  v{id}: bits[8] = xor(v{prev}, v2, k, id={id})").unwrap();
+    }
+    let left = format!(
+        "{prefix}  sum: bits[8] = add(v258, k, id=259)
+  ret out: bits[8] = add(sum, sum, id=260)
+}}"
+    );
+    let right = format!(
+        "{prefix}  nk: bits[8] = neg(k, id=259)
+  sum: bits[8] = sub(v258, nk, id=260)
+  ns: bits[8] = neg(sum, id=261)
+  ret out: bits[8] = sub(sum, ns, id=262)
+}}"
+    );
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+#guard Generated.Lhs.eval 254 3 == (2 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (2 : BitVec 8)
+
+private theorem law : @BitVec.add 8 = (fun x y => BitVec.sub x (-y)) := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.neg_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  xls_congr law
+"#;
+    let model = check_model_equivalence(&left, &right, proof, "equivalent");
+    // Four full groups, then a leaf for each addition.
+    assert!(model.contains("xls_segment_0_6"));
+}
+
 // Verifies: Opening a partitioned selection exposes the same calculation
 // as a short function sharing its literals. The period of three differs from
 // the 32-entry chunk size, so swapping adjacent pieces changes the result.

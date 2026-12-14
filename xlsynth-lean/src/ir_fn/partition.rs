@@ -30,25 +30,92 @@ pub(super) const MAX_LEAF_OPERATIONS: usize = 160;
 // displace subsequent cuts.
 pub(super) const GROUPS_PER_LEAF: usize = 64;
 
-fn function_leaves(f: &IrFn, operations: &[NodeRef], uses: &[usize]) -> Vec<Vec<NodeRef>> {
+const LOCAL_LEAVES: usize = 4;
+
+/// A single-use unary operation or constructor can share its neighbor's group.
+fn paired(payload: &P, uses: usize, arity: impl FnOnce() -> usize) -> bool {
+    uses == 1 && (matches!(payload, P::Tuple(_) | P::Array(_)) || arity() == 1)
+}
+
+/// Count the uses in this topological order. A computed wire becomes live
+/// at its last read and leaves the live set at its definition.
+struct WireUses {
+    counts: Vec<usize>,
+    peak: usize,
+    restarts: Vec<usize>,
+}
+
+fn wire_uses(f: &IrFn, operations: &[NodeRef]) -> WireUses {
+    let mut counts = vec![0; f.nodes.len()];
+    let result = f.ret_node_ref.unwrap();
+    counts[result.index] = 1;
+    let mut live = usize::from(!matches!(f.get_node(result).payload, P::Param));
+    let mut peak = live;
+    let mut restarts = Vec::new();
+    let mut pending = None;
+    for (i, &op) in operations.iter().enumerate().rev() {
+        let uses = counts[op.index];
+        let payload = &f.get_node(op).payload;
+        let args = operands(payload);
+        // Repeated subgraphs often pass one result to several operations
+        // in the next copy. Restart there so a partial leaf at the end of
+        // the first copy does not shift the cuts in every following copy.
+        if live == 1 && uses > 1 {
+            pending = Some((i + 1, 0));
+        }
+        // Each candidate starts a fresh count, even if the last gap was
+        // short. Dense sequences of small joins keep their ordinary cuts.
+        if let Some((end, groups)) = &mut pending
+            && !paired(payload, uses, || args.len())
+        {
+            *groups += 1;
+            if *groups > LOCAL_LEAVES * GROUPS_PER_LEAF {
+                restarts.push(*end);
+                pending = None;
+            }
+        }
+        live -= usize::from(uses != 0);
+        for arg in args {
+            if counts[arg.index] == 0 && !matches!(f.get_node(arg).payload, P::Param | P::Nil) {
+                live += 1;
+            }
+            counts[arg.index] += 1;
+        }
+        peak = peak.max(live);
+    }
+    restarts.reverse();
+    WireUses {
+        counts,
+        peak,
+        restarts,
+    }
+}
+
+fn function_leaves(
+    f: &IrFn,
+    operations: &[NodeRef],
+    uses: &[usize],
+    restarts: &[usize],
+) -> Vec<Vec<NodeRef>> {
     let mut leaves = Vec::new();
     let mut leaf = Vec::new();
     let mut groups = 0;
-    for &op in operations {
+    let mut cuts = restarts.iter().copied().peekable();
+    for (i, &op) in operations.iter().enumerate() {
         let payload = &f.get_node(op).payload;
         // Pack each ready vector before the cut. Count a single-use
         // constructor with its inputs, but still charge for joins.
-        let single_use = uses[op.index] == 1;
-        let constructor = single_use && matches!(payload, P::Tuple(_) | P::Array(_));
+        let paired = paired(payload, uses[op.index], || operands(payload).len());
+        let constructor = paired && matches!(payload, P::Tuple(_) | P::Array(_));
         let vector = matches!(payload, P::Array(_) | P::ArrayConcat(_));
-        if leaf.len() == MAX_LEAF_OPERATIONS
+        if cuts.next_if_eq(&i).is_some()
+            || leaf.len() == MAX_LEAF_OPERATIONS
             || (groups >= GROUPS_PER_LEAF && !vector && !constructor)
         {
             leaves.push(std::mem::take(&mut leaf));
             groups = 0;
         }
         leaf.push(op);
-        let paired = constructor || (single_use && operands(payload).len() == 1);
         if !paired {
             groups += 1;
         }
@@ -62,7 +129,7 @@ fn function_leaves(f: &IrFn, operations: &[NodeRef], uses: &[usize]) -> Vec<Vec<
 /// Count each value once at its producer, regardless of how many later
 /// leaves read it. Stop considering this layout beyond four bounded leaves.
 fn prefer_local_bindings(f: &IrFn, leaves: &[Vec<NodeRef>], uses: &[usize]) -> bool {
-    if !(2..=4).contains(&leaves.len()) {
+    if !(2..=LOCAL_LEAVES).contains(&leaves.len()) {
         return false;
     }
     let mut uses = uses.to_vec();
@@ -178,7 +245,7 @@ fn chains(f: &IrFn, ops: &[NodeRef], uses: &[usize]) -> Option<Vec<Chain>> {
         }
         end = end.max(start + 1);
         let leaves = if end - start > GROUPS_PER_LEAF {
-            function_leaves(f, &ops[start..end], uses)
+            function_leaves(f, &ops[start..end], uses, &[])
         } else {
             Vec::new()
         };
@@ -604,21 +671,16 @@ pub(super) fn emit(
     let f = scheduled.as_ref();
     let export = Export { f, callee };
     let result = f.ret_node_ref.unwrap();
-    let mut uses = vec![0; f.nodes.len()];
-    uses[result.index] += 1;
-    for &op in ops {
-        for arg in operands(&f.get_node(op).payload) {
-            uses[arg.index] += 1;
-        }
-    }
+    let mut wires = wire_uses(f, ops);
     // Keep calls visible in short callers and outline long recurrences.
     // For other functions, decide below whether to keep the bindings local.
-    if let Some(chains) = chains(f, ops, &uses)
+    if let Some(chains) = chains(f, ops, &wires.counts)
         && (!chains.is_empty()
             || ops
                 .iter()
                 .any(|&r| matches!(f.get_node(r).payload, P::Invoke { .. } | P::Map { .. })))
     {
+        drop(wires);
         let mut body = header.to_owned();
         let mut first = 0;
         for chain in chains {
@@ -645,27 +707,37 @@ pub(super) fn emit(
         export.plain(&mut body, &ops[first..])?;
         writeln!(out, "{body}  {}\n", export.local(result)).unwrap();
     } else {
-        let mut leaves = function_leaves(f, ops, &uses);
-        if leaves.len() == 1 || prefer_local_bindings(f, &leaves, &uses) {
-            out.push_str(header);
-            return export.local_body(out, ops, result);
+        let mut layout = None;
+        if ops.len() <= LOCAL_LEAVES * MAX_LEAF_OPERATIONS {
+            let leaves = function_leaves(f, ops, &wires.counts, &[]);
+            if leaves.len() == 1 || prefer_local_bindings(f, &leaves, &wires.counts) {
+                out.push_str(header);
+                return export.local_body(out, ops, result);
+            }
+            if wires.restarts.is_empty() {
+                layout = Some(leaves);
+            }
         }
         // Expanded arrays already have a schedule. For other pure graphs,
         // try to avoid large products by computing values near their uses.
         // Operand order can make that traversal worse, so only switch if
         // it brings the entire live set within the ordinary group width.
         if matches!(scheduled, Cow::Borrowed(_))
-            && has_wide_live_set(f, ops)
+            && wires.peak > GROUPS_PER_LEAF
             && !ops
                 .iter()
                 .any(|&op| is_observable_effect_root(&f.get_node(op).payload))
         {
             let order = super::arrays::result_order(f, ops);
             if !has_wide_live_set(f, &order) {
-                leaves = function_leaves(f, &order, &uses);
+                drop(wires);
+                wires = wire_uses(f, &order);
+                layout = Some(function_leaves(f, &order, &wires.counts, &wires.restarts));
             }
         }
-        drop(uses);
+        let leaves =
+            layout.unwrap_or_else(|| function_leaves(f, ops, &wires.counts, &wires.restarts));
+        drop(wires);
         let term = export.segments(out, function, &leaves, result, None)?;
         writeln!(out, "{header}  {term}\n").unwrap();
     }
@@ -700,6 +772,78 @@ mod tests {
             ["a", "b", "c", "d"][i].to_string()
         });
         assert_eq!(bundle, "((a, c), (b, d))");
+    }
+
+    #[test]
+    fn restart_at_isolated_fanout_but_not_dense_or_bypassed_wires() {
+        let span = LOCAL_LEAVES * GROUPS_PER_LEAF;
+        let restarts = |prefix, bypass| {
+            let mut ir = String::from("package p\ntop fn f(x: bits[8] id=1) -> bits[8] {\n");
+            // A negated operand adds a node, but must not push a gap of
+            // exactly four leaves over the restart threshold.
+            ir.push_str("  nx: bits[8] = neg(x, id=2)\n");
+            let mut last = String::from("nx");
+            for i in 0..prefix + 2 * span {
+                let rhs = if i < prefix { "x" } else { last.as_str() };
+                writeln!(ir, "  v{i}: bits[8] = add({last}, {rhs}, id={})", i + 3).unwrap();
+                last = format!("v{i}");
+            }
+            let rhs = if bypass { "v0" } else { "x" };
+            writeln!(
+                ir,
+                "  ret out: bits[8] = xor({last}, {rhs}, id={})\n}}",
+                prefix + 2 * span + 3
+            )
+            .unwrap();
+            let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+            let (f, ops) = super::super::arrays::schedule(pkg.get_fn("f").unwrap()).unwrap();
+            let wires = wire_uses(&f, &ops);
+            assert_eq!(wires.peak, peak_live_wires(&f, &ops, usize::MAX));
+            wires.restarts
+        };
+        assert!(restarts(span, false).is_empty());
+        assert_eq!(restarts(span + 1, false), [span + 2]);
+        assert!(restarts(span + 2, true).is_empty());
+    }
+
+    #[test]
+    fn scheduling_wires_near_their_uses_exposes_two_restarts() {
+        let mut ir =
+            String::from("package p\ntop fn f(x: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n");
+        // In the source order, these wires bypass both reused results.
+        for id in 3..=67 {
+            writeln!(ir, "  v{id}: bits[8] = sub(x, k, id={id})").unwrap();
+        }
+        let mut last = "x".to_owned();
+        let mut id = 68;
+        // The second run starts with the first doubling.
+        for length in [257, 256] {
+            for _ in 0..length {
+                writeln!(ir, "  v{id}: bits[8] = xor({last}, x, k, id={id})").unwrap();
+                last = format!("v{id}");
+                id += 1;
+            }
+            writeln!(ir, "  v{id}: bits[8] = add({last}, {last}, id={id})").unwrap();
+            last = format!("v{id}");
+            id += 1;
+        }
+        for side in 3..=67 {
+            let ret = if side == 67 { "ret " } else { "" };
+            writeln!(ir, "  {ret}v{id}: bits[8] = sub({last}, v{side}, id={id})").unwrap();
+            last = format!("v{id}");
+            id += 1;
+        }
+        ir.push_str("}\n");
+
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let (f, ops) = super::super::arrays::schedule(pkg.get_fn("f").unwrap()).unwrap();
+        assert!(wire_uses(&f, &ops).restarts.is_empty());
+        let narrow = super::super::arrays::result_order(&f, &ops);
+        assert_eq!(wire_uses(&f, &narrow).restarts, [257, 514]);
+        let module = LeanModuleName::new("Repeated").unwrap();
+        let model = export_ir_function(&pkg, None, &module).unwrap();
+        // Five leaves per run and three for the final doubling and fold.
+        assert!(model.lean_source().contains("xls_segment_0_13"));
     }
 
     #[test]
