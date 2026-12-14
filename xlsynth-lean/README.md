@@ -764,6 +764,11 @@ compiled target to check the theorem, its defining module, and the wrapper's
 reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
 for allowed assumptions and the IR option to reject native checks.
 
+Vector packing combines ranges of elements, with index zero in the low
+bits as before. Proofs that relied on reducing `Packed.pack` directly to
+a fold may need to import `XlsynthLean.IRProof` and use
+`rw [XlsynthLean.IR.pack_vector_eq_foldr]`.
+
 Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
 XLS operations. Using `bv_decide` on remaining goals adds native checks
