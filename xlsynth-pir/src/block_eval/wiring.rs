@@ -33,7 +33,11 @@ fn constant(f: &Fn, n: NodeRef) -> Option<P> {
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;
-    eval_pure_if_supported(node, &values).map(P::Literal)
+    // The pure evaluator returns full-width products. Leave any required
+    // truncation or extension to the normal lowering for that operation.
+    eval_pure_if_supported(node, &values)
+        .filter(|value| value.type_() == node.ty)
+        .map(P::Literal)
 }
 
 // Limit both the width of newly flattened concats and the cost of searching
@@ -147,7 +151,24 @@ pub fn simplify_wiring(f: &mut Fn) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir_eval::eval_fn;
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn narrow_product_keeps_its_declared_width_for_the_next_add() {
+        let mut f = Parser::new(
+            r#"fn offset() -> bits[32] {
+  stride: bits[32] = literal(value=65537, id=1)
+  product: bits[32] = umul(stride, stride, id=2)
+  ret sum: bits[32] = add(product, stride, id=3)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let expected = eval_fn(&f, &[]);
+        simplify_wiring(&mut f);
+        assert_eq!(eval_fn(&f, &[]), expected);
+    }
 
     #[test]
     fn wide_computed_offset_into_concatenated_fields() {
