@@ -83,7 +83,7 @@ pub fn parse_xls_ir_package(source: &str) -> Result<ir::Package, ParseError> {
                 return Err(source_error());
             }
             let mut quoted = header.to_string();
-            quoted.extend(&dump.chars[dump.offset..]);
+            quoted.push_str(dump.rest());
             let package =
                 xlsynth::IrPackage::parse_ir(&quoted, None).map_err(|_| source_error())?;
             (package, Some(header.file_table))
@@ -187,8 +187,14 @@ impl FileTable {
     }
 }
 
+/// Reads successive items from an owned XLS IR source.
+///
+/// A parse error can consume input. Once the parser reaches the end of the
+/// source, a failed read leaves it there.
 pub struct Parser {
-    chars: Vec<char>,
+    source: String,
+    // Byte offset at a UTF-8 character boundary, including the end of the
+    // input.
     offset: usize,
     options: ParseOptions,
 }
@@ -1007,68 +1013,56 @@ impl Parser {
     }
 
     pub fn new_with_options(input: &str, options: ParseOptions) -> Self {
+        Self::with_source(input.to_owned(), options)
+    }
+
+    /// Create a parser with the default options, reusing the input allocation.
+    pub fn from_string(input: String) -> Self {
+        Self::with_source(input, ParseOptions::default())
+    }
+
+    fn with_source(source: String, options: ParseOptions) -> Self {
         Self {
-            chars: input.chars().collect(),
+            source,
             offset: 0,
             options,
         }
     }
 
-    fn rest(&self) -> String {
-        self.chars[self.offset..].iter().collect::<String>()
+    /// The complete original input, including text already parsed.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
-    fn rest_of_line(&self) -> String {
+    fn rest(&self) -> &str {
+        &self.source[self.offset..]
+    }
+
+    fn rest_of_line(&self) -> &str {
         let rest = self.rest();
-        if let Some(pos) = rest.find('\n') {
-            rest[..pos].to_string()
-        } else {
-            rest
-        }
+        rest.split_once('\n').map_or(rest, |(line, _)| line)
     }
 
-    fn current_line(&self) -> String {
-        let mut start = 0;
-        for i in (0..self.offset).rev() {
-            if self.chars[i] == '\n' {
-                start = i + 1;
-                break;
-            }
-        }
-        let mut end = self.chars.len();
-        for i in self.offset..self.chars.len() {
-            if self.chars[i] == '\n' {
-                end = i;
-                break;
-            }
-        }
-        self.chars[start..end].iter().collect::<String>()
+    fn current_line(&self) -> &str {
+        let start = self.source[..self.offset].rfind('\n').map_or(0, |i| i + 1);
+        &self.source[start..self.offset + self.rest_of_line().len()]
     }
 
     fn at_eof(&mut self) -> bool {
         self.drop_whitespace_and_comments();
-        self.offset >= self.chars.len()
+        self.rest().is_empty()
     }
 
     /// Drops a "//" style comment if one is present at the current
     /// offset. Returns `true` if a comment was found and removed, `false`
     /// otherwise.
     fn drop_comment(&mut self) -> bool {
-        if self.peek_is("//") {
-            // Consume the two '/' characters.
-            self.dropc().unwrap();
-            self.dropc().unwrap();
-            // Skip until end of line or EOF.
-            while let Some(c) = self.peekc() {
-                self.dropc().unwrap();
-                if c == '\n' {
-                    break;
-                }
-            }
-            true
-        } else {
-            false
+        if !self.peek_is("//") {
+            return false;
         }
+        let rest = self.rest();
+        self.offset += rest.find('\n').map_or(rest.len(), |i| i + 1);
+        true
     }
 
     /// Repeatedly removes whitespace and "//" comments so that parsing can
@@ -1086,24 +1080,21 @@ impl Parser {
     }
 
     fn drop_whitespace(&mut self) {
-        // Consume only ASCII whitespace characters: space, tab, CR, LF.
-        while let Some(c) = self.peekc() {
-            if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-                self.dropc().unwrap();
-            } else {
-                break;
-            }
+        while matches!(
+            self.rest().bytes().next(),
+            Some(b' ' | b'\t' | b'\r' | b'\n')
+        ) {
+            self.offset += 1;
         }
     }
-
     fn peekc(&self) -> Option<char> {
-        self.chars.get(self.offset).copied()
+        self.rest().chars().next()
     }
 
     fn popc(&mut self) -> Option<char> {
-        let c = self.peekc();
-        self.offset += 1;
-        c
+        let c = self.peekc()?;
+        self.offset += c.len_utf8();
+        Some(c)
     }
 
     fn dropc(&mut self) -> Result<(), ParseError> {
@@ -1116,36 +1107,30 @@ impl Parser {
 
     fn pop_identifier_or_error(&mut self, ctx: &str) -> Result<String, ParseError> {
         self.drop_whitespace_and_comments();
-        let mut identifier = String::new();
-        while let Some(c) = self.peekc() {
-            if identifier.is_empty() {
-                let is_valid_start = Self::is_ident_start(c);
-                if !is_valid_start {
-                    return Err(ParseError::new(format!(
-                        "in {} expected identifier, got {:?}; rest_of_line: {:?}",
-                        ctx,
-                        c,
-                        self.rest_of_line()
-                    )));
-                }
-                self.dropc()?;
-                identifier.push(c);
-            } else {
-                let is_valid_rest = Self::is_ident_rest(c);
-                if !is_valid_rest {
-                    return Ok(identifier);
-                }
-                self.dropc()?;
-                identifier.push(c);
-            }
-        }
-        if identifier.is_empty() {
+        let Some(first) = self.peekc() else {
             return Err(ParseError::new(format!(
                 "in {} expected identifier, got EOF",
                 ctx
             )));
+        };
+        if !Self::is_ident_start(first) {
+            return Err(ParseError::new(format!(
+                "in {} expected identifier, got {:?}; rest_of_line: {:?}",
+                ctx,
+                first,
+                self.rest_of_line()
+            )));
         }
-        Ok(identifier)
+        // Every accepted byte is ASCII, so scanning stops on a character
+        // boundary.
+        let start = self.offset;
+        self.offset += first.len_utf8();
+        self.offset += self
+            .rest()
+            .bytes()
+            .take_while(|&b| Self::is_ident_rest(b))
+            .count();
+        Ok(self.source[start..self.offset].to_owned())
     }
 
     fn pop_string_or_error(&mut self) -> Result<String, ParseError> {
@@ -1365,7 +1350,7 @@ impl Parser {
                 self.rest_of_line()
             )));
         }
-        Ok((kind, self.chars[start..self.offset].iter().collect()))
+        Ok((kind, self.source[start..self.offset].to_owned()))
     }
 
     /// Parses adjacent outer attributes before a function or block.
@@ -1728,36 +1713,21 @@ impl Parser {
     }
 
     fn peek_is(&self, s: &str) -> bool {
-        for (i, c) in s.chars().enumerate() {
-            let char_index = self.offset + i;
-            if char_index >= self.chars.len() {
-                return false;
-            }
-            if self.chars[char_index] != c {
-                return false;
-            }
-        }
-        true
+        self.rest().starts_with(s)
     }
 
     fn is_ident_start(c: char) -> bool {
-        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        c.is_ascii_alphabetic() || c == '_'
     }
 
-    fn is_ident_rest(c: char) -> bool {
-        Self::is_ident_start(c) || (c >= '0' && c <= '9')
+    fn is_ident_rest(b: u8) -> bool {
+        Self::is_ident_start(char::from(b)) || b.is_ascii_digit()
     }
 
     fn peek_keyword_is(&self, kw: &str) -> bool {
-        if !self.peek_is(kw) {
-            return false;
-        }
-        let next_index = self.offset + kw.len();
-        if next_index >= self.chars.len() {
-            return true;
-        }
-        let next_c = self.chars[next_index];
-        !Self::is_ident_rest(next_c)
+        self.rest()
+            .strip_prefix(kw)
+            .is_some_and(|tail| !tail.bytes().next().is_some_and(Self::is_ident_rest))
     }
 
     fn try_drop_keyword(&mut self, kw: &str) -> bool {
@@ -2002,10 +1972,10 @@ impl Parser {
     fn pop_xls_dumped_file_path(&mut self) -> Result<String, ParseError> {
         self.drop_or_error("\"")?;
         let start = self.offset;
-        while self.peekc().is_some() {
+        while let Some(c) = self.peekc() {
             let end = self.offset;
             if !self.peek_is("\"\n") {
-                self.offset += 1;
+                self.offset += c.len_utf8();
                 continue;
             }
             self.offset += 2;
@@ -2013,7 +1983,7 @@ impl Parser {
             // line before the first member. Other text still belongs to a
             // filename containing a quote immediately before a newline.
             if self.peekc().is_none() || self.peek_is("file_number ") {
-                return Ok(self.chars[start..end].iter().collect());
+                return Ok(self.source[start..end].to_owned());
             }
             if self.peek_is("\n") {
                 self.offset += 1;
@@ -2032,7 +2002,7 @@ impl Parser {
                     .iter()
                     .any(|prefix| self.peek_is(prefix))
                 {
-                    return Ok(self.chars[start..end].iter().collect());
+                    return Ok(self.source[start..end].to_owned());
                 }
             }
         }
@@ -4451,9 +4421,9 @@ impl Parser {
             if matches!(c, ' ' | '\t' | '\n' | '\r' | '#') || self.peek_is("//") {
                 break;
             }
-            self.offset += 1;
+            self.offset += c.len_utf8();
         }
-        let name: String = self.chars[start..self.offset].iter().collect();
+        let name = self.source[start..self.offset].to_owned();
         if !is_valid_package_name(&name) {
             return Err(ParseError::new(format!(
                 "expected identifier for package name, got {name:?}"
@@ -4710,6 +4680,22 @@ mod tests {
     use crate::IrFormatPreference;
 
     #[test]
+    fn owned_input_remains_available_after_parsing() {
+        let text = "// λ
+package example
+top fn main(x: bits[8] id=1) -> bits[8] {
+  ret y: bits[8] = identity(x, id=2)
+}
+";
+        let input = text.to_owned();
+        let allocation = input.as_ptr();
+        let mut parser = Parser::from_string(input);
+        parser.parse_and_verify_package().unwrap();
+        assert_eq!(parser.source(), text);
+        assert_eq!(parser.source().as_ptr(), allocation);
+    }
+
+    #[test]
     fn test_parse_simple_fn() {
         let _ = env_logger::builder().is_test(true).try_init();
         let input = "package simple_fn
@@ -4753,6 +4739,38 @@ fn bar(x: bits[8] id=3) -> bits[8] {
         let mut parser = Parser::new(input);
         let package = parser.parse_package().unwrap();
         assert_eq!(package.to_string(), input);
+    }
+
+    #[test]
+    fn truncated_file_name_leaves_the_parser_at_eof() {
+        let mut parser = Parser::new("package p\nfile_number 1 \"café");
+        let err = parser.parse_package().unwrap_err();
+        assert_eq!(err.msg, "unterminated quoted string");
+        let err = parser.parse_type().unwrap_err();
+        assert_eq!(err.msg, "unexpected start of type; rest_of_line: \"\"");
+    }
+
+    #[test]
+    fn type_error_reports_the_complete_offending_line() {
+        let mut parser = Parser::new("// previous\nbits[8é\ntoken");
+        let err = parser.parse_type().unwrap_err();
+        assert_eq!(err.msg, r#"expected "]"; line: "bits[8é""#);
+    }
+
+    #[test]
+    fn parse_member_after_unicode_dump_header() {
+        let mut parser = Parser::new(
+            r#"package p
+file_number 0 "café/界.x"
+
+fn f() -> bits[1] {
+  ret x: bits[1] = literal(value=0, id=1)
+}
+"#,
+        );
+        let header = parser.parse_xls_package_header().unwrap();
+        assert_eq!(header.file_table.id_to_path[&0], "café/界.x");
+        assert_eq!(parser.parse_function_declaration().unwrap().name, "f");
     }
 
     #[test]
