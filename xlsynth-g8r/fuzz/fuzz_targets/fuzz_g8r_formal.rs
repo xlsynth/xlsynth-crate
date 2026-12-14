@@ -65,7 +65,7 @@ fuzz_target!(|data: &[u8]| {
         .expect("generated package should retain its top function");
     let exported_source_ir = case
         .source_package
-        .emit_ir(IrFormat::XlsCompatible)
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
         .expect("generated PIR should export to standard XLS IR");
     let gate_pkg =
         gate2ir::gate_fn_to_pir(&case.gate_fn, "fuzz_g8r_formal_gate", &source_fn.get_type())

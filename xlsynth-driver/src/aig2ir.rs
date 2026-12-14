@@ -68,5 +68,5 @@ pub fn handle_aig2ir(matches: &clap::ArgMatches, _config: &Option<ToolchainConfi
         std::process::exit(2)
     });
 
-    println!("{}", ir_pkg.to_string());
+    println!("{}", crate::common::emit_ir(matches, &ir_pkg));
 }

@@ -22,7 +22,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
     };
 
     let exported = pkg
-        .emit_ir(IrFormat::XlsCompatible)
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
         .expect("export desugaring");
     assert!(
         !exported.contains("ext_nary_add"),

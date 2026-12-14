@@ -86,27 +86,48 @@ pub fn annotate_ranges_in_package_ir_text(
     ir_text: &str,
     top: Option<&str>,
 ) -> Result<String, String> {
+    annotate_ranges_in_package_ir_text_with_format(ir_text, top, ir::IrFormat::XLS_COMPATIBLE)
+}
+
+/// Compute ranges on ordinary XLS nodes and annotate the requested output
+/// using the original text IDs preserved by both extension lowerings.
+pub fn annotate_ranges_in_package_ir_text_with_format(
+    ir_text: &str,
+    top: Option<&str>,
+    format: ir::IrFormat,
+) -> Result<String, String> {
     // Parse with PIR for formatting and to get stable node `text_id`s.
     let mut parser = ir_parser::Parser::new(ir_text);
-    let mut pir_package = parser
+    let mut output = parser
         .parse_and_validate_package()
         .map_err(|e| format!("PIR parse/validate failed: {e}"))?;
-
-    // libxls does not understand PIR extensions; desugar before analysis.
-    pir_package
-        .prepare_for_emission(ir::IrFormat::XlsCompatible)
-        .map_err(|e| format!("preparing IR for libxls failed: {e}"))?;
 
     let top_fn_name: String = match top {
         Some(name) => name.to_string(),
         None => {
-            let pir_top = pir_package.get_top_fn().ok_or_else(|| {
+            let pir_top = output.get_top_fn().ok_or_else(|| {
                 "PIR package has no top function (top may be a block)".to_string()
             })?;
             pir_top.name.clone()
         }
     };
 
+    // The default output already has the graph libxls needs. Otherwise,
+    // analyze only the functions so unrelated PIR blocks remain intact.
+    let mut analysis_package = (format != ir::IrFormat::XLS_COMPATIBLE).then(|| output.clone());
+    output
+        .prepare_for_emission(format)
+        .map_err(|e| e.to_string())?;
+    if let Some(package) = &mut analysis_package {
+        package
+            .members
+            .retain(|m| matches!(m, ir::PackageMember::Function(_)));
+        package.set_top_fn(&top_fn_name)?;
+        package
+            .prepare_for_emission(ir::IrFormat::XLS_COMPATIBLE)
+            .map_err(|e| format!("preparing IR for libxls failed: {e}"))?;
+    }
+    let pir_package = analysis_package.as_ref().unwrap_or(&output);
     let pir_fn = pir_package
         .get_fn(&top_fn_name)
         .ok_or_else(|| format!("PIR package has no function named '{top_fn_name}'"))?;
@@ -125,20 +146,59 @@ pub fn annotate_ranges_in_package_ir_text(
     let range_info = IrRangeInfo::build_from_analysis(&analysis, pir_fn)
         .map_err(|e| format!("building IrRangeInfo failed: {e}"))?;
 
-    Ok(ir::emit_package_with_fn_override(
-        &pir_package,
-        |f, is_top| {
-            if f.name != top_fn_name {
-                return None;
-            }
-            Some(ir::emit_fn_with_node_comments_full(
-                f,
-                is_top,
-                |func, nr| {
-                    let node = func.get_node(nr);
-                    make_node_comment(&range_info, node)
-                },
-            ))
-        },
-    ))
+    Ok(ir::emit_package_with_fn_override(&output, |f, is_top| {
+        if f.name != top_fn_name {
+            return None;
+        }
+        Some(ir::emit_fn_with_node_comments_full(
+            f,
+            is_top,
+            |func, nr| {
+                let node = func.get_node(nr);
+                make_node_comment(&range_info, node)
+            },
+        ))
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::IrFormat;
+
+    #[test]
+    fn range_annotations_follow_the_original_result_in_each_format() {
+        let source = r#"package arithmetic
+
+top fn carry(x: bits[8] id=1, y: bits[8] id=2, cin: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(x, y, cin, id=4)
+}
+"#;
+        let default = annotate_ranges_in_package_ir_text(source, None).unwrap();
+        let comment = |text: &str| {
+            text.lines()
+                .find(|line| line.starts_with("  ret r:"))
+                .unwrap()
+                .split_once("// range: ")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        let package = ir_parser::Parser::new(source)
+            .parse_and_verify_package()
+            .unwrap();
+        for format in [
+            IrFormat::Pir,
+            IrFormat::XLS_COMPATIBLE,
+            IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ] {
+            let result =
+                annotate_ranges_in_package_ir_text_with_format(source, None, format).unwrap();
+            assert_eq!(comment(&result), comment(&default));
+            let ir = ir_parser::Parser::new(&result)
+                .parse_package_preserving_ffi_invokes()
+                .unwrap();
+            assert_eq!(ir.to_string(), package.emit_ir(format).unwrap());
+        }
+    }
 }

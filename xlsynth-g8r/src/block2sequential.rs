@@ -106,7 +106,7 @@ pub fn optimize_and_lower_bx_block(
         }
     }
     let text = package
-        .emit_ir(ir::IrFormat::XlsCompatible)
+        .emit_ir(ir::IrFormat::XLS_COMPATIBLE)
         .map_err(|e| format!("exporting block '{top}' for XLS: {e}"))?;
     let optimized = xlsynth::optimize_ir_text(&text, &top)
         .map_err(|e| format!("optimizing block '{top}': {e}"))?;

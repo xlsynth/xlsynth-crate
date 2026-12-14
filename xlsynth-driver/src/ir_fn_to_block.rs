@@ -31,5 +31,5 @@ pub fn handle_ir_fn_to_block(matches: &ArgMatches, config: &Option<ToolchainConf
 
     // Note: If we later add a --keep_temps flag, we could `temp_dir.keep()`
     // here.
-    println!("{}", block_ir);
+    println!("{}", crate::common::emit_ir_text(matches, &block_ir));
 }

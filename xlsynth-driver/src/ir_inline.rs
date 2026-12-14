@@ -40,5 +40,5 @@ pub fn handle_ir_inline(matches: &ArgMatches, config: &Option<ToolchainConfig>) 
         std::process::exit(2);
     });
 
-    println!("{output_text}");
+    println!("{}", crate::common::emit_ir_text(matches, &output_text));
 }

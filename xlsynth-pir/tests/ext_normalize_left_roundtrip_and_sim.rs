@@ -93,7 +93,7 @@ fn ext_normalize_left_round_trips_via_text_and_ffi() {
     );
 
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("__pir_ext__ext_normalize_left__inw4__normw8__off1__clzw3"),

@@ -208,7 +208,9 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
             }
         }
 
-        let out_path = out_dir_path.join(format!("{}.ir", extracted.sha256_hex));
+        let text = crate::common::emit_ir(matches, &extracted.package);
+        let sha256 = xlsynth_pir::ir_utils::ir_text_sha256(&text);
+        let out_path = out_dir_path.join(format!("{sha256}.ir"));
         if !out_path.exists() {
             let mut out = match std::fs::File::create(&out_path) {
                 Ok(f) => f,
@@ -218,7 +220,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
                     vec![],
                 ),
             };
-            if let Err(e) = out.write_all(extracted.package.to_string().as_bytes()) {
+            if let Err(e) = out.write_all(text.as_bytes()) {
                 report_cli_error_and_exit(
                     &format!("Failed to write {}: {}", out_path.display(), e),
                     Some(cmd),
@@ -228,7 +230,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
         }
 
         let line = MffcManifestLine {
-            sha256: extracted.sha256_hex,
+            sha256,
             rank,
             root_node_index: spec.root_node_index,
             root_text_id: spec.root_text_id,

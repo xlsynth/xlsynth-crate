@@ -21,7 +21,7 @@ fn ext_prio_encode_equivalent_to_desugared_export_form_and_exports_to_upstream()
             };
 
             let exported = pkg
-                .emit_ir(IrFormat::XlsCompatible)
+                .emit_ir(IrFormat::XLS_COMPATIBLE)
                 .expect("export desugaring");
             assert!(
                 !exported.contains("ext_prio_encode"),

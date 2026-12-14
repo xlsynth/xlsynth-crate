@@ -59,7 +59,7 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
         let mut p = Parser::new(ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
+    let wrapped = pkg.emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI).unwrap();
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
         "expected ffi_proto attribute in wrapped text:\n{}",
@@ -90,7 +90,9 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
             .iter()
             .any(|n| matches!(n.payload, NodePayload::ExtCarryOut { .. }))
     );
-    let rewrapped = wrapped_pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
+    let rewrapped = wrapped_pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
+        .unwrap();
     assert_eq!(rewrapped, wrapped);
 
     let xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped, None).expect("xls parse wrapped");
@@ -108,7 +110,7 @@ fn f(lhs: bits[8] id=1, rhs: bits[8] id=2, c_in: bits[1] id=3) -> bits[1] {
     };
     assert_eq!(reparsed.members.len(), 1);
     assert!(reparsed.get_fn("__pir_ext__ext_carry_out__w8").is_none());
-    let rewrapped_xls = reparsed.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
+    let rewrapped_xls = reparsed.emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI).unwrap();
     assert_eq!(rewrapped_xls, xls_text);
 }
 

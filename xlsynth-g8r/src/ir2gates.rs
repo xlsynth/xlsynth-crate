@@ -205,7 +205,7 @@ pub fn prepare_ir_for_gatify_from_ir_text(
 
     // Parse with xlsynth for libxls analysis.
     let lowered_ir_text = pir_package
-        .emit_ir(IrFormat::XlsCompatible)
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
         .map_err(|e| format!("XLS-compatible IR emission failed: {e}"))?;
     let mut xlsynth_package = xlsynth::IrPackage::parse_ir(&lowered_ir_text, None)
         .map_err(|e| format!("xlsynth parse_ir failed: {e}"))?;

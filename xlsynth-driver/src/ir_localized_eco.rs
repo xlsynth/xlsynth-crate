@@ -221,7 +221,7 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
     let patched_ir_path = out_dir.join("patched_old.ir");
     // Re-emit both old and patched packages to ensure a comparable formatting
     // baseline.
-    let old_ir_text_emitted = old_pkg.to_string();
+    let old_ir_text_emitted = crate::common::emit_ir(matches, &old_pkg);
     // Build patched package by constructing a rebase-based patched function
     // that preserves existing node IDs where structurally reusable, allocating
     // new ones only for synthesized nodes.
@@ -230,7 +230,7 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         let applied = localized_eco2::compute_localized_eco(old_fn, new_fn);
         *target_fn = applied;
     }
-    let patched_ir_text_emitted = patched_pkg.to_string();
+    let patched_ir_text_emitted = crate::common::emit_ir(matches, &patched_pkg);
     std::fs::write(&patched_ir_path, patched_ir_text_emitted.as_bytes()).unwrap();
     // Inform the user where outputs are going before expensive text diffing.
     println!("  Output dir: {}", out_dir.display());
@@ -442,7 +442,9 @@ fn handle_ir_localized_eco_blocks_in_packages(
             report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
         });
     println!("  Emitting patched block text...");
-    let patched_block_text = emit_block(&applied_block, false);
+    let patched_block_text = applied_block
+        .emit_ir(crate::common::parse_ir_format(matches), false)
+        .unwrap_or_else(|e| crate::common::ir_output_error(e));
     let patched_ir_path = out_dir.join("patched_old.block.ir");
     std::fs::write(&patched_ir_path, patched_block_text.as_bytes()).unwrap();
     println!("  Patched IR written to: {}", patched_ir_path.display());

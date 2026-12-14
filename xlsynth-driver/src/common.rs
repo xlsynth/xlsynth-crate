@@ -1,31 +1,81 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::{Arg, ArgMatches};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process;
 use std::process::Command;
 use xlsynth_aug_opt::AugOptOptions;
-use xlsynth_pir::ir::IrFormat;
+use xlsynth_pir::ir::{ExtensionLowering, IrFormat, Package};
 use xlsynth_pir::ir_parser;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
 
-pub fn ir_format_arg() -> Arg {
-    Arg::new("ir-format")
-        .long("ir-format")
-        .value_parser(["xls-compatible", "pir"])
-        .default_value("xls-compatible")
-        .help("Emit IR for upstream XLS or preserve PIR extensions")
+/// Shared by commands that write IR on stdout or as a file.
+pub fn ir_output_args(default: &'static str) -> [Arg; 2] {
+    [
+        Arg::new("ir-format")
+            .long("ir-format")
+            .value_parser(["xls-compatible", "pir"])
+            .default_value(default)
+            .help("Emit IR for upstream XLS or preserve PIR extensions"),
+        Arg::new("extension-lowering")
+            .long("extension-lowering")
+            .value_parser(["desugar", "as-ffi"])
+            .help("Lower extension operations to ordinary nodes (default) or FFI helpers. Only valid with --ir-format=xls-compatible"),
+    ]
 }
 
 pub fn parse_ir_format(matches: &ArgMatches) -> IrFormat {
-    match matches.get_one::<String>("ir-format").map(String::as_str) {
-        Some("xls-compatible") => IrFormat::XlsCompatible,
-        Some("pir") => IrFormat::Pir,
-        _ => unreachable!("clap validates the IR format"),
+    if matches.get_one::<String>("ir-format").unwrap() == "pir" {
+        return IrFormat::Pir;
     }
+    let extension_lowering = match matches
+        .get_one::<String>("extension-lowering")
+        .map(String::as_str)
+    {
+        Some("as-ffi") => ExtensionLowering::AsFfi,
+        Some("desugar") | None => ExtensionLowering::Desugar,
+        _ => unreachable!("clap validates the lowering strategy"),
+    };
+    IrFormat::XlsCompatible { extension_lowering }
+}
+
+/// Leave native tool output intact when no conversion was requested. This
+/// also preserves XLS constructs outside the PIR grammar, such as procs.
+pub fn explicit_ir_format(matches: &ArgMatches) -> Option<IrFormat> {
+    (matches.value_source("ir-format") == Some(clap::parser::ValueSource::CommandLine)
+        || matches.contains_id("extension-lowering"))
+    .then(|| parse_ir_format(matches))
+}
+
+pub fn format_ir_text(text: &str, format: Option<IrFormat>) -> Result<Cow<'_, str>, String> {
+    match format {
+        Some(format) => {
+            xlsynth_pir::desugar_extensions::format_ir_text(text, format).map(Cow::Owned)
+        }
+        None => Ok(Cow::Borrowed(text)),
+    }
+}
+
+pub fn emit_ir(matches: &ArgMatches, package: &Package) -> String {
+    package
+        .emit_ir(parse_ir_format(matches))
+        .unwrap_or_else(|e| ir_output_error(e))
+}
+
+pub fn emit_ir_text<'a>(matches: &ArgMatches, text: &'a str) -> Cow<'a, str> {
+    format_ir_text(text, explicit_ir_format(matches)).unwrap_or_else(|e| ir_output_error(e))
+}
+
+pub fn ir_output_error(error: impl std::fmt::Display) -> ! {
+    crate::report_cli_error::report_cli_error_and_exit(
+        &format!("IR emission failed: {error}"),
+        None,
+        vec![],
+    )
 }
 
 /// Defines the shared node budget for commands that expand maps and loops for

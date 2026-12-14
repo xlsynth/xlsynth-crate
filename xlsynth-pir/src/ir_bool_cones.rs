@@ -10,7 +10,6 @@ use crate::ir::{
     self, ArrayTypeData, MemberType, Node, NodePayload, NodeRef, Package, PackageMember, Type,
 };
 use crate::ir_utils::{operands, remap_payload_with};
-use sha2::Digest;
 use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Debug)]
@@ -441,10 +440,7 @@ pub fn extract_bool_cone(
     };
 
     // Compute sha256 of the exact printed package text.
-    let text = package.to_string();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(text.as_bytes());
-    let sha256_hex = format!("{:x}", hasher.finalize());
+    let sha256_hex = crate::ir_utils::ir_text_sha256(&package.to_string());
 
     ExtractedCone {
         package,

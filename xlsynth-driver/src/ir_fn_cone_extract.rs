@@ -95,5 +95,5 @@ pub fn handle_ir_fn_cone_extract(matches: &ArgMatches, _config: &Option<Toolchai
         }
     };
 
-    print!("{}", extracted.package.to_string());
+    print!("{}", crate::common::emit_ir(matches, &extracted.package));
 }

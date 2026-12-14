@@ -127,17 +127,19 @@ pub fn handle_ir_bool_cones(matches: &ArgMatches, _config: &Option<ToolchainConf
                 xlsynth_pir::ir::PackageMember::Block(_) => {}
             }
         }
-        let out_path = out_dir_path.join(format!("{}.ir", extracted.sha256_hex));
+        let text = crate::common::emit_ir(matches, &extracted.package);
+        let sha256 = xlsynth_pir::ir_utils::ir_text_sha256(&text);
+        let out_path = out_dir_path.join(format!("{sha256}.ir"));
 
         if !out_path.exists() {
             let mut f = std::fs::File::create(&out_path)
                 .unwrap_or_else(|e| panic!("Failed to create {}: {}", out_path.display(), e));
-            f.write_all(extracted.package.to_string().as_bytes())
+            f.write_all(text.as_bytes())
                 .unwrap_or_else(|e| panic!("Failed to write {}: {}", out_path.display(), e));
         }
 
         let line = ConeManifestLine {
-            sha256: extracted.sha256_hex,
+            sha256,
             sink_node_index: extracted.sink,
             frontier_leaf_indices: extracted.cut.leaves,
             frontier_non_literal_count: extracted.frontier_non_literal_count,

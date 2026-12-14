@@ -30,7 +30,7 @@ use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
 use crate::common::{
-    DEFAULT_WARNINGS_AS_ERRORS, ir_format_arg, parse_ir_format, write_stdout, write_stdout_line,
+    DEFAULT_WARNINGS_AS_ERRORS, ir_output_args, parse_ir_format, write_stdout, write_stdout_line,
 };
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
@@ -205,7 +205,7 @@ pub fn bx_test_command() -> Command {
 
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to a block IR package"))
-        .arg(ir_format_arg())
+        .args(ir_output_args("xls-compatible"))
         .arg(
             Arg::new("source-positions")
                 .long("source-positions")

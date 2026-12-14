@@ -8,7 +8,6 @@
 
 use crate::ir::{self, MemberType, Node, NodePayload, NodeRef, Package, PackageMember};
 use crate::ir_utils::{operands, remap_payload_with};
-use sha2::Digest;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
@@ -479,10 +478,7 @@ pub fn extract_mffc(
         top: Some(("cone".to_string(), MemberType::Function)),
     };
 
-    let text = package.to_string();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(text.as_bytes());
-    let sha256_hex = format!("{:x}", hasher.finalize());
+    let sha256_hex = crate::ir_utils::ir_text_sha256(&package.to_string());
 
     Ok(ExtractedMffc {
         package,

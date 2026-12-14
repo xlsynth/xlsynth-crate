@@ -14,11 +14,15 @@ pub fn handle_ir_annotate_ranges(matches: &ArgMatches, _config: &Option<Toolchai
     });
 
     let annotated =
-        xlsynth_pir::ir_annotate_ranges::annotate_ranges_in_package_ir_text(&file_content, top)
-            .unwrap_or_else(|e| {
-                eprintln!("Error annotating ranges: {}", e);
-                std::process::exit(1);
-            });
+        xlsynth_pir::ir_annotate_ranges::annotate_ranges_in_package_ir_text_with_format(
+            &file_content,
+            top,
+            crate::common::parse_ir_format(matches),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error annotating ranges: {}", e);
+            std::process::exit(1);
+        });
 
     print!("{}", annotated);
 }

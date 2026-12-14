@@ -21,7 +21,7 @@ fn dslx2ir(
     opt: bool,
     aug_options: AugOptOptions,
     convert_tests: bool,
-) {
+) -> String {
     log::info!("dslx2ir");
 
     let dslx_module_name = input_file.file_stem().unwrap().to_str().unwrap();
@@ -58,7 +58,7 @@ fn dslx2ir(
                 output = run_opt_main(temp_file_path, Some(&ir_top), tool_path);
             }
         }
-        println!("{}", output);
+        output
     } else {
         if aug_options.enable && !opt {
             eprintln!("error: dslx2ir: --aug-opt=true requires --opt=true");
@@ -93,7 +93,7 @@ fn dslx2ir(
             );
         }
 
-        let result_text: String = if opt {
+        if opt {
             let ir_top = xlsynth::mangle_dslx_name(dslx_module_name, dslx_top.unwrap()).unwrap();
             if aug_options.enable {
                 run_aug_opt_over_ir_text(&result.ir, Some(&ir_top), aug_options).unwrap()
@@ -104,9 +104,7 @@ fn dslx2ir(
             }
         } else {
             result.ir
-        };
-
-        println!("{}", result_text);
+        }
     }
 }
 
@@ -152,7 +150,7 @@ pub fn handle_dslx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         );
     }
 
-    dslx2ir(
+    let text = dslx2ir(
         input_path,
         top,
         dslx_stdlib_path,
@@ -164,4 +162,5 @@ pub fn handle_dslx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         aug_options,
         convert_tests,
     );
+    println!("{}", crate::common::emit_ir_text(matches, &text));
 }

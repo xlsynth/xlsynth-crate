@@ -6,15 +6,43 @@ use clap::ArgMatches;
 
 use crate::common::{
     CodegenFlags, DEFAULT_WARNINGS_AS_ERRORS, PipelineSpec, enforce_extern_verilog_codegen_policy,
-    extract_codegen_flags, extract_pipeline_spec, parse_bool_flag, parse_bool_flag_or,
+    explicit_ir_format, extract_pipeline_spec, parse_bool_flag, parse_bool_flag_or,
     pipeline_codegen_flags_proto, scheduling_options_proto,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
-use crate::tools::{run_codegen_pipeline, run_ir_converter_main, run_opt_main};
+use crate::tools::{
+    emit_codegen, run_codegen_pipeline, run_ir_converter_main, run_opt_main, write_ir_output,
+};
+
+/// Optional snapshots from the DSLX codegen pipeline.
+pub(crate) struct DslxIrOutputs<'a> {
+    unoptimized: Option<&'a String>,
+    optimized: Option<&'a String>,
+    pub format: Option<xlsynth_pir::ir::IrFormat>,
+}
+
+impl<'a> DslxIrOutputs<'a> {
+    pub fn new(matches: &'a ArgMatches) -> Self {
+        Self {
+            unoptimized: matches.get_one("output_unopt_ir"),
+            optimized: matches.get_one("output_opt_ir"),
+            format: explicit_ir_format(matches),
+        }
+    }
+
+    pub fn write(&self, unoptimized: impl FnOnce() -> String, optimized: &str) {
+        if let Some(path) = self.unoptimized {
+            write_ir_output(path, &unoptimized(), self.format);
+        }
+        if let Some(path) = self.optimized {
+            write_ir_output(path, optimized, self.format);
+        }
+    }
+}
 
 /// Converts the DSLX source in `input_file` using the top level entry point
-/// named `top` into a Verilog pipeline and prints that to stdout.
+/// named `top` into a Verilog pipeline.
 fn dslx2pipeline(
     input_file: &std::path::Path,
     dslx_top: &str,
@@ -23,10 +51,9 @@ fn dslx2pipeline(
     delay_model: &str,
     keep_temps: &Option<bool>,
     allow_extern_verilog: bool,
-    output_unopt_ir: &Option<&std::path::Path>,
-    output_opt_ir: &Option<&std::path::Path>,
+    ir_outputs: &DslxIrOutputs,
     config: &Option<ToolchainConfig>,
-) {
+) -> String {
     log::info!("dslx2pipeline; config: {:?}", config);
     let module_name = xlsynth::dslx_path_to_module_name(input_file).unwrap();
     let ir_top = xlsynth::mangle_dslx_name(module_name, dslx_top).unwrap();
@@ -65,23 +92,16 @@ fn dslx2pipeline(
             /* convert_tests= */ false,
         );
         let unopt_ir_path = temp_dir.path().join("unopt.ir");
-        std::fs::write(&unopt_ir_path, unopt_ir).unwrap();
+        std::fs::write(&unopt_ir_path, &unopt_ir).unwrap();
 
         let opt_ir = run_opt_main(&unopt_ir_path, Some(&ir_top), tool_path);
         enforce_extern_verilog_codegen_policy(&opt_ir, allow_extern_verilog)
             .unwrap_or_else(|err| report_cli_error_and_exit(&err, Some("dslx2pipeline"), vec![]));
         let opt_ir_path = temp_dir.path().join("opt.ir");
-        std::fs::write(&opt_ir_path, opt_ir.clone()).unwrap();
+        std::fs::write(&opt_ir_path, &opt_ir).unwrap();
 
         // If user requested, persist the IR artifacts to the provided paths.
-        if let Some(path) = output_unopt_ir {
-            std::fs::write(path, &std::fs::read_to_string(&unopt_ir_path).unwrap())
-                .expect("write output_unopt_ir");
-        }
-        if let Some(path) = output_opt_ir {
-            std::fs::write(path, &std::fs::read_to_string(&opt_ir_path).unwrap())
-                .expect("write output_opt_ir");
-        }
+        ir_outputs.write(|| unopt_ir, &opt_ir);
 
         let sv = run_codegen_pipeline(
             &opt_ir_path,
@@ -100,7 +120,7 @@ fn dslx2pipeline(
                 temp_dir.path().to_str().unwrap()
             );
         }
-        println!("{}", sv);
+        sv
     } else {
         log::info!("dslx2pipeline using runtime APIs");
         let dslx = std::fs::read_to_string(input_file).unwrap();
@@ -164,12 +184,7 @@ fn dslx2pipeline(
             .unwrap_or_else(|err| report_cli_error_and_exit(&err, Some("dslx2pipeline"), vec![]));
 
         // If user requested, persist the IR artifacts to the provided paths.
-        if let Some(path) = output_unopt_ir {
-            std::fs::write(path, &convert_result.ir.to_string()).expect("write output_unopt_ir");
-        }
-        if let Some(path) = output_opt_ir {
-            std::fs::write(path, &opt_ir_text).expect("write output_opt_ir");
-        }
+        ir_outputs.write(|| convert_result.ir.to_string(), &opt_ir_text);
 
         let scheduling_options_flags_proto = scheduling_options_proto(delay_model, pipeline_spec);
         let codegen_flags_proto = pipeline_codegen_flags_proto(codegen_flags);
@@ -179,8 +194,7 @@ fn dslx2pipeline(
             &codegen_flags_proto,
         )
         .unwrap();
-        let sv = codegen_result.get_verilog_text().unwrap();
-        println!("{}", sv);
+        codegen_result.get_verilog_text().unwrap()
     }
 }
 
@@ -193,26 +207,18 @@ pub fn handle_dslx2pipeline(matches: &ArgMatches, config: &Option<ToolchainConfi
     let delay_model = matches.get_one::<String>("DELAY_MODEL").unwrap();
     let keep_temps = parse_bool_flag(matches, "keep_temps");
     let allow_extern_verilog = parse_bool_flag_or(matches, "allow_extern_verilog", true);
-    let codegen_flags = extract_codegen_flags(matches, config.as_ref());
 
-    // New optional output paths for capturing IR artifacts
-    let output_unopt_ir: Option<std::path::PathBuf> = matches
-        .get_one::<String>("output_unopt_ir")
-        .map(|s| std::path::PathBuf::from(s));
-    let output_opt_ir: Option<std::path::PathBuf> = matches
-        .get_one::<String>("output_opt_ir")
-        .map(|s| std::path::PathBuf::from(s));
-
-    dslx2pipeline(
-        input_path,
-        top,
-        &pipeline_spec,
-        &codegen_flags,
-        delay_model,
-        &keep_temps,
-        allow_extern_verilog,
-        &output_unopt_ir.as_deref(),
-        &output_opt_ir.as_deref(),
-        config,
-    );
+    emit_codegen(matches, config.as_ref(), |codegen_flags| {
+        dslx2pipeline(
+            input_path,
+            top,
+            &pipeline_spec,
+            codegen_flags,
+            delay_model,
+            &keep_temps,
+            allow_extern_verilog,
+            &DslxIrOutputs::new(matches),
+            config,
+        )
+    });
 }

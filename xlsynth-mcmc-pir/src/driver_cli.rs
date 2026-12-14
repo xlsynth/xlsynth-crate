@@ -2,11 +2,10 @@
 
 //! Shared CLI wiring for the `xlsynth-driver ir-mcmc-opt` entry point.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Arg, ArgAction, ArgMatches, Command, ValueEnum};
 use num_cpus;
-use std::io::Write as IoWrite;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc;
 use tempfile::Builder;
@@ -17,9 +16,8 @@ use xlsynth_g8r::process_ir_path::{
     CanonicalG8rOptions, canonical_ir_text_to_g8r_lowering_artifacts,
 };
 use xlsynth_mcmc::multichain::ChainStrategy;
-use xlsynth_pir::ir::{Package, PackageMember};
+use xlsynth_pir::ir::{IrFormat, Package};
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_utils::compact_and_toposort_in_place;
 
 use crate::{
     Best, CheckpointKind, CheckpointMsg, ConstraintLimits, ExtensionCostingMode, G8rEvaluationMode,
@@ -732,37 +730,36 @@ pub fn parse_pir_mcmc_minimize_args(matches: &ArgMatches) -> PirMcmcMinimizeCliA
     }
 }
 
-fn optimize_ir_text(
-    ir_text: &str,
+/// Write both stages of a result in the requested format. Return the optimized
+/// PIR used for gate generation, which depends only on the costing mode.
+fn write_ir_artifacts(
+    output_dir: &Path,
+    stem: &str,
+    pkg: &Package,
     top: &str,
     extension_costing_mode: ExtensionCostingMode,
+    ir_format: IrFormat,
+    snapshot: Option<&Path>,
 ) -> Result<String> {
-    let mut p = xlsynth_pir::ir_parser::Parser::new(ir_text);
-    let pir_pkg = p
-        .parse_and_validate_package()
-        .map_err(|e| anyhow::anyhow!("PIR parse_and_validate_package failed: {:?}", e))?;
-    let optimized_pir_pkg = super::optimize_pir_package_via_xls_with_extension_mode(
-        &pir_pkg,
-        top,
-        extension_costing_mode,
+    let optimized =
+        super::optimize_pir_package_via_xls_with_extension_mode(pkg, top, extension_costing_mode)?;
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text).with_context(|| format!("Failed to write {}", path.display()))
+    };
+    write(
+        &output_dir.join(format!("{stem}.ir")),
+        &pkg.emit_ir(ir_format)?,
     )?;
-    Ok(optimized_pir_pkg.to_string())
-}
-
-fn emit_pkg_text_toposorted(pkg: &Package) -> Result<String> {
-    let mut pkg = pkg.clone();
-    for member in pkg.members.iter_mut() {
-        match member {
-            PackageMember::Function(f) => {
-                compact_and_toposort_in_place(f)
-                    .map_err(|e| anyhow::anyhow!("compact_and_toposort_in_place failed: {}", e))?;
-            }
-            PackageMember::Block(block) => {
-                block.compact_and_toposort().map_err(anyhow::Error::msg)?;
-            }
-        }
+    let text = optimized.emit_ir(ir_format)?;
+    write(&output_dir.join(format!("{stem}.opt.ir")), &text)?;
+    if let Some(path) = snapshot {
+        write(path, &text)?;
     }
-    Ok(pkg.to_string())
+    Ok(if ir_format == IrFormat::Pir {
+        text
+    } else {
+        optimized.to_string()
+    })
 }
 
 struct GatifiedArtifacts {
@@ -861,6 +858,7 @@ fn write_witness_artifacts(
     top_fn_name: &str,
     witness_fn: &xlsynth_pir::ir::Fn,
     extension_costing_mode: ExtensionCostingMode,
+    ir_format: IrFormat,
     g8r_evaluation_mode: &G8rEvaluationMode,
     canonical_g8r_options: &CanonicalG8rOptions,
     compute_graph_logical_effort: bool,
@@ -882,18 +880,15 @@ fn write_witness_artifacts(
     })?;
     *witness_top = witness_fn.clone();
 
-    let witness_ir_text = emit_pkg_text_toposorted(&witness_pkg)?;
-    let witness_ir_path = output_dir.join("witness.ir");
-    std::fs::write(&witness_ir_path, witness_ir_text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed to write {}: {:?}", witness_ir_path.display(), e))?;
-
-    let witness_opt_ir_text =
-        optimize_ir_text(&witness_ir_text, top_fn_name, extension_costing_mode)?;
-    let witness_opt_ir_path = output_dir.join("witness.opt.ir");
-    std::fs::write(&witness_opt_ir_path, witness_opt_ir_text.as_bytes()).map_err(|e| {
-        anyhow::anyhow!("Failed to write {}: {:?}", witness_opt_ir_path.display(), e)
-    })?;
-
+    let witness_opt_ir_text = write_ir_artifacts(
+        output_dir,
+        "witness",
+        &witness_pkg,
+        top_fn_name,
+        extension_costing_mode,
+        ir_format,
+        None,
+    )?;
     let witness_artifacts = gatify_ir_text_to_artifacts(
         &witness_opt_ir_text,
         canonical_g8r_options,
@@ -943,7 +938,19 @@ fn budget_witness_json(witness: &PirMcmcBudgetWitness) -> serde_json::Value {
     })
 }
 
-pub fn run_pir_mcmc_driver<F>(cli: PirMcmcCliArgs, mut report: F) -> Result<()>
+pub fn run_pir_mcmc_driver<F>(cli: PirMcmcCliArgs, report: F) -> Result<()>
+where
+    F: FnMut(String),
+{
+    run_pir_mcmc_driver_with_ir_format(cli, IrFormat::Pir, report)
+}
+
+/// Optimize a PIR package and choose the format of the exported IR files.
+pub fn run_pir_mcmc_driver_with_ir_format<F>(
+    cli: PirMcmcCliArgs,
+    ir_format: IrFormat,
+    mut report: F,
+) -> Result<()>
 where
     F: FnMut(String),
 {
@@ -1095,8 +1102,6 @@ where
     //
     // We always treat `--output` as a directory so we have a stable place to
     // write the full set of artifacts.
-    let output_ir_filename = "best.ir";
-
     let (output_dir, _temp_dir_holder): (PathBuf, Option<tempfile::TempDir>) = match &cli.output {
         Some(path_str) => {
             let dir = PathBuf::from(path_str);
@@ -1113,7 +1118,6 @@ where
         }
     };
 
-    let output_ir_path = output_dir.join(output_ir_filename);
     let extension_costing_mode = cli.extension_costing_mode;
 
     let opts = RunOptions {
@@ -1152,17 +1156,16 @@ where
     };
 
     // Emit original artifacts.
-    let orig_ir_text = emit_pkg_text_toposorted(&pkg)?;
-    let orig_ir_path = output_dir.join("orig.ir");
-    std::fs::write(&orig_ir_path, orig_ir_text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed to write {}: {:?}", orig_ir_path.display(), e))?;
-
     let orig_top_name = top_fn.name.clone();
-    let orig_opt_ir_text = optimize_ir_text(&orig_ir_text, &orig_top_name, extension_costing_mode)?;
-    let orig_opt_ir_path = output_dir.join("orig.opt.ir");
-    std::fs::write(&orig_opt_ir_path, orig_opt_ir_text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed to write {}: {:?}", orig_opt_ir_path.display(), e))?;
-
+    let orig_opt_ir_text = write_ir_artifacts(
+        &output_dir,
+        "orig",
+        &pkg,
+        &orig_top_name,
+        extension_costing_mode,
+        ir_format,
+        None,
+    )?;
     let orig_artifacts = gatify_ir_text_to_artifacts(
         &orig_opt_ir_text,
         &cli.canonical_g8r_options,
@@ -1225,24 +1228,6 @@ where
                     continue;
                 }
 
-                let best_ir_text = match emit_pkg_text_toposorted(&pkg) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let best_ir_path = output_dir_for_thread.join("best.ir");
-                let _ = std::fs::write(&best_ir_path, best_ir_text.as_bytes());
-
-                let best_opt_ir_text = match optimize_ir_text(
-                    &best_ir_text,
-                    &orig_top_name_for_thread,
-                    extension_costing_mode_for_thread,
-                ) {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-                let best_opt_ir_path = output_dir_for_thread.join("best.opt.ir");
-                let _ = std::fs::write(&best_opt_ir_path, best_opt_ir_text.as_bytes());
-
                 // Also snapshot each new "best so far" optimized IR so users
                 // can inspect the trajectory of improvements
                 // over time.
@@ -1257,7 +1242,18 @@ where
                     "best.w{:06}.c{:03}-i{:06}.opt.ir",
                     write_index, snapshot_msg.chain_no, snapshot_msg.global_iter
                 ));
-                let _ = std::fs::write(&best_opt_ir_snapshot_path, best_opt_ir_text.as_bytes());
+                let best_opt_ir_text = match write_ir_artifacts(
+                    &output_dir_for_thread,
+                    "best",
+                    &pkg,
+                    &orig_top_name_for_thread,
+                    extension_costing_mode_for_thread,
+                    ir_format,
+                    Some(&best_opt_ir_snapshot_path),
+                ) {
+                    Ok(text) => text,
+                    Err(_) => continue,
+                };
 
                 let best_artifacts = match gatify_ir_text_to_artifacts(
                     &best_opt_ir_text,
@@ -1513,30 +1509,19 @@ where
         *top_mut = result.best_fn;
     }
 
+    let best_opt_ir_text = write_ir_artifacts(
+        &output_dir,
+        "best",
+        &pkg,
+        &orig_top_name,
+        extension_costing_mode,
+        ir_format,
+        None,
+    )?;
     report(format!(
-        "Writing optimized PIR package to {}",
-        output_ir_path.display()
+        "Successfully wrote optimized IR to {}",
+        output_dir.join("best.ir").display()
     ));
-    let mut f_ir = std::fs::File::create(&output_ir_path)?;
-    let pkg_text_out = emit_pkg_text_toposorted(&pkg)?;
-    f_ir.write_all(pkg_text_out.as_bytes())?;
-    report(format!(
-        "Successfully wrote optimized PIR to {}",
-        output_ir_path.display()
-    ));
-
-    // Emit best artifacts (alongside best.ir even if output_ir_path was
-    // customized).
-    let best_ir_text = emit_pkg_text_toposorted(&pkg)?;
-    let best_ir_path = output_dir.join("best.ir");
-    std::fs::write(&best_ir_path, best_ir_text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed to write {}: {:?}", best_ir_path.display(), e))?;
-
-    let best_top_name = orig_top_name;
-    let best_opt_ir_text = optimize_ir_text(&best_ir_text, &best_top_name, extension_costing_mode)?;
-    let best_opt_ir_path = output_dir.join("best.opt.ir");
-    std::fs::write(&best_opt_ir_path, best_opt_ir_text.as_bytes())
-        .map_err(|e| anyhow::anyhow!("Failed to write {}: {:?}", best_opt_ir_path.display(), e))?;
 
     let best_artifacts = gatify_ir_text_to_artifacts(
         &best_opt_ir_text,
@@ -1574,7 +1559,19 @@ where
 
 /// Loads stored winning provenance, minimizes it to an earlier prefix, and
 /// emits package-level artifacts for the selected witness.
-pub fn run_pir_mcmc_minimize_driver<F>(cli: PirMcmcMinimizeCliArgs, mut report: F) -> Result<()>
+pub fn run_pir_mcmc_minimize_driver<F>(cli: PirMcmcMinimizeCliArgs, report: F) -> Result<()>
+where
+    F: FnMut(String),
+{
+    run_pir_mcmc_minimize_driver_with_ir_format(cli, IrFormat::Pir, report)
+}
+
+/// Minimize a stored run and choose the format of the exported witnesses.
+pub fn run_pir_mcmc_minimize_driver_with_ir_format<F>(
+    cli: PirMcmcMinimizeCliArgs,
+    ir_format: IrFormat,
+    mut report: F,
+) -> Result<()>
 where
     F: FnMut(String),
 {
@@ -1649,6 +1646,7 @@ where
                 &loaded.top_fn_name,
                 &point.guided.witness_fn,
                 extension_costing_mode,
+                ir_format,
                 g8r_evaluation_mode,
                 canonical_g8r_options,
                 compute_artifact_graph_logical_effort,
@@ -1721,6 +1719,7 @@ where
         &loaded.top_fn_name,
         &minimized.witness_fn,
         extension_costing_mode,
+        ir_format,
         g8r_evaluation_mode,
         canonical_g8r_options,
         compute_artifact_graph_logical_effort,

@@ -270,7 +270,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         p.parse_and_validate_package().expect("parse/validate")
     };
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
@@ -328,7 +328,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
     assert_eq!(ext_count, 1, "expected ext_nary_add to be reconstructed");
 
     let wrapped_again = wrapped_pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("re-emit ffi-wrapped text");
     assert_eq!(wrapped_again, wrapped);
 }
@@ -347,7 +347,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[9] id=3) -> bits[6] {
         p.parse_and_validate_package().expect("parse/validate")
     };
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("to_apply=__pir_ext__ext_nary_add__outw6__ops3_5_9"),
@@ -395,7 +395,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[4] id=3) -> bits[6] {
         p.parse_and_validate_package().expect("parse/validate")
     };
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains(
@@ -425,7 +425,7 @@ fn f(a: bits[3] id=1, b: bits[5] id=2, c: bits[4] id=3) -> bits[6] {
     assert_eq!(wrapped_terms, orig_terms);
     assert_eq!(
         wrapped_pkg
-            .emit_ir(IrFormat::XlsCompatibleWithFfi)
+            .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
             .expect("re-emit ffi-wrapped text"),
         wrapped
     );

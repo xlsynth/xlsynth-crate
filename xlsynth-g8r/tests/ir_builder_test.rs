@@ -423,7 +423,7 @@ fn all_builder_extensions_match_desugared_xls() {
                 .to_string(),
             text
         );
-        let xls_text = package.emit_ir(IrFormat::XlsCompatible).unwrap();
+        let xls_text = package.emit_ir(IrFormat::XLS_COMPATIBLE).unwrap();
         check_with_xls_text(&package, &xls_text, &bit_samples(width, 8));
     }
 }

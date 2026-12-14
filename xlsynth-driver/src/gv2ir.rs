@@ -23,7 +23,7 @@ pub fn handle_gv2ir(matches: &clap::ArgMatches) {
         Path::new(liberty_proto_path),
         &opts,
     ) {
-        Ok(ir_text) => println!("{}", ir_text),
+        Ok(ir_text) => println!("{}", crate::common::emit_ir_text(matches, &ir_text)),
         Err(e) => {
             eprintln!("Failed to convert netlist to IR: {:#}", e);
             std::process::exit(1);

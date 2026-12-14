@@ -76,7 +76,7 @@ fn ext_clz_round_trips_via_ffi_wrapped_text() {
         p.parse_and_validate_package().expect("parse/validate")
     };
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
@@ -108,7 +108,9 @@ fn ext_clz_round_trips_via_ffi_wrapped_text() {
     );
     assert_eq!(get_ext_clz_count(wrapped_f), 1);
 
-    let rewrapped = wrapped_pkg.emit_ir(IrFormat::XlsCompatibleWithFfi).unwrap();
+    let rewrapped = wrapped_pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
+        .unwrap();
     assert_eq!(rewrapped, wrapped);
 }
 

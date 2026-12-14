@@ -1753,16 +1753,37 @@ pub enum MemberType {
     Block,
 }
 
-/// Textual IR to produce at a package boundary.
+/// Textual IR to produce at a tool boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IrFormat {
-    /// Lossless PIR text, including extension operations and declarations.
+    /// Preserve PIR extension operations and declarations.
     Pir,
-    /// Upstream XLS IR with extension operations lowered to ordinary nodes.
-    XlsCompatible,
-    /// Upstream XLS IR with extension operations encoded as FFI helpers
-    /// so the PIR parser can recover them after XLS optimization.
-    XlsCompatibleWithFfi,
+    /// Emit upstream XLS IR using the selected extension lowering.
+    XlsCompatible {
+        extension_lowering: ExtensionLowering,
+    },
+}
+
+/// How to represent PIR extension operations in upstream XLS IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionLowering {
+    /// Expand each operation into ordinary XLS nodes.
+    Desugar,
+    /// Call generated FFI helpers so PIR can recover the operations after XLS
+    /// optimization.
+    AsFfi,
+}
+
+impl IrFormat {
+    /// XLS-compatible output with inline expansion of extension operations.
+    pub const XLS_COMPATIBLE: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::Desugar,
+    };
+
+    /// XLS-compatible output with recoverable extension operations.
+    pub const XLS_COMPATIBLE_WITH_FFI: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::AsFfi,
+    };
 }
 
 #[derive(Debug, Clone)]

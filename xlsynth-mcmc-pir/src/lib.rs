@@ -234,8 +234,8 @@ impl ExtensionCostingMode {
 
     fn ir_format(self) -> IrFormat {
         match self {
-            ExtensionCostingMode::Preserve => IrFormat::XlsCompatibleWithFfi,
-            ExtensionCostingMode::Desugar => IrFormat::XlsCompatible,
+            ExtensionCostingMode::Preserve => IrFormat::XLS_COMPATIBLE_WITH_FFI,
+            ExtensionCostingMode::Desugar => IrFormat::XLS_COMPATIBLE,
         }
     }
 }

@@ -62,7 +62,7 @@ fn ext_mask_low_round_trips_via_ffi_wrapped_text() {
         p.parse_and_validate_package().expect("parse/validate")
     };
     let wrapped = pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("__pir_ext__ext_mask_low__outw8__countw4"),

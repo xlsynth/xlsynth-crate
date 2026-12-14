@@ -53,7 +53,7 @@ pub fn handle_block2fn(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         members: vec![PackageMember::Function(result.function.clone())],
         top: Some((result.function.name.clone(), MemberType::Function)),
     };
-    println!("{}", package);
+    println!("{}", crate::common::emit_ir(matches, &package));
 }
 
 fn parse_csv_kv(input: &str) -> Result<BTreeMap<String, IrBits>, String> {

@@ -4148,6 +4148,20 @@ impl Parser {
         self.parse_block_with_attributes(attrs)
     }
 
+    /// Parse a standalone block, retaining its optional `top` marker.
+    pub fn parse_block_with_top(&mut self) -> Result<(Block, bool), ParseError> {
+        let attrs = self.parse_outer_attributes()?;
+        let is_top = self.try_drop_keyword("top");
+        self.drop_whitespace_and_comments();
+        let block = self.parse_block_with_attributes(attrs)?;
+        if !self.at_eof() {
+            return Err(ParseError::new(
+                "unexpected text after standalone block".into(),
+            ));
+        }
+        Ok((block, is_top))
+    }
+
     /// Parses a block and attaches attributes preceding its declaration.
     pub fn parse_block_with_outer(
         &mut self,
@@ -4349,6 +4363,12 @@ impl Parser {
             });
         }
         Ok(block)
+    }
+
+    /// Distinguish a package from standalone IR after leading comments.
+    pub fn starts_with_package(&mut self) -> bool {
+        self.drop_whitespace_and_comments();
+        self.peek_keyword_is("package")
     }
 
     /// Parses a package, recovering native PIR extension ops from their FFI

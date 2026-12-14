@@ -15,11 +15,18 @@ upstream XLS must first desugar the extension ops, or emit upstream-compatible
 FFI wrappers for flows that intentionally preserve an external-call boundary.
 
 Use `Package::emit_ir` to choose how a package crosses a tool boundary.
-`IrFormat::Pir` preserves extension syntax, like `Package::to_string()`.
-`IrFormat::XlsCompatible` lowers arithmetic extensions to ordinary XLS nodes.
-`IrFormat::XlsCompatibleWithFfi` preserves these operations through XLS
-optimization as FFI helpers. Both XLS formats reject external block bindings
-and bidirectional nets because upstream XLS cannot represent them.
+`IrFormat::Pir` preserves extension syntax. For `IrFormat::XlsCompatible`,
+choose how to lower extension operations with the `extension_lowering` field.
+
+- `ExtensionLowering::Desugar` expands each operation into ordinary XLS
+  nodes. The shorthand is `IrFormat::XLS_COMPATIBLE`.
+- `ExtensionLowering::AsFfi` calls generated FFI helpers so PIR can recover
+  these operations after XLS optimization. The shorthand is
+  `IrFormat::XLS_COMPATIBLE_WITH_FFI`. A standalone block that needs
+  helper definitions must be emitted as part of a package.
+
+Both XLS lowerings reject external block bindings and bidirectional nets
+because upstream XLS cannot represent them.
 The original package remains available for further PIR transformations.
 
 The central implementation points are:

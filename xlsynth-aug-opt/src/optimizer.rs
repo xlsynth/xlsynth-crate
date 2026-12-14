@@ -416,7 +416,7 @@ fn apply_pir_rewrites_to_ir_text(
         .clone();
 
     let wrapped_ir_text = pir_pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .map_err(|e| format!("aug_opt: FFI-wrap extensions for analysis failed: {e}"))?;
     let mut xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped_ir_text, None)
         .map_err(|e| format!("aug_opt: xlsynth parse_ir (analysis) failed: {e}"))?;
@@ -514,7 +514,7 @@ fn optimize_ir_text_preserving_extension_ops(
         .map_err(|e| format!("aug_opt: internal error: set_top_fn('{top_name}') failed: {e}"))?;
 
     let wrapped_ir_text = pir_pkg
-        .emit_ir(IrFormat::XlsCompatibleWithFfi)
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .map_err(|e| format!("aug_opt: FFI-wrap extensions before {phase} opt failed: {e}"))?;
 
     let mut xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped_ir_text, None)

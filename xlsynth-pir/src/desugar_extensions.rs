@@ -14,13 +14,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    Binop, ExtNaryAddArchitecture, ExtNaryAddTerm, Fn, ForeignFunctionData, IrFormat, Node,
-    NodeGraph, NodePayload, NodeRef, OuterAttribute, OuterAttributeKind, Package, PackageMember,
-    Type, Unop,
+    Binop, Block, ExtNaryAddArchitecture, ExtNaryAddTerm, ExtensionLowering, FileTable, Fn,
+    ForeignFunctionData, IrFormat, Node, NodeGraph, NodePayload, NodeRef, OuterAttribute,
+    OuterAttributeKind, Package, PackageMember, Type, Unop,
 };
 use crate::ir_builder::{
     BuilderError, FnBuilder, NaryAddOptions, NaryAddTerm, NormalizeLeftOptions,
 };
+use crate::ir_parser::{Parser, emit_block};
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_place};
 use crate::ir_utils::{compact_and_toposort_in_place, remap_payload_with};
 use crate::math::ceil_log2;
@@ -1438,9 +1439,6 @@ impl Package {
     /// Both XLS formats reject structural extensions that have no upstream
     /// representation. Use PIR for direct round trips and RTL generation.
     pub fn emit_ir(&self, format: IrFormat) -> Result<String, DesugarError> {
-        if format == IrFormat::Pir {
-            return Ok(self.to_string());
-        }
         let mut package = self.clone();
         package.prepare_for_emission(format)?;
         Ok(package.to_string())
@@ -1449,10 +1447,8 @@ impl Package {
     /// Prepare an owned package for analysis that needs the exact emitted
     /// graph.
     pub(crate) fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
-        let lower = match format {
-            IrFormat::Pir => return Ok(()),
-            IrFormat::XlsCompatible => desugar_extensions_in_package,
-            IrFormat::XlsCompatibleWithFfi => wrap_extensions_in_package,
+        let IrFormat::XlsCompatible { extension_lowering } = format else {
+            return self.members.iter_mut().try_for_each(normalize_member);
         };
         for member in &self.members {
             if let PackageMember::Block(block) = member
@@ -1467,8 +1463,46 @@ impl Package {
                 )));
             }
         }
-        lower(self)
+        match extension_lowering {
+            ExtensionLowering::Desugar => desugar_extensions_in_package(self),
+            ExtensionLowering::AsFfi => wrap_extensions_in_package(self),
+        }
     }
+}
+
+impl Block {
+    /// Emit one standalone block. An FFI helper needs a package to hold its
+    /// definition alongside the block.
+    pub fn emit_ir(&self, format: IrFormat, is_top: bool) -> Result<String, DesugarError> {
+        let mut package = Package {
+            name: self.name.clone(),
+            file_table: FileTable::new(),
+            members: vec![PackageMember::Block(self.clone())],
+            top: None,
+        };
+        package.prepare_for_emission(format)?;
+        let [PackageMember::Block(block)] = package.members.as_slice() else {
+            return Err(DesugarError::new(format!(
+                "FFI helpers for standalone block '{}' require a package. Emit a package or use desugaring.",
+                self.name
+            )));
+        };
+        Ok(emit_block(block, is_top))
+    }
+}
+
+/// Convert package or standalone block text into the requested format.
+/// Parsing a package recovers PIR operations from generated FFI helpers.
+pub fn format_ir_text(text: &str, format: IrFormat) -> Result<String, String> {
+    let mut parser = Parser::new(text);
+    if parser.starts_with_package() {
+        let package = parser.parse_package().map_err(|e| e.to_string())?;
+        package.emit_ir(format)
+    } else {
+        let (block, is_top) = parser.parse_block_with_top().map_err(|e| e.to_string())?;
+        block.emit_ir(format, is_top)
+    }
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

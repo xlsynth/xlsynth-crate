@@ -130,7 +130,7 @@ fuzz_target!(|data: &[u8]| {
     // against the exported/desugared XLS IR form of the same package.
     let export_start = Instant::now();
     let exported_ir_text = pkg
-        .emit_ir(IrFormat::XlsCompatible)
+        .emit_ir(IrFormat::XLS_COMPATIBLE)
         .expect("exporting generated ext_nary_add IR should work");
     log::info!(
         "XLS-compatible IR emission completed in {:?} ({} bytes)",
