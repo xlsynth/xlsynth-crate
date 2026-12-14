@@ -850,6 +850,18 @@ compiled target to check the theorem, its defining module, and the wrapper's
 reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
 for allowed assumptions and the IR option to reject native checks.
 
+By default the checker compiles `Generated.Lhs` and then `Generated.Rhs`.
+To build both at once, pass `--model-jobs 2` to `ir-fn-lean-check` or call
+`run_ir_function_equivalence_proof_with_options` with
+`LeanIrProofOptions.model_compilation` set to `LeanIrModelCompilation::Parallel`.
+The models must be independent, as they are in the generated bundle. Each
+Lean process gets `-j2`. Allow four CPU cores for the two builds and enough
+memory to build both models at once. If memory is tight, keep the default. The
+checker builds the shared IR module first, waits for both models, and compiles
+`Target.lean` only if both succeed. It reports diagnostics for Lhs first
+and includes those for Rhs only if Lhs succeeds. The axiom policy applies
+in either mode.
+
 An addition proof that imports only `Target` skips both tactic builds.
 If the proof or any declared helper imports `XlsynthLean.IRProof`, the
 checker builds that module. Importing `XlsynthLean.IRDecompose` builds

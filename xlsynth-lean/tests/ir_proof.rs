@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 #[cfg(feature = "lean-tests")]
 use xlsynth_lean::{
-    LeanError, LeanIrAxiomPolicy, LeanIrProofSources, LeanTheoremName,
-    run_ir_function_equivalence_proof, run_ir_function_equivalence_proof_with_policy,
+    LeanError, LeanIrAxiomPolicy, LeanIrModelCompilation, LeanIrProofOptions, LeanIrProofSources,
+    LeanTheoremName, run_ir_function_equivalence_proof,
+    run_ir_function_equivalence_proof_with_options, run_ir_function_equivalence_proof_with_policy,
 };
 use xlsynth_lean::{LeanModuleName, export_ir_function, prepare_ir_function_equivalence_target};
 use xlsynth_pir::ir_parser::Parser;
@@ -207,9 +208,17 @@ theorem Proof.unfinished : Target.Equivalent := Helper.unfinished
     )
     .unwrap();
 
-    let replayed =
-        run_ir_function_equivalence_proof(&lean, &target, &sources, &dir.path().join("default"))
-            .unwrap();
+    let replayed = run_ir_function_equivalence_proof_with_options(
+        &lean,
+        &target,
+        &sources,
+        &dir.path().join("parallel"),
+        LeanIrProofOptions {
+            model_compilation: LeanIrModelCompilation::Parallel,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(replayed.native_checks_replayed, Some(2));
 
     let run = |sources: &LeanIrProofSources, policy, work_dir| {
@@ -241,6 +250,61 @@ theorem Proof.unfinished : Target.Equivalent := Helper.unfinished
         let failure = run(&sources, policy, work_dir).unwrap_err();
         assert!(failure.stderr.contains("sorryAx"), "{failure}");
     }
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn failed_parallel_model_waits_for_its_sibling_and_stops_before_target() {
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    let pkg = Parser::new(IDENTITY).parse_and_validate_package().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let work = dir.path().join("work");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    fs::write(target.join("Generated/Lhs.lean"), "#check missingLhs\n").unwrap();
+    fs::write(
+        target.join("Generated/Rhs.lean"),
+        "#eval IO.println \"completedRhs\"\n",
+    )
+    .unwrap();
+    // Make Target compile even without Lhs so an unintended build leaves
+    // evidence.
+    fs::write(
+        target.join("Target.lean"),
+        "def Target.Equivalent := True\n",
+    )
+    .unwrap();
+    let sources = LeanIrProofSources {
+        root: dir.path().into(),
+        module: dir.path().join("Proof.lean"),
+        theorem: LeanTheoremName::new("equivalent").unwrap(),
+        modules: vec![],
+    };
+    fs::write(
+        &sources.module,
+        "import Target\ntheorem equivalent : Target.Equivalent := True.intro\n",
+    )
+    .unwrap();
+    let failure = run_ir_function_equivalence_proof_with_options(
+        &lean,
+        &target,
+        &sources,
+        &work,
+        LeanIrProofOptions {
+            model_compilation: LeanIrModelCompilation::Parallel,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("missingLhs"), "{failure}");
+    assert!(!failure.stdout.contains("completedRhs"));
+    assert!(work.join("Generated/Rhs.olean").is_file());
+    assert!(!work.join("Target.olean").exists());
+    assert!(!work.join("Proof.lean").exists());
+    assert!(!work.join("UserProof.lean").exists());
 }
 
 #[cfg(feature = "lean-tests")]

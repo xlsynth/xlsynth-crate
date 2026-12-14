@@ -4,12 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
 use xlsynth_g8r::aig::GateFn;
 
 use crate::gate_fn::export_gate_fn_aag;
 use crate::ir_proof::FIXED_IR_PROOF_FILES;
-use crate::process::{resolve_lean_executable, run_lean_process};
+use crate::process::{ProcessOutput, resolve_lean_executable, run_lean_process};
 use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, Module, TOOLCHAIN_PATH, write_file};
 use crate::{InterfaceDirection, LeanError, LeanModuleName};
 
@@ -24,7 +25,9 @@ import UserProof
 example : Target.Equivalent := UserProof.equivalent
 "#;
 
-const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", "Target.lean", "Check.lean"];
+const TARGET_MODULE: &str = "Target.lean";
+const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", TARGET_MODULE, "Check.lean"];
+const IR_MODELS: [&str; 2] = ["Generated/Lhs.lean", "Generated/Rhs.lean"];
 
 const TACTIC_SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tactics.rs"));
 
@@ -45,7 +48,7 @@ impl LeanEquivalenceTarget {
         write_file(root, Path::new("Lhs.aag"), self.lhs_aag.as_bytes())?;
         write_file(root, Path::new("Rhs.aag"), self.rhs_aag.as_bytes())?;
         let target_source = target_source(self.input_count, self.output_count);
-        write_file(root, Path::new("Target.lean"), target_source.as_bytes())?;
+        write_file(root, Path::new(TARGET_MODULE), target_source.as_bytes())?;
         write_file(root, Path::new("Check.lean"), CHECK_SOURCE.as_bytes())
     }
 }
@@ -149,6 +152,24 @@ pub enum LeanIrAxiomPolicy {
     RejectNativeChecks,
 }
 
+/// How to compile the two generated IR models before building the target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LeanIrModelCompilation {
+    /// Compile Lhs, then Rhs, using Lean's default thread count.
+    #[default]
+    Sequential,
+    /// Compile independent models concurrently with `-j2` per Lean process.
+    /// Both models must fit in memory together.
+    Parallel,
+}
+
+/// Model compilation and theorem verification settings for an IR proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeanIrProofOptions {
+    pub axiom_policy: LeanIrAxiomPolicy,
+    pub model_compilation: LeanIrModelCompilation,
+}
+
 /// Captured diagnostics from a successful equivalence proof check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanProofOutput {
@@ -163,6 +184,13 @@ pub struct LeanProofOutput {
     pub stderr: String,
 }
 
+impl LeanProofOutput {
+    fn append(&mut self, output: &ProcessOutput) {
+        self.stdout.push_str(&output.stdout);
+        self.stderr.push_str(&output.stderr);
+    }
+}
+
 /// A failed proof invocation with its available version and process
 /// diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -173,11 +201,10 @@ pub struct LeanProofFailure {
     pub error: Box<LeanError>,
     /// Version reported by Lean, if the version query succeeded.
     pub lean_version: Option<String>,
-    /// Combined standard output from completed compilation steps and the failed
-    /// process.
+    /// Standard output through the first failure in build order. If Lhs
+    /// fails, output from a concurrent Rhs build is omitted.
     pub stdout: String,
-    /// Combined standard error from completed compilation steps and the failed
-    /// process.
+    /// Standard error through the same first failure as `stdout`.
     pub stderr: String,
 }
 
@@ -249,17 +276,13 @@ pub fn run_equivalence_proof(
         .paths()
         .chain(TARGET_ARTIFACTS.iter().copied())
         .collect::<Vec<_>>();
-    let modules = AIG_PROOF_SUPPORT
-        .module_paths()
-        .chain(["Target.lean"])
-        .collect::<Vec<_>>();
     run_prepared_proof(
         lean_executable,
         target_root,
         ProofInputs::Aig(proof_sources),
         work_root,
         &artifacts,
-        &modules,
+        LeanIrModelCompilation::Sequential,
     )
 }
 
@@ -280,7 +303,7 @@ pub fn run_ir_function_equivalence_proof(
     )
 }
 
-/// Checks the named IR equivalence theorem and enforces the given axiom policy.
+/// Compiles the models sequentially and enforces the given IR axiom policy.
 pub fn run_ir_function_equivalence_proof_with_policy(
     lean_executable: &Path,
     target_root: &Path,
@@ -288,23 +311,41 @@ pub fn run_ir_function_equivalence_proof_with_policy(
     work_root: &Path,
     policy: LeanIrAxiomPolicy,
 ) -> Result<LeanProofOutput, LeanProofFailure> {
-    let target_modules = ["Generated/Lhs.lean", "Generated/Rhs.lean", "Target.lean"];
-    let modules = IR_SUPPORT
-        .module_paths()
-        .chain(target_modules)
-        .collect::<Vec<_>>();
+    run_ir_function_equivalence_proof_with_options(
+        lean_executable,
+        target_root,
+        proof_sources,
+        work_root,
+        LeanIrProofOptions {
+            axiom_policy: policy,
+            ..Default::default()
+        },
+    )
+}
+
+/// Checks the named IR equivalence theorem with the selected model build mode
+/// and axiom policy. Parallel builds wait for both models and report the
+/// Lhs error if both fail.
+pub fn run_ir_function_equivalence_proof_with_options(
+    lean_executable: &Path,
+    target_root: &Path,
+    proof_sources: &LeanIrProofSources,
+    work_root: &Path,
+    options: LeanIrProofOptions,
+) -> Result<LeanProofOutput, LeanProofFailure> {
     let artifacts = IR_SUPPORT
         .paths()
-        .chain(target_modules)
+        .chain(IR_MODELS)
+        .chain([TARGET_MODULE])
         .chain(FIXED_IR_PROOF_FILES.iter().map(|&(path, _)| path))
         .collect::<Vec<_>>();
     run_prepared_proof(
         lean_executable,
         target_root,
-        ProofInputs::Ir(proof_sources, policy),
+        ProofInputs::Ir(proof_sources, options.axiom_policy),
         work_root,
         &artifacts,
-        &modules,
+        options.model_compilation,
     )
 }
 
@@ -323,7 +364,7 @@ fn run_prepared_proof(
     proof_sources: ProofInputs<'_>,
     work_root: &Path,
     artifacts: &[&str],
-    modules: &[&str],
+    model_compilation: LeanIrModelCompilation,
 ) -> Result<LeanProofOutput, LeanProofFailure> {
     let lean_executable = resolve_lean_executable(lean_executable)?;
     let work_root = absolute_path(work_root)?;
@@ -334,16 +375,13 @@ fn run_prepared_proof(
     };
     let deferred = copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
     run_with_diagnostics(&lean_executable, &work_root, |result| {
-        let generated_modules = modules.iter().map(PathBuf::from).collect::<Vec<_>>();
-        for relative in &generated_modules {
-            compile_module(
-                &lean_executable,
-                &work_root,
-                relative,
-                "generated target compilation",
-                result,
-            )?;
-        }
+        let generated_modules = compile_target(
+            &lean_executable,
+            &work_root,
+            proof_sources,
+            model_compilation,
+            result,
+        )?;
         check_proof_against_target(
             &lean_executable,
             &work_root,
@@ -423,6 +461,70 @@ fn check_proof_against_target(
         ir_selection,
         result,
     )
+}
+
+/// Builds the support modules, the IR models (if any), then their target.
+fn compile_target(
+    lean: &Path,
+    root: &Path,
+    inputs: ProofInputs<'_>,
+    mode: LeanIrModelCompilation,
+    result: &mut LeanProofOutput,
+) -> Result<Vec<PathBuf>, LeanError> {
+    let (support, model_compilation) = match inputs {
+        ProofInputs::Aig(_) => (AIG_PROOF_SUPPORT, None),
+        ProofInputs::Ir(..) => (IR_SUPPORT, Some(mode)),
+    };
+    let compile = |path: &str, flags: &[&str]| {
+        run_module_compilation(
+            lean,
+            root,
+            Path::new(path),
+            "generated target compilation",
+            flags,
+        )
+    };
+    let mut modules = Vec::new();
+    for path in support.module_paths() {
+        result.append(&compile(path, &[])?);
+        modules.push(PathBuf::from(path));
+    }
+    if let Some(mode) = model_compilation {
+        match mode {
+            LeanIrModelCompilation::Sequential => {
+                for path in IR_MODELS {
+                    result.append(&compile(path, &[])?);
+                }
+            }
+            LeanIrModelCompilation::Parallel => {
+                let [lhs, rhs] = IR_MODELS;
+                let flags = ["-j2"];
+                thread::scope(|scope| -> Result<(), LeanError> {
+                    let left = thread::Builder::new()
+                        .spawn_scoped(scope, || compile(lhs, &flags))
+                        .map_err(|source| LeanError::Io {
+                            operation: "starting model compilation thread",
+                            path: root.join(lhs),
+                            source,
+                        })?;
+                    let right = compile(rhs, &flags);
+                    // Wait for both processes before propagating either
+                    // failure. Keep the same diagnostic order as a sequential
+                    // build.
+                    let left = left
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    result.append(&left?);
+                    result.append(&right?);
+                    Ok(())
+                })?;
+            }
+        }
+        modules.extend(IR_MODELS.map(PathBuf::from));
+    }
+    result.append(&compile(TARGET_MODULE, &[])?);
+    modules.push(PathBuf::from(TARGET_MODULE));
+    Ok(modules)
 }
 
 /// Discovery selects libraries, but no files from the proof directory can
@@ -545,8 +647,7 @@ fn verify_compiled_proof(
         }
     }
     let output = run_lean_process(lean, root, &[], "equivalence check", &args)?;
-    result.stdout.push_str(&output.stdout);
-    result.stderr.push_str(&output.stderr);
+    result.append(&output);
     if output.stdout.lines().last() != Some("xlsynth: verified UserProof.equivalent") {
         return Err(LeanError::Protocol(
             "equivalence verifier exited without confirming the root theorem".into(),
@@ -979,18 +1080,34 @@ fn compile_module(
     operation: &'static str,
     result: &mut LeanProofOutput,
 ) -> Result<(), LeanError> {
+    result.append(&run_module_compilation(
+        lean_executable,
+        work_root,
+        relative,
+        operation,
+        &[],
+    )?);
+    Ok(())
+}
+
+/// Runs Lean for a single module, keeping its diagnostics local to the build.
+fn run_module_compilation(
+    lean_executable: &Path,
+    work_root: &Path,
+    relative: &Path,
+    operation: &'static str,
+    flags: &[&str],
+) -> Result<ProcessOutput, LeanError> {
     let source = work_root.join(relative);
-    let args = vec![
+    let mut args = flags.iter().map(OsString::from).collect::<Vec<_>>();
+    args.extend([
         OsString::from("-R"),
         work_root.as_os_str().to_os_string(),
         OsString::from("-o"),
         source.with_extension("olean").into_os_string(),
         source.into_os_string(),
-    ];
-    let output = run_lean_process(lean_executable, work_root, &[work_root], operation, &args)?;
-    result.stdout.push_str(&output.stdout);
-    result.stderr.push_str(&output.stderr);
-    Ok(())
+    ]);
+    run_lean_process(lean_executable, work_root, &[work_root], operation, &args)
 }
 
 /// Checks ordered port metadata before performing any proof I/O.

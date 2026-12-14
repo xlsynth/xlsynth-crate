@@ -7,9 +7,9 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use serde::Serialize;
 use xlsynth_g8r::aig_serdes::g8r::load_gate_fn_from_path;
 use xlsynth_lean::{
-    LeanIrAxiomPolicy, LeanIrProofSources, LeanProofSources, LeanTheoremName,
-    prepare_equivalence_target, run_equivalence_proof,
-    run_ir_function_equivalence_proof_with_policy,
+    LeanIrAxiomPolicy, LeanIrModelCompilation, LeanIrProofOptions, LeanIrProofSources,
+    LeanProofSources, LeanTheoremName, prepare_equivalence_target, run_equivalence_proof,
+    run_ir_function_equivalence_proof_with_options,
 };
 
 use crate::common::write_stdout;
@@ -102,6 +102,18 @@ pub fn check_command(name: &'static str) -> Command {
                     .help("Qualified name of the theorem proving Target.Equivalent"),
             )
             .arg(
+                Arg::new("model-jobs")
+                    .long("model-jobs")
+                    .value_name("1|2")
+                    .default_value("1")
+                    .value_parser(|jobs: &str| match jobs {
+                        "1" => Ok(LeanIrModelCompilation::Sequential),
+                        "2" => Ok(LeanIrModelCompilation::Parallel),
+                        _ => Err("expected 1 or 2"),
+                    })
+                    .help("Use 2 to build Lhs and Rhs concurrently with two Lean workers per model. Both models must fit in memory at once"),
+            )
+            .arg(
                 Arg::new("reject-native-checks")
                     .long("reject-native-checks")
                     .action(ArgAction::SetTrue)
@@ -185,12 +197,18 @@ pub fn handle_check(matches: &ArgMatches, word_level: bool) -> Result<(), String
                 .clone(),
             modules,
         };
-        let policy = if matches.get_flag("reject-native-checks") {
+        let axiom_policy = if matches.get_flag("reject-native-checks") {
             LeanIrAxiomPolicy::RejectNativeChecks
         } else {
             LeanIrAxiomPolicy::ReplayNativeChecks
         };
-        run_ir_function_equivalence_proof_with_policy(lean, target, &sources, &work_root, policy)
+        let options = LeanIrProofOptions {
+            axiom_policy,
+            model_compilation: *matches
+                .get_one::<LeanIrModelCompilation>("model-jobs")
+                .unwrap(),
+        };
+        run_ir_function_equivalence_proof_with_options(lean, target, &sources, &work_root, options)
     } else {
         let sources = LeanProofSources {
             root: proof_root,
@@ -239,11 +257,12 @@ pub fn handle_check(matches: &ArgMatches, word_level: bool) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use clap::error::ErrorKind;
+    use xlsynth_lean::LeanIrModelCompilation;
 
     use super::check_command;
 
     #[test]
-    fn theorem_selection_and_native_check_policy_are_ir_only() {
+    fn theorem_selection_and_proof_options_are_ir_only() {
         let inputs = [
             "--target-dir",
             "target",
@@ -267,16 +286,36 @@ mod tests {
             .try_get_matches_from(ir_args.clone())
             .unwrap();
         assert!(!default.get_flag("reject-native-checks"));
+        assert_eq!(
+            default.get_one::<LeanIrModelCompilation>("model-jobs"),
+            Some(&LeanIrModelCompilation::Sequential)
+        );
+        assert!(
+            check_command("ir-fn-lean-check")
+                .try_get_matches_from(ir_args.clone().chain(["--model-jobs", "3"]))
+                .is_err()
+        );
         let strict = check_command("ir-fn-lean-check")
-            .try_get_matches_from(ir_args.chain(["--reject-native-checks"]))
+            .try_get_matches_from(ir_args.chain(["--reject-native-checks", "--model-jobs", "2"]))
             .unwrap();
         assert!(strict.get_flag("reject-native-checks"));
+        assert_eq!(
+            strict.get_one::<LeanIrModelCompilation>("model-jobs"),
+            Some(&LeanIrModelCompilation::Parallel)
+        );
         check_command("g8r-lean-check")
             .try_get_matches_from(gate_args.clone())
             .unwrap();
         assert_eq!(
             check_command("g8r-lean-check")
                 .try_get_matches_from(gate_args.clone().chain(theorem))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnknownArgument
+        );
+        assert_eq!(
+            check_command("g8r-lean-check")
+                .try_get_matches_from(gate_args.clone().chain(["--model-jobs", "2"]))
                 .unwrap_err()
                 .kind(),
             ErrorKind::UnknownArgument
