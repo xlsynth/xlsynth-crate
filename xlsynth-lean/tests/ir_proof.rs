@@ -822,6 +822,224 @@ theorem equivalent : Target.Equivalent := by
     assert!(model.contains("xls_segment_0_6"));
 }
 
+// Two joins reuse the same constants. Reversing the last call's operands
+// must still change its result, even if the widths and constants match.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_and_rewrites_groups_with_different_constants() {
+    let stage = |commute: bool| {
+        let operands = if commute { "e, d" } else { "d, e" };
+        let mut ir = format!(
+            r#"package p
+fn helper(a: bits[65] id=1, b: bits[8] id=2, c: bits[65] id=3) -> bits[65] {{
+  d: bits[65] = sub(a, c, id=4)
+  e: bits[65] = zero_ext(b, new_bit_count=65, id=5)
+  ret v: bits[65] = add({operands}, id=6)
+}}
+top fn f(v7: bits[65] id=7) -> bits[65] {{
+"#,
+        );
+        let high = 1u128 << 64;
+        for (i, (a, c)) in [(high, high), (high + 2, 7), (high, high), (high + 2, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            let first = 8 + 64 * i;
+            for (j, (width, value)) in [(65, a), (8, 9), (65, c)].into_iter().enumerate() {
+                let id = first + j;
+                writeln!(
+                    ir,
+                    "  v{id}: bits[{width}] = literal(value=0x{value:x}, id={id})"
+                )
+                .unwrap();
+            }
+            let call = first + 3;
+            let last = first + 2;
+            let (lhs, rhs) = if i == 3 { (last, first) } else { (first, last) };
+            writeln!(
+                ir,
+                "  v{call}: bits[65] = invoke(v{lhs}, v{}, v{rhs}, to_apply=helper, id={call})",
+                first + 1
+            )
+            .unwrap();
+            let sum = call + 1;
+            writeln!(
+                ir,
+                "  v{sum}: bits[65] = add(v{}, v{call}, id={sum})",
+                first - 1
+            )
+            .unwrap();
+            for id in sum + 1..first + 64 {
+                let ret = if i == 3 && id == first + 63 {
+                    "ret "
+                } else {
+                    ""
+                };
+                writeln!(
+                    ir,
+                    "  {ret}v{id}: bits[65] = xor(v{}, v{last}, id={id})",
+                    id - 1
+                )
+                .unwrap();
+            }
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+private theorem contract (a : BitVec 65) (b : BitVec 8) (c : BitVec 65) :
+    Generated.Lhs.ir_helper a b c = a - c + b.setWidth 65 := rfl
+
+example (x : BitVec 65) : Generated.Lhs.eval x = Generated.Lhs.eval x := by
+  xls_cut (Generated.Lhs.eval x) at Generated.Lhs.ir_helper using contract as h expect 4
+  have : h0 = 9 := h0_spec
+  have : h1 = 0x10000000000000004 := h1_spec
+  have : h2 = 9 := h2_spec
+  have : h3 = 0x1000000000000000e := h3_spec
+  rfl
+
+private theorem commute : Generated.Lhs.ir_helper = Generated.Rhs.ir_helper := by
+  funext a b c
+  exact BitVec.add_comm (a - c) (b.setWidth 65)
+
+theorem equivalent : Target.Equivalent := by
+  intro x
+  xls_congr commute
+"#;
+    let model = check_model_equivalence(&stage(false), &stage(true), proof, "equivalent");
+    assert!(model.contains("(c0 : Nat) (c2 : Nat)"));
+    assert!(!model.contains("(c1 : Nat)"));
+    assert!(model.contains("BitVec.ofNat 8 0x9"));
+    assert_eq!(model.matches("0x10000000000000000").count(), 2);
+}
+
+// Each group calls the same helper, computes (x+x) XOR state,
+// applies two unary operations and adds a 65-bit constant 61 times.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_fixed_and_varying_unary_operators_and_recovers_calls() {
+    let mut ir = String::from(
+        r#"package p
+fn plus(a: bits[65] id=1, b: bits[65] id=2) -> bits[65] {
+  ret sum: bits[65] = add(a, b, id=3)
+}
+"#,
+    );
+    let mut id = 3;
+    for (name, copies) in [("once", 1), ("thrice", 3)] {
+        id += 1;
+        let x = id;
+        writeln!(ir, "fn {name}(v{x}: bits[65] id={x}) -> bits[65] {{").unwrap();
+        // Keep the recurring pair fixed. Pass the other three pairs as
+        // arguments, even when two groups have the same constant.
+        let ops = [
+            ("neg", "reverse", 0),
+            ("neg", "reverse", 1),
+            ("neg", "neg", 2),
+            ("neg", "not", 2),
+            ("not", "reverse", 4),
+            ("neg", "reverse", 5),
+            ("neg", "reverse", 6),
+        ];
+        for (i, (first, second, offset)) in ops.into_iter().enumerate() {
+            let prev = id;
+            let value = (1u128 << 64) + offset;
+            let k = id + 1;
+            let call = id + 2;
+            id += 3;
+            writeln!(ir, "  v{k}: bits[65] = literal(value=0x{value:x}, id={k})").unwrap();
+            writeln!(
+                ir,
+                "  v{call}: bits[65] = invoke(v{x}, v{x}, to_apply=plus, id={call})"
+            )
+            .unwrap();
+            writeln!(ir, "  v{id}: bits[65] = xor(v{prev}, v{call}, id={id})").unwrap();
+            for unary in [first, second] {
+                let count = if unary == "neg" { copies } else { 1 };
+                for _ in 0..count {
+                    id += 1;
+                    writeln!(ir, "  v{id}: bits[65] = {unary}(v{}, id={id})", id - 1).unwrap();
+                }
+            }
+            for j in 1..=61 {
+                id += 1;
+                let ret = if i + 1 == ops.len() && j == 61 {
+                    "ret "
+                } else {
+                    ""
+                };
+                writeln!(
+                    ir,
+                    "  {ret}v{id}: bits[65] = add(v{}, v{k}, id={id})",
+                    id - 1
+                )
+                .unwrap();
+            }
+        }
+        ir.push_str("}\n");
+    }
+    ir.push_str(
+        r#"top fn both(x: bits[65] id=1000) -> bits[65] {
+  a: bits[65] = invoke(x, to_apply=once, id=1001)
+  b: bits[65] = invoke(x, to_apply=thrice, id=1002)
+  ret c: bits[65] = xor(a, b, id=1003)
+}
+"#,
+    );
+    let rhs = r#"package q
+top fn zero(x: bits[65] id=1) -> bits[65] {
+  ret c: bits[65] = literal(value=0, id=2)
+}
+"#;
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+open Lean Meta Elab Tactic
+
+-- Equal constants alone cannot identify a call. Reusing the double
+-- negation in the next group gives 0x19200000000000261 on input 1.
+#guard Generated.Lhs.ir_once 1 == (0x3200000000000261 : BitVec 65)
+#guard Generated.Lhs.ir_once 0 == (0xf20000000000025e : BitVec 65)
+
+private theorem plus_spec (a b : BitVec 65) : Generated.Lhs.ir_plus a b = a + b := rfl
+
+example (x : BitVec 65) : Generated.Lhs.ir_once x = Generated.Lhs.ir_once x := by
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``Neg.neg fun s => do
+      unless s.calls.size == 7 do throwError "missing a fixed or varying negation"
+  xls_cut (Generated.Lhs.ir_once x) at Generated.Lhs.ir_plus using plus_spec expect 7
+  rfl
+
+private theorem triple : (Neg.neg : BitVec 65 → BitVec 65) = (fun x => -(-(-x))) := by
+  funext x
+  rw [BitVec.neg_neg]
+
+private theorem same (x : BitVec 65) :
+    Generated.Lhs.ir_once x = Generated.Lhs.ir_thrice x := by
+  xls_congr triple
+
+theorem equivalent : Target.Equivalent := by
+  intro x
+  change Generated.Lhs.ir_once x ^^^ Generated.Lhs.ir_thrice x = 0#65
+  rw [same, BitVec.xor_self]
+"#;
+    let model = check_model_equivalence(&ir, rhs, proof, "equivalent");
+    assert!(model.contains(": BitVec 65 → BitVec 65)"));
+    assert!(model.contains("_root_.Neg.neg"));
+    assert!(model.contains("_root_.Complement.complement"));
+    // Only the distinct complement-reverse pair passes reversal as an argument.
+    let once = model
+        .split_once("namespace ir_once")
+        .unwrap()
+        .1
+        .split_once("end ir_once")
+        .unwrap()
+        .0;
+    assert_eq!(once.matches("_root_.BitVec.reverse").count(), 1);
+}
+
 // Only the left model subtracts. Inspect three uses of eight subtractions.
 // A second shared expression uses both possible operand orders.
 #[cfg(feature = "lean-tests")]

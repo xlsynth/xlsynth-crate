@@ -10,17 +10,20 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn as IrFn, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use super::{emit_binding, emit_bindings, word_operation};
+use super::{emit_binding, emit_bindings, let_prefix, word_operation};
 use crate::LeanError;
-use crate::local_expr::LocalRenderer;
+use crate::local_expr::{LocalRenderer, WordUnary};
 use crate::segments::Stage;
 
+mod literals;
 mod products;
 mod tables;
 mod words;
+use literals::{LiteralLeaves, Slots};
 use products::{Layout, adapt};
 use tables::Tables;
 use words::WordRuns;
@@ -465,6 +468,20 @@ struct Export<'a> {
     callee: &'a dyn Fn(&str) -> Result<String, LeanError>,
 }
 
+/// Exact type and value used both as a sharing key and as the Lean declaration.
+fn segment_body(input: &str, output: &str, term: &str) -> String {
+    format!("_root_.XlsynthLean.IR.Segment ({input}) ({output}) := ⟨{term}⟩")
+}
+
+fn has_scalar_literal(f: &IrFn, ops: &[NodeRef]) -> bool {
+    ops.iter()
+        .any(|&r| matches!(f.get_node(r).payload, P::Literal(IrValue::Bits(_))))
+}
+
+fn declare_segment(out: &mut String, head: &str, body: &str) {
+    writeln!(out, "@[reducible] def {head} : {body}\n").unwrap();
+}
+
 impl Export<'_> {
     fn local(&self, node: NodeRef) -> String {
         format!("n{}", self.f.get_node(node).text_id)
@@ -478,7 +495,7 @@ impl Export<'_> {
         (incoming, outgoing): (Layout, Layout),
         result_type: &str,
         runs: Option<&WordRuns>,
-    ) -> Result<String, LeanError> {
+    ) -> Result<(String, Slots<'_>), LeanError> {
         let inputs = incoming.leaf_inputs(&wires.input);
         // Names relative to this leaf let identical typed definitions share
         // code even when their applications use different source wires.
@@ -496,21 +513,42 @@ impl Export<'_> {
             .unwrap();
         }
         let variable = |r| value(Field::from(r));
+        let mut slots = Slots::default();
         if let Some(runs) = runs {
             runs.bindings(&mut body, self, ops, &variable)?;
         } else {
-            emit_bindings(&mut body, self.f, ops, self.callee, &variable, &|r| {
-                tables.root(r).map(value)
-            })?;
+            let table = |r| tables.root(r).map(value);
+            let bind_unary = has_scalar_literal(self.f, ops);
+            for &r in ops {
+                let node = self.f.get_node(r);
+                if let P::Literal(IrValue::Bits(bits)) = &node.payload {
+                    body.push_str("  ");
+                    let_prefix(&mut body, node, &variable(r));
+                    slots.bind(&mut body, bits);
+                    body.push('\n');
+                } else if bind_unary
+                    && let P::Unop(op, arg) = node.payload
+                    && let Some(op) = WordUnary::from_pir(op)
+                    && let Type::Bits(width) = node.ty
+                {
+                    body.push_str("  ");
+                    let_prefix(&mut body, node, &variable(r));
+                    slots.bind_unary(&mut body, &variable(arg), width, op);
+                    body.push('\n');
+                } else {
+                    emit_bindings(&mut body, self.f, &[r], self.callee, &variable, &table)?;
+                }
+            }
         }
         let result = outgoing.value(&wires.output, value);
         write!(body, "  {result}").unwrap();
-        Ok(body)
+        Ok((body, slots))
     }
 
     /// Emit children first so a repeated join can refer to the same two
-    /// definitions. Share only exact matches, including the argument and
-    /// result types, all literals and all projections.
+    /// definitions. A shared leaf can take literals and unary operators as
+    /// arguments. Join keys include those arguments and all transport
+    /// projections.
     fn segments(
         &self,
         out: &mut String,
@@ -535,7 +573,6 @@ impl Export<'_> {
         };
         let mut types = HashMap::new();
         let mut definitions = HashMap::new();
-        let mut names = BTreeMap::<Stage, String>::new();
         writeln!(out, "namespace {ns}\n").unwrap();
         let runs = if chain_inputs.is_some() {
             Some(WordRuns::declare(out, self.f, leaves)?)
@@ -543,20 +580,41 @@ impl Export<'_> {
             None
         };
         let interior = Layout::Interior(&ranks);
+        let input_layout = |start| if start == 0 { Layout::Entry } else { interior };
+        let mut literal_leaves = LiteralLeaves::default();
+        if runs.is_none() {
+            for (start, ops) in leaves.iter().enumerate() {
+                if !has_scalar_literal(self.f, ops) {
+                    continue;
+                }
+                let stage = Stage {
+                    start,
+                    end: start + 1,
+                };
+                let wires = &ports[&stage];
+                let incoming = input_layout(start);
+                let input = incoming.ty(&wires.input, &ty, &mut types, out);
+                let output = interior.ty(&wires.output, &ty, &mut types, out);
+                let (term, slots) =
+                    self.leaf(ops, &tables, wires, (incoming, interior), &output, None)?;
+                literal_leaves.record(stage, input, output, term, slots);
+            }
+        }
+        let mut segments = literal_leaves.declare(out);
+        let has_literal_leaves = !segments.is_empty();
         for stage in root.postorder() {
+            if has_literal_leaves && stage.children().is_none() && segments.contains_key(&stage) {
+                continue;
+            }
             let wires = &ports[&stage];
-            let incoming = if stage.start == 0 {
-                Layout::Entry
-            } else {
-                interior
-            };
+            let incoming = input_layout(stage.start);
             let input_type = incoming.ty(&wires.input, &ty, &mut types, out);
             let output_type = interior.ty(&wires.output, &ty, &mut types, out);
             let term = if let Some((left, right)) = stage.children() {
                 let middle_type = interior.ty(&wires.middle, &ty, &mut types, out);
                 let first = adapt(
                     &ports[&left],
-                    &names[&left],
+                    &segments[&left],
                     &wires.input,
                     &wires.middle,
                     incoming,
@@ -565,7 +623,7 @@ impl Export<'_> {
                 );
                 let second = adapt(
                     &ports[&right],
-                    &names[&right],
+                    &segments[&right],
                     &wires.middle,
                     &wires.output,
                     interior,
@@ -574,30 +632,33 @@ impl Export<'_> {
                 );
                 format!("fun w => _root_.XlsynthLean.IR.joinAt w ({first}, {second})")
             } else {
-                self.leaf(
+                let (term, slots) = self.leaf(
                     &leaves[stage.start],
                     &tables,
                     wires,
                     (incoming, interior),
                     &output_type,
                     runs.as_ref(),
-                )?
+                )?;
+                assert!(slots.is_empty(), "literal leaves were already declared");
+                term
             };
-            let body =
-                format!("_root_.XlsynthLean.IR.Segment ({input_type}) ({output_type}) := ⟨{term}⟩");
+            let body = segment_body(&input_type, &output_type, &term);
             let name = definitions.entry(body).or_insert_with_key(|body| {
                 let name = stage.name();
-                writeln!(out, "@[reducible] def {name} : {body}\n").unwrap();
+                declare_segment(out, &name, body);
                 name
             });
-            names.insert(stage, name.clone());
+            segments.insert(stage, name.clone());
         }
         writeln!(out, "end {ns}\n").unwrap();
         let input = Layout::Entry.value(&ports[&root].input, |wire| match wire {
             Field::Source(index) => self.local(NodeRef { index }),
             Field::Table(_) => unreachable!("a table must be built inside the function"),
         });
-        Ok(format!("{ns}.{}.run {input}", names[&root]))
+        // Only parameterized leaves can be applications. The root
+        // is a named join, or a lone leaf with no variation.
+        Ok(format!("{ns}.{}.run {input}", segments[&root]))
     }
 
     fn plain(&self, out: &mut String, ops: &[NodeRef]) -> Result<(), LeanError> {

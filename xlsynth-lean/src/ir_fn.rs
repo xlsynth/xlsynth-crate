@@ -302,13 +302,20 @@ fn emit_binding(
             local_rhs(f, reference, cases, name)?
         }
     };
-    write!(out, "let {}", variable(reference)).unwrap();
+    let_prefix(out, n, &variable(reference));
+    out.push_str(&e);
+    Ok(())
+}
+
+/// Start a binding for either a complete value or a scalar with a pending
+/// numeral.
+fn let_prefix(out: &mut String, n: &Node, name: &str) {
+    write!(out, "let {name}").unwrap();
     // BitVec.ofNat already gives a scalar literal its checked width.
     if !word_operation(&n.payload) && !matches!(&n.payload, P::Literal(IrValue::Bits(_))) {
         write!(out, " : {}", LocalRenderer::Function.lean_type(&n.ty)).unwrap();
     }
-    write!(out, " := {e}").unwrap();
-    Ok(())
+    out.push_str(" := ");
 }
 
 fn local_rhs(

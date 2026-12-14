@@ -702,8 +702,26 @@ Proof preparation calls `export_ir_function` for each side. Execution and
 proof use the same executable Lean model. For large XLS functions, the
 exporter splits the calculation into smaller typed definitions. Each
 definition accepts the inputs it needs and returns values used later.
-Groups that match exactly can reuse a definition. Each application retains
-its own arguments. For short functions that would pass many intermediate
+Groups that match exactly can reuse a definition. Groups that differ
+only in scalar literals can also share a definition. For example, if
+three groups use `(5, 9)`, `(17, 9)` and `(5, 9)`, the first constant
+becomes an argument. The second stays fixed at 9. Both uses of the
+first pair refer to the same application of the shared definition.
+Each numeral enters `BitVec.ofNat` at its original width.
+
+Groups with scalar literals and the same wiring can also take bit
+reversal, negation or bitwise complement as an argument. For example,
+one group can reverse a word and add 5 while another complements the
+word and adds 17. If an operator sequence already repeats, the exporter
+keeps those operators in the shared definition. This avoids passing
+the same functions at every use.
+
+After regeneration, proofs that name a group or rewrite a specific
+literal or operator in its body may need to change. Use `xls_open` to see the
+actual values, or `xls_congr` with an equality of the operators that
+holds for any value of those operands.
+
+For short functions that would pass many intermediate
 values between definitions, the exporter keeps those values local. It can
 group the local bindings into several Lean elaboration steps within the
 same definition. In a long chain, the exporter can put several consecutive
