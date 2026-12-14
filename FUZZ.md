@@ -75,6 +75,26 @@ Fuzz runs use four workers by default. CI retains its `-max_total_time=5` overri
 campaigns. Optional external-tool targets still require explicit selection and
 their runtime prerequisites.
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_map_clif_equiv.rs
+
+Samples direct `map` programs with 64–128 elements and bit widths from
+1 to 512. For each program, a caller template check and a Bitwuzla proof
+of the scalar callee or bit-sliced kernel establish that finalized Cranelift
+IR agrees with PIR for every legal input array. This can expose incorrect
+strides, lane mixing and result padding. The proof trusts the Rust runner, including
+partial final batches. Enable `with-bitwuzla-system` or `with-bitwuzla-built`.
+See [Direct maps](xlsynth-pir-compiler/fuzz/FUZZ.md#direct-maps) for the
+proof boundary and replay with `--maps --require-batched`.
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_clif_equiv.rs
+
+Generates scalar PIR functions and synchronous block transition functions.
+In-process Bitwuzla searches for legal inputs or current register values
+for which the finalized, pre-optimization Cranelift IR returns a different
+result, next state or status. This can expose incorrect shift guards,
+width conversions and ABI accesses. See the [proof scope and replay commands](xlsynth-pir-compiler/fuzz/FUZZ.md#symbolic-translation-validation).
+Enable `with-bitwuzla-system` or `with-bitwuzla-built` for this target.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_expr_eval_equiv.rs
 
 Generates typed expressions in the common BX and DSLX syntax, including
