@@ -5,12 +5,34 @@
 
 use super::super::grid::{BLOCKED, FREE};
 use super::super::{Placement, Shape};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Boundary {
     x: usize,
     clearance: usize,
+}
+
+impl Boundary {
+    fn clears(self, other: Self) -> bool {
+        self.x == other.x || self.x.abs_diff(other.x) >= self.clearance.max(other.clearance)
+    }
+
+    // The first position to the right that could clear a conflicting edge.
+    fn next_clear_x(self, other: Self) -> usize {
+        if self.x < other.x {
+            other.x
+        } else {
+            other.x.saturating_add(self.clearance.max(other.clearance))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SplitChoice<'a> {
+    Earliest,
+    Forced,
+    AtLeast(&'a [Boundary]),
 }
 
 impl Placement {
@@ -23,7 +45,7 @@ impl Placement {
             .into_iter()
             .chain(above)
             .flatten()
-            .all(|edge| x == edge.x || x.abs_diff(edge.x) >= clearance.max(edge.clearance))
+            .all(|&edge| edge.clears(Boundary { x, clearance }))
     }
 
     /// Walk the row once, skipping occupied footprints. A blockage or the
@@ -84,14 +106,96 @@ impl Placement {
     }
 
     /// The earliest feasible split leaves the most space for the next run.
-    pub(super) fn row_boundaries(&self, y: usize) -> Option<Vec<Boundary>> {
+    fn row_boundaries(&self, y: usize, choice: SplitChoice<'_>) -> Option<Vec<Boundary>> {
         let mut edges = Vec::new();
-        self.walk_row(y, |mut range, clearance| {
-            let x = range.find(|&x| self.clears_neighbors(y, x, clearance))?;
-            edges.push(Boundary { x, clearance });
+        self.walk_row(y, |range, clearance| {
+            let mut start = *range.start();
+            if let SplitChoice::AtLeast(lower) = choice {
+                start = start.max(lower[edges.len()].x);
+            }
+            let mut allowed =
+                (start..=*range.end()).filter(|&x| self.clears_neighbors(y, x, clearance));
+            let x = allowed.next()?;
+            if !matches!(choice, SplitChoice::Forced) || allowed.next().is_none() {
+                edges.push(Boundary { x, clearance });
+            }
             Some(x)
         })?;
         Some(edges)
+    }
+
+    fn scan_rows(&mut self, rows: impl Iterator<Item = usize>) -> Option<()> {
+        for y in rows {
+            self.layout.boundaries[y] = self.row_boundaries(y, SplitChoice::Earliest)?;
+        }
+        Some(())
+    }
+
+    /// A single row only needs one scan. If an early choice blocks a later
+    /// row, try that end first before searching for compatible splits.
+    pub(super) fn rebuild_boundaries(&mut self, rows: Range<usize>) -> Option<()> {
+        let forward = self.scan_rows(rows.clone());
+        if forward.is_some() || rows.len() == 1 {
+            return forward;
+        }
+        self.layout.boundaries[rows.clone()].fill_with(Vec::new);
+        if self.scan_rows(rows.clone().rev()).is_some() {
+            return Some(());
+        }
+        self.layout.boundaries[rows.clone()].fill_with(Vec::new);
+        self.propagate_forced(rows.clone())?;
+        let solution = self.joint_boundaries(rows.clone())?;
+        for (y, edges) in rows.zip(solution) {
+            self.layout.boundaries[y] = edges;
+        }
+        Some(())
+    }
+
+    /// A split with just one possible position constrains its neighbors in
+    /// every solution. Adding more such constraints can only narrow choices.
+    fn propagate_forced(&mut self, rows: Range<usize>) -> Option<()> {
+        loop {
+            let mut changed = false;
+            for y in rows.clone() {
+                let fixed = self.row_boundaries(y, SplitChoice::Forced)?;
+                changed |= fixed != self.layout.boundaries[y];
+                self.layout.boundaries[y] = fixed;
+            }
+            if !changed {
+                return Some(());
+            }
+        }
+    }
+
+    /// Start each row at its earliest splits given the forced boundaries.
+    /// For a conflict at a < b, either the left split must reach at least b
+    /// or the right split must reach at least a + clearance. Raising one
+    /// lower bound can push later splits in that row to the right.
+    fn joint_boundaries(&self, group: Range<usize>) -> Option<Vec<Vec<Boundary>>> {
+        // Bound the cost of a failed placement trial on highly ambiguous
+        // rows. Exhausting the search can reject a move, never admit one.
+        const MAX_TRIALS: usize = 64;
+        let first = group.start;
+        let initial = group
+            .map(|y| self.row_boundaries(y, SplitChoice::Earliest))
+            .collect::<Option<Vec<_>>>()?;
+        let mut pending = vec![initial];
+        for _ in 0..MAX_TRIALS {
+            let rows = pending.pop()?;
+            let Some(options) = conflict(&rows) else {
+                return Some(rows);
+            };
+            for (y, i, x) in options {
+                let mut next = rows.clone();
+                next[y][i].x = x;
+                let bounds = SplitChoice::AtLeast(&next[y]);
+                if let Some(edges) = self.row_boundaries(first + y, bounds) {
+                    next[y] = edges;
+                    pending.push(next);
+                }
+            }
+        }
+        None
     }
 
     /// Check the saved split itself. A neighbor may since have moved away,
@@ -107,4 +211,19 @@ impl Placement {
         });
         valid.is_some() && saved.next().is_none()
     }
+}
+
+/// Two alternatives (row, boundary index, new minimum x) for the first
+/// conflict.
+fn conflict(rows: &[Vec<Boundary>]) -> Option<[(usize, usize, usize); 2]> {
+    for (y, pair) in rows.windows(2).enumerate() {
+        for (i, &a) in pair[0].iter().enumerate() {
+            for (j, &b) in pair[1].iter().enumerate() {
+                if !a.clears(b) {
+                    return Some([(y, i, a.next_clear_x(b)), (y + 1, j, b.next_clear_x(a))]);
+                }
+            }
+        }
+    }
+    None
 }

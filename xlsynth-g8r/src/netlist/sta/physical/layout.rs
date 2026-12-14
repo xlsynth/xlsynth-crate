@@ -163,8 +163,7 @@ impl Placement {
         old.x == new.x && old.y == new.y && a.geometry.size == b.geometry.size && a.class == b.class
     }
 
-    /// Check spacing only after the entire group has moved. Rebuild affected
-    /// rows in order so each row sees the accepted splits of its neighbors.
+    /// Check spacing only after the entire group has moved.
     pub(super) fn attempt(&mut self, moves: &[(usize, Pose)], mode: MoveMode) -> Option<MoveUndo> {
         let mut undo = self.prepare_moves(moves, mode)?;
         if mode == MoveMode::Relocate
@@ -192,13 +191,18 @@ impl Placement {
             self.layout.poses[i] = p;
             self.stamp_cell(p, i);
         }
-        for y in rows {
-            let Some(edges) = self.row_boundaries(y) else {
+        // Save and clear all affected rows before checking any neighbors.
+        undo.rows = rows
+            .into_iter()
+            .map(|y| (y, std::mem::take(&mut self.layout.boundaries[y])))
+            .collect();
+        for group in undo.rows.chunk_by(|a, b| a.0 + 1 == b.0) {
+            let first = group[0].0;
+            let range = first..first + group.len();
+            if self.rebuild_boundaries(range).is_none() {
                 self.restore(undo);
                 return None;
-            };
-            let old = std::mem::replace(&mut self.layout.boundaries[y], edges);
-            undo.rows.push((y, old));
+            }
         }
         Some(undo)
     }

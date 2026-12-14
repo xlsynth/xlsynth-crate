@@ -79,6 +79,11 @@ fn grid_rejects_out_of_range_origins_without_overflow() -> Result<()> {
 
 /// Place two unit cells of different implant classes in each of two rows.
 fn two_rows(min_run: usize) -> Result<Placement> {
+    layout_with_rows(min_run, 2, ["A.B", "A.B"])
+}
+
+/// A and B denote unit cells of different classes. Dots are empty sites.
+fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result<Placement> {
     let mut input = inputs(DEF, 1.)?;
     let grid = input.grid;
     let mut shapes = Vec::new();
@@ -89,34 +94,22 @@ fn two_rows(min_run: usize) -> Result<Placement> {
             geometry,
             class,
             min_run,
-            clearance: 2,
+            clearance,
         }));
     }
-    let left = Pose {
-        x: 0,
-        y: 0,
-        orient: Orient::N,
-        cell: 0,
-    };
-    let right = Pose {
-        x: 2,
-        cell: 1,
-        ..left
-    };
-    let poses = vec![
-        left,
-        right,
-        Pose {
-            y: 1,
-            orient: Orient::Fs,
-            ..left
-        },
-        Pose {
-            y: 1,
-            orient: Orient::Fs,
-            ..right
-        },
-    ];
+    let mut poses = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        let orient = if y == 0 { Orient::N } else { Orient::Fs };
+        for (x, site) in row.char_indices() {
+            let cell = match site {
+                'A' => 0,
+                'B' => 1,
+                '.' => continue,
+                _ => panic!("unexpected site {site}"),
+            };
+            poses.push(Pose { x, y, orient, cell });
+        }
+    }
     let instances = (0..poses.len())
         .map(|i| Instance {
             name: format!("i{i}"),
@@ -200,6 +193,57 @@ fn swaps_and_partial_placement_failures_restore_occupancy() -> Result<()> {
     let overlap = [swap[0], (1, b)];
     assert!(design.attempt(&overlap, MoveMode::Relocate).is_none());
     assert_eq!(design.layout, before);
+    Ok(())
+}
+
+#[test]
+fn adjacent_rows_can_shift_their_boundaries_together() -> Result<()> {
+    let mut design = two_rows(1)?;
+    let before = design.layout.clone();
+    let to_one = |i: usize| {
+        let mut pose = before.poses[i];
+        pose.x = 1;
+        (i, pose)
+    };
+    // Both rows change from A.B to .AB. Their splits move from 1 to 2.
+    let aligned = [to_one(0), to_one(2)];
+    let undo = design
+        .attempt(&aligned, MoveMode::Relocate)
+        .expect("the new splits align");
+    design.check_layout()?;
+    design.restore(undo);
+    assert_eq!(design.layout, before);
+
+    // AB and .AB force different splits only one site apart.
+    let conflicting = [to_one(1), to_one(2)];
+    assert!(design.attempt(&conflicting, MoveMode::Relocate).is_none());
+    assert_eq!(design.layout, before);
+    Ok(())
+}
+
+#[test]
+fn moving_between_rows_can_remove_a_neighboring_boundary() -> Result<()> {
+    let mut design = layout_with_rows(1, 2, ["A.B", "BA"])?;
+    // Moving A down leaves only B above, so AAB can split at 2 below.
+    let dest = Pose {
+        x: 1,
+        ..design.layout.poses[0]
+    };
+    design
+        .attempt(&[(3, dest)], MoveMode::Relocate)
+        .expect("the vacated row has no boundary");
+    design.check_layout()
+}
+
+#[test]
+fn both_rows_can_need_later_splits() -> Result<()> {
+    // The split at 2 forces B.A to split there as well. This pushes
+    // the remaining split in .AB.A from 3 to 4.
+    layout_with_rows(1, 2, [".AB.A", "B.A"])?;
+    layout_with_rows(1, 2, ["B.A", ".AB.A"])?;
+    // With clearance 3, neither row can keep its earliest splits at 1
+    // and 3. Both rows can use 1 and 4, with no initially forced split.
+    layout_with_rows(1, 3, ["A.B.A", "A.B.A"])?;
     Ok(())
 }
 
