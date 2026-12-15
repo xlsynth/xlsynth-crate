@@ -715,6 +715,8 @@ struct Parser<'s> {
     /// A design block body or clocked test can call declarations later in
     /// the module. Other declaration scopes use source order.
     forward_callables: bool,
+    /// Shared by all lexical scopes within one design block.
+    instance_names: Option<HashSet<String>>,
     /// A function body and its nested scopes accept compile-time declarations.
     in_function_body: bool,
     /// Pure operands such as counted-loop iterables and map inputs permit
@@ -1169,6 +1171,7 @@ impl<'s> Parser<'s> {
             dslx_type_display,
             value_context: ValueContext::Block,
             forward_callables: false,
+            instance_names: None,
             in_function_body: false,
             expression_grammar: ExpressionGrammar::Block,
             block_map_shadowed: false,
@@ -2761,9 +2764,11 @@ impl<'s> Parser<'s> {
         }
         self.dependent_types = !params.value_parametrics.is_empty();
         self.forward_callables = true;
+        self.instance_names = lemmas.is_none().then(HashSet::new);
         let body = self.with_name_scope(|p| {
             p.block_body_contents(lemmas, /* guarded= */ false, &mut HashSet::new())
         })?;
+        self.instance_names = None;
         self.forward_callables = false;
         self.dependent_types = false;
         self.type_params.clear();
@@ -3283,6 +3288,7 @@ impl<'s> Parser<'s> {
                 };
                 ty.get_or_insert(Type::Bool);
                 let observation = Stmt::Let {
+                    instance_name: None,
                     name: InvariantLemma::observation_name(lemmas.len()),
                     ty: Some(Type::Bool),
                     value: Expr::Name(name.clone()),
@@ -3297,8 +3303,8 @@ impl<'s> Parser<'s> {
                     origins.push(StatementOrigin::leaf(self.span_since(start)));
                 }
                 statements.push(observation);
-            } else if self.eat("let") {
-                let parsed = self.let_stmt(/* allow_wire= */ true)?;
+            } else if self.peek(0) == "let" || self.instance_name_attribute_ahead() {
+                let parsed = self.structural_let(/* allow_wire= */ true)?;
                 origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
                     editor_initializers.push((statements.len(), span));
@@ -3451,6 +3457,53 @@ impl<'s> Parser<'s> {
         })
     }
 
+    fn instance_name_attribute_ahead(&self) -> bool {
+        self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "instance_name"
+    }
+
+    /// Name the source site once, before unrolling or specialization.
+    fn structural_let(&mut self, allow_wire: bool) -> Result<ParsedBindingStatement, String> {
+        if !self.instance_name_attribute_ahead() {
+            self.expect("let")?;
+            return self.let_stmt(allow_wire);
+        }
+        self.pos += 3;
+        self.expect("(")?;
+        let literal = self.peek(0);
+        let name = literal
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .filter(|s| is_identifier_word(s))
+            .ok_or_else(|| {
+                self.error("expected a quoted instance name matching [A-Za-z_][A-Za-z0-9_]*")
+            })?
+            .to_owned();
+        if !xlsynth_pir::ir_builder::is_valid_identifier(&name)
+            || xlsynth_vast::is_system_verilog_keyword(&name)
+        {
+            return Err(self.error(&format!(
+                "reserved instance name '{name}' in XLS IR or SystemVerilog"
+            )));
+        }
+        let Some(names) = &mut self.instance_names else {
+            return Err(self.error("#[instance_name] requires a design block"));
+        };
+        if !names.insert(name.clone()) {
+            return Err(self.error(&format!("duplicate instance name '{name}' in block")));
+        }
+        self.pos += 1;
+        self.expect(")")?;
+        self.expect("]")?;
+        self.expect("let")?;
+        let mut parsed = self.let_stmt(false)?;
+        match &mut parsed.statement {
+            Stmt::Let { instance_name, .. } => *instance_name = Some(name),
+            Stmt::LetPattern(binding) => binding.instance_name = Some(name),
+            _ => unreachable!("deferred wires are disabled"),
+        }
+        Ok(parsed)
+    }
+
     /// Keep the named block statement representation for a simple binding.
     fn let_stmt(&mut self, allow_wire: bool) -> Result<ParsedBindingStatement, String> {
         let head = self.let_head(true)?;
@@ -3477,7 +3530,13 @@ impl<'s> Parser<'s> {
                 pattern: BindingPattern::Name(name),
                 ty,
                 value,
-            } if name != "_" => Stmt::Let { name, ty, value },
+                instance_name,
+            } if name != "_" => Stmt::Let {
+                name,
+                ty,
+                value,
+                instance_name,
+            },
             binding => Stmt::LetPattern(binding),
         };
         Ok(ParsedBindingStatement {
@@ -3530,6 +3589,7 @@ impl<'s> Parser<'s> {
         }
         Ok((
             LetBinding {
+                instance_name: None,
                 pattern: head.pattern,
                 ty: head.ty,
                 value: value.value,
@@ -4136,8 +4196,8 @@ impl<'s> Parser<'s> {
                 let mut statement_spans = Vec::new();
                 loop {
                     let start = p.tokens[p.pos].start;
-                    let parsed = if p.eat("let") {
-                        p.let_stmt(/* allow_wire= */ true)?
+                    let parsed = if p.peek(0) == "let" || p.instance_name_attribute_ahead() {
+                        p.structural_let(/* allow_wire= */ true)?
                     } else if p.peek(1) == "=" {
                         p.wire_driver()?
                     } else {
@@ -9946,6 +10006,7 @@ block wrapper(clk, xs: u8[2]) -> u8 {
                 name,
                 ty,
                 value: Expr::UnrollFor(inner),
+                ..
             },
         ] = &fold.body[..]
         else {

@@ -1993,6 +1993,60 @@ block pair(clk, x: u8, y: u8) -> (LaneOut, LaneOut) {
 
 Use the same call syntax for a BX block. By default, the child may be declared later in the module. An `extern block` declaration supplies the signature of an existing block in the linked IR package. Include `clk` if the linked block has a clock port and `rst` if it has a reset port. BX checks data-port names, directions and types. It identifies the physical clock and reset by their roles and checks that the reset policy matches. Inside the parent, the result has the child's declared type, so `left.valid` selects one output.
 
+### Naming a child instance
+
+Use `#[instance_name("left")]` on a `let` that directly instantiates a block
+to choose the instance name in Block IR and generated SystemVerilog. The
+`let` binding names the result in BX and may differ from the hardware name.
+Destructured bindings also accept the attribute.
+
+```text
+block delay<T>(clk, data: T) -> T {
+    reg q: T;
+    q := data;
+    q
+}
+
+pub block pair(clk, x: u8, y: u8) -> (u8, u8) {
+    #[instance_name("left")]
+    let a = delay(x);
+    let b = delay(y);
+    (a, b)
+}
+```
+
+The two hardware instances are `left` and `b`. Renaming `a` preserves
+`left`. The attribute takes a literal identifier matching
+`[A-Za-z_][A-Za-z0-9_]*`. String interpolation and reserved XLS IR and
+SystemVerilog names are unsupported. Explicit names must be unique within
+the entire declaring block, including nested scopes. The hardware name
+must be distinct from ports, registers, assertion labels and other
+instances, including implicitly named instances. An ordinary value binding
+or deferred wire can share the instance name.
+
+Inside `unroll_map!` and `unroll_for!`, put the attribute on the `let`
+in the loop body. BX appends a zero-based iteration ordinal for each
+enclosing loop, outermost first. For example, `#[instance_name("lane")]`
+in a loop over `u32:4..u32:6` produces `lane_0` and `lane_1`. BX checks
+each expanded hardware name for collisions.
+
+By default, `bx2ir` emits PIR and records the explicit name in
+`source_name`. Inside unrolled loops, `source_replica_index` records
+the same ordinals used in the hardware name. For example, `lane_1`
+carries `source_name=lane, source_replica_index=[1]` even though its
+loop variable is 5. A named instance outside a loop has only
+`source_name`. Implicitly named instances have neither attribute.
+
+Two nested loops of lengths 3 and 2 produce six copies. For example,
+`lane_1_0` has `source_replica_index=[1, 0]`. PIR infers the shape
+`[3, 2]` from all six indices. A loop with one iteration contributes
+a zero index and retains its dimension of size 1.
+
+For upstream XLS tools, use `--ir-format=xls-compatible`. Both
+[`--extension-lowering` strategies](../xlsynth-driver/README.md#ir-output-formats)
+preserve the concrete hardware names while omitting source names and
+replica metadata.
+
 ### Deferred wire bindings
 
 Declare a wire with `let name: Type;` in a block body. You can read

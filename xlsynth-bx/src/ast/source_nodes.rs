@@ -126,7 +126,9 @@ impl<'a> SourceNode<'a> {
                     pending.bind_name(name);
                     pending.push(Annotation(ty));
                 }
-                Stmt::Let { name, value, ty } => {
+                Stmt::Let {
+                    name, value, ty, ..
+                } => {
                     pending.bind_name(name);
                     pending.push(Expression(value));
                     pending.extend(ty.iter().map(Annotation));
