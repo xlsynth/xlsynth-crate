@@ -59,18 +59,17 @@ their own valid bit.
 
 ```text
 prove_validity!(transform_pipe, {
-    x: valid_in,
-    data_q: valid_q,
-    out.data: out.valid,
+    x when valid_in,
+    data_q when valid_q,
+    out.data when out.valid,
 });
 ```
 
-With `out.data: out.valid`, the valid bit always matters. When it is
-false, the consumer must tolerate any value of `out.data`, including one
-that changes from cycle to cycle. The spelling `out.data when out.valid`
-has the same meaning.
+Write each rule as `payload when guard`. In `out.data when out.valid`,
+the valid bit always matters. When it is false, the consumer must tolerate
+any value of `out.data`, including one that changes from cycle to cycle.
 
-Write at most one declaration per block in the file that defines it. Each
+Each block can have one declaration in the file that defines it. Each
 side names a data input, a register, or the result (`out`), optionally
 followed by struct fields or tuple indices. Guards must have type `bool`
 or `u1`. Payloads cannot overlap or contain a guard. You can describe just

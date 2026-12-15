@@ -125,7 +125,8 @@ block capture(clk, req: (bool, u8)) -> Response {
     let path = root.join("capture.bx");
     fs::write(&path, block)?;
     let plain = stdout(root, &["bx2ir", "capture.bx"])?;
-    let rules = "prove_validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });";
+    let rules =
+        "prove_validity!(capture, { req.1 when req.0, data when valid, out.data when out.valid });";
     fs::write(&path, format!("{block}{rules}"))?;
     let ir = stdout(
         root,
@@ -2277,7 +2278,7 @@ block capture(clk, req: (bool, u8)) -> Response {
     data := req.1;
     Response { valid, data }
 }
-prove_validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });
+prove_validity!(capture, { req.1 when req.0, data when valid, out.data when out.valid });
 "#;
     let run = |text: &str| -> Result<Output> {
         fs::write(root.join("capture.bx"), text)?;
@@ -2368,7 +2369,7 @@ block hold(clk, item: (bool, u8)) -> (bool, u8) {
     saved := item;
     saved
 }
-prove_validity!(hold, { item.1: item.0, saved.1: saved.0, out.1: out.0 });
+prove_validity!(hold, { item.1 when item.0, saved.1 when saved.0, out.1 when out.0 });
 
 block pipeline(clk, item: (bool, u8)) -> (bool, u8) {
     let first = hold(item);
@@ -2394,7 +2395,7 @@ pub block design(clk, item: (bool, u8)) -> (bool, u8) {
         "{missing:?}"
     );
     check_validity_case(
-        &format!("{source}prove_validity!(design, {{ item.1: item.0, out.1: out.0 }});"),
+        &format!("{source}prove_validity!(design, {{ item.1 when item.0, out.1 when out.0 }});"),
         true,
     )
 }
@@ -2412,13 +2413,13 @@ block hold(clk, load: bool, x: u8) -> (bool, u8) {
     if load { data := x; }
     (valid, data)
 }
-prove_validity!(hold, { data: valid, out.1: out.0 });
+prove_validity!(hold, { data when valid, out.1 when out.0 });
 
 pub block design(clk, load: bool, x: u8) -> (bool, u8) {
     let result = hold(load, x);
     result
 }
-prove_validity!(design, { out.1: out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#,
         false,
     )
@@ -2435,7 +2436,7 @@ pub block design(clk, valid: bool, data: u8) -> u8 {
     total := if valid { total } else { total + data };
     total
 }
-prove_validity!(design, { data: valid });
+prove_validity!(design, { data when valid });
 "#,
         false,
     )

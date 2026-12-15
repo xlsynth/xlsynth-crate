@@ -1883,9 +1883,7 @@ impl<'s> Parser<'s> {
     /// Parse a payload and its guard without introducing a new BX keyword.
     fn validity_rule(&mut self) -> Result<ValidityRule, String> {
         let data = self.validity_path()?;
-        if !self.eat(":") && !self.eat("when") {
-            return Err(self.error("expected ':' or 'when' after prove_validity! payload"));
-        }
+        self.expect("when")?;
         let guard = self.validity_path()?;
         Ok(ValidityRule { data, guard })
     }

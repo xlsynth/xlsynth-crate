@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fs, num::NonZeroUsize, path::Path};
 use tempfile::tempdir;
+use xlsynth_bx::invariant_prover::{
+    InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
+};
 use xlsynth_bx::{
     ImportOptions, ResetBehavior, ast::Type, check::ValidityRoot, check_editor_source,
     check_module, check_source_with_options, compile, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::{
+    IrValue,
     block_inline::inline_all_blocks_in_package,
+    ir_eval::{FnEvalResult, eval_fn_in_package},
     validity::{self, SignalKind},
 };
 
@@ -30,10 +35,10 @@ pub block delay2(clk, advance: bool, valid_in: bool, data_in: u8) -> Word {
 
 const RULES: &str = r#"
 prove_validity!(delay2, {
-    data_in: valid_in,
-    d0: v0,
-    d1: v1,
-    out.data: out.valid,
+    data_in when valid_in,
+    d0 when v0,
+    d1 when v1,
+    out.data when out.valid,
 });
 "#;
 
@@ -55,7 +60,7 @@ fn resolves_inputs_registers_and_result_without_changing_ir() -> Result<(), Stri
     assert_eq!(result.data.indices, [1]);
     assert_eq!(result.guard.root, ValidityRoot::Output);
     assert_eq!(result.guard.indices, [0]);
-    let forward = format!("{}{DELAY}", RULES.replace(": ", " when "));
+    let forward = format!("{RULES}{DELAY}");
     let other = check_module(&parse_module(&forward)?)?;
     assert_eq!(rules, &other.blocks()[0].validity);
 
@@ -104,7 +109,7 @@ pub block hold<T>(clk, item: (u1, T)) -> (u1, T) {
     saved := item;
     saved
 }
-prove_validity!(hold, { item.1: item.0, saved.1: saved.0, out.1: out.0 });
+prove_validity!(hold, { item.1 when item.0, saved.1 when saved.0, out.1 when out.0 });
 "#,
     )?;
     let source = r#"
@@ -163,7 +168,7 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
 fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), String> {
     let lower = |s: &str| compile(s, empty_package("sample"), ResetBehavior::default());
     let annotated = lower(&format!(
-        "{DELAY}prove_validity!(delay2, {{ out: advance }});"
+        "{DELAY}prove_validity!(delay2, {{ out when advance }});"
     ))?;
     let outputs = &annotated.get_top_block().unwrap().validity;
     assert_eq!(outputs.len(), 2);
@@ -187,21 +192,25 @@ fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), Stri
 fn invalid_paths_report_the_offending_source_range() {
     for (rules, offending, reason) in [
         (
-            "missing: v0",
+            "missing when v0",
             "missing",
             "expected a data input, register, or 'out'",
         ),
-        ("out.bad: v1", "out.bad", "unknown field 'Word.bad'"),
-        ("d0: d1", "d1", "guard must be bool, got u8"),
-        ("d0: v0, d0: v1", "d0", "duplicate payload"),
+        ("out.bad when v1", "out.bad", "unknown field 'Word.bad'"),
+        ("d0 when d1", "d1", "guard must be bool, got u8"),
+        ("d0 when v0, d0 when v1", "d0", "duplicate payload"),
         (
-            "out.data: v1, out: advance",
+            "out.data when v1, out when advance",
             "out.data",
             "a parent payload already has a guard",
         ),
-        ("v0: v0", "v0", "a guard must be unconditionally observable"),
         (
-            "d0: out.valid, out: advance",
+            "v0 when v0",
+            "v0",
+            "a guard must be unconditionally observable",
+        ),
+        (
+            "d0 when out.valid, out when advance",
             "out.valid",
             "a guard must be unconditionally observable",
         ),
@@ -235,12 +244,25 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 }
 "#;
     check_module(&parse_module(block)?)?;
-    let source = format!("{block}prove_validity!(capture, {{ out: v }});");
+    let source = format!("{block}prove_validity!(capture, {{ out when v }});");
     assert_eq!(
         check_module(&parse_module(&source)?).unwrap_err(),
         "block 'capture': prove_validity! path 'out': 'out' is ambiguous with the block result"
     );
     Ok(())
+}
+
+#[test]
+fn validity_rules_require_when_instead_of_colon() {
+    let source = format!(
+        r#"prove_validity!(delay2, {{
+    data_in: valid_in,
+}});{DELAY}"#
+    );
+    assert_eq!(
+        parse_module(&source).unwrap_err(),
+        "2:12: expected 'when', found ':'"
+    );
 }
 
 #[test]
@@ -251,7 +273,7 @@ fn declarations_require_one_local_block_and_paths() {
         format!("fn delay2() -> bool {{ true }}{RULES}"),
         format!("{DELAY}pub {RULES}"),
         format!("{DELAY}prove_validity!(delay2, {{}});"),
-        format!("{DELAY}prove_validity!(delay2, {{ d0: v0 && advance }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ d0 when v0 && advance }});"),
         format!("{DELAY}prove_validity!(delay2, {{ d0 v0 }});"),
     ] {
         assert!(parse_module(&source).is_err(), "{source}");
@@ -260,11 +282,6 @@ fn declarations_require_one_local_block_and_paths() {
 
 #[test]
 fn validity_submits_one_universal_query() -> Result<(), String> {
-    use std::num::NonZeroUsize;
-    use xlsynth_bx::invariant_prover::{
-        InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
-    };
-
     let suite = xlsynth_bx::prepare_validity_proof(
         &format!("{DELAY}{RULES}"),
         Path::new("delay.bx"),
@@ -305,7 +322,7 @@ pub block child(clk, x: bool) -> bool {
     w := x;
     d && v && w
 }
-prove_validity!(child, { d: v });
+prove_validity!(child, { d when v });
 "#;
     let parent = r#"
 extern block child(clk, x: bool) -> bool;
@@ -313,7 +330,7 @@ pub block parent(clk, x: bool, valid: bool) -> bool {
     let value = child(x);
     value
 }
-prove_validity!(parent, { x: valid });
+prove_validity!(parent, { x when valid });
 "#;
     let package = compile(child, empty_package("linked"), ResetBehavior::default())?;
     let original = package.get_block("child").unwrap().validity[0].clone();
@@ -351,7 +368,7 @@ pub block capture(clk, req: (bool, bool), valid: bool) -> bool {
     saved := valid && req.0 && req.1;
     saved
 }
-prove_validity!(capture, { req.1: req.0 });
+prove_validity!(capture, { req.1 when req.0 });
 "#,
         empty_package("sample"),
         ResetBehavior::default(),
@@ -385,20 +402,12 @@ prove_validity!(capture, { req.1: req.0 });
 
 #[test]
 fn validity_replay_identifies_the_failing_assertion_and_copy() -> Result<(), String> {
-    use std::num::NonZeroUsize;
-    use xlsynth_bx::invariant_prover::{
-        InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
-    };
-    use xlsynth_pir::{
-        IrValue,
-        ir_eval::{FnEvalResult, eval_fn_in_package},
-    };
     let source = r#"pub block capture(clk, valid: bool, data: bool) -> bool {
     assert!(valid == valid, "identity");
     assert!(valid, "requires_valid");
     data
 }
-prove_validity!(capture, { data: valid, out: valid });
+prove_validity!(capture, { data when valid, out when valid });
 "#;
     let suite = xlsynth_bx::prepare_validity_proof(
         source,
