@@ -30,6 +30,7 @@ use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
 use crate::common::{DEFAULT_WARNINGS_AS_ERRORS, write_stdout, write_stdout_line};
+use crate::mapped_netlist_output::output_paths_alias;
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
 
@@ -521,8 +522,22 @@ fn report_warnings(
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let dest = matches.get_one::<String>("source-map-out");
     let validity = matches.get_one::<String>("validity-out");
-    if validity.is_some() && validity == dest {
+    if let (Some(map), Some(rules)) = (dest, validity)
+        && output_paths_alias(Path::new(map), Path::new(rules))?
+    {
         bail!("--validity-out and --source-map-out require different paths");
+    }
+    for output in dest.into_iter().chain(validity) {
+        for arg in ["input", "link-ir"] {
+            if let Some(input) = matches.get_one::<PathBuf>(arg)
+                && output_paths_alias(Path::new(output), input)?
+            {
+                bail!(
+                    "output '{output}' would overwrite input '{}'",
+                    input.display()
+                );
+            }
+        }
     }
     let tracking = if dest.is_some() {
         Some(SourceTracking::Ranges)

@@ -46,6 +46,43 @@ fn stdout(directory: &Path, arguments: &[&str]) -> Result<String> {
 }
 
 #[test]
+fn bx2ir_rejects_aliased_sidecars_before_writing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = "pub block design(clk, x: bool) -> bool { x }";
+    fs::write(root.join("design.bx"), source)?;
+    let run = |rules: &str| -> Result<()> {
+        let result = driver(
+            root,
+            &[
+                "bx2ir",
+                "design.bx",
+                "--source-map-out",
+                "map.json",
+                "--validity-out",
+                rules,
+            ],
+        )?;
+        assert!(!result.status.success(), "{result:?}");
+        let error = String::from_utf8(result.stderr)?;
+        assert!(
+            error.contains("require different paths") || error.contains("would overwrite input"),
+            "{error}"
+        );
+        Ok(())
+    };
+    run("./map.json")?;
+    run("./design.bx")?;
+    assert!(!root.join("map.json").exists());
+    assert_eq!(fs::read_to_string(root.join("design.bx"))?, source);
+    fs::write(root.join("map.json"), "unchanged")?;
+    fs::hard_link(root.join("map.json"), root.join("rules.json"))?;
+    run("rules.json")?;
+    assert_eq!(fs::read_to_string(root.join("map.json"))?, "unchanged");
+    Ok(())
+}
+
+#[test]
 fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -2267,4 +2304,113 @@ prove_validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });
         );
     }
     Ok(())
+}
+
+#[cfg(feature = "has-bitwuzla")]
+fn check_validity_case(source: &str, should_prove: bool) -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("design.bx"), source)?;
+    let result = driver(
+        directory.path(),
+        &["bx-prove-validity", "design.bx", "--top=design"],
+    )?;
+    let output = String::from_utf8_lossy(&result.stdout);
+    if should_prove {
+        assert!(
+            result.status.success() && output.contains("validity design ... proved"),
+            "{result:?}"
+        );
+    } else {
+        assert!(
+            !result.status.success() && output.contains("validity design ... DISPROVED"),
+            "{result:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("cycle 0"),
+            "{result:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_tracks_each_nested_stage_through_bubbles() -> Result<()> {
+    let source = r#"
+block hold(clk, item: (bool, u8)) -> (bool, u8) {
+    reg saved: (bool, u8);
+    saved := item;
+    saved
+}
+prove_validity!(hold, { item.1: item.0, saved.1: saved.0, out.1: out.0 });
+
+block pipeline(clk, item: (bool, u8)) -> (bool, u8) {
+    let first = hold(item);
+    let second = hold(first);
+    second
+}
+
+pub block design(clk, item: (bool, u8)) -> (bool, u8) {
+    let result = pipeline(item);
+    result
+}
+"#;
+    // Imported register guards must not substitute for a top-level contract.
+    let directory = tempfile::tempdir()?;
+    fs::write(directory.path().join("design.bx"), source)?;
+    let missing = driver(
+        directory.path(),
+        &["bx-prove-validity", "design.bx", "--top=design"],
+    )?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
+        "{missing:?}"
+    );
+    check_validity_case(
+        &format!("{source}prove_validity!(design, {{ item.1: item.0, out.1: out.0 }});"),
+        true,
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_rejects_stale_child_data_becoming_valid_without_a_load() -> Result<()> {
+    // Inputs always agree. Only the invalid child's old data can differ.
+    check_validity_case(
+        r#"
+block hold(clk, load: bool, x: u8) -> (bool, u8) {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := true;
+    if load { data := x; }
+    (valid, data)
+}
+prove_validity!(hold, { data: valid, out.1: out.0 });
+
+pub block design(clk, load: bool, x: u8) -> (bool, u8) {
+    let result = hold(load, x);
+    result
+}
+prove_validity!(design, { out.1: out.0 });
+"#,
+        false,
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_rejects_invalid_input_corrupting_an_unguarded_accumulator() -> Result<()> {
+    // The current output agrees. The bad update is visible only in next state.
+    check_validity_case(
+        r#"
+pub block design(clk, valid: bool, data: u8) -> u8 {
+    reg total: u8 = u8:0;
+    total := if valid { total } else { total + data };
+    total
+}
+prove_validity!(design, { data: valid });
+"#,
+        false,
+    )
 }
