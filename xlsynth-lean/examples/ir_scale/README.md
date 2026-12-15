@@ -39,7 +39,7 @@ case leaves evidence and the program exits unsuccessfully after the remaining
 rows. A killed process may leave only a partial trial. Never count it as a pass.
 
 The chain sweep includes one operation below, at and above both 160 and
-256. Use `splits.json` with the PR's driver to request those split sizes
+256\. Use `splits.json` with the PR's driver to request those split sizes
 explicitly. Inspect the actual module boundaries in each output.
 
 ## What each row tests
@@ -195,7 +195,7 @@ In the proof row's directory, copy `proof-source/Proof.lean` to
 
    This keeps direct calls visible without expanding arithmetic chains.
 
-2. Replace the `rfl` after the first `refine Eq.trans` with `xls_kernel_rfl`.
+1. Replace the `rfl` after the first `refine Eq.trans` with `xls_kernel_rfl`.
    This checks the wiring while the two identical calls still have distinct
    abstract results. Keep the intervening rewrite and the final `rfl`.
 
