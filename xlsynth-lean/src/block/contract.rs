@@ -70,7 +70,8 @@ impl<'a> ExternContract<'a> {
              -- {SYNC_HIGH_V1}: observe after one synchronous high reset edge, then hold reset low.\n\n",
         );
         let interface = interface::Interface::collect(self, &outputs)?;
-        interface.emitter(self.root).write_types(&mut source)?;
+        let emitter = interface.emitter(self.root);
+        emitter.write_types(&mut source, emitter.declarations)?;
         source.push_str("namespace Interface\n\nnamespace Raw\n\n");
         for (record, params) in [("Input", &decl.params), ("Output", &outputs)] {
             let ports = module.port_types(params).map_err(anyhow::Error::msg)?;

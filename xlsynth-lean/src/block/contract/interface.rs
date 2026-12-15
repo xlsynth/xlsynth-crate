@@ -45,6 +45,7 @@ impl Interface {
         let emitter = SourceTypeEmitter {
             declarations: &types.declarations,
             bx_namespace: contract.root,
+            project: false,
         };
         let (outputs, result) = match emitter.unalias(&result)? {
             SourceType::Struct { name } => {
@@ -101,6 +102,7 @@ impl Interface {
         SourceTypeEmitter {
             declarations: &self.declarations,
             bx_namespace: root,
+            project: false,
         }
     }
 
