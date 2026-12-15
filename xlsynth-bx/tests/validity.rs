@@ -374,7 +374,10 @@ prove_validity!(capture, { req.1: req.0 });
             let map = validity::ValidityMap::from([("capture".into(), rules)]);
             let error = validity::attach(&mut package, map).unwrap_err();
             assert!(error.contains(reason), "{error}");
-            assert_eq!(package.get_top_block().unwrap().validity, [field.clone()]);
+            assert_eq!(
+                package.get_top_block().unwrap().validity,
+                std::slice::from_ref(&field)
+            );
         }
     }
     Ok(())
