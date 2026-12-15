@@ -100,6 +100,17 @@ pub fn extract_modeled_block_hierarchy(
     package: &ir::Package,
     top: &str,
 ) -> Result<ir::Package, String> {
+    let hierarchy = collect_block_hierarchy(package, top)?;
+    crate::ir_verify::verify_package(&hierarchy).map_err(|e| e.to_string())?;
+    Ok(hierarchy)
+}
+
+/// Collect reachable definitions before assigning package-wide IDs and
+/// verifying.
+pub(crate) fn collect_block_hierarchy(
+    package: &ir::Package,
+    top: &str,
+) -> Result<ir::Package, String> {
     reject_reachable_opaque_extern_blocks(package, Some(top))?;
     if package.get_block(top).is_none() {
         return Err(format!("block '{top}' not found"));
@@ -142,7 +153,7 @@ pub fn extract_modeled_block_hierarchy(
                 }),
         );
     }
-    let hierarchy = ir::Package {
+    Ok(ir::Package {
         name: package.name.clone(),
         file_table: package.file_table.clone(),
         members: package
@@ -152,9 +163,7 @@ pub fn extract_modeled_block_hierarchy(
             .cloned()
             .collect(),
         top: Some((top.to_owned(), MemberType::Block)),
-    };
-    crate::ir_verify::verify_package(&hierarchy).map_err(|e| e.to_string())?;
-    Ok(hierarchy)
+    })
 }
 
 /// Inlines block instantiations, substituting the behavioral model for each
