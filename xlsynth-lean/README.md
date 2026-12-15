@@ -154,12 +154,47 @@ first field of `pair(a, b) = (a, b)` needs only `a`. The block and its
 new helpers together may add up to 100,000 IR nodes and copy up to
 1,000,000 source positions.
 
+For example, suppose `Reg.holdFor` proves a register holds its initial state
+while reset and write enable are inactive. The parent supplies this condition
+on the actual input sequence. The shared library handles induction over edges.
+
+```lean
+theorem leftHolds (q : State) (xs : Nat → Input) (n : Nat)
+    (h : ∀ t < n, Reg.idle (Instances.left.inputs q xs t)) :
+    (trace q xs n).left = q.left :=
+  (Instances.left.trace_eq q xs n).trans (Reg.holdFor _ _ n h)
+```
+
+See the [register and parent proofs](tests/fixtures/hierarchy) and the
+[test that compiles them separately](tests/hierarchy.rs). The per-cycle
+`trace_output` and `trace_assertions` lemmas also cover cycle zero.
 All checks are data, including checks in instances whose outputs go unused.
 Project comments and unnamed assertion fields use the zero-based node index
-within the block.
+within the block. Trace keys retain the original IR names and text IDs.
 Project export rejects opaque and external instances, foreign helper
 implementations, inout ports and asynchronous reset. Lean checks the equations
 between generated models. The translation from XLS remains trusted.
+
+#### Unfold one block instance
+
+`Swap` has two instances of `Reg`. With both writes enabled and reset inactive,
+each register takes the other's old value. To reuse the lemma for the left
+write and unfold the right write, start the swap proof with
+
+```lean
+rw [Instances.left.step_eq, Instances.right.step_eq]
+conv in (Reg.step q.right _) => unfold Reg.step
+```
+
+`rw` exposes both calls to `Reg.step` with their wired inputs. `conv in`
+selects the call with state `q.right`. The `_` matches any input.
+The left call still matches `Reg.writeCell`. The right call is now
+`(Reg.eval q.right (Instances.right.input q both)).next`.
+
+See `exchange` and `exchangeUnfoldRight` in
+[SwapProof.lean](tests/fixtures/hierarchy/SwapProof.lean) for two proofs of
+the same property. If you first use `constructor` to split the goal into
+one claim per instance, you can rewrite and unfold within a single branch.
 
 ### Compile a BX block
 
@@ -752,8 +787,10 @@ XLSYNTH_LEAN=/path/to/lean/bin/lean \
 
 For a stateful block, `LeanEvaluator::eval_block_trace` takes an initial register
 state and one input vector per clock. Each result contains the outputs observed
-on that clock and the register values carried into the next clock. Ports and
-registers use declaration order. Each value has its declared XLS type, including
+on that clock, the register values carried into the next clock, and assertion
+results keyed by instance path and source check. Ports and local registers use
+declaration order. Descendant registers follow in instance order, recursively.
+Each value has its declared XLS type, including
 arrays, tuples, and bit vectors of any supported width (even `bits[0]`).
 
 To compare generated block traces against the PIR interpreter, run:
