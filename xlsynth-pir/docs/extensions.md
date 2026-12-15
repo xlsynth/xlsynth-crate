@@ -27,7 +27,8 @@ choose how to lower extension operations with the `extension_lowering` field.
 
 Both XLS lowerings reject external block bindings and bidirectional nets
 because upstream XLS cannot represent them.
-Both emit all functions in dependency order before blocks, preserving the
+They omit `source_name` and `source_replica_index` on block instantiations
+and emit all functions in dependency order before blocks, preserving the
 relative order of the blocks. `Package::emit_ir` keeps the original package
 available for further transformations. Use `Package::into_ir` when the
 caller can transfer ownership to avoid cloning the package.
@@ -42,6 +43,24 @@ XLS dumps from PIR source. Native dumps pass through unchanged for either
 XLS format. PIR output recovers generated helpers using the native dump's
 verbatim file paths. To expand existing wrappers, parse the package into PIR
 and then emit it with `IrFormat::XLS_COMPATIBLE`.
+
+A block instantiation can carry a `source_name` that identifies its
+declaration across a PIR text round trip. For an unrolled declaration,
+`source_replica_index` records one zero-based iteration ordinal per
+enclosing loop, outermost first.
+
+```text
+instantiation a(block=leaf, source_name=lane, source_replica_index=[0, 0], kind=block)
+instantiation b(block=leaf, source_name=lane, source_replica_index=[0, 1], kind=block)
+```
+
+Connections refer to the concrete instance names `a` and `b`. Within each
+parent block, a given source name identifies either one instance without
+`source_replica_index` or a complete rectangular array of replicas. PIR
+infers each dimension as one plus the largest ordinal along that axis.
+Each coordinate must occur exactly once. The example has shape `[1, 2]`.
+Omitting `b` would yield a valid `[1, 1]` array, so PIR cannot detect
+missing trailing iterations that shrink the inferred shape.
 
 The central implementation points are:
 

@@ -1341,12 +1341,22 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
         }
     }
     names.clear();
+    let mut coordinates = HashSet::new();
     for instance in &block.instantiations {
         if !names.insert(instance.name.as_str()) {
             return Err(violation(format!(
                 "duplicate instantiation '{}'",
                 instance.name
             )));
+        }
+        instance.validate_source_site().map_err(violation)?;
+        if let Some(site) = instance.source_name.as_deref() {
+            let index = instance.source_replica_index.as_deref().unwrap_or_default();
+            if !coordinates.insert((site, index)) {
+                return Err(violation(format!(
+                    "duplicate instance of source_name '{site}' at {index:?}"
+                )));
+            }
         }
         if instance.kind.is_external_block()
             && let Some(module_name) = instance.rtl_module_name()
@@ -1381,7 +1391,60 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
             }
         }
     }
+    source_sites(block).map_err(violation)?;
     Ok(())
+}
+
+/// A named source site and the indices of its replicas in declaration order.
+pub(crate) struct SourceSite {
+    pub replicas: Vec<usize>,
+    pub shape: Vec<usize>,
+}
+
+/// Infer the smallest rectangular grid covering each source site. Distinct
+/// coordinates fill the grid exactly when their count matches its volume.
+/// An unreplicated site has a single empty coordinate.
+pub(crate) fn source_sites(block: &Block) -> Result<BTreeMap<String, SourceSite>, String> {
+    let mut groups = BTreeMap::new();
+    for (i, instance) in block.instantiations.iter().enumerate() {
+        let Some(site) = instance.source_name.as_deref() else {
+            continue;
+        };
+        let index = instance.source_replica_index.as_deref().unwrap_or_default();
+        let SourceSite { shape, replicas } =
+            groups.entry(site.to_owned()).or_insert_with(|| SourceSite {
+                shape: vec![0; index.len()],
+                replicas: Vec::new(),
+            });
+        replicas.push(i);
+        if shape.len() != index.len() {
+            return Err(format!(
+                "inconsistent source_replica_index rank for '{site}': {} and {}",
+                shape.len(),
+                index.len()
+            ));
+        }
+        for (size, &i) in shape.iter_mut().zip(index) {
+            let extent = i
+                .checked_add(1)
+                .ok_or_else(|| format!("source_replica_index {index:?} overflows for '{site}'"))?;
+            *size = (*size).max(extent);
+        }
+    }
+    for (site, SourceSite { shape, replicas }) in &groups {
+        let count = shape
+            .iter()
+            .copied()
+            .try_fold(1usize, usize::checked_mul)
+            .ok_or_else(|| format!("replica shape {shape:?} overflows for '{site}'"))?;
+        if replicas.len() != count {
+            return Err(format!(
+                "incomplete replicas of '{site}': expected {count} for shape {shape:?}, got {}",
+                replicas.len()
+            ));
+        }
+    }
+    Ok(groups)
 }
 
 /// Checks that the ordered block interface names each actual port exactly once.
@@ -2688,6 +2751,8 @@ top block register_block(clk: clock, rst: bits[1], enable: bits[1], data: bits[8
             verify_mutated_register_block(|block| {
                 let instance = crate::ir::Instantiation {
                     name: "child".to_string(),
+                    source_name: None,
+                    source_replica_index: None,
                     block: "target".to_string(),
                     kind: InstantiationKind::Block,
                 };
@@ -2699,6 +2764,8 @@ top block register_block(clk: clock, rst: bits[1], enable: bits[1], data: bits[8
             verify_mutated_register_block(|block| {
                 block.instantiations.push(ir::Instantiation {
                     name: "child".to_string(),
+                    source_name: None,
+                    source_replica_index: None,
                     block: "target".to_string(),
                     kind: InstantiationKind::BehavioralExternBlock {
                         module_name: "invalid.module".to_string(),
