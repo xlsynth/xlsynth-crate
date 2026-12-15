@@ -341,7 +341,7 @@ impl<'a> Instance<'a> {
             .collect();
         let mut instances = BTreeMap::new();
         for stmt in &block.statements {
-            if let CheckedStmtKind::Inst { name, block } = &stmt.kind
+            if let CheckedStmtKind::Inst { name, block, .. } = &stmt.kind
                 && let Some(child) = children.get(block.as_str())
                 && child.timing_error.is_none()
                 && matches!(

@@ -26,8 +26,7 @@ use crate::cost::{G8rFunctionCostEvaluator, GateBuilderCostEvaluator};
 use crate::ir_cost::ShiftChoiceCostEvaluator;
 use crate::split_adder::rewrite_split_adders;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::desugar_extensions::{self, ExtensionEmitMode};
-use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
+use xlsynth_pir::ir::{self, Binop, IrFormat, NaryOp, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::ir_match::{MatchCtx, any, exact};
 use xlsynth_pir::ir_parser;
 use xlsynth_pir::ir_range_info::IrRangeInfo;
@@ -416,11 +415,9 @@ fn apply_pir_rewrites_to_ir_text(
         .ok_or_else(|| format!("aug_opt: PIR package missing top fn '{top_name}'"))?
         .clone();
 
-    let wrapped_ir_text = desugar_extensions::emit_package_with_extension_mode(
-        &pir_pkg,
-        ExtensionEmitMode::AsFfiFunction,
-    )
-    .map_err(|e| format!("aug_opt: FFI-wrap extensions for analysis failed: {e}"))?;
+    let wrapped_ir_text = pir_pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
+        .map_err(|e| format!("aug_opt: FFI-wrap extensions for analysis failed: {e}"))?;
     let mut xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped_ir_text, None)
         .map_err(|e| format!("aug_opt: xlsynth parse_ir (analysis) failed: {e}"))?;
     xls_pkg
@@ -516,11 +513,9 @@ fn optimize_ir_text_preserving_extension_ops(
         .set_top_fn(top_name)
         .map_err(|e| format!("aug_opt: internal error: set_top_fn('{top_name}') failed: {e}"))?;
 
-    let wrapped_ir_text = desugar_extensions::emit_package_with_extension_mode(
-        &pir_pkg,
-        ExtensionEmitMode::AsFfiFunction,
-    )
-    .map_err(|e| format!("aug_opt: FFI-wrap extensions before {phase} opt failed: {e}"))?;
+    let wrapped_ir_text = pir_pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
+        .map_err(|e| format!("aug_opt: FFI-wrap extensions before {phase} opt failed: {e}"))?;
 
     let mut xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped_ir_text, None)
         .map_err(|e| format!("aug_opt: xlsynth parse_ir ({phase}) failed: {e}"))?;

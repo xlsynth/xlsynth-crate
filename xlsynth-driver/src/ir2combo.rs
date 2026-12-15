@@ -8,12 +8,11 @@ use clap::ArgMatches;
 use std::process;
 
 use crate::common::{
-    CodegenFlags, enforce_extern_verilog_codegen_policy, extract_codegen_flags,
-    parse_aug_opt_options, parse_bool_flag_or,
+    CodegenFlags, enforce_extern_verilog_codegen_policy, parse_aug_opt_options, parse_bool_flag_or,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
-use crate::tools::{run_codegen_combinational, run_opt_main};
+use crate::tools::{emit_codegen, run_codegen_combinational, run_opt_main};
 use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
 
 /// Entry point invoked from `main.rs` when the `ir2combo` subcommand is used.
@@ -23,8 +22,6 @@ pub fn handle_ir2combo(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
     let delay_model = matches
         .get_one::<String>("DELAY_MODEL")
         .expect("--delay_model must be specified");
-
-    let codegen_flags = extract_codegen_flags(matches, config.as_ref());
 
     let keep_temps = matches.get_one::<String>("keep_temps").map(|s| s == "true");
 
@@ -38,17 +35,19 @@ pub fn handle_ir2combo(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
 
     let ir_top_opt = matches.get_one::<String>("ir_top");
 
-    ir2combo(
-        input_path,
-        delay_model,
-        &codegen_flags,
-        optimize,
-        aug_options,
-        allow_extern_verilog,
-        ir_top_opt.map(|s| s.as_str()),
-        &keep_temps,
-        config,
-    );
+    emit_codegen(matches, config.as_ref(), |codegen_flags| {
+        ir2combo(
+            input_path,
+            delay_model,
+            codegen_flags,
+            optimize,
+            aug_options,
+            allow_extern_verilog,
+            ir_top_opt.map(|s| s.as_str()),
+            &keep_temps,
+            config,
+        )
+    });
 }
 
 fn ir2combo(
@@ -61,7 +60,7 @@ fn ir2combo(
     ir_top: Option<&str>,
     keep_temps: &Option<bool>,
     config: &Option<ToolchainConfig>,
-) {
+) -> String {
     log::info!("ir2combo");
     if aug_options.enable && !optimize {
         eprintln!("error: ir2combo: --aug-opt=true requires --opt=true");
@@ -115,5 +114,5 @@ fn ir2combo(
         );
     }
 
-    println!("{}", sv);
+    sv
 }

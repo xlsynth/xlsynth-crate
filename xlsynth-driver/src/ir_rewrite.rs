@@ -102,5 +102,8 @@ pub fn handle_ir_rewrite(matches: &ArgMatches, _config: &Option<ToolchainConfig>
         report_cli_error_and_exit("No matches found", Some("ir-rewrite"), vec![]);
     }
 
-    write_stdout(&outcome.rewritten_package().to_string());
+    write_stdout(&crate::common::emit_ir(
+        matches,
+        outcome.into_rewritten_package(),
+    ));
 }

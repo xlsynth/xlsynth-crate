@@ -121,6 +121,11 @@ block capture(clk, req: (bool, u8)) -> Response {
     data := req.1;
     Response { valid, data }
 }
+pub block design(clk, req: (bool, u8)) -> Response {
+    #[instance_name("capture_inst")]
+    let captured = capture(req);
+    captured
+}
 "#;
     let path = root.join("capture.bx");
     fs::write(&path, block)?;
@@ -133,11 +138,30 @@ block capture(clk, req: (bool, u8)) -> Response {
         &["bx2ir", "capture.bx", "--validity-out", "guards.json"],
     )?;
     assert_eq!(ir, plain);
-    let map: ValidityMap = serde_json::from_slice(&fs::read(root.join("guards.json"))?)?;
-    let mut package = Parser::new(&ir)
-        .parse_package()
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
+    let json = fs::read(root.join("guards.json"))?;
+    let xls = stdout(
+        root,
+        &[
+            "bx2ir",
+            "capture.bx",
+            "--ir-format=xls-compatible",
+            "--validity-out",
+            "xls.json",
+        ],
+    )?;
+    assert_eq!(json, fs::read(root.join("xls.json"))?);
+    let parse = |text: &str, source_name: Option<&str>| -> Result<Package> {
+        let mut package = Parser::new(text).parse_and_verify_package()?;
+        let top = package.get_top_block().context("missing design")?;
+        assert_eq!(top.instantiations[0].source_name.as_deref(), source_name);
+        let map: ValidityMap = serde_json::from_slice(&json)?;
+        validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
+        Ok(package)
+    };
+    // Only PIR keeps the instance source name. Both formats must still
+    // resolve the sidecar against the same physical ports and registers.
+    parse(&xls, None)?;
+    let package = parse(&ir, Some("capture_inst"))?;
     let block = package.get_block("capture").context("missing capture")?;
     let resolved = validity::resolve(block, &block.validity).map_err(anyhow::Error::msg)?;
     let [input, state, output] = resolved.as_slice() else {
@@ -520,7 +544,14 @@ pub block adder(a: u8, b: u8) -> Sum {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "adder.bx"])?;
+    assert_eq!(
+        ir,
+        stdout(root, &["bx2ir", "adder.bx", "--ir-format=xls-compatible"])?
+    );
     xlsynth::IrPackage::parse_ir(&ir, None)?;
+    let pir = stdout(root, &["bx2ir", "adder.bx", "--ir-format=pir"])?;
+    Parser::new(&pir).parse_and_verify_package()?;
+    assert_eq!(pir, ir);
     fs::write(root.join("adder.ir"), ir)?;
     let sv = stdout(root, &["block2sv", "adder.ir"])?;
     let module = compile_combo_module(&sv).unwrap();

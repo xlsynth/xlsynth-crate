@@ -213,6 +213,7 @@ impl BodyChecker<'_, '_> {
         expr: &Expr,
         expected: Option<&Type>,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<TypedExpr, String> {
         if let Some((target, parametrics, args)) = self.direct_block_call(expr) {
             if self.kind == BodyKind::Function || !structural {
@@ -221,42 +222,12 @@ impl BodyChecker<'_, '_> {
             if self.loop_values.contains_key(target) {
                 return Err(format!("'{target}' names a loop-local value"));
             }
-            let positions = self.check_block_call_signature(
-                target,
-                &parametrics
-                    .iter()
-                    .map(|p| self.is_type_actual(p))
-                    .collect::<Vec<_>>(),
-                self.function_values.contains_key(target)
-                    || (!parametrics.is_empty() && self.names.contains(target)),
-            )?;
-            let binding = if let Some(name) = name
-                && self.iteration_path.is_empty()
-            {
-                name.to_owned()
-            } else {
-                let base = match name {
-                    Some(name) => {
-                        let mut base = name.to_owned();
-                        for index in &self.iteration_path {
-                            base.push_str(&format!("_{index}"));
-                        }
-                        base
-                    }
-                    // A tuple pattern or wildcard has no source name for the
-                    // instance. Unconditional instances occupy distinct
-                    // positions in the checked statement list.
-                    None => format!("bx_inst_{}", self.statements.len()),
-                };
-                let mut binding = base.clone();
-                let mut suffix = 0;
-                while !self.reserved_hardware_names.insert(binding.clone()) {
-                    suffix += 1;
-                    binding = format!("{base}_{suffix}");
-                }
-                binding
-            };
-            return self.block_call(&binding, target, parametrics, &positions, args, expected);
+            return self.block_call(name, instance_name, target, parametrics, args, expected);
+        }
+        if let Some(label) = instance_name {
+            return Err(format!(
+                "#[instance_name({label:?})] must annotate a let binding that directly instantiates a block"
+            ));
         }
         self.scoped_result(expr, expected, structural)
     }
@@ -864,7 +835,7 @@ impl BodyChecker<'_, '_> {
             let hint = expected_element.or_else(|| values.first().map(|first| &first.ty));
             let value = if let Some(result) = first_result.take() {
                 self.iteration_path.push(ordinal);
-                let value = self.let_value(None, &result, hint, false);
+                let value = self.let_value(None, &result, hint, false, None);
                 self.iteration_path.pop();
                 value.map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))?
             } else {
@@ -882,7 +853,7 @@ impl BodyChecker<'_, '_> {
                             &map.result,
                             structural,
                             |checker, result, structural| {
-                                checker.let_value(None, result, hint, structural)
+                                checker.let_value(None, result, hint, structural, None)
                             },
                         )
                         .map_err(|e| format!("unroll_map! iteration {ordinal}: {e}"))
@@ -1083,6 +1054,7 @@ impl BodyChecker<'_, '_> {
                 name,
                 ty,
                 value: expr,
+                instance_name,
             } = stmt
             else {
                 return Err(format!(
@@ -1096,7 +1068,13 @@ impl BodyChecker<'_, '_> {
             let (value, widths) = self
                 .with_let_initializer(expr, structural, |checker, selected, structural| {
                     checker.with_prepared_value(selected, |checker, expr| {
-                        let value = checker.let_value(Some(name), expr, ty.as_ref(), structural)?;
+                        let value = checker.let_value(
+                            Some(name),
+                            expr,
+                            ty.as_ref(),
+                            structural,
+                            instance_name.as_deref(),
+                        )?;
                         let widths = if ty.is_none() {
                             binding_widths(expr, &value.ty, &checker.inferred_bindings)?
                         } else {
@@ -1702,7 +1680,10 @@ impl BodyChecker<'_, '_> {
                 locals.bind_pattern(&binding.pattern);
                 continue;
             }
-            let Stmt::Let { name, value, ty } = stmt else {
+            let Stmt::Let {
+                name, value, ty, ..
+            } = stmt
+            else {
                 return Err(format!(
                     "{keyword} bodies permit only let bindings and wire drivers before the result"
                 ));

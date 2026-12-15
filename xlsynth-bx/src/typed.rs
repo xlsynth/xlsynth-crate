@@ -378,6 +378,11 @@ pub enum CheckedStmtKind {
     },
     Inst {
         name: String,
+        /// Explicit BX instance name before unrolling, when supplied.
+        source_name: Option<String>,
+        /// Outermost-first unroll ordinals for an explicitly named
+        /// instantiation.
+        source_replica_index: Option<Vec<usize>>,
         block: String,
     },
     Let {

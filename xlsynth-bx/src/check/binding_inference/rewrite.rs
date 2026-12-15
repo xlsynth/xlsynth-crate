@@ -42,6 +42,7 @@ pub(super) fn needs_binding_inference(
                         name,
                         ty: None,
                         value,
+                        ..
                     } if name != "_" => {
                         initializers.insert(std::ptr::from_ref(value));
                     }

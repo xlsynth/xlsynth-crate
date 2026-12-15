@@ -8,7 +8,6 @@
 
 use crate::ir::{self, MemberType, Node, NodePayload, NodeRef, Package, PackageMember};
 use crate::ir_utils::{operands, remap_payload_with};
-use sha2::Digest;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
@@ -49,10 +48,10 @@ pub struct MffcSpec {
     pub score_denominator: usize,
 }
 
+/// An MFFC and its extraction metadata, ready for filtering before emission.
 #[derive(Clone, Debug)]
 pub struct ExtractedMffc {
     pub package: Package,
-    pub sha256_hex: String,
     pub root_node_index: usize,
     pub root_text_id: usize,
     pub included_node_count: usize,
@@ -479,14 +478,8 @@ pub fn extract_mffc(
         top: Some(("cone".to_string(), MemberType::Function)),
     };
 
-    let text = package.to_string();
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(text.as_bytes());
-    let sha256_hex = format!("{:x}", hasher.finalize());
-
     Ok(ExtractedMffc {
         package,
-        sha256_hex,
         root_node_index: spec.root_node_index,
         root_text_id: spec.root_text_id,
         included_node_count: included_internal.len(),
@@ -584,8 +577,10 @@ top fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3) -> bits[8] {
         let a = extract_mffc(f, Some(&pkg.file_table), top_spec, &cfg).unwrap();
         let b = extract_mffc(f, Some(&pkg.file_table), top_spec, &cfg).unwrap();
 
-        assert_eq!(a.sha256_hex, b.sha256_hex);
-        assert_eq!(a.package.to_string(), b.package.to_string());
+        assert_eq!(
+            a.package.into_hashed_ir(ir::IrFormat::Pir).unwrap(),
+            b.package.into_hashed_ir(ir::IrFormat::Pir).unwrap()
+        );
     }
 
     #[test]

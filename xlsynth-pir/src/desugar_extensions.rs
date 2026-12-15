@@ -31,7 +31,7 @@ pub struct DesugarError {
 }
 
 impl DesugarError {
-    fn new(msg: impl Into<String>) -> Self {
+    pub(crate) fn new(msg: impl Into<String>) -> Self {
         Self { msg: msg.into() }
     }
 }
@@ -48,24 +48,6 @@ impl From<BuilderError> for DesugarError {
     fn from(error: BuilderError) -> Self {
         Self::new(format!("constructing extension helper: {error}"))
     }
-}
-
-/// Controls how PIR extension ops are emitted as text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExtensionEmitMode {
-    /// Emit PIR extension ops directly in the textual IR.
-    /// This form is not compatible with XLS.
-    /// For example:
-    ///   x: bits[3] = ext_carry_out(lhs, rhs, c_in);
-    AsExtensionOp,
-    /// Replace extension ops with the equivalent inline XLS IR operations.
-    Desugared,
-    /// Replace extension ops with invokes of synthetic FFI helper functions.
-    /// This form can be handled by XLS and the invoke and helper functions are
-    /// robust against transformations in the optimization pipeline.
-    /// For example:
-    ///   x: bits[3] = invoke(__pir_ext__ext_carry_out__w8, lhs, rhs, c_in);
-    AsFfiFunction,
 }
 
 fn expect_bits_width(f: &NodeGraph, r: NodeRef, ctx: &str) -> Result<usize, DesugarError> {
@@ -1190,7 +1172,7 @@ fn wrap_extensions_in_graph(
     Ok(changed)
 }
 
-fn wrap_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarError> {
+pub(crate) fn wrap_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarError> {
     for member in &pkg.members {
         member
             .reject_inouts("FFI emission")
@@ -1213,6 +1195,7 @@ fn wrap_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarError> {
             &mut existing_names,
             &mut current_max_text_id,
         )?;
+        normalize_member(member)?;
     }
 
     if !helper_fns.is_empty() {
@@ -1379,6 +1362,11 @@ pub fn desugar_extensions_in_fn(f: &mut Fn) -> Result<(), DesugarError> {
 /// names and source positions. New dependencies are appended, so consumers
 /// must traverse the result in topological order rather than storage order.
 pub fn desugar_extensions_in_graph(f: &mut NodeGraph) -> Result<(), DesugarError> {
+    let mut last_id = max_text_id_in_graph(f);
+    desugar_graph(f, &mut last_id)
+}
+
+fn desugar_graph(f: &mut NodeGraph, last_id: &mut usize) -> Result<(), DesugarError> {
     f.reject_inouts("extension desugaring")
         .map_err(DesugarError::new)?;
     // Lowering rewrites only the original extension nodes and appends their
@@ -1394,7 +1382,6 @@ pub fn desugar_extensions_in_graph(f: &mut NodeGraph) -> Result<(), DesugarError
         return Ok(());
     }
     let original_len = f.nodes.len();
-    let mut last_id = max_text_id_in_graph(f);
     let result = (|| {
         desugar_ext_carry_out_in_graph(f)?;
         desugar_ext_clz_in_graph(f)?;
@@ -1403,10 +1390,10 @@ pub fn desugar_extensions_in_graph(f: &mut NodeGraph) -> Result<(), DesugarError
         desugar_ext_nary_add_in_graph(f)?;
         desugar_ext_prio_encode_in_graph(f)?;
         for node in &mut f.nodes[original_len..] {
-            last_id = last_id.checked_add(1).ok_or_else(|| {
+            *last_id = last_id.checked_add(1).ok_or_else(|| {
                 DesugarError::new("node ID allocation overflows usize while lowering extensions")
             })?;
-            node.text_id = last_id;
+            node.text_id = *last_id;
         }
         Ok(())
     })();
@@ -1426,42 +1413,22 @@ pub fn desugar_extensions_in_package(pkg: &mut Package) -> Result<(), DesugarErr
             .reject_inouts("extension desugaring")
             .map_err(DesugarError::new)?;
     }
-    for member in pkg.members.iter_mut() {
-        match member {
-            PackageMember::Function(f) => desugar_extensions_in_fn(f)?,
-            PackageMember::Block(block) => {
-                desugar_extensions_in_graph(&mut block.graph)?;
-                block.compact_and_toposort().map_err(DesugarError::new)?;
-            }
-        }
+    // IDs are unique across the package, even when multiple members expand.
+    let mut last_id = package_max_emitted_node_id(pkg);
+    for member in &mut pkg.members {
+        desugar_graph(member.graph_mut(), &mut last_id)?;
+        normalize_member(member)?;
     }
     Ok(())
 }
 
-/// Emits a package as text using the requested extension-op projection mode.
-pub fn emit_package_with_extension_mode(
-    pkg: &Package,
-    mode: ExtensionEmitMode,
-) -> Result<String, DesugarError> {
-    match mode {
-        ExtensionEmitMode::AsExtensionOp => Ok(pkg.to_string()),
-        ExtensionEmitMode::Desugared => {
-            let mut desugared = pkg.clone();
-            desugar_extensions_in_package(&mut desugared)?;
-            Ok(desugared.to_string())
-        }
-        ExtensionEmitMode::AsFfiFunction => {
-            let mut wrapped = pkg.clone();
-            wrap_extensions_in_package(&mut wrapped)?;
-            Ok(wrapped.to_string())
-        }
+/// Order dependencies before users even after a rewrite appends operands.
+pub(crate) fn normalize_member(member: &mut PackageMember) -> Result<(), DesugarError> {
+    match member {
+        PackageMember::Function(f) => compact_and_toposort_in_place(f),
+        PackageMember::Block(block) => block.compact_and_toposort(),
     }
-}
-
-/// Emits upstream-compatible XLS IR text for `pkg` by desugaring extensions
-/// first.
-pub fn emit_package_as_xls_ir_text(pkg: &Package) -> Result<String, DesugarError> {
-    emit_package_with_extension_mode(pkg, ExtensionEmitMode::Desugared)
+    .map_err(DesugarError::new)
 }
 
 #[cfg(test)]

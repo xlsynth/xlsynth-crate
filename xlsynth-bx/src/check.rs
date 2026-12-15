@@ -3219,6 +3219,31 @@ fn check_block_names_and_infer_resets(
         .collect();
     for block in blocks {
         let failure = |message| CheckFailure::declaration(&block.source_name, message);
+        let explicit_instances: BTreeSet<_> = block
+            .statements
+            .iter()
+            .filter_map(|stmt| match &stmt.kind {
+                CheckedStmtKind::Inst {
+                    name,
+                    source_name: Some(_),
+                    ..
+                } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !explicit_instances.is_empty() {
+            let mut seen = BTreeSet::new();
+            for (name, kind) in fixed_hardware_names(block) {
+                if explicit_instances.contains(name)
+                    && (kind != "block instance" || !seen.insert(name))
+                {
+                    return Err(failure(format!(
+                        "block '{}': instance name '{name}' collides with a {kind}",
+                        block.source_name
+                    )));
+                }
+            }
+        }
         let mut labels = BTreeMap::new();
         collect_assertion_labels(&block.statements, &mut labels)
             .map_err(|e| failure(format!("block '{}': {e}", block.source_name)))?;
@@ -3267,6 +3292,7 @@ fn check_block_names_and_infer_resets(
                     CheckedStmtKind::Inst {
                         name,
                         block: target,
+                        ..
                     } => {
                         let Some(child) = resetful.get(target.as_str()) else {
                             continue;
@@ -3339,7 +3365,9 @@ fn fixed_hardware_names(
         )
         .map(|name| (name, "port"))
         .chain(block.statements.iter().filter_map(|s| match &s.kind {
-            CheckedStmtKind::Reg { name, .. } => Some((name.as_str(), "register")),
+            CheckedStmtKind::Reg { name, ir_name, .. } => {
+                Some((ir_name.as_deref().unwrap_or(name), "register"))
+            }
             CheckedStmtKind::Inst { name, .. } => Some((name.as_str(), "block instance")),
             _ => None,
         }))
@@ -3584,6 +3612,7 @@ struct BodyChecker<'a, 'm> {
     map_scope: Option<MapScope>,
     next_map: usize,
     next_counted_loop: usize,
+    /// Zero-based ordinal of each enclosing unroll, outermost first.
     iteration_path: Vec<usize>,
     expansion_budget: ExpansionBudget,
     reference_copy_work: Cell<usize>,
@@ -4375,12 +4404,31 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
-    /// Keep the source binding as the generated instance name when available
-    /// in IR. An output port or an IR keyword such as `next` needs a suffix.
-    fn call_instance_name(&mut self, binding: &str) -> String {
-        if !self.outputs.contains(binding) && xlsynth_pir::ir_builder::is_valid_identifier(binding)
+    /// Explicit names are fixed. Check collisions on the completed block so
+    /// declaration order cannot cause an automatic name to mask a conflict.
+    fn resolve_instance_name(&mut self, name: Option<&str>, explicit: Option<&str>) -> String {
+        let mut binding = match explicit.or(name) {
+            Some(base) => {
+                let mut binding = base.to_owned();
+                for ordinal in &self.iteration_path {
+                    binding.push_str(&format!("_{ordinal}"));
+                }
+                binding
+            }
+            None => format!("bx_inst_{}", self.statements.len()),
+        };
+        if explicit.is_some() {
+            return binding;
+        }
+        if (name.is_none() || !self.iteration_path.is_empty())
+            && !self.reserved_hardware_names.insert(binding.clone())
         {
-            return binding.to_owned();
+            binding = self.suffixed_hardware_name(&binding, "_");
+        }
+        if !self.outputs.contains(&binding)
+            && xlsynth_pir::ir_builder::is_valid_identifier(&binding)
+        {
+            return binding;
         }
         let base = format!("{binding}_inst");
         if self.reserved_hardware_names.insert(base.clone()) {
@@ -4393,18 +4441,28 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// value.
     fn block_call(
         &mut self,
-        binding: &str,
+        binding: Option<&str>,
+        source_name: Option<&str>,
         target: &str,
         parametrics: &[Expr],
-        positions: &[Option<usize>],
         args: &[Expr],
         expected: Option<&Type>,
     ) -> Result<TypedExpr, String> {
+        let positions = self.check_block_call_signature(
+            target,
+            &parametrics
+                .iter()
+                .map(|p| self.is_type_actual(p))
+                .collect::<Vec<_>>(),
+            self.function_values.contains_key(target)
+                || (!parametrics.is_empty() && self.names.contains(target)),
+        )?;
+        let instance = self.resolve_instance_name(binding, source_name);
         let mut prepared = None;
         let spec;
         let template = self.decls.templates.get(target);
         let (symbol, child) = if let Some(template) = template {
-            let call = self.generic_inputs(template, args, parametrics, positions, expected)?;
+            let call = self.generic_inputs(template, args, parametrics, &positions, expected)?;
             spec = call.specialization;
             prepared = Some(call.inputs.into_iter());
             (spec.name.as_str(), &spec.interface)
@@ -4430,9 +4488,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 args.len()
             ));
         }
-        let instance = self.call_instance_name(binding);
         self.push_statement(CheckedStmtKind::Inst {
             name: instance.clone(),
+            source_name: source_name.map(str::to_owned),
+            source_replica_index: (source_name.is_some() && !self.iteration_path.is_empty())
+                .then(|| self.iteration_path.clone()),
             block: symbol.to_owned(),
         });
         for (arg, param) in args.iter().zip(&child.params) {
@@ -4698,6 +4758,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     name,
                     ty,
                     value: initializer,
+                    instance_name,
                 } => {
                     if self.names.contains(name) {
                         if self.is_fixed_block_name(block, name) {
@@ -4706,7 +4767,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                         // The previous producer keeps its checked name. A
                         // direct child call also needs its own instance name.
                         let init = self
-                            .block_initializer(None, ty.as_ref(), initializer, !conditional)
+                            .block_initializer(
+                                None,
+                                ty.as_ref(),
+                                initializer,
+                                !conditional,
+                                instance_name.as_deref(),
+                            )
                             .map_err(|e| format!("let '{name}': {e}"))?;
                         let value = self.share_scoped_value(init.value);
                         self.bind_scoped_value(name, value, init.widths, &mut lexical_bindings);
@@ -4718,7 +4785,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     if conditional {
                         locals.push(name);
                     }
-                    self.check_let(name, ty.as_ref(), initializer, !conditional)?
+                    self.check_let(
+                        name,
+                        ty.as_ref(),
+                        initializer,
+                        !conditional,
+                        instance_name.as_deref(),
+                    )?
                 }
                 Stmt::LetPattern(binding) => {
                     let init = self.pattern_initializer(binding, !conditional)?;
@@ -4807,9 +4880,16 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<CheckedStmtKind, String> {
         let scope::BindingInitializer { value, widths } = self
-            .block_initializer(Some(name), annotation, initializer, structural)
+            .block_initializer(
+                Some(name),
+                annotation,
+                initializer,
+                structural,
+                instance_name,
+            )
             .map_err(|e| format!("let '{name}': {e}"))?;
         let constexpr = value.has_constant_inputs(&self.constexpr_names);
         let constant = self.fold_constant(&value, constexpr);
@@ -4839,7 +4919,13 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         structural: bool,
     ) -> Result<scope::BindingInitializer, String> {
         self.validate_source_pattern(&binding.pattern)?;
-        self.block_initializer(None, binding.ty.as_ref(), &binding.value, structural)
+        self.block_initializer(
+            None,
+            binding.ty.as_ref(),
+            &binding.value,
+            structural,
+            binding.instance_name.as_deref(),
+        )
     }
 
     /// Check a block or unrolled let before entering its source names.
@@ -4849,10 +4935,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         annotation: Option<&Type>,
         initializer: &Expr,
         structural: bool,
+        instance_name: Option<&str>,
     ) -> Result<scope::BindingInitializer, String> {
         self.with_let_initializer(initializer, structural, |checker, expr, structural| {
             checker.annotated_binding_initializer(expr, annotation, |checker, expr, ty| {
-                checker.let_value(name, expr, ty, structural)
+                checker.let_value(name, expr, ty, structural, instance_name)
             })
         })
     }
@@ -8580,7 +8667,8 @@ block wrap(clk) -> u8 {
 }"#;
         let checked = check_module(&parse_module(source).unwrap()).unwrap();
         assert_eq!(checked.extern_blocks()[0].name, "leaf");
-        let CheckedStmtKind::Inst { name, block } = &checked.blocks()[0].statements[0].kind else {
+        let CheckedStmtKind::Inst { name, block, .. } = &checked.blocks()[0].statements[0].kind
+        else {
             panic!("the call must declare an instance");
         };
         assert_eq!((name.as_str(), block.as_str()), ("out_inst_1", "leaf"));

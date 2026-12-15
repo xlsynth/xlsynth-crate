@@ -33,6 +33,17 @@ pub fn pairs<N: u32>(rank: bits[width(N)][N]) -> bits[arb_lru::pair_count(N)] {
     }(bits[arb_lru::pair_count(N)]:0)
 }
 
+/// Each lane at or above the highest requesting rank would win if it
+/// requested. When idle, all lanes qualify, including the one at rank zero.
+pub fn eligible<N: u32>(rank: bits[width(N)][N], request: bits[N]) -> bits[N] {
+    let highest = for (i, best): (u32, bits[width(N)]) in 0..N {
+        if request[i+:u1] && rank[i] > best { rank[i] } else { best }
+    }(0);
+    for (i, mask): (u32, bits[N]) in 0..N {
+        bit_slice_update(mask, i, rank[i] >= highest)
+    }(0)
+}
+
 /// Select the highest requesting rank. On an enabled grant, assign the
 /// winner rank zero and advance every lane previously below it by one.
 pub fn step<N: u32>

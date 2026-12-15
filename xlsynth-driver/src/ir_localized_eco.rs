@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use anyhow::Context;
 use clap::ArgMatches;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_verify;
@@ -14,7 +15,7 @@ use xlsynth_g8r::check_equivalence;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block2fn::{combinational_block_to_fn, replace_combinational_block_logic};
 use xlsynth_pir::ir::Type;
-use xlsynth_pir::ir::{self as ir_mod, Block};
+use xlsynth_pir::ir::{self as ir_mod, Block, IrFormat};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::{self, emit_block};
 use xlsynth_pir::random_inputs::{
@@ -173,11 +174,8 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
 
     // Build patched function via structural rebase; compute simple node-add
     // count.
-    let patched_for_count = localized_eco2::compute_localized_eco(old_fn, new_fn);
-    let added_count: usize = patched_for_count
-        .nodes
-        .len()
-        .saturating_sub(old_fn.nodes.len());
+    let applied = localized_eco2::compute_localized_eco(old_fn, new_fn);
+    let added_count: usize = applied.nodes.len().saturating_sub(old_fn.nodes.len());
     let added_ops: Vec<AddedOpsSummaryItem> = Vec::new();
 
     let report = LocalizedEcoReport {
@@ -219,18 +217,18 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
     // where subgraphs are structurally equal; allocate fresh IDs for new
     // nodes.
     let patched_ir_path = out_dir.join("patched_old.ir");
-    // Re-emit both old and patched packages to ensure a comparable formatting
-    // baseline.
-    let old_ir_text_emitted = old_pkg.to_string();
-    // Build patched package by constructing a rebase-based patched function
-    // that preserves existing node IDs where structurally reusable, allocating
-    // new ones only for synthesized nodes.
     let mut patched_pkg = old_pkg.clone();
-    if let Some(target_fn) = patched_pkg.get_fn_mut(&old_fn.name) {
-        let applied = localized_eco2::compute_localized_eco(old_fn, new_fn);
-        *target_fn = applied;
+    *patched_pkg.get_fn_mut(&old_fn.name).unwrap() = applied;
+    // The rebased function takes the new name. Keep its top marker in sync.
+    if let Some((name, ir::MemberType::Function)) = &mut patched_pkg.top
+        && name == &old_fn.name
+    {
+        name.clone_from(&new_fn.name);
     }
-    let patched_ir_text_emitted = patched_pkg.to_string();
+    let format = crate::common::parse_ir_format(matches);
+    let patched_ir_text_emitted = patched_pkg
+        .emit_ir(format)
+        .unwrap_or_else(|err| crate::common::ir_output_error(err));
     std::fs::write(&patched_ir_path, patched_ir_text_emitted.as_bytes()).unwrap();
     // Inform the user where outputs are going before expensive text diffing.
     println!("  Output dir: {}", out_dir.display());
@@ -263,18 +261,22 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         .get_one::<String>("compute_text_diff")
         .map(|s| s == "true")
         .unwrap_or(false);
-    let mut text_diff_chars: usize = 0;
-    let mut rtl_diff_chars: usize = 0;
-    if compute_text_diff {
-        let (ir_chars, rtl_chars) = compute_package_text_diffs(
-            &old_ir_text_emitted,
+    let (text_diff_chars, rtl_diff_chars) = if compute_text_diff {
+        compute_package_text_diffs(
+            &old_pkg,
+            &patched_pkg,
             &patched_ir_text_emitted,
+            format,
+            &old_fn.name,
             &new_fn.name,
             &out_dir,
-        );
-        text_diff_chars = ir_chars;
-        rtl_diff_chars = rtl_chars;
-    }
+        )
+        .unwrap_or_else(|err| {
+            report_cli_error_and_exit(&format!("{err:#}"), Some("ir-localized-eco"), vec![])
+        })
+    } else {
+        (0, 0)
+    };
 
     // Serialize report with both IR and RTL text edit distances now known.
     {
@@ -297,7 +299,7 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         .unwrap_or(0);
     if sanity_samples > 0 {
         match sanity_check_interpret(
-            &patched_ir_text_emitted,
+            &new_text,
             new_fn,
             &patched_ir_path,
             sanity_samples,
@@ -442,7 +444,10 @@ fn handle_ir_localized_eco_blocks_in_packages(
             report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
         });
     println!("  Emitting patched block text...");
-    let patched_block_text = emit_block(&applied_block, false);
+    let format = crate::common::parse_ir_format(matches);
+    let patched_block_text = applied_block
+        .emit_ir(format, false)
+        .unwrap_or_else(|e| crate::common::ir_output_error(e));
     let patched_ir_path = out_dir.join("patched_old.block.ir");
     std::fs::write(&patched_ir_path, patched_block_text.as_bytes()).unwrap();
     println!("  Patched IR written to: {}", patched_ir_path.display());
@@ -467,7 +472,12 @@ fn handle_ir_localized_eco_blocks_in_packages(
         .map(|s| s == "true")
         .unwrap_or(false);
     let text_diff_chars: usize = if compute_text_diff {
-        compute_block_text_diff(&old_block_text, &patched_block_text)
+        // Keep the input copies unlowered, but compare both sides in the
+        // same output format, including the same topological normalization.
+        let baseline = old_block
+            .emit_ir(format, false)
+            .unwrap_or_else(|e| crate::common::ir_output_error(e));
+        compute_block_text_diff(&baseline, &patched_block_text)
     } else {
         0
     };
@@ -559,12 +569,20 @@ fn compute_block_text_diff(old_block_text: &str, patched_block_text: &str) -> us
     d
 }
 
+/// Compare the requested IR representation and generate both RTLs from
+/// desugared XLS IR, independently of the artifact format.
 fn compute_package_text_diffs(
-    old_ir_text_emitted: &str,
+    old_pkg: &ir::Package,
+    patched_pkg: &ir::Package,
     patched_ir_text_emitted: &str,
+    format: IrFormat,
+    old_fn_name: &str,
     new_fn_name: &str,
-    out_dir: &std::path::Path,
-) -> (usize, usize) {
+    out_dir: &Path,
+) -> anyhow::Result<(usize, usize)> {
+    let old_ir_text_emitted = old_pkg
+        .emit_ir(format)
+        .context("emitting old IR for comparison")?;
     println!(
         "  Computing text diff char count (Myers, inserts+deletes) for IR text old → patched(old)..."
     );
@@ -577,30 +595,45 @@ fn compute_package_text_diffs(
         text_diff_chars
     );
 
-    let old_pkg_x = xlsynth::IrPackage::parse_ir(old_ir_text_emitted, None)
-        .expect("parse old IR for RTL codegen");
-    let patched_pkg_x = xlsynth::IrPackage::parse_ir(patched_ir_text_emitted, None)
-        .expect("parse patched IR for RTL codegen");
-    let mut old_pkg_x = old_pkg_x;
-    let mut patched_pkg_x = patched_pkg_x;
-    let _ = old_pkg_x.set_top_by_name(new_fn_name);
-    let _ = patched_pkg_x.set_top_by_name(new_fn_name);
-    let delay_model = "unit";
-    let sched_proto = format!("delay_model: \"{}\"\npipeline_stages: 1", delay_model);
+    let sched_proto = r#"delay_model: "unit"
+pipeline_stages: 1"#;
     let codegen_proto = format!(
-        "register_merge_strategy: STRATEGY_IDENTITY_ONLY\ngenerator: GENERATOR_KIND_PIPELINE\nuse_system_verilog: true\nmodule_name: \"{}\"\ncodegen_version: 1",
-        new_fn_name
+        r#"register_merge_strategy: STRATEGY_IDENTITY_ONLY
+generator: GENERATOR_KIND_PIPELINE
+use_system_verilog: true
+module_name: "{new_fn_name}"
+codegen_version: 1"#
     );
-    let old_sv = xlsynth::schedule_and_codegen(&old_pkg_x, &sched_proto, &codegen_proto)
-        .and_then(|res| res.get_verilog_text())
-        .expect("schedule/codegen old IR");
-    let patched_sv = xlsynth::schedule_and_codegen(&patched_pkg_x, &sched_proto, &codegen_proto)
-        .and_then(|res| res.get_verilog_text())
-        .expect("schedule/codegen patched IR");
+    let generate = |pkg: &ir::Package, text: &str, top: &str| -> anyhow::Result<String> {
+        // Even extension-free PIR can have forward references. Only the
+        // desugared XLS output already has the exact form codegen needs.
+        let lowered;
+        let input = if format == IrFormat::XLS_COMPATIBLE {
+            text
+        } else {
+            lowered = pkg
+                .emit_ir(IrFormat::XLS_COMPATIBLE)
+                .context("emitting XLS-compatible IR")?;
+            lowered.as_str()
+        };
+        let mut package = xlsynth::IrPackage::parse_ir(input, None).context("parsing XLS IR")?;
+        package
+            .set_top_by_name(top)
+            .with_context(|| format!("selecting top '{top}'"))?;
+        xlsynth::schedule_and_codegen(&package, sched_proto, &codegen_proto)
+            .and_then(|result| result.get_verilog_text())
+            .context("scheduling and generating RTL")
+    };
+    let old_sv = generate(old_pkg, &old_ir_text_emitted, old_fn_name)
+        .context("generating RTL for the original function")?;
+    let patched_sv = generate(patched_pkg, patched_ir_text_emitted, new_fn_name)
+        .context("generating RTL for the patched function")?;
     let old_sv_path = out_dir.join("rtl_old.sv");
     let patched_sv_path = out_dir.join("rtl_patched_old.sv");
-    std::fs::write(&old_sv_path, old_sv.as_bytes()).expect("write rtl_old.sv");
-    std::fs::write(&patched_sv_path, patched_sv.as_bytes()).expect("write rtl_patched_old.sv");
+    std::fs::write(&old_sv_path, &old_sv)
+        .with_context(|| format!("writing '{}'", old_sv_path.display()))?;
+    std::fs::write(&patched_sv_path, &patched_sv)
+        .with_context(|| format!("writing '{}'", patched_sv_path.display()))?;
     println!("  RTL (old) written to: {}", old_sv_path.display());
     println!(
         "  RTL (patched(old)) written to: {}",
@@ -611,7 +644,7 @@ fn compute_package_text_diffs(
         "  RTL text diff char count (old → patched(old)): {}",
         rtl_diff_chars
     );
-    (text_diff_chars, rtl_diff_chars)
+    Ok((text_diff_chars, rtl_diff_chars))
 }
 
 fn has_token_param(f: &ir::Fn) -> bool {
@@ -948,6 +981,45 @@ mod tests {
     use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
     use xlsynth_pir::IrBits;
     use xlsynth_pir::random_inputs::generate_argument_sets_from_seed;
+
+    #[test]
+    fn function_rtl_diff_uses_desugared_xls_for_every_output_format() -> anyhow::Result<()> {
+        let source = r#"package arithmetic
+
+top fn carry(x: bits[8] id=1, y: bits[8] id=2, cin: bits[1] id=3) -> bits[1] {
+  ret r: bits[1] = ext_carry_out(x, y, cin, id=4)
+}
+"#;
+
+        let package = ir_parser::Parser::new(source).parse_and_verify_package()?;
+        let mut reference_rtl = None;
+        for format in [
+            IrFormat::XLS_COMPATIBLE,
+            IrFormat::Pir,
+            IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ] {
+            let dir = tempdir()?;
+            let text = package.emit_ir(format)?;
+            let distances = compute_package_text_diffs(
+                &package,
+                &package,
+                &text,
+                format,
+                "carry",
+                "carry",
+                dir.path(),
+            )?;
+            assert_eq!(distances, (0, 0), "{format:?}");
+            let rtl = std::fs::read(dir.path().join("rtl_old.sv"))?;
+            assert_eq!(rtl, std::fs::read(dir.path().join("rtl_patched_old.sv"))?);
+            if let Some(reference) = &reference_rtl {
+                assert_eq!(&rtl, reference, "{format:?}");
+            } else {
+                reference_rtl = Some(rtl);
+            }
+        }
+        Ok(())
+    }
 
     const REPLAY_CALLS_IR: &str = r#"package replay
 

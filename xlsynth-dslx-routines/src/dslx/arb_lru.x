@@ -39,15 +39,25 @@ pub fn demote<N: u32>(priority: bits[pair_count(N)], grant: bits[N]) -> bits[pai
     }(priority)
 }
 
+/// Returns (can_grant, grant, priority_after). Flow control needs the full
+/// can_grant mask because a lane may see ready before it asserts request.
+pub fn transfer_with_can_grant<N: u32>
+    (priority: bits[pair_count(N)], enable_priority_update: bool, request: bits[N])
+    -> (bits[N], bits[N], bits[pair_count(N)]) {
+    const_assert!(N >= 1);
+    let eligible = can_grant<N>(priority, request);
+    let grant = request & eligible;
+    let next =
+        if enable_priority_update && request != 0 { demote<N>(priority, grant) } else { priority };
+    (eligible, grant, next)
+}
+
 /// Returns (grant, priority_after) for Bedrock's LRU arbiter. From a total
 /// order, every nonempty request has exactly one winner. Idle cycles and
 /// disabled updates preserve priority. The grant is independent of enable.
 pub fn transfer<N: u32>
     (priority: bits[pair_count(N)], enable_priority_update: bool, request: bits[N])
     -> (bits[N], bits[pair_count(N)]) {
-    const_assert!(N >= 1);
-    let grant = request & can_grant<N>(priority, request);
-    let next =
-        if enable_priority_update && request != 0 { demote<N>(priority, grant) } else { priority };
+    let (_, grant, next) = transfer_with_can_grant<N>(priority, enable_priority_update, request);
     (grant, next)
 }

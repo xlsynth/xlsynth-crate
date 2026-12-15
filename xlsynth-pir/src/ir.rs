@@ -1753,6 +1753,39 @@ pub enum MemberType {
     Block,
 }
 
+/// Textual IR to produce at a tool boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrFormat {
+    /// Preserve PIR extension operations and declarations.
+    Pir,
+    /// Emit upstream XLS IR using the selected extension lowering.
+    XlsCompatible {
+        extension_lowering: ExtensionLowering,
+    },
+}
+
+/// How to represent PIR extension operations in upstream XLS IR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtensionLowering {
+    /// Expand each operation into ordinary XLS nodes.
+    Desugar,
+    /// Call generated FFI helpers so PIR can recover the operations after XLS
+    /// optimization.
+    AsFfi,
+}
+
+impl IrFormat {
+    /// XLS-compatible output with inline expansion of extension operations.
+    pub const XLS_COMPATIBLE: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::Desugar,
+    };
+
+    /// XLS-compatible output with recoverable extension operations.
+    pub const XLS_COMPATIBLE_WITH_FFI: Self = Self::XlsCompatible {
+        extension_lowering: ExtensionLowering::AsFfi,
+    };
+}
+
 #[derive(Debug, Clone)]
 pub struct Package {
     pub name: String,
@@ -1913,6 +1946,12 @@ impl InstantiationKind {
 #[derive(Debug, Clone)]
 pub struct Instantiation {
     pub name: String,
+    /// Explicit name at the source instantiation site. Unrolled replicas can
+    /// share a source name while their concrete names remain distinct.
+    pub source_name: Option<String>,
+    /// Zero-based iteration ordinals, outermost first. Absent outside unrolled
+    /// loops.
+    pub source_replica_index: Option<Vec<usize>>,
     /// Referenced block or foreign function, or the module name of an opaque
     /// extern.
     pub block: String,
@@ -1920,6 +1959,35 @@ pub struct Instantiation {
 }
 
 impl Instantiation {
+    pub(crate) fn validate_source_site(&self) -> Result<(), String> {
+        if let Some(name) = &self.source_name {
+            if !self.kind.is_block() {
+                return Err(format!(
+                    "source_name requires a modeled block instantiation, got '{}'",
+                    self.name
+                ));
+            }
+            if !crate::ir_builder::is_valid_identifier(name) {
+                return Err(format!(
+                    "invalid source_name '{name}' for instantiation '{}'",
+                    self.name
+                ));
+            }
+        }
+        if let Some(index) = &self.source_replica_index {
+            if self.source_name.is_none() {
+                return Err(format!(
+                    "source_replica_index requires a source_name on '{}'",
+                    self.name
+                ));
+            }
+            if index.is_empty() {
+                return Err(format!("empty source_replica_index on '{}'", self.name));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns the package block expanded by graph-based analysis.
     pub fn referenced_block(&self) -> Option<&str> {
         self.kind.is_block().then_some(self.block.as_str())
@@ -1945,10 +2013,9 @@ impl Package {
             let block_uses_extensions = match member {
                 PackageMember::Block(block) => {
                     !block.inout_nets.is_empty()
-                        || block
-                            .instantiations
-                            .iter()
-                            .any(|instance| instance.kind.is_external_block())
+                        || block.instantiations.iter().any(|instance| {
+                            instance.source_name.is_some() || instance.kind.is_external_block()
+                        })
                 }
                 PackageMember::Function(_) => false,
             };

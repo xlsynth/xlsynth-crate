@@ -28,6 +28,7 @@ pub mod ir_bool_cones;
 pub mod ir_builder;
 pub mod ir_corpus;
 pub mod ir_deduce;
+pub mod ir_emit;
 pub mod ir_eval;
 pub mod ir_fn_cone_extract;
 pub mod ir_fn_generate_inputs;

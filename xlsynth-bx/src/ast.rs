@@ -333,6 +333,8 @@ pub struct ExternFn {
 /// names.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct LetBinding {
+    /// Explicit name for a child block instantiation.
+    pub instance_name: Option<String>,
     pub pattern: BindingPattern,
     pub ty: Option<Type>,
     pub value: Expr,
@@ -1179,6 +1181,7 @@ pub enum Stmt {
         reset: Option<Expr>,
     },
     Let {
+        instance_name: Option<String>,
         name: String,
         ty: Option<Type>,
         value: Expr,

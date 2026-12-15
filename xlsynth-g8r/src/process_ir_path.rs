@@ -221,6 +221,7 @@ pub struct Options {
     /// Optional path to write the residual PIR after `prep_for_gatify` (and
     /// extension lowering) for the top function.
     pub prepared_ir_out: Option<std::path::PathBuf>,
+    pub prepared_ir_format: ir::IrFormat,
 }
 
 /// Canonical lowering knobs shared by the public g8r CLIs and in-process users.
@@ -371,6 +372,7 @@ impl CanonicalG8rOptions {
                 .cut_db_enable_large_cone_bottom_up_rewrite,
             cut_db_rewrite_mode: self.cut_db_rewrite_mode,
             prepared_ir_out: prepared_ir_out.map(|p| p.to_path_buf()),
+            prepared_ir_format: ir::IrFormat::Pir,
         }
     }
 }
@@ -477,6 +479,7 @@ fn prepared_ir_text_from_package(
     top_fn_name: &str,
     range_info: &IrRangeInfo,
     prep_opts: PrepForGatifyOptions,
+    format: ir::IrFormat,
 ) -> Result<String, String> {
     let ir_top = ir_package
         .get_fn(top_fn_name)
@@ -510,7 +513,7 @@ fn prepared_ir_text_from_package(
         members: vec![prepared_member],
         top: prepared_top,
     };
-    Ok(prepared_pkg.to_string())
+    prepared_pkg.emit_ir(format).map_err(|e| e.to_string())
 }
 
 /// Emits the top-only PIR package immediately after `prep_for_gatify`.
@@ -518,6 +521,21 @@ pub fn canonical_ir_text_to_prepared_gatify_ir(
     ir_text: &str,
     ir_top: Option<&str>,
     lowering_options: &CanonicalG8rOptions,
+) -> Result<String, String> {
+    canonical_ir_text_to_prepared_gatify_ir_with_format(
+        ir_text,
+        ir_top,
+        lowering_options,
+        ir::IrFormat::Pir,
+    )
+}
+
+/// Select the format of the residual package without changing gate lowering.
+pub fn canonical_ir_text_to_prepared_gatify_ir_with_format(
+    ir_text: &str,
+    ir_top: Option<&str>,
+    lowering_options: &CanonicalG8rOptions,
+    format: ir::IrFormat,
 ) -> Result<String, String> {
     let prep_opts = prep_options_from_canonical_options(lowering_options);
     let ir2gates_options = ir2gates::Ir2GatesOptions::from(lowering_options);
@@ -528,6 +546,7 @@ pub fn canonical_ir_text_to_prepared_gatify_ir(
         &prepared.top_fn_name,
         prepared.range_info.as_ref(),
         prep_opts,
+        format,
     )
 }
 
@@ -586,6 +605,7 @@ pub fn process_ir_text_with_gatefn(
             &top_fn_name,
             range_info.as_ref(),
             prep_opts,
+            options.prepared_ir_format,
         )?;
         std::fs::write(out_path, prepared_text.as_bytes()).map_err(|e| {
             format!(

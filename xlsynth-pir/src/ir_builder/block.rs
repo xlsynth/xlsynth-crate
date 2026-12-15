@@ -619,7 +619,24 @@ impl Builder<BlockState> {
         name: &str,
         block: &Block,
     ) -> Result<BInstantiation, BuilderError> {
-        self.instantiate_block(name, block, InstantiationKind::Block)
+        self.instantiate_with_source_name(name, block, None, None)
+    }
+
+    /// Declares a child with its source name and optional unroll coordinates.
+    pub fn instantiate_with_source_name(
+        &mut self,
+        name: &str,
+        block: &Block,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
+    ) -> Result<BInstantiation, BuilderError> {
+        self.instantiate_block(
+            name,
+            block,
+            InstantiationKind::Block,
+            source_name,
+            source_replica_index,
+        )
     }
 
     /// Declares an RTL module instance backed by a block in the same package.
@@ -659,6 +676,8 @@ impl Builder<BlockState> {
                 parameters,
                 input_casts: BTreeMap::new(),
             },
+            None,
+            None,
         )
     }
 
@@ -718,6 +737,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: None,
+                source_replica_index: None,
                 block: module_name.to_string(),
                 kind: InstantiationKind::OpaqueExternBlock {
                     ports,
@@ -739,6 +760,8 @@ impl Builder<BlockState> {
         name: &str,
         block: &Block,
         kind: InstantiationKind,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
     ) -> Result<BInstantiation, BuilderError> {
         check_name(&block.name)?;
         let signature = block_signature(block)?;
@@ -765,6 +788,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: source_name.map(str::to_owned),
+                source_replica_index,
                 block: block.name.clone(),
                 kind,
             },
@@ -798,6 +823,8 @@ impl Builder<BlockState> {
         self.add_instance(
             Instantiation {
                 name: name.to_string(),
+                source_name: None,
+                source_replica_index: None,
                 block: function.name.clone(),
                 kind: InstantiationKind::Extern,
             },
@@ -820,6 +847,7 @@ impl Builder<BlockState> {
         let name = definition.name.as_str();
         let target = definition.block.as_str();
         check_name(name)?;
+        definition.validate_source_site().map_err(invalid)?;
         let has_package_target = !matches!(signature, InstanceSignature::Opaque);
         if has_package_target && target == self.graph.name {
             return Err(invalid("a block cannot instantiate itself"));

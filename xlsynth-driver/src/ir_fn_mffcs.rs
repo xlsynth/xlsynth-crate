@@ -5,6 +5,7 @@ use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use serde::Serialize;
 use std::io::Write;
+use xlsynth_pir::ir_emit::HashedIr;
 use xlsynth_pir::ir_fn_mffcs::{
     MffcConfig, enumerate_all_mffc_specs, extract_mffc, has_nonlocal_callee_refs,
     rank_and_select_mffc_specs,
@@ -166,6 +167,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
         ),
     };
 
+    let format = crate::common::parse_ir_format(matches);
     let mut emitted = 0usize;
     for (rank, spec) in ranked_specs.iter().enumerate() {
         if let Some(max) = cfg.max_mffcs {
@@ -208,7 +210,11 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
             }
         }
 
-        let out_path = out_dir_path.join(format!("{}.ir", extracted.sha256_hex));
+        let HashedIr { text, sha256 } = extracted
+            .package
+            .into_hashed_ir(format)
+            .unwrap_or_else(|e| crate::common::ir_output_error(e));
+        let out_path = out_dir_path.join(format!("{sha256}.ir"));
         if !out_path.exists() {
             let mut out = match std::fs::File::create(&out_path) {
                 Ok(f) => f,
@@ -218,7 +224,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
                     vec![],
                 ),
             };
-            if let Err(e) = out.write_all(extracted.package.to_string().as_bytes()) {
+            if let Err(e) = out.write_all(text.as_bytes()) {
                 report_cli_error_and_exit(
                     &format!("Failed to write {}: {}", out_path.display(), e),
                     Some(cmd),
@@ -228,7 +234,7 @@ pub fn handle_ir_fn_mffcs(matches: &ArgMatches, _config: &Option<ToolchainConfig
         }
 
         let line = MffcManifestLine {
-            sha256: extracted.sha256_hex,
+            sha256,
             rank,
             root_node_index: spec.root_node_index,
             root_text_id: spec.root_text_id,

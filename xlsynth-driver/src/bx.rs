@@ -29,7 +29,9 @@ use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
-use crate::common::{DEFAULT_WARNINGS_AS_ERRORS, write_stdout, write_stdout_line};
+use crate::common::{
+    DEFAULT_WARNINGS_AS_ERRORS, ir_output_args, parse_ir_format, write_stdout, write_stdout_line,
+};
 use crate::mapped_netlist_output::{output_paths_alias, path_aliases_stream};
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
@@ -203,7 +205,8 @@ pub fn bx_test_command() -> Command {
 }
 
 pub fn bx2ir_command() -> Command {
-    add_bx_args(Command::new("bx2ir").about("Compiles BX source to an XLS block IR package"))
+    add_bx_args(Command::new("bx2ir").about("Compiles BX source to a block IR package"))
+        .args(ir_output_args())
         .arg(
             Arg::new("source-positions")
                 .long("source-positions")
@@ -563,16 +566,24 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     };
     let (package, sources) = compile_input(matches, config, tracking)?;
     let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    // Capture the catalog before emission consumes the package. Do not
+    // write either sidecar until the requested IR format has succeeded.
+    let validity_output = if let Some(path) = validity {
+        let rules = xlsynth_pir::validity::catalog(&package);
+        Some((path, serde_json::to_vec_pretty(&rules)?))
+    } else {
+        None
+    };
+    let ir = package.into_ir(parse_ir_format(matches))?;
     if let Some(path) = dest {
         fs::write(path, serde_json::to_vec_pretty(&sources)?)
             .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
     }
-    if let Some(path) = validity {
-        let rules = xlsynth_pir::validity::catalog(&package);
-        fs::write(path, serde_json::to_vec_pretty(&rules)?)
+    if let Some((path, json)) = validity_output {
+        fs::write(path, json)
             .with_context(|| format!("failed to write BX validity declarations '{path}'"))?;
     }
-    write_stdout(&package.to_string());
+    write_stdout(&ir);
     Ok(())
 }
 

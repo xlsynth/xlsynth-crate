@@ -56,6 +56,10 @@ pub const RAM_INITIALIZER_DSLX: &str = include_str!("dslx/ram_initializer.x");
 pub const RAM_INITIALIZER_BLOCK_BX: &str = include_str!("dslx/ram_initializer_block.bx");
 pub const FLOW_FORK_DSLX: &str = include_str!("dslx/flow_fork.x");
 pub const FLOW_FORK_SELECT_MULTIHOT_DSLX: &str = include_str!("dslx/flow_fork_select_multihot.x");
+pub const FLOW_MUX_LRU_DSLX: &str = include_str!("dslx/flow_mux_lru.x");
+pub const FLOW_MUX_LRU_BLOCK_BX: &str = include_str!("dslx/flow_mux_lru_block.bx");
+pub const FLOW_MUX_LRU_STABLE_DSLX: &str = include_str!("dslx/flow_mux_lru_stable.x");
+pub const FLOW_MUX_LRU_STABLE_BLOCK_BX: &str = include_str!("dslx/flow_mux_lru_stable_block.bx");
 pub const FLOW_MUX_WEIGHTED_DSLX: &str = include_str!("dslx/flow_mux_weighted.x");
 pub const FLOW_MUX_WEIGHTED_LRU_DSLX: &str = include_str!("dslx/flow_mux_weighted_lru.x");
 pub const FLOW_MUX_WEIGHTED_LRU_BLOCK_BX: &str =
@@ -452,6 +456,34 @@ pub fn flow_fork_select_multihot_path() -> &'static Path {
     Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/dslx/flow_fork_select_multihot.x"
+    ))
+}
+
+pub fn flow_mux_lru_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_mux_lru.x"
+    ))
+}
+
+pub fn flow_mux_lru_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_mux_lru_block.bx"
+    ))
+}
+
+pub fn flow_mux_lru_stable_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_mux_lru_stable.x"
+    ))
+}
+
+pub fn flow_mux_lru_stable_block_path() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/dslx/flow_mux_lru_stable_block.bx"
     ))
 }
 
