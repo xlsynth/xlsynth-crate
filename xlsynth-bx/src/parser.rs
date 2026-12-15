@@ -1221,6 +1221,12 @@ impl<'s> Parser<'s> {
         self.tokens.get(self.pos + n).map_or("", |t| t.text)
     }
 
+    /// Leave the quoted token in place for diagnostics while validating its
+    /// contents.
+    fn peek_quoted_string(&self) -> Option<&'s str> {
+        self.peek(0).strip_prefix('"')?.strip_suffix('"')
+    }
+
     fn eat(&mut self, text: &str) -> bool {
         if self.peek(0) == text {
             self.pos += 1;
@@ -1234,6 +1240,17 @@ impl<'s> Parser<'s> {
             }
             token.text = &token.text[1..];
             token.start += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume the attribute prefix through its name, leaving arguments and the
+    /// closing bracket.
+    fn eat_attribute_start(&mut self, name: &str) -> bool {
+        if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == name {
+            self.pos += 3;
             true
         } else {
             false
@@ -2128,9 +2145,7 @@ impl<'s> Parser<'s> {
         let result = self.ty()?;
         let symbol = if self.eat("=") {
             let s = self
-                .peek(0)
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
+                .peek_quoted_string()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| self.error("expected a quoted IR symbol"))?;
             self.pos += 1;
@@ -3274,8 +3289,7 @@ impl<'s> Parser<'s> {
                     ty: param.ty,
                     reset,
                 });
-            } else if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "lemma" {
-                self.pos += 3;
+            } else if self.eat_attribute_start("lemma") {
                 self.expect("]")?;
                 let lemmas = lemmas.as_deref_mut().ok_or_else(|| {
                     self.error("#[lemma] requires the top level of an #[invariant] block")
@@ -3461,8 +3475,9 @@ impl<'s> Parser<'s> {
     fn try_parse_block_let(&mut self) -> Result<Option<ParsedBindingStatement>, String> {
         let instance_name = if self.eat("let") {
             None
-        } else if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "instance_name" {
-            let name = self.instance_name_attribute()?;
+        } else if self.eat_attribute_start("instance_name") {
+            let name = self.instance_name_argument()?;
+            self.expect("]")?;
             self.expect("let")?;
             Some(name)
         } else {
@@ -3490,13 +3505,10 @@ impl<'s> Parser<'s> {
     }
 
     /// Name the source site once, before unrolling or specialization.
-    fn instance_name_attribute(&mut self) -> Result<String, String> {
-        self.pos += 3;
+    fn instance_name_argument(&mut self) -> Result<String, String> {
         self.expect("(")?;
-        let literal = self.peek(0);
-        let name = literal
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
+        let name = self
+            .peek_quoted_string()
             .filter(|s| is_identifier_word(s))
             .ok_or_else(|| {
                 self.error("expected a quoted instance name matching [A-Za-z_][A-Za-z0-9_]*")
@@ -3517,7 +3529,6 @@ impl<'s> Parser<'s> {
         }
         self.pos += 1;
         self.expect(")")?;
-        self.expect("]")?;
         Ok(name)
     }
 
@@ -10443,6 +10454,8 @@ block delay(clk, x: u8) -> u8 { reg q: u8; q := x; q }
             "block b(clk) -> () { if true { () } }",
             "block b(clk) -> u8 { /* missing close",
             "extern fn f() -> u8 = \"missing close",
+            r#"extern fn f() -> u8 = "";"#,
+            "extern fn f() -> u8 = unquoted;",
             "pub extern fn f() -> u8;",
             "block b(clk, x: u8[2]) -> u8 { x[] }",
             "block b(clk, x: u8) -> u4 { x[+:u4] }",
