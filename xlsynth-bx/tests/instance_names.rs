@@ -205,6 +205,13 @@ block unused<T>(clk, x: T) -> T[0] {
 }
 
 #[test]
+fn instance_names_cannot_annotate_deferred_wires() {
+    let source = r#"block top(x: u8) -> u8 { #[instance_name("tap")] let a: u8; a = x; a }"#;
+    let err = parse_module(source).unwrap_err();
+    assert!(err.contains("expected '=', found ';'"), "{err}");
+}
+
+#[test]
 fn instance_names_require_a_direct_block_instantiation() {
     for expr in ["f(x)", "x + x"] {
         let source = format!(

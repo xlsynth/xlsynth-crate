@@ -2416,7 +2416,7 @@ impl<'s> Parser<'s> {
             if self.eat("let") {
                 let head = self.let_head(dslx_tuple_patterns)?;
                 let equals = self.pos;
-                let (binding, initializer_height) = self.let_initializer(head)?;
+                let (binding, initializer_height) = self.let_initializer(head, None)?;
                 height = height.max(initializer_height);
                 statements.push(ScopeStatement::Let(binding));
                 if let Some(spans) = spans.as_deref_mut() {
@@ -3282,7 +3282,8 @@ impl<'s> Parser<'s> {
                 })?;
                 self.expect("let")?;
                 let position = self.position_at(self.tokens[self.pos].start);
-                let mut statement = self.let_stmt(false)?.statement;
+                let head = self.let_head(true)?;
+                let mut statement = self.let_stmt(head, None)?.statement;
                 let Stmt::Let { name, ty, .. } = &mut statement else {
                     return Err(self.error("#[lemma] requires a single named let binding"));
                 };
@@ -3303,8 +3304,7 @@ impl<'s> Parser<'s> {
                     origins.push(StatementOrigin::leaf(self.span_since(start)));
                 }
                 statements.push(observation);
-            } else if self.peek(0) == "let" || self.instance_name_attribute_ahead() {
-                let parsed = self.structural_let(/* allow_wire= */ true)?;
+            } else if let Some(parsed) = self.try_parse_block_let()? {
                 origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
                     editor_initializers.push((statements.len(), span));
@@ -3457,16 +3457,40 @@ impl<'s> Parser<'s> {
         })
     }
 
-    fn instance_name_attribute_ahead(&self) -> bool {
-        self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "instance_name"
+    /// Parse a plain or annotated let in a block or structural unroll.
+    fn try_parse_block_let(&mut self) -> Result<Option<ParsedBindingStatement>, String> {
+        let instance_name = if self.eat("let") {
+            None
+        } else if self.peek(0) == "#" && self.peek(1) == "[" && self.peek(2) == "instance_name" {
+            let name = self.instance_name_attribute()?;
+            self.expect("let")?;
+            Some(name)
+        } else {
+            return Ok(None);
+        };
+        let head = self.let_head(true)?;
+        if instance_name.is_none() && self.peek(0) == ";" {
+            let (name, ty) = match (head.pattern, head.ty) {
+                (BindingPattern::Name(name), Some(ty)) if name != "_" => (name, ty),
+                _ => {
+                    return Err(
+                        self.error("deferred let requires a single name and an explicit type")
+                    );
+                }
+            };
+            self.shadow_callable(&name);
+            self.needs_block_source = true;
+            return Ok(Some(ParsedBindingStatement {
+                statement: Stmt::Wire { name, ty },
+                height: 0,
+                initializer: None,
+            }));
+        }
+        self.let_stmt(head, instance_name).map(Some)
     }
 
     /// Name the source site once, before unrolling or specialization.
-    fn structural_let(&mut self, allow_wire: bool) -> Result<ParsedBindingStatement, String> {
-        if !self.instance_name_attribute_ahead() {
-            self.expect("let")?;
-            return self.let_stmt(allow_wire);
-        }
+    fn instance_name_attribute(&mut self) -> Result<String, String> {
         self.pos += 3;
         self.expect("(")?;
         let literal = self.peek(0);
@@ -3494,35 +3518,17 @@ impl<'s> Parser<'s> {
         self.pos += 1;
         self.expect(")")?;
         self.expect("]")?;
-        self.expect("let")?;
-        let mut parsed = self.let_stmt(false)?;
-        match &mut parsed.statement {
-            Stmt::Let { instance_name, .. } => *instance_name = Some(name),
-            Stmt::LetPattern(binding) => binding.instance_name = Some(name),
-            _ => unreachable!("deferred wires are disabled"),
-        }
-        Ok(parsed)
+        Ok(name)
     }
 
     /// Keep the named block statement representation for a simple binding.
-    fn let_stmt(&mut self, allow_wire: bool) -> Result<ParsedBindingStatement, String> {
-        let head = self.let_head(true)?;
-        if allow_wire && self.peek(0) == ";" {
-            return match (head.pattern, head.ty) {
-                (BindingPattern::Name(name), Some(ty)) if name != "_" => {
-                    self.shadow_callable(&name);
-                    self.needs_block_source = true;
-                    Ok(ParsedBindingStatement {
-                        statement: Stmt::Wire { name, ty },
-                        height: 0,
-                        initializer: None,
-                    })
-                }
-                _ => Err(self.error("deferred let requires a single name and an explicit type")),
-            };
-        }
+    fn let_stmt(
+        &mut self,
+        head: LetHead,
+        instance_name: Option<String>,
+    ) -> Result<ParsedBindingStatement, String> {
         let equals = self.pos;
-        let (binding, height) = self.let_initializer(head)?;
+        let (binding, height) = self.let_initializer(head, instance_name)?;
         let initializer = (self.retain_sources || self.editor_spans.is_some())
             .then(|| self.span_since(self.tokens[equals + 1].start));
         let statement = match binding {
@@ -3550,7 +3556,7 @@ impl<'s> Parser<'s> {
     /// after the entire initializer, including its annotation.
     fn let_binding(&mut self, dslx_tuple_patterns: bool) -> Result<(LetBinding, usize), String> {
         let head = self.let_head(dslx_tuple_patterns)?;
-        self.let_initializer(head)
+        self.let_initializer(head, None)
     }
 
     /// Parse a let pattern and its optional type without binding its names.
@@ -3574,7 +3580,11 @@ impl<'s> Parser<'s> {
     }
 
     /// Parse the initializer in the enclosing scope and introduce the names.
-    fn let_initializer(&mut self, head: LetHead) -> Result<(LetBinding, usize), String> {
+    fn let_initializer(
+        &mut self,
+        head: LetHead,
+        instance_name: Option<String>,
+    ) -> Result<(LetBinding, usize), String> {
         self.expect("=")?;
         let value = self.expr()?;
         // DSLX's single-name let hides a type named '_'. A wildcard inside a
@@ -3589,7 +3599,7 @@ impl<'s> Parser<'s> {
         }
         Ok((
             LetBinding {
-                instance_name: None,
+                instance_name,
                 pattern: head.pattern,
                 ty: head.ty,
                 value: value.value,
@@ -4196,8 +4206,8 @@ impl<'s> Parser<'s> {
                 let mut statement_spans = Vec::new();
                 loop {
                     let start = p.tokens[p.pos].start;
-                    let parsed = if p.peek(0) == "let" || p.instance_name_attribute_ahead() {
-                        p.structural_let(/* allow_wire= */ true)?
+                    let parsed = if let Some(parsed) = p.try_parse_block_let()? {
+                        parsed
                     } else if p.peek(1) == "=" {
                         p.wire_driver()?
                     } else {
