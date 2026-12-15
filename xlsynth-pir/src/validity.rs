@@ -3,7 +3,7 @@
 //! Payload validity declarations for IR passes. A declaration describes an
 //! intended observation boundary. Consumers must prove it safe to exploit.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +92,29 @@ pub fn resolve<'a>(
 ) -> Result<Vec<ValidityRule<ResolvedPath<'a>>>, String> {
     if rules.is_empty() {
         return Ok(Vec::new());
+    }
+    // Sidecars and linked blocks can bypass frontend contract checks. A
+    // payload covers its entire subtree, regardless of declaration order.
+    let mut payloads = HashSet::new();
+    for rule in rules {
+        let path = &rule.data;
+        if !payloads.insert((path.kind, path.name.as_str(), path.indices.as_slice())) {
+            return Err(format!("duplicate validity payload {path:?}"));
+        }
+    }
+    for rule in rules {
+        let covered = |path: &SignalPath, n| {
+            payloads.contains(&(path.kind, path.name.as_str(), &path.indices[..n]))
+        };
+        if (0..rule.data.indices.len()).any(|n| covered(&rule.data, n)) {
+            return Err(format!("overlapping validity payload {:?}", rule.data));
+        }
+        if (0..=rule.guard.indices.len()).any(|n| covered(&rule.guard, n)) {
+            return Err(format!(
+                "validity guard must be unconditionally observable: {:?}",
+                rule.guard
+            ));
+        }
     }
     let mut ports = HashMap::new();
     for port in block.input_ports() {

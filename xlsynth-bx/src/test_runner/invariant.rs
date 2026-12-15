@@ -44,9 +44,17 @@ pub struct BxInvariantCase {
     pub proof: Result<BxInvariantProof, String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProofScope {
+    Initialized,
+    /// The predicate covers every pre-edge state and every input bit pattern.
+    UniversalTransition,
+}
+
 /// The original transition, source observations, and stimulus domains shared
 /// by concrete invariant trials and symbolic queries.
 pub(super) struct InvariantHarness {
+    scope: ProofScope,
     pub(super) program: InvariantProgram,
     pub(super) transition: BlockTransition,
     /// Invariant outputs are predicates. A directly selected block instead
@@ -69,8 +77,6 @@ pub struct BxInvariantProof {
     transition_package: Package,
     pub(super) checks: TransitionChecks,
     frame_work: usize,
-    /// Paired validity contracts quantify over arbitrary pre-edge states.
-    universal_transition: bool,
     /// Independent child harnesses referenced by this plan.
     children: BTreeMap<String, BxInvariantProof>,
 }
@@ -393,6 +399,18 @@ impl InvariantProgram {
     }
 }
 
+/// Keep flattened metadata and transition signals in the same instance
+/// namespace.
+pub(super) fn prepare_block_transition(
+    hardware: &Package,
+    top: &str,
+) -> Result<(Package, BlockTransition), String> {
+    check_block_expansion(hardware, top)?;
+    let flat = flatten_for_trials(hardware, top)?;
+    let transition = lower_block_transition(&flat, top)?;
+    Ok((flat, transition))
+}
+
 impl InvariantHarness {
     /// Resolve source-order input and observation names against the flattened
     /// block interface.
@@ -424,10 +442,8 @@ impl InvariantHarness {
         hardware: &Package,
         path: &Path,
     ) -> Result<Self, String> {
-        check_block_expansion(hardware, &program.harness)?;
-        let flat = flatten_for_trials(hardware, &program.harness)?;
-        let transition = lower_block_transition(&flat, &program.harness)?;
-        Self::from_transition(program, checked, transition, path)
+        let (_, transition) = prepare_block_transition(hardware, &program.harness)?;
+        Self::from_transition(program, checked, transition, path, ProofScope::Initialized)
     }
 
     /// Binds stimulus domains and observations to an already lowered
@@ -437,6 +453,7 @@ impl InvariantHarness {
         checked: &CheckedModule,
         transition: BlockTransition,
         path: &Path,
+        scope: ProofScope,
     ) -> Result<Self, String> {
         let ports: HashMap<_, _> = transition
             .inputs
@@ -467,9 +484,18 @@ impl InvariantHarness {
             .params
             .iter()
             .zip(&input_indices)
-            .map(|(p, i)| Stimulus::new(&p.ty, &transition.inputs[*i].ty, checked))
+            .map(|(p, i)| {
+                let ty = &transition.inputs[*i].ty;
+                match scope {
+                    ProofScope::Initialized => Stimulus::new(&p.ty, ty, checked),
+                    // Invalid payloads can include encodings outside an enum's
+                    // domain.
+                    ProofScope::UniversalTransition => Ok(Stimulus::Uniform(ty.clone())),
+                }
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
+            scope,
             program: program.clone(),
             transition,
             output_predicates: true,
@@ -551,7 +577,6 @@ impl BxInvariantProof {
             transition_package: package,
             checks,
             frame_work,
-            universal_transition: false,
             children: BTreeMap::new(),
         })
     }

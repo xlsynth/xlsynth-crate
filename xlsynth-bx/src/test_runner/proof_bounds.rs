@@ -46,14 +46,6 @@ impl TransitionChecks {
 
     /// Include the hardware assertion cone before rewriting marked accesses.
     pub(super) fn prepare(package: &mut Package) -> Result<Self, String> {
-        let mut checks = Self::prepare_assertions(package)?;
-        checks.choices = instrument(package)?;
-        Ok(checks)
-    }
-
-    /// Expose assertions before a transition becomes a callee. Instrument
-    /// marked accesses only after the complete harness has been assembled.
-    pub(super) fn prepare_assertions(package: &mut Package) -> Result<Self, String> {
         let top = package.get_top_fn().ok_or("missing proof transition")?;
         let Type::Tuple(fields) = &top.ret_ty else {
             return Err("expected a transition result tuple".into());
@@ -88,12 +80,20 @@ impl TransitionChecks {
         let assertion_index = if predicates.is_empty() {
             None
         } else {
-            expose_assertions(package, predicates)?;
+            let mut allocation = ProofAllocation {
+                last_id: package_max_emitted_node_id(package),
+                remaining: MAX_PROOF_WORK,
+            };
+            let top = package.get_top_fn_mut().ok_or("missing proof transition")?;
+            let holds = allocation
+                .conjunction(top, predicates)?
+                .ok_or("missing assertion predicates")?;
+            expose_assertions(top, &[holds])?;
             Some(field_count)
         };
         Ok(Self {
             assertion_index,
-            choices: Vec::new(),
+            choices: instrument(package)?,
         })
     }
 
@@ -115,27 +115,53 @@ impl TransitionChecks {
     }
 }
 
-/// Append the already guarded assertion predicates as one result. Only the
-/// solver copy loses its effect nodes. Replay keeps labels and source
-/// locations.
-fn expose_assertions(package: &mut Package, predicates: Vec<NodeRef>) -> Result<(), String> {
-    let mut allocation = ProofAllocation {
-        last_id: package_max_emitted_node_id(package),
-        remaining: MAX_PROOF_WORK,
-    };
+/// Keep each assertion distinct when moving it from a callee to its caller.
+/// The normal proof pass combines them only after replay has kept the labels.
+pub(super) struct CalleeAssertion {
+    pub index: usize,
+    pub label: String,
+    pub message: String,
+}
+
+pub(super) fn lift_assertions(package: &mut Package) -> Result<Vec<CalleeAssertion>, String> {
     let top = package.get_top_fn_mut().ok_or("missing proof transition")?;
-    let holds = allocation
-        .conjunction(top, predicates)?
-        .ok_or("missing assertion predicates")?;
+    let Type::Tuple(fields) = &top.ret_ty else {
+        return Err("expected a transition result tuple".into());
+    };
+    let mut assertions = Vec::new();
+    let mut predicates = Vec::new();
+    for node in &top.nodes {
+        if let NodePayload::Assert {
+            activate,
+            label,
+            message,
+            ..
+        } = &node.payload
+        {
+            assertions.push(CalleeAssertion {
+                index: fields.len() + predicates.len(),
+                label: label.clone(),
+                message: message.clone(),
+            });
+            predicates.push(*activate);
+        }
+    }
+    if !predicates.is_empty() {
+        expose_assertions(top, &predicates)?;
+    }
+    Ok(assertions)
+}
+
+fn expose_assertions(top: &mut Fn, predicates: &[NodeRef]) -> Result<(), String> {
     let ret = top.ret_node_ref.ok_or("missing proof transition result")?;
     let NodePayload::Tuple(fields) = &mut top.get_node_mut(ret).payload else {
         return Err("expected a transition result tuple".into());
     };
-    fields.push(holds);
+    fields.extend_from_slice(predicates);
     let Type::Tuple(types) = &mut top.ret_ty else {
         return Err("expected a transition result tuple type".into());
     };
-    types.push(Box::new(Type::Bits(1)));
+    types.extend(predicates.iter().map(|_| Box::new(Type::Bits(1))));
     top.get_node_mut(ret).ty = top.ret_ty.clone();
     bypass_asserts_in_place(top);
     *top = remove_dead_nodes(top);

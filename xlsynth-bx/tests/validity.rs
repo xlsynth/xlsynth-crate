@@ -292,3 +292,147 @@ fn validity_submits_one_universal_query() -> Result<(), String> {
     assert_eq!(result, InvariantResult::Proved { depth: 1 });
     Ok(())
 }
+
+#[test]
+fn linked_register_rules_cannot_depend_on_declaration_order() -> Result<(), String> {
+    let child = r#"
+pub block child(clk, x: bool) -> bool {
+    reg d: bool;
+    reg v: bool;
+    reg w: bool;
+    d := x;
+    v := x;
+    w := x;
+    d && v && w
+}
+prove_validity!(child, { d: v });
+"#;
+    let parent = r#"
+extern block child(clk, x: bool) -> bool;
+pub block parent(clk, x: bool, valid: bool) -> bool {
+    let value = child(x);
+    value
+}
+prove_validity!(parent, { x: valid });
+"#;
+    let package = compile(child, empty_package("linked"), ResetBehavior::default())?;
+    let original = package.get_block("child").unwrap().validity[0].clone();
+    let mut conflicting = original.clone();
+    conflicting.guard.name = "w".into();
+    for reverse in [false, true] {
+        let mut linked = package.clone();
+        let rules = &mut linked.get_block_mut("child").unwrap().validity;
+        rules.push(conflicting.clone());
+        if reverse {
+            rules.reverse();
+        }
+        let error = xlsynth_bx::prepare_validity_proof(
+            parent,
+            Path::new("parent.bx"),
+            linked,
+            ResetBehavior::default(),
+            &ImportOptions::default(),
+            true,
+            Some("parent"),
+        )
+        .err()
+        .expect("duplicate register rule must be rejected");
+        assert!(error.contains("duplicate validity payload"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn sidecars_reject_overlapping_fields_and_hidden_guards() -> Result<(), String> {
+    let mut package = compile(
+        r#"
+pub block capture(clk, req: (bool, bool), valid: bool) -> bool {
+    reg saved: bool;
+    saved := valid && req.0 && req.1;
+    saved
+}
+prove_validity!(capture, { req.1: req.0 });
+"#,
+        empty_package("sample"),
+        ResetBehavior::default(),
+    )?;
+    let field = package.get_top_block().unwrap().validity[0].clone();
+    let mut whole = field.clone();
+    whole.data.indices.clear();
+    whole.guard.name = "valid".into();
+    whole.guard.indices.clear();
+    let mut hidden = whole.clone();
+    hidden.data.indices.push(0);
+    for (extra, reason) in [
+        (whole, "overlapping validity payload"),
+        (hidden, "unconditionally observable"),
+    ] {
+        for rules in [
+            vec![field.clone(), extra.clone()],
+            vec![extra.clone(), field.clone()],
+        ] {
+            let map = validity::ValidityMap::from([("capture".into(), rules)]);
+            let error = validity::attach(&mut package, map).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(package.get_top_block().unwrap().validity, [field.clone()]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn validity_replay_identifies_the_failing_assertion_and_copy() -> Result<(), String> {
+    use std::num::NonZeroUsize;
+    use xlsynth_bx::invariant_prover::{
+        InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
+    };
+    use xlsynth_pir::{
+        IrValue,
+        ir_eval::{FnEvalResult, eval_fn_in_package},
+    };
+    let source = r#"pub block capture(clk, valid: bool, data: bool) -> bool {
+    assert!(valid == valid, "identity");
+    assert!(valid, "requires_valid");
+    data
+}
+prove_validity!(capture, { data: valid, out: valid });
+"#;
+    let suite = xlsynth_bx::prepare_validity_proof(
+        source,
+        Path::new("capture.bx"),
+        empty_package("sample"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        None,
+    )?;
+    let proof = suite.properties.into_iter().next().unwrap().proof?;
+    // Unequal valid bits make the validity premise false. The assertion
+    // must still be checked and replayed on the offending side.
+    for (left, right, side) in [(false, true, "left"), (true, false, "right")] {
+        let result = check_invariant(
+            &proof,
+            InvariantMode::Induction,
+            NonZeroUsize::MIN,
+            |query| {
+                let model = [left, right, false, false].map(IrValue::bool).to_vec();
+                let FnEvalResult::Success(result) =
+                    eval_fn_in_package(query, query.get_top_fn().unwrap(), &model)
+                else {
+                    return Err("assertion query did not evaluate".into());
+                };
+                assert_eq!(result.value, IrValue::bool(false));
+                Ok(InvariantQueryResult::Counterexample(model))
+            },
+        )?;
+        let InvariantResult::Disproved { trace } = result else {
+            panic!("{result:?}")
+        };
+        assert!(
+            trace.contains(&format!("IR assertion '{side}_requires_valid' failed")),
+            "{trace}"
+        );
+        assert!(trace.contains("capture.bx:3:5"), "{trace}");
+    }
+    Ok(())
+}

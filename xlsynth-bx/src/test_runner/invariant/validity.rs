@@ -2,16 +2,17 @@
 
 //! Single-step, two-copy validity checking for synchronous BX blocks.
 
+use super::super::proof_bounds::{CalleeAssertion, lift_assertions};
 use super::{
-    BxInvariantCase, BxInvariantProof, BxInvariantSuite, InvariantHarness, Stimulus,
-    TransitionChecks, check_block_expansion, prepare_block_program,
+    BxInvariantCase, BxInvariantProof, BxInvariantSuite, InvariantHarness, ProofScope,
+    prepare_block_program, prepare_block_transition,
 };
 use crate::ast::Param;
 use crate::{ImportOptions, ResetBehavior};
 use std::path::Path;
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_transition::{BlockTransition, TransitionPort, lower_block_transition};
+use xlsynth_pir::block_transition::{BlockTransition, TransitionPort};
 use xlsynth_pir::ir::{Package, Register, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
@@ -49,16 +50,15 @@ impl Pair {
 
 // Split only tuples with annotated descendants. Unguarded siblings, including
 // the valid bits themselves, must still compare equal.
-fn agrees(
+fn agrees<'a>(
     b: &mut FnBuilder,
     pair: &Pair,
-    roots: &[Pair],
+    mut roots: impl Iterator<Item = &'a Pair> + Clone,
     rules: &[ValidityRule],
 ) -> Result<BValue, BuilderError> {
     let [left, right] = pair.values;
     if let Some(rule) = rules.iter().find(|r| r.data == pair.path) {
         let guard = roots
-            .iter()
             .find(|p| p.path.kind == rule.guard.kind && p.path.name == rule.guard.name)
             .ok_or_else(|| {
                 BuilderError::InvalidOperation(format!("missing guard '{}'", rule.guard.name))
@@ -85,7 +85,7 @@ fn agrees(
         let mut equal = b.literal(IrValue::bool(true))?;
         for i in 0..count {
             let field = pair.field(b, i)?;
-            let same = agrees(b, &field, roots, rules)?;
+            let same = agrees(b, &field, roots.clone(), rules)?;
             equal = b.and(equal, same)?;
         }
         return Ok(equal);
@@ -120,10 +120,16 @@ pub fn prepare_validity_proof(
     let block = package
         .get_block(&name)
         .ok_or_else(|| format!("unknown block '{name}'"))?;
-    let rules = &block.validity;
-    if rules.is_empty() {
+    if block.validity.is_empty() {
         return Err(format!("block '{name}' has no prove_validity! rules"));
     }
+    // Require a contract on the selected block before importing child state.
+    // Resolve guards and lower the transition in the same instance namespace.
+    let (flat, step) = prepare_block_transition(package, &name)?;
+    let block = flat
+        .get_top_block()
+        .ok_or("missing flattened validity block")?;
+    let rules = &block.validity;
     validity::resolve(block, rules)?;
     for rule in rules {
         if rule.data.kind != SignalKind::Output && rule.guard.kind != rule.data.kind {
@@ -133,12 +139,10 @@ pub fn prepare_validity_proof(
             ));
         }
     }
-    check_block_expansion(package, &name)?;
-    let step = lower_block_transition(package, &name)?;
-    let mut callees = package_with_reachable_callees(package, &step.function)?;
-    let checks = TransitionChecks::prepare_assertions(&mut callees)?;
+    let mut callees = package_with_reachable_callees(&flat, &step.function)?;
+    let assertions = lift_assertions(&mut callees)?;
     let transition =
-        paired_transition(&step, rules, &callees, &checks).map_err(|e| e.to_string())?;
+        paired_transition(&step, rules, &callees, &assertions).map_err(|e| e.to_string())?;
     // Reset is an ordinary paired stimulus. Forcing an initialization edge
     // here would exclude pairs of states covered by the validity contract.
     if let Some(reset) = &step.reset {
@@ -157,22 +161,16 @@ pub fn prepare_validity_proof(
             })
         })
         .collect();
-    let mut harness = InvariantHarness::from_transition(&program, &checked, transition, path)?;
+    let harness = InvariantHarness::from_transition(
+        &program,
+        &checked,
+        transition,
+        path,
+        ProofScope::UniversalTransition,
+    )?;
     harness.check_invariants(&program)?;
-    // Invalid payloads may contain arbitrary bit patterns, including values
-    // outside the declared enum domain.
-    harness.domains = harness
-        .input_indices
-        .iter()
-        .map(|&i| Stimulus::Uniform(harness.transition.inputs[i].ty.clone()))
-        .collect();
     hardware.package = callees;
-    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).map(|mut proof| {
-        // The observation itself checks both output agreement and preservation
-        // of the state relation, for every pair of current register values.
-        proof.universal_transition = true;
-        proof
-    });
+    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None);
     Ok(BxInvariantSuite {
         warnings,
         properties: vec![BxInvariantCase { name, proof }],
@@ -183,13 +181,31 @@ fn paired_transition(
     step: &BlockTransition,
     rules: &[ValidityRule],
     callees: &Package,
-    checks: &TransitionChecks,
+    assertions: &[CalleeAssertion],
 ) -> Result<BlockTransition, BuilderError> {
     let mut name = "check_validity".to_string();
     while callees.get_fn(&name).is_some() {
         name.push('_');
     }
     let mut b = FnBuilder::new(&name);
+    let current = paired_parameters(&mut b, step)?;
+    let samples = invoke_both_copies(&mut b, callees, &current)?;
+    let next = paired_results(&mut b, step, samples)?;
+    let (outputs, registers) = next.split_at(step.outputs.len());
+
+    let premise = agreement(&mut b, &current, current.iter(), rules)?;
+    // Outputs see pre-edge inputs and registers. Successors use their next
+    // guards.
+    let outputs_agree = agreement(&mut b, outputs, current.iter().chain(outputs), rules)?;
+    let state_agrees = agreement(&mut b, registers, registers.iter(), rules)?;
+    let conclusion = b.and(outputs_agree, state_agrees)?;
+    let outside = b.not(premise)?;
+    let property = b.or(outside, conclusion)?;
+    include_assertions(&mut b, assertions, step, &current, samples)?;
+    build_transition(b, step, callees, property, registers)
+}
+
+fn paired_parameters(b: &mut FnBuilder, step: &BlockTransition) -> Result<Vec<Pair>, BuilderError> {
     let mut current = Vec::new();
     for (kind, name, ty) in step
         .inputs
@@ -210,6 +226,14 @@ fn paired_transition(
             ],
         ));
     }
+    Ok(current)
+}
+
+fn invoke_both_copies(
+    b: &mut FnBuilder,
+    callees: &Package,
+    current: &[Pair],
+) -> Result<[BValue; 2], BuilderError> {
     let entry = callees
         .get_top_fn()
         .ok_or_else(|| BuilderError::InvalidOperation("missing validity transition".into()))?;
@@ -220,8 +244,14 @@ fn paired_transition(
             .collect::<Vec<_>>();
         b.invoke(entry, &args)
     };
-    let left = invoke(0)?;
-    let right = invoke(1)?;
+    Ok([invoke(0)?, invoke(1)?])
+}
+
+fn paired_results(
+    b: &mut FnBuilder,
+    step: &BlockTransition,
+    [left, right]: [BValue; 2],
+) -> Result<Vec<Pair>, BuilderError> {
     let mut next = Vec::new();
     for (i, (kind, name)) in step
         .outputs
@@ -240,44 +270,66 @@ fn paired_transition(
             [b.tuple_index(left, i)?, b.tuple_index(right, i)?],
         ));
     }
-    let mut premise = b.literal(IrValue::bool(true))?;
-    for pair in &current {
-        let same = agrees(&mut b, pair, &current, rules)?;
-        premise = b.and(premise, same)?;
+    Ok(next)
+}
+
+fn agreement<'a>(
+    b: &mut FnBuilder,
+    pairs: &[Pair],
+    roots: impl Iterator<Item = &'a Pair> + Clone,
+    rules: &[ValidityRule],
+) -> Result<BValue, BuilderError> {
+    let mut result = b.literal(IrValue::bool(true))?;
+    for pair in pairs {
+        let same = agrees(b, pair, roots.clone(), rules)?;
+        result = b.and(result, same)?;
     }
-    // Output guards can also refer to pre-edge inputs or registers.
-    let outputs_start = current.len();
-    current.extend(next.drain(..step.outputs.len()));
-    let mut conclusion = b.literal(IrValue::bool(true))?;
-    for pair in &current[outputs_start..] {
-        let same = agrees(&mut b, pair, &current, rules)?;
-        conclusion = b.and(conclusion, same)?;
+    Ok(result)
+}
+
+fn include_assertions(
+    b: &mut FnBuilder,
+    assertions: &[CalleeAssertion],
+    step: &BlockTransition,
+    current: &[Pair],
+    samples: [BValue; 2],
+) -> Result<(), BuilderError> {
+    if assertions.is_empty() {
+        return Ok(());
     }
-    for pair in &next {
-        let same = agrees(&mut b, pair, &next, rules)?;
-        conclusion = b.and(conclusion, same)?;
-    }
-    let outside = b.not(premise)?;
-    let mut result = b.or(outside, conclusion)?;
-    // Check the original assertions in both copies even when the validity
-    // premise is false. Each copy uses its own physical reset level.
-    if checks.assertion_index.is_some() {
-        for (side, sampled) in [left, right].into_iter().enumerate() {
-            let reset = if let Some(info) = &step.reset {
-                let port = current
-                    .iter()
-                    .find(|p| p.path.kind == SignalKind::Input && p.path.name == info.name)
-                    .ok_or_else(|| BuilderError::InvalidOperation("missing reset port".into()))?;
-                let raw = port.values[side];
-                Some(if info.active_low { b.not(raw)? } else { raw })
-            } else {
-                None
-            };
-            if let Some(holds) = checks.edge_assertion(&mut b, sampled, reset)? {
-                result = b.and(result, holds)?;
+    // Assertions remain independent obligations even outside the premise.
+    // Mask each with its own physical reset before the paired edge is sampled.
+    let mut token = b.after_all(&[])?;
+    for (side, sampled) in samples.into_iter().enumerate() {
+        let reset = if let Some(info) = &step.reset {
+            let port = current
+                .iter()
+                .find(|p| p.path.kind == SignalKind::Input && p.path.name == info.name)
+                .ok_or_else(|| BuilderError::InvalidOperation("missing reset port".into()))?;
+            let raw = port.values[side];
+            Some(if info.active_low { b.not(raw)? } else { raw })
+        } else {
+            None
+        };
+        for assertion in assertions {
+            let mut holds = b.tuple_index(sampled, assertion.index)?;
+            if let Some(reset) = reset {
+                holds = b.or(reset, holds)?;
             }
+            let label = format!("{}_{}", ["left", "right"][side], assertion.label);
+            token = b.assert(token, holds, &assertion.message, &label)?;
         }
     }
+    Ok(())
+}
+
+fn build_transition(
+    mut b: FnBuilder,
+    step: &BlockTransition,
+    callees: &Package,
+    result: BValue,
+    next: &[Pair],
+) -> Result<BlockTransition, BuilderError> {
     // The invariant runner expects predicate outputs followed by committed
     // state in the same order as the register parameters.
     let mut fields = vec![result];

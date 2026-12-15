@@ -91,7 +91,10 @@ xlsynth-driver bx-prove-validity transform.bx --top transform_pipe
 `BxInvariantSuite`. In proof mode, `check_invariant_suite` submits one
 query over arbitrary states and inputs. The base query already covers
 every possible transition, so the runner skips the induction step.
-Counterexamples use the usual BX invariant replay.
+Counterexamples use the usual BX invariant replay. Hardware assertions
+are separate obligations on both copies, even when the validity premise
+is false. Replay prefixes assertion labels with `left_` or `right_` and
+reports the original assertion message.
 
 The validity contract compares two copies of one synchronous transition. They start
 with equal inputs and registers except for payloads whose guards are false.
@@ -109,6 +112,12 @@ unannotated register must match even on a bubble. An output rule tells the
 prover which differences to ignore at the boundary. Check downstream
 consumers separately to establish that they tolerate those differences.
 The metadata alone records no proof result.
+
+The selected block must declare its own contract. When flattening a
+hierarchy, the prover keeps each child instance's register guards under
+the same names as its registers. Only the selected block's port rules
+define which inputs and outputs are observable. To check a child's port
+contract, prove that block separately.
 
 In memory, each PIR block carries its rules in `block.validity`.
 `xlsynth_pir::validity::resolve(block, &block.validity)` finds the input
