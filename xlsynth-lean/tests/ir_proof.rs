@@ -511,6 +511,48 @@ fn preserves_distinct_calls_with_identical_operands_and_shared_uses() {
 #[cfg(feature = "lean-tests")]
 #[test]
 fn cuts_identical_calls_across_a_group_boundary() {
+    check_call_boundary(
+        include_str!("fixtures/decomposition/duplicates.ir"),
+        check_duplicate_calls,
+    );
+}
+
+// Reusing the first call's arguments or exchanging the two cut results
+// changes the ordered pair. Check each result for all inputs and run it too.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_reversed_arguments_across_a_group_boundary() {
+    let ir = r#"package differences
+fn negate(x: bits[8] id=1) -> bits[8] { ret v: bits[8] = neg(x, id=2) }
+fn helper(a: bits[8] id=3, b: bits[8] id=4) -> bits[8] {
+  ret v: bits[8] = sub(a, b, id=5)
+}
+top fn both(x: bits[8] id=6, y: bits[8] id=7) -> (bits[8], bits[8]) {
+  first: bits[8] = invoke(x, y, to_apply=helper, id=8)
+  second: bits[8] = invoke(y, x, to_apply=helper, id=9)
+  ret pair: (bits[8], bits[8]) = tuple(first, second, id=10)
+}
+"#;
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+private theorem difference (a b : BitVec 8) : Generated.Lhs.ir_helper a b = a - b := rfl
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_cut (Generated.Lhs.eval x y) at Generated.Lhs.ir_helper using difference as r expect 2
+  change (r0, r1, ()) = (x - y, y - x, ())
+  rw [r0_spec, r1_spec]
+
+#guard Generated.Lhs.eval 9 4 == (5, 251, ())
+"#;
+    check_call_boundary(ir, |lhs| {
+        check_model_equivalence(lhs, ir, proof, "equivalent")
+    });
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_call_boundary(ir: &str, prove: impl FnOnce(&str) -> String) {
     // Put the live calls at bindings 192 and 193. Pad with a different
     // callee so only those two bindings can satisfy the boundary check.
     let mut padding = String::new();
@@ -521,9 +563,8 @@ fn cuts_identical_calls_across_a_group_boundary() {
         )
         .unwrap();
     }
-    let lhs = include_str!("fixtures/decomposition/duplicates.ir")
-        .replace("  first:", &format!("{padding}  first:"));
-    let model = check_duplicate_calls(&lhs);
+    let lhs = ir.replace("  first:", &format!("{padding}  first:"));
+    let model = prove(&lhs);
     let groups_with_helper = model
         .split("def xls_segment_")
         .skip(1)
@@ -537,7 +578,7 @@ fn cuts_identical_calls_across_a_group_boundary() {
 
 #[cfg(feature = "lean-tests")]
 fn check_duplicate_calls(lhs: &str) -> String {
-    check_call_inspection(
+    check_model_equivalence(
         lhs,
         include_str!("fixtures/decomposition/duplicates.ir"),
         include_str!("fixtures/decomposition/DuplicateProof.lean"),
@@ -574,12 +615,12 @@ theorem inspected : Target.Equivalent := by
         throwError "expected one helper call and 65 downstream additions"
   rfl
 "#;
-    let model = check_call_inspection(&ir, &ir, proof, "inspected");
+    let model = check_model_equivalence(&ir, &ir, proof, "inspected");
     assert!(model.contains("ir_stage.chain_1"));
 }
 
 #[cfg(feature = "lean-tests")]
-fn check_call_inspection(lhs: &str, rhs: &str, proof: &str, theorem: &str) -> String {
+fn check_model_equivalence(lhs: &str, rhs: &str, proof: &str, theorem: &str) -> String {
     let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
     let lhs = Parser::new(lhs).parse_and_validate_package().unwrap();
     let rhs = Parser::new(rhs).parse_and_validate_package().unwrap();
