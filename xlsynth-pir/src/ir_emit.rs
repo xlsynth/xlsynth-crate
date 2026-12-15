@@ -56,17 +56,19 @@ fn prepare_members(package: &mut Package, format: IrFormat) -> Result<(), Desuga
     let IrFormat::XlsCompatible { extension_lowering } = format else {
         return package.members.iter_mut().try_for_each(normalize_member);
     };
-    for member in &package.members {
-        if let PackageMember::Block(block) = member
-            && let Some(inst) = block
-                .instantiations
-                .iter()
-                .find(|i| i.kind.is_external_block())
-        {
-            return Err(DesugarError::new(format!(
-                "external block instance '{}.{}' cannot be emitted as XLS-compatible IR",
-                block.name, inst.name
-            )));
+    for member in &mut package.members {
+        let PackageMember::Block(block) = member else {
+            continue;
+        };
+        for inst in &mut block.instantiations {
+            if inst.kind.is_external_block() {
+                return Err(DesugarError::new(format!(
+                    "external block instance '{}.{}' cannot be emitted as XLS-compatible IR",
+                    block.graph.name, inst.name
+                )));
+            }
+            inst.source_name = None;
+            inst.source_replica_index = None;
         }
     }
     match extension_lowering {

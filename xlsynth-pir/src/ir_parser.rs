@@ -2248,6 +2248,8 @@ impl Parser {
         }
         self.drop_or_error("(")?;
         let mut block_ref: Option<String> = None;
+        let mut source_name = None;
+        let mut source_replica_index = None;
         let mut foreign_function: Option<String> = None;
         let mut module_name: Option<String> = None;
         let mut ports = None;
@@ -2266,6 +2268,30 @@ impl Parser {
                     ));
                 }
                 block_ref = Some(self.parse_identifier_attribute("block")?);
+            } else if self.peek_is("source_name=") {
+                if source_name.is_some() {
+                    return Err(ParseError::new(
+                        "duplicate instantiation source_name attribute".to_string(),
+                    ));
+                }
+                source_name = Some(self.parse_identifier_attribute("source_name")?);
+            } else if self.try_drop_keyword("source_replica_index") {
+                if source_replica_index.is_some() {
+                    return Err(ParseError::new(
+                        "duplicate instantiation source_replica_index attribute".to_string(),
+                    ));
+                }
+                self.drop_or_error("=")?;
+                self.drop_or_error("[")?;
+                let mut index = Vec::new();
+                while !self.try_drop("]") {
+                    index.push(self.pop_number_usize_or_error("source_replica_index")?);
+                    if !self.try_drop(",") {
+                        self.drop_or_error("]")?;
+                        break;
+                    }
+                }
+                source_replica_index = Some(index);
             } else if self.peek_is("foreign_function=") {
                 if foreign_function.is_some() {
                     return Err(ParseError::new(
@@ -2410,11 +2436,15 @@ impl Parser {
                 )));
             }
         };
-        Ok(ir::Instantiation {
+        let instance = ir::Instantiation {
             name: inst_name,
+            source_name,
+            source_replica_index,
             block,
             kind,
-        })
+        };
+        instance.validate_source_site().map_err(ParseError::new)?;
+        Ok(instance)
     }
 
     fn parse_node_ref_array_attribute(
@@ -4505,6 +4535,17 @@ impl Parser {
     }
 }
 
+fn block_instantiation_attributes(inst: &ir::Instantiation) -> Vec<String> {
+    let mut attributes = vec![format!("block={}", inst.block)];
+    if let Some(name) = &inst.source_name {
+        attributes.push(format!("source_name={name}"));
+    }
+    if let Some(index) = &inst.source_replica_index {
+        attributes.push(format!("source_replica_index={index:?}"));
+    }
+    attributes
+}
+
 /// Adds external instantiation maps in canonical attribute order.
 fn append_extern_block_map_attributes(
     attributes: &mut Vec<String>,
@@ -4564,8 +4605,9 @@ pub fn emit_block(block: &Block, is_top: bool) -> String {
     for inst in &block.instantiations {
         lines.push(match &inst.kind {
             ir::InstantiationKind::Block => format!(
-                "  instantiation {}(block={}, kind=block)",
-                inst.name, inst.block
+                "  instantiation {}({}, kind=block)",
+                inst.name,
+                block_instantiation_attributes(inst).join(", ")
             ),
             ir::InstantiationKind::Extern => format!(
                 "  instantiation {}(foreign_function={}, kind=extern)",
@@ -4576,7 +4618,7 @@ pub fn emit_block(block: &Block, is_top: bool) -> String {
                 parameters,
                 input_casts,
             } => {
-                let mut attributes = vec![format!("block={}", inst.block)];
+                let mut attributes = block_instantiation_attributes(inst);
                 if module_name != &inst.block {
                     attributes.push(format!("module_name={module_name}"));
                 }
@@ -6556,6 +6598,99 @@ top block pads(io: bits[129]) {
     }
 
     #[test]
+    fn source_names_roundtrip_independently_of_concrete_names() {
+        let source = r#"package pipeline
+
+block leaf() {
+}
+
+top block wrapper() {
+  instantiation lane_0(block=leaf, source_name=lane, source_replica_index=[0, 1], kind=block)
+  instantiation lane_1(block=leaf, source_name=lane, source_replica_index=[0, 0], kind=block)
+  instantiation other(block=leaf, kind=block)
+}
+"#;
+        let mut package = Parser::new(source).parse_and_verify_package().unwrap();
+        assert!(package.uses_pir_extensions());
+        assert_eq!(package.to_string(), source);
+        for format in [
+            ir::IrFormat::XLS_COMPATIBLE,
+            ir::IrFormat::XLS_COMPATIBLE_WITH_FFI,
+        ] {
+            let exported = package.emit_ir(format).unwrap();
+            let reparsed = Parser::new(&exported).parse_and_verify_package().unwrap();
+            assert!(!reparsed.uses_pir_extensions());
+        }
+        let instances = &mut package.get_top_block_mut().unwrap().instantiations;
+        assert_eq!(
+            instances[0].source_replica_index.as_deref(),
+            Some([0, 1].as_slice())
+        );
+        assert_eq!(instances[0].source_name.as_deref(), Some("lane"));
+        assert_eq!(instances[1].source_name.as_deref(), Some("lane"));
+        assert_eq!(instances[2].source_name, None);
+        instances[0].source_name = Some("bad.name".into());
+        assert!(ir_verify::verify_package(&package).is_err());
+    }
+
+    #[test]
+    fn source_name_requires_a_single_identifier_and_a_block_model() {
+        for attributes in [
+            "block=leaf, source_name=lane, source_name=lane, kind=block",
+            "block=leaf, source_replica_index=[0], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[-1], kind=block",
+            "block=leaf, source_name=lane, source_replica_index=[0], source_replica_index=[0], kind=block",
+            "block=leaf, source_name=, kind=block",
+            "block=leaf, source_name=lane.0, kind=block",
+            "block=leaf, source_name=reg, kind=block",
+            "foreign_function=func, source_name=lane, kind=extern",
+            "module_name=rtl, ports={}, source_name=lane, kind=opaque_extern_block",
+        ] {
+            let text = format!("block wrapper() {{ instantiation u({attributes}) }}");
+            assert!(Parser::new(&text).parse_block().is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn replica_coordinates_must_cover_one_rectangular_shape_per_site() {
+        let first = "source_replica_index=[0],";
+        let pair = "source_replica_index=[0, 0],";
+        for (a, b, reason) in [
+            (first, first, "duplicate instance"),
+            (first, pair, "inconsistent source_replica_index rank"),
+            (first, "source_replica_index=[2],", "incomplete replicas"),
+            (pair, "source_replica_index=[1, 1],", "incomplete replicas"),
+            ("", first, "inconsistent source_replica_index rank"),
+            ("", "", "duplicate instance"),
+            (
+                first,
+                &format!("source_replica_index=[{}],", usize::MAX),
+                "overflows",
+            ),
+            (
+                pair,
+                &format!("source_replica_index=[{}, 1],", usize::MAX - 1),
+                "overflows",
+            ),
+        ] {
+            let invalid = format!(
+                r#"package p
+block leaf() {{}}
+top block wrapper() {{
+  instantiation a(block=leaf, source_name=lane, {a} kind=block)
+  instantiation b(block=leaf, source_name=lane, {b} kind=block)
+}}
+"#
+            );
+            let error = Parser::new(&invalid)
+                .parse_and_verify_package()
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
     fn test_external_block_instantiation_attributes() {
         for (attributes, expected_error) in [
             (
@@ -6622,10 +6757,12 @@ top block pads(io: bits[129]) {
         let source = r#"block wrapper() {
   instantiation u(kind=behavioral_extern_block, parameters = {WIDTH:"42", MODE:"\"C:\\\\test,FAST\"", BAR:"0", INIT:"{2{4'hf}}"}, module_name=rtl, block=model)
   instantiation empty(block=model, parameters={}, kind=behavioral_extern_block)
+  instantiation slot_1(source_replica_index=[0], source_name=slot, block=model, kind=behavioral_extern_block)
 }"#;
         let canonical = r#"block wrapper() {
   instantiation u(block=model, module_name=rtl, parameters={BAR:"0", INIT:"{2{4'hf}}", MODE:"\"C:\\\\test,FAST\"", WIDTH:"42"}, kind=behavioral_extern_block)
   instantiation empty(block=model, kind=behavioral_extern_block)
+  instantiation slot_1(block=model, source_name=slot, source_replica_index=[0], kind=behavioral_extern_block)
 }"#;
         for source in [source, canonical] {
             let block = Parser::new(source).parse_block().unwrap();

@@ -768,6 +768,7 @@ impl<'a> Scope<'a> {
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
         let result = LetBinding {
+            instance_name: binding.instance_name.clone(),
             pattern: copy_pattern(&binding.pattern, 0)?,
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
@@ -951,7 +952,12 @@ impl<'a> Scope<'a> {
                     reset: reset.as_ref().map(|v| self.expr(v)).transpose()?,
                 }
             }
-            Stmt::Let { name, ty, value } => {
+            Stmt::Let {
+                name,
+                ty,
+                value,
+                instance_name,
+            } => {
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
                 // After the initializer, a rebound data name also hides a
@@ -965,6 +971,7 @@ impl<'a> Scope<'a> {
                     self.bind_as(name, local);
                 }
                 Stmt::Let {
+                    instance_name: instance_name.clone(),
                     name: name.clone(),
                     ty,
                     value,

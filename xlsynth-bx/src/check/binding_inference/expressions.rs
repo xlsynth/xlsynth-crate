@@ -381,7 +381,9 @@ impl BindingInference<'_, '_> {
     pub(super) fn statements(&mut self, statements: &[Stmt]) {
         for stmt in statements {
             match stmt {
-                Stmt::Let { name, ty, value } => {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
                     let term = self.initializer(value, ty.is_none().then_some(name));
                     if let Some(ty) = ty {
                         self.require(term, ty);

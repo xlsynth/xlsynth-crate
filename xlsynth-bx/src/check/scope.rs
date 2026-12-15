@@ -1965,7 +1965,9 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
     ) {
         for stmt in body {
             match stmt {
-                Stmt::Let { name, ty, value } => {
+                Stmt::Let {
+                    name, ty, value, ..
+                } => {
                     if let Some(ty) = ty {
                         rename_type(ty, aliases);
                     }

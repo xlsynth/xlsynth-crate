@@ -975,11 +975,19 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
         for statement in &block.statements {
             if let CheckedStmtKind::Inst {
                 name,
+                source_name,
+                source_replica_index,
                 block: target,
             } = &statement.kind
             {
                 self.set_source(statement.origin)?;
-                let instance = self.add_instance(name, symbols.ir_name(target), reset)?;
+                let instance = self.add_instance(
+                    name,
+                    source_name.as_deref(),
+                    source_replica_index.clone(),
+                    symbols.ir_name(target),
+                    reset,
+                )?;
                 resources.instances.insert(name.clone(), instance);
             }
         }
@@ -1201,6 +1209,8 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
     fn add_instance(
         &mut self,
         name: &str,
+        source_name: Option<&str>,
+        source_replica_index: Option<Vec<usize>>,
         target: &str,
         parent_reset: Option<BValue>,
     ) -> Result<BInstantiation, BuilderError> {
@@ -1212,7 +1222,12 @@ impl<'a, 'defs, 'p> LowerBody<'a, 'defs, 'p, BlockState> {
             .ok_or_else(|| {
                 BuilderError::InvalidOperation(format!("unknown child block '{target}'"))
             })?;
-        let instance = self.builder.instantiate(name, child)?;
+        let instance = self.builder.instantiate_with_source_name(
+            name,
+            child,
+            source_name,
+            source_replica_index,
+        )?;
         if let Some(reset) = &child.reset {
             let signal = parent_reset.ok_or_else(|| {
                 BuilderError::InvalidOperation(format!("child '{name}' requires a reset"))

@@ -509,9 +509,11 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
-- `--ir-format=pir` (default) preserves PIR extensions. Use
-  `--ir-format=xls-compatible` for upstream XLS tools. This lowers
-  supported extensions and reports an error for unsupported constructs.
+- `--ir-format=pir` (default) preserves PIR extensions, including
+  `source_name` on explicitly named block instances and
+  `source_replica_index` on their copies in unrolled loops. For upstream
+  XLS, use `--ir-format=xls-compatible` to lower extensions and omit this
+  metadata.
 - `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
