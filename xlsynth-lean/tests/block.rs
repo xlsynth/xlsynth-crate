@@ -133,6 +133,41 @@ example : sample 1 0 = (2, 2, 2, false) := by decide
     );
 }
 
+// Verifies: Lean can check a RAM reset at its default work limit.
+// Catches: Expanding every row in full or losing a distinct row while sharing.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn checks_large_ram_reset_and_preserves_distinct_rows() {
+    let mut bytes = ["7"; 48];
+    bytes[47] = "9";
+    let row = format!("[{}]", bytes.join(", "));
+    let rows = vec![row; 512].join(", ");
+    let ty = "(bits[8][48][512], (bits[8], bits[8])[3])";
+    let package = Parser::new(&format!(
+        r#"package ram
+top block ram(clk: clock, rst: bits[1], out: {ty}) {{
+  #![reset(port="rst", asynchronous=false, active_low=true)]
+  reg image({ty}, reset_value=([{rows}], [(2, 4), (2, 5), (2, 4)]))
+  rst: bits[1] = input_port(name=rst, id=1)
+  old: {ty} = register_read(register=image, id=2)
+  write: () = register_write(old, register=image, reset=rst, id=3)
+  out: () = output_port(old, name=out, id=4)
+}}"#
+    ))
+    .parse_and_validate_package()
+    .unwrap();
+    check_block(
+        &package,
+        r#"
+open XlsBlock
+def cleared := (eval { image := default } { rst := 0 }).next.image
+#guard cleared.1[0][0] == 7 && cleared.1[511][47] == 9
+#guard cleared.2.1[0].2.1 == 4 && cleared.2.1[1].2.1 == 5 && cleared.2.1[2].2.1 == 4
+example (q : State) : (eval q { rst := 1 }).next.image = q.image := rfl
+"#,
+    );
+}
+
 // Verifies: Distinct callbacks reach a nested helper and the next block
 // segment. Catches: Hard-wired raw calls or swapped callbacks across a segment
 // cut.
