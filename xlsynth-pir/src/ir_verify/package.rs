@@ -1391,32 +1391,39 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
             }
         }
     }
-    source_sites(block).map_err(violation)?;
+    group_instances_by_source_name(block).map_err(violation)?;
     Ok(())
 }
 
-/// A named source site and the indices of its replicas in declaration order.
-pub(crate) struct SourceSite {
-    pub replicas: Vec<usize>,
+/// All instantiations with the same explicit source name in one parent block.
+pub(crate) struct InstanceGroup {
+    /// Positions in `Block::instantiations`, in declaration order.
+    pub instance_indices: Vec<usize>,
+    /// Inferred replica dimensions, outermost first. Empty for a single
+    /// instantiation outside an unrolled loop.
     pub shape: Vec<usize>,
 }
 
 /// Infer the smallest rectangular grid covering each source site. Distinct
 /// coordinates fill the grid exactly when their count matches its volume.
 /// An unreplicated site has a single empty coordinate.
-pub(crate) fn source_sites(block: &Block) -> Result<BTreeMap<String, SourceSite>, String> {
+pub(crate) fn group_instances_by_source_name(
+    block: &Block,
+) -> Result<BTreeMap<String, InstanceGroup>, String> {
     let mut groups = BTreeMap::new();
     for (i, instance) in block.instantiations.iter().enumerate() {
         let Some(site) = instance.source_name.as_deref() else {
             continue;
         };
         let index = instance.source_replica_index.as_deref().unwrap_or_default();
-        let SourceSite { shape, replicas } =
-            groups.entry(site.to_owned()).or_insert_with(|| SourceSite {
+        let group = groups
+            .entry(site.to_owned())
+            .or_insert_with(|| InstanceGroup {
+                instance_indices: Vec::new(),
                 shape: vec![0; index.len()],
-                replicas: Vec::new(),
             });
-        replicas.push(i);
+        group.instance_indices.push(i);
+        let shape = &mut group.shape;
         if shape.len() != index.len() {
             return Err(format!(
                 "inconsistent source_replica_index rank for '{site}': {} and {}",
@@ -1431,16 +1438,17 @@ pub(crate) fn source_sites(block: &Block) -> Result<BTreeMap<String, SourceSite>
             *size = (*size).max(extent);
         }
     }
-    for (site, SourceSite { shape, replicas }) in &groups {
+    for (site, group) in &groups {
+        let shape = &group.shape;
         let count = shape
             .iter()
             .copied()
             .try_fold(1usize, usize::checked_mul)
             .ok_or_else(|| format!("replica shape {shape:?} overflows for '{site}'"))?;
-        if replicas.len() != count {
+        let actual = group.instance_indices.len();
+        if actual != count {
             return Err(format!(
-                "incomplete replicas of '{site}': expected {count} for shape {shape:?}, got {}",
-                replicas.len()
+                "incomplete replicas of '{site}': expected {count} for shape {shape:?}, got {actual}"
             ));
         }
     }
