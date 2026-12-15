@@ -2,6 +2,7 @@ import Generated
 
 open _root_ renaming Repr -> L.Repr
 local notation "L.BitVec" => _root_.BitVec
+local notation "L.Nat" => _root_.Nat
 local notation "L.True" => _root_.True
 local notation "L.Vector" => _root_.Vector
 local notation "L.Vector.map" => _root_.Vector.map
@@ -31,14 +32,14 @@ structure Evaluation where
 def encodeState (q : State) : XlsBlock.State :=
   {  }
 
-def decodeState (q : XlsBlock.State) : State :=
-  {  }
-
 def encodeInput (x : Input) : XlsBlock.Input :=
   { «w» := (XlsCodec.«words::Public».encode (x.«w»)), «r» := (L.Vector.map (fun item => (XlsCodec.«words::Private».encode (item))) (x.«r»)) }
 
 def encodeOutput (x : Output) : XlsBlock.Output :=
   { «out» := (x) }
+
+def decodeState (q : XlsBlock.State) : State :=
+  {  }
 
 def decodeInput (x : XlsBlock.Input) : Input :=
   { «w» := (XlsCodec.«words::Public».decode (x.«w»)), «r» := (L.Vector.map (fun item => (XlsCodec.«words::Private».decode (item))) (x.«r»)) }
@@ -70,6 +71,10 @@ def assertionsHold (q : State) (x : Input) : Prop :=
 
 def reset (q : State) (x : Input) : Evaluation :=
   eval q x
+
+/-- State after the first `t` clock edges, before sampling `input t`. -/
+abbrev trace (initial : State) (input : L.Nat → Input) : L.Nat → State :=
+  _root_.XlsynthLean.IR.run step initial input
 
 end XlsReadable
 
