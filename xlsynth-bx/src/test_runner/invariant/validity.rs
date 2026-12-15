@@ -18,6 +18,7 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::validity::{self, SignalKind, SignalPath, ValidityRule};
 
+/// A shared signal path with `values` ordered by block copy: `[left, right]`.
 struct Pair {
     path: SignalPath,
     values: [BValue; 2],
