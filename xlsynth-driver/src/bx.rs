@@ -30,7 +30,7 @@ use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
 use crate::common::{DEFAULT_WARNINGS_AS_ERRORS, write_stdout, write_stdout_line};
-use crate::mapped_netlist_output::output_paths_alias;
+use crate::mapped_netlist_output::{output_paths_alias, path_aliases_stream};
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
 
@@ -528,9 +528,24 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
         bail!("--validity-out and --source-map-out require different paths");
     }
     for output in dest.into_iter().chain(validity) {
+        let path = Path::new(output);
+        if path_aliases_stream(
+            path,
+            &same_file::Handle::stdout()?,
+            &["/dev/stdout", "/dev/fd/1"],
+        )? {
+            bail!("output '{output}' must not refer to stdout");
+        }
+        if path_aliases_stream(
+            path,
+            &same_file::Handle::stderr()?,
+            &["/dev/stderr", "/dev/fd/2"],
+        )? {
+            bail!("output '{output}' must not refer to stderr");
+        }
         for arg in ["input", "link-ir"] {
             if let Some(input) = matches.get_one::<PathBuf>(arg)
-                && output_paths_alias(Path::new(output), input)?
+                && output_paths_alias(path, input)?
             {
                 bail!(
                     "output '{output}' would overwrite input '{}'",

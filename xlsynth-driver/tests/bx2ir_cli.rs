@@ -83,6 +83,32 @@ fn bx2ir_rejects_aliased_sidecars_before_writing() -> Result<()> {
 }
 
 #[test]
+fn bx2ir_rejects_sidecars_aliasing_redirected_ir() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let ir = root.join("design.ir");
+    fs::write(
+        root.join("design.bx"),
+        "pub block design(clk, x: bool) -> bool { x }",
+    )?;
+    fs::write(&ir, "unchanged")?;
+    for option in ["--validity-out", "--source-map-out"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .current_dir(root)
+            .args(["bx2ir", "design.bx", option, "./design.ir"])
+            .stdout(fs::OpenOptions::new().write(true).open(&ir)?)
+            .output()?;
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("must not refer to stdout"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(&ir)?, "unchanged");
+    }
+    Ok(())
+}
+
+#[test]
 fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
