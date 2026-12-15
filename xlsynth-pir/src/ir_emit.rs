@@ -75,8 +75,14 @@ fn prepare_members(package: &mut Package, format: IrFormat) -> Result<(), Desuga
     }
 }
 
-/// XLS resolves callees at the point of use. PIR permits forward references
-/// to functions, but both dialects require child blocks before parents.
+/// Orders functions before their callers and places all functions before
+/// blocks, preserving the relative order of blocks.
+///
+/// The XLS IR parser requires callees and instantiated blocks to be
+/// declared before use. PIR permits forward function references, so
+/// functions must be topologically sorted for XLS emission. Blocks are
+/// already in topological order (children before parents), as enforced
+/// by the PIR verifier.
 fn order_xls_members(package: &mut Package) -> Result<(), DesugarError> {
     let mut roots = Vec::new();
     let mut blocks = HashSet::new();
