@@ -520,8 +520,8 @@ xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
   IR for `block2sv`.
 - `--validity-out <PATH>` writes a JSON map of
   [payload guards](../xlsynth-bx/README.md#block-validity) keyed by emitted
-  IR block name. Each rule names a data signal and its guard using physical
-  input, register or output names and any remaining tuple indices. The map
+  IR block name. Declared port rules and inferred state rules use physical
+  input, output or register names and any remaining tuple indices. The map
   omits unannotated blocks. Keep it with the matching IR. By default no
   map is written. This option works with either IR format and does not
   change the emitted IR.
@@ -632,17 +632,21 @@ xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitw
 ```
 
 Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity)
-in one solver query. The BX invariant runner compares two copies of the
-block over a single edge with arbitrary current registers and inputs.
+in one solver query. Declare `input` and/or `output` rules; BX infers
+internal register guards from the wiring. The BX invariant runner compares
+two copies of the block over a single edge with arbitrary current registers
+and inputs.
 Whenever the copies agree on observable inputs and state, their observable
 outputs and next state must also agree. This proves preservation for any
 number of cycles starting in related states. A failure can involve states
 unreachable from reset. The validity command takes no mode or depth flags.
 
 Counterexamples replay both copies with named inputs and initial registers.
-Missing rules, proof errors, inconclusive results and counterexamples all
-return a nonzero exit status. Use `--time-limit-ms` with Bitwuzla to limit
-each solver check.
+If a state-dependent output guard leaves payload registers uncovered,
+the command reports incomplete validity coverage instead of assuming
+those registers start equal. Missing rules, proof errors, inconclusive
+results and counterexamples all return a nonzero exit status. Use
+`--time-limit-ms` with Bitwuzla to limit each solver check.
 
 ### `bx-prove-quickcheck` proves bounded clocked properties
 

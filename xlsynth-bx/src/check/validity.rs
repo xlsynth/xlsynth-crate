@@ -8,8 +8,7 @@ use super::{BlockInterface, CheckFailure, StructTable, compatible};
 use crate::ast::{Block, Type, ValidityPath, ValidityRule};
 use crate::typed::{CheckedValidityPath, ValidityRoot};
 
-/// Restrict paths to the block boundary and register state. In particular a
-/// temporary with the same spelling as a register cannot shadow it here.
+/// Resolve port contracts before inferring any state relation from the IR.
 pub(super) fn check(
     block: &Block,
     interface: &BlockInterface,
@@ -40,10 +39,10 @@ pub(super) fn check(
             (ValidityRoot::Output, &interface.result)
         } else if let Some(&ty) = inputs.get(name) {
             (ValidityRoot::Input(name.to_owned()), ty)
-        } else if let Some(ty) = registers.get(name) {
-            (ValidityRoot::Register(name.to_owned()), ty)
+        } else if registers.contains_key(name) {
+            return Err(error(path, "register validity is inferred, not declared"));
         } else {
-            return Err(error(path, "expected a data input, register, or 'out'"));
+            return Err(error(path, "expected a data input or 'out'"));
         };
         let mut indices = Vec::with_capacity(path.fields.len());
         for field in &path.fields {
@@ -62,6 +61,9 @@ pub(super) fn check(
     for rule in &block.validity {
         let data = resolve(&rule.data)?;
         let guard = resolve(&rule.guard)?;
+        if matches!(data.root, ValidityRoot::Input(_)) && guard.root == ValidityRoot::Output {
+            return Err(error(&rule.guard, "an input guard must be a data input"));
+        }
         if !compatible(&guard.ty, &Type::Bool) {
             return Err(error(
                 &rule.guard,

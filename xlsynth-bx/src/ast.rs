@@ -1420,7 +1420,7 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
-/// A data input, register, or block result with optional field projections.
+/// A data input or block result (`out`) with optional field projections.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidityPath {
     pub root: String,

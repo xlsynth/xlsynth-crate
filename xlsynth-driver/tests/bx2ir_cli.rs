@@ -108,10 +108,43 @@ fn bx2ir_rejects_sidecars_aliasing_redirected_ir() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
+/// Check that the declaration leaves the hardware intact and that one
+/// sidecar resolves against both the PIR and XLS-compatible output.
+fn emit_with_validity(block: &str, rules: &str) -> Result<(Package, Package)> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
+    let path = root.join("design.bx");
+    fs::write(&path, block)?;
+    let plain = stdout(root, &["bx2ir", "design.bx"])?;
+    fs::write(&path, format!("{block}{rules}"))?;
+    let ir = stdout(
+        root,
+        &["bx2ir", "design.bx", "--validity-out", "guards.json"],
+    )?;
+    assert_eq!(ir, plain);
+    let json = fs::read(root.join("guards.json"))?;
+    let xls = stdout(
+        root,
+        &[
+            "bx2ir",
+            "design.bx",
+            "--ir-format=xls-compatible",
+            "--validity-out",
+            "xls.json",
+        ],
+    )?;
+    assert_eq!(json, fs::read(root.join("xls.json"))?);
+    let parse = |text: &str| -> Result<Package> {
+        let mut package = Parser::new(text).parse_and_verify_package()?;
+        let map: ValidityMap = serde_json::from_slice(&json)?;
+        validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
+        Ok(package)
+    };
+    Ok((parse(&ir)?, parse(&xls)?))
+}
+
+#[test]
+fn bx2ir_validity_resolves_against_the_emitted_ir() -> Result<()> {
     let block = r#"
 struct Response { valid: bool, data: u8 }
 block capture(clk, req: (bool, u8)) -> Response {
@@ -127,45 +160,18 @@ pub block design(clk, req: (bool, u8)) -> Response {
     captured
 }
 "#;
-    let path = root.join("capture.bx");
-    fs::write(&path, block)?;
-    let plain = stdout(root, &["bx2ir", "capture.bx"])?;
     let rules =
-        "prove_validity!(capture, { req.1 when req.0, data when valid, out.data when out.valid });";
-    fs::write(&path, format!("{block}{rules}"))?;
-    let ir = stdout(
-        root,
-        &["bx2ir", "capture.bx", "--validity-out", "guards.json"],
-    )?;
-    assert_eq!(ir, plain);
-    let json = fs::read(root.join("guards.json"))?;
-    let xls = stdout(
-        root,
-        &[
-            "bx2ir",
-            "capture.bx",
-            "--ir-format=xls-compatible",
-            "--validity-out",
-            "xls.json",
-        ],
-    )?;
-    assert_eq!(json, fs::read(root.join("xls.json"))?);
-    let parse = |text: &str, source_name: Option<&str>| -> Result<Package> {
-        let mut package = Parser::new(text).parse_and_verify_package()?;
-        let top = package.get_top_block().context("missing design")?;
-        assert_eq!(top.instantiations[0].source_name.as_deref(), source_name);
-        let map: ValidityMap = serde_json::from_slice(&json)?;
-        validity::attach(&mut package, map).map_err(anyhow::Error::msg)?;
-        Ok(package)
-    };
-    // Only PIR keeps the instance source name. Both formats must still
-    // resolve the sidecar against the same physical ports and registers.
-    parse(&xls, None)?;
-    let package = parse(&ir, Some("capture_inst"))?;
+        "prove_validity!(capture, { input req.1 when req.0, output out.data when out.valid });";
+    let (package, xls) = emit_with_validity(block, rules)?;
+    // Only PIR keeps the instance source name.
+    for (ir, name) in [(&package, Some("capture_inst")), (&xls, None)] {
+        let top = ir.get_top_block().context("missing design")?;
+        assert_eq!(top.instantiations[0].source_name.as_deref(), name);
+    }
     let block = package.get_block("capture").context("missing capture")?;
     let resolved = validity::resolve(block, &block.validity).map_err(anyhow::Error::msg)?;
-    let [input, state, output] = resolved.as_slice() else {
-        anyhow::bail!("expected input, register and output rules");
+    let [input, output, state] = resolved.as_slice() else {
+        anyhow::bail!("expected two port rules and one inferred register rule");
     };
     assert_eq!(input.data.node, block.get_input_port("req").unwrap());
     assert_eq!(input.data.path.indices, [1]);
@@ -2309,7 +2315,7 @@ block capture(clk, req: (bool, u8)) -> Response {
     data := req.1;
     Response { valid, data }
 }
-prove_validity!(capture, { req.1 when req.0, data when valid, out.data when out.valid });
+prove_validity!(capture, { input req.1 when req.0, output out.data when out.valid });
 "#;
     let run = |text: &str| -> Result<Output> {
         fs::write(root.join("capture.bx"), text)?;
@@ -2392,6 +2398,115 @@ fn check_validity_case(source: &str, should_prove: bool) -> Result<()> {
 }
 
 #[test]
+fn validity_uses_the_exported_register_guard_through_helper_calls() -> Result<()> {
+    let block = r#"
+fn pass(x: bool) -> bool { x }
+pub block design(clk, load: bool, x: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := true;
+    if load { saved := x; }
+    (pass(ready), pass(saved))
+}
+"#;
+    check_exported_register_guard(block)
+}
+
+/// The solver must check the physical guard exported in both IR formats,
+/// including when only a difference in the initial payload reveals the bug.
+fn check_exported_register_guard(block: &str) -> Result<()> {
+    let rules = "prove_validity!(design, { input x when load, output out.1 when out.0 });";
+    let (package, _) = emit_with_validity(block, rules)?;
+    let design = package.get_top_block().context("missing design")?;
+    let [_, _, state] = design.validity.as_slice() else {
+        anyhow::bail!("expected two port rules and an inferred register guard");
+    };
+    assert_eq!(state.data.kind, SignalKind::Register);
+    assert_eq!(state.data.name, "saved");
+    assert_eq!(state.guard.kind, SignalKind::Register);
+    assert_eq!(state.guard.name, "ready");
+    #[cfg(feature = "has-bitwuzla")]
+    {
+        let source = format!("{block}{rules}");
+        check_validity_case(&source, false)?;
+        check_validity_case(&source.replace("ready := true", "ready := load"), true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn validity_coverage_survives_a_masked_payload() -> Result<()> {
+    let block = r#"
+pub block design(clk, load: bool, x: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := true;
+    if load { saved := x; }
+    (ready, (saved && x) || (saved && !x))
+}
+"#;
+    check_exported_register_guard(block)
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_coverage_errors_do_not_report_a_proof() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("design.bx"),
+        r#"
+pub block design(clk, load: bool, x: bool, y: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg a: bool;
+    reg b: bool;
+    ready := true;
+    if load { a := x; b := y; }
+    (ready, a != b)
+}
+prove_validity!(design, { output out.1 when out.0 });
+"#,
+    )?;
+    let result = driver(
+        dir.path(),
+        &["bx-prove-validity", "design.bx", "--top=design"],
+    )?;
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{result:?}");
+    assert!(
+        stderr.contains("validity coverage") && stderr.contains("out_1"),
+        "{result:?}"
+    );
+    assert!(
+        !String::from_utf8_lossy(&result.stdout).contains("... proved"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_infers_an_internal_payload_from_the_input_alone() -> Result<()> {
+    let source = r#"
+pub block design(clk, valid_in: bool, data_in: u8) -> u8 {
+    reg pending: bool = false;
+    reg payload_q: u8;
+    reg total: u8 = u8:0;
+    pending := valid_in;
+    payload_q := data_in + u8:1;
+    if pending { total := total + payload_q; }
+    total
+}
+prove_validity!(design, { input data_in when valid_in });
+"#;
+    check_validity_case(source, true)?;
+    check_validity_case(&source.replace("if pending", "if !pending"), false)?;
+    check_validity_case(
+        &source.replace("pending := valid_in", "pending := !valid_in"),
+        false,
+    )
+}
+
+#[test]
 #[cfg(feature = "has-bitwuzla")]
 fn validity_tracks_each_nested_stage_through_bubbles() -> Result<()> {
     let source = r#"
@@ -2400,7 +2515,7 @@ block hold(clk, item: (bool, u8)) -> (bool, u8) {
     saved := item;
     saved
 }
-prove_validity!(hold, { item.1 when item.0, saved.1 when saved.0, out.1 when out.0 });
+prove_validity!(hold, { input item.1 when item.0, output out.1 when out.0 });
 
 block pipeline(clk, item: (bool, u8)) -> (bool, u8) {
     let first = hold(item);
@@ -2426,7 +2541,9 @@ pub block design(clk, item: (bool, u8)) -> (bool, u8) {
         "{missing:?}"
     );
     check_validity_case(
-        &format!("{source}prove_validity!(design, {{ item.1 when item.0, out.1 when out.0 }});"),
+        &format!(
+            "{source}prove_validity!(design, {{ input item.1 when item.0, output out.1 when out.0 }});"
+        ),
         true,
     )
 }
@@ -2444,13 +2561,13 @@ block hold(clk, load: bool, x: u8) -> (bool, u8) {
     if load { data := x; }
     (valid, data)
 }
-prove_validity!(hold, { data when valid, out.1 when out.0 });
+prove_validity!(hold, { output out.1 when out.0 });
 
 pub block design(clk, load: bool, x: u8) -> (bool, u8) {
     let result = hold(load, x);
     result
 }
-prove_validity!(design, { out.1 when out.0 });
+prove_validity!(design, { output out.1 when out.0 });
 "#,
         false,
     )
@@ -2467,7 +2584,7 @@ pub block design(clk, valid: bool, data: u8) -> u8 {
     total := if valid { total } else { total + data };
     total
 }
-prove_validity!(design, { data when valid });
+prove_validity!(design, { input data when valid });
 "#,
         false,
     )

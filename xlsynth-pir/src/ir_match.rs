@@ -432,7 +432,7 @@ fn nary_op_is_commutative(op: NaryOp) -> bool {
     matches!(op, NaryOp::And | NaryOp::Or | NaryOp::Xor)
 }
 
-fn binop_is_commutative(op: Binop) -> bool {
+pub(crate) fn binop_is_commutative(op: Binop) -> bool {
     matches!(
         op,
         Binop::Add | Binop::Eq | Binop::Ne | Binop::Umul | Binop::Smul

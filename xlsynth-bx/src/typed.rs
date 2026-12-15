@@ -302,12 +302,10 @@ impl CheckedBinding {
     }
 }
 
-/// The source binding of a validity path, before physical port projection or
-/// register renaming.
+/// The source binding of a validity path, before physical port projection.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ValidityRoot {
     Input(String),
-    Register(String),
     Output,
 }
 

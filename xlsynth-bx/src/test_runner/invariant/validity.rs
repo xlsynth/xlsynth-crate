@@ -9,6 +9,7 @@ use super::{
 };
 use crate::ast::Param;
 use crate::{ImportOptions, ResetBehavior};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
@@ -49,34 +50,55 @@ impl Pair {
     }
 }
 
-// Split only tuples with annotated descendants. Unguarded siblings, including
-// the valid bits themselves, must still compare equal.
-fn agrees<'a>(
+/// Index the relation once. A pipeline can have one inferred rule per
+/// register field, so scanning all rules at every comparison is quadratic.
+struct Relation<'a> {
+    guards: HashMap<&'a SignalPath, &'a SignalPath>,
+    tuples: HashSet<(SignalKind, &'a str, &'a [usize])>,
+}
+
+impl<'a> Relation<'a> {
+    fn new(rules: &'a [ValidityRule]) -> Self {
+        let mut guards = HashMap::new();
+        let mut tuples = HashSet::new();
+        for rule in rules {
+            let data = &rule.data;
+            guards.insert(data, &rule.guard);
+            for i in 0..data.indices.len() {
+                tuples.insert((data.kind, data.name.as_str(), &data.indices[..i]));
+            }
+        }
+        Self { guards, tuples }
+    }
+}
+
+/// Split only tuples with guarded descendants. Unguarded siblings,
+/// including the valid bits themselves, must still compare equal.
+fn agrees(
     b: &mut FnBuilder,
     pair: &Pair,
-    mut roots: impl Iterator<Item = &'a Pair> + Clone,
-    rules: &[ValidityRule],
+    roots: &HashMap<(SignalKind, &str), BValue>,
+    relation: &Relation<'_>,
 ) -> Result<BValue, BuilderError> {
     let [left, right] = pair.values;
-    if let Some(rule) = rules.iter().find(|r| r.data == pair.path) {
-        let guard = roots
-            .find(|p| p.path.kind == rule.guard.kind && p.path.name == rule.guard.name)
+    let path = &pair.path;
+    if let Some(guard) = relation.guards.get(path) {
+        let mut valid = *roots
+            .get(&(guard.kind, guard.name.as_str()))
             .ok_or_else(|| {
-                BuilderError::InvalidOperation(format!("missing guard '{}'", rule.guard.name))
+                BuilderError::InvalidOperation(format!("missing guard '{}'", guard.name))
             })?;
-        let mut valid = guard.values[0];
-        for &i in &rule.guard.indices {
+        for &i in &guard.indices {
             valid = b.tuple_index(valid, i)?;
         }
         let invalid = b.not(valid)?;
         let equal = b.eq(left, right)?;
         return b.or(invalid, equal);
     }
-    if rules.iter().any(|r| {
-        r.data.kind == pair.path.kind
-            && r.data.name == pair.path.name
-            && r.data.indices.starts_with(&pair.path.indices)
-    }) {
+    if relation
+        .tuples
+        .contains(&(path.kind, path.name.as_str(), path.indices.as_slice()))
+    {
         let Type::Tuple(fields) = b.get_type(left)? else {
             return Err(BuilderError::InvalidOperation(
                 "expected tuple payload".into(),
@@ -86,7 +108,7 @@ fn agrees<'a>(
         let mut equal = b.literal(IrValue::bool(true))?;
         for i in 0..count {
             let field = pair.field(b, i)?;
-            let same = agrees(b, &field, roots.clone(), rules)?;
+            let same = agrees(b, &field, roots, relation)?;
             equal = b.and(equal, same)?;
         }
         return Ok(equal);
@@ -121,7 +143,11 @@ pub fn prepare_validity_proof(
     let block = package
         .get_block(&name)
         .ok_or_else(|| format!("unknown block '{name}'"))?;
-    if block.validity.is_empty() {
+    if !block
+        .validity
+        .iter()
+        .any(|rule| rule.data.kind != SignalKind::Register)
+    {
         return Err(format!("block '{name}' has no prove_validity! rules"));
     }
     // Require a contract on the selected block before importing child state.
@@ -131,7 +157,7 @@ pub fn prepare_validity_proof(
         .get_top_block()
         .ok_or("missing flattened validity block")?;
     let rules = &block.validity;
-    validity::resolve(block, rules)?;
+    validity::check_output_coverage(&flat, block)?;
     for rule in rules {
         if rule.data.kind != SignalKind::Output && rule.guard.kind != rule.data.kind {
             return Err(format!(
@@ -194,11 +220,12 @@ fn paired_transition(
     let next = paired_results(&mut b, step, samples)?;
     let (outputs, registers) = next.split_at(step.outputs.len());
 
-    let premise = agreement(&mut b, &current, current.iter(), rules)?;
+    let relation = Relation::new(rules);
+    let premise = agreement(&mut b, &current, current.iter(), &relation)?;
     // Outputs see pre-edge inputs and registers. Successors use their next
     // guards.
-    let outputs_agree = agreement(&mut b, outputs, current.iter().chain(outputs), rules)?;
-    let state_agrees = agreement(&mut b, registers, registers.iter(), rules)?;
+    let outputs_agree = agreement(&mut b, outputs, current.iter().chain(outputs), &relation)?;
+    let state_agrees = agreement(&mut b, registers, registers.iter(), &relation)?;
     let conclusion = b.and(outputs_agree, state_agrees)?;
     let outside = b.not(premise)?;
     let property = b.or(outside, conclusion)?;
@@ -277,12 +304,15 @@ fn paired_results(
 fn agreement<'a>(
     b: &mut FnBuilder,
     pairs: &[Pair],
-    roots: impl Iterator<Item = &'a Pair> + Clone,
-    rules: &[ValidityRule],
+    roots: impl Iterator<Item = &'a Pair>,
+    relation: &Relation<'_>,
 ) -> Result<BValue, BuilderError> {
+    let roots = roots
+        .map(|p| ((p.path.kind, p.path.name.as_str()), p.values[0]))
+        .collect();
     let mut result = b.literal(IrValue::bool(true))?;
     for pair in pairs {
-        let same = agrees(b, pair, roots.clone(), rules)?;
+        let same = agrees(b, pair, &roots, relation)?;
         result = b.and(result, same)?;
     }
     Ok(result)

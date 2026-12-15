@@ -3,11 +3,34 @@
 //! Payload validity declarations for IR passes. A declaration describes an
 //! intended observation boundary. Consumers must prove it safe to exploit.
 
+mod coverage;
+mod infer;
+mod sources;
+
+pub use coverage::check_output_coverage;
+pub use infer::infer_registers;
+
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{Block, NodeRef, Package, PackageMember, Type};
+use crate::ir::{self, Block, NodeRef, Package, PackageMember, RegisterAccesses, Type};
+
+/// Most blocks have no calls. When they do, index the package just once.
+pub(crate) fn lookup_functions<'a>(package: &'a Package) -> impl Fn(&str) -> Option<&'a ir::Fn> {
+    let functions = LazyCell::new(move || {
+        package
+            .members
+            .iter()
+            .filter_map(|member| match member {
+                PackageMember::Function(f) => Some((f.name.as_str(), f)),
+                PackageMember::Block(_) => None,
+            })
+            .collect::<HashMap<_, _>>()
+    });
+    move |name| functions.get(name).copied()
+}
 
 /// One payload and its one-bit guard, before or after resolving IR nodes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -28,7 +51,7 @@ pub enum SignalKind {
 
 /// A block-local IR name followed by zero-based tuple projections. Names
 /// survive graph compaction and IR printing, unlike node indices.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SignalPath {
     pub kind: SignalKind,
@@ -93,6 +116,15 @@ pub fn resolve<'a>(
     if rules.is_empty() {
         return Ok(Vec::new());
     }
+    resolve_with_registers(block, rules, &block.register_accesses())
+}
+
+/// Share the block's register index with state inference.
+fn resolve_with_registers<'a>(
+    block: &Block,
+    rules: &'a [ValidityRule],
+    registers: &RegisterAccesses<'_>,
+) -> Result<Vec<ValidityRule<ResolvedPath<'a>>>, String> {
     // Sidecars and linked blocks can bypass frontend contract checks. A
     // payload covers its entire subtree, regardless of declaration order.
     let mut payloads = HashSet::new();
@@ -126,7 +158,6 @@ pub fn resolve<'a>(
             block.output_value(port),
         );
     }
-    let registers = block.register_accesses();
     let bind = |path: &'a SignalPath| {
         let node = match path.kind {
             SignalKind::Register => registers.read(&path.name)?,

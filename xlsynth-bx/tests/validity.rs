@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "validity/inference.rs"]
+mod inference;
+
 use std::{error::Error, fs, num::NonZeroUsize, path::Path};
 use tempfile::tempdir;
 use xlsynth_bx::invariant_prover::{
@@ -35,27 +38,21 @@ pub block delay2(clk, advance: bool, valid_in: bool, data_in: u8) -> Word {
 
 const RULES: &str = r#"
 prove_validity!(delay2, {
-    data_in when valid_in,
-    d0 when v0,
-    d1 when v1,
-    out.data when out.valid,
+    input data_in when valid_in,
+    output out.data when out.valid,
 });
 "#;
 
 #[test]
-fn resolves_inputs_registers_and_result_without_changing_ir() -> Result<(), String> {
+fn resolves_only_ports_and_infers_both_stages_without_changing_ir() -> Result<(), String> {
     let source = format!("{DELAY}{RULES}");
     let checked = check_module(&parse_module(&source)?)?;
     let rules = &checked.blocks()[0].validity;
-    let [input, first, second, result] = rules.as_slice() else {
-        panic!("expected four rules, got {rules:?}");
+    let [input, result] = rules.as_slice() else {
+        panic!("expected two port rules, got {rules:?}");
     };
     assert_eq!(input.data.root, ValidityRoot::Input("data_in".into()));
     assert_eq!(input.guard.root, ValidityRoot::Input("valid_in".into()));
-    for (rule, d, v) in [(first, "d0", "v0"), (second, "d1", "v1")] {
-        assert_eq!(rule.data.root, ValidityRoot::Register(d.into()));
-        assert_eq!(rule.guard.root, ValidityRoot::Register(v.into()));
-    }
     assert_eq!(result.data.root, ValidityRoot::Output);
     assert_eq!(result.data.indices, [1]);
     assert_eq!(result.guard.root, ValidityRoot::Output);
@@ -65,22 +62,34 @@ fn resolves_inputs_registers_and_result_without_changing_ir() -> Result<(), Stri
     assert_eq!(rules, &other.blocks()[0].validity);
 
     let lower = |s: &str| compile(s, empty_package("sample"), ResetBehavior::default());
-    assert_eq!(lower(&source)?.to_string(), lower(DELAY)?.to_string());
+    let annotated = lower(&source)?;
+    assert_eq!(annotated.to_string(), lower(DELAY)?.to_string());
+    let block = annotated.get_top_block().unwrap();
+    let rules = validity::resolve(block, &block.validity)?;
+    let [_, _, first, second] = rules.as_slice() else {
+        panic!("expected two port rules and two inferred rules, got {rules:?}");
+    };
+    for (rule, d, v) in [(first, "d0", "v0"), (second, "d1", "v1")] {
+        assert_eq!(rule.data.path.kind, SignalKind::Register);
+        assert_eq!(rule.data.path.name, d);
+        assert_eq!(rule.guard.path.kind, SignalKind::Register);
+        assert_eq!(rule.guard.path.name, v);
+    }
     Ok(())
 }
 
 #[test]
-fn port_only_rules_allow_nested_fields_and_contextual_when() -> Result<(), String> {
+fn port_rules_allow_nested_fields_and_contextual_keywords() -> Result<(), String> {
     let source = r#"
 struct Frame { word: (bool, u8) }
-block capture(clk, when: bool, x: u8) -> Frame {
+block capture(clk, when: bool, input: u8) -> Frame {
     reg saved: (bool, u8);
-    saved := (when, x);
+    saved := (when, input);
     Frame { word: saved }
 }
 prove_validity!(capture, {
-    x when when,
-    out.word.1 when out.word.0,
+    input input when when,
+    output out.word.1 when out.word.0,
 });
 "#;
     let checked = check_module(&parse_module(source)?)?;
@@ -95,6 +104,11 @@ prove_validity!(capture, {
     assert_eq!(block.validity[1].data.name, "word");
     assert_eq!(block.validity[1].data.indices, [1]);
     assert_eq!(block.validity[1].guard.indices, [0]);
+    let state = &block.validity[2];
+    assert_eq!(state.data.name, "saved");
+    assert_eq!(state.data.indices, [1]);
+    assert_eq!(state.guard.name, "saved");
+    assert_eq!(state.guard.indices, [0]);
     Ok(())
 }
 
@@ -109,7 +123,7 @@ pub block hold<T>(clk, item: (u1, T)) -> (u1, T) {
     saved := item;
     saved
 }
-prove_validity!(hold, { item.1 when item.0, saved.1 when saved.0, out.1 when out.0 });
+prove_validity!(hold, { input item.1 when item.0, output out.1 when out.0 });
 "#,
     )?;
     let source = r#"
@@ -132,9 +146,9 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
         if block.name == "pair" {
             assert!(block.validity.is_empty());
         } else {
-            assert_eq!(block.validity.len(), 3);
+            assert_eq!(block.validity.len(), 2);
             let Type::Bits { width, .. } = block.validity[1].data.ty else {
-                panic!("unresolved register payload");
+                panic!("unresolved output payload");
             };
             widths.push(width);
         }
@@ -146,8 +160,9 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
     assert_eq!(children.len(), 2);
     for (name, rules) in children {
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules[2].data.name, "out_1");
-        assert_eq!(rules[2].guard.name, "out_0");
+        assert_eq!(rules[1].data.name, "out_1");
+        assert_eq!(rules[1].guard.name, "out_0");
+        assert_eq!(rules[2].data.kind, SignalKind::Register);
         validity::resolve(package.get_block(name).unwrap(), rules)?;
     }
     inline_all_blocks_in_package(&mut package)?;
@@ -168,7 +183,7 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
 fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), String> {
     let lower = |s: &str| compile(s, empty_package("sample"), ResetBehavior::default());
     let annotated = lower(&format!(
-        "{DELAY}prove_validity!(delay2, {{ out when advance }});"
+        "{DELAY}prove_validity!(delay2, {{ output out when advance }});"
     ))?;
     let outputs = &annotated.get_top_block().unwrap().validity;
     assert_eq!(outputs.len(), 2);
@@ -192,25 +207,57 @@ fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), Stri
 fn invalid_paths_report_the_offending_source_range() {
     for (rules, offending, reason) in [
         (
-            "missing when v0",
+            "input missing when valid_in",
             "missing",
-            "expected a data input, register, or 'out'",
+            "expected a data input or 'out'",
         ),
-        ("out.bad when v1", "out.bad", "unknown field 'Word.bad'"),
-        ("d0 when d1", "d1", "guard must be bool, got u8"),
-        ("d0 when v0, d0 when v1", "d0", "duplicate payload"),
         (
-            "out.data when v1, out when advance",
+            "output out.bad when out.valid",
+            "out.bad",
+            "unknown field 'Word.bad'",
+        ),
+        (
+            "input advance when data_in",
+            "data_in",
+            "guard must be bool, got u8",
+        ),
+        (
+            "input data_in when valid_in, input data_in when advance",
+            "data_in",
+            "duplicate payload",
+        ),
+        (
+            "input d0 when valid_in",
+            "d0",
+            "register validity is inferred, not declared",
+        ),
+        (
+            "input data_in when v0",
+            "v0",
+            "register validity is inferred, not declared",
+        ),
+        (
+            "output out.data when v1",
+            "v1",
+            "register validity is inferred, not declared",
+        ),
+        (
+            "input data_in when out.valid",
+            "out.valid",
+            "an input guard must be a data input",
+        ),
+        (
+            "output out.data when out.valid, output out when advance",
             "out.data",
             "a parent payload already has a guard",
         ),
         (
-            "v0 when v0",
-            "v0",
+            "input valid_in when valid_in",
+            "valid_in",
             "a guard must be unconditionally observable",
         ),
         (
-            "d0 when out.valid, out when advance",
+            "output out.data when out.valid, output out.valid when advance",
             "out.valid",
             "a guard must be unconditionally observable",
         ),
@@ -244,7 +291,7 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 }
 "#;
     check_module(&parse_module(block)?)?;
-    let source = format!("{block}prove_validity!(capture, {{ out when v }});");
+    let source = format!("{block}prove_validity!(capture, {{ output out when v }});");
     assert_eq!(
         check_module(&parse_module(&source)?).unwrap_err(),
         "block 'capture': prove_validity! path 'out': 'out' is ambiguous with the block result"
@@ -256,12 +303,12 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 fn validity_rules_require_when_instead_of_colon() {
     let source = format!(
         r#"prove_validity!(delay2, {{
-    data_in: valid_in,
+    input data_in: valid_in,
 }});{DELAY}"#
     );
     assert_eq!(
         parse_module(&source).unwrap_err(),
-        "2:12: expected 'when', found ':'"
+        "2:18: expected 'when', found ':'"
     );
 }
 
@@ -273,8 +320,13 @@ fn declarations_require_one_local_block_and_paths() {
         format!("fn delay2() -> bool {{ true }}{RULES}"),
         format!("{DELAY}pub {RULES}"),
         format!("{DELAY}prove_validity!(delay2, {{}});"),
-        format!("{DELAY}prove_validity!(delay2, {{ d0 when v0 && advance }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ d0 v0 }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ data_in when valid_in }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ out.data when out.valid }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ register d0 when v0 }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ input out.data when valid_in }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ output data_in when out.valid }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ input data_in when valid_in && advance }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ input data_in valid_in }});"),
     ] {
         assert!(parse_module(&source).is_err(), "{source}");
     }
@@ -322,7 +374,6 @@ pub block child(clk, x: bool) -> bool {
     w := x;
     d && v && w
 }
-prove_validity!(child, { d when v });
 "#;
     let parent = r#"
 extern block child(clk, x: bool) -> bool;
@@ -330,12 +381,26 @@ pub block parent(clk, x: bool, valid: bool) -> bool {
     let value = child(x);
     value
 }
-prove_validity!(parent, { x when valid });
+prove_validity!(parent, { input x when valid });
 "#;
-    let package = compile(child, empty_package("linked"), ResetBehavior::default())?;
-    let original = package.get_block("child").unwrap().validity[0].clone();
+    // Linked PIR metadata bypasses the BX frontend.
+    let mut package = compile(child, empty_package("linked"), ResetBehavior::default())?;
+    let state = |name: &str| validity::SignalPath {
+        kind: SignalKind::Register,
+        name: name.into(),
+        indices: Vec::new(),
+    };
+    let original = validity::ValidityRule {
+        data: state("d"),
+        guard: state("v"),
+    };
     let mut conflicting = original.clone();
     conflicting.guard.name = "w".into();
+    package
+        .get_block_mut("child")
+        .unwrap()
+        .validity
+        .push(original);
     for reverse in [false, true] {
         let mut linked = package.clone();
         let rules = &mut linked.get_block_mut("child").unwrap().validity;
@@ -368,7 +433,7 @@ pub block capture(clk, req: (bool, bool), valid: bool) -> bool {
     saved := valid && req.0 && req.1;
     saved
 }
-prove_validity!(capture, { req.1 when req.0 });
+prove_validity!(capture, { input req.1 when req.0 });
 "#,
         empty_package("sample"),
         ResetBehavior::default(),
@@ -407,7 +472,7 @@ fn validity_replay_identifies_the_failing_assertion_and_copy() -> Result<(), Str
     assert!(valid, "requires_valid");
     data
 }
-prove_validity!(capture, { data when valid, out when valid });
+prove_validity!(capture, { input data when valid, output out when valid });
 "#;
     let suite = xlsynth_bx::prepare_validity_proof(
         source,

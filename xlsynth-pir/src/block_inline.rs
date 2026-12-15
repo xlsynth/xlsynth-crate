@@ -7,7 +7,7 @@ use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
 };
 use crate::ir_utils::{get_topological, remap_payload_with};
-use crate::validity::SignalKind;
+use crate::validity::{self, SignalKind};
 
 /// Blocks and functions occupy separate namespaces in a PIR package.
 fn member_key(member: &PackageMember) -> (&str, MemberType) {
@@ -229,6 +229,11 @@ pub fn inline_all_blocks_with_scheduling(
             has_instantiations = true;
             let inlined = inline_block_instantiations(pkg, &mut block, schedule)?;
             if inlined {
+                if block.instantiations.is_empty() {
+                    // The last instance boundary may have separated a port
+                    // contract from the registers sampling its payload.
+                    validity::infer_registers(&mut block, validity::lookup_functions(pkg))?;
+                }
                 pkg.replace_block(&name, block)?;
                 progress = true;
             }

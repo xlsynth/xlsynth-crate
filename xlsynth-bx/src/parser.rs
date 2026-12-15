@@ -1900,8 +1900,20 @@ impl<'s> Parser<'s> {
         Ok(module)
     }
 
-    /// Parse a payload and its guard without introducing a new BX keyword.
+    /// Direction labels are contextual. Once checked, the payload's root
+    /// unambiguously encodes the direction in the AST.
     fn validity_rule(&mut self) -> Result<ValidityRule, String> {
+        if self.eat("input") {
+            if self.peek(0) == "out" {
+                return Err(self.error("expected an input payload, not the block result"));
+            }
+        } else if self.eat("output") {
+            if self.peek(0) != "out" {
+                return Err(self.error("expected output payload rooted at 'out'"));
+            }
+        } else {
+            return Err(self.error("expected 'input' or 'output' in prove_validity!"));
+        }
         let data = self.validity_path()?;
         self.expect("when")?;
         let guard = self.validity_path()?;

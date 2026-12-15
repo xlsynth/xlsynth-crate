@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::IrValue;
 use crate::block_field_projections::materialize_tuple_fields;
-use crate::ir::{Block, Fn, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop};
+use crate::ir::{self, Block, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::{callees_in_node_order, remap_payload_with};
 use crate::ir_verify::{
@@ -96,8 +96,7 @@ fn inline_calls_in_blocks<'a>(
 /// Resolves calls against one verified package and allocates fresh IDs across
 /// its expanded blocks.
 pub struct BlockInvokeInliner<'a> {
-    /// Foreign functions have no inlineable implementation.
-    functions: HashMap<&'a str, Option<&'a Fn>>,
+    functions: HashMap<&'a str, &'a ir::Fn>,
     blocks: HashMap<&'a str, (usize, &'a Block)>,
     last_id: usize,
 }
@@ -118,8 +117,7 @@ impl<'a> BlockInvokeInliner<'a> {
         for (index, member) in package.members.iter().enumerate() {
             match member {
                 PackageMember::Function(function) => {
-                    let foreign = function.ffi_proto().is_some();
-                    functions.insert(function.name.as_str(), (!foreign).then_some(function));
+                    functions.insert(function.name.as_str(), function);
                 }
                 PackageMember::Block(block) => {
                     blocks.insert(block.name.as_str(), (index, block));
@@ -153,12 +151,15 @@ impl<'a> BlockInvokeInliner<'a> {
     /// Find concrete callees in dependency order, visiting siblings in
     /// first-use order. A linker can rename a symbol without changing this
     /// order. Reject foreign implementations even through nested calls.
-    pub fn concrete_callees(&self, name: &str) -> Result<Vec<&'a Fn>, String> {
+    pub fn concrete_callees(&self, name: &str) -> Result<Vec<&'a ir::Fn>, String> {
         let roots: Vec<_> = callees_in_node_order(self.block(name)?).collect();
         crate::ir_inline::visit_functions(
             &roots,
             |target| {
-                self.functions[target]
+                self.functions
+                    .get(target)
+                    .copied()
+                    .filter(|f| f.ffi_proto().is_none())
                     .ok_or_else(|| format!("block '{name}' invokes foreign function '{target}'"))
             },
             |f| callees_in_node_order(f),
@@ -179,15 +180,12 @@ impl<'a> BlockInvokeInliner<'a> {
         max_added_nodes: usize,
     ) -> Result<Block, String> {
         let block = self.block(name)?;
-        let mut last_id = block
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0);
-        let mut expanded = self
-            .append_calls(block, Some(max_added_nodes), false, &mut last_id)?
-            .into_owned();
+        let (expanded, mut last_id) = Self::inline_for_analysis(
+            block,
+            |name| self.functions.get(name).copied(),
+            max_added_nodes,
+        )?;
+        let mut expanded = expanded.into_owned();
         let mut remaining = max_added_nodes - (expanded.nodes.len() - block.nodes.len());
         materialize_tuple_fields(&mut expanded, || {
             remaining = remaining
@@ -201,6 +199,25 @@ impl<'a> BlockInvokeInliner<'a> {
         Ok(expanded)
     }
 
+    /// Expand ordinary invokes without moving existing nodes. Return the
+    /// last local ID for analyses that append more nodes. Borrow blocks
+    /// without calls. The block and its callees must already be verified.
+    pub(crate) fn inline_for_analysis<'f>(
+        block: &'a Block,
+        get_fn: impl Fn(&str) -> Option<&'f ir::Fn>,
+        max_added_nodes: usize,
+    ) -> Result<(Cow<'a, Block>, usize), String> {
+        let mut last_id = block
+            .nodes
+            .iter()
+            .map(|node| node.text_id)
+            .max()
+            .unwrap_or(0);
+        let expanded =
+            Self::append_calls(block, get_fn, Some(max_added_nodes), false, &mut last_id)?;
+        Ok((expanded, last_id))
+    }
+
     fn block(&self, name: &str) -> Result<&'a Block, String> {
         self.blocks
             .get(name)
@@ -210,8 +227,13 @@ impl<'a> BlockInvokeInliner<'a> {
 
     fn expand_calls(&mut self, name: &str, limit: Option<usize>) -> Result<Cow<'a, Block>, String> {
         let mut last_id = self.last_id;
-        let mut expanded =
-            self.append_calls(self.block(name)?, limit, limit.is_some(), &mut last_id)?;
+        let mut expanded = Self::append_calls(
+            self.block(name)?,
+            |name| self.functions.get(name).copied(),
+            limit,
+            limit.is_some(),
+            &mut last_id,
+        )?;
         if let Cow::Owned(block) = &mut expanded {
             block.compact_and_toposort()?;
             forward_tuple_projections(&mut block.nodes);
@@ -222,9 +244,9 @@ impl<'a> BlockInvokeInliner<'a> {
 
     /// Appends callee bodies without moving original nodes. The caller chooses
     /// whether to restore storage order or keep indices for its own schedule.
-    fn append_calls(
-        &self,
+    fn append_calls<'f>(
         block: &'a Block,
+        get_fn: impl Fn(&str) -> Option<&'f ir::Fn>,
         limit: Option<usize>,
         unroll: bool,
         last_id: &mut usize,
@@ -271,11 +293,13 @@ impl<'a> BlockInvokeInliner<'a> {
                 }
                 _ => unreachable!("filtered to expandable calls"),
             };
-            let Some(function) = self.functions[target.as_str()] else {
+            let function = get_fn(target)
+                .ok_or_else(|| format!("block '{name}' invokes missing function '{target}'"))?;
+            if function.ffi_proto().is_some() {
                 return Err(format!(
                     "block '{name}' invokes foreign function '{target}'; use an extern instantiation to preserve its implementation"
                 ));
-            };
+            }
             // Newly added invokes and their nested bodies are visited by this
             // same traversal. An invoke copies neither parameters nor nil.
             let addition =
@@ -359,7 +383,7 @@ fn index_literal(index: usize, width: usize) -> Result<NodePayload, String> {
 /// per loop iteration) and provide the package's last allocated node ID.
 pub fn expand_iterations(
     call: &Node,
-    function: &Fn,
+    function: &ir::Fn,
     nodes: &mut Vec<Node>,
     last_id: &mut usize,
 ) -> Result<NodePayload, String> {
@@ -447,7 +471,7 @@ fn merge_positions(
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
 fn copy_callee(
-    function: &Fn,
+    function: &ir::Fn,
     operands: &[NodeRef],
     call: &Node,
     nodes: &mut Vec<Node>,
