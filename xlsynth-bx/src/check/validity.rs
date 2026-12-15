@@ -28,7 +28,7 @@ pub(super) fn check(
         CheckFailure::in_body(
             &block.name,
             Some(path.span),
-            format!("validity! path '{path}': {message}"),
+            format!("prove_validity! path '{path}': {message}"),
         )
     };
     let resolve = |path: &ValidityPath| {

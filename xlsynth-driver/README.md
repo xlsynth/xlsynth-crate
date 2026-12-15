@@ -568,6 +568,25 @@ combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
+### `bx-prove-validity` checks a block's validity contract
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
+```
+
+Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity)
+in one solver query. The BX invariant runner compares two copies of the
+block over a single edge with arbitrary current registers and inputs.
+Whenever the copies agree on observable inputs and state, their observable
+outputs and next state must also agree. This proves preservation for any
+number of cycles starting in related states. A failure can involve states
+unreachable from reset. The validity command takes no mode or depth flags.
+
+Counterexamples replay both copies with named inputs and initial registers.
+Missing rules, proof errors, inconclusive results and counterexamples all
+return a nonzero exit status. Use `--time-limit-ms` with Bitwuzla to limit
+each solver check.
+
 ### `bx-prove-quickcheck` proves bounded clocked properties
 
 Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls

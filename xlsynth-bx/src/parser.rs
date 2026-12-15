@@ -1720,9 +1720,11 @@ impl<'s> Parser<'s> {
                 return Err(
                     self.error("expected block, const, enum, fn, struct, or type after pub")
                 );
-            } else if self.eat("validity!") {
+            } else if self.eat("prove_validity!") {
                 if !allowed_warnings.is_empty() {
-                    return Err(self.error("a validity! declaration cannot have an attribute"));
+                    return Err(
+                        self.error("a prove_validity! declaration cannot have an attribute")
+                    );
                 }
                 self.expect("(")?;
                 let position = self.position_at(self.tokens[self.pos].start);
@@ -1730,13 +1732,19 @@ impl<'s> Parser<'s> {
                 self.expect(",")?;
                 self.expect("{")?;
                 let rules = self.list("}", Self::validity_rule)?;
+                if rules.is_empty() {
+                    return Err(self.error_at_position(
+                        position,
+                        "prove_validity! requires at least one rule",
+                    ));
+                }
                 self.eat(",");
                 self.expect(")")?;
                 self.expect(";")?;
                 if validity.insert(name.clone(), (position, rules)).is_some() {
                     return Err(self.error_at_position(
                         position,
-                        &format!("duplicate validity! declaration for block '{name}'"),
+                        &format!("duplicate prove_validity! declaration for block '{name}'"),
                     ));
                 }
                 continue;
@@ -1790,7 +1798,7 @@ impl<'s> Parser<'s> {
                 }
             } else {
                 return Err(self.error(
-                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or validity! declaration",
+                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or prove_validity! declaration",
                 ));
             }
             if !allowed_warnings.is_empty() {
@@ -1830,7 +1838,7 @@ impl<'s> Parser<'s> {
                         return Err(self.error_at_position(
                             position,
                             &format!(
-                                "define block '{}' before its validity! declaration",
+                                "define block '{}' before its prove_validity! declaration",
                                 block.name
                             ),
                         ));
@@ -1841,7 +1849,7 @@ impl<'s> Parser<'s> {
             if let Some((name, (position, _))) = validity.into_iter().min_by_key(|(_, (p, _))| *p) {
                 return Err(self.error_at_position(
                     position,
-                    &format!("validity! requires a local block definition for '{name}'"),
+                    &format!("prove_validity! requires a local block definition for '{name}'"),
                 ));
             }
         }
@@ -1876,7 +1884,7 @@ impl<'s> Parser<'s> {
     fn validity_rule(&mut self) -> Result<ValidityRule, String> {
         let data = self.validity_path()?;
         if !self.eat(":") && !self.eat("when") {
-            return Err(self.error("expected ':' or 'when' after validity! payload"));
+            return Err(self.error("expected ':' or 'when' after prove_validity! payload"));
         }
         let guard = self.validity_path()?;
         Ok(ValidityRule { data, guard })

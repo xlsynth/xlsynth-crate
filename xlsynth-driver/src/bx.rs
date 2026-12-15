@@ -222,6 +222,24 @@ pub fn bx2ir_command() -> Command {
         )
 }
 
+pub fn bx_prove_validity_command() -> Command {
+    add_bx_source_args(
+        Command::new("bx-prove-validity")
+            .about("Proves the selected block's validity contract over every single transition"),
+    )
+    .arg(
+        Arg::new("top")
+            .long("top")
+            .value_name("BLOCK")
+            .help("Select the block whose validity contract to check"),
+    )
+    .arg(crate::solver_arg_with_toolchain(
+        "SMT solver for the validity proof",
+        false,
+    ))
+    .arg(time_limit_arg())
+}
+
 pub fn bx_prove_quickcheck_command() -> Command {
     let command = Command::new("bx-prove-quickcheck")
         .about("Proves clocked QuickCheck properties over their bounded tick schedules");
@@ -242,7 +260,7 @@ fn time_limit_arg() -> Arg {
 }
 
 pub fn bx_prove_invariant_command() -> Command {
-    add_bx_source_args(
+    let command = add_bx_source_args(
         Command::new("bx-prove-invariant")
             .about("Checks BX invariants or inline block assertions by k-induction or bounded model checking"),
     )
@@ -281,23 +299,28 @@ pub fn bx_prove_invariant_command() -> Command {
             .value_parser(["bitwuzla"])
             .default_value("bitwuzla")
             .help("Proof engine"),
-    )
-    .arg(
-        Arg::new("mode")
-            .long("mode")
-            .value_parser(["induction", "bmc"])
-            .default_value("induction")
-            .help("Prove an unbounded invariant or check a bounded prefix"),
-    )
-    .arg(
-        Arg::new("max-depth")
-            .long("max-depth")
-            .value_name("K")
-            .default_value("16")
-            .value_parser(value_parser!(NonZeroUsize))
-            .help("Maximum induction depth or number of sampled cycles in BMC mode"),
-    )
-    .arg(time_limit_arg())
+    );
+    invariant_args(command)
+}
+
+fn invariant_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("mode")
+                .long("mode")
+                .value_parser(["induction", "bmc"])
+                .default_value("induction")
+                .help("Prove an unbounded invariant or check a bounded prefix"),
+        )
+        .arg(
+            Arg::new("max-depth")
+                .long("max-depth")
+                .value_name("K")
+                .default_value("16")
+                .value_parser(value_parser!(NonZeroUsize))
+                .help("Maximum induction depth or number of sampled cycles in BMC mode"),
+        )
+        .arg(time_limit_arg())
 }
 
 /// Define the Lean exporter CLI, with mutually exclusive DSLX and IR link
@@ -621,8 +644,7 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
     })
 }
 
-/// Proves each clocked property and reports any solver counterexample.
-pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+fn bx_prover(matches: &ArgMatches) -> Result<Box<dyn xlsynth_prover::prover::Prover>> {
     let choice = matches
         .get_one::<String>("solver")
         .expect("clap supplies a default solver")
@@ -640,6 +662,32 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             ..Default::default()
         },
     );
+    Ok(prover)
+}
+
+pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let prover = bx_prover(matches)?;
+    with_bx_input(matches, config, |input| {
+        let suite = xlsynth_bx::prepare_validity_proof(
+            &input.source,
+            input.path,
+            input.package,
+            ResetBehavior {
+                active_low: matches.get_flag("reset-active-low"),
+                asynchronous: false,
+            },
+            &input.imports,
+            input.warnings_as_errors,
+            matches.get_one::<String>("top").map(String::as_str),
+        )
+        .map_err(anyhow::Error::msg)?;
+        run_invariant_suite(None, input.path, suite, prover.as_ref(), "validity", None)
+    })
+}
+
+/// Proves each clocked property and reports any solver counterexample.
+pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let suite = prepare_quickcheck_proofs(
             &input.source,
@@ -728,18 +776,13 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
 /// Check invariants or inline assertions and distinguish reachable failures
 /// from induction steps that remain open.
 pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let mode = match matches.get_one::<String>("mode").map(String::as_str) {
-        Some("bmc") => InvariantMode::Bmc,
-        Some("induction") => InvariantMode::Induction,
-        _ => unreachable!("clap validates the proof mode"),
-    };
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
     let labels = matches
         .get_one::<String>("assertions")
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
     let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
-        if mode == InvariantMode::Bmc {
+        if invariant_mode(matches) == InvariantMode::Bmc {
             return Err(anyhow!("Induct requires --mode induction"));
         }
         let json = fs::read_to_string(path)
@@ -750,9 +793,6 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     } else {
         None
     };
-    let depth = *matches
-        .get_one::<NonZeroUsize>("max-depth")
-        .expect("clap supplies a default depth");
     let choice = matches
         .get_one::<String>("engine")
         .expect("clap supplies a default engine")
@@ -799,58 +839,92 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             )
         }
         .map_err(anyhow::Error::msg)?;
-        for warning in &suite.warnings {
-            eprintln!("{}", warning.display_with_root(input.path));
-        }
-        let results = check_invariant_suite(suite, prover.as_ref(), mode, depth)
-            .map_err(|reason| anyhow!("{reason} in {}", input.path.display()))?;
-        let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) =
-            (0, 0, 0, 0, 0);
-        for case in results {
-            let (status, diagnostic) = match case.result {
-                Ok(InvariantResult::Proved { depth }) => {
-                    proved += 1;
-                    (format!("proved at k={depth}"), None)
-                }
-                Ok(InvariantResult::Bounded { cycles }) => {
-                    bounded += 1;
-                    (format!("passed {cycles} bounded cycles"), None)
-                }
-                Ok(InvariantResult::Disproved { trace }) => {
-                    disproved += 1;
-                    ("DISPROVED".into(), Some(trace))
-                }
-                Ok(InvariantResult::Inconclusive { reason }) => {
-                    inconclusive += 1;
-                    ("INCONCLUSIVE".into(), Some(reason))
-                }
-                Err(error) => {
-                    errors += 1;
-                    ("ERROR".into(), Some(error))
-                }
-            };
-            let kind = if top.is_some() {
-                "block assertions"
-            } else {
-                "invariant"
-            };
-            let suffix = labels
-                .as_ref()
-                .map(|names| format!(" [{}]", names.join(",")))
-                .unwrap_or_default();
-            write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
-            if let Some(message) = diagnostic {
-                eprintln!("{message}");
-            }
-        }
-        write_stdout_line(&format!(
-            "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
-        ));
-        if disproved + inconclusive + errors != 0 {
-            bail!("BX invariant suite did not pass");
-        }
-        Ok(())
+        let kind = if top.is_some() {
+            "block assertions"
+        } else {
+            "invariant"
+        };
+        let depth = *matches
+            .get_one::<NonZeroUsize>("max-depth")
+            .expect("clap supplies a default depth");
+        run_invariant_suite(
+            Some((invariant_mode(matches), depth)),
+            input.path,
+            suite,
+            prover.as_ref(),
+            kind,
+            labels.as_deref(),
+        )
     })
+}
+
+fn invariant_mode(matches: &ArgMatches) -> InvariantMode {
+    match matches.get_one::<String>("mode").map(String::as_str) {
+        Some("bmc") => InvariantMode::Bmc,
+        Some("induction") => InvariantMode::Induction,
+        _ => unreachable!("clap validates the proof mode"),
+    }
+}
+
+fn run_invariant_suite(
+    strategy: Option<(InvariantMode, NonZeroUsize)>,
+    path: &Path,
+    suite: xlsynth_bx::BxInvariantSuite,
+    prover: &dyn xlsynth_prover::prover::Prover,
+    kind: &str,
+    labels: Option<&[&str]>,
+) -> Result<()> {
+    let (mode, depth) = strategy.unwrap_or((InvariantMode::Induction, NonZeroUsize::MIN));
+    for warning in &suite.warnings {
+        eprintln!("{}", warning.display_with_root(path));
+    }
+    let results = check_invariant_suite(suite, prover, mode, depth)
+        .map_err(|reason| anyhow!("{reason} in {}", path.display()))?;
+    let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) = (0, 0, 0, 0, 0);
+    for case in results {
+        let (status, diagnostic) = match case.result {
+            Ok(InvariantResult::Proved { depth }) => {
+                proved += 1;
+                let status = if strategy.is_some() {
+                    format!("proved at k={depth}")
+                } else {
+                    "proved".into()
+                };
+                (status, None)
+            }
+            Ok(InvariantResult::Bounded { cycles }) => {
+                bounded += 1;
+                (format!("passed {cycles} bounded cycles"), None)
+            }
+            Ok(InvariantResult::Disproved { trace }) => {
+                disproved += 1;
+                ("DISPROVED".into(), Some(trace))
+            }
+            Ok(InvariantResult::Inconclusive { reason }) => {
+                inconclusive += 1;
+                ("INCONCLUSIVE".into(), Some(reason))
+            }
+            Err(error) => {
+                errors += 1;
+                ("ERROR".into(), Some(error))
+            }
+        };
+        let suffix = labels
+            .as_ref()
+            .map(|names| format!(" [{}]", names.join(",")))
+            .unwrap_or_default();
+        write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
+        if let Some(message) = diagnostic {
+            eprintln!("{message}");
+        }
+    }
+    write_stdout_line(&format!(
+        "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
+    ));
+    if disproved + inconclusive + errors != 0 {
+        bail!("BX invariant suite did not pass");
+    }
+    Ok(())
 }
 
 /// Emit the selected BX block's raw model, readable model, and correspondence

@@ -53,12 +53,12 @@ BX uses the declared signedness in both hardware and constant expressions. For e
 
 ### Block validity
 
-Use `validity!` to describe when a payload is meaningful. For the
+Use `prove_validity!` to describe when a payload is meaningful. For the
 `transform_pipe` block above, the input, register and result each have
 their own valid bit.
 
 ```text
-validity!(transform_pipe, {
+prove_validity!(transform_pipe, {
     x: valid_in,
     data_q: valid_q,
     out.data: out.valid,
@@ -80,8 +80,35 @@ and rejected.
 
 BX resolves the rules for each concrete block and exposes them through
 `CheckedBlock::validity` in source order. The checker validates paths and
-types. It does not prove that invalid data is unobservable, add assumptions
-to proofs, or change the generated hardware.
+types. The declaration leaves the generated hardware unchanged. Run the
+proof separately on a concrete block.
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe
+```
+
+`prepare_validity_proof` builds a two-copy transition and returns a
+`BxInvariantSuite`. In proof mode, `check_invariant_suite` submits one
+query over arbitrary states and inputs. The base query already covers
+every possible transition, so the runner skips the induction step.
+Counterexamples use the usual BX invariant replay.
+
+The validity contract compares two copies of one synchronous transition. They start
+with equal inputs and registers except for payloads whose guards are false.
+The copies must agree on all observable outputs and next register values,
+including the guards themselves. Each next register uses its **next** guard.
+This proves by induction that the copies continue to agree from any pair
+of initial states satisfying the relation. A failure can involve a state
+unreachable from reset. The paired transition treats reset as a normal
+input so the proof covers both reset levels without forcing an initial
+reset edge. A trace lists both copies with `left_` and `right_` prefixes.
+
+For this proof, guard inputs with inputs and registers with registers.
+Output guards can refer to inputs, current registers or outputs. An
+unannotated register must match even on a bubble. An output rule tells the
+prover which differences to ignore at the boundary. Check downstream
+consumers separately to establish that they tolerate those differences.
+The metadata alone records no proof result.
 
 In memory, each PIR block carries its rules in `block.validity`.
 `xlsynth_pir::validity::resolve(block, &block.validity)` finds the input

@@ -57,6 +57,10 @@ impl ClockedModel for BxInvariantProof {
         BxInvariantProof::has_lemmas(self)
     }
 
+    fn base_covers_all_states(&self) -> bool {
+        self.universal_transition && self.harness.reset_index.is_none() && !self.has_lemmas()
+    }
+
     fn query(&self, kind: InductionObligation, depth: usize) -> Result<Package, String> {
         BxInvariantProof::query(self, kind, depth)
     }

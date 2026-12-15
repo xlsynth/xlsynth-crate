@@ -43,6 +43,7 @@ pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
+    prepare_validity_proof,
 };
 pub use test_runner::{
     BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,

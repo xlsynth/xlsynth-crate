@@ -46,6 +46,14 @@ impl TransitionChecks {
 
     /// Include the hardware assertion cone before rewriting marked accesses.
     pub(super) fn prepare(package: &mut Package) -> Result<Self, String> {
+        let mut checks = Self::prepare_assertions(package)?;
+        checks.choices = instrument(package)?;
+        Ok(checks)
+    }
+
+    /// Expose assertions before a transition becomes a callee. Instrument
+    /// marked accesses only after the complete harness has been assembled.
+    pub(super) fn prepare_assertions(package: &mut Package) -> Result<Self, String> {
         let top = package.get_top_fn().ok_or("missing proof transition")?;
         let Type::Tuple(fields) = &top.ret_ty else {
             return Err("expected a transition result tuple".into());
@@ -85,7 +93,7 @@ impl TransitionChecks {
         };
         Ok(Self {
             assertion_index,
-            choices: instrument(package)?,
+            choices: Vec::new(),
         })
     }
 

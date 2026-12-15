@@ -4,6 +4,8 @@
 //! block assertions.
 
 pub(crate) mod clocked_model;
+mod validity;
+pub use validity::prepare_validity_proof;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -67,6 +69,8 @@ pub struct BxInvariantProof {
     transition_package: Package,
     pub(super) checks: TransitionChecks,
     frame_work: usize,
+    /// Paired validity contracts quantify over arbitrary pre-edge states.
+    universal_transition: bool,
     /// Independent child harnesses referenced by this plan.
     children: BTreeMap<String, BxInvariantProof>,
 }
@@ -223,29 +227,15 @@ pub fn prepare_selected_block_assertion_proof(
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
-    let (root, imports) = crate::bx_import::read(source, options, false)?;
-    let position = root
-        .blocks
-        .iter()
-        .find(|b| b.name == top)
-        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?
-        .name_position
-        .ok_or("missing block declaration position")?;
-    let mut checked = crate::check::check_sources(&root, imports, options)
-        .map_err(crate::bx_import::diagnostic)?;
-    crate::set_root_path(&mut checked, path);
-    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
-    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
-    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
-        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
-    })?;
-    let program = InvariantProgram {
-        name: top.to_owned(),
-        position,
-        harness: top.to_owned(),
-        params: block.params.clone(),
-        lemmas: Vec::new(),
-    };
+    let (checked, hardware, program, warnings) = prepare_block_program(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        Some(top),
+    )?;
     // Match source labels before flattening uniquifies repeated child labels.
     // Only blocks reachable from this top can satisfy a requested label.
     let mut hierarchy;
@@ -295,6 +285,53 @@ pub fn prepare_selected_block_assertion_proof(
             proof,
         }],
     })
+}
+
+/// Resolve a concrete block once for inline assertions or validity.
+fn prepare_block_program(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    requested: Option<&str>,
+) -> Result<
+    (
+        CheckedModule,
+        LoweredModule,
+        InvariantProgram,
+        Vec<BxWarning>,
+    ),
+    String,
+> {
+    let (root, imports) = crate::bx_import::read(source, options, false)?;
+    let mut checked = crate::check::check_sources(&root, imports, options)
+        .map_err(crate::bx_import::diagnostic)?;
+    crate::set_root_path(&mut checked, path);
+    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
+    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+    let top = requested
+        .or_else(|| hardware.package.get_top_block().map(|b| b.name.as_str()))
+        .ok_or("no unique top block; specify --top")?;
+    let position = root
+        .blocks
+        .iter()
+        .find(|b| b.name == top)
+        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?
+        .name_position
+        .ok_or("missing block declaration position")?;
+    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
+        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
+    })?;
+    let program = InvariantProgram {
+        name: top.to_owned(),
+        position,
+        harness: top.to_owned(),
+        params: block.params.clone(),
+        lemmas: Vec::new(),
+    };
+    Ok((checked, hardware, program, warnings))
 }
 
 /// Check whether a marked operation contributes to a data output or register
@@ -514,6 +551,7 @@ impl BxInvariantProof {
             transition_package: package,
             checks,
             frame_work,
+            universal_transition: false,
             children: BTreeMap::new(),
         })
     }

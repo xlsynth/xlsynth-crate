@@ -62,7 +62,7 @@ block capture(clk, req: (bool, u8)) -> Response {
     let path = root.join("capture.bx");
     fs::write(&path, block)?;
     let plain = stdout(root, &["bx2ir", "capture.bx"])?;
-    let rules = "validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });";
+    let rules = "prove_validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });";
     fs::write(&path, format!("{block}{rules}"))?;
     let ir = stdout(
         root,
@@ -2197,5 +2197,74 @@ fn unused(x: bits[1] id=1) -> bits[1] {
             .iter()
             .all(|signal| signal.source_ids.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_proof_checks_data_and_next_state() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"
+struct Response { valid: bool, data: u8 }
+block capture(clk, req: (bool, u8)) -> Response {
+    reg valid: bool = false;
+    reg data: u8;
+    valid := req.0;
+    data := req.1;
+    Response { valid, data }
+}
+prove_validity!(capture, { req.1: req.0, data: valid, out.data: out.valid });
+"#;
+    let run = |text: &str| -> Result<Output> {
+        fs::write(root.join("capture.bx"), text)?;
+        Ok(driver(root, &["bx-prove-validity", "capture.bx"])?)
+    };
+    let missing = run(source.split_once("prove_validity!").unwrap().0)?;
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
+        "{missing:?}"
+    );
+    let with_assertion = source.replace(
+        "valid := req.0;",
+        "valid := req.0; assert!(req.0 == req.0, \"identity\");",
+    );
+    let good = run(&with_assertion)?;
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(
+        std::str::from_utf8(&good.stdout)?,
+        "validity capture ... proved\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    let active_low = driver(
+        root,
+        &[
+            "bx-prove-validity",
+            "capture.bx",
+            "--top=capture",
+            "--reset-active-low",
+        ],
+    )?;
+    assert!(active_low.status.success(), "{active_low:?}");
+    assert_eq!(active_low.stdout, good.stdout);
+    for bad in [
+        with_assertion.replace("req.0 == req.0", "req.0"),
+        source.replace("valid := req.0", "valid := !req.0"),
+        source.replace("valid := req.0", "valid := req.0 || (req.1 == u8:0)"),
+        source.replace(
+            "Response { valid, data }",
+            "Response { valid, data: req.1 }",
+        ),
+    ] {
+        let result = run(&bad)?;
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("validity capture ... DISPROVED")
+                && String::from_utf8_lossy(&result.stderr).contains("cycle 0")
+                && String::from_utf8_lossy(&result.stderr).contains("left_req=")
+                && String::from_utf8_lossy(&result.stderr).contains("right_req="),
+            "{result:?}"
+        );
+    }
     Ok(())
 }

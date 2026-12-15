@@ -1468,7 +1468,7 @@ pub struct Block {
     pub result: Type,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles<StageAnnotation>>,
-    /// Rules from this block's module-level `validity!` declaration.
+    /// Rules from this block's module-level `prove_validity!` declaration.
     pub validity: Vec<ValidityRule>,
     pub statements: Vec<Stmt>,
     pub output: Expr,

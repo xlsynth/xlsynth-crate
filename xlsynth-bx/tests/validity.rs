@@ -29,7 +29,7 @@ pub block delay2(clk, advance: bool, valid_in: bool, data_in: u8) -> Word {
 "#;
 
 const RULES: &str = r#"
-validity!(delay2, {
+prove_validity!(delay2, {
     data_in: valid_in,
     d0: v0,
     d1: v1,
@@ -73,7 +73,7 @@ block capture(clk, when: bool, x: u8) -> Frame {
     saved := (when, x);
     Frame { word: saved }
 }
-validity!(capture, {
+prove_validity!(capture, {
     x when when,
     out.word.1 when out.word.0,
 });
@@ -104,7 +104,7 @@ pub block hold<T>(clk, item: (u1, T)) -> (u1, T) {
     saved := item;
     saved
 }
-validity!(hold, { item.1: item.0, saved.1: saved.0, out.1: out.0 });
+prove_validity!(hold, { item.1: item.0, saved.1: saved.0, out.1: out.0 });
 "#,
     )?;
     let source = r#"
@@ -162,7 +162,9 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
 #[test]
 fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), String> {
     let lower = |s: &str| compile(s, empty_package("sample"), ResetBehavior::default());
-    let annotated = lower(&format!("{DELAY}validity!(delay2, {{ out: advance }});"))?;
+    let annotated = lower(&format!(
+        "{DELAY}prove_validity!(delay2, {{ out: advance }});"
+    ))?;
     let outputs = &annotated.get_top_block().unwrap().validity;
     assert_eq!(outputs.len(), 2);
     assert_eq!(outputs[0].data.name, "valid");
@@ -204,7 +206,7 @@ fn invalid_paths_report_the_offending_source_range() {
             "a guard must be unconditionally observable",
         ),
     ] {
-        let source = format!("{DELAY}validity!(delay2, {{ {rules} }});");
+        let source = format!("{DELAY}prove_validity!(delay2, {{ {rules} }});");
         let checked = check_editor_source(
             &source,
             Path::new("delay.bx"),
@@ -218,7 +220,7 @@ fn invalid_paths_report_the_offending_source_range() {
         assert_eq!(&source[span.start..span.end], offending);
         assert_eq!(
             error.message,
-            format!("block 'delay2': validity! path '{offending}': {reason}")
+            format!("block 'delay2': prove_validity! path '{offending}': {reason}")
         );
     }
 }
@@ -233,10 +235,10 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 }
 "#;
     check_module(&parse_module(block)?)?;
-    let source = format!("{block}validity!(capture, {{ out: v }});");
+    let source = format!("{block}prove_validity!(capture, {{ out: v }});");
     assert_eq!(
         check_module(&parse_module(&source)?).unwrap_err(),
-        "block 'capture': validity! path 'out': 'out' is ambiguous with the block result"
+        "block 'capture': prove_validity! path 'out': 'out' is ambiguous with the block result"
     );
     Ok(())
 }
@@ -248,9 +250,45 @@ fn declarations_require_one_local_block_and_paths() {
         format!("#![require_define_before_use]\n{RULES}{DELAY}"),
         format!("fn delay2() -> bool {{ true }}{RULES}"),
         format!("{DELAY}pub {RULES}"),
-        format!("{DELAY}validity!(delay2, {{ d0: v0 && advance }});"),
-        format!("{DELAY}validity!(delay2, {{ d0 v0 }});"),
+        format!("{DELAY}prove_validity!(delay2, {{}});"),
+        format!("{DELAY}prove_validity!(delay2, {{ d0: v0 && advance }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ d0 v0 }});"),
     ] {
         assert!(parse_module(&source).is_err(), "{source}");
     }
+}
+
+#[test]
+fn validity_submits_one_universal_query() -> Result<(), String> {
+    use std::num::NonZeroUsize;
+    use xlsynth_bx::invariant_prover::{
+        InvariantMode, InvariantQueryResult, InvariantResult, check_invariant,
+    };
+
+    let suite = xlsynth_bx::prepare_validity_proof(
+        &format!("{DELAY}{RULES}"),
+        Path::new("delay.bx"),
+        empty_package("delay"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        None,
+    )?;
+    let proof = suite.properties.into_iter().next().unwrap().proof?;
+    let mut calls = 0;
+    let result = check_invariant(
+        &proof,
+        InvariantMode::Induction,
+        NonZeroUsize::new(16).unwrap(),
+        |query| {
+            calls += 1;
+            // Two copies of four registers and three inputs plus physical
+            // reset. An initialization edge would add another frame of inputs.
+            assert_eq!(query.get_top_fn().unwrap().params.len(), 16);
+            Ok(InvariantQueryResult::Proved)
+        },
+    )?;
+    assert_eq!(calls, 1);
+    assert_eq!(result, InvariantResult::Proved { depth: 1 });
+    Ok(())
 }
