@@ -245,6 +245,17 @@ fn lru_flow_mux_idle_readiness_and_stalls() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn stable_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_lru_stable_test",
+        &[
+            "singleton_registered_output",
+            "stalled_head_and_three_lane_fairness",
+        ],
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_weighted_lru_test",

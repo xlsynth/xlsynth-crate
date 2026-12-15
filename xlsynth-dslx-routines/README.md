@@ -110,6 +110,15 @@ The [weighted LRU mux](src/dslx/flow_mux_weighted_lru.x) counts completed pops t
 
 If you embed selected DSLX sources for either weighted mux, include the shared [`flow_mux_weighted.x`](src/dslx/flow_mux_weighted.x) (`FLOW_MUX_WEIGHTED_DSLX`). The round-robin entry points and output type are unchanged.
 
+[`br_flow_mux_lru_stable<N, W, REGISTER_POP_READY>`](src/dslx/flow_mux_lru_stable_block.bx) buffers the LRU winner before presenting it to the consumer. Even with one lane, a push into an empty buffer becomes visible one cycle later. **A stalled head stays valid and unchanged** until it pops or reset empties the buffer. The internal winner can change freely during that stall.
+
+- With `REGISTER_POP_READY = false` (default), a single forward register can replace its head on the same cycle it pops.
+- With `REGISTER_POP_READY = true`, a skid slot can accept a second word behind a stalled head. A full buffer reopens for pushes one cycle after a pop. There is no combinational path from `pop_ready` to `push_ready`.
+
+The [transition](src/dslx/flow_mux_lru_stable.x) updates LRU order on **accepted pushes**, including pushes into the skid slot. A continuously valid lane can lose to at most `N - 1` competing pushes before acceptance, assuming no intervening reset. This bounds admissions, not elapsed cycles or downstream pops. Reset restores lower-index priority and clears occupancy. Payload flops can still capture on that edge.
+
+Bedrock's default integration checks require producers to hold valid and data while stalled. The [DSLX contracts](tests/flow_mux_lru_stable_contract.x) and [BX invariants](tests/flow_mux_lru_stable_invariant.bx) check queue order, output stability and fairness even if those inputs change. The [three-lane example](tests/flow_mux_lru_stable_test.bx) reaches the bound in both modes.
+
 In `br_flow_reg_rev`, registered `push_ready` means the buffer is empty. While empty, `pop_data` follows `push_data` even when `push_valid = 0`. An accepted word that stalls is captured and remains observable until it pops or reset empties the buffer. The payload register can capture on a reset edge. Reset restores `push_ready`, so the captured bits stay hidden until a later stalled push overwrites them. [Reverse flow transition](src/dslx/flow_reg_rev.x) · [Clocked handshake invariant](tests/flow_reg_rev_invariant.bx)
 
 In `br_flow_reg_both`, a reverse stage feeds a forward stage. All three public outputs come from registers. When a valid head stalls, the reverse stage can accept and hold a second word. The proof relates the head to `pop_data` under `pop_valid` and the tail to the skid register when `push_ready` is low. Between reset edges, popping a full buffer makes that previously hidden tail observable on the next cycle. [Combined flow transition](src/dslx/flow_reg_both.x) · [Clocked two-entry queue invariant](tests/flow_reg_both_invariant.bx)
