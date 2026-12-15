@@ -925,6 +925,167 @@ xlsynth-driver block2fn \
   --drop-output-ports "unused_out" > ~/my_netlist.fn.ir
 ```
 
+### `ir-hoist`
+
+Expose named block instances for separate implementation. The input is a
+PIR package with the hierarchy intact. Each step in a dotted path matches
+the `source_name` on a block instantiation, including all replicas of an
+unrolled instantiation. For BX, use `#[instance_name("...")]` at each step
+and keep the default PIR output from `bx2ir`.
+
+- `--top <BLOCK>` overrides the package's marked top block. If no block
+  is marked, the command selects the sole block or requires `--top` to
+  choose among multiple blocks.
+- `--logic-top <NAME>` names the remaining logic.
+- `--hoists <FILE>` reads an
+  [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
+  `.textproto` for a hand-written spec. The driver reads `.pb` and
+  `.proto` as binary protobuf and all other suffixes as textproto.
+  Each entry in `hoists` requires `instance_paths` relative to the selected
+  top and a binding for each non-clock port. Set `emit_block` to generate one shared
+  implementation for the listed instances. Omit it to supply their
+  implementations externally.
+- `--output-dir <DIR>` receives a version 5 `manifest.json` and one
+  `<NAME>.block.ir` file for the logic top and each distinct `emit_block`.
+- [IR output options](#ir-output-formats) apply to the emitted blocks
+  after path resolution. The default is PIR. Use
+  `--ir-format=xls-compatible` for upstream XLS tools.
+
+Each `ports` entry identifies one `instance_port` on the original child.
+Specify exactly one of these two alternatives.
+
+- `hoisted_port` creates a named port on the enclosing logic. The
+  compiler routes the signal through that port even for a direct wire.
+  Choose one name per array. These names, `--logic-top` and `emit_block`
+  must be valid identifiers in both PIR and SystemVerilog.
+- `external: true` connects the pin in the wrapper. The signal must
+  come from an original wrapper input or another external pin. The
+  compiler rejects connections that need a new logic port. It also
+  rejects `external: false`.
+
+Bind every non-clock port exactly once, including reset when present.
+Each request applies the same bindings to all its paths and replicas.
+Split paths into separate requests if they need different bindings.
+
+All hoisted pins on one net must agree on whether it is external.
+For example, if `a.out` drives `b.in`, mark both external to wire them
+directly in the wrapper. Give both a `hoisted_port` to route the signal
+through the logic instead. If the signal also feeds an adder in the
+logic, both pins need named ports. An original wrapper input such as
+reset can still drive both external pins and the existing logic input.
+
+Save the [BX pair example](../xlsynth-bx/README.md#naming-a-child-instance)
+as `pair.bx`. The following commands extract `left` and keep the other
+delay instance inside `pair_logic`. Both data pins on `left` connect
+directly to the wrapper.
+
+```shell
+xlsynth-driver bx2ir pair.bx > pair.ir
+cat > hoists.textproto <<'EOF'
+hoists {
+  instance_paths: "left"
+  ports { instance_port: "data" external: true }
+  ports { instance_port: "out" external: true }
+}
+EOF
+xlsynth-driver ir-hoist pair.ir --logic-top pair_logic \
+  --hoists hoists.textproto --output-dir out
+xlsynth-driver block2sv out/pair_logic.block.ir > out/pair_logic.sv
+```
+
+To encode the same configuration as `hoists.pb`, run this command at the
+repository root and pass `--hoists hoists.pb` to `ir-hoist`.
+
+```shell
+protoc -I xlsynth-driver/proto --encode=xlsynth.hoist.HoistConfig hoist.proto \
+  < hoists.textproto > hoists.pb
+```
+
+#### Wiring manifest
+
+Both input encodings produce the same version 5 JSON manifest.
+Use `out/manifest.json` to reconnect the extracted instances.
+
+- `top` names the root entry in `modules`.
+- `models` gives each original block's clock and data ports, including
+  their PIR types, packed widths in bits and directions.
+- `modules` describes each emitted implementation. Its `model` identifies
+  the original interface. Wire each data port in `logic_ports` to the net
+  of the same name. Use `output_drivers` for wrapper outputs driven
+  directly by hoisted children.
+- Each module's `instances` list gives the selected children, their
+  clock and data connections, and their `emitted_block` when present.
+  Supply an external implementation of the child's `model` otherwise.
+
+The original `pair.ir` remains available for simulation or another hoist.
+See the [BX wiring example](../xlsynth-bx/README.md#selecting-named-instances-for-hoisting)
+for nested hoists and shared implementations.
+
+#### Replicated ports in the manifest
+
+Each record in `modules[...].instances` identifies a concrete instance by
+`path` and its source site by `instance_path`, both relative to the emitted
+module. At each replicated step, `ir-hoist` infers the shape from the
+`source_replica_index` values for that source name in the parent block.
+It concatenates the shapes and indices along the path, outermost first,
+to produce `replica_shape` and `replica_indices` in the manifest. It omits
+both fields when the path has no replicated steps.
+
+In the [nested BX example](tests/ir_hoist_cli.rs) in
+`replica_dimensions_follow_the_path_across_blocks`, a loop instantiates
+three copies of `lane` and each lane instantiates two copies of `tap`.
+This request selects all six instances.
+
+```textproto
+hoists {
+  instance_paths: "lane.tap"
+  ports { instance_port: "x" hoisted_port: "tap_input" }
+  ports { instance_port: "out" hoisted_port: "tap_output" }
+}
+```
+
+Each tap receives a distinct computed byte and returns a byte to the
+logic, so the emitted block has one array port per pin.
+
+```systemverilog
+output logic [2:0][1:0][7:0] tap_input,
+input  logic [2:0][1:0][7:0] tap_output
+```
+
+The following fields describe the first tap in the second lane.
+
+```json
+{
+  "instance_path": "lane.tap",
+  "path": ["lane_1", "tap_0"],
+  "replica_shape": [3, 2],
+  "replica_indices": [1, 0],
+  "connections": {
+    "x": {"port": "tap_input", "indices": [1, 0]},
+    "out": {"port": "tap_output", "indices": [1, 0]}
+  }
+}
+```
+
+In version 5, values in `connections` and `output_drivers` are either
+whole-net strings or indexed connections as above. Apply the indices
+left to right. Element `[0][0]` occupies the least significant byte and
+`[1][0]` occupies bits 23 through 16. Use the recorded indices to wire
+the array, independent of declaration order.
+
+For each pin of a source path, `ir-hoist` gathers distinct signals
+into an array with up to 64 replica dimensions. When one computed
+value drives that pin on every replica, one shared port carries the
+value. A named array can mix direct wires and computed values. Each
+feedthrough occupies its normal replica index. Use `external: true`
+only if the wrapper can connect every replica directly. The command
+rejects a driver shared by only a subset of replicas on a named port.
+
+Choose valid XLS IR and SystemVerilog identifiers that avoid existing
+names in the enclosing module. Pins that share a promoted signal must
+use the same name. Two arrays can share a name only if their shapes
+match and every corresponding element has the same driver.
+
 ### `block2sv`: Block IR to SystemVerilog
 
 Emits an XLS block IR package as synthesizable SystemVerilog using the native

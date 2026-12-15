@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, Command, value_parser};
 use xlsynth_pir::block_eval::{BlockEvalError, BlockEvalField, BlockEvaluator, RegisterInit};
-use xlsynth_pir::ir::{MemberType, Package, PackageMember, Type};
+use xlsynth_pir::ir::Type;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_values::parse_ir_values_with_fields;
 use xlsynth_pir::{IrValue, NamedIrValueSet};
@@ -72,25 +72,6 @@ pub fn command() -> Command {
         .group(ArgGroup::new("init").args(["zeros", "seed", "initial_file"]))
 }
 
-/// Selects the declared block top or the only block when there is no block top.
-fn select_top<'a>(package: &'a Package, explicit: Option<&'a String>) -> Result<&'a str> {
-    if let Some(name) = explicit {
-        return Ok(name);
-    }
-    if let Some((name, MemberType::Block)) = &package.top {
-        return Ok(name);
-    }
-    let mut blocks = package.members.iter().filter_map(|member| match member {
-        PackageMember::Block(block) => Some(block.name.as_str()),
-        PackageMember::Function(_) => None,
-    });
-    let first = blocks.next().context("package contains no blocks")?;
-    if blocks.next().is_some() {
-        bail!("package has multiple blocks and no block top; specify --top");
-    }
-    Ok(first)
-}
-
 /// Binds named records to the evaluator's ordered interface and preserves
 /// aggregate values.
 fn read_records(path: &str, fields: &[BlockEvalField]) -> Result<Vec<IrValue>> {
@@ -152,7 +133,7 @@ pub fn run(matches: &ArgMatches) -> Result<()> {
     let package = Parser::new(&ir)
         .parse_package()
         .map_err(|e| anyhow!("parse block IR: {e}"))?;
-    let top = select_top(&package, matches.get_one::<String>("top"))?;
+    let top = crate::common::select_block_top(&package, matches.get_one::<String>("top"))?;
     let evaluator = BlockEvaluator::prepare(&package, top)?;
     let init = register_init(matches, evaluator.registers())?;
     let mut state = evaluator.initial_state(init)?;

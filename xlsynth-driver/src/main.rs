@@ -118,6 +118,7 @@ mod ir_fn_to_json;
 mod ir_fn_to_lean;
 mod ir_fn_to_z3_smtlib;
 mod ir_ged;
+mod ir_hoist;
 mod ir_inline;
 mod ir_localized_eco;
 mod ir_mcmc_minimize;
@@ -3582,6 +3583,7 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                         .action(clap::ArgAction::Append),
                 ),
         )
+        .subcommand(ir_hoist::command())
         .subcommand(ir_block_eval::command())
         .subcommand(
             clap::Command::new("ir-fn-eval")
@@ -4396,6 +4398,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         }
         Some(("block2fn", subm)) => {
             block2fn::handle_block2fn(subm, &config);
+        }
+        Some(("ir-hoist", subm)) => {
+            if let Err(error) = ir_hoist::run(subm) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("ir-hoist"), vec![]);
+            }
         }
         Some(("block2sv", subm)) => {
             if let Err(error) = block2sv::handle_block2sv(subm) {

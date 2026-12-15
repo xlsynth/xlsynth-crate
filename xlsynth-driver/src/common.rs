@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use anyhow::Context;
 use clap::{Arg, ArgMatches};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -7,12 +8,34 @@ use std::io::Write;
 use std::process;
 use std::process::Command;
 use xlsynth_aug_opt::AugOptOptions;
-use xlsynth_pir::ir::{IrFormat, Package};
+use xlsynth_pir::ir::{IrFormat, MemberType, Package, PackageMember};
 use xlsynth_pir::ir_emit::{GeneratedIr, format_generated_ir};
 use xlsynth_pir::ir_parser;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
+
+/// Selects the declared block top or the only block when there is no block top.
+pub fn select_block_top<'a>(
+    package: &'a Package,
+    explicit: Option<&'a String>,
+) -> anyhow::Result<&'a str> {
+    if let Some(name) = explicit {
+        return Ok(name);
+    }
+    if let Some((name, MemberType::Block)) = &package.top {
+        return Ok(name);
+    }
+    let mut blocks = package.members.iter().filter_map(|member| match member {
+        PackageMember::Block(block) => Some(block.name.as_str()),
+        PackageMember::Function(_) => None,
+    });
+    let first = blocks.next().context("package contains no blocks")?;
+    if blocks.next().is_some() {
+        anyhow::bail!("package has multiple blocks and no block top; specify --top");
+    }
+    Ok(first)
+}
 
 /// Shared by commands that write IR on stdout or as a file.
 pub fn ir_output_args() -> [Arg; 2] {
