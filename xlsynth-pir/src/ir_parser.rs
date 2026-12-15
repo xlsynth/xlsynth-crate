@@ -252,10 +252,12 @@ enum WrappedExtensionSpec {
     },
 }
 
+pub(crate) const PIR_EXTENSION_MARKER: &str = "xlsynth_pir_ext=";
+
 fn parse_wrapped_extension_spec_from_template(
     template: &str,
 ) -> Result<Option<WrappedExtensionSpec>, ParseError> {
-    let Some(marker_start) = template.find("xlsynth_pir_ext=") else {
+    let Some(marker_start) = template.find(PIR_EXTENSION_MARKER) else {
         return Ok(None);
     };
     let metadata_end = template[marker_start..]
@@ -900,7 +902,10 @@ fn convert_ffi_invokes_to_extension_ops_in_graph(
     Ok(())
 }
 
-fn convert_ffi_invokes_to_extension_ops(pkg: &mut ir::Package) -> Result<(), ParseError> {
+/// Lift generated extension helpers after parsing either PIR or an XLS dump.
+pub(crate) fn convert_ffi_invokes_to_extension_ops(
+    pkg: &mut ir::Package,
+) -> Result<(), ParseError> {
     let mut wrappers: BTreeMap<String, WrappedExtensionSpec> = BTreeMap::new();
     for member in &pkg.members {
         let PackageMember::Function(f) = member else {
@@ -4148,6 +4153,20 @@ impl Parser {
         self.parse_block_with_attributes(attrs)
     }
 
+    /// Parse a standalone block, retaining its optional `top` marker.
+    pub fn parse_block_with_top(&mut self) -> Result<(Block, bool), ParseError> {
+        let attrs = self.parse_outer_attributes()?;
+        let is_top = self.try_drop_keyword("top");
+        self.drop_whitespace_and_comments();
+        let block = self.parse_block_with_attributes(attrs)?;
+        if !self.at_eof() {
+            return Err(ParseError::new(
+                "unexpected text after standalone block".into(),
+            ));
+        }
+        Ok((block, is_top))
+    }
+
     /// Parses a block and attaches attributes preceding its declaration.
     pub fn parse_block_with_outer(
         &mut self,
@@ -4349,6 +4368,12 @@ impl Parser {
             });
         }
         Ok(block)
+    }
+
+    /// Distinguish a package from standalone IR after leading comments.
+    pub fn starts_with_package(&mut self) -> bool {
+        self.drop_whitespace_and_comments();
+        self.peek_keyword_is("package")
     }
 
     /// Parses a package, recovering native PIR extension ops from their FFI

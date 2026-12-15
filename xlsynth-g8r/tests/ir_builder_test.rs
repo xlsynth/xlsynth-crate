@@ -6,8 +6,7 @@ use std::collections::BTreeMap;
 
 use rand::{SeedableRng, rngs::StdRng};
 use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
-use xlsynth_pir::desugar_extensions::emit_package_as_xls_ir_text;
-use xlsynth_pir::ir::{self, NodePayload, Type, Unop};
+use xlsynth_pir::ir::{self, IrFormat, NodePayload, Type, Unop};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::libxls_bridge::{value_from_libxls, value_to_libxls};
@@ -424,7 +423,7 @@ fn all_builder_extensions_match_desugared_xls() {
                 .to_string(),
             text
         );
-        let xls_text = emit_package_as_xls_ir_text(&package).unwrap();
+        let xls_text = package.emit_ir(IrFormat::XLS_COMPATIBLE).unwrap();
         check_with_xls_text(&package, &xls_text, &bit_samples(width, 8));
     }
 }

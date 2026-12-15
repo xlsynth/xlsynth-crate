@@ -221,6 +221,59 @@ fn main(count: bits[2] id=3) -> bits[2] {
 }
 
 #[test]
+fn ir_mcmc_output_lowering_preserves_costing_and_replay() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    std::fs::write(
+        root.join("carry.ir"),
+        r#"package arithmetic
+
+top fn carry(lhs: bits[8] id=1, rhs: bits[8] id=2, cin: bits[1] id=3) -> bits[1] {
+  ret result: bits[1] = ext_carry_out(lhs, rhs, cin, id=4)
+}
+"#,
+    )?;
+    for (lowering, functions) in [("desugar", 1), ("as-ffi", 2)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .current_dir(root)
+            .args([
+                "ir-mcmc-opt",
+                "carry.ir",
+                "--iters=0",
+                "--threads=2",
+                "--checkpoint-iters=0",
+                "--progress-iters=0",
+                "--formal-oracle=false",
+                "--extension-costing-mode=preserve",
+                "--ir-format=xls-compatible",
+                "--extension-lowering",
+                lowering,
+                "--output",
+                lowering,
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let out = root.join(lowering);
+        for file in ["orig.ir", "orig.opt.ir", "best.ir", "best.opt.ir"] {
+            let text = std::fs::read_to_string(out.join(file))?;
+            let pkg = xlsynth::IrPackage::parse_ir(&text, None)?;
+            assert_eq!(pkg.get_functions()?.len(), functions, "{file}\n{text}");
+        }
+        let replay = std::fs::read_to_string(out.join("winning-lineage/states/origin.ir"))?;
+        assert!(replay.contains("ext_carry_out("), "{replay}");
+    }
+    assert_eq!(
+        std::fs::read(root.join("desugar/best.g8r"))?,
+        std::fs::read(root.join("as-ffi/best.g8r"))?,
+    );
+    Ok(())
+}
+
+#[test]
 fn test_ir_mcmc_opt_verify_origin_alignment_matches_canonical_flow() {
     run_ir_mcmc_opt_verify_origin_alignment("g8r-post-and-nodes-times-depth", &[]);
 }

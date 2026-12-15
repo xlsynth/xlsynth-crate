@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::desugar_extensions::{
-    ExtensionEmitMode, desugar_extensions_in_fn, emit_package_with_extension_mode,
-};
-use xlsynth_pir::ir::{Fn, NodePayload};
+use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
+use xlsynth_pir::ir::{Fn, IrFormat, NodePayload};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::math::ceil_log2;
@@ -77,7 +75,8 @@ fn ext_clz_round_trips_via_ffi_wrapped_text() {
         let mut p = Parser::new(&ir);
         p.parse_and_validate_package().expect("parse/validate")
     };
-    let wrapped = emit_package_with_extension_mode(&pkg, ExtensionEmitMode::AsFfiFunction)
+    let wrapped = pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .expect("emit ffi-wrapped text");
     assert!(
         wrapped.contains("#[ffi_proto(\"\"\""),
@@ -109,8 +108,9 @@ fn ext_clz_round_trips_via_ffi_wrapped_text() {
     );
     assert_eq!(get_ext_clz_count(wrapped_f), 1);
 
-    let rewrapped =
-        emit_package_with_extension_mode(&wrapped_pkg, ExtensionEmitMode::AsFfiFunction).unwrap();
+    let rewrapped = wrapped_pkg
+        .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
+        .unwrap();
     assert_eq!(rewrapped, wrapped);
 }
 

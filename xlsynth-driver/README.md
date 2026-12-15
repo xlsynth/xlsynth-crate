@@ -21,6 +21,57 @@ cargo run -p xlsynth-driver -- dslx2sv-types \
 
 For a full list of options, run `xlsynth-driver <subcommand> --help`.
 
+## IR output formats
+
+All commands that write IR to stdout or to files default to PIR. The
+output options apply after the command's transformation. They do not
+change which input dialects a command can read.
+
+| Output options | Result |
+| --- | --- |
+| `--ir-format=pir` (default) | Preserve PIR extension operations and metadata. |
+| `--ir-format=xls-compatible` | Expand supported extensions into ordinary XLS nodes. |
+| `--ir-format=xls-compatible --extension-lowering=as-ffi` | Generate calls to FFI helpers so PIR can recover the operations after XLS optimization. |
+
+`--extension-lowering=desugar` is the default for XLS-compatible output.
+Both strategies require `--ir-format=xls-compatible` and reject external
+block bindings and bidirectional nets. A standalone block that needs FFI
+helpers must be emitted as part of a package.
+
+For example, convert a PIR package for use with XLS and then recover
+the extension operations.
+
+```sh
+xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible \
+  --extension-lowering=as-ffi > wrapped.ir
+xlsynth-driver ir-round-trip wrapped.ir --ir-format=pir > recovered.pir
+```
+
+When the next step uses upstream XLS, pass `--ir-format=xls-compatible`
+to the producing command. To convert an existing PIR file, run
+`xlsynth-driver ir-round-trip design.pir --ir-format=xls-compatible > design.ir`.
+
+`--extension-lowering` controls how the driver converts PIR operations to
+XLS. Both XLS strategies emit functions before their callers, followed by
+blocks in their original child-before-parent order. PIR preserves declaration
+order.
+
+When libxls or an upstream tool produces native XLS IR, `--ir-format=xls-compatible`
+passes the dump through unchanged, including existing FFI helpers. For example,
+`ir2opt wrapped.ir --top=main --ir-format=xls-compatible` keeps the helpers
+even with `--extension-lowering=desugar`. PIR output recovers the original
+extension operations. To explicitly expand those helpers, run
+`ir-round-trip wrapped.ir --ir-format=xls-compatible`. With `--aug-opt=true`,
+the optimizer returns PIR, so the requested lowering applies.
+
+Conversion uses the PIR parser for functions and blocks. For pipeline
+block dumps, `--output_block_ir_path` requires a toolchain with `codegen_main`.
+
+Only generated IR results are formatted. Input copies, replay state,
+temporary compiler files and cost measurements keep their original
+representation. The separate `ir-mcmc-opt --extension-costing-mode`
+option controls how optimization candidates are scored.
+
 ## Subcommands
 
 ### `ir-equiv`
@@ -434,7 +485,7 @@ xlsynth-driver gv2block \
 
 ### `bx2ir`: BX to Block IR
 
-Compiles a `.bx` file to an XLS block IR package on stdout. A BX pipeline
+Compiles a `.bx` file to a block IR package on stdout. A BX pipeline
 declares the registers between stages and can use blocks and functions from BX
 libraries or call imported DSLX functions for the combinational work. The emitted
 blocks inline function calls recursively and preserve block instances and registers.
@@ -458,6 +509,9 @@ xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
 xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 ```
 
+- `--ir-format=pir` (default) preserves PIR extensions. Use
+  `--ir-format=xls-compatible` for upstream XLS tools. This lowers
+  supported extensions and reports an error for unsupported constructs.
 - `--source-positions` records standard XLS file numbers and node positions.
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
@@ -843,7 +897,7 @@ steps individually. The standalone `ir2g8r` step requires registered child
 blocks with explicit clock ports to use the top block's clock port name.
 
 ```shell
-xlsynth-driver bx2ir mul_inc.bx > mul_inc.ir
+xlsynth-driver bx2ir mul_inc.bx --ir-format=xls-compatible > mul_inc.ir
 xlsynth-driver ir2opt mul_inc.ir --top mul_inc > mul_inc.opt.ir
 xlsynth-driver ir2g8r mul_inc.opt.ir > mul_inc.g8r
 xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
@@ -2498,7 +2552,10 @@ xlsynth-driver g8r-critical-path-table my_module.g8r my_module.ir --group-by-opc
 
 ### `ir-round-trip`
 
-Parses an IR file and writes it back to stdout. Useful for validating round-trip stability and (optionally) removing position metadata.
+Parses a package or standalone block and writes it back to stdout. The
+[IR output formats](#ir-output-formats) control how to emit the parsed IR.
+For packages, parsing recovers generated FFI wrappers before applying the
+selected format.
 
 - Positional arguments: `<ir_input_file>`
 - Option:

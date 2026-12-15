@@ -407,7 +407,14 @@ pub block adder(a: u8, b: u8) -> Sum {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "adder.bx"])?;
+    assert_eq!(
+        ir,
+        stdout(root, &["bx2ir", "adder.bx", "--ir-format=xls-compatible"])?
+    );
     xlsynth::IrPackage::parse_ir(&ir, None)?;
+    let pir = stdout(root, &["bx2ir", "adder.bx", "--ir-format=pir"])?;
+    Parser::new(&pir).parse_and_verify_package()?;
+    assert_eq!(pir, ir);
     fs::write(root.join("adder.ir"), ir)?;
     let sv = stdout(root, &["block2sv", "adder.ir"])?;
     let module = compile_combo_module(&sv).unwrap();

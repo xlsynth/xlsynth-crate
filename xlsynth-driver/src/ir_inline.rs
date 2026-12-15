@@ -2,6 +2,7 @@
 
 use clap::ArgMatches;
 use std::path::PathBuf;
+use xlsynth_pir::ir_emit::GeneratedIr;
 use xlsynth_pir::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text};
 
 use crate::toolchain_config::ToolchainConfig;
@@ -40,5 +41,5 @@ pub fn handle_ir_inline(matches: &ArgMatches, config: &Option<ToolchainConfig>) 
         std::process::exit(2);
     });
 
-    println!("{output_text}");
+    crate::common::write_generated_ir(matches, GeneratedIr::Pir(&output_text));
 }
