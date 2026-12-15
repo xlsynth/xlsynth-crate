@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_lru_block::br_flow_mux_lru;
+
+#[test]
+block singleton_passes_ready_while_idle() {
+    reg valid: bool;
+    reg ready: bool;
+    reg data: u8;
+    let mux = br_flow_mux_lru<1, 8>(valid, [data], ready);
+    tick!(rst: true);
+    valid := false;
+    ready := true;
+    data := 0xab;
+    assert_eq(mux.push_ready, true);
+    assert_eq(mux.pop_valid_unstable, false);
+    assert_eq(mux.pop_data_unstable, 0xab);
+    tick!();
+    valid := true;
+    ready := false;
+    data := 0xcd;
+    assert_eq(mux.push_ready, false);
+    assert_eq(mux.pop_valid_unstable, true);
+    assert_eq(mux.pop_data_unstable, 0xcd);
+    tick!();
+    ready := true;
+    assert_eq(mux.push_ready, true);
+    assert_eq(mux.pop_data_unstable, 0xcd);
+}
+
+// Each row gives push_valid, pop_ready, expected push_ready and the live word.
+const CYCLES: (u3, bool, u3, u8)[10] = [
+    (0b000, true,  0b111, 0),
+    // Lane two stays valid. Lane one arrives during the stall and lane
+    // zero preempts both just as ready returns. Only lane zero transfers.
+    (0b100, false, 0b000, 0xc2),
+    (0b110, false, 0b000, 0xb1),
+    (0b111, true,  0b001, 0xa0),
+    (0b110, true,  0b010, 0xb1),
+    // Two competing pops exhaust lane two's wait bound. Another stall
+    // preserves its offer, then it wins the third pop.
+    (0b100, false, 0b000, 0xc2),
+    (0b100, true,  0b100, 0xc2),
+    // The order is back to 0, 1, 2. Idle lanes ahead of the winner see ready.
+    (0b100, true,  0b111, 0xc2),
+    (0b010, true,  0b011, 0xb1),
+    (0b111, true,  0b001, 0xa0),
+];
+
+#[test]
+block idle_readiness_and_stalled_preemption() {
+    reg valid: u3;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let mux = br_flow_mux_lru<3, 8>(valid, data, ready);
+    tick!(rst: true);
+    for (requests, pop_ready, expected_ready, word) in CYCLES {
+        valid := requests;
+        ready := pop_ready;
+        assert_eq(mux.push_ready, expected_ready);
+        assert_eq(mux.pop_valid_unstable, requests != 0);
+        assert_eq(mux.pop_data_unstable, word);
+        tick!();
+    }
+    // After serving zero, two leads one. Reset restores lower-index priority.
+    assert_eq(mux.push_ready, 0b100);
+    tick!(rst: true);
+    assert_eq(mux.push_ready, 0b001);
+}
