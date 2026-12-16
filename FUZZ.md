@@ -1100,6 +1100,14 @@ catches differences in feedback, load enables, reset behavior, and output
 timing, including updates to registers that never reach an output.
 [Run the Vastly differential target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_vastly_sequential_equiv).
 
+### xlsynth-codegen/fuzz/fuzz_targets/fuzz_codegen_counted_for_array_updates.rs
+
+Compares a bounded `counted_for` that updates an array in PIR with the unrolled
+SystemVerilog simulated by Vastly. Checking the entire array exposes incorrect
+induction values, out-of-bounds writes and miscopied packed ranges. A fully
+constant update path must not generate a loop over the array.
+[Run the loop target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_counted_for_array_updates).
+
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_ext_nary_add_gatify_equiv.rs
 
 Generates a one-function PIR package whose return value is an `ext_nary_add`

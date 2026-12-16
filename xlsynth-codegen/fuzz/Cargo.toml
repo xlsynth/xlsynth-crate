@@ -81,6 +81,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_codegen_counted_for_array_updates"
+path = "fuzz_targets/fuzz_codegen_counted_for_array_updates.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_codegen_port_type_semantics"
 path = "fuzz_targets/fuzz_codegen_port_type_semantics.rs"
 test = false
