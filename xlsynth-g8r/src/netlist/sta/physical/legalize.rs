@@ -2,7 +2,7 @@
 
 //! Deterministic nearest-site legalization of movable cells.
 
-use super::grid::{FREE, Pose};
+use super::grid::{BLOCKED, FREE, Pose};
 use super::layout::{MoveMode, MoveUndo};
 use super::{Placement, Point};
 use anyhow::{Result, ensure};
@@ -122,5 +122,82 @@ impl Placement {
             );
         }
         Ok(())
+    }
+
+    /// Move following or preceding neighbors just far enough to make room.
+    /// Multi-row neighbors and fixed obstacles stop a horizontal shift.
+    fn push_chain(&self, i: usize, mut p: Pose, right: bool) -> Option<Vec<(usize, Pose)>> {
+        let old = self.layout.poses[i];
+        let f = self.footprint(p.cell);
+        let before = self.footprint(old.cell);
+        if f.height != 1 || before.height != 1 {
+            return None;
+        }
+        // Keep the opposite edge fixed. The two cursors track the original
+        // row boundary and its new location after compaction.
+        let end = old.x + before.width;
+        let (mut read, mut edge) = if right {
+            (end, old.x + f.width)
+        } else {
+            p.x = end.checked_sub(f.width)?;
+            (old.x, p.x)
+        };
+        let row = self.layout.row(p.y, self.grid.width);
+        let mut moves = vec![(i, p)];
+        // Once the moved edge coincides with the old edge, every
+        // subsequent footprint is unchanged and need not enter the journal.
+        while read != edge {
+            let column = if right { read } else { read.checked_sub(1)? };
+            let Some(&next) = row.get(column) else { break };
+            let gap = if right {
+                read.saturating_sub(edge)
+            } else {
+                edge.saturating_sub(read)
+            };
+            if next == BLOCKED || gap >= self.grid.min_gap {
+                break;
+            }
+            if next == FREE {
+                read = if right { read + 1 } else { read - 1 };
+                continue;
+            }
+            let mut q = self.layout.poses[next];
+            let other = self.footprint(q.cell);
+            if other.height != 1 || moves.len() > 16 {
+                return None;
+            }
+            if right {
+                read = q.x + other.width;
+                q.x = edge;
+                edge += other.width;
+            } else {
+                read = q.x;
+                edge = edge.checked_sub(other.width)?;
+                q.x = edge;
+            }
+            moves.push((next, q));
+        }
+        (moves.len() > 1).then_some(moves)
+    }
+
+    /// First retain the old origin and orientation. Then try compacting
+    /// either side and finally permit a bounded row change.
+    pub(super) fn repair(&mut self, i: usize, cell: usize) -> Option<MoveUndo> {
+        if self.instances[i].fixed.is_some() {
+            return None;
+        }
+        let old = self.layout.poses[i];
+        let p = Pose { cell, ..old };
+        if let Some(undo) = self.attempt(&[(i, p)], MoveMode::Relocate) {
+            return Some(undo);
+        }
+        for right in [true, false] {
+            if let Some(chain) = self.push_chain(i, p, right)
+                && let Some(undo) = self.attempt(&chain, MoveMode::Relocate)
+            {
+                return Some(undo);
+            }
+        }
+        self.nearest(i, cell, [old.x, old.y], MoveMode::Relocate)
     }
 }

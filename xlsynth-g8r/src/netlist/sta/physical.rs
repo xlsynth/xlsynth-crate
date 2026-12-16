@@ -11,11 +11,13 @@
 //! instance needs. A `Pose` selects the master, lower-left site and
 //! orientation for one instance.
 
+use super::{EdgeLoadCapacitance, is_sequential_boundary_cell};
 use crate::liberty_model::Library;
+use crate::netlist::normalized::NormalizedBitIndex;
 use crate::netlist::parse::{Net, NetlistModule, PortDirection};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use string_interner::{StringInterner, backend::StringBackend, symbol::SymbolU32};
 
 mod binding;
@@ -40,6 +42,17 @@ type Point = [f64; 2];
 type Rect = [f64; 4];
 type Interner = StringInterner<StringBackend<SymbolU32>>;
 
+/// Shared final load term, after receiver pins and external loads.
+pub(super) fn add_wire_load(cap: &mut EdgeLoadCapacitance, wire: f64) -> Result<()> {
+    cap.rise += wire;
+    cap.fall += wire;
+    ensure!(
+        cap.rise.is_finite() && cap.fall.is_finite(),
+        "physical output load overflows"
+    );
+    Ok(())
+}
+
 /// Metrics from the verified state, independent of requested file formats.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlacementReport {
@@ -56,6 +69,10 @@ pub struct PlacementReport {
     /// Wire-only capacitance of the same nets, excluding receiver and external
     /// loads.
     pub wire_capacitance_ff: f64,
+    /// Resize attempts blocked by a fixed instance or lack of a legal site.
+    pub infeasible_trials: usize,
+    /// Neighbor displacements in accepted resize trials, counting repeat moves.
+    pub committed_neighbor_moves: usize,
     /// Number of committed local moves, including in-place mirrors.
     pub refinement_moves: usize,
 }
@@ -131,6 +148,8 @@ pub struct Placement {
     wires: Vec<Wire>,
     layout: Layout,
     wire_caps: Vec<f64>,
+    infeasible_trials: usize,
+    committed_neighbor_moves: usize,
     refinement_moves: usize,
 }
 
@@ -139,6 +158,12 @@ pub struct Placement {
 pub(in crate::netlist) struct PhysicalUndo {
     moves: MoveUndo,
     caps: Vec<(usize, f64)>,
+}
+
+impl PhysicalUndo {
+    pub(in crate::netlist) fn bits(&self) -> impl Iterator<Item = NormalizedBitIndex> + '_ {
+        self.caps.iter().map(|&(i, _)| NormalizedBitIndex::new(i))
+    }
 }
 
 impl Placement {
@@ -158,6 +183,53 @@ impl Placement {
         design.refinement_moves = design.refinement()?.len();
         design.verify()?;
         Ok(design)
+    }
+
+    /// Check eligible substitutes up front. A missing LEF is an input error,
+    /// whereas an occupied site is a normal rejected search candidate.
+    pub(in crate::netlist) fn check_alternatives<'a>(
+        &self,
+        library: &Library,
+        resize_registers: bool,
+        alternatives: impl Fn(usize) -> &'a [usize],
+    ) -> Result<()> {
+        // Collect each used master and the union of its connected pins
+        // once. Scanning the entire clock net for every flop is quadratic.
+        let mut required = BTreeMap::<usize, BTreeSet<&str>>::new();
+        for (i, inst) in self.instances.iter().enumerate() {
+            let cell = self.layout.poses[i].cell;
+            if inst.fixed.is_none()
+                && (resize_registers || !is_sequential_boundary_cell(&library.cells[cell]))
+            {
+                required.entry(cell).or_default();
+            }
+        }
+        for pin in self.wires.iter().flat_map(|w| &w.pins) {
+            let cell = self.layout.poses[pin.instance].cell;
+            if self.instances[pin.instance].fixed.is_none()
+                && let Some(pins) = required.get_mut(&cell)
+            {
+                pins.insert(&pin.name);
+            }
+        }
+        for (cell, pins) in required {
+            for &alt in alternatives(cell) {
+                let name = &library.cells[alt].name;
+                let shape = self.shapes[alt]
+                    .as_ref()
+                    .with_context(|| format!("missing LEF master for resize alternative {name}"))?;
+                self.grid
+                    .footprint(&shape.geometry)
+                    .with_context(|| format!("resize alternative {name}"))?;
+                for &pin in &pins {
+                    ensure!(
+                        shape.geometry.pins.contains_key(pin),
+                        "missing rectangular LEF pin geometry for resize alternative {name}.{pin}"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     fn shape(&self, cell: usize) -> &Shape {
@@ -229,6 +301,10 @@ impl Placement {
         Ok(())
     }
 
+    pub(in crate::netlist) fn caps(&self) -> &[f64] {
+        &self.wire_caps
+    }
+
     /// Refresh each affected net once and save only loads that changed.
     fn refresh(&mut self, moves: MoveUndo) -> Result<PhysicalUndo> {
         let mut nets = BTreeSet::new();
@@ -255,12 +331,42 @@ impl Placement {
         Ok(undo)
     }
 
+    pub(in crate::netlist) fn try_resize(
+        &mut self,
+        instance: usize,
+        cell: usize,
+    ) -> Result<Option<PhysicalUndo>> {
+        let Some(moves) = self.repair(instance, cell) else {
+            self.infeasible_trials += 1;
+            return Ok(None);
+        };
+        self.refresh(moves).map(Some)
+    }
+
     /// Restore the layout and wire loads from before this edit.
     pub(in crate::netlist) fn rollback(&mut self, undo: PhysicalUndo) {
         self.restore(undo.moves);
         for (net, cap) in undo.caps {
             self.wire_caps[net] = cap;
         }
+    }
+
+    pub(in crate::netlist) fn commit_refinement(&mut self, moves: usize) {
+        self.refinement_moves += moves;
+    }
+
+    pub(in crate::netlist) fn commit(&mut self, undo: PhysicalUndo) {
+        self.committed_neighbor_moves += undo.moves.poses.len().saturating_sub(1);
+    }
+
+    /// Check that each instance uses the same master in placement and STA.
+    pub(in crate::netlist) fn verify_cells(&self, cells: &[usize]) -> Result<()> {
+        let placed = self.layout.poses.iter().map(|p| p.cell);
+        ensure!(
+            placed.eq(cells.iter().copied()),
+            "placement and timing masters disagree"
+        );
+        Ok(())
     }
 
     /// Check constraints and recompute all normalized wire capacitances.
@@ -288,6 +394,8 @@ impl Placement {
             estimated_nets: self.wires.iter().filter(|w| w.estimated()).count(),
             tree_length_um: wire_capacitance_ff / self.ff_per_um,
             wire_capacitance_ff,
+            infeasible_trials: self.infeasible_trials,
+            committed_neighbor_moves: self.committed_neighbor_moves,
             refinement_moves: self.refinement_moves,
         }
     }
