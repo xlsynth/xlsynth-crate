@@ -54,7 +54,7 @@ pub fn compare_block(
     init: RegisterInit,
     clocks: &[Vec<IrValue>],
     expected_error: impl Fn(&BlockEvalError) -> bool,
-) {
+) -> CompiledBlock {
     let interpreter = BlockEvaluator::prepare(package, top)
         .unwrap_or_else(|e| panic!("interpreter preparation failed: {e}\n{package}"));
     let compiled = CompiledBlock::compile(package, top)
@@ -134,6 +134,7 @@ pub fn compare_block(
             "tick: {context}"
         );
     }
+    compiled
 }
 
 /// Decode a synchronous block and a reproducible sequence of register and input

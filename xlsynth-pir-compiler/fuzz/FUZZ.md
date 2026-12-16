@@ -143,7 +143,7 @@ of its sole array parameter. Lengths range from 64 to 128 elements.
 Width profiles start at 1 bit and cap at 16, 128, 256 or 512 bits.
 Input and result widths can differ. The [generator](src/map.rs) samples
 all 32 operation kinds in the bit-sliced emitter. It draws another body
-if too few operations count toward the batching threshold. Selects use
+if the body falls outside the JIT’s batching budget. Selects use
 one selector bit and two cases. Multiply operands are at most 8 bits to
 keep the proofs tractable. The 16-bit profile also samples unequal
 operand widths and truncated or widened products up to 16 bits.
@@ -184,7 +184,7 @@ the caller and callee.
 
 Fuzzing and replay require a batched caller on x86-64 and AArch64 when
 the compiler exposes the batch runner. Otherwise they accept scalar maps.
-The compiler in this tree emits scalar maps. Add `--require-batched` to
+Add `--require-batched` to
 `--maps` to fail on scalar fallback regardless of compiler or host support.
 
 ```sh
@@ -288,6 +288,28 @@ Main additional failure modes surfaced:
   dynamic bit updates, encoding operations, or extension operations.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.
+
+## `fuzz_pir_batch_eval_equiv`
+
+Run from `xlsynth-pir-compiler`.
+
+```sh
+cargo +nightly fuzz run --sanitizer none fuzz_pir_batch_eval_equiv -- -max_len=8
+```
+
+The input block contains two calls per lane, with 64 to 128 lanes. The first
+call takes the lane input and saved state. Its result drives the output and
+feeds the second call, whose result becomes the next state. The JIT must
+find two groups of independent calls. On supported hosts the test checks
+that both groups use bit-sliced kernels.
+
+The first two bytes select the lane count and width (2 to 65 bits). The
+next six seed the arithmetic, initial state and eight clocks of inputs.
+The interpreter executes the original calls. Both compiled `step` and
+persistent `tick` must match its outputs and committed registers every
+clock. This exercises the native packing and unpacking that the
+[direct map proof](#direct-maps) trusts. A 67-lane block, for example,
+must put the last three results back in the correct lanes.
 
 ## `fuzz_pir_block_compiler_eval_equiv`
 

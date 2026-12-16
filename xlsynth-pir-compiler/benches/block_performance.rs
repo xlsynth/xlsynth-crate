@@ -142,6 +142,95 @@ fn pipeline(width: usize, words: usize, stages: usize) -> Fixture {
     }
 }
 
+/// Each byte holds two sign-magnitude nibbles. A lane produces eight signed
+/// products. Independent invokes let the JIT group lanes without a source map.
+fn packed_products(lanes: usize) -> Fixture {
+    let mut ir = String::from(
+        r#"package products
+fn products(x: bits[64] id=1) -> bits[64] {
+"#,
+    );
+    let mut id = 2;
+    let mut results = Vec::new();
+    for i in 0..8 {
+        let offset = 8 * i;
+        for (name, start, width) in [
+            ("a", offset, 3),
+            ("sa", offset + 3, 1),
+            ("b", offset + 4, 3),
+            ("sb", offset + 7, 1),
+        ] {
+            writeln!(
+                ir,
+                "  {name}{i}: bits[{width}] = bit_slice(x, start={start}, width={width}, id={id})"
+            )
+            .unwrap();
+            id += 1;
+        }
+        writeln!(
+            ir,
+            r#"  sign{i}: bits[1] = xor(sa{i}, sb{i}, id={id})
+  mag{i}: bits[8] = umul(a{i}, b{i}, id={})
+  neg{i}: bits[8] = neg(mag{i}, id={})
+  p{i}: bits[8] = sel(sign{i}, cases=[mag{i}, neg{i}], id={})"#,
+            id + 1,
+            id + 2,
+            id + 3
+        )
+        .unwrap();
+        id += 4;
+        results.push(format!("p{i}"));
+    }
+    let bits = lanes * 64;
+    writeln!(
+        ir,
+        r#"  ret word: bits[64] = concat({}, id={id})
+}}
+top block dut(clk: clock, x: bits[{bits}], q: bits[{bits}]) {{
+  x: bits[{bits}] = input_port(name=x, id={})"#,
+        results.join(", "),
+        id + 1
+    )
+    .unwrap();
+    id += 2;
+    results.clear();
+    for lane in 0..lanes {
+        writeln!(
+            ir,
+            r#"  x{lane}: bits[64] = bit_slice(x, start={}, width=64, id={id})
+  y{lane}: bits[64] = invoke(x{lane}, to_apply=products, id={})"#,
+            64 * lane,
+            id + 1
+        )
+        .unwrap();
+        id += 2;
+        results.push(format!("y{lane}"));
+    }
+    writeln!(
+        ir,
+        r#"  y: bits[{bits}] = concat({}, id={id})
+  q: () = output_port(y, name=q, id={})
+}}"#,
+        results.join(", "),
+        id + 1
+    )
+    .unwrap();
+
+    let clocks = (0..4)
+        .map(|sample| {
+            let bytes: Vec<_> = (0..8 * lanes).map(|i| (i * 37 + sample) as u8).collect();
+            vec![IrValue::Bits(
+                xlsynth_pir::IrBits::from_le_bytes(bits, &bytes).unwrap(),
+            )]
+        })
+        .collect();
+    Fixture {
+        name: format!("packed-products-{lanes}"),
+        ir,
+        clocks,
+    }
+}
+
 fn wide_datapath(width: usize, passthrough: bool) -> Fixture {
     // Keep the native call, input, register and output shapes identical in the
     // allocation control. Only the body of the called function changes.
@@ -275,6 +364,7 @@ fn bench_blocks(c: &mut Criterion) {
         counter(32),
         pipeline(32, 4, 2),
         pipeline(64, 16, 4),
+        packed_products(64),
         wide_datapath(65, false),
         wide_datapath(129, false),
         wide_datapath(257, false),

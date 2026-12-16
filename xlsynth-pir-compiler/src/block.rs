@@ -97,6 +97,13 @@ impl CompiledBlock {
         BlockCompilation::prepare(package, top)?.compile()
     }
 
+    /// Number of map elements assigned to bit-sliced kernels at compile time.
+    /// The differential fuzzer checks this to catch a silent scalar fallback.
+    #[doc(hidden)]
+    pub fn batched_elements(&self) -> Option<usize> {
+        crate::batch::SUPPORTED.then_some(self.compiler.batched_sites)
+    }
+
     /// Data inputs in port order, including wired reset pins. The clock is
     /// implicit.
     pub fn inputs(&self) -> &[BlockEvalField] {
@@ -198,3 +205,6 @@ impl CompiledBlock {
             .check_events(assertions, assumptions, traces, covers)?)
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;
