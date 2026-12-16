@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_rr::arb_rr_init;
+use flow_mux_rr_stable::{Output, State, cursor_width, transfer};
+
+// Expose the before-state for induction. Reset gives lane zero priority
+// and empties both slots. Enabled payloads can still capture on that edge.
+pub block flow_mux_rr_stable_core<N: u32, W: u32, REGISTER_POP_READY: bool>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool)
+    -> (State<N, W, REGISTER_POP_READY>, Output<N, W>) {
+    reg last_grant: bits[cursor_width(N)] = arb_rr_init<N>() as bits[cursor_width(N)];
+    reg pop_valid: bool = false;
+    reg pop_data: bits[W];
+    reg buffer_ready: bits[REGISTER_POP_READY as u32] = true as bits[REGISTER_POP_READY as u32];
+    reg skid_data: bits[W * (REGISTER_POP_READY as u32)];
+    let state = State<N, W, REGISTER_POP_READY> {
+        last_grant, pop_valid, pop_data, buffer_ready, skid_data
+    };
+    let (output, next) = transfer<N, W, REGISTER_POP_READY>(state, push_valid, push_data, pop_ready);
+    last_grant := next.last_grant;
+    pop_valid := next.pop_valid;
+    pop_data := next.pop_data;
+    buffer_ready := next.buffer_ready;
+    skid_data := next.skid_data;
+    (state, output)
+}
+
+// Even one lane has a registered output. REGISTER_POP_READY adds a skid
+// slot and cuts the combinational path from pop_ready to push_ready.
+pub block br_flow_mux_rr_stable<N: u32 = {1}, W: u32 = {1}, REGISTER_POP_READY: bool = {false}>
+    (clk, push_valid: bits[N], push_data: bits[W][N], pop_ready: bool) -> Output<N, W> {
+    let (_, output) = flow_mux_rr_stable_core<N, W, REGISTER_POP_READY>(
+        push_valid, push_data, pop_ready);
+    output
+}

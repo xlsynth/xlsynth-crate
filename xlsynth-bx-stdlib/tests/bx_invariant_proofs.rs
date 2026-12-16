@@ -460,6 +460,15 @@ fn round_robin_flow_mux_bounds_competing_pops_across_stalls() -> Result<(), Box<
 }
 
 #[test]
+fn stable_round_robin_flow_mux_orders_words_and_bounds_waiting() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_rr_stable_invariant",
+        &["single_lane", "forward", "registered_ready"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_counts_only_accepted_transfers() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_weighted_lru_invariant",

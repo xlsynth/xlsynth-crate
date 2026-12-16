@@ -16,20 +16,12 @@ block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: boo
     let words = map(0..N, |i| (bits[N]:1 << i) ++ data[i]);
     let (last, ports) = flow_mux_rr_core<N, {N + 8}>(valid, words, ready);
     let lane = ports.pop_data_unstable[8+:bits[N]];
-    let accepted = valid & ports.push_ready;
-
-    reg previous: bits[N] = bits[N]:1 << (N - 1);
-    let pop = ready && valid != 0;
-    let expected = winner<N>(previous, valid);
-    if pop { previous := expected; }
-    let cursor = last == previous && last != 0 && (last & (last - 1)) == 0;
-    let expected_ready = if ready { eligible<N>(previous, valid) } else { bits[N]:0 };
+    let (expected, service) = check_service<N>(last, valid, ready, ports.push_ready);
     let word = for (i, word): (u32, u8) in 0..N {
         if expected[i+:u1] { data[i] } else { word }
     }(0);
-    let handshake = ports.push_ready == expected_ready && ports.pop_valid_unstable == (valid != 0) &&
-                    lane == expected && ports.pop_data_unstable as u8 == word &&
-                    accepted == (if pop { expected } else { bits[N]:0 });
+    let handshake = ports.pop_valid_unstable == (valid != 0) &&
+                    lane == expected && ports.pop_data_unstable as u8 == word;
 
     // If the old offer persists, only newly valid lanes can preempt it,
     // including on the first ready cycle. Reset cancels a pending offer.
@@ -38,21 +30,39 @@ block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: boo
     previous_valid := valid;
     stalled := if ready { 0 } else { lane };
     let arrivals = valid & !previous_valid;
-    let preemption = (stalled & valid) == 0 || lane == winner<N>(previous, stalled | arrivals);
+    let preemption = (stalled & valid) == 0 || lane == winner<N>(last, stalled | arrivals);
 
-    // Count competing pops, not cycles. Stalls freeze the count. A pop
-    // while a lane is absent can pass it by and ends its fairness window.
+    service && handshake && preemption
+}
+
+// Service is a pop for the unbuffered mux and an admission for the
+// buffered mux. The cursor follows the circular model, not the DUT's grant.
+pub block check_service<N: u32>
+    (clk, last: bits[N], valid: bits[N], ready: bool, push_ready: bits[N]) -> (bits[N], bool) {
+    reg previous: bits[N] = bits[N]:1 << (N - 1);
+    let advance = ready && valid != 0;
+    let expected = winner<N>(previous, valid);
+    if advance { previous := expected; }
+    let cursor = last == previous && last != 0 && (last & (last - 1)) == 0;
+    let expected_ready = if ready { eligible<N>(previous, valid) } else { bits[N]:0 };
+    let accepted = valid & push_ready;
+    let handshake = push_ready == expected_ready &&
+                    accepted == (if advance { expected } else { bits[N]:0 });
+
+    // Stalls freeze the count. Service while a lane is absent can skip
+    // past it and ends its fairness window.
     reg losses: bits[ceillog2(N + 1)][N] = zero!<bits[ceillog2(N + 1)][N]>();
-    if pop {
+    if advance {
         losses := map(0..N, |i| {
             if valid[i+:u1] && !accepted[i+:u1] { losses[i] + 1 } else { 0 }
         });
     }
-    for (i, ok): (u32, bool) in 0..N {
+    let bounded = for (i, ok): (u32, bool) in 0..N {
         let count = losses[i] as u32;
         let due = count == N - 1 && valid[i+:u1];
-        ok && count + ahead<N>(previous, i) < N && (!due || lane[i+:u1])
-    }(cursor && handshake && preemption)
+        ok && count + ahead<N>(previous, i) < N && (!due || expected[i+:u1])
+    }(cursor && handshake);
+    (expected, bounded)
 }
 
 #[invariant]
