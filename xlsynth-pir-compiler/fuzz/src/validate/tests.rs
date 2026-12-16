@@ -311,19 +311,22 @@ fn fields(x: bits[1] id=1) -> (bits[1], bits[17], bits[1]) {
 /// The chain gives a batch-capable JIT enough work to select its kernel.
 #[test]
 fn wide_body_and_map_prove_with_different_input_and_output_strides() {
-    let mut body = String::from("package wide\nfn body(x0: bits[257] id=1) -> bits[321] {\n");
+    let mut body = String::from(
+        "package wide\nfn body(x: bits[257] id=1) -> bits[321] {\n  x0: bits[8] = bit_slice(x, start=0, width=8, id=2)\n",
+    );
     for i in 1..=33 {
         body.push_str(&format!(
-            "  x{i}: bits[257] = reverse(x{}, id={})\n",
+            "  x{i}: bits[8] = reverse(x{}, id={})\n",
             i - 1,
-            i + 1
+            i + 2
         ));
     }
     body.push_str(
-        r#"  ret wide: bits[321] = sign_ext(x33, new_bit_count=321, id=35)
+        r#"  pad: bits[64] = sign_ext(x33, new_bit_count=64, id=36)
+  ret wide: bits[321] = concat(pad, x, id=37)
 }
-top fn f(xs: bits[257][65] id=36) -> bits[321][65] {
-  ret ys: bits[321][65] = map(xs, to_apply=body, id=37)
+top fn f(xs: bits[257][65] id=38) -> bits[321][65] {
+  ret ys: bits[321][65] = map(xs, to_apply=body, id=39)
 }
 "#,
     );

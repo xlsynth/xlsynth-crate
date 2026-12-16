@@ -143,7 +143,7 @@ of its sole array parameter. Lengths range from 64 to 128 elements.
 Width profiles start at 1 bit and cap at 16, 128, 256 or 512 bits.
 Input and result widths can differ. The [generator](src/map.rs) samples
 all 32 operation kinds in the bit-sliced emitter. It draws another body
-if too few operations count toward the batching threshold. Selects use
+if the body falls outside the JIT’s batching budget. Selects use
 one selector bit and two cases. Multiply operands are at most 8 bits to
 keep the proofs tractable. The 16-bit profile also samples unequal
 operand widths and truncated or widened products up to 16 bits.
@@ -184,7 +184,7 @@ the caller and callee.
 
 Fuzzing and replay require a batched caller on x86-64 and AArch64 when
 the compiler exposes the batch runner. Otherwise they accept scalar maps.
-The compiler in this tree emits scalar maps. Add `--require-batched` to
+Add `--require-batched` to
 `--maps` to fail on scalar fallback regardless of compiler or host support.
 
 ```sh

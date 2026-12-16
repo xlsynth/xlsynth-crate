@@ -198,3 +198,6 @@ impl CompiledBlock {
             .check_events(assertions, assumptions, traces, covers)?)
     }
 }
+
+#[cfg(test)]
+mod optimization_tests;

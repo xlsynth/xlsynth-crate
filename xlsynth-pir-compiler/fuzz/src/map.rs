@@ -5,7 +5,7 @@
 
 use rand::SeedableRng;
 use rand_pcg::Pcg64;
-use xlsynth_pir::ir::{Fn, NaryOp, NodePayload, PackageMember, Type};
+use xlsynth_pir::ir::{PackageMember, Type};
 use xlsynth_pir::ir_random::{
     EntropySource, GeneratedPackage, GenerationError, OperationSet, RandomFnOptions,
     RandomOperation as Op, RngEntropy, StopPolicy, generate_map_package,
@@ -51,29 +51,6 @@ pub(crate) const OPERATIONS: &[Op] = &[
     Op::Sel,
 ];
 
-/// Screen out bodies below the compiler's batching threshold. This only
-/// shapes the sample. The proof independently checks the emitted caller.
-fn enough_work(f: &Fn) -> bool {
-    let limbs =
-        f.get_node_ty(f.params[0]).bit_count().div_ceil(64) + f.ret_ty.bit_count().div_ceil(64);
-    let work = f
-        .nodes
-        .iter()
-        .filter(|node| {
-            !matches!(
-                node.payload,
-                NodePayload::Nil
-                    | NodePayload::Param
-                    | NodePayload::Literal(_)
-                    | NodePayload::BitSlice { .. }
-                    | NodePayload::Nary(NaryOp::Concat, _)
-                    | NodePayload::ZeroExt { .. }
-            )
-        })
-        .count();
-    work >= 12.max(3 * limbs)
-}
-
 /// Wider bodies need more work to amortize transposing multiple limbs.
 /// Narrow bodies also vary the product width independently of both inputs.
 pub(crate) fn generate(seed: u64) -> Result<GeneratedPackage, GenerationError> {
@@ -85,7 +62,7 @@ pub(crate) fn generate(seed: u64) -> Result<GeneratedPackage, GenerationError> {
         6 => (256, 64),
         _ => (512, 112),
     };
-    let options = RandomFnOptions {
+    let mut options = RandomFnOptions {
         max_bit_width,
         max_nodes,
         allow_arrays: false,
@@ -97,9 +74,20 @@ pub(crate) fn generate(seed: u64) -> Result<GeneratedPackage, GenerationError> {
         ..RandomFnOptions::default()
     };
     let width = 1 + (source.take_u64() % options.max_bit_width as u64) as usize;
-    // A draw with many slices can fall below the cutoff even with these
-    // budgets. Retry from the same entropy stream before invoking the JIT.
-    for _ in 0..8 {
+    // Keep the input width and array length fixed. If wide values repeatedly
+    // exceed the batch budget, sample without extensions, concatenations and
+    // carry chains. The proof checks the actual lowering independently.
+    for attempt in 0..128 {
+        if attempt == 8 {
+            options.enabled_operations =
+                OperationSet::new(OPERATIONS.iter().copied().filter(|op| {
+                    !matches!(
+                        op,
+                        Op::Add | Op::Sub | Op::ZeroExt | Op::SignExt | Op::Concat
+                    )
+                }))
+                .with_binary_selects();
+        }
         let generated = generate_map_package(
             &mut source,
             &options,
@@ -110,11 +98,11 @@ pub(crate) fn generate(seed: u64) -> Result<GeneratedPackage, GenerationError> {
         let PackageMember::Function(body) = &generated.package.members[0] else {
             unreachable!("map body precedes its caller")
         };
-        if enough_work(body) {
+        if xlsynth_pir_compiler::is_batch_candidate(body) {
             return Ok(generated);
         }
     }
     Err(GenerationError::Construction(format!(
-        "seed {seed} produced no map with enough work for batching"
+        "seed {seed} produced no body within the batching budget"
     )))
 }
