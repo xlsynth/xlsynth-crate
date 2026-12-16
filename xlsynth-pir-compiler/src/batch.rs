@@ -116,7 +116,6 @@ pub(super) fn form_maps(
 #[derive(Default)]
 pub(super) struct Kernels {
     ids: HashMap<String, FuncId>,
-    #[cfg(test)]
     pub sites: usize,
 }
 
@@ -137,7 +136,7 @@ impl Kernels {
         for (_, body, count) in planned.plans.values().flat_map(maps) {
             *calls.entry(body).or_insert(0) += count;
         }
-        for (body, _count) in calls {
+        for (body, count) in calls {
             let callee = &planned.plans[body];
             if !eligible(callee.function) {
                 continue;
@@ -151,10 +150,7 @@ impl Kernels {
                     .map_err(|e| CompilerError::Backend(e.to_string()))?;
             }
             kernels.ids.insert(body.to_owned(), id);
-            #[cfg(test)]
-            {
-                kernels.sites += _count;
-            }
+            kernels.sites += count;
         }
         Ok(kernels)
     }

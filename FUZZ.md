@@ -1082,6 +1082,14 @@ Primarily tests:
 - Generated IR text remains parseable and executable across the C++ and PIR interpreters
 - Arbitrary generated ops and value shapes behave identically in both interpreters across mixed random and autocov-selected inputs
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_batch_eval_equiv.rs
+
+Compiles two waves of independent calls and runs the generated code against
+the original PIR block interpreter. This checks automatic map formation,
+argument packing and result order, including partial batches. On hosts that
+support bit-slicing, falling back to scalar calls fails the test.
+[Run the batch target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_batch_eval_equiv).
+
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
 
 Runs random PIR blocks through Cranelift and the PIR block interpreter with

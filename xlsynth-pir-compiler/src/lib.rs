@@ -349,7 +349,6 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
-    #[cfg(test)]
     batched_sites: usize,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
@@ -594,7 +593,6 @@ impl PirFunctionCompiler {
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
-            #[cfg(test)]
             batched_sites: batches.sites,
             _code: code,
             entrypoint,

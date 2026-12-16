@@ -289,6 +289,28 @@ Main additional failure modes surfaced:
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.
 
+## `fuzz_pir_batch_eval_equiv`
+
+Run from `xlsynth-pir-compiler`.
+
+```sh
+cargo +nightly fuzz run --sanitizer none fuzz_pir_batch_eval_equiv -- -max_len=8
+```
+
+The input block contains two calls per lane, with 64 to 128 lanes. The first
+call takes the lane input and saved state. Its result drives the output and
+feeds the second call, whose result becomes the next state. The JIT must
+find two groups of independent calls. On supported hosts the test checks
+that both groups use bit-sliced kernels.
+
+The first two bytes select the lane count and width (2 to 65 bits). The
+next six seed the arithmetic, initial state and eight clocks of inputs.
+The interpreter executes the original calls. Both compiled `step` and
+persistent `tick` must match its outputs and committed registers every
+clock. This exercises the native packing and unpacking that the
+[direct map proof](#direct-maps) trusts. A 67-lane block, for example,
+must put the last three results back in the correct lanes.
+
 ## `fuzz_pir_block_compiler_eval_equiv`
 
 Run from `xlsynth-pir-compiler`.
