@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit, test_fixtures};
+use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
+
+#[test]
+fn settle_commit_matches_tick_with_reset_hold_and_simultaneous_writes() {
+    let package = Parser::new(test_fixtures::MIXED_RESET)
+        .parse_and_validate_package()
+        .unwrap();
+    let block = CompiledBlock::compile(&package, "pair").unwrap();
+    let mut split = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut direct = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+    assert!(split.commit().is_err());
+    for control in [0, 5, 7, 1, 4, 3, 2, 6, 7] {
+        let inputs = [1, 2, 4].map(|bit| IrValue::bool(control & bit != 0));
+        split
+            .settle(&[
+                IrValue::bool(true),
+                IrValue::bool(false),
+                IrValue::bool(false),
+            ])
+            .unwrap();
+        split.settle(&inputs).unwrap();
+        assert_eq!(
+            split.snapshot().unwrap().values(),
+            direct.snapshot().unwrap().values()
+        );
+        direct.tick(&inputs).unwrap();
+        split.commit().unwrap();
+        assert!(split.commit().is_err());
+        for port in 0..2 {
+            assert_eq!(split.output(port).unwrap(), direct.output(port).unwrap());
+        }
+        assert_eq!(
+            split.snapshot().unwrap().values(),
+            direct.snapshot().unwrap().values()
+        );
+    }
+
+    let saved = split.snapshot().unwrap();
+    let drives = [
+        IrValue::bool(false),
+        IrValue::bool(true),
+        IrValue::bool(false),
+    ];
+    split.settle(&drives).unwrap();
+    split.restore(&saved).unwrap();
+    assert!(split.commit().is_err());
+    split.settle(&drives).unwrap();
+    assert!(split.settle(&[]).is_err());
+    assert!(split.commit().is_err());
+    split.settle(&drives).unwrap();
+    split.tick(&drives).unwrap();
+    assert!(split.commit().is_err());
+}
+
+#[test]
+fn only_final_settle_generates_events_and_failed_commit_is_atomic() {
+    let ir = r#"package example
+top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
+  reg q(bits[1])
+  d: bits[1] = input_port(name=d, id=1)
+  en: bits[1] = input_port(name=en, id=2)
+  q: bits[1] = register_read(register=q, id=3)
+  diff: bits[1] = xor(d, q, id=4)
+  out: () = output_port(diff, name=out, id=5)
+  enabled: bits[1] = literal(value=1, id=12)
+  w: () = register_write(d, register=q, load_enable=enabled, id=6)
+  other: () = register_write(q, register=q, load_enable=en, id=7)
+  t: token = after_all(id=8)
+  check: token = assert(t, d, message="must be high", label="high", id=9)
+  hit: () = cover(d, label="seen", id=10)
+  tr: token = trace(check, d, format="d={}", data_operands=[d], verbosity=0, id=11)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let block = CompiledBlock::compile(&package, "dut").unwrap();
+    let mut dut = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let low = [IrValue::bool(false), IrValue::bool(false)];
+    let high = [IrValue::bool(true), IrValue::bool(false)];
+    let conflict = [IrValue::bool(true), IrValue::bool(true)];
+    dut.settle(&conflict).unwrap();
+    assert!(matches!(
+        dut.commit(),
+        Err(CompiledBlockError::Evaluation(
+            BlockEvalError::ConflictingWrites { .. }
+        ))
+    ));
+    assert!(dut.commit().is_err());
+    assert_eq!(dut.snapshot().unwrap().values(), &low[..1]);
+    assert_eq!(dut.output(0).unwrap(), high[0]);
+    dut.settle(&low).unwrap();
+    dut.settle(&high).unwrap();
+    let edge = dut.commit().unwrap();
+    assert!(matches!(&edge.cover_counts[..], [hit] if hit.count == 1));
+    assert!(matches!(&edge.trace_messages[..], [tr] if tr.message=="d=1"));
+    assert_eq!(dut.snapshot().unwrap().values(), &high[..1]);
+    assert_eq!(dut.output(0).unwrap(), high[0]);
+    dut.settle(&high).unwrap();
+    assert_eq!(dut.output(0).unwrap(), low[0]);
+    dut.settle(&low).unwrap();
+    assert!(matches!(
+        dut.commit(),
+        Err(CompiledBlockError::Evaluation(BlockEvalError::Runtime(_)))
+    ));
+    assert!(dut.commit().is_err());
+    assert_eq!(dut.snapshot().unwrap().values(), &high[..1]);
+}

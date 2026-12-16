@@ -89,6 +89,7 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    settled: bool,
 }
 
 impl CompiledBlock {
@@ -148,6 +149,7 @@ impl CompiledBlock {
             pointers: Vec::with_capacity(compiler.param_layouts().len()),
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            settled: false,
         })
     }
 
@@ -220,7 +222,21 @@ impl PreparedBlockInstance<'_> {
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
         self.evaluate(inputs, 0..self.inputs.len())?;
         self.publish_outputs();
+        self.settled = true;
         Ok(())
+    }
+
+    /// Advance one edge using the most recent settle, without evaluating again.
+    /// The caller must settle again if any input has changed. Each settle can
+    /// be consumed once, including on an edge error. Outputs remain pre-edge.
+    pub fn commit(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
+        if !self.settled {
+            return Err(CompilerError::InvalidArgument(
+                "commit requires a fresh successful settle".into(),
+            )
+            .into());
+        }
+        self.apply_edge(true)
     }
 
     /// Advances one edge with inputs in the block's declared order.
@@ -246,6 +262,7 @@ impl PreparedBlockInstance<'_> {
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
         if !ptr::eq(self.block, binding.block) {
+            self.settled = false;
             return Err(CompilerError::InvalidArgument(
                 "input binding belongs to another compiled block".into(),
             )
@@ -260,6 +277,7 @@ impl PreparedBlockInstance<'_> {
         inputs: &[IrValue],
         order: impl Iterator<Item = usize>,
     ) -> Result<(), CompiledBlockError> {
+        self.settled = false;
         if inputs.len() != self.inputs.len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
@@ -313,13 +331,29 @@ impl PreparedBlockInstance<'_> {
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
         self.evaluate(inputs, order)?;
+        let events = self.apply_edge(check_assertions)?;
+        self.publish_outputs();
+        Ok(events)
+    }
+
+    fn apply_edge(
+        &mut self,
+        check_assertions: bool,
+    ) -> Result<BlockCycleEvents, CompiledBlockError> {
+        // Settle already published its samples. A tick keeps them private
+        // until the edge succeeds so a failed tick preserves the last output.
+        let published = mem::take(&mut self.settled);
         let mut result = self.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
         }
         let events = self.block.decode_events(result)?;
         let samples = Samples {
-            storage: &self.samples,
+            storage: if published {
+                &self.last_samples
+            } else {
+                &self.samples
+            },
             fields: self.fields,
         };
         if let Cow::Owned(sources) = &mut self.sources {
@@ -348,7 +382,6 @@ impl PreparedBlockInstance<'_> {
                 }
             }
         }
-        self.publish_outputs();
         Ok(events)
     }
 
@@ -409,6 +442,7 @@ impl PreparedBlockInstance<'_> {
 
     /// Restores registers from this compiled block and clears sampled outputs.
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        self.settled = false;
         self.block.plan.validate_state(state)?;
         self.registers = self.block.native_registers(state)?;
         self.has_outputs = false;
