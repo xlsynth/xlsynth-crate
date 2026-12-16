@@ -97,7 +97,7 @@ pub block design(clk, v: bool, x: bool) -> bool {
     let y = stage(x);
     v && y
 }
-prove_validity!(design, { input x when v });
+prove_validity!(design, { x when v });
 "#,
     )?;
     fs::hard_link(root.join("leaf.bx"), root.join("alias.json"))?;
@@ -242,8 +242,8 @@ pub block design(clk, req: (bool, u8)) -> Response {
 "#;
     let rules = r#"
 prove_validity!(capture, {
-    input req.1 when req.0,
-    output out.data when out.valid,
+    req.1 when req.0,
+    out.data when out.valid,
     state data when valid,
 });
 "#;
@@ -2436,8 +2436,8 @@ pub block leaky(clk, v: bool, x: bool) -> bool {
     q := v || x;
     q
 }
-prove_validity!(safe, { input x when v });
-prove_validity!(leaky, { input x when v });
+prove_validity!(safe, { x when v });
+prove_validity!(leaky, { x when v });
 "#;
     let args = ["bx-prove-validity", "design.bx"];
     let select_safe = ["bx-prove-validity", "design.bx", "--top=safe"];
@@ -2483,7 +2483,7 @@ block capture(clk, req: (bool, u8)) -> Response {
     data := req.1;
     Response { valid, data }
 }
-prove_validity!(capture, { input req.1 when req.0, output out.data when out.valid });
+prove_validity!(capture, { req.1 when req.0, out.data when out.valid });
 "#;
     let run = |text: &str| -> Result<Output> {
         fs::write(root.join("capture.bx"), text)?;
@@ -2584,6 +2584,26 @@ fn check_validity_case(source: &str, expected: ValidityOutcome) -> Result<()> {
 
 #[test]
 #[cfg(feature = "has-bitwuzla")]
+fn validity_distinguishes_ports_with_the_same_input_guard() -> Result<()> {
+    let source = r#"
+#[allow(combinational_block)]
+pub block design(clk, v: bool, x: bool) -> (bool, bool) {
+    (v, x)
+}
+prove_validity!(design, { out.1 when v, x when v });
+"#;
+    check_validity_case(source, Proved)?;
+    // Without the output mask, the invalid payload is observable.
+    check_validity_case(&source.replace("out.1 when v, ", ""), LeakAt(0))?;
+    // The mask cannot hide a leak into the first output. Omitting the
+    // input rule weakens the proof by forcing both copies of x to agree.
+    let leaky = source.replace("(v, x)", "(v || x, x)");
+    check_validity_case(&leaky, LeakAt(0))?;
+    check_validity_case(&leaky.replace(", x when v", ""), Proved)
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
 fn validity_keeps_enum_siblings_legal_on_the_initial_reset_edge() -> Result<()> {
     let source = r#"
 enum Op : u2 { Idle = 0, Run = 3 }
@@ -2596,7 +2616,7 @@ pub block design(clk, req: Request) -> bool {
     started := true;
     !started && saved
 }
-prove_validity!(design, { input req.data when req.valid });
+prove_validity!(design, { req.data when req.valid });
 "#;
     // Only the unreset register's load on the reset edge can be observed.
     check_validity_case(source, Proved)?;
@@ -2620,7 +2640,7 @@ pub block design(clk, valid: bool, ops: Op[2]) -> bool {
     if valid { assert!(!reserved, "valid_encoding"); }
     valid && reserved
 }
-prove_validity!(design, { input ops when valid });
+prove_validity!(design, { ops when valid });
 "#;
     check_validity_case(source, Proved)?;
     // Only an undeclared encoding with valid low can expose this leak.
@@ -2645,7 +2665,7 @@ pub block design(clk, load: bool, x: bool) -> (bool, bool) {
 /// Wiring is not a declaration. Both sidecars contain just the ports, and
 /// a difference in the power-up payload can still reveal a reachable bug.
 fn check_port_contract(block: &str) -> Result<()> {
-    let rules = "prove_validity!(design, { input x when load, output out.1 when out.0 });";
+    let rules = "prove_validity!(design, { x when load, out.1 when out.0 });";
     let (package, _) = emit_with_validity(block, rules)?;
     let design = package.get_top_block().context("missing design")?;
     let [input, output] = design.validity.as_slice() else {
@@ -2690,9 +2710,9 @@ pub block design(clk, load: bool, x: u8, y: u8) -> (bool, bool) {
 "#;
     let rules = r#"
 prove_validity!(design, {
-    input x when load,
-    input y when load,
-    output out.1 when out.0,
+    x when load,
+    y when load,
+    out.1 when out.0,
 });
 "#;
     let (package, _) = emit_with_validity(block, rules)?;
@@ -2725,7 +2745,7 @@ pub block design(clk, load: bool, x: bool, y: bool) -> (bool, bool) {
     if load { a := x; b := y; }
     (ready, a != b)
 }
-prove_validity!(design, { output out.1 when out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#;
     check_validity_case(source, LeakAt(1))?;
     check_validity_case(&source.replace("ready := true", "ready := load"), Proved)
@@ -2746,8 +2766,8 @@ pub block design(clk, v: bool, x: u8) -> Response {
 }
 "#;
     let rules = r#"prove_validity!(design, {
-    input x when v,
-    output out.data when out.ready,
+    x when v,
+    out.data when out.ready,
 });
 "#;
     // On reset ready is set, but data can capture an invalid x. Only
@@ -2761,7 +2781,7 @@ pub block design(clk, v: bool, x: u8) -> Response {
 
     // Asking to prove the state lemma explicitly must report its BX
     // spelling and location, not the uniquified physical register names.
-    let declared = source.replace("input x", "state data when ready, input x");
+    let declared = source.replace("x when v", "state data when ready, x when v");
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("design.bx"), declared)?;
     let bad = driver(dir.path(), &["bx-prove-validity", "design.bx"])?;
@@ -2784,7 +2804,7 @@ pub block design(clk, v: bool, x: u8) -> u8 {
     old := x;
     if v { x } else { old }
 }
-prove_validity!(design, { input x when v, output out when v });
+prove_validity!(design, { x when v, out when v });
 "#;
     // The two old values can differ, but are never observed. Selecting the
     // old value even once when v is high exposes independent power-up bits.
@@ -2803,14 +2823,14 @@ pub block design(clk, v: bool, x: u8) -> (bool, u8) {
     saved := x;
     (ready, saved)
 }
-prove_validity!(design, { output out.1 when out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#;
     // Reset sets ready and captures a shared x into the unreset register.
     check_validity_case(source, Proved)?;
     // Either permitting distinct x on that edge or letting saved hold an
     // independent power-up value can expose a mismatch at cycle zero.
     check_validity_case(
-        &source.replace("output out", "input x when v, output out"),
+        &source.replace("out.1 when out.0", "x when v, out.1 when out.0"),
         LeakAt(0),
     )?;
     check_validity_case(
@@ -2829,8 +2849,8 @@ pub block design(clk, v: bool, x: bool) -> bool {
     if v { x } else { item.1 }
 }
 "#;
-    let ports = "prove_validity!(design, { input x when v, output out when v });";
-    let declared = ports.replace("input x", "state item.1 when item.0, input x");
+    let ports = "prove_validity!(design, { x when v, out when v });";
+    let declared = ports.replace("x when v", "state item.1 when item.0, x when v");
     emit_with_validity(block, &declared)?;
     check_validity_case(&format!("{block}{declared}"), Proved)?;
     let broken = block.replace("item := (v, x)", "item := (x, false)");
@@ -2867,7 +2887,7 @@ pub block design(clk, v: bool, x: bool) -> (bool, bool) {
     saved := x;
     (ready, saved)
 }
-prove_validity!(design, { input x when v, output out.1 when out.0 });
+prove_validity!(design, { x when v, out.1 when out.0 });
 "#;
     // With ready high the equal copies can alternate saved forever,
     // then diverge on an invalid x. Reset cannot reach that loop. There
@@ -2899,7 +2919,7 @@ pub block replay(clk, v: bool, again: bool, x: u8) -> (bool, u8) {
     if v || !pending { saved := x; }
     (ready, saved)
 }
-prove_validity!(replay, { input x when v, output out.1 when out.0 });
+prove_validity!(replay, { x when v, out.1 when out.0 });
 "#;
     let dir = tempfile::tempdir()?;
     for active_low in [false, true] {
@@ -2970,8 +2990,8 @@ pub block design(clk, advance: bool, v: bool, x: u8) -> (bool, u8) {
     (ready && advance, saved)
 }
 "#;
-    let ports = "prove_validity!(design, { input x when v, output out.1 when out.0 });";
-    let declared = ports.replace("input x", "state saved when ready, input x");
+    let ports = "prove_validity!(design, { x when v, out.1 when out.0 });";
+    let declared = ports.replace("x when v", "state saved when ready, x when v");
     let dir = tempfile::tempdir()?;
     let run = |text: String, depth: &str| -> Result<Output> {
         fs::write(dir.path().join("design.bx"), text)?;
@@ -3019,7 +3039,7 @@ pub block design(clk, valid_in: bool, data_in: u8) -> u8 {
     if pending { total := total + payload_q; }
     total
 }
-prove_validity!(design, { input data_in when valid_in });
+prove_validity!(design, { data_in when valid_in });
 "#;
     check_validity_case(source, Proved)?;
     check_validity_case(&source.replace("if pending", "if !pending"), LeakAt(1))?;
@@ -3039,8 +3059,8 @@ block hold(clk, item: (bool, u8)) -> (bool, u8) {
     saved
 }
 prove_validity!(hold, {
-    input item.1 when item.0,
-    output out.1 when out.0,
+    item.1 when item.0,
+    out.1 when out.0,
     state saved.1 when saved.0,
 });
 
@@ -3067,9 +3087,8 @@ pub block design(clk, item: (bool, u8)) -> (bool, u8) {
         String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
         "{missing:?}"
     );
-    let contract = format!(
-        "{source}prove_validity!(design, {{ input item.1 when item.0, output out.1 when out.0 }});"
-    );
+    let contract =
+        format!("{source}prove_validity!(design, {{ item.1 when item.0, out.1 when out.0 }});");
     // Neither copy can rely on an uninitialized valid bit. Resetting the
     // stages makes induction possible without changing the port rules.
     check_validity_case(&contract, LeakAt(0))?;
@@ -3080,7 +3099,7 @@ pub block design(clk, item: (bool, u8)) -> (bool, u8) {
     check_validity_case(&initialized, Proved)?;
     // A child declaration cannot mask the parent's unguarded output.
     check_validity_case(
-        &initialized.replace("item.0, output out.1 when out.0", "item.0"),
+        &initialized.replace("item.0, out.1 when out.0", "item.0"),
         LeakAt(2),
     )
 }
@@ -3098,13 +3117,13 @@ block hold(clk, load: bool, x: u8) -> (bool, u8) {
     if load { data := x; }
     (valid, data)
 }
-prove_validity!(hold, { output out.1 when out.0 });
+prove_validity!(hold, { out.1 when out.0 });
 
 pub block design(clk, load: bool, x: u8) -> (bool, u8) {
     let result = hold(load, x);
     result
 }
-prove_validity!(design, { output out.1 when out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#,
         LeakAt(1),
     )
@@ -3121,7 +3140,7 @@ pub block design(clk, valid: bool, data: u8) -> u8 {
     total := if valid { total } else { total + data };
     total
 }
-prove_validity!(design, { input data when valid });
+prove_validity!(design, { data when valid });
 "#,
         LeakAt(1),
     )

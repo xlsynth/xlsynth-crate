@@ -59,22 +59,28 @@ above:
 
 ```text
 prove_validity!(transform_pipe, {
-    input x when valid_in,
-    output out.data when out.valid,
+    x when valid_in,
+    out.data when out.valid,
 });
 ```
 
-- `input x when valid_in`: on any cycle with `valid_in` low, two copies
+Write each port rule as `payload when guard`, without an `input` or
+`output` prefix. The payload determines the direction: `out` names the
+result, and block parameters name inputs.
+
+- `x when valid_in`: on any cycle with `valid_in` low, two copies
   may receive completely different values of `x`. When high, they receive
   the same value. All other inputs, including `valid_in`, must agree.
-- `output out.data when out.valid`: the copies must produce the same
+- `out.data when out.valid`: the copies must produce the same
   `out.valid` every cycle and the same `out.data` whenever `out.valid` is
   high. A consumer must ignore `out.data` otherwise.
 
-An unannotated port is always observable. Internal registers may differ
-as long as the differences never reach an observable output, even much
-later. This does **not** prove that the block produces a valid result on
-schedule or computes the right value.
+Omitting an input rule forces the two copies to receive the same value,
+so the proof cannot detect leaks caused by varying that input. Omitting
+an output rule requires that output to agree on every cycle. Internal
+registers may differ as long as the differences never reach an observable
+output, even much later. This does **not** prove that the block produces
+a valid result on schedule or computes the right value.
 
 As in `bx-prove-invariant`, observable enum inputs range over their
 declared members. When a payload's guard is low, either copy may instead
@@ -83,12 +89,11 @@ encodings. This applies to enums inside aggregates without relaxing the
 domain of unguarded fields.
 
 Write one declaration per block in its defining file, with at least one
-`input` or `output` rule. Either direction may be omitted. Use input names
-and `out` for the result, optionally followed by struct fields or tuple
-indices. An input guard must be an input. An output guard can be an input
-or part of the result. Guards must have type `bool` or `u1`. Payloads cannot
-overlap or contain a guard. A block input or register named `out` makes
-references to the result ambiguous.
+port rule. Paths can select struct fields or tuple indices. An input
+guard must be an input. An output guard can be an input or part of the
+result. Guards must have type `bool` or `u1`. Payloads cannot overlap or
+contain a guard. A block input or register named `out` makes references
+to the result ambiguous.
 
 #### What the solver checks
 
@@ -139,17 +144,18 @@ an intermediate stage:
 
 ```text
 prove_validity!(transform_pipe, {
-    input x when valid_in,
-    output out.data when out.valid,
+    x when valid_in,
+    out.data when out.valid,
     state data_q when valid_q,
 });
 ```
 
-This asks BX to **prove**, not assume, that the two `valid_q` bits agree
-and that `data_q` agrees whenever `valid_q` is high. Both paths must name
-registers or register fields. A false explicit lemma is reported at the
-`state` rule even if the output would mask the difference. Unlisted
-registers do not gain an equality requirement.
+Register rules require the `state` prefix. This example asks BX to
+**prove**, not assume, that the two `valid_q` bits agree and that `data_q`
+agrees whenever `valid_q` is high. Both paths must name registers or
+register fields. A false explicit lemma is reported at the `state` rule
+even if the output would mask the difference. Unlisted registers do not
+gain an equality requirement.
 
 #### Scope and IR metadata
 

@@ -78,6 +78,12 @@ pub(super) fn check(
                     return Err(error(&rule.guard, "an output guard must be a port"));
                 }
             }
+            (SignalKind::Input, ValidityRoot::Register(_)) => {
+                return Err(error(
+                    &rule.data,
+                    "register payloads require the 'state' prefix",
+                ));
+            }
             (SignalKind::Input, _) => return Err(error(&rule.data, "expected an input payload")),
             (SignalKind::Register, _) => {
                 return Err(error(&rule.data, "expected a register payload"));

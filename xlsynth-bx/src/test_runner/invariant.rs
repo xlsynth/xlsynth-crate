@@ -45,11 +45,13 @@ pub struct BxInvariantCase {
     pub proof: Result<BxInvariantProof, String>,
 }
 
-/// How to validate the inputs of one proof frame.
+/// Which input values the solver may choose each cycle.
 pub(super) enum InputDomain {
+    /// Restrict each input to values allowed by its BX type. For example,
+    /// an enum input can only take values listed in its definition.
     Declared,
-    /// The joint input predicate checks enum membership under each guard.
-    /// Per-port replay must accept raw bits until that predicate runs.
+    /// Both copies receive the same legal inputs, except that invalid
+    /// payloads may differ and contain any bit pattern.
     ValidityPair,
 }
 

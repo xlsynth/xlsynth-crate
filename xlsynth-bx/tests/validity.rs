@@ -35,8 +35,8 @@ pub block delay2(clk, advance: bool, valid_in: bool, data_in: u8) -> Word {
 
 const RULES: &str = r#"
 prove_validity!(delay2, {
-    input data_in when valid_in,
-    output out.data when out.valid,
+    data_in when valid_in,
+    out.data when out.valid,
 });
 "#;
 
@@ -90,9 +90,9 @@ pub block design(clk, load: bool, x: u8) -> Output {
     let annotated = format!(
         r#"{source}
 prove_validity!(design, {{
-    input x when load,
+    x when load,
     state data.0 when valid,
-    output out.data when out.valid,
+    out.data when out.valid,
 }});
 "#
     );
@@ -126,8 +126,8 @@ block capture(clk, when: bool, input: u8) -> Frame {
     Frame { word: saved }
 }
 prove_validity!(capture, {
-    input input when when,
-    output out.word.1 when out.word.0,
+    input when when,
+    out.word.1 when out.word.0,
 });
 "#;
     let checked = check_module(&parse_module(source)?)?;
@@ -147,6 +147,32 @@ prove_validity!(capture, {
 }
 
 #[test]
+fn validity_distinguishes_a_port_named_state_from_a_state_lemma() -> Result<(), String> {
+    let source = r#"
+block capture(clk, state: u8, output: bool) -> (bool, u8) {
+    reg when: u8;
+    reg ready: bool = false;
+    when := state;
+    ready := output;
+    (ready, when)
+}
+prove_validity!(capture, {
+    state when output,
+    state when when ready,
+    out.1 when out.0,
+});
+"#;
+    let checked = check_module(&parse_module(source)?)?;
+    let [input, lemma, output] = checked.blocks()[0].validity.as_slice() else {
+        panic!("expected one input, one state lemma and one output");
+    };
+    assert_eq!(input.data.root, ValidityRoot::Input("state".into()));
+    assert_eq!(lemma.data.root, ValidityRoot::Register("when".into()));
+    assert_eq!(output.data.root, ValidityRoot::Output);
+    Ok(())
+}
+
+#[test]
 fn imported_rules_follow_each_concrete_specialization() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(
@@ -158,8 +184,8 @@ pub block hold<T>(clk, item: (u1, T)) -> (u1, T) {
     saved
 }
 prove_validity!(hold, {
-    input item.1 when item.0,
-    output out.1 when out.0,
+    item.1 when item.0,
+    out.1 when out.0,
     state saved.1 when saved.0,
 });
 "#,
@@ -221,7 +247,7 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
 fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), String> {
     let lower = |s: &str| compile(s, empty_package("sample"), ResetBehavior::default());
     let annotated = lower(&format!(
-        "{DELAY}prove_validity!(delay2, {{ output out when advance }});"
+        "{DELAY}prove_validity!(delay2, {{ out when advance }});"
     ))?;
     let outputs = &annotated.get_top_block().unwrap().validity;
     assert_eq!(outputs.len(), 2);
@@ -245,83 +271,88 @@ fn whole_result_rules_expand_and_stale_metadata_is_rejected() -> Result<(), Stri
 fn invalid_paths_report_the_offending_source_range() {
     for (rules, offending, reason) in [
         (
-            "input missing when valid_in",
+            "missing when valid_in",
             "missing",
             "expected a data input, register, or 'out'",
         ),
         (
-            "output out.bad when out.valid",
+            "out.bad when out.valid",
             "out.bad",
             "unknown field 'Word.bad'",
         ),
         (
-            "input advance when data_in",
+            "advance when data_in",
             "data_in",
             "guard must be bool, got u8",
         ),
         (
-            "input data_in when valid_in, input data_in when advance",
+            "data_in when valid_in, data_in when advance",
             "data_in",
             "duplicate payload",
         ),
-        ("input d0 when valid_in", "d0", "expected an input payload"),
         (
-            "input data_in when v0",
+            "data_in when valid_in, d0 when v0",
+            "d0",
+            "register payloads require the 'state' prefix",
+        ),
+        (
+            "data_in when valid_in, state out.data when v0",
+            "out.data",
+            "expected a register payload",
+        ),
+        (
+            "data_in when v0",
             "v0",
             "an input guard must be a data input",
         ),
+        ("out.data when v1", "v1", "an output guard must be a port"),
         (
-            "output out.data when v1",
-            "v1",
-            "an output guard must be a port",
-        ),
-        (
-            "input data_in when valid_in, state data_in when v0",
+            "data_in when valid_in, state data_in when v0",
             "data_in",
             "expected a register payload",
         ),
         (
-            "input data_in when valid_in, state d0 when advance",
+            "data_in when valid_in, state d0 when advance",
             "advance",
             "a state guard must be a register",
         ),
         (
-            "input data_in when valid_in, state d0 when out.valid",
+            "data_in when valid_in, state d0 when out.valid",
             "out.valid",
             "a state guard must be a register",
         ),
         (
-            "input data_in when valid_in, state d0 when d1",
+            "data_in when valid_in, state d0 when d1",
             "d1",
             "guard must be bool, got u8",
         ),
         (
-            "input data_in when valid_in, state d0 when v0, state v0 when v1",
+            "data_in when valid_in, state d0 when v0, state v0 when v1",
             "v0",
             "a guard must be unconditionally observable",
         ),
         (
-            "input data_in when valid_in, state d0 when v0, state d0 when v1",
+            "data_in when valid_in, state d0 when v0, state d0 when v1",
             "d0",
             "duplicate payload",
         ),
         (
-            "input data_in when out.valid",
+            "data_in when out.valid",
             "out.valid",
             "an input guard must be a data input",
         ),
         (
-            "output out.data when out.valid, output out when advance",
+            "out.data when out.valid, out when advance",
             "out.data",
             "a parent payload already has a guard",
         ),
         (
-            "input valid_in when valid_in",
+            "valid_in when valid_in",
             "valid_in",
             "a guard must be unconditionally observable",
         ),
         (
-            "output out.data when out.valid, output out.valid when advance",
+            "out.data when out.valid, out.valid when advance",
             "out.valid",
             "a guard must be unconditionally observable",
         ),
@@ -355,7 +386,7 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 }
 "#;
     check_module(&parse_module(block)?)?;
-    let source = format!("{block}prove_validity!(capture, {{ output out when v }});");
+    let source = format!("{block}prove_validity!(capture, {{ out when v }});");
     assert_eq!(
         check_module(&parse_module(&source)?).unwrap_err(),
         "block 'capture': prove_validity! path 'out': 'out' is ambiguous with the block result"
@@ -367,13 +398,29 @@ block capture(clk, x: u8, v: bool) -> (bool, u8) {
 fn validity_rules_require_when_instead_of_colon() {
     let source = format!(
         r#"prove_validity!(delay2, {{
-    input data_in: valid_in,
+    data_in: valid_in,
 }});{DELAY}"#
     );
     assert_eq!(
         parse_module(&source).unwrap_err(),
-        "2:18: expected 'when', found ':'"
+        "2:12: expected 'when', found ':'"
     );
+}
+
+#[test]
+fn validity_rejects_explicit_port_directions() {
+    for (label, rule) in [
+        ("input", "data_in when valid_in"),
+        ("output", "out.data when out.valid"),
+    ] {
+        let source = format!("prove_validity!(delay2, {{\n    {label} {rule},\n}});{DELAY}");
+        assert_eq!(
+            parse_module(&source).unwrap_err(),
+            format!(
+                "2:5: write port rules as 'payload when guard' without a direction, found '{label}'"
+            )
+        );
+    }
 }
 
 #[test]
@@ -384,14 +431,13 @@ fn declarations_require_one_local_block_and_paths() {
         format!("fn delay2() -> bool {{ true }}{RULES}"),
         format!("{DELAY}pub {RULES}"),
         format!("{DELAY}prove_validity!(delay2, {{}});"),
-        format!("{DELAY}prove_validity!(delay2, {{ data_in when valid_in }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ out.data when out.valid }});"),
         format!("{DELAY}prove_validity!(delay2, {{ register d0 when v0 }});"),
         format!("{DELAY}prove_validity!(delay2, {{ state d0 when v0 }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ input out.data when valid_in }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ output data_in when out.valid }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ input data_in when valid_in && advance }});"),
-        format!("{DELAY}prove_validity!(delay2, {{ input data_in valid_in }});"),
+        format!(
+            "{DELAY}prove_validity!(delay2, {{ data_in when valid_in, output out when advance }});"
+        ),
+        format!("{DELAY}prove_validity!(delay2, {{ data_in when valid_in && advance }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ data_in valid_in }});"),
     ] {
         assert!(parse_module(&source).is_err(), "{source}");
     }
@@ -445,7 +491,7 @@ pub block parent(clk, x: bool, valid: bool) -> bool {
     let value = child(x);
     value
 }
-prove_validity!(parent, { input x when valid });
+prove_validity!(parent, { x when valid });
 "#;
     // Linked PIR metadata bypasses the BX frontend.
     let mut package = compile(child, empty_package("linked"), ResetBehavior::default())?;
@@ -497,7 +543,7 @@ pub block capture(clk, req: (bool, bool), valid: bool) -> bool {
     saved := valid && req.0 && req.1;
     saved
 }
-prove_validity!(capture, { input req.1 when req.0 });
+prove_validity!(capture, { req.1 when req.0 });
 "#,
         empty_package("sample"),
         ResetBehavior::default(),
@@ -537,7 +583,7 @@ pub block capture(clk, valid: bool, data: Op) -> Op {
     assert!(data == Op::Run, "requires_data");
     data
 }
-prove_validity!(capture, { input data when valid, output out when valid });
+prove_validity!(capture, { data when valid, out when valid });
 "#;
     let suite = xlsynth_bx::prepare_validity_proof(
         source,
@@ -665,7 +711,7 @@ pub block design(clk, read: bool) -> (bool, bool) {
     saved := read;
     (ready && read, saved)
 }
-prove_validity!(design, { output out.1 when out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#;
     // The computed guard has no register alias. Sharing the drive on
     // every edge, including initialization, still proves the property.
@@ -692,7 +738,7 @@ pub block design(clk, load: bool) -> (bool, bool) {
     if load { saved := load; }
     (ready, saved)
 }
-prove_validity!(design, { output out.1 when out.0, state saved when ready });
+prove_validity!(design, { out.1 when out.0, state saved when ready });
 "#;
     assert_eq!(
         check_contract(source, 1)?,
@@ -725,7 +771,7 @@ pub block design(clk, advance: bool) -> (bool, bool) {
     }
     (valid, data)
 }
-prove_validity!(design, { output out.1 when out.0 });
+prove_validity!(design, { out.1 when out.0 });
 "#;
     // After reset the two copies may hold different data. Advancing
     // moves that difference into the always-observable valid bit.
@@ -773,7 +819,7 @@ pub block design(clk) -> (bool, bool) {{
     data := {next_data};
     (valid, data)
 }}
-prove_validity!(design, {{ output out.1 when out.0 }});
+prove_validity!(design, {{ out.1 when out.0 }});
 "#
             );
             // Only states 00 and 10 are distinct but indistinguishable.

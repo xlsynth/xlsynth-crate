@@ -1900,21 +1900,29 @@ impl<'s> Parser<'s> {
         Ok(module)
     }
 
-    /// Labels are contextual; `state` remains a legal signal name.
+    /// The payload determines the port direction. Only register lemmas
+    /// carry a prefix, and `state` and `when` remain legal signal names.
     fn validity_rule(&mut self) -> Result<ValidityRule, String> {
         let position = self.position_at(self.tokens[self.pos].start);
-        let kind = if self.eat("input") {
-            SignalKind::Input
-        } else if self.eat("output") {
-            SignalKind::Output
-        } else if self.eat("state") {
-            SignalKind::Register
-        } else {
-            return Err(self.error("expected 'input', 'output' or 'state' in prove_validity!"));
+        // `state when v` names an input. In `state when.0 when v` and
+        // `state when when v`, the register is named `when`.
+        let has_prefix = match self.peek(1) {
+            "when" => self.peek(2) == "." || self.peek(2) == "when" && is_identifier(self.peek(3)),
+            next => is_identifier(next),
         };
-        if (self.peek(0) == "out") != (kind == SignalKind::Output) {
-            return Err(self.error("only output payloads must be rooted at 'out'"));
-        }
+        let kind = match self.peek(0) {
+            "state" if has_prefix => {
+                self.pos += 1;
+                SignalKind::Register
+            }
+            "input" | "output" if has_prefix => {
+                return Err(
+                    self.error("write port rules as 'payload when guard' without a direction")
+                );
+            }
+            "out" => SignalKind::Output,
+            _ => SignalKind::Input,
+        };
         let data = self.validity_path()?;
         self.expect("when")?;
         let guard = self.validity_path()?;

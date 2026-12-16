@@ -1,14 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Map BX contracts to the actual ports and registers emitted by lowering.
+//! Lower checked BX `prove_validity!` rules to metadata on a PIR block.
+//! This records declarations without adding hardware or proving them.
+//!
+//! For a block returning `struct Frame { word: (bool, u8) }`, the rule
+//! `out.word.1 when out.word.0` lowers as follows:
+//!
+//! | BX path      | Checked indices | PIR port | PIR indices |
+//! |--------------|-----------------|----------|-------------|
+//! | `out.word.1` | `[0, 1]`        | `word`   | `[1]`       |
+//! | `out.word.0` | `[0, 0]`        | `word`   | `[0]`       |
+//!
+//! Lowering splits the outer struct into output ports. The first index
+//! selects the port; the remaining indices select fields within it.
 
 use std::collections::HashMap;
 use xlsynth_pir::validity::{SignalKind, SignalPath, ValidityRule};
 
 use crate::check::{CheckedBlock, CheckedStmtKind, CheckedValidityPath, ValidityRoot};
 
-/// Only the outermost result tuple is split into ports. Each remaining
-/// projection is relative to the selected physical signal.
+/// Rewrite each payload and guard using the emitted port or register name.
+/// A rule on the whole result, such as `out when enable`, expands to one
+/// rule per output port with the same guard.
 pub(crate) fn lower(block: &CheckedBlock) -> Vec<ValidityRule> {
     if block.validity.is_empty() {
         return Vec::new();

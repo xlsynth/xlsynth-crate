@@ -655,6 +655,8 @@ xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --
 ```
 
 Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Write port rules as `x when valid_in` or `out.data when out.valid`.
+Only register lemmas use a prefix, as in `state data_q when valid_q`.
 Two copies may differ on invalid inputs but must always agree on observable
 outputs, including the valid bits. They start with independent arbitrary
 register values. If the block has reset, both take an asserted reset edge

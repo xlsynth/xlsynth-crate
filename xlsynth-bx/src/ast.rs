@@ -1438,8 +1438,7 @@ impl fmt::Display for ValidityPath {
     }
 }
 
-/// Keep the source label until the checker can distinguish a register from
-/// an input. Both use ordinary identifiers.
+/// A port contract or an explicit `state` lemma before type checking.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidityRule {
     pub kind: xlsynth_pir::validity::SignalKind,
