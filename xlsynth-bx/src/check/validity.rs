@@ -3,12 +3,13 @@
 //! Resolve validity declarations in the source namespace of a concrete block.
 
 use std::collections::{BTreeMap, BTreeSet};
+use xlsynth_pir::validity::{SignalKind, ValidityRule};
 
 use super::{BlockInterface, CheckFailure, StructTable, compatible};
-use crate::ast::{Block, Type, ValidityPath, ValidityRule};
+use crate::ast::{Block, Type, ValidityPath};
 use crate::typed::{CheckedValidityPath, ValidityRoot};
 
-/// Resolve port contracts before inferring any state relation from the IR.
+/// Check port contracts and optional state lemmas before lowering.
 pub(super) fn check(
     block: &Block,
     interface: &BlockInterface,
@@ -39,10 +40,10 @@ pub(super) fn check(
             (ValidityRoot::Output, &interface.result)
         } else if let Some(&ty) = inputs.get(name) {
             (ValidityRoot::Input(name.to_owned()), ty)
-        } else if registers.contains_key(name) {
-            return Err(error(path, "register validity is inferred, not declared"));
+        } else if let Some(ty) = registers.get(name) {
+            (ValidityRoot::Register(name.to_owned()), ty)
         } else {
-            return Err(error(path, "expected a data input or 'out'"));
+            return Err(error(path, "expected a data input, register, or 'out'"));
         };
         let mut indices = Vec::with_capacity(path.fields.len());
         for field in &path.fields {
@@ -61,8 +62,27 @@ pub(super) fn check(
     for rule in &block.validity {
         let data = resolve(&rule.data)?;
         let guard = resolve(&rule.guard)?;
-        if matches!(data.root, ValidityRoot::Input(_)) && guard.root == ValidityRoot::Output {
-            return Err(error(&rule.guard, "an input guard must be a data input"));
+        match (rule.kind, &data.root) {
+            (SignalKind::Input, ValidityRoot::Input(_)) => {
+                if !matches!(guard.root, ValidityRoot::Input(_)) {
+                    return Err(error(&rule.guard, "an input guard must be a data input"));
+                }
+            }
+            (SignalKind::Register, ValidityRoot::Register(_)) => {
+                if !matches!(guard.root, ValidityRoot::Register(_)) {
+                    return Err(error(&rule.guard, "a state guard must be a register"));
+                }
+            }
+            (SignalKind::Output, ValidityRoot::Output) => {
+                if matches!(guard.root, ValidityRoot::Register(_)) {
+                    return Err(error(&rule.guard, "an output guard must be a port"));
+                }
+            }
+            (SignalKind::Input, _) => return Err(error(&rule.data, "expected an input payload")),
+            (SignalKind::Register, _) => {
+                return Err(error(&rule.data, "expected a register payload"));
+            }
+            (SignalKind::Output, _) => return Err(error(&rule.data, "expected an output payload")),
         }
         if !compatible(&guard.ty, &Type::Bool) {
             return Err(error(

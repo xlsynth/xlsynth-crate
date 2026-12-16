@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[path = "validity/inference.rs"]
-mod inference;
-
 use std::{error::Error, fs, num::NonZeroUsize, path::Path};
 use tempfile::tempdir;
 use xlsynth_bx::invariant_prover::{
@@ -44,7 +41,7 @@ prove_validity!(delay2, {
 "#;
 
 #[test]
-fn resolves_only_ports_and_infers_both_stages_without_changing_ir() -> Result<(), String> {
+fn a_two_stage_pipeline_keeps_only_declared_ports_without_changing_ir() -> Result<(), String> {
     let source = format!("{DELAY}{RULES}");
     let checked = check_module(&parse_module(&source)?)?;
     let rules = &checked.blocks()[0].validity;
@@ -66,15 +63,56 @@ fn resolves_only_ports_and_infers_both_stages_without_changing_ir() -> Result<()
     assert_eq!(annotated.to_string(), lower(DELAY)?.to_string());
     let block = annotated.get_top_block().unwrap();
     let rules = validity::resolve(block, &block.validity)?;
-    let [_, _, first, second] = rules.as_slice() else {
-        panic!("expected two port rules and two inferred rules, got {rules:?}");
+    let [input, output] = rules.as_slice() else {
+        panic!("expected only the two declared ports, got {rules:?}");
     };
-    for (rule, d, v) in [(first, "d0", "v0"), (second, "d1", "v1")] {
-        assert_eq!(rule.data.path.kind, SignalKind::Register);
-        assert_eq!(rule.data.path.name, d);
-        assert_eq!(rule.guard.path.kind, SignalKind::Register);
-        assert_eq!(rule.guard.path.name, v);
-    }
+    assert_eq!(input.data.path.kind, SignalKind::Input);
+    assert_eq!(input.data.path.name, "data_in");
+    assert_eq!(input.guard.path.name, "valid_in");
+    assert_eq!(output.data.path.kind, SignalKind::Output);
+    assert_eq!(output.data.path.name, "data");
+    assert_eq!(output.guard.path.name, "valid");
+    Ok(())
+}
+
+#[test]
+fn explicit_state_rules_resolve_renamed_registers_without_changing_ir() -> Result<(), String> {
+    let source = r#"
+struct Output { valid: bool, data: (u8, u8) }
+pub block design(clk, load: bool, x: u8) -> Output {
+    reg valid: bool = false;
+    reg data: (u8, u8);
+    valid := load;
+    if load { data := (x, x); }
+    Output { valid, data }
+}
+"#;
+    let annotated = format!(
+        r#"{source}
+prove_validity!(design, {{
+    input x when load,
+    state data.0 when valid,
+    output out.data when out.valid,
+}});
+"#
+    );
+    let checked = check_module(&parse_module(&annotated)?)?;
+    let rule = &checked.blocks()[0].validity[1];
+    assert_eq!(rule.data.root, ValidityRoot::Register("data".into()));
+    assert_eq!(rule.data.indices, [0]);
+    assert_eq!(rule.guard.root, ValidityRoot::Register("valid".into()));
+    let package = lower_module(&checked, empty_package("sample"), ResetBehavior::default())?;
+    let plain = compile(source, empty_package("sample"), ResetBehavior::default())?;
+    assert_eq!(plain.to_string(), package.to_string());
+    let top = package.get_top_block().unwrap();
+    let rules = validity::resolve(top, &top.validity)?;
+    let fields: Vec<_> = rules
+        .iter()
+        .filter(|r| r.data.path.kind == SignalKind::Register)
+        .map(|r| (r.data.path.to_string(), r.guard.path.to_string()))
+        .collect();
+    // The other field has identical wiring, but is not a declared lemma.
+    assert_eq!(fields, [("data__1.0".into(), "valid__1".into())]);
     Ok(())
 }
 
@@ -104,11 +142,7 @@ prove_validity!(capture, {
     assert_eq!(block.validity[1].data.name, "word");
     assert_eq!(block.validity[1].data.indices, [1]);
     assert_eq!(block.validity[1].guard.indices, [0]);
-    let state = &block.validity[2];
-    assert_eq!(state.data.name, "saved");
-    assert_eq!(state.data.indices, [1]);
-    assert_eq!(state.guard.name, "saved");
-    assert_eq!(state.guard.indices, [0]);
+    assert_eq!(block.validity.len(), 2);
     Ok(())
 }
 
@@ -123,7 +157,11 @@ pub block hold<T>(clk, item: (u1, T)) -> (u1, T) {
     saved := item;
     saved
 }
-prove_validity!(hold, { input item.1 when item.0, output out.1 when out.0 });
+prove_validity!(hold, {
+    input item.1 when item.0,
+    output out.1 when out.0,
+    state saved.1 when saved.0,
+});
 "#,
     )?;
     let source = r#"
@@ -146,7 +184,7 @@ pub block pair(clk, v: u1, x: u8, y: u16) -> ((u1, u8), (u1, u16)) {
         if block.name == "pair" {
             assert!(block.validity.is_empty());
         } else {
-            assert_eq!(block.validity.len(), 2);
+            assert_eq!(block.validity.len(), 3);
             let Type::Bits { width, .. } = block.validity[1].data.ty else {
                 panic!("unresolved output payload");
             };
@@ -209,7 +247,7 @@ fn invalid_paths_report_the_offending_source_range() {
         (
             "input missing when valid_in",
             "missing",
-            "expected a data input or 'out'",
+            "expected a data input, register, or 'out'",
         ),
         (
             "output out.bad when out.valid",
@@ -226,20 +264,46 @@ fn invalid_paths_report_the_offending_source_range() {
             "data_in",
             "duplicate payload",
         ),
-        (
-            "input d0 when valid_in",
-            "d0",
-            "register validity is inferred, not declared",
-        ),
+        ("input d0 when valid_in", "d0", "expected an input payload"),
         (
             "input data_in when v0",
             "v0",
-            "register validity is inferred, not declared",
+            "an input guard must be a data input",
         ),
         (
             "output out.data when v1",
             "v1",
-            "register validity is inferred, not declared",
+            "an output guard must be a port",
+        ),
+        (
+            "input data_in when valid_in, state data_in when v0",
+            "data_in",
+            "expected a register payload",
+        ),
+        (
+            "input data_in when valid_in, state d0 when advance",
+            "advance",
+            "a state guard must be a register",
+        ),
+        (
+            "input data_in when valid_in, state d0 when out.valid",
+            "out.valid",
+            "a state guard must be a register",
+        ),
+        (
+            "input data_in when valid_in, state d0 when d1",
+            "d1",
+            "guard must be bool, got u8",
+        ),
+        (
+            "input data_in when valid_in, state d0 when v0, state v0 when v1",
+            "v0",
+            "a guard must be unconditionally observable",
+        ),
+        (
+            "input data_in when valid_in, state d0 when v0, state d0 when v1",
+            "d0",
+            "duplicate payload",
         ),
         (
             "input data_in when out.valid",
@@ -323,6 +387,7 @@ fn declarations_require_one_local_block_and_paths() {
         format!("{DELAY}prove_validity!(delay2, {{ data_in when valid_in }});"),
         format!("{DELAY}prove_validity!(delay2, {{ out.data when out.valid }});"),
         format!("{DELAY}prove_validity!(delay2, {{ register d0 when v0 }});"),
+        format!("{DELAY}prove_validity!(delay2, {{ state d0 when v0 }});"),
         format!("{DELAY}prove_validity!(delay2, {{ input out.data when valid_in }});"),
         format!("{DELAY}prove_validity!(delay2, {{ output data_in when out.valid }});"),
         format!("{DELAY}prove_validity!(delay2, {{ input data_in when valid_in && advance }});"),
@@ -333,7 +398,7 @@ fn declarations_require_one_local_block_and_paths() {
 }
 
 #[test]
-fn validity_submits_one_universal_query() -> Result<(), String> {
+fn port_only_induction_checks_the_base_and_step_without_a_state_lemma() -> Result<(), String> {
     let suite = xlsynth_bx::prepare_validity_proof(
         &format!("{DELAY}{RULES}"),
         Path::new("delay.bx"),
@@ -344,20 +409,19 @@ fn validity_submits_one_universal_query() -> Result<(), String> {
         None,
     )?;
     let proof = suite.properties.into_iter().next().unwrap().proof?;
-    let mut calls = 0;
+    let mut widths = Vec::new();
     let result = check_invariant(
         &proof,
         InvariantMode::Induction,
         NonZeroUsize::new(16).unwrap(),
         |query| {
-            calls += 1;
-            // Two copies of four registers and three inputs plus physical
-            // reset. An initialization edge would add another frame of inputs.
-            assert_eq!(query.get_top_fn().unwrap().params.len(), 16);
+            widths.push(query.get_top_fn().unwrap().params.len());
             Ok(InvariantQueryResult::Proved)
         },
     )?;
-    assert_eq!(calls, 1);
+    // Eight power-up registers, six data inputs per frame, and one
+    // shared reset level except on the forced initial reset edge.
+    assert_eq!(widths, [8 + 6 + 7, 8 + 7 + 7]);
     assert_eq!(result, InvariantResult::Proved { depth: 1 });
     Ok(())
 }
@@ -469,7 +533,7 @@ prove_validity!(capture, { input req.1 when req.0 });
 fn validity_replay_identifies_the_failing_assertion_and_copy() -> Result<(), String> {
     let source = r#"pub block capture(clk, valid: bool, data: bool) -> bool {
     assert!(valid == valid, "identity");
-    assert!(valid, "requires_valid");
+    assert!(data, "requires_data");
     data
 }
 prove_validity!(capture, { input data when valid, output out when valid });
@@ -484,15 +548,15 @@ prove_validity!(capture, { input data when valid, output out when valid });
         None,
     )?;
     let proof = suite.properties.into_iter().next().unwrap().proof?;
-    // Unequal valid bits make the validity premise false. The assertion
-    // must still be checked and replayed on the offending side.
+    // A payload difference hidden at the port is still visible to the
+    // inline assertion. Replay must identify the offending copy.
     for (left, right, side) in [(false, true, "left"), (true, false, "right")] {
         let result = check_invariant(
             &proof,
             InvariantMode::Induction,
             NonZeroUsize::MIN,
             |query| {
-                let model = [left, right, false, false].map(IrValue::bool).to_vec();
+                let model = [false, false, left, right].map(IrValue::bool).to_vec();
                 let FnEvalResult::Success(result) =
                     eval_fn_in_package(query, query.get_top_fn().unwrap(), &model)
                 else {
@@ -506,10 +570,232 @@ prove_validity!(capture, { input data when valid, output out when valid });
             panic!("{result:?}")
         };
         assert!(
-            trace.contains(&format!("IR assertion '{side}_requires_valid' failed")),
+            trace.contains(&format!("IR assertion '{side}_requires_data' failed")),
             "{trace}"
         );
         assert!(trace.contains("capture.bx:3:5"), "{trace}");
+    }
+    // Neither a differing guard nor a differing *valid* payload is a
+    // legal witness. Reject a malformed model even if its assertion fails.
+    for bits in [[false, true, false, true], [true, true, false, true]] {
+        let err = check_invariant(
+            &proof,
+            InvariantMode::Induction,
+            NonZeroUsize::MIN,
+            |query| {
+                let model = bits.map(IrValue::bool).to_vec();
+                let FnEvalResult::Success(result) =
+                    eval_fn_in_package(query, query.get_top_fn().unwrap(), &model)
+                else {
+                    return Err("input predicate did not evaluate".into());
+                };
+                assert_eq!(result.value, IrValue::bool(true));
+                Ok(InvariantQueryResult::Counterexample(model))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "counterexample replay failed: counterexample violates the validity input contract"
+        );
+    }
+    Ok(())
+}
+
+/// Enumerate every input to the small Boolean obligations below. This
+/// exercises the same queries and counterexample replay without an SMT solver.
+fn check_contract(source: &str, depth: usize) -> Result<InvariantResult, String> {
+    let suite = xlsynth_bx::prepare_validity_proof(
+        source,
+        Path::new("design.bx"),
+        empty_package("sample"),
+        ResetBehavior::default(),
+        &ImportOptions::default(),
+        true,
+        Some("design"),
+    )?;
+    let proof = suite.properties.into_iter().next().unwrap().proof?;
+    check_invariant(
+        &proof,
+        InvariantMode::Induction,
+        NonZeroUsize::new(depth).unwrap(),
+        |query| {
+            let top = query.get_top_fn().unwrap();
+            assert!(
+                top.param_nodes()
+                    .all(|p| p.ty == xlsynth_pir::ir::Type::Bits(1))
+            );
+            assert!(top.params.len() <= 14);
+            for bits in 0..1usize << top.params.len() {
+                let model: Vec<_> = (0..top.params.len())
+                    .map(|i| IrValue::bool(bits & (1 << i) != 0))
+                    .collect();
+                let FnEvalResult::Success(result) = eval_fn_in_package(query, top, &model) else {
+                    return Err("validity query did not evaluate".into());
+                };
+                if result.value == IrValue::bool(false) {
+                    return Ok(InvariantQueryResult::Counterexample(model));
+                }
+                assert_eq!(result.value, IrValue::bool(true));
+            }
+            Ok(InvariantQueryResult::Proved)
+        },
+    )
+}
+
+#[test]
+fn a_computed_output_guard_can_mask_power_up_but_not_a_later_leak() -> Result<(), String> {
+    let source = r#"
+pub block design(clk, read: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := true;
+    saved := read;
+    (ready && read, saved)
+}
+prove_validity!(design, { output out.1 when out.0 });
+"#;
+    // The computed guard has no register alias. Sharing the drive on
+    // every edge, including initialization, still proves the property.
+    assert_eq!(
+        check_contract(source, 1)?,
+        InvariantResult::Proved { depth: 1 }
+    );
+    let bad = source.replace("saved := read;", "if read { saved := read; }");
+    let InvariantResult::Disproved { trace } = check_contract(&bad, 2)? else {
+        panic!("expected a held power-up value to escape");
+    };
+    assert!(trace.contains("initial reset edge:"), "{trace}");
+    assert!(trace.contains("at cycle 1: property is false"), "{trace}");
+    Ok(())
+}
+
+#[test]
+fn a_declared_state_lemma_must_itself_hold_from_reset() -> Result<(), String> {
+    let source = r#"
+pub block design(clk, load: bool) -> (bool, bool) {
+    reg ready: bool = false;
+    reg saved: bool;
+    ready := load;
+    if load { saved := load; }
+    (ready, saved)
+}
+prove_validity!(design, { output out.1 when out.0, state saved when ready });
+"#;
+    assert_eq!(
+        check_contract(source, 1)?,
+        InvariantResult::Proved { depth: 1 }
+    );
+    // The output is hidden, but the explicit lemma claims the old payload
+    // agrees even on the very first sample. It is not a power-up assumption.
+    let bad = source
+        .replace("= false;", "= true;")
+        .replace("(ready, saved)", "(!ready, saved)");
+    let InvariantResult::Disproved { trace } = check_contract(&bad, 1)? else {
+        panic!("expected a false state lemma");
+    };
+    assert!(
+        trace.contains("at cycle 0: lemma 'state saved when ready' is false"),
+        "{trace}"
+    );
+    Ok(())
+}
+
+#[test]
+fn feedback_cannot_leak_an_invalid_payload_through_the_valid_bit() -> Result<(), String> {
+    let source = r#"
+pub block design(clk, advance: bool) -> (bool, bool) {
+    reg valid: bool = false;
+    reg data: bool;
+    if advance {
+        valid := data;
+        data := valid;
+    }
+    (valid, data)
+}
+prove_validity!(design, { output out.1 when out.0 });
+"#;
+    // After reset the two copies may hold different data. Advancing
+    // moves that difference into the always-observable valid bit.
+    let InvariantResult::Disproved { trace } = check_contract(source, 2)? else {
+        panic!("expected the payload to change the valid bit");
+    };
+    assert!(trace.contains("at cycle 1: property is false"), "{trace}");
+    let good = source.replace("valid := data", "valid := valid");
+    assert_eq!(
+        check_contract(&good, 1)?,
+        InvariantResult::Proved { depth: 1 }
+    );
+    Ok(())
+}
+
+#[test]
+fn all_two_bit_updates_respect_initialization_and_output_visibility() -> Result<(), String> {
+    // Entry i's truth table is the four bits of i, indexed by (data, valid).
+    let functions = [
+        "false",
+        "!valid && !data",
+        "valid && !data",
+        "!data",
+        "!valid && data",
+        "!valid",
+        "valid != data",
+        "!(valid && data)",
+        "valid && data",
+        "valid == data",
+        "valid",
+        "valid || !data",
+        "data",
+        "!valid || data",
+        "valid || data",
+        "true",
+    ];
+    for (v, next_valid) in functions.iter().enumerate() {
+        for (d, next_data) in functions.iter().enumerate() {
+            let source = format!(
+                r#"
+pub block design(clk) -> (bool, bool) {{
+    reg valid: bool;
+    reg data: bool;
+    valid := {next_valid};
+    data := {next_data};
+    (valid, data)
+}}
+prove_validity!(design, {{ output out.1 when out.0 }});
+"#
+            );
+            // Only states 00 and 10 are distinct but indistinguishable.
+            // They must still agree after the update, including on validity.
+            let observed = |state: usize| {
+                let bit = 1usize << state;
+                (v & bit != 0).then_some(d & bit != 0)
+            };
+            let preserved = observed(0b00) == observed(0b10);
+
+            // Without reset even the two initial valid bits may differ.
+            let InvariantResult::Disproved { trace } = check_contract(&source, 1)? else {
+                panic!("expected a power-up failure: {source}");
+            };
+            assert!(trace.contains("at cycle 0: property is false"), "{trace}");
+
+            // On reset the control clears but the data update still runs.
+            // A constant update makes the two copies identical after reset.
+            // Otherwise both 00 and 10 are possible and any difference in
+            // their observations after one edge is reachable.
+            let reset = source.replace("valid: bool;", "valid: bool = false;");
+            let result = check_contract(&reset, 2)?;
+            if preserved || d == 0 || d == 15 {
+                assert!(
+                    matches!(result, InvariantResult::Proved { .. }),
+                    "{source}: {result:?}"
+                );
+            } else {
+                let InvariantResult::Disproved { trace } = result else {
+                    panic!("{source}: {result:?}");
+                };
+                assert!(trace.contains("at cycle 1: property is false"), "{trace}");
+            }
+        }
     }
     Ok(())
 }

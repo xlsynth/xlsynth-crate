@@ -30,7 +30,7 @@ pub fn ext_normalize_left_result_type(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Binop {
     Add,
     Sub,
@@ -134,7 +134,7 @@ pub fn binop_to_operator(binop: Binop) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Unop {
     Neg,
     Not,
@@ -249,7 +249,7 @@ pub struct ExtNaryAddTerm {
     pub negated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodePayload {
     Nil,
     /// A function parameter; its name, type, and textual ID belong to the node.

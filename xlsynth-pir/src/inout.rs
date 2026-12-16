@@ -8,7 +8,7 @@ use std::fmt;
 use crate::ir::{Block, InoutNet, NodePayload, NodeRef, Type};
 
 /// One contiguous piece of an electrical binding. Select bounds are inclusive.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InoutPiece<N = String> {
     Whole(N),
     Select { net: N, hi: usize, lo: usize },
@@ -16,7 +16,7 @@ pub enum InoutPiece<N = String> {
 
 /// A single piece or an MSB-first concatenation. Whole aggregates retain their
 /// PIR type.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InoutBinding<N = String> {
     Piece(InoutPiece<N>),
     Concat(Vec<InoutPiece<N>>),

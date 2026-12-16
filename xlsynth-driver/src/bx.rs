@@ -227,9 +227,9 @@ pub fn bx2ir_command() -> Command {
 }
 
 pub fn bx_prove_validity_command() -> Command {
-    add_bx_source_args(
+    let command = add_bx_source_args(
         Command::new("bx-prove-validity")
-            .about("Proves the selected block's validity contract over every single transition"),
+            .about("Checks observable output agreement by k-induction or bounded model checking"),
     )
     .arg(
         Arg::new("top")
@@ -240,8 +240,8 @@ pub fn bx_prove_validity_command() -> Command {
     .arg(crate::solver_arg_with_toolchain(
         "SMT solver for the validity proof",
         false,
-    ))
-    .arg(time_limit_arg())
+    ));
+    invariant_args(command)
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -722,7 +722,14 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             matches.get_one::<String>("top").map(String::as_str),
         )
         .map_err(anyhow::Error::msg)?;
-        run_invariant_suite(None, input.path, suite, prover.as_ref(), "validity", None)
+        run_invariant_suite(
+            matches,
+            input.path,
+            suite,
+            prover.as_ref(),
+            "validity",
+            None,
+        )
     })
 }
 
@@ -885,11 +892,8 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         } else {
             "invariant"
         };
-        let depth = *matches
-            .get_one::<NonZeroUsize>("max-depth")
-            .expect("clap supplies a default depth");
         run_invariant_suite(
-            Some((invariant_mode(matches), depth)),
+            matches,
             input.path,
             suite,
             prover.as_ref(),
@@ -908,14 +912,17 @@ fn invariant_mode(matches: &ArgMatches) -> InvariantMode {
 }
 
 fn run_invariant_suite(
-    strategy: Option<(InvariantMode, NonZeroUsize)>,
+    matches: &ArgMatches,
     path: &Path,
     suite: xlsynth_bx::BxInvariantSuite,
     prover: &dyn xlsynth_prover::prover::Prover,
     kind: &str,
     labels: Option<&[&str]>,
 ) -> Result<()> {
-    let (mode, depth) = strategy.unwrap_or((InvariantMode::Induction, NonZeroUsize::MIN));
+    let mode = invariant_mode(matches);
+    let depth = *matches
+        .get_one::<NonZeroUsize>("max-depth")
+        .expect("clap supplies a default depth");
     for warning in &suite.warnings {
         eprintln!("{}", warning.display_with_root(path));
     }
@@ -926,12 +933,7 @@ fn run_invariant_suite(
         let (status, diagnostic) = match case.result {
             Ok(InvariantResult::Proved { depth }) => {
                 proved += 1;
-                let status = if strategy.is_some() {
-                    format!("proved at k={depth}")
-                } else {
-                    "proved".into()
-                };
-                (status, None)
+                (format!("proved at k={depth}"), None)
             }
             Ok(InvariantResult::Bounded { cycles }) => {
                 bounded += 1;

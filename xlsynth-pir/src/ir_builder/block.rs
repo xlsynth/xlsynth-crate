@@ -169,8 +169,7 @@ impl Builder<BlockState> {
         Self::from_state(name, BlockState::default())
     }
 
-    /// Record payload guards. Building the block checks the paths and infers
-    /// register guards from the completed wiring.
+    /// Record payload guards. Names and projections are checked at build time.
     pub fn set_validity(&mut self, rules: Vec<ValidityRule>) {
         self.state.validity = rules;
     }
@@ -1043,7 +1042,7 @@ impl Builder<BlockState> {
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
-        validity::infer_registers(&mut block, get_fn).map_err(invalid)?;
+        validity::resolve(&block, &block.validity).map_err(invalid)?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
             hierarchy.check(&block, get_block, get_fn)?;
         }

@@ -53,8 +53,9 @@ BX uses the declared signedness in both hardware and constant expressions. For e
 
 ### Block validity
 
-Use `prove_validity!` to describe when a block's input and output payloads
-are meaningful. For the `transform_pipe` block above:
+Use `prove_validity!` to specify which input differences a block must
+tolerate and which outputs a consumer may observe. For `transform_pipe`
+above:
 
 ```text
 prove_validity!(transform_pipe, {
@@ -63,94 +64,101 @@ prove_validity!(transform_pipe, {
 });
 ```
 
-- `input x when valid_in` lets `x` vary arbitrarily when `valid_in` is
-  false. The proof checks that these differences cannot affect observable
-  outputs or state. An input guard must itself be an input.
-- `output out.data when out.valid` tells consumers which results matter.
-  When `out.valid` is false, consumers must tolerate any value of
-  `out.data`. The valid bit always matters. An output guard may be an
-  input or part of the result.
+- `input x when valid_in`: on any cycle with `valid_in` low, two copies
+  may receive completely different values of `x`. When high, they receive
+  the same value. All other inputs, including `valid_in`, must agree.
+- `output out.data when out.valid`: the copies must produce the same
+  `out.valid` every cycle and the same `out.data` whenever `out.valid` is
+  high. A consumer must ignore `out.data` otherwise.
 
-Each block can have one declaration in its defining file. Write at least
-one rule, in any order; either direction may be omitted. Use input names
+An unannotated port is always observable. Internal registers may differ
+as long as the differences never reach an observable output, even much
+later. This does **not** prove that the block produces a valid result on
+schedule or computes the right value.
+
+Write one declaration per block in its defining file, with at least one
+`input` or `output` rule. Either direction may be omitted. Use input names
 and `out` for the result, optionally followed by struct fields or tuple
-indices. Guards must have type `bool` or `u1`. Payloads cannot overlap or
-contain a guard. A block input or register named `out` makes references
-to the result ambiguous. Registers cannot be named as payloads or guards.
+indices. An input guard must be an input. An output guard can be an input
+or part of the result. Guards must have type `bool` or `u1`. Payloads cannot
+overlap or contain a guard. A block input or register named `out` makes
+references to the result ambiguous.
 
-BX infers register guards from wiring, not names. For example, if
-`payload_q := x;` and `pending := valid_in;` sample together, the input
-rule alone proposes `payload_q` guarded by `pending`. This works even if
-the result is an always-observable running sum. Adding `payload_q` to
-that sum when `pending` is false fails the proof.
-
-Inference follows tuple fields, wire aliases, ordinary function calls and
-successive pipeline stages. BX expands calls only for analysis, so the
-proof and `bx2ir --validity-out` see the same register guards without
-changing the generated hardware.
-
-BX looks for a unique copy of the guard sampled with the same load
-enable as the payload. Two separate `if !stall` statements count as the
-same enable. Inference recognizes simple identities such as `x ^ u8:0`
-and `valid == true`, but does not prove arbitrary expressions equivalent.
-A computation such as `x + u8:1` or `x + y` can carry a guard when all
-its nonconstant operands share that guard.
-
-A guarded output driven by two register fields also identifies a pair,
-as in `transform_pipe`. For example, `(ready, (saved && x) || (saved && !x))`
-exposes the same pair as `(ready, saved)`. BX recognizes Boolean projections
-of up to two independent bits. If the payload is a computation such as
-`!saved`, BX also considers a single conditionally written register field
-that supplies all its state. The proof must still show that raising
-`ready` cannot expose stale contents, even across a reset or a stall.
-
-If an output guard depends on state and BX cannot account for every
-register field feeding its payload, proof preparation reports incomplete
-validity coverage. For example, `(ready, a != b)` alone does not identify
-guards for both registers. Matching input rules can establish those pairs.
-This check runs after flattening, not during IR emission. Other registers
-must match even on bubbles. Guards themselves are always observable:
-writing invalid data into a valid bit must still fail the proof.
-
-BX resolves the declared port rules for each concrete block and exposes
-them through `CheckedBlock::validity` in source order. The checker validates
-paths and types. The declaration leaves the generated hardware unchanged.
-Run the proof separately on a concrete block.
+#### What the solver checks
 
 ```shell
 xlsynth-driver bx-prove-validity transform.bx --top transform_pipe
 ```
 
-`prepare_validity_proof` builds a two-copy transition and returns a
-`BxInvariantSuite`. In proof mode, `check_invariant_suite` submits one
-query over arbitrary states and inputs. The base query already covers
-every possible transition, so the runner skips the induction step.
-Counterexamples use the usual BX invariant replay. Hardware assertions
-are separate obligations on both copies, even when the validity premise
-is false. Replay prefixes assertion labels with `left_` or `right_` and
-reports the original assertion message.
+`prepare_validity_proof` builds a two-copy transition for the ordinary
+BX invariant runner. Each copy starts with **independent arbitrary**
+register values. If the block has synchronous reset, both copies take
+one asserted reset edge before cycle 0. Registers without a reset value
+still execute their normal load or hold on that edge. Without reset,
+cycle 0 observes the independent power-up states directly. Input rules
+apply on every edge, including initialization. Later resets are shared
+and may occur at any time.
 
-The validity contract compares two copies of one synchronous transition. They start
-with equal inputs and registers except for payloads whose guards are false.
-The copies must agree on all observable outputs and next register values,
-including the guards themselves. Each next register uses its **next** guard.
-This proves by induction that the copies continue to agree from any pair
-of initial states satisfying the relation. A failure can involve a state
-unreachable from reset. The paired transition treats reset as a normal
-input so the proof covers both reset levels without forcing an initial
-reset edge. A trace lists both copies with `left_` and `right_` prefixes.
+The runner checks output agreement at every sample, starting at cycle 0.
+For example, writing invalid data into a register is fine if it is
+overwritten before use. Forwarding that data later with a high valid bit
+fails the proof. With no reset, even a pipeline that always forwards data
+correctly after its first load fails if its uninitialized valid bits can
+disagree at cycle 0.
 
-The selected block must declare its own contract. When flattening a
-hierarchy, PIR retains each child's inferred state under instance-specific
-names and follows newly connected paths, even through unannotated children.
-Only the selected block's port rules define the observation boundary.
-Prove a child's port contract and check downstream consumers separately.
+By default the runner proves the port contract directly by k-induction.
+It checks the first k samples from initialization, then proves that
+agreement for k consecutive samples implies agreement at the next one.
+It does not infer register guards or require internal registers to agree.
+For a resetless block, a successful first sample already covers every
+possible state pair.
 
-In memory, each PIR block carries its port rules followed by any inferred
-register rules in `block.validity`. Neither kind records a proof result.
-`xlsynth_pir::validity::resolve(block, &block.validity)` finds the input
-nodes, register reads and output values in that graph. Lowering splits the
-outermost result fields into individual output ports.
+In the induction step, BX rules out loops among the preceding
+paired states. A shortest counterexample cannot repeat a state pair:
+remove the loop and replay the same remaining inputs to fail sooner.
+This restriction never applies to initialized traces. Use `--max-depth K`
+to change the induction limit (default 16), or `--mode bmc --max-depth K`
+to check only the first K samples.
+
+Only a failure from initialization is reported as a counterexample.
+An open induction step is inconclusive, not a trace of a reachable bug.
+Replay shows both copies with `left_` and `right_` prefixes. Hardware
+assertions are checked on both copies, except on reset edges.
+
+#### Optional state lemmas
+
+A long pipeline or stall can hide a mismatch during the induction step.
+If the step stays open, increase `--max-depth` or add a `state` rule at
+an intermediate stage:
+
+```text
+prove_validity!(transform_pipe, {
+    input x when valid_in,
+    output out.data when out.valid,
+    state data_q when valid_q,
+});
+```
+
+This asks BX to **prove**, not assume, that the two `valid_q` bits agree
+and that `data_q` agrees whenever `valid_q` is high. Both paths must name
+registers or register fields. A false explicit lemma is reported at the
+`state` rule even if the output would mask the difference. Unlisted
+registers do not gain an equality requirement.
+
+#### Scope and IR metadata
+
+The proof covers one selected BX block. Only its own port rules and
+explicit state lemmas contribute proof obligations. Flattening does not
+assume or prove a child's contract or check that a downstream consumer
+respects this block's output masks.
+
+`CheckedBlock::validity` contains the explicit rules in source order.
+Each PIR block carries only the lowered declarations in `block.validity`.
+These are not proof results. A pass must justify any reliance on them.
+`xlsynth_pir::validity::resolve(block, &block.validity)` finds the
+corresponding input nodes, register reads and output values. Lowering
+splits the outermost result fields into individual output ports. The
+generated hardware is unchanged.
 
 Neither PIR text nor XLS-compatible IR stores these rules. To pass them
 between tools, save the matching JSON file with the IR.

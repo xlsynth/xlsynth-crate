@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Word-level base and induction obligations for BX invariants and inline
-//! block assertions.
+//! block assertions, including paired validity checks.
 
 pub(crate) mod clocked_model;
 mod validity;
@@ -32,7 +32,7 @@ use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
 /// The root file's declared invariants in source order, or a single joint
-/// proof of a selected block's inline assertions.
+/// proof of a selected block's inline assertions or validity contract.
 pub struct BxInvariantSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxInvariantCase>,
@@ -44,17 +44,15 @@ pub struct BxInvariantCase {
     pub proof: Result<BxInvariantProof, String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ProofScope {
-    Initialized,
-    /// The predicate covers every pre-edge state and every input bit pattern.
-    UniversalTransition,
+/// Validity stimuli include invalid payloads outside an enum's domain.
+pub(super) enum InputDomain {
+    Declared,
+    AllBits,
 }
 
 /// The original transition, source observations, and stimulus domains shared
 /// by concrete invariant trials and symbolic queries.
 pub(super) struct InvariantHarness {
-    scope: ProofScope,
     pub(super) program: InvariantProgram,
     pub(super) transition: BlockTransition,
     /// Invariant outputs are predicates. A directly selected block instead
@@ -75,6 +73,9 @@ pub struct BxInvariantProof {
     /// terms.
     pub(super) replay_hardware: Arc<LoweredModule>,
     transition_package: Package,
+    /// Only the input contract constrains the two copies. Explicit state
+    /// lemmas are observations on the transition, not input assumptions.
+    validity: Option<Box<validity::InputContract>>,
     pub(super) checks: TransitionChecks,
     frame_work: usize,
     /// Independent child harnesses referenced by this plan.
@@ -233,7 +234,13 @@ pub fn prepare_selected_block_assertion_proof(
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
-    let (checked, hardware, program, warnings) = prepare_block_program(
+    let PreparedBlock {
+        checked,
+        hardware,
+        program,
+        warnings,
+        ..
+    } = prepare_block_program(
         source,
         path,
         package,
@@ -293,6 +300,15 @@ pub fn prepare_selected_block_assertion_proof(
     })
 }
 
+/// The selected block and source declarations used to label proof failures.
+struct PreparedBlock {
+    checked: CheckedModule,
+    hardware: LoweredModule,
+    program: InvariantProgram,
+    warnings: Vec<BxWarning>,
+    validity: Vec<crate::ast::ValidityRule>,
+}
+
 /// Resolve a concrete block once for inline assertions or validity.
 fn prepare_block_program(
     source: &str,
@@ -302,15 +318,7 @@ fn prepare_block_program(
     options: &ImportOptions<'_>,
     warnings_as_errors: bool,
     requested: Option<&str>,
-) -> Result<
-    (
-        CheckedModule,
-        LoweredModule,
-        InvariantProgram,
-        Vec<BxWarning>,
-    ),
-    String,
-> {
+) -> Result<PreparedBlock, String> {
     let (root, imports) = crate::bx_import::read(source, options, false)?;
     let mut checked = crate::check::check_sources(&root, imports, options)
         .map_err(crate::bx_import::diagnostic)?;
@@ -320,11 +328,12 @@ fn prepare_block_program(
     let top = requested
         .or_else(|| hardware.package.get_top_block().map(|b| b.name.as_str()))
         .ok_or("no unique top block; specify --top")?;
-    let position = root
+    let declaration = root
         .blocks
-        .iter()
+        .into_iter()
         .find(|b| b.name == top)
-        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?
+        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?;
+    let position = declaration
         .name_position
         .ok_or("missing block declaration position")?;
     let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
@@ -337,7 +346,13 @@ fn prepare_block_program(
         params: block.params.clone(),
         lemmas: Vec::new(),
     };
-    Ok((checked, hardware, program, warnings))
+    Ok(PreparedBlock {
+        checked,
+        hardware,
+        program,
+        warnings,
+        validity: declaration.validity,
+    })
 }
 
 /// Check whether a marked operation contributes to a data output or register
@@ -443,7 +458,7 @@ impl InvariantHarness {
         path: &Path,
     ) -> Result<Self, String> {
         let (_, transition) = prepare_block_transition(hardware, &program.harness)?;
-        Self::from_transition(program, checked, transition, path, ProofScope::Initialized)
+        Self::from_transition(program, checked, transition, path, InputDomain::Declared)
     }
 
     /// Binds stimulus domains and observations to an already lowered
@@ -453,7 +468,7 @@ impl InvariantHarness {
         checked: &CheckedModule,
         transition: BlockTransition,
         path: &Path,
-        scope: ProofScope,
+        domain: InputDomain,
     ) -> Result<Self, String> {
         let ports: HashMap<_, _> = transition
             .inputs
@@ -486,16 +501,13 @@ impl InvariantHarness {
             .zip(&input_indices)
             .map(|(p, i)| {
                 let ty = &transition.inputs[*i].ty;
-                match scope {
-                    ProofScope::Initialized => Stimulus::new(&p.ty, ty, checked),
-                    // Invalid payloads can include encodings outside an enum's
-                    // domain.
-                    ProofScope::UniversalTransition => Ok(Stimulus::Uniform(ty.clone())),
+                match domain {
+                    InputDomain::Declared => Stimulus::new(&p.ty, ty, checked),
+                    InputDomain::AllBits => Ok(Stimulus::Uniform(ty.clone())),
                 }
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
-            scope,
             program: program.clone(),
             transition,
             output_predicates: true,
@@ -575,6 +587,7 @@ impl BxInvariantProof {
             tactic: tactic.cloned(),
             replay_hardware: hardware,
             transition_package: package,
+            validity: None,
             checks,
             frame_work,
             children: BTreeMap::new(),
@@ -583,6 +596,20 @@ impl BxInvariantProof {
 
     pub(crate) fn has_lemmas(&self) -> bool {
         !self.harness.program.lemmas.is_empty()
+    }
+
+    /// Constrain every stimulus, including the inputs on the cold reset edge.
+    fn legal_inputs(
+        &self,
+        builder: &mut FnBuilder,
+        data: &[BValue],
+        budget: &mut usize,
+    ) -> Result<BValue, String> {
+        if let Some(contract) = &self.validity {
+            return contract.apply(builder, data, budget);
+        }
+        let h = &self.harness;
+        legal_stimulus(builder, &h.program.params, data, &h.domains, budget)
     }
 
     /// Construct a Boolean function over arbitrary power-up bits and fresh
@@ -629,7 +656,18 @@ impl BxInvariantProof {
         let base = obligation == BxInvariantObligation::Base;
         let starts_with_reset = base && harness.reset_index.is_some();
         let frame_count = depth.saturating_add(usize::from(!base || starts_with_reset));
-        let work = frame_count.saturating_mul(self.frame_work);
+        // A shortest counterexample cannot repeat a paired state: delete the
+        // loop and reuse the remaining legal drives. Restrict only the
+        // induction hypothesis, never initialization or a bounded trace.
+        let simple_path = self.validity.is_some() && !base && depth > 1;
+        let mut work = frame_count.saturating_mul(self.frame_work);
+        if simple_path {
+            let comparisons = depth.saturating_mul(depth - 1) / 2;
+            let fields = harness.transition.registers.len().max(1);
+            work = work
+                .saturating_add(depth)
+                .saturating_add(comparisons.saturating_mul(fields));
+        }
         let mut budget = MAX_PROOF_WORK.checked_sub(work).ok_or_else(|| format!(
             "invariant depth {depth} exceeds the symbolic unrolling limit of {MAX_PROOF_WORK} work units"
         ))?;
@@ -682,18 +720,13 @@ impl BxInvariantProof {
         let first_output = if include_property { 0 } else { 1 };
         let mut assumptions = Vec::new();
         let mut checks = Vec::new();
+        let mut prior_states = Vec::new();
         // Only initialized base counterexamples are reported. Track ordinary
         // failures across the entire prefix, even after an earlier divergence.
         let tagged = base && include_property && !self.checks.choices.is_empty();
         let mut ordinary = Vec::new();
         for (t, (data, reset)) in frames.into_iter().enumerate() {
-            let legal = legal_stimulus(
-                &mut builder,
-                &harness.program.params,
-                &data,
-                &harness.domains,
-                &mut budget,
-            )?;
+            let legal = self.legal_inputs(&mut builder, &data, &mut budget)?;
             assumptions.push(legal);
             let mut args = vec![None; harness.transition.inputs.len()];
             for (i, value) in harness.input_indices.iter().zip(data) {
@@ -716,6 +749,13 @@ impl BxInvariantProof {
                 .map_err(build)?;
             let last = t + 1 == frame_count;
             let initial_reset = starts_with_reset && t == 0;
+            if simple_path && !last {
+                let current = builder.tuple(&state).map_err(build)?;
+                for &previous in &prior_states {
+                    assumptions.push(builder.ne(current, previous).map_err(build)?);
+                }
+                prior_states.push(current);
+            }
             let edge = if base || last {
                 &mut checks
             } else {

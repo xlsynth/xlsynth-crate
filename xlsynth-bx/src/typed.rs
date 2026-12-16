@@ -7,11 +7,12 @@ use xlsynth_pir::{
     IrBits, IrValue,
     ir::Type as IrType,
     ir_value_utils::{ir_bits_to_usize, ir_bits_to_usize_in_range},
+    validity::ValidityRule,
 };
 
 use crate::ast::{
     BinaryOp, ExternBlock, ExternFn, OutputCycles, Param, SourceFile, SourcePosition, SourceSpan,
-    StructDef, Type, UnaryOp, ValidityRule,
+    StructDef, Type, UnaryOp,
 };
 use crate::builtin::BuiltinOp;
 use crate::bx_import::library_item;
@@ -306,6 +307,7 @@ impl CheckedBinding {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ValidityRoot {
     Input(String),
+    Register(String),
     Output,
 }
 

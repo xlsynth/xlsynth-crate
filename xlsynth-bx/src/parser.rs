@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir::{IrBits, IrValue, validity::SignalKind};
 
 use crate::BxWarningKind;
 use crate::ast::{
@@ -1752,10 +1752,10 @@ impl<'s> Parser<'s> {
                 self.expect(",")?;
                 self.expect("{")?;
                 let rules = self.list("}", Self::validity_rule)?;
-                if rules.is_empty() {
+                if !rules.iter().any(|rule| rule.kind != SignalKind::Register) {
                     return Err(self.error_at_position(
                         position,
-                        "prove_validity! requires at least one rule",
+                        "prove_validity! requires at least one input or output rule",
                     ));
                 }
                 self.eat(",");
@@ -1900,24 +1900,30 @@ impl<'s> Parser<'s> {
         Ok(module)
     }
 
-    /// Direction labels are contextual. Once checked, the payload's root
-    /// unambiguously encodes the direction in the AST.
+    /// Labels are contextual; `state` remains a legal signal name.
     fn validity_rule(&mut self) -> Result<ValidityRule, String> {
-        if self.eat("input") {
-            if self.peek(0) == "out" {
-                return Err(self.error("expected an input payload, not the block result"));
-            }
+        let position = self.position_at(self.tokens[self.pos].start);
+        let kind = if self.eat("input") {
+            SignalKind::Input
         } else if self.eat("output") {
-            if self.peek(0) != "out" {
-                return Err(self.error("expected output payload rooted at 'out'"));
-            }
+            SignalKind::Output
+        } else if self.eat("state") {
+            SignalKind::Register
         } else {
-            return Err(self.error("expected 'input' or 'output' in prove_validity!"));
+            return Err(self.error("expected 'input', 'output' or 'state' in prove_validity!"));
+        };
+        if (self.peek(0) == "out") != (kind == SignalKind::Output) {
+            return Err(self.error("only output payloads must be rooted at 'out'"));
         }
         let data = self.validity_path()?;
         self.expect("when")?;
         let guard = self.validity_path()?;
-        Ok(ValidityRule { data, guard })
+        Ok(ValidityRule {
+            kind,
+            position,
+            data,
+            guard,
+        })
     }
 
     fn validity_path(&mut self) -> Result<ValidityPath, String> {

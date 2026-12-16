@@ -1420,7 +1420,7 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
-/// A data input or block result (`out`) with optional field projections.
+/// A port or register with optional field projections.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ValidityPath {
     pub root: String,
@@ -1438,8 +1438,15 @@ impl fmt::Display for ValidityPath {
     }
 }
 
-/// A payload is meaningful only when its guard is true.
-pub type ValidityRule<P = ValidityPath> = xlsynth_pir::validity::ValidityRule<P>;
+/// Keep the source label until the checker can distinguish a register from
+/// an input. Both use ordinary identifiers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityRule {
+    pub kind: xlsynth_pir::validity::SignalKind,
+    pub position: SourcePosition,
+    pub data: ValidityPath,
+    pub guard: ValidityPath,
+}
 
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
