@@ -2,6 +2,7 @@
 
 import arb_pri_rr;
 import arb_pri_rr_model as model;
+import arb_rr_model as rr;
 
 /// Check grant safety and cursor updates for all binary inputs and histories.
 /// With a valid cursor and legal requests, also check ordering and progress.
@@ -21,9 +22,9 @@ fn matches_contract<N: u32, P: u32>
         // the contender, even if other requests and priorities change.
         let progress = for (i, ok): (u32, bool) in 0..N {
             let lost = advance && highest[i+:u1] && !grant[i+:u1];
-            ok && (!lost || model::ahead<N>(next, i) < model::ahead<N>(last, i))
+            ok && (!lost || rr::ahead<N>(next, i) < rr::ahead<N>(last, i))
         }(true);
-        safe && grant == model::winner<N>(last, highest) && progress
+        safe && grant == rr::winner<N>(last, highest) && progress
     } else {
         safe
     }

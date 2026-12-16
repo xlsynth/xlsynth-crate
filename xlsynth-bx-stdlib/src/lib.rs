@@ -123,6 +123,8 @@ library_sources! {
     "flow_mux_lru_block.bx" => FLOW_MUX_LRU_BLOCK_BX, flow_mux_lru_block_path;
     "flow_mux_lru_stable.x" => FLOW_MUX_LRU_STABLE_DSLX, flow_mux_lru_stable_path;
     "flow_mux_lru_stable_block.bx" => FLOW_MUX_LRU_STABLE_BLOCK_BX, flow_mux_lru_stable_block_path;
+    "flow_mux_rr.x" => FLOW_MUX_RR_DSLX, flow_mux_rr_path;
+    "flow_mux_rr_block.bx" => FLOW_MUX_RR_BLOCK_BX, flow_mux_rr_block_path;
     "flow_mux_weighted.x" => FLOW_MUX_WEIGHTED_DSLX, flow_mux_weighted_path;
     "flow_mux_weighted_lru.x" => FLOW_MUX_WEIGHTED_LRU_DSLX, flow_mux_weighted_lru_path;
     "flow_mux_weighted_lru_block.bx" =>

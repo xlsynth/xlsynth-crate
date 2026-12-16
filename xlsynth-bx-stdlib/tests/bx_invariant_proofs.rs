@@ -451,6 +451,15 @@ fn stable_lru_flow_mux_orders_words_and_bounds_competing_pushes() -> Result<(), 
 }
 
 #[test]
+fn round_robin_flow_mux_bounds_competing_pops_across_stalls() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_rr_invariant",
+        &["single_lane", "three_lanes", "five_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_counts_only_accepted_transfers() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_weighted_lru_invariant",
