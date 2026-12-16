@@ -138,22 +138,8 @@ fn plan_ports<'a>(
         group.sort_by_key(|r| &r.replica_indices);
         let ports = &models[&group[0].model].ports;
         let bindings = port_bindings[&(block.name.as_str(), path)];
-        for pin in bindings.keys() {
-            if !ports.contains_key(pin) {
-                return Err(HoistError(format!(
-                    "unknown instance port '{path}.{pin}' in module '{}'",
-                    block.name
-                )));
-            }
-        }
         for (pin, port) in ports {
-            let binding = bindings.get(pin).ok_or_else(|| {
-                HoistError(format!(
-                    "missing binding for '{path}.{pin}' in module '{}'",
-                    block.name
-                ))
-            })?;
-            let PortBinding::Hoisted(name) = binding else {
+            let PortBinding::Hoisted(name) = &bindings[pin] else {
                 continue;
             };
             let mut nodes: Vec<_> = group
@@ -164,11 +150,6 @@ fn plan_ports<'a>(
             if !broadcast && nodes.iter().collect::<HashSet<_>>().len() != nodes.len() {
                 return Err(HoistError(format!(
                     "cannot gather '{path}.{pin}': only some replicas share a driver"
-                )));
-            }
-            if !super::valid_emitted_name(name) {
-                return Err(HoistError(format!(
-                    "invalid port name '{name}' for '{path}.{pin}'"
                 )));
             }
             if reserved.contains(name) {

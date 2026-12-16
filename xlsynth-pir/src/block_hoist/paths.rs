@@ -13,7 +13,7 @@ use super::{
 use crate::block_inline::{
     collect_block_hierarchy, extract_modeled_block_hierarchy, uniquify_name,
 };
-use crate::ir::{InstantiationKind, MemberType, Package, PackageMember, Type};
+use crate::ir::{Block, InstantiationKind, MemberType, Package, PackageMember, Type};
 use crate::ir_builder::is_valid_identifier;
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_block_ids_in_place};
 use crate::ir_verify::{InstanceGroup, group_instances_by_source_name};
@@ -55,6 +55,39 @@ pub struct ModuleManifest {
 pub struct ModuleInterface {
     pub clock: Option<String>,
     pub ports: BTreeMap<String, ModulePort>,
+}
+
+impl ModuleInterface {
+    /// Require exactly one binding per non-clock port of the original model.
+    fn validate_bindings(
+        &self,
+        module: &str,
+        path: &str,
+        bindings: &BTreeMap<String, PortBinding>,
+    ) -> Result<(), HoistError> {
+        for pin in bindings.keys() {
+            if !self.ports.contains_key(pin) {
+                return Err(HoistError(format!(
+                    "unknown instance port '{path}.{pin}' in module '{module}'"
+                )));
+            }
+        }
+        for pin in self.ports.keys() {
+            let binding = bindings.get(pin).ok_or_else(|| {
+                HoistError(format!(
+                    "missing binding for '{path}.{pin}' in module '{module}'"
+                ))
+            })?;
+            if let PortBinding::Hoisted(name) = binding
+                && !super::valid_emitted_name(name)
+            {
+                return Err(HoistError(format!(
+                    "invalid port name '{name}' for '{path}.{pin}'"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Direction is relative to the original block, opposite the promoted pin.
@@ -103,19 +136,23 @@ pub fn hoist_paths(
     hoists: &[HoistSpec],
 ) -> Result<(BTreeMap<String, Package>, ModuleManifest), HoistError> {
     let requests = collect_requests(logic_top, hoists)?;
-    let port_bindings = collect_port_bindings(logic_top, hoists, &requests)?;
     let mut hierarchy = extract_modeled_block_hierarchy(package, top).map_err(HoistError)?;
     let mut hoister = Hoister {
         last_id: package_max_emitted_node_id(&hierarchy),
         ..Default::default()
     };
+    let mut blocks = HashMap::new();
     for member in &hierarchy.members {
         hoister.names.insert(member.graph().name.clone(), 1);
+        if let PackageMember::Block(block) = member {
+            blocks.insert(block.name.as_str(), block);
+        }
     }
-    hoister.models.insert(
-        top.to_owned(),
-        model_interface(hierarchy.get_top_block().unwrap(), top)?,
-    );
+    hoister
+        .models
+        .insert(top.to_owned(), model_interface(blocks[top], top)?);
+    let port_bindings =
+        hoister.collect_port_bindings(&blocks, top, logic_top, hoists, &requests)?;
     let root = hoister.specialize(&mut hierarchy, top, top, requests)?;
     hoister.emit(logic_top, top, &root)?;
     let mut emitted = BTreeMap::new();
@@ -204,6 +241,91 @@ struct Hoister<'a> {
 }
 
 impl<'a> Hoister<'a> {
+    /// Validate every path before specialization can reuse a block or analyze
+    /// wiring.
+    fn collect_port_bindings(
+        &mut self,
+        blocks: &HashMap<&str, &Block>,
+        top: &str,
+        logic_top: &'a str,
+        hoists: &'a [HoistSpec],
+        requests: &Requests<'a>,
+    ) -> Result<PortBindings<'a>, HoistError> {
+        let mut bindings = HashMap::new();
+        for hoist in hoists {
+            for path in &hoist.instance_paths {
+                let mut module = logic_top;
+                let mut relative = path.as_str();
+                for (i, _) in path.rmatch_indices('.') {
+                    if let Some(parent) = requests.get(&path[..i]) {
+                        module = parent.emit_block.ok_or_else(|| HoistError(format!(
+                            "cannot hoist '{top}.{path}' through a hoist without an emitted module"
+                        )))?;
+                        relative = &path[i + 1..];
+                        break;
+                    }
+                }
+                let model = self.resolve_model(blocks, top, path)?;
+                model.validate_bindings(module, relative, &hoist.ports)?;
+                if let Some(previous) = bindings.insert((module, relative), &hoist.ports)
+                    && previous != &hoist.ports
+                {
+                    return Err(HoistError(format!(
+                        "conflicting port bindings for '{relative}' in module '{module}' at '{path}'"
+                    )));
+                }
+            }
+        }
+        Ok(bindings)
+    }
+
+    /// Resolve a source path in the original hierarchy, caching groups for
+    /// specialization.
+    fn resolve_model(
+        &mut self,
+        blocks: &HashMap<&str, &Block>,
+        top: &str,
+        path: &str,
+    ) -> Result<&ModuleInterface, HoistError> {
+        let mut block = blocks[top];
+        let mut prefix = top.to_owned();
+        let mut sites = path.split('.').peekable();
+        while let Some(site) = sites.next() {
+            if !self.instance_groups.contains_key(&block.name) {
+                self.instance_groups.insert(
+                    block.name.clone(),
+                    group_instances_by_source_name(block).map_err(HoistError)?,
+                );
+            }
+            let Some(group) = self.instance_groups[&block.name].get(site) else {
+                return Err(HoistError(format!(
+                    "path '{top}.{path}' matches no reachable instance. Each step must match an explicit #[instance_name]"
+                )));
+            };
+            let mut replicas = group
+                .instance_indices
+                .iter()
+                .map(|&i| &block.instantiations[i]);
+            let first = replicas.next().unwrap();
+            let original = &first.block;
+            if let Some(other) = replicas.find(|i| i.block != *original) {
+                return Err(HoistError(format!(
+                    "unimplemented: '{prefix}.{site}' refers to different blocks '{original}' and '{}'",
+                    other.block
+                )));
+            }
+            block = blocks[original.as_str()];
+            if sites.peek().is_none() && !self.models.contains_key(original) {
+                let pin_path = format!("{prefix}.{}", first.name);
+                self.models
+                    .insert(original.clone(), model_interface(block, &pin_path)?);
+            }
+            prefix.push('.');
+            prefix.push_str(site);
+        }
+        Ok(&self.models[&block.name])
+    }
+
     /// Recursively copy only the blocks on selected paths. Empty requests use
     /// the original definition, and equal suffixes reuse one implementation.
     fn specialize(
@@ -221,13 +343,6 @@ impl<'a> Hoister<'a> {
             return Ok(name.clone());
         }
         let mut block = hierarchy.get_block(model).unwrap().clone();
-        // All specializations start with the same instantiation order.
-        if !self.instance_groups.contains_key(model) {
-            self.instance_groups.insert(
-                model.to_owned(),
-                group_instances_by_source_name(&block).map_err(HoistError)?,
-            );
-        }
         let mut actions = HashMap::new();
         let mut children = BTreeMap::<_, Requests>::new();
         let requests = &key.1;
@@ -243,45 +358,12 @@ impl<'a> Hoister<'a> {
         }
         for (site, nested) in children {
             let child_path = format!("{path}.{site}");
-            let Some(group) = self.instance_groups[model].get(site) else {
-                let missing = nested
-                    .keys()
-                    .next()
-                    .map_or_else(|| child_path.clone(), |tail| format!("{child_path}.{tail}"));
-                return Err(HoistError(format!(
-                    "path '{missing}' matches no reachable instance. Each step must match an explicit #[instance_name]"
-                )));
-            };
-            let mut replicas = group
-                .instance_indices
-                .iter()
-                .map(|&i| &block.instantiations[i]);
-            let first = replicas.next().unwrap();
-            let original = &first.block;
-            if let Some(other) = replicas.find(|i| i.block != *original) {
-                return Err(HoistError(format!(
-                    "unimplemented: '{child_path}' refers to different blocks '{original}' and '{}'",
-                    other.block
-                )));
-            }
-            let selected = requests.get(site);
-            if selected.is_some_and(|target| target.emit_block.is_none())
-                && let Some(tail) = nested.keys().next()
-            {
-                return Err(HoistError(format!(
-                    "cannot hoist '{child_path}.{tail}' through a hoist without an emitted module"
-                )));
-            }
+            let group = &self.instance_groups[model][site];
+            let original = &block.instantiations[group.instance_indices[0]].block;
             let child = self.specialize(hierarchy, original, &child_path, nested)?;
-            let action = if let Some(target) = selected {
+            let action = if let Some(target) = requests.get(site) {
                 if let Some(module) = target.emit_block {
                     self.emit(module, original, &child)?;
-                }
-                if !self.models.contains_key(original) {
-                    let model = hierarchy.get_block(original).unwrap();
-                    let pin_path = format!("{path}.{}", first.name);
-                    self.models
-                        .insert(original.clone(), model_interface(model, &pin_path)?);
                 }
                 ChildAction::Hoist(target)
             } else {
@@ -374,33 +456,6 @@ fn collect_requests<'a>(
 
 /// Resolve binding names relative to the closest enclosing emitted module.
 pub(super) type PortBindings<'a> = HashMap<(&'a str, &'a str), &'a BTreeMap<String, PortBinding>>;
-
-fn collect_port_bindings<'a>(
-    top: &'a str,
-    hoists: &'a [HoistSpec],
-    requests: &Requests<'a>,
-) -> Result<PortBindings<'a>, HoistError> {
-    let mut bindings = HashMap::new();
-    for hoist in hoists {
-        for path in &hoist.instance_paths {
-            let (module, relative) = path
-                .rmatch_indices('.')
-                .find_map(|(i, _)| {
-                    let parent = requests.get(&path[..i])?.emit_block?;
-                    Some((parent, &path[i + 1..]))
-                })
-                .unwrap_or((top, path.as_str()));
-            if let Some(previous) = bindings.insert((module, relative), &hoist.ports)
-                && previous != &hoist.ports
-            {
-                return Err(HoistError(format!(
-                    "conflicting port bindings for '{relative}' in module '{module}' at '{path}'"
-                )));
-            }
-        }
-    }
-    Ok(bindings)
-}
 
 /// Separate RTL compilation of two modules must not redeclare a shared
 /// helper. Preserve instance names and reserve module names across packages.

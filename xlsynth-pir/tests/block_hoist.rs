@@ -816,6 +816,21 @@ top block connect() {
         block.get_input_port("from_src").unwrap()
     );
 
+    // A missing or misspelled sink binding must not look like a feedthrough.
+    for (pins, expected) in [
+        (vec![], "missing binding for 'dst.x' in module 'connect'"),
+        (
+            vec!["typo"],
+            "unknown instance port 'dst.typo' in module 'connect'",
+        ),
+    ] {
+        let invalid = hoist(&["dst"], None, &pins, &[]);
+        assert_eq!(
+            run(&[src.clone(), invalid]).unwrap_err().to_string(),
+            expected
+        );
+    }
+
     // A retained destination also prevents externalizing the source.
     for specs in [vec![src.clone()], vec![src, to_dst], vec![from_src, dst]] {
         let err = run(&specs).unwrap_err();
@@ -1265,6 +1280,31 @@ fn nested_feedthroughs_preserve_driver_identity_across_helpers() {
 }
 
 #[test]
+fn validates_all_bindings_before_wiring_nested_instances() {
+    let package = Parser::new(ARITHMETIC)
+        .parse_and_validate_package()
+        .unwrap();
+    // The first reset is driven by a NOT gate and cannot be external.
+    let first = hoist(
+        &["first.accumulate"],
+        None,
+        &["rst", "d", "q", "unused"],
+        &[],
+    );
+    let second = hoist(
+        &["second.accumulate"],
+        None,
+        &["d", "q"],
+        &[("rst", "clear")],
+    );
+    let err = hoist_paths(&package, "pair", "core", &[first, second]).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "missing binding for 'second.accumulate.unused' in module 'core'"
+    );
+}
+
+#[test]
 fn instance_port_bindings_must_match_the_wiring() {
     let package = Parser::new(ARITHMETIC)
         .parse_and_validate_package()
@@ -1380,7 +1420,10 @@ fn rejects_invalid_conflicting_and_unreachable_hoists() {
         "first.accumulate",
     );
     check(
-        &[stage_hoist(&["first", "first.accumulate"], Some("unit"))],
+        &[
+            stage_hoist(&["first"], Some("unit")),
+            acc_hoist(&["first.accumulate"], Some("unit")),
+        ],
         "would emit both",
     );
     check(&[stage_hoist(&["first"], Some("core"))], "would emit both");
