@@ -193,6 +193,40 @@ prove_validity!(capture, {
 }
 
 #[test]
+fn export_bx_stdlib_supplies_transitive_imports_without_overwriting_local_edits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let export = ["export-bx-stdlib", "--output-dir", "vendor/bx"];
+    stdout(root, &export)?;
+    fs::write(
+        root.join("suite.bx"),
+        r#"use delay_block::br_delay;
+
+#[test]
+block one_cycle() {
+    reg word: u8;
+    let delayed = br_delay<1>(word);
+    word := 42;
+    tick!();
+    word := 0;
+    assert_eq(delayed.out, 42);
+}
+"#,
+    )?;
+    assert_eq!(
+        stdout(root, &["bx-test", "suite.bx", "--dslx-path", "vendor/bx"])?,
+        "test one_cycle ... ok\n1 passed; 0 failed\n"
+    );
+
+    let dependency = root.join("vendor/bx/delay.x");
+    fs::write(&dependency, "// local edits")?;
+    let output = driver(root, &export)?;
+    assert!(!output.status.success());
+    assert_eq!(fs::read_to_string(dependency)?, "// local edits");
+    Ok(())
+}
+
+#[test]
 fn bx_test_runs_root_tests_with_imports_and_linked_functions() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();

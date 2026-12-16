@@ -18,11 +18,11 @@ members = [
     "xlsynth-pir",
     "xlsynth-bx",
     "xlsynth-bx-ls",
+    "xlsynth-bx-stdlib",
     "xlsynth-prover",
     "xlsynth-autocov",
     "xlsynth-vast",
     "xlsynth-vastly",
-    "xlsynth-dslx-routines",
     "sample-usage",
 ]
 resolver = "2"
