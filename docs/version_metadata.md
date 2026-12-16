@@ -1,6 +1,6 @@
 # Version Map
 
-Updated for tags as of: 2026-12-11 12:09:18 -0800
+Updated for tags as of: 2026-12-15 22:19:55 -0800
 
 | xlsynth crate version                               | xlsynth release version                                             | crate release datetime (Los_Angeles) |
 | --------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------ |
@@ -21,6 +21,7 @@ Updated for tags as of: 2026-12-11 12:09:18 -0800
 | [0.76.0](https://crates.io/crates/xlsynth/0.76.0)   | [0.59.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.59.0)   | 2026-10-24 11:08:51 PDT              |
 | [0.75.0](https://crates.io/crates/xlsynth/0.75.0)   | [0.59.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.59.0)   | 2026-10-18 21:35:17 PDT              |
 | [0.74.0](https://crates.io/crates/xlsynth/0.74.0)   | [0.59.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.59.0)   | 2026-10-03 18:19:58 PDT              |
+| [0.73.2](https://crates.io/crates/xlsynth/0.73.2)   | [0.59.1](https://github.com/xlsynth/xlsynth/releases/tag/v0.59.1)   | 2026-12-15 22:19:55 PST              |
 | [0.73.0](https://crates.io/crates/xlsynth/0.73.0)   | [0.59.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.59.0)   | 2026-09-26 12:53:10 PDT              |
 | [0.72.0](https://crates.io/crates/xlsynth/0.72.0)   | [0.55.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.55.0)   | 2026-09-25 12:53:14 PDT              |
 | [0.71.0](https://crates.io/crates/xlsynth/0.71.0)   | [0.55.0](https://github.com/xlsynth/xlsynth/releases/tag/v0.55.0)   | 2026-09-22 13:08:15 PDT              |
