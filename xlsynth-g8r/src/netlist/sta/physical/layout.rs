@@ -163,7 +163,15 @@ impl Placement {
         old.x == new.x && old.y == new.y && a.geometry.size == b.geometry.size && a.class == b.class
     }
 
-    /// Check spacing only after the entire group has moved.
+    /// Try all moves together and check spacing on the resulting layout.
+    ///
+    /// - `Some(undo)` means all moves succeeded. Call `restore(undo)` to revert
+    ///   them.
+    /// - `None` means the moves were rejected and the layout is unchanged.
+    ///
+    /// This check is conservative and can reject a legal move. It keeps
+    /// implant boundaries fixed in untouched rows and tries only a limited
+    /// number of boundary combinations in affected rows.
     pub(super) fn attempt(&mut self, moves: &[(usize, Pose)], mode: MoveMode) -> Option<MoveUndo> {
         let mut undo = self.prepare_moves(moves, mode)?;
         if mode == MoveMode::Relocate
