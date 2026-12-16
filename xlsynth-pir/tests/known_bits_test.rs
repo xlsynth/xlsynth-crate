@@ -6,7 +6,7 @@ use xlsynth_pir::ir_eval::{EvalObserver, FnEvalResult, SelectEvent, eval_fn_with
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_random::{RandomFnOptions, RngEntropy, StopPolicy, generate_fn};
 use xlsynth_pir::known_bits::{
-    KnownBits, KnownBitsAnalysis, KnownValue, analyze_block, analyze_fn,
+    KnownBits, KnownBitsAnalysis, KnownValue, analyze_block, analyze_fn, analyze_scalar_cones,
 };
 use xlsynth_pir::random_inputs::generate_argument_sets_from_seed;
 use xlsynth_pir::{BlockBuilder, FnBuilder, IrBits, IrValue, RegisterWriteOptions, ResetBehavior};
@@ -121,6 +121,29 @@ fn named(graph: &NodeGraph, name: &str) -> NodeRef {
             .position(|node| node.name.as_deref() == Some(name))
             .unwrap_or_else(|| panic!("missing node {name}")),
     }
+}
+
+/// Targeted facts stop at aggregate reads and exclude unrelated consumers.
+#[test]
+fn scalar_cones_do_not_expand_array_updates() {
+    let function = Parser::new(
+        r#"fn update(data: bits[8][4] id=1) -> bits[8][4] {
+  one: bits[2] = literal(value=1, id=2)
+  index: bits[2] = add(one, one, id=3)
+  element: bits[8] = array_index(data, indices=[index], id=4)
+  ret result: bits[8][4] = array_update(data, element, indices=[index], id=5)
+}"#,
+    )
+    .parse_fn()
+    .unwrap();
+    let index = named(&function, "index");
+    let element = named(&function, "element");
+    let facts = analyze_scalar_cones(&function, &[element, index]).unwrap();
+    assert_eq!(facts.bits(index).unwrap().to_ternary_string(), "10");
+    assert_eq!(facts.bits(element), Some(&KnownBits::unknown(8)));
+    assert!(facts.get(function.params[0]).is_none());
+    assert!(facts.get(function.ret_node_ref.unwrap()).is_none());
+    assert!(analyze_scalar_cones(&function, &function.params).is_err());
 }
 
 /// Checks every concretely evaluated node, not only the function's return.
