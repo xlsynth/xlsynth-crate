@@ -36,6 +36,17 @@ fn rejected(output: Output, reason: &str) {
     );
 }
 
+// Lean ordinarily reports an unfinished proof as a warning.
+fn check_interface(root: &Path) -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    stdout(
+        Command::new(lean)
+            .current_dir(root)
+            .args(["-DwarningAsError=true", "Interface.lean"]),
+    )?;
+    Ok(())
+}
+
 const INTERFACE: &[&str] = &[
     "bx-extern-to-lean",
     "api.bx",
@@ -53,14 +64,24 @@ fn declaration_only(root: &Path) -> Result<String> {
     stdout(&mut driver(root, INTERFACE))
 }
 
-// Verifies: The standalone interface follows BX pin order and reset policy.
-// Catches: Reordered fields or link options leaking into interface generation.
+// Verifies: The interface requires a module and follows BX pin order.
+// Catches: Invalid names, swapped pins or unsupported reset and link options.
 #[test]
 fn public_pins_follow_the_declaration() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let interface = declaration_only(root)?;
     compare_golden_text(&interface, "tests/bx_extern_interface.golden.txt");
+    rejected(
+        driver(root, &["bx-extern-to-lean", "api.bx", "--extern", "delay"]).output()?,
+        "--module-name",
+    );
+    let mut invalid_module = INTERFACE.to_vec();
+    invalid_module[3] = "network..tx";
+    rejected(
+        driver(root, &invalid_module).output()?,
+        "invalid BX module name",
+    );
     assert_eq!(
         stdout(driver(root, INTERFACE).args(["--clock-reset", "sync_high_v1"]))?,
         interface
@@ -79,10 +100,13 @@ fn public_pins_follow_the_declaration() -> Result<()> {
     Ok(())
 }
 
-// Verifies: Lean can use the declaration with no child or caller.
-// Catches: Losing the bool/u1 distinction or changing either pin's encoding.
+// Verifies: A standalone typed trace preserves the raw pins at every cycle.
+// Catches: Mixing up bool and u1, swapping pins, or reading the wrong cycle.
 #[test]
-#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn lean_can_use_named_pins_without_an_implementation() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -97,20 +121,24 @@ example (i : Input) : Bool := i.y
 example (i : Input) : BitVec 1 := i.x
 example : encodeInput {{ x := 0, y := true }} = {{ x := 0, y := 1 }} := rfl
 example : decodeOutput {{ second := 0, first := 1 }} = {{ second := false, first := 1 }} := rfl
+example (xs : Nat → Raw.Input) (t : Nat) :
+    onRaw (fun inputs k => {{ second := (inputs k).y, first := (inputs k).x }}) xs t =
+      {{ second := (xs t).y, first := (xs t).x }} := by
+  simp [onRaw, decodeInput, encodeOutput]
 "#
         ),
     )?;
-    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
-    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
-    Ok(())
+    check_interface(root)
 }
 
 // Verifies: Source types retain their identity and every physical encoding.
 // Catches: Interchangeable records, lost enum names or truncated bits.
 #[test]
-#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn imported_and_local_types_remain_distinct_and_lossless() -> Result<()> {
-    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::write(
@@ -141,16 +169,17 @@ extern block delay(clk, rst, job: Work, remote: protocol::Message,
         root.join("Interface.lean"),
         format!("{interface}\n{checks}"),
     )?;
-    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
-    Ok(())
+    check_interface(root)
 }
 
 // Verifies: Aliases and projections survive BX output flattening.
-// Catches: Lost names or redundant conversions that prevent reduction.
+// Catches: Lost projections or identity conversions on fields and arrays.
 #[test]
-#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bit_aliases_and_reserved_field_names_survive_flattened_outputs() -> Result<()> {
-    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     fs::write(
@@ -158,7 +187,7 @@ fn bit_aliases_and_reserved_field_names_survive_flattened_outputs() -> Result<()
         r#"type VlId = u9;
 struct Lane { rec: VlId, casesOn: u2 }
 type Answer = (VlId, Lane);
-extern block delay(clk, rst, x: Lane) -> Answer;
+extern block delay(clk, rst, x: Lane, ids: VlId[2]) -> Answer;
 "#,
     )?;
     let interface = stdout(&mut driver(root, INTERFACE))?;
@@ -168,6 +197,8 @@ extern block delay(clk, rst, x: Lane) -> Answer;
             r#"{interface}
 open Interface
 example (x : Input) : XLS.tx.VlId := x.x.rec
+example (x : Input) : (encodeInput x).ids = x.ids := rfl
+example (x : Raw.Input) : (decodeInput x).ids = x.ids := rfl
 example (y : Output) : XLS.tx.VlId := y.out_0
 example (y : Output) : BitVec 2 := y.out_1.casesOn
 example (x : XLS.tx.Lane) (v : XLS.tx.VlId) (h : x.rec = v) :
@@ -176,16 +207,17 @@ example (x : XLS.tx.Lane) (v : XLS.tx.VlId) (h : x.rec = v) :
 "#
         ),
     )?;
-    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
-    Ok(())
+    check_interface(root)
 }
 
 // Verifies: A source type can share the spelling of a derived instance.
 // Catches: Instance collisions that depend on declaration order.
 #[test]
-#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn generated_instances_do_not_take_source_names() -> Result<()> {
-    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     for declarations in [
@@ -217,7 +249,7 @@ example (i : Interface.Input) : XLS.network.tx.instReprA := i.b
 "#
                 ),
             )?;
-            stdout(Command::new(&lean).current_dir(root).arg("Interface.lean"))?;
+            check_interface(root)?;
         }
     }
     Ok(())
