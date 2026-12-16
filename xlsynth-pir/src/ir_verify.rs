@@ -11,9 +11,9 @@ use crate::ir_deduce::deduce_graph_result_type;
 mod package;
 
 pub(crate) use package::{
-    CalleeLookup, ExternModelBindings, validate_block_with_targets, validate_fn_with,
-    validate_opaque_extern_ports, verify_cycles_in_hierarchies_with_inouts,
-    verify_package_structure,
+    CalleeLookup, ExternModelBindings, InstanceGroup, group_instances_by_source_name,
+    validate_block_with_targets, validate_fn_with, validate_opaque_extern_ports,
+    verify_cycles_in_hierarchies_with_inouts, verify_package_structure,
 };
 pub use package::{InstantiationPortDirection, ValidationError as VerifyError};
 

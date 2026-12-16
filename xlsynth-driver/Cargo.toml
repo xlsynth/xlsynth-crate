@@ -49,6 +49,9 @@ comfy-table = "7.2"
 csv = "1"
 num_cpus = "1.16"
 
+[build-dependencies]
+prost-build = "0.14.4"
+
 [dev-dependencies]
 paste = "1.0.15"
 xlsynth-test-helpers = { path = "../xlsynth-test-helpers" }

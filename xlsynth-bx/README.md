@@ -2053,6 +2053,175 @@ For upstream XLS tools, use `--ir-format=xls-compatible`. Both
 preserve the concrete hardware names while omitting source names and
 replica metadata.
 
+### Selecting named instances for hoisting
+
+Naming a child leaves the hierarchy intact. Each path component passed
+to [`ir-hoist`](../xlsynth-driver/README.md#ir-hoist) must match an
+explicit `#[instance_name("...")]` attribute in BX.
+In the example above, `left` selects the first block instantiation.
+Neither the result binding `a` nor the implicit hardware name `b` is
+selectable.
+
+The [RGB pipeline example](../xlsynth-driver/tests/ir_hoist_cli.rs) in
+`RGB_PIPELINE` runs a transform three times on each color channel.
+Save its BX source as `rgb.bx` and the following
+[protobuf configuration](../xlsynth-driver/proto/hoist.proto) as
+`hoists.textproto`.
+
+```textproto
+hoists {
+  instance_paths: "red"
+  emit_block: "channel_impl"
+  ports { instance_port: "x" external: true }
+  ports { instance_port: "out" hoisted_port: "red_result" }
+}
+hoists {
+  instance_paths: "blue"
+  emit_block: "channel_impl"
+  ports { instance_port: "x" external: true }
+  ports { instance_port: "out" hoisted_port: "blue_result" }
+}
+hoists {
+  instance_paths: ["red.step.bias", "blue.step.bias"]
+  ports { instance_port: "x" hoisted_port: "bias_input" }
+  ports { instance_port: "out" hoisted_port: "bias_output" }
+}
+```
+
+Every path starts at the selected top. The first two entries hoist
+`red` and `blue` and share one `channel_impl` definition. Each names a
+different input on the remaining mixer logic, `red_result` or
+`blue_result`. The channel inputs come directly from the wrapper, so
+they need no new logic ports. The green channel stays intact.
+
+Bind each non-clock `instance_port` exactly once. Here `external: true`
+connects `x` to the original wrapper input. That input can also feed the
+remaining mixer logic. The `hoisted_port` on `out` creates a mixer input
+for the channel result. The third request uses the same bindings for the
+increment ports inside both channels.
+
+`emit_block` independently controls who supplies the implementation.
+Omitting it leaves the increment implementation to the caller.
+
+Each step matches every loop replica of the named instantiation. For
+example, `red.step.bias` selects the increment in `step_0`, `step_1` and
+`step_2` under `red`. The compiler specializes enclosing blocks when
+different uses of a definition require different hoists. At each selected
+step, replicas within a parent must reference the same concrete block.
+For example, BX can instantiate `transform<i>` in an unrolled loop, but
+`ir-hoist` reports an unimplemented operation if the selected replicas
+refer to different specializations.
+
+```sh
+xlsynth-driver bx2ir rgb.bx > rgb.ir
+xlsynth-driver ir-hoist rgb.ir --logic-top=mixer --output-dir=out --hoists=hoists.textproto
+xlsynth-driver block2sv out/mixer.block.ir > out/mixer.sv
+xlsynth-driver block2sv out/channel_impl.block.ir > out/channel_impl.sv
+```
+
+`rgb.ir` contains the complete executable design. Keep it in PIR format so
+`ir-hoist` can read the source names. The command writes the shared channel
+implementation to `out/channel_impl.block.ir` and the remaining logic to
+`out/mixer.block.ir`. Use `--ir-format=xls-compatible` on `ir-hoist` to
+omit source names and replica metadata from these outputs after path
+resolution. The wiring manifest is independent of the output format.
+
+List order has no effect. Each instance is exposed at the nearest
+enclosing emitted module, or at the top if none is selected. Paths
+sharing an emitted module name must resolve to the same concrete block
+with the same nested hoists and port bindings. Use separate module
+names for different implementations. Separate paths in a hoist without
+`emit_block` may select different block specializations. Unmatched paths
+and conflicting hoists fail the build.
+
+The version 5 manifest in `out/manifest.json` describes how to reconnect
+each entry in `modules`.
+The `model` field names the original wrapper interface in `models`.
+For each instance, `emitted_block` names the generated implementation.
+If absent, supply an implementation of the instance's `model` externally.
+
+The manifest records each dotted source path in `instance_path`,
+relative to the enclosing module. The `path` array identifies the concrete
+replica. In `channel_impl`, all three increments have `instance_path` equal
+to `step.bias`. The second one's `path` is `["step_1", "bias"]`. It inherits
+`replica_shape` of `[3]` and `replica_indices` of `[1]` from `step`, even
+though `bias` itself is outside a loop in `transform`.
+
+Each step computes the value sent to its increment's `x` pin.
+`channel_impl` drives all three values through one `bits[8][3]` output
+named `bias_input`. It receives the three results on the `bias_output`
+input of the same type. The second increment's `connections.out` is
+`{"port": "bias_output", "indices": [1]}`, selecting the middle byte.
+The [driver guide](../xlsynth-driver/README.md#replicated-ports-in-the-manifest)
+shows how indices compose across nested loops and blocks.
+
+Each module has its own set of nets. Reconstruct it as follows.
+
+- Connect each child pin according to its `connections` map. A string
+  names a whole net. An object selects an element of `port` using
+  `indices` in order. Read pin directions and widths from the child's
+  original model. The `clock` map records the shared clock separately.
+- Connect each data port listed in `logic_ports` on the emitted logic
+  module to the net of the same name. A child input computed in the logic
+  uses a logic output. A child result consumed in the logic uses a logic
+  input.
+- Connect original wrapper inputs to their namesake nets. For each
+  original output, use the connection in `output_drivers` if present,
+  otherwise use the net of the same name.
+
+For example, consider `#[instance_name("pipe")] let y = delay(x);` in
+a block that returns `y`. The wrapper connects both data ports directly.
+
+```textproto
+hoists {
+  instance_paths: "pipe"
+  ports { instance_port: "d" external: true }
+  ports { instance_port: "out" external: true }
+}
+```
+
+The manifest records both connections.
+
+```json
+{
+  "logic_ports": [],
+  "output_drivers": {"out": "pipe__out"},
+  "instances": [
+    {
+      "path": ["pipe"],
+      "instance_path": "pipe",
+      "model": "delay",
+      "clock": {"clk": "clk"},
+      "connections": {"d": "x", "out": "pipe__out"}
+    }
+  ],
+  "model": "wrapper"
+}
+```
+
+The wrapper connects `x` straight to `pipe.d` and drives `out` from
+`pipe.out`. The emitted logic module retains only its clock. If other
+logic also consumes `y`, replace the second binding with
+`ports { instance_port: "out" hoisted_port: "pipe_result" }`.
+The emitted logic receives `pipe_result` and drives its original `out`
+port from it. The wrapper connects `out` to that logic output, so
+`output_drivers` is empty. You can request this feedthrough even if
+nothing else in the logic consumes `y`.
+
+For a wire between two hoisted instances, mark both ends `external: true`
+to connect them in the wrapper, or give both ends a `hoisted_port` to
+route the wire through the emitted logic. If the wire also feeds an
+adder in the remaining logic, both ends need a `hoisted_port`.
+
+The pass follows whole wires and identity operations through the
+hierarchy, including wires between two hoisted children. Inputs driven
+by the same IR value share a net. Distinct registers and computations
+remain separate. Reset follows its original driver. Slices and arithmetic
+stay in the logic.
+
+Rust callers can parse `rgb.ir` and pass the package directly to
+[`xlsynth_pir::block_hoist::hoist_paths`](../xlsynth-pir/src/block_hoist/paths.rs).
+
 ### Deferred wire bindings
 
 Declare a wire with `let name: Type;` in a block body. You can read

@@ -48,6 +48,16 @@ pub(crate) fn block_provenance(block: &Block) -> Result<Option<ir::BlockProvenan
     Ok(None)
 }
 
+/// Remove all provenance attributes so an earlier origin cannot take effect.
+pub(crate) fn strip_block_provenance(block: &mut Block) -> Result<(), ParseError> {
+    for source in std::mem::take(&mut block.inner_attrs) {
+        if Parser::new(&source).pop_attribute_name(AttributePosition::Inner)? != "provenance" {
+            block.inner_attrs.push(source);
+        }
+    }
+    Ok(())
+}
+
 pub fn parse_path_to_package(path: &std::path::Path) -> Result<ir::Package, ParseError> {
     let file_content = std::fs::read_to_string(path)
         .map_err(|e| ParseError::new(format!("failed to read file: {}", e)))?;
