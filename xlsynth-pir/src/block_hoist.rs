@@ -24,6 +24,7 @@ fn valid_emitted_name(name: &str) -> bool {
         && xlsynth_vast::is_system_verilog_simple_identifier(name)
 }
 
+/// Use the PIR spelling of each model port type in the manifest.
 fn serialize_type<S: Serializer>(ty: &Type, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.collect_str(ty)
 }
@@ -54,6 +55,8 @@ impl From<String> for Connection {
 }
 
 impl Serialize for Connection {
+    /// Encode a whole net as its name and an array element as a port with
+    /// indices.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         if self.indices.is_empty() {
@@ -164,6 +167,8 @@ enum ChildAction<'a> {
 }
 
 /// Apply the selected child actions and propagate their wiring to the parent.
+/// `actions` and `instance_groups` use source names. Each retained child
+/// selected by an action must already have its implementation in `applied`.
 fn apply_block(
     block: &mut Block,
     path: &str,
@@ -391,6 +396,7 @@ fn forward_pin(
     }
 }
 
+/// Append a node and advance the package-wide `last_id` shared by all blocks.
 fn append_node(
     block: &mut Block,
     last_id: &mut usize,

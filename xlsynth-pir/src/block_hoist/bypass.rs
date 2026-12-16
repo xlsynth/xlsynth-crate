@@ -28,10 +28,13 @@ pub(super) struct Bypass {
 }
 
 impl Bypass {
+    /// Check whether bypassing removed this pin from the logic interface.
     pub(super) fn is_external(&self, pin: &str) -> bool {
         self.outputs.contains_key(pin) || self.removed_inputs.contains(pin)
     }
 
+    /// Redirect hoisted instance inputs to their drivers and return the
+    /// direct connections still needed for original wrapper outputs.
     pub(super) fn finish(&self, instances: &mut [ModuleInstance]) -> BTreeMap<String, Connection> {
         let mut outputs = self.outputs.clone();
         for instance in instances {
@@ -50,6 +53,7 @@ impl Bypass {
     }
 }
 
+/// Collect the non-clock ports that remain on the emitted logic block.
 pub(super) fn logic_ports(block: &Block) -> BTreeSet<String> {
     block
         .input_ports()
@@ -61,6 +65,10 @@ pub(super) fn logic_ports(block: &Block) -> BTreeSet<String> {
 
 /// Remove direct wrapper connections and merge identical logic outputs.
 /// Keep a named feedthrough in PIR even when its endpoints are both ports.
+///
+/// `children` maps retained instance names to their bypasses. Trace the
+/// temporary ports in `promoted` through those connections, update
+/// `instances` to use shared ports and return the wiring for the parent.
 pub(super) fn bypass(
     block: &mut Block,
     promoted: &HashMap<NodeRef, PromotedPin>,
@@ -153,7 +161,7 @@ pub(super) fn bypass(
     Ok(result)
 }
 
-/// Follow direct connections through retained children without rewriting them.
+/// Trace identities and recorded child feedthroughs without changing PIR.
 fn trace_driver(
     block: &Block,
     mut node: NodeRef,
@@ -171,6 +179,9 @@ fn trace_driver(
     Err(HoistError(format!("cycle in wiring of '{}'", block.name)))
 }
 
+/// Walk back from detached drivers through dead identities and record
+/// which inputs the parent can disconnect. Preserve resets needed by
+/// registers or observable effects even when they have no explicit users.
 fn prune_detached_inputs(
     block: &mut Block,
     mut detached: Vec<NodeRef>,
@@ -243,6 +254,8 @@ fn prune_detached_inputs(
 
 /// Replace removed child outputs with their drivers. Retained feedthroughs
 /// contribute aliases for net checks and keep their original PIR edges.
+/// For each removed child input, add its sink to `removed` and its driver
+/// to `detached` for use counting after all children have been reconnected.
 fn reconnect_children(
     block: &mut Block,
     children: &HashMap<String, &Bypass>,

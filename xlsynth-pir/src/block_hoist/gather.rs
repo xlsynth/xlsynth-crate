@@ -13,6 +13,9 @@ use crate::IrValue;
 use crate::ir::{Block, BlockPort, NodePayload, NodeRef, Package, Type};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 
+/// Replace temporary ports on the package top with named ports and update
+/// `instances` to use the same replica indices as the PIR arrays. A signal
+/// shared by all replicas keeps its original type and needs no index.
 pub(super) fn gather_ports(
     package: &mut Package,
     models: &BTreeMap<String, ModuleInterface>,
@@ -253,6 +256,7 @@ fn pack_output(block: &mut Block, last_id: &mut usize, port: Port<'_>) -> Result
     Ok(())
 }
 
+/// Use the replica indices in `replacements` to read the new array input.
 /// Replace each original input in place to preserve all of its users.
 fn unpack_input(
     block: &mut Block,
@@ -294,6 +298,7 @@ fn unpack_input(
     Ok(())
 }
 
+/// Reuse one index literal per coordinate value within this block.
 fn index_literal(
     block: &mut Block,
     last_id: &mut usize,

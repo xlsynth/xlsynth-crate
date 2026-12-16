@@ -226,6 +226,7 @@ pub(super) struct HoistTarget<'a> {
     pub(super) external_ports: BTreeSet<&'a str>,
 }
 
+/// Hoist targets keyed by the source path relative to the current block.
 type Requests<'a> = BTreeMap<&'a str, HoistTarget<'a>>;
 
 /// Shared state for recursive specialization of the original hierarchy.
@@ -390,6 +391,8 @@ impl<'a> Hoister<'a> {
         Ok(name)
     }
 
+    /// Register an emitted name. All uses must select the same original
+    /// model and the same specialization of its nested hoists.
     fn emit(&mut self, module: &str, model: &str, variant: &str) -> Result<(), HoistError> {
         let (prev, implementation) = self
             .roots
@@ -409,6 +412,8 @@ impl<'a> Hoister<'a> {
     }
 }
 
+/// Index hoists by source path. The specialization key includes the emitted
+/// block and external pins. Each emitted module assigns its own port names.
 fn collect_requests<'a>(
     logic_top: &str,
     hoists: &'a [HoistSpec],
@@ -454,7 +459,7 @@ fn collect_requests<'a>(
     Ok(paths)
 }
 
-/// Resolve binding names relative to the closest enclosing emitted module.
+/// Bindings keyed by emitted module name and source path within that module.
 pub(super) type PortBindings<'a> = HashMap<(&'a str, &'a str), &'a BTreeMap<String, PortBinding>>;
 
 /// Separate RTL compilation of two modules must not redeclare a shared
