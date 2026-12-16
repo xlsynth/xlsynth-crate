@@ -231,6 +231,45 @@ fn cell_inputs_accept_direct_and_assigned_constants() -> Result<()> {
 }
 
 #[test]
+fn tran_ports_keep_both_def_pins_on_one_wire() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str("module m(input a, output y); tran(y, a); endmodule")?;
+    let placed = place(&parsed, &lib, inputs(DEF, 0.5)?)?;
+    let wire = placed.wires.iter().find(|w| w.input).unwrap();
+    assert_eq!(wire.ports.len(), 2);
+    assert_eq!(wire.ports[0].point, [-100., 100.]);
+    assert_eq!(wire.ports[1].point, [900., 300.]);
+    Ok(())
+}
+
+#[test]
+fn tran_ports_preserve_declared_bus_indices() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed =
+        read_gv_from_str("module m(input [2:3] a, output [7:6] y); tran(y, a); endmodule")?;
+    let def = r#"DESIGN m ;
+UNITS DISTANCE MICRONS 100 ;
+DIEAREA ( 0 0 ) ( 800 200 ) ;
+ROW first tile 0 0 N DO 8 BY 1 STEP 100 0 ;
+PINS 4 ;
+- a[2] + FIXED ( 0 50 ) E ;
+- a[3] + FIXED ( 0 150 ) E ;
+- y[6] + FIXED ( 800 150 ) W ;
+- y[7] + FIXED ( 800 50 ) W ;
+END PINS
+END DESIGN"#;
+    let placed = place(&parsed, &lib, inputs(def, 0.5)?)?;
+    // The LSBs a[3] and y[6] share a wire, as do a[2] and y[7].
+    for (name, y) in [("a[3]", 150.), ("a[2]", 50.)] {
+        let wire = placed.wires.iter().find(|w| w.name == name).unwrap();
+        assert_eq!(wire.ports.len(), 2);
+        assert_eq!(wire.ports[0].point, [0., y]);
+        assert_eq!(wire.ports[1].point, [800., y]);
+    }
+    Ok(())
+}
+
+#[test]
 fn binding_errors_are_explicit() -> Result<()> {
     let (parsed, lib) = fixture()?;
     let wrong = DEF.replace("DESIGN m", "DESIGN other");

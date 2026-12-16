@@ -194,17 +194,25 @@ fn bind_instances(
     Ok((instances, poses))
 }
 
-/// Match each port by its declared name before following its assign alias.
+/// Use the declared port name and range for DEF. A `tran` alias can give
+/// distinct physical pins the same normalized bit for connectivity.
 fn bind_ports(
     normalized: &NormalizedNetlistModule<'_>,
+    interner: &Interner,
     fp: &mut Floorplan,
     sources: &[BitSource],
     wires: &mut [Wire],
-    render: impl Fn(NormalizedBitIndex) -> String,
 ) -> Result<()> {
     for port in &normalized.ports {
-        for &bit in &port.bits {
-            let name = render(bit);
+        let base = interner.resolve(port.name).context("unknown port name")?;
+        for (offset, &bit) in port.bits.iter().enumerate() {
+            let name = if let Some((msb, lsb)) = port.width {
+                let index = bit_ref::select_bit_number(msb, lsb, offset)
+                    .context("port bit outside declared range")?;
+                format!("{base}[{index}]")
+            } else {
+                base.to_owned()
+            };
             let at = fp
                 .ports
                 .remove(&name)
@@ -294,7 +302,7 @@ pub(super) fn bind_netlist(
         &mut wires,
     )?;
     let port_bits = fp.ports.len();
-    bind_ports(&normalized, &mut fp, &sources, &mut wires, render)?;
+    bind_ports(&normalized, interner, &mut fp, &sources, &mut wires)?;
     for wire in &wires {
         ensure!(
             wire.input || wire.driver.is_some() || wire.pins.is_empty() && wire.ports.is_empty(),
