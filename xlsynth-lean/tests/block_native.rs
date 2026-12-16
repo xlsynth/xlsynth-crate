@@ -1688,7 +1688,10 @@ open XlsReadable
 // Verifies: DSLX names like `recOn` work in Lean patterns and constructors.
 // Catches: Broken `cases` proofs or missing errors for reserved `_root_`.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn source_enum_constructors_keep_lean_generated_names() -> Result<()> {
     let source = r#"
 enum Tag : u2 { Tag = 3, recOn = 2, ofNat = 0 }
@@ -1750,7 +1753,10 @@ example (t : Tag) (a b c : Bool) : XLS.machine.route t a b c = expected t a b c 
 // Verifies: Checked enum values survive the DSLX bridge at their full width.
 // Catches: Truncated signs, invented empty-enum cases and lost patterns.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn readable_enum_codecs_preserve_checked_bits() -> Result<()> {
     let source = r#"
 enum Wide : sN[129] { High = -2, ofNat = 0 }
