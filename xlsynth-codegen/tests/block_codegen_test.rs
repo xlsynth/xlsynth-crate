@@ -13,6 +13,7 @@ use xlsynth_codegen::{
 use xlsynth_pir::ir::{BlockReset, PackageMember};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_test_helpers::assert_valid_sv;
+use xlsynth_vastly::LogicBit::{One, X, Zero};
 use xlsynth_vastly::{
     FixtureRunner, LogicBit, Signedness, Value4, compile_combo_module, compile_pipeline_module,
     eval_combo, plan_combo_eval,
@@ -2201,6 +2202,225 @@ top block invalid_label(clk: clock, predicate: bits[1], result: bits[1]) {{
                 "invalid SystemVerilog {category} identifier `initial`: identifier is reserved, malformed, or requires escaping"
             )))
         );
+    }
+}
+
+/// Builds a four-state input in the same bit order as a binary SV literal.
+fn logic_vector<const N: usize>(bits: [LogicBit; N]) -> Value4 {
+    Value4::from_bits_msb_first(N as u32, Signedness::Unsigned, &bits)
+}
+
+/// Records which bits the emitted muxes preserve with all-X selectors.
+///
+/// XLS IR is two-valued. These results characterize the current RTL, not a
+/// guarantee that future lowerings will propagate Xs the same way.
+#[test]
+fn sel_whole_vector_x_selectors() {
+    /// Known data and the three mux results observed in the emitted RTL.
+    struct Case {
+        /// Data bits in port order: `a`, `b`, `c`, `d`.
+        abcd: [LogicBit; 4],
+        /// Result of selecting between `a` and `b`.
+        expected_two_way: LogicBit,
+        /// Four-way result with `d` as the implicit fallback.
+        expected_four_way: LogicBit,
+        /// Result of indexing `a` and `b`, with `c` as the explicit default.
+        expected_with_default: LogicBit,
+    }
+
+    let ir = include_str!("goldens/block2sv/arithmetic/sel_fallback.golden.ir");
+    let rtl = emit(ir, &BlockCodegenOptions::default());
+    let module = compile_combo_module(&rtl).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+
+    for case in [
+        Case {
+            abcd: [Zero; 4],
+            expected_two_way: Zero,
+            expected_four_way: Zero,
+            expected_with_default: Zero,
+        },
+        // Only the four-way mux can select d.
+        Case {
+            abcd: [One, One, One, Zero],
+            expected_two_way: One,
+            expected_four_way: X,
+            expected_with_default: One,
+        },
+        // Both muxes with two-bit selectors can select c.
+        Case {
+            abcd: [One, One, Zero, One],
+            expected_two_way: One,
+            expected_four_way: X,
+            expected_with_default: X,
+        },
+        Case {
+            abcd: [Zero, One, Zero, One],
+            expected_two_way: X,
+            expected_four_way: X,
+            expected_with_default: X,
+        },
+    ] {
+        let [a, b, c, d] = case.abcd;
+        let inputs = [
+            ("s", logic_vector([X])),
+            ("idx", logic_vector([X; 2])),
+            ("a", logic_vector([a])),
+            ("b", logic_vector([b])),
+            ("c", logic_vector([c])),
+            ("d", logic_vector([d])),
+        ]
+        .map(|(port, value)| (port.to_owned(), value))
+        .into();
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        for (port, expected) in [
+            ("two_way", case.expected_two_way),
+            ("four_way", case.expected_four_way),
+            ("with_default", case.expected_with_default),
+        ] {
+            assert_eq!(
+                outputs[port].bit(0),
+                expected,
+                "port={port}, abcd={a}{b}{c}{d}"
+            );
+        }
+    }
+}
+
+/// Records how the emitted RTL handles an all-X selector or data word.
+///
+/// These expectations make changes in X propagation visible during review.
+/// They are not a compatibility guarantee for users of the generated RTL.
+#[test]
+fn selector_modes_whole_vector_x() {
+    /// Each input port is either fully known or entirely X.
+    struct Case {
+        /// Shared selector in `[bit 2, bit 1, bit 0]` order.
+        mask: [LogicBit; 3],
+        /// Eight-bit inputs in port order: `a`, `b`, `c`, `fallback`.
+        data: [Value4; 4],
+        /// Result of indexing `[a, b, c]` with the mask, or the fallback.
+        expected_sel: &'static str,
+        /// Data selected by the lowest set mask bit, or the fallback for zero.
+        expected_priority_sel: &'static str,
+        /// Bitwise OR of the data words enabled by the mask.
+        expected_one_hot_sel: &'static str,
+        /// Result of gating `a` with mask bit 0.
+        expected_gate: &'static str,
+        /// One-hot result for the lowest set bit; a zero mask sets bit 3.
+        expected_one_hot_lsb: &'static str,
+        /// One-hot result for the highest set bit; a zero mask sets bit 3.
+        expected_one_hot_msb: &'static str,
+        /// Bitwise OR of the indices of set mask bits.
+        expected_encode: &'static str,
+        /// Five-bit result of shifting a single one left by the mask value.
+        expected_decode: &'static str,
+    }
+
+    let rtl = emit(SELECTOR_MODES, &BlockCodegenOptions::default());
+    let module = compile_combo_module(&rtl).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+
+    let byte = |value| Value4::from_u64(8, Signedness::Unsigned, value);
+    let unknown_a = || [logic_vector([X; 8]), byte(0xa0), byte(0xcc), byte(0xf0)];
+    for case in [
+        // An unknown selector need not make the entire result unknown.
+        Case {
+            mask: [X; 3],
+            data: [0xc0, 0xa0, 0xcc, 0xf0].map(byte),
+            expected_sel: "1xxxxx00",
+            expected_priority_sel: "xxxxxxxx",
+            expected_one_hot_sel: "xxx0xx00",
+            expected_gate: "xx000000",
+            expected_one_hot_lsb: "xxxx",
+            expected_one_hot_msb: "xxxx",
+            expected_encode: "xx",
+            expected_decode: "xxxxx",
+        },
+        // Even when all arms agree, priority_sel falls through to X.
+        Case {
+            mask: [X; 3],
+            data: [0xc0; 4].map(byte),
+            expected_sel: "11000000",
+            expected_priority_sel: "xxxxxxxx",
+            expected_one_hot_sel: "xx000000",
+            expected_gate: "xx000000",
+            expected_one_hot_lsb: "xxxx",
+            expected_one_hot_msb: "xxxx",
+            expected_encode: "xx",
+            expected_decode: "xxxxx",
+        },
+        // Index zero selects the unknown word; no mask bit is enabled.
+        Case {
+            mask: [Zero; 3],
+            data: unknown_a(),
+            expected_sel: "xxxxxxxx",
+            expected_priority_sel: "11110000",
+            expected_one_hot_sel: "00000000",
+            expected_gate: "00000000",
+            expected_one_hot_lsb: "1000",
+            expected_one_hot_msb: "1000",
+            expected_encode: "00",
+            expected_decode: "00001",
+        },
+        // Index one selects b, but mask bit zero enables the unknown a.
+        Case {
+            mask: [Zero, Zero, One],
+            data: unknown_a(),
+            expected_sel: "10100000",
+            expected_priority_sel: "xxxxxxxx",
+            expected_one_hot_sel: "xxxxxxxx",
+            expected_gate: "xxxxxxxx",
+            expected_one_hot_lsb: "0001",
+            expected_one_hot_msb: "0001",
+            expected_encode: "00",
+            expected_decode: "00010",
+        },
+        // None of the operations selects or enables a.
+        Case {
+            mask: [Zero, One, Zero],
+            data: unknown_a(),
+            expected_sel: "11001100",
+            expected_priority_sel: "10100000",
+            expected_one_hot_sel: "10100000",
+            expected_gate: "00000000",
+            expected_one_hot_lsb: "0010",
+            expected_one_hot_msb: "0010",
+            expected_encode: "01",
+            expected_decode: "00100",
+        },
+    ] {
+        let mask = logic_vector(case.mask);
+        let [a, b, c, fallback] = case.data;
+        let inputs = [
+            ("predicate", logic_vector([mask.bit(0)])),
+            ("mask", mask),
+            ("a", a),
+            ("b", b),
+            ("c", c),
+            ("fallback", fallback),
+        ]
+        .map(|(port, value)| (port.to_owned(), value))
+        .into();
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        for (port, expected) in [
+            ("chosen", case.expected_sel),
+            ("prioritized", case.expected_priority_sel),
+            ("combined", case.expected_one_hot_sel),
+            ("gated", case.expected_gate),
+            ("hotlow", case.expected_one_hot_lsb),
+            ("hothigh", case.expected_one_hot_msb),
+            ("encoded", case.expected_encode),
+            ("decoded", case.expected_decode),
+        ] {
+            assert_eq!(
+                outputs[port].to_bit_string_msb_first(),
+                expected,
+                "port={port}, mask={}, data={:?}",
+                inputs["mask"].to_bit_string_msb_first(),
+                ["a", "b", "c", "fallback"].map(|name| inputs[name].to_bit_string_msb_first())
+            );
+        }
     }
 }
 

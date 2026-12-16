@@ -1028,14 +1028,13 @@ impl BlockEmitter<'_, '_> {
     ) -> Result<Expr, BlockCodegenError> {
         let selected = self.numeric_value(selector)?;
         let selector_width = self.block.get_node_ty(selector).bit_count();
-        let mut result = if let Some(default) = default {
-            self.required_value(default)?.expr
-        } else {
-            self.required_value(*cases.last().ok_or_else(|| {
+        let (fallback, cases) = match &default {
+            Some(default) => (default, cases),
+            None => cases.split_last().ok_or_else(|| {
                 BlockCodegenError::InvalidBlock("sel requires a case or default".to_owned())
-            })?)?
-            .expr
+            })?,
         };
+        let mut result = self.required_value(*fallback)?.expr;
         for (index, &case) in cases.iter().enumerate().rev() {
             let index_value = self.sized_usize(selector_width, index)?;
             let condition = self.file.make_eq(&selected.expr, &index_value);
