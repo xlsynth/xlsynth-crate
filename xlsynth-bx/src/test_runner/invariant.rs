@@ -13,17 +13,18 @@ use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
 use xlsynth_pir::dce::remove_dead_nodes_in_package;
-use xlsynth_pir::ir::{NodePayload, Package, Type};
+use xlsynth_pir::ir::{MemberType, NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_utils::operands;
 pub(crate) use xlsynth_prover::clocked_tactics::InductionObligation as BxInvariantObligation;
 
 use super::proof::{
-    MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, tag_counterexample,
+    MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, proof_function_name,
+    tag_counterexample,
 };
 use super::proof_bounds::{TransitionChecks, executed_callee, marked};
-use super::proof_domain::legal_stimulus;
+use super::proof_domain::{conjunction, legal_stimulus};
 use super::quickcheck::Stimulus;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
@@ -44,10 +45,12 @@ pub struct BxInvariantCase {
     pub proof: Result<BxInvariantProof, String>,
 }
 
-/// Validity stimuli include invalid payloads outside an enum's domain.
+/// How to validate the inputs of one proof frame.
 pub(super) enum InputDomain {
     Declared,
-    AllBits,
+    /// The joint input predicate checks enum membership under each guard.
+    /// Per-port replay must accept raw bits until that predicate runs.
+    ValidityPair,
 }
 
 /// The original transition, source observations, and stimulus domains shared
@@ -325,9 +328,13 @@ fn prepare_block_program(
     crate::set_root_path(&mut checked, path);
     let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
     let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
-    let top = requested
-        .or_else(|| hardware.package.get_top_block().map(|b| b.name.as_str()))
-        .ok_or("no unique top block; specify --top")?;
+    // BX lowering selects a sole block or the unique public block. PIR's
+    // get_top_block() would fall back to the first block on ambiguity.
+    let top = match (requested, &hardware.package.top) {
+        (Some(name), _) => name,
+        (None, Some((name, MemberType::Block))) => name.as_str(),
+        (None, _) => return Err("no unique top block; specify --top".into()),
+    };
     let declaration = root
         .blocks
         .into_iter()
@@ -503,7 +510,7 @@ impl InvariantHarness {
                 let ty = &transition.inputs[*i].ty;
                 match domain {
                     InputDomain::Declared => Stimulus::new(&p.ty, ty, checked),
-                    InputDomain::AllBits => Ok(Stimulus::Uniform(ty.clone())),
+                    InputDomain::ValidityPair => Ok(Stimulus::Uniform(ty.clone())),
                 }
             })
             .collect::<Result<_, _>>()?;
@@ -671,11 +678,8 @@ impl BxInvariantProof {
         let mut budget = MAX_PROOF_WORK.checked_sub(work).ok_or_else(|| format!(
             "invariant depth {depth} exceeds the symbolic unrolling limit of {MAX_PROOF_WORK} work units"
         ))?;
-        let mut name = format!("bx_prove_{}", harness.program.harness);
         let package = &self.transition_package;
-        while package.get_fn(&name).is_some() {
-            name.push('_');
-        }
+        let name = proof_function_name(package, format!("bx_prove_{}", harness.program.harness));
         let mut builder = FnBuilder::new(&name);
         let build = |error: BuilderError| error.to_string();
         let mut state = harness
@@ -867,16 +871,6 @@ fn frame_work(
         .saturating_add(if runs == 2 { fields } else { 0 })
         .saturating_add(transition.inputs.len())
         .saturating_add(checks.choice_work()))
-}
-
-fn conjunction(builder: &mut FnBuilder, terms: &[BValue]) -> Result<BValue, BuilderError> {
-    match terms {
-        [] => builder.literal(IrValue::bool(true)),
-        [one] => Ok(*one),
-        many => builder
-            .concat(many)
-            .and_then(|bits| builder.and_reduce(bits)),
-    }
 }
 
 #[cfg(test)]

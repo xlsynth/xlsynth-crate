@@ -531,9 +531,10 @@ prove_validity!(capture, { input req.1 when req.0 });
 
 #[test]
 fn validity_replay_identifies_the_failing_assertion_and_copy() -> Result<(), String> {
-    let source = r#"pub block capture(clk, valid: bool, data: bool) -> bool {
+    let source = r#"enum Op : u2 { Idle = 0, Run = 3 }
+pub block capture(clk, valid: bool, data: Op) -> Op {
     assert!(valid == valid, "identity");
-    assert!(data, "requires_data");
+    assert!(data == Op::Run, "requires_data");
     data
 }
 prove_validity!(capture, { input data when valid, output out when valid });
@@ -548,15 +549,23 @@ prove_validity!(capture, { input data when valid, output out when valid });
         None,
     )?;
     let proof = suite.properties.into_iter().next().unwrap().proof?;
-    // A payload difference hidden at the port is still visible to the
-    // inline assertion. Replay must identify the offending copy.
-    for (left, right, side) in [(false, true, "left"), (true, false, "right")] {
+    let inputs = |lv, rv, left, right| {
+        vec![
+            IrValue::bool(lv),
+            IrValue::bool(rv),
+            IrValue::make_ubits(2, left).unwrap(),
+            IrValue::make_ubits(2, right).unwrap(),
+        ]
+    };
+    // Either copy may receive an undeclared encoding on a bubble.
+    // The port is masked, but the inline assertion still sees it.
+    for (left, right, side) in [(1, 3, "left"), (3, 2, "right")] {
         let result = check_invariant(
             &proof,
             InvariantMode::Induction,
             NonZeroUsize::MIN,
             |query| {
-                let model = [false, false, left, right].map(IrValue::bool).to_vec();
+                let model = inputs(false, false, left, right);
                 let FnEvalResult::Success(result) =
                     eval_fn_in_package(query, query.get_top_fn().unwrap(), &model)
                 else {
@@ -573,24 +582,27 @@ prove_validity!(capture, { input data when valid, output out when valid });
             trace.contains(&format!("IR assertion '{side}_requires_data' failed")),
             "{trace}"
         );
-        assert!(trace.contains("capture.bx:3:5"), "{trace}");
+        assert!(trace.contains("capture.bx:4:5"), "{trace}");
     }
-    // Neither a differing guard nor a differing *valid* payload is a
-    // legal witness. Reject a malformed model even if its assertion fails.
-    for bits in [[false, true, false, true], [true, true, false, true]] {
+    // Reject disagreeing guards, disagreeing valid payloads, and even
+    // matching undeclared encodings when the payload is valid.
+    for model in [
+        inputs(false, true, 0, 3),
+        inputs(true, true, 0, 3),
+        inputs(true, true, 1, 1),
+    ] {
         let err = check_invariant(
             &proof,
             InvariantMode::Induction,
             NonZeroUsize::MIN,
             |query| {
-                let model = bits.map(IrValue::bool).to_vec();
                 let FnEvalResult::Success(result) =
                     eval_fn_in_package(query, query.get_top_fn().unwrap(), &model)
                 else {
                     return Err("input predicate did not evaluate".into());
                 };
                 assert_eq!(result.value, IrValue::bool(true));
-                Ok(InvariantQueryResult::Counterexample(model))
+                Ok(InvariantQueryResult::Counterexample(model.clone()))
             },
         )
         .unwrap_err();

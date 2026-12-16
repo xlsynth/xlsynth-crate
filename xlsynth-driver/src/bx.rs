@@ -2,6 +2,7 @@
 
 //! Parse BX command-line options and drive checking, lowering, and export.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,9 @@ use xlsynth_bx::invariant_prover::{
 };
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
-    SourceTracking, compile_source_file, empty_package, prepare_quickcheck_proofs,
-    prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
-    run_tests_with_options,
+    SourceTracking, compile_source_file_with_import_paths, empty_package,
+    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
+    prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -25,7 +26,6 @@ use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
-use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
@@ -501,31 +501,29 @@ fn compile_input(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
     tracking: Option<SourceTracking>,
-) -> Result<(Package, Vec<SourceRange>)> {
+    import_paths: Option<&mut BTreeSet<PathBuf>>,
+) -> Result<CompiledFile> {
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
             active_low: matches.get_flag("reset-active-low"),
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let CompiledFile {
-            mut package,
-            warnings,
-            source_ranges,
-        } = compile_source_file(
+        let mut compiled = compile_source_file_with_import_paths(
             &input.source,
             input.path,
             &input.imports,
             input.package,
             reset,
             tracking,
+            import_paths,
         )
         .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
-            &mut package,
+            &mut compiled.package,
             matches.get_one::<String>("top").map(String::as_str),
         )?;
-        report_warnings(input.path, input.warnings_as_errors, &warnings)?;
-        Ok((package, source_ranges))
+        report_warnings(input.path, input.warnings_as_errors, &compiled.warnings)?;
+        Ok(compiled)
     })
 }
 
@@ -545,66 +543,107 @@ fn report_warnings(
     Ok(())
 }
 
-pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let dest = matches.get_one::<String>("source-map-out");
-    let validity = matches.get_one::<String>("validity-out");
-    if let (Some(map), Some(rules)) = (dest, validity)
-        && output_paths_alias(Path::new(map), Path::new(rules))?
-    {
-        bail!("--validity-out and --source-map-out require different paths");
-    }
-    for output in dest.into_iter().chain(validity) {
-        let path = Path::new(output);
-        if path_aliases_stream(
-            path,
-            &same_file::Handle::stdout()?,
-            &["/dev/stdout", "/dev/fd/1"],
-        )? {
-            bail!("output '{output}' must not refer to stdout");
+/// The optional JSON outputs share the same file-identity checks.
+struct BxSidecars<'a> {
+    source_map: Option<&'a Path>,
+    validity: Option<&'a Path>,
+}
+
+impl<'a> BxSidecars<'a> {
+    /// Reject collisions known before compilation, even for invalid BX.
+    fn from_matches(matches: &'a ArgMatches) -> Result<Self> {
+        let paths = Self {
+            source_map: matches.get_one::<String>("source-map-out").map(Path::new),
+            validity: matches.get_one::<String>("validity-out").map(Path::new),
+        };
+        if let (Some(map), Some(rules)) = (paths.source_map, paths.validity)
+            && output_paths_alias(map, rules)?
+        {
+            bail!("--validity-out and --source-map-out require different paths");
         }
-        if path_aliases_stream(
-            path,
-            &same_file::Handle::stderr()?,
-            &["/dev/stderr", "/dev/fd/2"],
-        )? {
-            bail!("output '{output}' must not refer to stderr");
-        }
-        for arg in ["input", "link-ir"] {
-            if let Some(input) = matches.get_one::<PathBuf>(arg)
-                && output_paths_alias(path, input)?
-            {
-                bail!(
-                    "output '{output}' would overwrite input '{}'",
-                    input.display()
-                );
+        for path in paths.outputs() {
+            if path_aliases_stream(
+                path,
+                &same_file::Handle::stdout()?,
+                &["/dev/stdout", "/dev/fd/1"],
+            )? {
+                bail!("output '{}' must not refer to stdout", path.display());
+            }
+            if path_aliases_stream(
+                path,
+                &same_file::Handle::stderr()?,
+                &["/dev/stderr", "/dev/fd/2"],
+            )? {
+                bail!("output '{}' must not refer to stderr", path.display());
             }
         }
+        paths.check_inputs(
+            ["input", "link-ir"]
+                .into_iter()
+                .filter_map(|arg| matches.get_one::<PathBuf>(arg)),
+        )?;
+        Ok(paths)
     }
-    let tracking = if dest.is_some() {
+
+    fn outputs(&self) -> impl Iterator<Item = &'a Path> {
+        self.source_map.into_iter().chain(self.validity)
+    }
+
+    fn check_inputs<'p>(&self, inputs: impl IntoIterator<Item = &'p PathBuf>) -> Result<()> {
+        for input in inputs {
+            for output in self.outputs() {
+                if output_paths_alias(output, input)? {
+                    bail!(
+                        "output '{}' would overwrite input '{}'",
+                        output.display(),
+                        input.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let sidecars = BxSidecars::from_matches(matches)?;
+    let tracking = if sidecars.source_map.is_some() {
         Some(SourceTracking::Ranges)
     } else if matches.get_flag("source-positions") {
         Some(SourceTracking::Positions)
     } else {
         None
     };
-    let (package, sources) = compile_input(matches, config, tracking)?;
-    let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    let writing_sidecars = sidecars.source_map.is_some() || sidecars.validity.is_some();
+    let mut imports = BTreeSet::new();
+    let compiled = compile_input(
+        matches,
+        config,
+        tracking,
+        writing_sidecars.then_some(&mut imports),
+    )?;
+    sidecars.check_inputs(&imports)?;
+    let package = inline_block_invokes_in_package(compiled.package).map_err(anyhow::Error::msg)?;
     // Capture the catalog before emission consumes the package. Do not
     // write either sidecar until the requested IR format has succeeded.
-    let validity_output = if let Some(path) = validity {
+    let validity_output = if let Some(path) = sidecars.validity {
         let rules = xlsynth_pir::validity::catalog(&package);
         Some((path, serde_json::to_vec_pretty(&rules)?))
     } else {
         None
     };
     let ir = package.into_ir(parse_ir_format(matches))?;
-    if let Some(path) = dest {
-        fs::write(path, serde_json::to_vec_pretty(&sources)?)
-            .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    if let Some(path) = sidecars.source_map {
+        fs::write(path, serde_json::to_vec_pretty(&compiled.source_ranges)?)
+            .with_context(|| format!("failed to write BX source catalog '{}'", path.display()))?;
     }
     if let Some((path, json)) = validity_output {
-        fs::write(path, json)
-            .with_context(|| format!("failed to write BX validity declarations '{path}'"))?;
+        fs::write(path, json).with_context(|| {
+            format!(
+                "failed to write BX validity declarations '{}'",
+                path.display()
+            )
+        })?;
     }
     write_stdout(&ir);
     Ok(())
@@ -1055,8 +1094,8 @@ pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Res
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let (package, _) = compile_input(matches, config, None)?;
+        let compiled = compile_input(matches, config, None, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
-        optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
+        optimize_and_lower_bx_block(&compiled.package, options).map_err(anyhow::Error::msg)
     })
 }

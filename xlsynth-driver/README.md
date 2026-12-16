@@ -544,7 +544,9 @@ xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
   output or register names and any remaining tuple indices. The map omits
   unannotated blocks and does not record proof results. Keep it with
   the matching IR. By default no map is written. This option works with
-  either IR format and does not change the emitted IR.
+  either IR format and does not change the emitted IR. Both JSON output
+  paths must be distinct from each other, the BX source, linked IR, and
+  imported BX or DSLX files.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.
@@ -665,7 +667,8 @@ replays the initialized trace with inputs and registers for both copies.
 An open induction step is inconclusive. Missing rules, counterexamples,
 inconclusive results and errors return a nonzero exit status.
 
-- `--top <BLOCK>` selects the block. By default BX uses the unique top.
+- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
+  unique `pub block`. If neither is unique, specify `--top` explicitly.
 - `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
   `bmc` checks a bounded prefix only.
 - `--max-depth <K>` sets the maximum induction depth or number of sampled

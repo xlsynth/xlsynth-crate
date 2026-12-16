@@ -76,6 +76,12 @@ as long as the differences never reach an observable output, even much
 later. This does **not** prove that the block produces a valid result on
 schedule or computes the right value.
 
+As in `bx-prove-invariant`, observable enum inputs range over their
+declared members. When a payload's guard is low, either copy may instead
+receive any bit pattern in that payload, including undeclared enum
+encodings. This applies to enums inside aggregates without relaxing the
+domain of unguarded fields.
+
 Write one declaration per block in its defining file, with at least one
 `input` or `output` rule. Either direction may be omitted. Use input names
 and `out` for the result, optionally followed by struct fields or tuple

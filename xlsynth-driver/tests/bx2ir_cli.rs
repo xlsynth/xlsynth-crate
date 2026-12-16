@@ -83,6 +83,86 @@ fn bx2ir_rejects_aliased_sidecars_before_writing() -> Result<()> {
 }
 
 #[test]
+fn bx2ir_protects_imports_before_writing_either_sidecar() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let stage = "use leaf; pub block stage(clk, x: bool) -> bool { let y = leaf::identity(x); y }";
+    let leaf = "pub block identity<T>(clk, x: T) -> T { x }";
+    fs::write(root.join("stage.bx"), stage)?;
+    fs::write(root.join("leaf.bx"), leaf)?;
+    fs::write(
+        root.join("design.bx"),
+        r#"use stage::stage;
+pub block design(clk, v: bool, x: bool) -> bool {
+    let y = stage(x);
+    v && y
+}
+prove_validity!(design, { input x when v });
+"#,
+    )?;
+    fs::hard_link(root.join("leaf.bx"), root.join("alias.json"))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("stage.bx", root.join("link.json"))?;
+    let reject = |map: &str, rules: &str| -> Result<()> {
+        let result = driver(
+            root,
+            &[
+                "bx2ir",
+                "./design.bx",
+                "--source-map-out",
+                map,
+                "--validity-out",
+                rules,
+            ],
+        )?;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            std::str::from_utf8(&result.stderr)?.contains("would overwrite input"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read_to_string(root.join("stage.bx"))?, stage);
+        assert_eq!(fs::read_to_string(root.join("leaf.bx"))?, leaf);
+        assert!(!root.join("other.json").exists());
+        Ok(())
+    };
+    reject("other.json", "stage.bx")?;
+    reject("leaf.bx", "other.json")?;
+    reject("other.json", "alias.json")?;
+    #[cfg(unix)]
+    reject("link.json", "other.json")?;
+
+    // A normal output next to the imports must still work without source
+    // tracking.
+    let ir = stdout(root, &["bx2ir", "./design.bx", "--validity-out=other.json"])?;
+    assert_eq!(ir, stdout(root, &["bx2ir", "./design.bx"])?);
+    let rules: ValidityMap = serde_json::from_slice(&fs::read(root.join("other.json"))?)?;
+    assert_eq!(rules["design"][0].data.name, "x");
+    Ok(())
+}
+
+#[test]
+fn bx2ir_protects_transitive_dslx_sources_without_source_tracking() -> Result<()> {
+    let directory = multiplier_design("")?;
+    let path = "source files/math/multiplier.x";
+    let original = fs::read(directory.path().join(path))?;
+    let args = [EFFECT_ARGS, &["--validity-out", path]].concat();
+    let result = driver(directory.path(), &args)?;
+    assert!(
+        !result.status.success() && result.stdout.is_empty(),
+        "{result:?}"
+    );
+    assert!(
+        std::str::from_utf8(&result.stderr)?.contains("would overwrite input"),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(directory.path().join(path))?, original);
+    Ok(())
+}
+
+#[test]
 fn bx2ir_rejects_sidecars_aliasing_redirected_ir() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -2342,6 +2422,55 @@ fn unused(x: bits[1] id=1) -> bits[1] {
 
 #[test]
 #[cfg(feature = "has-bitwuzla")]
+fn validity_requires_a_unique_or_explicit_top() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"
+pub block safe(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    q := v && x;
+    q
+}
+pub block leaky(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    q := v || x;
+    q
+}
+prove_validity!(safe, { input x when v });
+prove_validity!(leaky, { input x when v });
+"#;
+    let args = ["bx-prove-validity", "design.bx"];
+    let select_safe = ["bx-prove-validity", "design.bx", "--top=safe"];
+    for ambiguous in [source.to_owned(), source.replace("pub block", "block")] {
+        fs::write(root.join("design.bx"), ambiguous)?;
+        let result = driver(root, &args)?;
+        assert!(
+            !result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert!(
+            std::str::from_utf8(&result.stderr)?.contains("no unique top block; specify --top"),
+            "{result:?}"
+        );
+        let proved = stdout(root, &select_safe)?;
+        assert!(proved.contains("validity safe ... proved"), "{proved}");
+    }
+    // The unique public block wins even when it is second. An explicit
+    // selection overrides it, without checking the other block's contract.
+    fs::write(
+        root.join("design.bx"),
+        source.replace("pub block safe", "block safe"),
+    )?;
+    let result = driver(root, &args)?;
+    assert!(!result.status.success());
+    assert!(std::str::from_utf8(&result.stdout)?.contains("validity leaky ... DISPROVED"));
+    let proved = stdout(root, &select_safe)?;
+    assert!(proved.contains("validity safe ... proved"), "{proved}");
+    Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
 fn validity_checks_observations_from_a_shared_reset() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -2451,6 +2580,51 @@ fn check_validity_case(source: &str, expected: ValidityOutcome) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_keeps_enum_siblings_legal_on_the_initial_reset_edge() -> Result<()> {
+    let source = r#"
+enum Op : u2 { Idle = 0, Run = 3 }
+struct Request { op: Op, valid: bool, data: bool }
+pub block design(clk, req: Request) -> bool {
+    reg started: bool = false;
+    reg saved: bool;
+    let reserved = req.op != Op::Idle && req.op != Op::Run;
+    saved := req.data && (req.valid || reserved);
+    started := true;
+    !started && saved
+}
+prove_validity!(design, { input req.data when req.valid });
+"#;
+    // Only the unreset register's load on the reset edge can be observed.
+    check_validity_case(source, Proved)?;
+    check_validity_case(
+        &source.replace(
+            "req.op != Op::Idle && req.op != Op::Run",
+            "req.op == Op::Run",
+        ),
+        LeakAt(0),
+    )
+}
+
+#[test]
+#[cfg(feature = "has-bitwuzla")]
+fn validity_allows_undeclared_enum_bits_only_in_invalid_payloads() -> Result<()> {
+    let source = r#"
+enum Op : u2 { Idle = 0, Run = 3 }
+pub block design(clk, valid: bool, ops: Op[2]) -> bool {
+    let op = ops[u32:1];
+    let reserved = op != Op::Idle && op != Op::Run;
+    if valid { assert!(!reserved, "valid_encoding"); }
+    valid && reserved
+}
+prove_validity!(design, { input ops when valid });
+"#;
+    check_validity_case(source, Proved)?;
+    // Only an undeclared encoding with valid low can expose this leak.
+    check_validity_case(&source.replace("valid && reserved", "reserved"), LeakAt(0))
 }
 
 #[test]

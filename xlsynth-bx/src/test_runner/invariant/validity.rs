@@ -3,12 +3,14 @@
 //! Two-copy validity checking with the ordinary BX invariant runner.
 
 use super::super::proof_bounds::{CalleeAssertion, lift_assertions};
+use super::super::quickcheck::Stimulus;
 use super::{
     BxInvariantCase, BxInvariantProof, BxInvariantSuite, InputDomain, InvariantHarness,
-    PreparedBlock, conjunction, prepare_block_program, prepare_block_transition,
+    MAX_PROOF_WORK, PreparedBlock, conjunction, prepare_block_program, prepare_block_transition,
+    proof_function_name,
 };
 use crate::ast::{InvariantLemma, Param};
-use crate::{ImportOptions, ResetBehavior};
+use crate::{CheckedModule, ImportOptions, ResetBehavior};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -19,6 +21,22 @@ use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, FunctionBatch, In
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::validity::{self, SignalKind, SignalPath, ValidityRule};
+
+const COPIES: [&str; 2] = ["left", "right"];
+
+/// Use the same copy ordering for parameters, ports, registers and replay.
+fn paired_names(name: &str) -> [String; 2] {
+    COPIES.map(|side| format!("{side}_{name}"))
+}
+
+/// Project the same tuple member in both copies of the transition.
+fn paired_field(
+    b: &mut FnBuilder,
+    [left, right]: [BValue; 2],
+    index: usize,
+) -> Result<[BValue; 2], BuilderError> {
+    Ok([b.tuple_index(left, index)?, b.tuple_index(right, index)?])
+}
 
 /// A shared signal path with `values` ordered by block copy: `[left, right]`.
 struct Pair {
@@ -45,14 +63,12 @@ impl Pair {
         name: &str,
         ty: &Type,
     ) -> Result<Self, BuilderError> {
-        Ok(Self::new(
-            kind,
-            name,
-            [
-                builder.param(&format!("left_{name}"), ty.clone())?,
-                builder.param(&format!("right_{name}"), ty.clone())?,
-            ],
-        ))
+        let [left, right] = paired_names(name);
+        let values = [
+            builder.param(&left, ty.clone())?,
+            builder.param(&right, ty.clone())?,
+        ];
+        Ok(Self::new(kind, name, values))
     }
 
     fn field(&self, b: &mut FnBuilder, index: usize) -> Result<Self, BuilderError> {
@@ -60,10 +76,7 @@ impl Pair {
         path.indices.push(index);
         Ok(Self {
             path,
-            values: [
-                b.tuple_index(self.values[0], index)?,
-                b.tuple_index(self.values[1], index)?,
-            ],
+            values: paired_field(b, self.values, index)?,
         })
     }
 }
@@ -79,26 +92,24 @@ impl InputContract {
     /// Bind input pairs in program order, independent of physical port order.
     fn compile(
         proof: &mut BxInvariantProof,
+        checked: &CheckedModule,
         params: &[Param],
         guards: &GuardIndex<'_>,
     ) -> Result<Self, BuilderError> {
         let h = &proof.harness;
-        let inputs = params
-            .iter()
-            .zip(h.input_indices.iter().step_by(2))
-            .map(|(p, &index)| (p.name.as_str(), &h.transition.inputs[index].ty));
         let mut batch = FunctionBatch::new(&mut proof.transition_package)?;
-        let mut name = "validity_inputs".to_string();
-        while batch.package().get_fn(&name).is_some() {
-            name.push('_');
-        }
+        let name = proof_function_name(batch.package(), "validity_inputs".into());
         let mut builder = FnBuilder::new(&name);
-        let mut pairs = Vec::new();
-        for (name, ty) in inputs {
-            let pair = Pair::parameters(&mut builder, SignalKind::Input, name, ty)?;
-            pairs.push(pair);
+        let mut ports = Vec::with_capacity(params.len());
+        for (param, &index) in params.iter().zip(h.input_indices.iter().step_by(2)) {
+            let ty = &h.transition.inputs[index].ty;
+            let pair = Pair::parameters(&mut builder, SignalKind::Input, &param.name, ty)?;
+            let domain =
+                Stimulus::new(&param.ty, ty, checked).map_err(BuilderError::InvalidOperation)?;
+            ports.push((pair, domain));
         }
-        let result = agreement(&mut builder, &pairs, pairs.iter(), guards)?;
+        let inputs = ports.iter().map(|(pair, domain)| (pair, Some(domain)));
+        let result = guards.agreement(&mut builder, inputs, &[])?;
         batch.append(builder, result)?;
         let function = batch
             .package()
@@ -173,19 +184,81 @@ impl<'a> GuardIndex<'a> {
         }
         Self { by_payload, tuples }
     }
-}
 
-/// Split only tuples with guarded descendants. Unguarded siblings,
-/// including the valid bits themselves, must still compare equal.
-fn agrees(
-    b: &mut FnBuilder,
-    pair: &Pair,
-    roots: &HashMap<(SignalKind, &str), BValue>,
-    guards: &GuardIndex<'_>,
-) -> Result<BValue, BuilderError> {
-    let [left, right] = pair.values;
-    let path = &pair.path;
-    if let Some(guard) = guards.by_payload.get(path) {
+    /// Observable inputs agree and satisfy their declared domains. Outputs
+    /// have no domain assumption, but may also use inputs as guards.
+    fn agreement<'p>(
+        &self,
+        b: &mut FnBuilder,
+        ports: impl Iterator<Item = (&'p Pair, Option<&'p Stimulus>)> + Clone,
+        input_guards: &'p [Pair],
+    ) -> Result<BValue, BuilderError> {
+        let roots = ports
+            .clone()
+            .map(|(p, _)| p)
+            .chain(input_guards)
+            .map(|p| ((p.path.kind, p.path.name.as_str()), p.values[0]))
+            .collect();
+        let mut budget = MAX_PROOF_WORK;
+        let terms = ports
+            .map(|(pair, domain)| self.agrees(b, pair, &roots, domain, &mut budget))
+            .collect::<Result<Vec<_>, _>>()?;
+        conjunction(b, &terms)
+    }
+
+    /// Split only tuples with guarded descendants. Unguarded siblings,
+    /// including the valid bits themselves, must still compare equal.
+    fn agrees(
+        &self,
+        b: &mut FnBuilder,
+        pair: &Pair,
+        roots: &HashMap<(SignalKind, &str), BValue>,
+        domain: Option<&Stimulus>,
+        budget: &mut usize,
+    ) -> Result<BValue, BuilderError> {
+        let [left, right] = pair.values;
+        let path = &pair.path;
+        if self
+            .tuples
+            .contains(&(path.kind, path.name.as_str(), path.indices.as_slice()))
+        {
+            let Type::Tuple(fields) = b.get_type(left)? else {
+                return Err(BuilderError::InvalidOperation(
+                    "expected tuple payload".into(),
+                ));
+            };
+            let count = fields.len();
+            let domains = match domain {
+                Some(Stimulus::Tuple(fields)) if fields.len() == count => Some(fields),
+                Some(_) => {
+                    return Err(BuilderError::InvalidOperation(
+                        "expected tuple stimulus".into(),
+                    ));
+                }
+                None => None,
+            };
+            let mut terms = Vec::with_capacity(count);
+            for i in 0..count {
+                let field = pair.field(b, i)?;
+                let field_domain = domains.map(|fields| &fields[i]);
+                terms.push(self.agrees(b, &field, roots, field_domain, budget)?);
+            }
+            return conjunction(b, &terms);
+        }
+        // Observable inputs agree, so checking the left value establishes
+        // membership for both. A low guard releases both constraints together.
+        let equal = b.eq(left, right)?;
+        let required = match domain {
+            None | Some(Stimulus::Uniform(_)) => equal,
+            Some(domain) => {
+                let mut terms = vec![equal];
+                domain.emit_membership(b, &[left], &mut terms, budget)?;
+                conjunction(b, &terms)?
+            }
+        };
+        let Some(guard) = self.by_payload.get(path) else {
+            return Ok(required);
+        };
         let mut valid = *roots
             .get(&(guard.kind, guard.name.as_str()))
             .ok_or_else(|| {
@@ -195,27 +268,8 @@ fn agrees(
             valid = b.tuple_index(valid, i)?;
         }
         let invalid = b.not(valid)?;
-        let equal = b.eq(left, right)?;
-        return b.or(invalid, equal);
+        b.or(invalid, required)
     }
-    if guards
-        .tuples
-        .contains(&(path.kind, path.name.as_str(), path.indices.as_slice()))
-    {
-        let Type::Tuple(fields) = b.get_type(left)? else {
-            return Err(BuilderError::InvalidOperation(
-                "expected tuple payload".into(),
-            ));
-        };
-        let count = fields.len();
-        let mut terms = Vec::with_capacity(count);
-        for i in 0..count {
-            let field = pair.field(b, i)?;
-            terms.push(agrees(b, &field, roots, guards)?);
-        }
-        return conjunction(b, &terms);
-    }
-    b.eq(left, right)
 }
 
 /// Prepare a normal invariant suite over two copies of a synchronous block.
@@ -292,8 +346,8 @@ pub fn prepare_validity_proof(
     program.params = params
         .iter()
         .flat_map(|p| {
-            ["left", "right"].map(|side| Param {
-                name: format!("{side}_{}", p.name),
+            paired_names(&p.name).map(|name| Param {
+                name,
                 ty: p.ty.clone(),
             })
         })
@@ -303,13 +357,13 @@ pub fn prepare_validity_proof(
         &checked,
         transition,
         path,
-        InputDomain::AllBits,
+        InputDomain::ValidityPair,
     )?;
     harness.check_invariants(&program)?;
     hardware.package = callees;
     let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|mut proof| {
-        let contract =
-            InputContract::compile(&mut proof, &params, &guards).map_err(|e| e.to_string())?;
+        let contract = InputContract::compile(&mut proof, &checked, &params, &guards)
+            .map_err(|e| e.to_string())?;
         proof.validity = Some(Box::new(contract));
         Ok(proof)
     });
@@ -328,18 +382,18 @@ fn paired_transition(
     callees: &Package,
     assertions: &[CalleeAssertion],
 ) -> Result<BlockTransition, BuilderError> {
-    let mut name = "check_validity".to_string();
-    while callees.get_fn(&name).is_some() {
-        name.push('_');
-    }
+    let name = proof_function_name(callees, "check_validity".into());
     let mut b = FnBuilder::new(&name);
     let current = paired_parameters(&mut b, step)?;
     let samples = invoke_both_copies(&mut b, callees, &current)?;
-    let next = paired_results(&mut b, step, samples)?;
-    let (outputs, registers) = next.split_at(step.outputs.len());
+    let mut outputs = Vec::with_capacity(step.outputs.len());
+    for (i, port) in step.outputs.iter().enumerate() {
+        let values = paired_field(&mut b, samples, i)?;
+        outputs.push(Pair::new(SignalKind::Output, &port.name, values));
+    }
 
     let (inputs, state) = current.split_at(step.inputs.len());
-    let property = agreement(&mut b, outputs, inputs.iter().chain(outputs), guards)?;
+    let property = guards.agreement(&mut b, outputs.iter().map(|p| (p, None)), inputs)?;
     let mut predicates = vec![property];
     if !declared.is_empty() {
         let state: HashMap<_, _> = state
@@ -351,7 +405,7 @@ fn paired_transition(
         }
     }
     include_assertions(&mut b, assertions, samples)?;
-    build_transition(b, step, callees, predicates, registers)
+    build_transition(b, step, callees, predicates, samples)
 }
 
 /// A state lemma requires the guards to agree, and equal payloads when
@@ -366,9 +420,7 @@ fn state_lemma(
             BuilderError::InvalidOperation(format!("missing validity register '{}'", path.name))
         })?;
         for &index in &path.indices {
-            for value in &mut pair {
-                *value = b.tuple_index(*value, index)?;
-            }
+            pair = paired_field(b, pair, index)?;
         }
         Ok::<_, BuilderError>(pair)
     };
@@ -381,29 +433,25 @@ fn state_lemma(
     b.and(guards_agree, payload_agrees)
 }
 
+/// Preserve the transition's input-then-state order. Only reset is shared.
 fn paired_parameters(b: &mut FnBuilder, step: &BlockTransition) -> Result<Vec<Pair>, BuilderError> {
-    let mut current = Vec::new();
-    for (kind, name, ty) in step
-        .inputs
-        .iter()
-        .map(|p| (SignalKind::Input, &p.name, &p.ty))
-        .chain(
-            step.registers
-                .iter()
-                .map(|r| (SignalKind::Register, &r.name, &r.ty)),
-        )
-    {
-        let pair =
-            if kind == SignalKind::Input && step.reset.as_ref().is_some_and(|r| r.name == *name) {
-                Pair::new(kind, name, [b.param(name, ty.clone())?; 2])
-            } else {
-                Pair::parameters(b, kind, name, ty)?
-            };
+    let mut current = Vec::with_capacity(step.inputs.len() + step.registers.len());
+    for p in &step.inputs {
+        let pair = if step.reset.as_ref().is_some_and(|r| r.name == p.name) {
+            let reset = b.param(&p.name, p.ty.clone())?;
+            Pair::new(SignalKind::Input, &p.name, [reset; 2])
+        } else {
+            Pair::parameters(b, SignalKind::Input, &p.name, &p.ty)?
+        };
         current.push(pair);
+    }
+    for r in &step.registers {
+        current.push(Pair::parameters(b, SignalKind::Register, &r.name, &r.ty)?);
     }
     Ok(current)
 }
 
+/// Invoke the same lowered transition with each copy's parameter values.
 fn invoke_both_copies(
     b: &mut FnBuilder,
     callees: &Package,
@@ -422,48 +470,7 @@ fn invoke_both_copies(
     Ok([invoke(0)?, invoke(1)?])
 }
 
-fn paired_results(
-    b: &mut FnBuilder,
-    step: &BlockTransition,
-    [left, right]: [BValue; 2],
-) -> Result<Vec<Pair>, BuilderError> {
-    let mut next = Vec::new();
-    for (i, (kind, name)) in step
-        .outputs
-        .iter()
-        .map(|p| (SignalKind::Output, &p.name))
-        .chain(
-            step.registers
-                .iter()
-                .map(|r| (SignalKind::Register, &r.name)),
-        )
-        .enumerate()
-    {
-        next.push(Pair::new(
-            kind,
-            name,
-            [b.tuple_index(left, i)?, b.tuple_index(right, i)?],
-        ));
-    }
-    Ok(next)
-}
-
-fn agreement<'a>(
-    b: &mut FnBuilder,
-    pairs: &[Pair],
-    roots: impl Iterator<Item = &'a Pair>,
-    guards: &GuardIndex<'_>,
-) -> Result<BValue, BuilderError> {
-    let roots = roots
-        .map(|p| ((p.path.kind, p.path.name.as_str()), p.values[0]))
-        .collect();
-    let terms = pairs
-        .iter()
-        .map(|pair| agrees(b, pair, &roots, guards))
-        .collect::<Result<Vec<_>, _>>()?;
-    conjunction(b, &terms)
-}
-
+/// Retain the copy name on each hardware assertion for counterexample replay.
 fn include_assertions(
     b: &mut FnBuilder,
     assertions: &[CalleeAssertion],
@@ -475,25 +482,24 @@ fn include_assertions(
     // Both sides share the physical reset. The invariant runner already
     // handles its polarity and masks assertions on reset edges.
     let mut token = b.after_all(&[])?;
-    for (side, sampled) in samples.into_iter().enumerate() {
+    for (side, sampled) in COPIES.into_iter().zip(samples) {
         for assertion in assertions {
             let holds = b.tuple_index(sampled, assertion.index)?;
-            let label = format!("{}_{}", ["left", "right"][side], assertion.label);
+            let label = format!("{side}_{}", assertion.label);
             token = b.assert(token, holds, &assertion.message, &label)?;
         }
     }
     Ok(())
 }
 
+/// Return predicate outputs followed by committed state in parameter order.
 fn build_transition(
     mut b: FnBuilder,
     step: &BlockTransition,
     callees: &Package,
     mut fields: Vec<BValue>,
-    next: &[Pair],
+    samples: [BValue; 2],
 ) -> Result<BlockTransition, BuilderError> {
-    // The invariant runner expects predicate outputs followed by committed
-    // state in the same order as the register parameters.
     let outputs = (0..fields.len())
         .map(|index| TransitionPort {
             name: if index == 0 {
@@ -504,7 +510,10 @@ fn build_transition(
             ty: Type::Bits(1),
         })
         .collect();
-    fields.extend(next.iter().flat_map(|pair| pair.values));
+    // The original transition returns data outputs before its register writes.
+    for i in 0..step.registers.len() {
+        fields.extend(paired_field(&mut b, samples, step.outputs.len() + i)?);
+    }
     let result = b.tuple(&fields)?;
     let function = b.build_in_package(result, callees)?;
     let mut inputs = Vec::new();
@@ -512,8 +521,8 @@ fn build_transition(
         if step.reset.as_ref().is_some_and(|r| r.name == p.name) {
             inputs.push(p.clone());
         } else {
-            inputs.extend(["left", "right"].map(|side| TransitionPort {
-                name: format!("{side}_{}", p.name),
+            inputs.extend(paired_names(&p.name).map(|name| TransitionPort {
+                name,
                 ty: p.ty.clone(),
             }));
         }
@@ -522,8 +531,8 @@ fn build_transition(
         .registers
         .iter()
         .flat_map(|r| {
-            ["left", "right"].map(|side| Register {
-                name: format!("{side}_{}", r.name),
+            paired_names(&r.name).map(|name| Register {
+                name,
                 ty: r.ty.clone(),
                 reset_value: r.reset_value.clone(),
             })
