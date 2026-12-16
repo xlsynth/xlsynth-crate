@@ -904,8 +904,17 @@ impl BlockEmitter<'_, '_> {
         Ok(())
     }
 
-    /// Copy the untouched ranges around each selected element, descending
-    /// only into that element. Packed dimensions keep their native ordering.
+    /// Copy the untouched packed ranges and recurse only into the selected
+    /// element. Each `path` entry pairs an array dimension with its index node.
+    ///
+    /// After loop expansion, `constant_update_indices` maps index nodes to
+    /// unsigned positions. Literals and zero-width indices are constant;
+    /// computed indices qualify only if PIR proves every bit known (e.g. a
+    /// zero-extended `counted_for` induction variable).
+    ///
+    /// `emit_array_update` calls this only after checking that every node is
+    /// in the map and its position is in bounds. A known out-of-bounds index
+    /// makes the update a no-op; otherwise any unknown index requires a loop.
     fn emit_constant_array_update(
         &mut self,
         target: IndexableExpr,
