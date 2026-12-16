@@ -489,9 +489,10 @@ Writes the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-rou
 embedded in the driver to disk, including the Bedrock blocks and their DSLX
 dependencies. No repository checkout is needed.
 
-- `--output-dir <DIR>` (required): destination for the `.bx` and `.x` files.
-  The driver creates missing parent directories. The destination must be
-  absent or empty; the driver never overwrites existing files.
+- `--output-dir <DIR>` (required): write the `.bx` and `.x` files directly into
+  `<DIR>`, without a `modules/` subdirectory. The driver creates missing parent
+  directories. The destination must be absent or empty; the driver never
+  overwrites existing files.
 
 ```shell
 xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib

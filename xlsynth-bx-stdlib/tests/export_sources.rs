@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use xlsynth_bx_stdlib::{dslx_dir, export_sources};
+use xlsynth_bx_stdlib::{export_sources, modules_dir};
 
 fn file_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
     fs::read_dir(dir)?
@@ -18,16 +18,16 @@ fn file_names(dir: &Path) -> io::Result<BTreeSet<OsString>> {
 }
 
 #[test]
-fn export_matches_library_sources() -> io::Result<()> {
+fn export_writes_all_modules_directly_into_output_dir() -> io::Result<()> {
     let output = tempfile::tempdir()?;
     export_sources(output.path())?;
 
-    let expected = file_names(dslx_dir())?;
+    let expected = file_names(modules_dir())?;
     assert_eq!(file_names(output.path())?, expected);
     for name in expected {
         assert_eq!(
             fs::read_to_string(output.path().join(&name))?,
-            fs::read_to_string(dslx_dir().join(&name))?,
+            fs::read_to_string(modules_dir().join(&name))?,
             "wrong contents for {name:?}",
         );
     }

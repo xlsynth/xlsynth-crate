@@ -7,13 +7,13 @@ description: Apply when designing, proving or reviewing reset behavior in BX blo
 
 Treat passing reset to a DSLX function as a design smell. In mixed BX/DSLX components, keep reset in BX and have DSLX compute outputs and proposed next state from ordinary inputs and before-state. Trace nested calls and input structs for local, peer, combined or delayed reset signals. Keep even a registered reset indication in BX.
 
-Guard only the operations the protocol suppresses. For example, the [push-credit FIFO](../../../xlsynth-bx-stdlib/src/dslx/fifo_ctrl_1r1w_push_credit_block.bx) gates pushes and stalls new credit releases before calling `transfer`. A DSLX helper such as `reset_control(proposed)` can clear selected fields without taking a reset signal. BX chooses when to store that result.
+Guard only the operations the protocol suppresses. For example, the [push-credit FIFO](../../../xlsynth-bx-stdlib/modules/fifo_ctrl_1r1w_push_credit_block.bx) gates pushes and stalls new credit releases before calling `transfer`. A DSLX helper such as `reset_control(proposed)` can clear selected fields without taking a reset signal. BX chooses when to store that result.
 
 When migrating a reset-taking API, update callers and proofs and document the change. Avoid retaining a reset argument just for tests or passing a dummy reset through nested steps.
 
 Prefer register initializers for constant reset values. BX infers the physical reset port from initializers and child blocks. Omit `rst` from a wrapper that only needs to wire reset to a child.
 
-Check which outputs remain live during reset and which registers still update at the reset edge before guarding the whole transition. For example, [the forward flow register](../../../xlsynth-bx-stdlib/src/dslx/flow_reg_fwd_block.bx) clears `valid` through its initializer while `data` can still capture.
+Check which outputs remain live during reset and which registers still update at the reset edge before guarding the whole transition. For example, [the forward flow register](../../../xlsynth-bx-stdlib/modules/flow_reg_fwd_block.bx) clears `valid` through its initializer while `data` can still capture.
 
 ## Prove what reset guarantees
 

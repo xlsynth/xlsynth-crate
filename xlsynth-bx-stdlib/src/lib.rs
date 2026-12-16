@@ -9,16 +9,16 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-pub const DSLX_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx");
+pub const MODULES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/modules");
 
 /// Returns the build-time source directory, which may not exist after
 /// installation.
-pub fn dslx_dir() -> &'static Path {
-    Path::new(DSLX_DIR)
+pub fn modules_dir() -> &'static Path {
+    Path::new(MODULES_DIR)
 }
 
-/// Writes the complete library to a new or empty directory, creating parents
-/// as needed. Never overwrites existing files.
+/// Writes all `.bx` and `.x` files directly into `output_dir`, creating parents
+/// as needed. The directory must be new or empty.
 pub fn export_sources(output_dir: &Path) -> io::Result<()> {
     fs::create_dir_all(output_dir)?;
     if fs::read_dir(output_dir)?.next().transpose()?.is_some() {
@@ -38,11 +38,11 @@ macro_rules! library_sources {
     ($($file:literal => $source:ident, $path:ident;)+) => {
         $(
             #[doc = concat!("Embedded contents of `", $file, "`.")]
-            pub const $source: &str = include_str!(concat!("dslx/", $file));
+            pub const $source: &str = include_str!(concat!("../modules/", $file));
 
             #[doc = concat!("Build-time source path for `", $file, "`.")]
             pub fn $path() -> &'static Path {
-                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src/dslx/", $file))
+                Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/modules/", $file))
             }
         )+
 

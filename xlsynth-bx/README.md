@@ -386,10 +386,10 @@ prove one-hot-or-zero grants and capture behavior under one-hot-or-zero stimulus
 
 ```shell
 xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_grant_hold_assertions.bx \
-    --dslx-path xlsynth-bx-stdlib/src/dslx --top grant_holder_3
+    --dslx-path xlsynth-bx-stdlib/modules --top grant_holder_3
 ```
 
-The [round-robin arbiter](../xlsynth-bx-stdlib/src/dslx/arb_rr_block.bx)
+The [round-robin arbiter](../xlsynth-bx-stdlib/modules/arb_rr_block.bx)
 illustrates why proving assertions together helps. The internal assertion
 `last_grant_one_hot` establishes that the priority register has exactly one
 set bit. Induction can then exclude unreachable priority values when proving
@@ -398,7 +398,7 @@ assertion.
 
 ```shell
 xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_rr_invariant.bx \
-    --dslx-path xlsynth-bx-stdlib/src/dslx --top round_robin_3
+    --dslx-path xlsynth-bx-stdlib/modules --top round_robin_3
 ```
 
 An existing `#[invariant]` also checks inline assertions in the blocks it
@@ -1373,7 +1373,7 @@ on a shared input stream. [Observational equivalence case studies](../xlsynth-dr
 
 ### Comparing a fixed-latency pipeline with a function
 
-Use [`matches_after<N>`](../xlsynth-bx-stdlib/src/dslx/pipeline_check.bx)
+Use [`matches_after<N>`](../xlsynth-bx-stdlib/modules/pipeline_check.bx)
 in an invariant when the pipeline advances on every clock. Compute the
 reference result from the current inputs. The checker delays that result and
 the input valid bit by `N` cycles, including bubbles. It checks output validity
@@ -1406,7 +1406,7 @@ Run the checked-in example from the repository root with a Bitwuzla-enabled driv
 
 ```shell
 xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/pipeline_check_invariant.bx \
-  --dslx-path xlsynth-bx-stdlib/src/dslx --invariant three_stage_decoder
+  --dslx-path xlsynth-bx-stdlib/modules --invariant three_stage_decoder
 ```
 
 A reset edge clears pending validity. With `N = 0`, the checker compares the

@@ -62,8 +62,8 @@ pub block br_counter_decr<V: u32 = {1}, D: u32 = {1}, MAX_VALUE: bits[V] = {!(0 
     output
 }
 
-// From xlsynth-bx-stdlib:
-// xlsynth-driver bx-prove-invariant src/dslx/counter_decr_block.bx --dslx-path src/dslx
+// From the directory containing the BX and DSLX modules:
+// xlsynth-driver bx-prove-invariant counter_decr_block.bx --dslx-path .
 //
 // These concrete cases prove the inline checks too. The reference registers
 // live only in the proofs and check what was actually stored across each edge,

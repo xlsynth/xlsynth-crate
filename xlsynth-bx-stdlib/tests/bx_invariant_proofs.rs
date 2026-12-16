@@ -335,7 +335,7 @@ fn grant_holder_inline_assertions_hold_for_bounded_and_unbounded_traces()
 -> Result<(), Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_grant_hold_assertions.bx");
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
@@ -696,7 +696,7 @@ fn prove_invariants_at_path(
     max_depth: NonZeroUsize,
 ) -> Result<(), Box<dyn Error>> {
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);

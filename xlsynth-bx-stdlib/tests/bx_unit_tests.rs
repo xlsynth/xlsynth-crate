@@ -105,7 +105,7 @@ fn flow_buffer_modes_and_defaults() -> Result<(), Box<dyn std::error::Error>> {
 #[test]
 fn flow_buffer_rejects_unsupported_modes() {
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
     };
     for (depth, width, push, pop) in [
@@ -310,7 +310,7 @@ fn run_clocked_tests_at_path(
         .ok_or("missing BX module name")?;
     let source = std::fs::read_to_string(path)?;
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
         ..Default::default()
     };
     let report = run_tests_with_options(
