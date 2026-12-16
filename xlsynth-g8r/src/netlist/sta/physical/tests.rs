@@ -115,6 +115,7 @@ fn overlapped_rows_and_wire_only_loads() -> Result<()> {
     assert_eq!(a.report().occupied_sites, 2);
     assert_eq!(a.report().estimated_nets, 2);
     assert_eq!(a.report().port_bits, 2);
+    assert_eq!(a.placement_def(), b.placement_def());
     assert!(
         a.wire_caps
             .iter()
@@ -123,6 +124,7 @@ fn overlapped_rows_and_wire_only_loads() -> Result<()> {
     );
     assert!(a.report().tree_length_um > 0.);
     assert_eq!(a.report().tree_length_um, a.report().wire_capacitance_ff);
+    assert_eq!(a.estimated_spef()?.matches("*D_NET ").count(), 2);
     Ok(())
 }
 
@@ -139,6 +141,19 @@ fn fixed_instances_halos_blockages_and_infeasibility() -> Result<()> {
     assert_eq!(placed.report().fixed_instances, 1);
     assert_eq!(placed.layout.poses[1].x, 1);
     placed.verify()?;
+    assert_eq!(
+        placed.placement_def(),
+        r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN m ;
+UNITS DISTANCE MICRONS 100 ;
+COMPONENTS 1 ;
+- r BUF1 + PLACED ( 100 0 ) N ;
+END COMPONENTS
+END DESIGN
+"#
+    );
     let impossible = restricted.replace("500 0", "100 0");
     assert!(
         place(&parsed, &lib, inputs(&impossible, 0.5)?)
@@ -252,6 +267,121 @@ fn binding_errors_are_explicit() -> Result<()> {
 }
 
 #[test]
+fn spef_lumps_wire_capacitance_at_the_driver_in_femtofarads() -> Result<()> {
+    let (_, lib) = fixture()?;
+    // List the sink first. The driver need not be the first pin on the net.
+    let parsed = read_gv_from_str(
+        "module m(input a, output y); wire n; BUF1 r(.A(n),.Y(y)); BUF1 l(.A(a),.Y(n)); endmodule",
+    )?;
+    let placed = place(&parsed, &lib, inputs(&restricted_floorplan(), 0.5)?)?;
+    let spef = placed.estimated_spef()?;
+    // The fixture stores pF internally. The 1.5 micron wire at 0.5 fF/um
+    // contributes 0.75 fF to both the net total and the one grounded load.
+    assert!(spef.contains("*C_UNIT 1 FF\n"));
+    assert!(spef.contains(
+        "*D_NET n 0.75
+*CONN
+*I r:A I *D BUF1
+*I l:Y O *D BUF1
+*CAP
+1 l:Y 0.75
+*RES
+1 l:Y r:A 0
+*END
+"
+    ));
+    assert!(spef.contains("*CAP\n1 r:Y 4.3\n*RES\n1 r:Y y 0\n*END\n"));
+    assert!(!spef.contains("*D_NET a "));
+    Ok(())
+}
+
+#[test]
+fn spef_connects_each_sink_once_and_leaves_a_dangling_driver_alone() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str(
+        "module m(input a, output y); wire d; BUF1 l(.A(a),.Y(y)); BUF1 r(.A(y),.Y(d)); endmodule",
+    )?;
+    let spef = place(&parsed, &lib, inputs(DEF, 1.)?)?.estimated_spef()?;
+    assert!(spef.contains("*RES\n1 l:Y r:A 0\n2 l:Y y 0\n*END\n"));
+    assert!(spef.contains("*D_NET d 0\n*CONN\n*I r:Y O *D BUF1\n*CAP\n1 r:Y 0\n*END\n"));
+    assert_eq!(spef.matches("*RES\n").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn spef_distinguishes_literal_brackets_from_a_bus_select() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str(
+        r#"module m(input a, output y);
+    wire [7:7] n;
+    wire \n[7] ;
+    BUF1 l$1(.A(a), .Y(n[7]));
+    BUF1 \r$1.a-2 (.A(n[7]), .Y(\n[7] ));
+    assign y = \n[7] ;
+    endmodule"#,
+    )?;
+    let placed = place(&parsed, &lib, inputs(DEF, 1.)?)?;
+    assert!(placed.placement_def().contains("- r$1.a-2 BUF1 + PLACED"));
+    let spef = placed.estimated_spef()?;
+    assert!(spef.contains(r"*I l\$1:Y O *D BUF1"));
+    assert!(spef.contains(r"1 l\$1:Y r\$1\.a\-2:A 0"));
+    assert_eq!(spef.matches("*D_NET n[7] ").count(), 1);
+    assert_eq!(spef.matches(r"*D_NET n\[7\] ").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn spef_lists_aliases_and_constant_outputs_without_inventing_drivers() -> Result<()> {
+    let (_, lib) = fixture()?;
+    for source in ["a", "1'b0"] {
+        let gv = format!(
+            "module m(input a, output y); wire d; BUF1 b(.A(a),.Y(d)); assign y = {source}; endmodule"
+        );
+        let parsed = read_gv_from_str(&gv)?;
+        let spef = place(&parsed, &lib, inputs(DEF, 1.)?)?.estimated_spef()?;
+        assert!(spef.contains("*PORTS\na I\ny O\n"));
+        assert!(spef.contains("*D_NET d 0\n"));
+        assert_eq!(spef.matches("*D_NET ").count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn spef_requires_a_cell_driver_but_def_does_not() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str("module m(input a, output y); assign y=a; endmodule")?;
+    let placed = place(&parsed, &lib, inputs(DEF, 1.)?)?;
+    assert!(placed.placement_def().contains("COMPONENTS 0 ;"));
+    let error = placed.estimated_spef().unwrap_err();
+    assert!(error.to_string().contains("cell-driven net"));
+    Ok(())
+}
+
+#[test]
+fn declared_singletons_follow_assigns_and_def_delimiters() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let parsed = read_gv_from_str(
+        r#"module m(input [7:7] a,output [2:2] y);
+    wire n;
+    BUF1 l(.A(a[7]),.Y(n));
+    assign y[2]=n;
+    endmodule"#,
+    )?;
+    let def = DEF
+        .replace("DESIGN m", r#"BUSBITCHARS "<>" ; DESIGN m"#)
+        .replace("- a + NET a", "- a<7> + NET unrelated")
+        .replace("- y + NET y", "- y<2> + NET alias");
+    let placed = place(&parsed, &lib, inputs(&def, 1.)?)?;
+    let spef = placed.estimated_spef()?;
+    assert_eq!(placed.report().estimated_nets, 1);
+    assert!(spef.contains("a[7] I\n"));
+    assert!(spef.contains("*D_NET n "));
+    assert!(spef.contains("*P y[2] O"));
+    assert_eq!(spef.matches("*D_NET").count(), 1);
+    Ok(())
+}
+
+#[test]
 fn mirrored_pins_include_the_cell_origin() -> Result<()> {
     let (_, lib) = fixture()?;
     let parsed = read_gv_from_str("module m(input a,output y); BUF1 l(.A(a),.Y(y)); endmodule")?;
@@ -331,5 +461,6 @@ fn no_clock_or_primary_input_wire_load_and_tall_cell_on_overlay() -> Result<()> 
             assert!(wire.clock);
         }
     }
+    assert!(placed.estimated_spef()?.contains("*D_NET clk 0\n"));
     Ok(())
 }

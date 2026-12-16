@@ -2,8 +2,9 @@
 
 //! Floorplan-driven, fixed-connectivity placement for mapped netlists.
 //!
-//! Estimate lumped wire capacitance with a Manhattan minimum spanning tree.
-//! Timing owns receiver and external loads.
+//! The same placement supplies pin locations, incremental wire loads and
+//! optional exports. The only wire estimate is a Manhattan minimum spanning
+//! tree with lumped capacitance. Timing owns receiver and external loads.
 //!
 //! A `Shape` holds the geometry and spacing rules shared by all instances
 //! of a library master. Its `Footprint` describes the sites a movable
@@ -11,7 +12,7 @@
 //! orientation for one instance.
 
 use crate::liberty_model::Library;
-use crate::netlist::parse::{Net, NetlistModule};
+use crate::netlist::parse::{Net, NetlistModule, PortDirection};
 use anyhow::{Result, ensure};
 use serde::Serialize;
 use std::collections::BTreeSet;
@@ -19,6 +20,7 @@ use string_interner::{StringInterner, backend::StringBackend, symbol::SymbolU32}
 
 mod binding;
 mod def;
+mod export;
 mod grid;
 mod inputs;
 mod layout;
@@ -69,6 +71,8 @@ struct Pin {
 /// An externally assigned connection on a resolved wire.
 #[derive(Debug)]
 struct Port {
+    /// Declared bit before following the assign to the driver.
+    bit: usize,
     point: Point,
 }
 
@@ -76,11 +80,14 @@ struct Port {
 #[derive(Default, Debug)]
 struct Wire {
     name: String,
+    /// Byte length of the identifier before an optional declared bit select.
+    base_len: usize,
     pins: Vec<Pin>,
     ports: Vec<Port>,
     clock: bool,
     driver: Option<usize>,
-    input: bool,
+    /// Direction on the declared port bit, before following assigns.
+    port_direction: Option<PortDirection>,
 }
 
 impl Wire {
@@ -113,6 +120,7 @@ struct Shape {
 /// are embedded in this type. Wires are indexed exactly as in STA.
 #[derive(Debug)]
 pub struct Placement {
+    design: String,
     units: i64,
     ff_per_um: f64,
     unit_ff: f64,

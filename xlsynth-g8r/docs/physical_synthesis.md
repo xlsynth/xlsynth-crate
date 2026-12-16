@@ -13,7 +13,23 @@ Use `netlist::sta::physical::PhysicalInputs::load` for paths or
 Use `netlist::sta::physical::Placement::place` to place the mapped module
 with its masters held fixed. `Placement::verify` checks the result.
 
-`Placement::report` summarizes occupancy and wire estimates.
+`Placement::report` summarizes occupancy and estimates. `placement_def` and
+`estimated_spef` borrow the committed state. The implementation never needs to
+write and read an intermediate DEF or SPEF. The DEF is a COMPONENTS overlay
+for an existing floorplan. Fixed objects remain in that parent floorplan.
+
+The SPEF lists port declarations even for aliases and constant outputs.
+Only cell-driven nets have `*D_NET` records. If there are none,
+`estimated_spef` returns an error. Clocks and dangling drivers
+have zero wire load. Literal brackets in a name are escaped so a scalar
+named `n[7]` remains distinct from bit 7 of the bus `n`.
+Use the same literal instance names in the parent floorplan and netlist.
+For example, the DEF overlay preserves `r$1.a-2` and SPEF spells it
+`r\$1\.a\-2`.
+Each net has one grounded wire capacitor at its driver. A zero-ohm
+`*RES` entry connects each sink to the driver. These ideal connections
+preserve the lumped load without modeling wire resistance or coupling.
+Receiver capacitance comes from the timing library.
 
 ## Inputs and supported constraints
 
