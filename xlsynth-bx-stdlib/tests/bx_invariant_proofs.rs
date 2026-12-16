@@ -15,7 +15,7 @@ use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 #[test]
 fn counter_decr_tracks_qualified_decrements_and_loads() -> Result<(), Box<dyn Error>> {
     prove_invariants_at_path(
-        xlsynth_dslx_routines::counter_decr_block_path(),
+        xlsynth_bx_stdlib::counter_decr_block_path(),
         &[
             "default_decrement",
             "wrapping_decrement",
@@ -307,7 +307,7 @@ fn delay_valid_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
 #[test]
 fn delay_valid_nr_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
     prove_invariants_at_path(
-        xlsynth_dslx_routines::delay_valid_nr_block_path(),
+        xlsynth_bx_stdlib::delay_valid_nr_block_path(),
         &[
             "zero_stage_bypass",
             "gated_first_stage",
@@ -320,7 +320,7 @@ fn delay_valid_nr_taps_follow_the_pipeline() -> Result<(), Box<dyn Error>> {
 #[test]
 fn grant_holder_preserves_grants_and_masks_updates() -> Result<(), Box<dyn Error>> {
     prove_invariants_at_path(
-        xlsynth_dslx_routines::arb_grant_hold_block_path(),
+        xlsynth_bx_stdlib::arb_grant_hold_block_path(),
         &[
             "held_grant_is_stable",
             "held_grant_masks_priority_update",
@@ -335,7 +335,7 @@ fn grant_holder_inline_assertions_hold_for_bounded_and_unbounded_traces()
 -> Result<(), Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/arb_grant_hold_assertions.bx");
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
@@ -696,7 +696,7 @@ fn prove_invariants_at_path(
     max_depth: NonZeroUsize,
 ) -> Result<(), Box<dyn Error>> {
     let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
+        additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
         ..Default::default()
     };
     let prover = prover_for_choice(SolverChoice::Bitwuzla, None);

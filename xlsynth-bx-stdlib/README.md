@@ -1,38 +1,42 @@
-# xlsynth-dslx-routines
+# xlsynth-bx-stdlib
 
 ## Using the BX routines
 
-The driver reads the [BX and DSLX library sources](src/dslx) from disk.
-Installing `xlsynth-driver` leaves these sources out. This workspace crate
-is unpublished and has no executable to install with `cargo install`.
+The BX standard library includes Bedrock components, DSLX functions and
+pipeline proof helpers. To use the [library sources](src/dslx) in your
+project, export the copy embedded in `xlsynth-driver`:
 
-**From this checkout**, pass `--dslx-path xlsynth-dslx-routines/src/dslx`
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+```
+
+The driver creates missing directories and refuses to write into a nonempty
+directory. Keep the `.bx` and `.x` files together because blocks can import
+both. Exporting does not change the search path. Pass
+`--dslx-path third_party/bx-stdlib` or put this in `xlsynth-toolchain.toml`
+in the directory where you run the driver:
+
+```toml
+[toolchain.dslx]
+dslx_path = ["third_party/bx-stdlib"]
+```
+
+An explicit `--dslx-path` replaces the configured list for that invocation.
+Use `dslx_path`, not `dslx_stdlib_path`: the latter selects the separate
+DSLX standard library.
+
+**From this checkout**, pass `--dslx-path xlsynth-bx-stdlib/src/dslx`
 from the repository root. For example, the [pipeline proof](../xlsynth-bx/README.md#comparing-a-fixed-latency-pipeline-with-a-function)
 imports `use pipeline_check::matches_after;` to compare a block hierarchy with
 a pure function.
 
-**For another project**, pin a revision of
-[`xlsynth-crate`](https://github.com/xlsynth/xlsynth-crate) alongside the
-driver version you use. For example, keep a Git submodule at
-`third_party/xlsynth-crate` and put this in `xlsynth-toolchain.toml` in the
-directory where you run the driver.
-
-```toml
-[toolchain.dslx]
-dslx_path = ["third_party/xlsynth-crate/xlsynth-dslx-routines/src/dslx"]
-```
-
-You can also vendor the `src/dslx` directory and point `dslx_path` at that
-copy. Keep the `.bx` and `.x` files together because blocks can import both.
-If you only need [`pipeline_check.bx`](src/dslx/pipeline_check.bx), copy it
-beside your proof. It has no other imports. An explicit `--dslx-path`
-replaces the configured list for that invocation.
-
-**From Rust**, use a path or pinned Git dependency on this crate. Add
-`xlsynth_dslx_routines::dslx_dir()` to `ImportOptions::additional_search_paths`
-when the source tree is available. To ship the checker with a binary, write
-the embedded `xlsynth_dslx_routines::PIPELINE_CHECK_BX` to `pipeline_check.bx`
-in an import directory.
+**From Rust**, add `xlsynth-bx-stdlib` as a dependency. Its
+`xlsynth_bx_stdlib::export_sources(&Path) -> std::io::Result<()>` function
+writes the embedded sources. Add the destination to
+`ImportOptions::additional_search_paths`. If the original build tree is
+still available, you can instead use `xlsynth_bx_stdlib::dslx_dir()` or
+the individual file path helpers. To ship just the standalone pipeline
+checker, write `xlsynth_bx_stdlib::PIPELINE_CHECK_BX` to `pipeline_check.bx`.
 
 ## Comparing DSLX routines with four-state RTL
 

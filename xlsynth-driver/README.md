@@ -483,6 +483,25 @@ xlsynth-driver gv2block \
   --liberty_proto ~/asap7.proto > ~/my_netlist.block.ir
 ```
 
+### `export-bx-stdlib`
+
+Writes the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
+embedded in the driver to disk, including the Bedrock blocks and their DSLX
+dependencies. No repository checkout is needed.
+
+- `--output-dir <DIR>` (required): destination for the `.bx` and `.x` files.
+  The driver creates missing parent directories. The destination must be
+  absent or empty; the driver never overwrites existing files.
+
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
+```
+
+Exporting does not change import resolution. Instead of passing `--dslx-path`
+on each invocation, add `"third_party/bx-stdlib"` to the `dslx_path` array
+under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
+
 ### `bx2ir`: BX to Block IR
 
 Compiles a `.bx` file to a block IR package on stdout. A BX pipeline

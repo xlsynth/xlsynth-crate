@@ -379,17 +379,17 @@ proof requires an assertion or an array access marked `assumed_in_bounds`.
 For marked accesses the prover also compares ordinary data outputs and
 committed registers. For a parametric design, select a
 concrete wrapper such as the
-[three-requester grant holder](../xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx).
+[three-requester grant holder](../xlsynth-bx-stdlib/tests/arb_grant_hold_assertions.bx).
 From the workspace root, run the following command with `--top grant_holder_3`
 for unrestricted upstream grants. Use `--top checked_grant_holder` to also
 prove one-hot-or-zero grants and capture behavior under one-hot-or-zero stimulus.
 
 ```shell
-xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_grant_hold_assertions.bx \
-    --dslx-path xlsynth-dslx-routines/src/dslx --top grant_holder_3
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_grant_hold_assertions.bx \
+    --dslx-path xlsynth-bx-stdlib/src/dslx --top grant_holder_3
 ```
 
-The [round-robin arbiter](../xlsynth-dslx-routines/src/dslx/arb_rr_block.bx)
+The [round-robin arbiter](../xlsynth-bx-stdlib/src/dslx/arb_rr_block.bx)
 illustrates why proving assertions together helps. The internal assertion
 `last_grant_one_hot` establishes that the priority register has exactly one
 set bit. Induction can then exclude unreachable priority values when proving
@@ -397,8 +397,8 @@ the grant checks. The prover also has to establish and preserve that register
 assertion.
 
 ```shell
-xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/arb_rr_invariant.bx \
-    --dslx-path xlsynth-dslx-routines/src/dslx --top round_robin_3
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/arb_rr_invariant.bx \
+    --dslx-path xlsynth-bx-stdlib/src/dslx --top round_robin_3
 ```
 
 An existing `#[invariant]` also checks inline assertions in the blocks it
@@ -1373,14 +1373,14 @@ on a shared input stream. [Observational equivalence case studies](../xlsynth-dr
 
 ### Comparing a fixed-latency pipeline with a function
 
-Use [`matches_after<N>`](../xlsynth-dslx-routines/src/dslx/pipeline_check.bx)
+Use [`matches_after<N>`](../xlsynth-bx-stdlib/src/dslx/pipeline_check.bx)
 in an invariant when the pipeline advances on every clock. Compute the
 reference result from the current inputs. The checker delays that result and
 the input valid bit by `N` cycles, including bubbles. It checks output validity
 on every sample, so dropping a result fails even if the pipeline never raises
 output valid. It compares the payload only when a result is due.
 
-For example, the [SECDED decoder proof](../xlsynth-dslx-routines/tests/pipeline_check_invariant.bx)
+For example, the [SECDED decoder proof](../xlsynth-bx-stdlib/tests/pipeline_check_invariant.bx)
 compares a pipeline with input, syndrome and output registers against a
 pure DSLX function. The checker infers the payload type from the arguments.
 
@@ -1405,14 +1405,14 @@ block three_stage_decoder(clk, rst, valid: bool, data: u5, parity: u5) -> bool {
 Run the checked-in example from the repository root with a Bitwuzla-enabled driver.
 
 ```shell
-xlsynth-driver bx-prove-invariant xlsynth-dslx-routines/tests/pipeline_check_invariant.bx \
-  --dslx-path xlsynth-dslx-routines/src/dslx --invariant three_stage_decoder
+xlsynth-driver bx-prove-invariant xlsynth-bx-stdlib/tests/pipeline_check_invariant.bx \
+  --dslx-path xlsynth-bx-stdlib/src/dslx --invariant three_stage_decoder
 ```
 
 A reset edge clears pending validity. With `N = 0`, the checker compares the
 live signals even during reset. For a pipeline with backpressure, track
 accepted transactions and check the head through stalls as in the
-[flow buffer proof](../xlsynth-dslx-routines/tests/flow_buffer_invariant.bx).
+[flow buffer proof](../xlsynth-bx-stdlib/tests/flow_buffer_invariant.bx).
 
 ### Clocked testing and proof glossary
 
@@ -1542,9 +1542,15 @@ searches the input file's directory. Use `--dslx-path` to add a library
 directory. Library API callers supply directories in
 `ImportOptions::additional_search_paths`.
 
-See [Using the BX routines](../xlsynth-dslx-routines/README.md#using-the-bx-routines)
-for how to get this repository's blocks and proof helpers and configure a
-project to import them.
+To use the [BX standard library](../xlsynth-bx-stdlib/README.md#using-the-bx-routines)
+without a repository checkout, export it once and add the directory to the
+search path. For example, a design can import the Bedrock round-robin arbiter
+with `use arb_rr_block::br_arb_rr;`.
+
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+xlsynth-driver bx2ir design.bx --dslx-path third_party/bx-stdlib
+```
 
 ### Using DSLX modules and members
 

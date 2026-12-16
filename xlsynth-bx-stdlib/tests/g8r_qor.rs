@@ -39,7 +39,7 @@ fn wrapper_ir_text(module_name: &str, source: &str) -> String {
         Path::new(module_name),
         &xlsynth::DslxConvertOptions {
             dslx_stdlib_path: dslx_stdlib_path.as_deref(),
-            additional_search_paths: vec![xlsynth_dslx_routines::dslx_dir()],
+            additional_search_paths: vec![xlsynth_bx_stdlib::dslx_dir()],
             enable_warnings: None,
             disable_warnings: None,
             force_implicit_token_calling_convention: false,
