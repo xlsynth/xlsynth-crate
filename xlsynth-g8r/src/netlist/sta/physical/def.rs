@@ -29,6 +29,23 @@ impl Orient {
             _ => bail!("unsupported horizontal row orientation {s}"),
         })
     }
+
+    pub fn flip_x(self) -> bool {
+        matches!(self, Self::Fn | Self::S)
+    }
+    pub fn flip_y(self) -> bool {
+        matches!(self, Self::Fs | Self::S)
+    }
+
+    /// Reflect coordinates around the horizontal center of the footprint.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Self::N => Self::Fn,
+            Self::S => Self::Fs,
+            Self::Fn => Self::N,
+            Self::Fs => Self::S,
+        }
+    }
 }
 
 /// DEF ROW array prior to expanding site repetitions.
