@@ -267,6 +267,17 @@ fn round_robin_flow_mux_wraparound_and_preemption() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn stable_round_robin_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_rr_stable_test",
+        &[
+            "singleton_stall_and_drain",
+            "round_robin_admission_and_stalled_head",
+        ],
+    )
+}
+
+#[test]
 fn weighted_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_weighted_lru_test",

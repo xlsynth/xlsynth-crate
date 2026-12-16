@@ -221,6 +221,15 @@ fn round_robin_flow_mux_readiness_preemption_and_progress_prove() {
 }
 
 #[test]
+fn stable_round_robin_flow_mux_queue_and_service_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("flow_mux_rr_stable_contract.x"),
+        &[&tests, xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn weighted_lru_flow_mux_preserves_handshakes_and_weighted_service() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

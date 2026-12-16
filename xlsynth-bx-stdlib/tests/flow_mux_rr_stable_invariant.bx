@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_rr_invariant::check_service;
+use flow_mux_rr_stable_block::flow_mux_rr_stable_core;
+
+// Compare against a FIFO of winning inputs. Valid, data and downstream
+// readiness are unconstrained, including while the output is stalled.
+block queue_and_service<N: u32, REGISTER_POP_READY: bool>
+    (clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
+    let (state, ports) = flow_mux_rr_stable_core<N, 8, REGISTER_POP_READY>(valid, data, ready);
+    reg count: u2 = 0;
+    reg head: u8;
+    reg tail: u8;
+    let pop = count != 0 && ready;
+    let space = if REGISTER_POP_READY { count < 2 } else { count == 0 || pop };
+    let push = space && valid != 0;
+
+    // Count service at admission, even if a stalled head hides the new word.
+    let last = if N == 1 { bits[N]:1 } else { state.last_grant as bits[N] };
+    let (winner, service) = check_service<N>(last, valid, space, ports.push_ready);
+    let word = for (i, word): (u32, u8) in 0..N {
+        if winner[i+:u1] { data[i] } else { word }
+    }(0);
+    let kept = count - (pop as u2);
+    count := kept + (push as u2);
+    head := if pop && count == 2 { tail } else if push && kept == 0 { word } else { head };
+    tail := if push && kept == 1 { word } else { tail };
+
+    // Reset cancels the stalled offer and discards both queued words.
+    reg stalled: bool = false;
+    reg previous: u8;
+    stalled := ports.pop_valid && !ready;
+    previous := ports.pop_data;
+    let stable = !stalled || (ports.pop_valid && ports.pop_data == previous);
+    let occupancy = if REGISTER_POP_READY {
+        count <= 2 && (state.buffer_ready as bool) == (count < 2) &&
+        (count != 2 || (state.skid_data as u8) == tail)
+    } else {
+        count <= 1
+    };
+    service && stable && occupancy && ports.pop_valid == (count != 0) &&
+    (count == 0 || ports.pop_data == head)
+}
+
+#[invariant]
+block single_lane(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
+    let fwd = queue_and_service<1, false>(valid, [data], ready);
+    let both = queue_and_service<1, true>(valid, [data], ready);
+    fwd && both
+}
+
+#[invariant]
+block forward(clk, rst, valid: u3, data: u8[3], ready: bool) -> bool {
+    let ok = queue_and_service<3, false>(valid, data, ready);
+    ok
+}
+
+#[invariant]
+block registered_ready(clk, rst, valid: u3, data: u8[3], ready: bool) -> bool {
+    let ok = queue_and_service<3, true>(valid, data, ready);
+    ok
+}
