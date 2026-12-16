@@ -3,9 +3,9 @@
 //! Emit Lean source types and their total conversions to and from physical
 //! XLS values.
 
-use std::{borrow::Cow, collections::BTreeSet, fmt::Write};
+use std::{borrow::Cow, fmt::Write};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use xlsynth_pir::ir::Type;
 
 use super::{
@@ -13,6 +13,7 @@ use super::{
     source_types::{SourceType, TypeDecl, source_shape},
 };
 
+mod enums;
 pub(super) mod names;
 
 use names::{declaring_name, module_identifier, source_type_in, write_struct};
@@ -172,87 +173,6 @@ impl SourceTypeEmitter<'_> {
         }
     }
 
-    /// Add collision-free constructors for every unnamed physical enum
-    /// encoding.
-    ///
-    /// Giving every bit pattern a case lets both codec round trips hold for
-    /// arbitrary initial register values. An unnamed case carries its physical
-    /// encoding without attributing a source constructor to it.
-    ///
-    /// Keeping unnamed encodings in the readable proof domain is provisional.
-    /// Restricting proofs to declared enum values would also require proving
-    /// that initialization and transitions preserve those values.
-    fn enum_cases(&self, name: &str) -> Result<Vec<(String, u64)>> {
-        let TypeDecl::Enum { width, members, .. } = self.declaration(name)? else {
-            bail!("{name} is not an enum")
-        };
-        let mut names: BTreeSet<_> = members.iter().map(|m| m.name.clone()).collect();
-        let mut cases = members
-            .iter()
-            .map(|m| (m.name.clone(), m.value))
-            .collect::<Vec<_>>();
-        for value in 0..(1u64 << width) {
-            if !members.iter().any(|m| m.value == value) {
-                let mut name = format!("encoding{value}");
-                while !names.insert(name.clone()) {
-                    name.push('_');
-                }
-                cases.push((name, value));
-            }
-        }
-        Ok(cases)
-    }
-
-    /// Emit the enum and return the inductive type name for deriving instances.
-    ///
-    /// One collision with a Lean-generated member moves all constructors under
-    /// `Constructors` on a separate inductive type. Public abbreviations keep
-    /// each source spelling usable in terms and patterns. Unlike Lean's
-    /// `export` aliases, these abbreviations also support absolute references.
-    fn write_enum(
-        &self,
-        out: &mut String,
-        original: &str,
-        namespace: &str,
-        name: &str,
-    ) -> Result<String> {
-        let cases = self.enum_cases(original)?;
-        let needs_backing = cases
-            .iter()
-            .any(|(member, _)| generated_enum_member(member));
-        let (backing, prefix) = if needs_backing {
-            ensure!(
-                !cases.iter().any(|(member, _)| member == "_root_"),
-                "cannot emit {original}._root_: Lean reserves this name for the root namespace and this enum needs a public constructor abbreviation"
-            );
-            (format!("«xls:implementation».{name}"), "Constructors.")
-        } else {
-            (name.to_owned(), "")
-        };
-        let members = cases
-            .iter()
-            .map(|(member, _)| identifier(member))
-            .collect::<Result<Vec<_>>>()?;
-        writeln!(out, "inductive {backing} where")?;
-        for member in &members {
-            writeln!(out, "  | {prefix}{member}")?;
-        }
-        out.push('\n');
-        if needs_backing {
-            writeln!(out, "abbrev {name} := {backing}\n")?;
-            for member in &members {
-                // A match on this constructor infers its pattern namespace from
-                // the result type.
-                writeln!(
-                    out,
-                    "@[match_pattern] abbrev {name}.{member} : _root_.{namespace}.{name} := {backing}.{prefix}{member}"
-                )?;
-            }
-            out.push('\n');
-        }
-        Ok(backing)
-    }
-
     /// Emit source declarations, total codecs, and proofs of both codec round
     /// trips. The caller supplies the imports and adds library notation to the
     /// completed module.
@@ -263,6 +183,7 @@ impl SourceTypeEmitter<'_> {
         // Deriving beside Packet would occupy its module's source name
         // instReprPacket. Generate instances in XlsCodec in dependency order.
         let mut instances = String::new();
+        let mut codecs = String::new();
         // Source members and generated codecs have disjoint namespaces. A
         // source field named `encode` must remain an ordinary record field.
         let local_names = (!self.project).then_some(self.declarations);
@@ -270,96 +191,33 @@ impl SourceTypeEmitter<'_> {
             let (module, local) = declaring_name(self.bx_namespace, declaration.name());
             let namespace = module_identifier(module)?;
             let name = names::declaration_identifier(module, local, "type")?;
-            writeln!(out, "namespace {namespace}\n")?;
-            let derived = match declaration {
-                TypeDecl::Enum { name: original, .. } => Some((
-                    "L.Repr, L.DecidableEq",
-                    self.write_enum(out, original, &namespace, &name)?,
-                )),
-                TypeDecl::Struct { fields, .. } => {
-                    let backing =
-                        write_struct(out, self.bx_namespace, module, local, fields, local_names)?;
-                    Some(("L.Repr", backing))
-                }
-                TypeDecl::Alias { target, .. } => {
-                    writeln!(
-                        out,
-                        "abbrev {name} := {}\n",
-                        source_type_in(
-                            self.bx_namespace,
-                            target,
-                            local_names.map(|names| (module, names)),
-                            &|_| local_names.is_none()
-                        )?
-                    )?;
-                    None
-                }
-            };
-            if let Some((classes, target)) = derived {
-                if self.project {
-                    writeln!(
-                        instances,
-                        "namespace {}",
-                        self.codec_name(declaration.name())?
-                    )?;
-                }
-                writeln!(
-                    instances,
-                    "deriving instance {classes} for _root_.{namespace}.{target}"
-                )?;
-                if self.project {
-                    writeln!(instances, "end {}", self.codec_name(declaration.name())?)?;
-                }
-            }
-            writeln!(out, "end {namespace}\n")?;
-        }
-        out.push_str("namespace XlsCodec\n\nattribute [local simp] L.Function.comp_def\n\n");
-        out.push_str(&instances);
-        out.push('\n');
-        if !self.project {
-            out.push_str(BOOL_REPRESENTATION);
-        }
-        for declaration in declarations {
-            let name = self.codec_name(declaration.name())?;
+            let codec = self.codec_name(declaration.name())?;
             let nominal = self.named_type(declaration.name())?;
             // Always root type names inside codec namespaces.
             let source_type = self.source_type_with_shadowing(&nominal, &|_| true)?;
             let physical = source_shape(&nominal, self.declarations)?;
-            writeln!(out, "namespace {name}\n")?;
-            match declaration {
+            writeln!(out, "namespace {namespace}\n")?;
+            writeln!(codecs, "namespace {codec}\n")?;
+            let derived = match declaration {
                 TypeDecl::Enum {
                     name: original,
                     width,
-                    ..
+                    members,
                 } => {
-                    let cases = self.enum_cases(original)?;
-                    writeln!(out, "def encode : {source_type} → L.BitVec {width}")?;
-                    for (member, value) in &cases {
-                        writeln!(
-                            out,
-                            "  | .{} => L.BitVec.ofNat {width} {value}",
-                            identifier(member)?
-                        )?;
-                    }
-                    writeln!(
+                    let backing = enums::write(
                         out,
-                        "\ndef decode (x : L.BitVec {width}) : {source_type} :="
+                        &mut codecs,
+                        original,
+                        &name,
+                        &source_type,
+                        *width,
+                        members,
                     )?;
-                    let (last, rest) = cases.split_last().context("empty physical enum")?;
-                    for (member, value) in rest {
-                        writeln!(out, "  if x = {value} then .{} else", identifier(member)?)?;
-                    }
-                    writeln!(out, "  .{}\n", identifier(&last.0)?)?;
-                    writeln!(
-                        out,
-                        "@[simp] theorem decode_encode (x : {source_type}) : decode (encode x) = x := by\n  cases x <;> rfl\n"
-                    )?;
-                    writeln!(
-                        out,
-                        "@[simp] theorem encode_decode (x : L.BitVec {width}) : encode (decode x) = x := by\n  rcases two_bit_cases x with rfl | rfl | rfl | rfl <;> rfl\n"
-                    )?;
+                    Some(("L.Repr, L.DecidableEq", backing))
                 }
                 TypeDecl::Struct { fields, .. } => {
+                    let backing =
+                        write_struct(out, self.bx_namespace, module, local, fields, local_names)?;
                     let encoded = fields
                         .iter()
                         .map(|f| {
@@ -371,7 +229,7 @@ impl SourceTypeEmitter<'_> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     writeln!(
-                        out,
+                        codecs,
                         "def encode (x : {source_type}) : {} :=\n  {}\n",
                         lean_type(&physical)?,
                         tuple_value(encoded.into_iter())
@@ -387,49 +245,81 @@ impl SourceTypeEmitter<'_> {
                         })
                         .collect::<Result<Vec<_>>>()?;
                     writeln!(
-                        out,
+                        codecs,
                         "def decode (x : {}) : {source_type} :=\n  {}\n",
                         lean_type(&physical)?,
                         lean::source_record_value(&decoded)
                     )?;
                     writeln!(
-                        out,
+                        codecs,
                         "@[simp] theorem decode_encode (x : {source_type}) : decode (encode x) = x := by\n  cases x\n  simp [decode, encode]\n"
                     )?;
                     let mut serial = 0;
                     let pattern = physical_pattern(&physical, &mut serial);
                     writeln!(
-                        out,
+                        codecs,
                         "@[simp] theorem encode_decode (x : {}) : encode (decode x) = x := by\n  rcases x with {pattern}\n  simp [decode, encode]\n",
                         lean_type(&physical)?
                     )?;
+                    Some(("L.Repr", backing))
                 }
                 TypeDecl::Alias { target, .. } => {
                     writeln!(
                         out,
+                        "abbrev {name} := {}\n",
+                        source_type_in(
+                            self.bx_namespace,
+                            target,
+                            local_names.map(|names| (module, names)),
+                            &|_| local_names.is_none()
+                        )?
+                    )?;
+                    writeln!(
+                        codecs,
                         "def encode (x : {source_type}) : {} := {}",
                         lean_type(&physical)?,
                         self.convert(Some(target), "x", true)?
                     )?;
                     writeln!(
-                        out,
+                        codecs,
                         "def decode (x : {}) : {source_type} := {}\n",
                         lean_type(&physical)?,
                         self.convert(Some(target), "x", false)?
                     )?;
                     writeln!(
-                        out,
+                        codecs,
                         "@[simp] theorem decode_encode (x : {source_type}) : decode (encode x) = x := by\n  simp [decode, encode]\n"
                     )?;
                     writeln!(
-                        out,
+                        codecs,
                         "@[simp] theorem encode_decode (x : {}) : encode (decode x) = x := by\n  simp [decode, encode]\n",
                         lean_type(&physical)?
                     )?;
+                    None
+                }
+            };
+            if let Some((classes, target)) = derived {
+                if self.project {
+                    writeln!(instances, "namespace {codec}")?;
+                }
+                writeln!(
+                    instances,
+                    "deriving instance {classes} for _root_.{namespace}.{target}"
+                )?;
+                if self.project {
+                    writeln!(instances, "end {codec}")?;
                 }
             }
-            writeln!(out, "end {name}\n")?;
+            writeln!(out, "end {namespace}\n")?;
+            writeln!(codecs, "end {codec}\n")?;
         }
+        out.push_str("namespace XlsCodec\n\nattribute [local simp] L.Function.comp_def\n\n");
+        out.push_str(&instances);
+        out.push('\n');
+        if !self.project {
+            out.push_str(BOOL_REPRESENTATION);
+        }
+        out.push_str(&codecs);
         out.push_str("end XlsCodec\n");
         Ok(())
     }
@@ -497,7 +387,7 @@ fn physical_pattern(ty: &Type, serial: &mut usize) -> String {
     }
 }
 
-/// Shared Boolean codecs and finite-bit lemmas used by generated source types.
+/// Shared Boolean codecs and their round-trip proofs.
 pub(super) const BOOL_REPRESENTATION: &str = r#"def encodeBool (b : L.Bool) : L.BitVec 1 := L.BitVec.ofBool b
 def decodeBool (b : L.BitVec 1) : L.Bool := b == 1
 
@@ -507,15 +397,6 @@ theorem one_bit_cases (b : L.BitVec 1) : b = 0 ∨ b = 1 := by
   rcases alternatives with zero | one
   · exact L.Or.inl (L.BitVec.eq_of_toNat_eq (by simpa using zero))
   · exact L.Or.inr (L.BitVec.eq_of_toNat_eq (by simpa using one))
-
-theorem two_bit_cases (b : L.BitVec 2) : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by
-  have bound := L.BitVec.isLt b
-  have alternatives : L.BitVec.toNat b = 0 ∨ L.BitVec.toNat b = 1 ∨ L.BitVec.toNat b = 2 ∨ L.BitVec.toNat b = 3 := by omega
-  rcases alternatives with zero | one | two | three
-  · exact L.Or.inl (L.BitVec.eq_of_toNat_eq (by simpa using zero))
-  · exact L.Or.inr (L.Or.inl (L.BitVec.eq_of_toNat_eq (by simpa using one)))
-  · exact L.Or.inr (L.Or.inr (L.Or.inl (L.BitVec.eq_of_toNat_eq (by simpa using two))))
-  · exact L.Or.inr (L.Or.inr (L.Or.inr (L.BitVec.eq_of_toNat_eq (by simpa using three))))
 
 @[simp] theorem decode_encodeBool (b : L.Bool) : decodeBool (encodeBool b) = b := by
   cases b <;> rfl

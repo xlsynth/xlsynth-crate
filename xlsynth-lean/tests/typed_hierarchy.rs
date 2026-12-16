@@ -192,9 +192,9 @@ import XlsTyped.Parent
 open XlsTyped.Parent
 
 abbrev initial : State :=
-  { mid := { first := { old := { data := 42, info := { tag := .encoding3 } } } } }
+  { mid := { first := { old := { data := 42, info := { tag := .«xls:unnamed» 3 (by decide) } } } } }
 
-example : (decodeState (encodeState initial)).mid.first.old.info.tag = .encoding3 := by
+example : (decodeState (encodeState initial)).mid.first.old.info.tag = .«xls:unnamed» 3 (by decide) := by
   rw [decode_encode_state]
 example : (encodeState initial).mid.first.old.2.1.1 = (3 : BitVec 2) := rfl
 
