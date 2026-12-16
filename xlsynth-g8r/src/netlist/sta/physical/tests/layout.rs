@@ -115,6 +115,7 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
         .map(|i| Instance {
             name: format!("i{i}"),
             fixed: None,
+            nets: Vec::new(),
         })
         .collect();
     let moves: Vec<_> = poses.iter().copied().enumerate().collect();
@@ -126,6 +127,7 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
         port_bits: 0,
         wires: Vec::new(),
         wire_caps: Vec::new(),
+        refinement_moves: 0,
 
         grid,
         shapes,
