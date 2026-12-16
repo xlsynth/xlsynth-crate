@@ -2,7 +2,8 @@
 
 use arb_pri_rr::priority_width;
 use arb_pri_rr_block::arb_pri_rr_core;
-use arb_pri_rr_model::{ahead, highest, legal, winner};
+use arb_pri_rr_model::{highest, legal};
+use arb_rr_model::{ahead, winner};
 
 // Check the shared cursor and live grant even on disabled and later reset
 // cycles. Only the numeric ordering depends on legal active priorities.

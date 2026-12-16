@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_rr_model::{ahead, eligible, winner};
+use flow_mux_rr_block::{br_flow_mux_rr, flow_mux_rr_core};
+
+#[invariant]
+block single_lane(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
+    let ports = br_flow_mux_rr<1, 8>(valid, [data], ready);
+    ports.push_ready == ready && ports.pop_valid_unstable == valid &&
+    ports.pop_data_unstable == data
+}
+
+// Tag each input so the offered lane is observable even during stalls
+// and when two lanes have the same payload. All inputs may vary freely.
+block handshake_and_service<N: u32>(clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
+    let words = map(0..N, |i| (bits[N]:1 << i) ++ data[i]);
+    let (last, ports) = flow_mux_rr_core<N, {N + 8}>(valid, words, ready);
+    let lane = ports.pop_data_unstable[8+:bits[N]];
+    let accepted = valid & ports.push_ready;
+
+    reg previous: bits[N] = bits[N]:1 << (N - 1);
+    let pop = ready && valid != 0;
+    let expected = winner<N>(previous, valid);
+    if pop { previous := expected; }
+    let cursor = last == previous && last != 0 && (last & (last - 1)) == 0;
+    let expected_ready = if ready { eligible<N>(previous, valid) } else { bits[N]:0 };
+    let word = for (i, word): (u32, u8) in 0..N {
+        if expected[i+:u1] { data[i] } else { word }
+    }(0);
+    let handshake = ports.push_ready == expected_ready && ports.pop_valid_unstable == (valid != 0) &&
+                    lane == expected && ports.pop_data_unstable as u8 == word &&
+                    accepted == (if pop { expected } else { bits[N]:0 });
+
+    // If the old offer persists, only newly valid lanes can preempt it,
+    // including on the first ready cycle. Reset cancels a pending offer.
+    reg previous_valid: bits[N] = 0;
+    reg stalled: bits[N] = 0;
+    previous_valid := valid;
+    stalled := if ready { 0 } else { lane };
+    let arrivals = valid & !previous_valid;
+    let preemption = (stalled & valid) == 0 || lane == winner<N>(previous, stalled | arrivals);
+
+    // Count competing pops, not cycles. Stalls freeze the count. A pop
+    // while a lane is absent can pass it by and ends its fairness window.
+    reg losses: bits[ceillog2(N + 1)][N] = zero!<bits[ceillog2(N + 1)][N]>();
+    if pop {
+        losses := map(0..N, |i| {
+            if valid[i+:u1] && !accepted[i+:u1] { losses[i] + 1 } else { 0 }
+        });
+    }
+    for (i, ok): (u32, bool) in 0..N {
+        let count = losses[i] as u32;
+        let due = count == N - 1 && valid[i+:u1];
+        ok && count + ahead<N>(previous, i) < N && (!due || lane[i+:u1])
+    }(cursor && handshake && preemption)
+}
+
+#[invariant]
+block three_lanes(clk, rst, valid: u3, data: u8[3], ready: bool) -> bool {
+    let ok = handshake_and_service<3>(valid, data, ready);
+    ok
+}
+
+#[invariant]
+block five_lanes(clk, rst, valid: u5, data: u8[5], ready: bool) -> bool {
+    let ok = handshake_and_service<5>(valid, data, ready);
+    ok
+}
