@@ -3,18 +3,24 @@
 use std::path::Path;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use serde::Serialize;
 use xlsynth_g8r::liberty::Library;
 use xlsynth_g8r::liberty::io_defaults::default_output_load;
 use xlsynth_g8r::liberty::load::load_library_with_timing_data_from_path;
 use xlsynth_g8r::netlist::emit::emit_module_as_netlist_text;
-use xlsynth_g8r::netlist::io::{read_gv_from_path, select_module};
-use xlsynth_g8r::netlist::resize::{ResizeOptions, resize_netlist};
+use xlsynth_g8r::netlist::io::{ParsedNetlist, read_gv_from_path, select_module};
+use xlsynth_g8r::netlist::resize::{
+    ResizeOptions, ResizeReport, resize_netlist, resize_netlist_physical,
+};
+use xlsynth_g8r::netlist::sta::physical::{Placement, PlacementReport};
 use xlsynth_g8r::netlist::sta::{StaOptions, WireLoadModel};
+
+use crate::physical;
 
 /// Exposes bounded native resizing independently of the mapping frontend.
 pub fn command() -> Command {
     let defaults = ResizeOptions::default();
-    Command::new("gv-resize")
+    let command = Command::new("gv-resize")
         .about("Improve timing then recover area by resizing compatible logic cells and FFs; emit GV on stdout")
         .arg(Arg::new("netlist").long("netlist").required(true))
         .arg(Arg::new("liberty_proto").long("liberty_proto").required(true))
@@ -29,7 +35,17 @@ pub fn command() -> Command {
         .arg(Arg::new("upsize-rounds").long("upsize-rounds").help(format!("Timing-search rounds, in either size direction [default: {}]", defaults.max_upsize_rounds)).value_parser(clap::value_parser!(usize)))
         .arg(Arg::new("downsize-rounds").long("downsize-rounds").help(format!("Area-recovery rounds [default: {}]", defaults.max_downsize_rounds)).value_parser(clap::value_parser!(usize)))
         .arg(Arg::new("no-register-resize").long("no-register-resize").action(ArgAction::SetTrue))
-        .arg(Arg::new("report-json").long("report-json").help("Write deterministic before/after timing, area and search-work statistics"))
+        .arg(Arg::new("report-json").long("report-json").help("Write deterministic before/after timing, area and search-work statistics"));
+    physical::add_args(command)
+}
+
+/// Add placement metrics only when a floorplan was supplied.
+#[derive(Serialize)]
+struct DriverReport {
+    #[serde(flatten)]
+    resize: ResizeReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement: Option<PlacementReport>,
 }
 
 /// Reads one flat mapped module and delegates all optimization to the library.
@@ -47,20 +63,40 @@ pub fn handle(matches: &ArgMatches) -> Result<(), String> {
     .map_err(|e| e.to_string())?
     .clone();
     let options = resize_options(matches, &library)?;
-    let report = resize_netlist(
-        &mut module,
-        &parsed.nets,
-        &mut parsed.interner,
-        &library,
-        &options,
+    let inputs = physical::load(
+        matches,
+        Path::new("-"),
+        &["report-json"],
+        &["netlist", "liberty_proto"],
     )
-    .map_err(|e| e.to_string())?;
-    let verilog = emit_module_as_netlist_text(&module, &parsed.nets, &parsed.interner)
-        .map_err(|e| e.to_string())?;
+    .map_err(|e| format!("{e:#}"))?;
+    let ParsedNetlist { nets, interner, .. } = &mut parsed;
+    let (resize, placement) = if let Some(inputs) = inputs {
+        let (report, placement) =
+            resize_netlist_physical(&mut module, nets, interner, &library, &options, inputs)
+                .map_err(|e| format!("{e:#}"))?;
+        (report, Some(placement))
+    } else {
+        let report = resize_netlist(&mut module, nets, interner, &library, &options)
+            .map_err(|e| e.to_string())?;
+        (report, None)
+    };
+    let verilog =
+        emit_module_as_netlist_text(&module, nets, interner).map_err(|e| e.to_string())?;
     if let Some(path) = matches.get_one::<String>("report-json") {
-        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&DriverReport {
+            resize,
+            placement: placement.as_ref().map(Placement::report),
+        })
+        .map_err(|e| e.to_string())?;
         std::fs::write(path, format!("{json}\n"))
             .map_err(|e| format!("writing resizing report: {e}"))?;
+    }
+    if let Some(placement) = &placement {
+        physical::export(matches, placement, |path, data, _| {
+            Ok(std::fs::write(path, data)?)
+        })
+        .map_err(|e| format!("{e:#}"))?;
     }
     print!("{verilog}");
     Ok(())
