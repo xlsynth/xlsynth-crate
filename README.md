@@ -63,8 +63,10 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
 - [`xlsynth-bx`](xlsynth-bx/README.md): parser, type checker, and XLS block IR
   converter for clocked blocks that call separately compiled DSLX functions
 - [`xlsynth-bx-ls`](xlsynth-bx-ls/README.md) provides live BX diagnostics over the Language Server Protocol.
-- [`xlsynth-dslx-routines`](xlsynth-dslx-routines/README.md#using-the-bx-routines)
-  provides reusable BX blocks, DSLX functions and pipeline proof helpers.
+- [`xlsynth-bx-stdlib`](xlsynth-bx-stdlib/README.md#using-the-bx-routines)
+  provides BX ports of Bedrock components, DSLX functions and pipeline proof
+  helpers. Export the sources with
+  `xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib`.
 - `xlsynth-g8r`: _experimental_ XLS IR to gate mapping library
 - [`xlsynth-aug-opt`](xlsynth-aug-opt/README.md): augmented IR optimization that
   combines XLS passes, PIR rewrites, and g8r cost estimates

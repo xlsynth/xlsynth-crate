@@ -35,6 +35,29 @@ use crate::common::{
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
 
+/// Defines the command for vendoring the driver's bundled BX and DSLX sources.
+pub fn export_bx_stdlib_command() -> Command {
+    Command::new("export-bx-stdlib")
+        .about("Write the bundled BX standard library to disk for use with --dslx-path")
+        .arg(
+            Arg::new("output-dir")
+                .long("output-dir")
+                .value_name("DIR")
+                .required(true)
+                .value_parser(value_parser!(PathBuf))
+                .help("New or empty directory for the .bx and .x files"),
+        )
+}
+
+/// Exports the embedded library without relying on the build-time source tree.
+pub fn export_bx_stdlib(matches: &ArgMatches) -> Result<()> {
+    let dir = matches
+        .get_one::<PathBuf>("output-dir")
+        .expect("clap requires --output-dir");
+    xlsynth_bx_stdlib::export_sources(dir)
+        .with_context(|| format!("failed to export to '{}'", dir.display()))
+}
+
 fn link_ir_arg() -> Arg {
     Arg::new("link-ir")
         .long("link-ir")

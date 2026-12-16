@@ -1,0 +1,306 @@
+# xlsynth-bx-stdlib
+
+## Using the BX routines
+
+The BX standard library includes Bedrock components, DSLX functions and
+pipeline proof helpers. To use the [library sources](modules) in your
+project, export the copy embedded in `xlsynth-driver`:
+
+```shell
+xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib
+```
+
+The driver writes the `.bx` and `.x` files directly into `third_party/bx-stdlib`,
+without a `modules/` subdirectory. It creates missing directories and refuses
+to write into a nonempty directory. Keep the files together because blocks can
+import both kinds of modules. Exporting does not change the search path. Pass
+`--dslx-path third_party/bx-stdlib` or put this in `xlsynth-toolchain.toml`
+in the directory where you run the driver:
+
+```toml
+[toolchain.dslx]
+dslx_path = ["third_party/bx-stdlib"]
+```
+
+An explicit `--dslx-path` replaces the configured list for that invocation.
+Use `dslx_path`, not `dslx_stdlib_path`: the latter selects the separate
+DSLX standard library.
+
+**From this checkout**, pass `--dslx-path xlsynth-bx-stdlib/modules`
+from the repository root. For example, the [pipeline proof](../xlsynth-bx/README.md#comparing-a-fixed-latency-pipeline-with-a-function)
+imports `use pipeline_check::matches_after;` to compare a block hierarchy with
+a pure function.
+
+**From Rust**, add `xlsynth-bx-stdlib` as a dependency. Its
+`xlsynth_bx_stdlib::export_sources(&Path) -> std::io::Result<()>` function
+writes the embedded sources. Add the destination to
+`ImportOptions::additional_search_paths`. If the original build tree is
+still available, you can instead use `xlsynth_bx_stdlib::modules_dir()` or
+the individual file path helpers. To ship just the standalone pipeline
+checker, write `xlsynth_bx_stdlib::PIPELINE_CHECK_BX` to `pipeline_check.bx`.
+
+## Comparing DSLX routines with four-state RTL
+
+**The guarantee we want for a valid-guarded block is that, after reset, every valid observation is independent of uninitialized storage and invalid input payloads.** A register may hold an unknown word. What matters is whether that word can affect control or become visible as valid data, on this cycle or a later one.
+
+- **Define what the consumer observes.** Ready and valid are observable every cycle. Payload is observable whenever its valid bit is high, including during a stall. A debug tap that reads raw payload every cycle has a stronger contract.
+- **State what the caller guarantees.** Reset and handshake controls are known, and input payload is known whenever its valid bit is high. Payload may become unknown again on any cycle with valid low, however long the block has been running.
+- **Use the proof that matches the claim.** A two-copy binary proof can establish that arbitrary choices for hidden bits give identical observations. Predicting exactly where `X` appears in simulation requires the four-state semantics of the particular RTL or netlist. Two Boolean-equivalent implementations can propagate `X` differently.
+
+### Candidate contracts
+
+For a transition from inputs and before-state to outputs and after-state, these names describe different guarantees.
+
+| Contract | Assumption | Guarantee |
+|---|---|---|
+| X-immune | Inputs and before-state may contain unknowns. | Every output and after-state bit is known. |
+| X-input-immune | Before-state is known. Inputs may contain unknowns. | Every output and after-state bit is known. |
+| Valid-guarded | Reset establishes known control state and known payload under each asserted state guard. Input controls and valid input payloads are known. | Output controls stay known, valid output payloads are known, and the after-state preserves the same guard and payload guarantee. |
+
+A contract can also specify when it begins, such as “all outputs are known starting three cycles after reset.” That claim needs input assumptions both during those three cycles and afterward.
+
+### What the Bedrock ports illustrate
+
+[`br_delay` and `br_delay_nr`](modules/delay_block.bx) expose every tap without a valid guard. Tap `i` occupies the word starting at bit `i * W` of `out_stages`. Tap zero always follows the live input, and tap `N` drives `out`. With zero stages (the default), both outputs follow the input even during reset.
+
+A synchronous reset edge fills every registered tap of `br_delay` with `INIT_VALUE` (zero by default). On every other edge, each stage samples its predecessor. `br_delay_nr` has no reset and shifts on every edge. After `i` edges its tap `i` is independent of power-up state. The [DSLX contract](tests/delay_contract.x) and [BX invariants](tests/delay_invariant.bx) check these rules for binary values. In four-state simulation, an unknown input word can still travel through either line. All taps are known after `N` consecutive known samples if the live input and any reset control are also known.
+
+In `br_delay_valid`, tap zero is the live input. Output word `j`, starting at bit `j * W`, is observable when `out_valid_stages[j]` is high. For registered tap `j >= 1`, the corresponding state guard is `state.valid[j - 1]`. Reset clears those registered guards. With `FIRST_STAGE_UNGATED`, stage one can capture an unknown word while `in_valid = 0`. Its guard is low for that word, and a later valid word arrives with its own payload. [Delay transition](modules/delay_valid.x)
+
+In [`br_delay_valid_nr`](modules/delay_valid_nr_block.bx), even the valid bits start uninitialized. Trust registered tap `j` only after `j` rising edges with known input validity and known payload on valid cycles. Driving `in_valid = 0` for `N` edges flushes every valid bit but does not clear the gated payloads. Tap zero needs no warm-up.
+
+In `br_flow_reg_fwd`, a stalled word remains observable. While `pop_valid = 1` and `pop_ready = 0`, the consumer can still see `pop_data` and expects it to stay known and stable. In `br_arb_rr`, `enable_priority_update` guards only the priority update. The grant still responds to requests while the enable is low. [Forward flow register](modules/flow_reg_fwd_block.bx) · [Arbiter block](modules/arb_rr_block.bx)
+
+[`br_arb_pri_rr<N, P>`](modules/arb_pri_rr_block.bx) selects the highest numeric priority among requesting lanes. Both the lane count `N` and the priority count `P` default to 2 and must be at least 2. Each requesting lane must supply a known priority below `P`. Inactive lanes may carry any encoding. All priorities share one round-robin cursor. Ties go to the first contender after the last enabled winner, wrapping at `N`. A synchronous reset edge gives lane zero first place in ties. The grant remains live during reset and while updates are disabled.
+
+The [DSLX contract](tests/arb_pri_rr_contract.x) and [BX invariants](tests/arb_pri_rr_invariant.bx) check **conditional fairness**. Between resets, count only enabled arbitrations with a nonempty request. While all active priorities are legal and a lane stays among the highest-priority requesters on each such arbitration, it can lose at most `N - 1` times before winning. Every loss shortens the circular search to that lane. Idle and disabled cycles preserve its progress. Lower-priority lanes can starve. An unused encoding on an active lane violates the contract. The [clocked tests](tests/arb_pri_rr_test.bx) illustrate how the port preserves Bedrock's behavior even in that case.
+
+[`br_arb_lru<N>`](modules/arb_lru_block.bx) stores one priority bit per pair of requesters. A reset edge gives lower indices priority. An enabled grant moves the winner to lowest priority and preserves the order of every other lane. The grant remains observable while updates are disabled or reset is asserted. With one requester (the default), the grant follows the request and there are no flops.
+
+The [DSLX contract](tests/arb_lru_contract.x) and [BX invariant](tests/arb_lru_invariant.bx) compare the pair bits with an independent ranking of the lanes for `N = 1, 2, 5, 6`. After reset, priority stays strictly ordered and every nonempty request has exactly one winner. Since the last reset or its last enabled win, a lane can lose at most `N - 1` enabled arbitrations in which it requests. Each such loss moves a peer behind it. Request gaps and disabled updates preserve the loss count, so the bound holds even for intermittent requests. It places no limit on elapsed cycles.
+
+In [`br_arb_multi_rr<N, K>`](modules/arb_multi_rr_block.bx), `2 <= K <= N` and the caller supplies a known `grant_allowed` in `0..=K`. All outputs are observable each cycle, even with updates disabled or reset asserted. `grant_ordered[0]` is the first winner, unused slots are zero, `grant` combines the winners, and `grant_count` counts them. An enabled grant makes the last winner the lowest-priority lane. A reset edge gives lane zero first priority.
+
+The [DSLX contract](tests/arb_multi_rr_contract.x) checks circular order against an independent scan. The [BX invariant](tests/arb_multi_rr_invariant.bx) proves a service bound for `(N, K) = (2, 2), (5, 3), (4, 4)`. Between resets, a continuous requester can be passed by at most `N - 1` competing grants on enabled updates before its next enabled grant. No rival can pass it twice. Other requests and the budget may change each cycle. Disabled updates and zero budgets can postpone service indefinitely.
+
+In `br_arb_weighted_rr`, active lanes with a positive stored balance take priority, with round-robin selection among ties. The current grant depends on the requests and stored state. An enabled grant spends one unit from the winner. If every active lane has zero balance, that same update refills **all** lanes from their live weights, including inactive lanes. An idle lane’s weight must therefore be known on a refill because its balance can influence a later grant. Bedrock expects each weight to be in `1..=MAX_WEIGHT`. Reset clears all balances and restores lane zero to first priority. A single requester passes through with no stored state. [Weighted transition](modules/arb_weighted_rr.x)
+
+The weighted-arbiter proof counts competing grants only when priority updates are enabled. With three lanes, positive weights, and a balance cap of four, each continuously requesting lane waits for at most ten competing enabled grants between resets. Other lanes can change their requests and weights during the wait. A separate two-lane property checks that a full round serves each continuously active lane exactly its configured weight. [Clocked service bound](tests/arb_weighted_rr_invariant.bx) · [Weighted-share property](tests/arb_weighted_rr_contract.x)
+
+[`br_arb_weighted_lru<N, MAX_WEIGHT, MAX_ACCUMULATED_WEIGHT>`](modules/arb_weighted_lru_block.bx) uses the same [balance updates](modules/arb_weight.x) as weighted round-robin. Among eligible requesters, the least recently served wins. An enabled grant moves the winner behind all peers. Synchronous reset clears balances and gives lower indices priority. The current grant remains live during reset and disabled updates. The defaults are one lane, unit weight and a balance cap equal to `MAX_WEIGHT`. With one lane, grant follows request with no flops.
+
+For multiple lanes, use weights in `1..=MAX_WEIGHT` and a cap `A = MAX_ACCUMULATED_WEIGHT >= MAX_WEIGHT`. A refill samples even idle lanes' weights. Two guarantees follow after reset.
+
+- **Weighted share.** For a fixed nonempty set of requesters, each round starts with a refill and ends when their balances reach zero. In a round completed without reset, each requester wins exactly as many enabled grants as its weight at that refill.
+- **Bounded wait.** Since its last enabled win or reset, a lane can lose at most `(N - 1) × A` enabled arbitrations in which it requests. Requests and legal weights can change. Request gaps and disabled updates preserve the loss count. This bounds competing grants, with no limit on elapsed cycles.
+
+To see the bound, consider one rival. While the waiting lane has no credit, the rival can spend its existing balance. Winning moves it behind the waiting lane. Once a refill gives the waiting lane credit, only rivals still ahead can beat it, once each. Each rival therefore accounts for at most `A` losses. The [DSLX contracts](tests/arb_weighted_lru_contract.x) and [BX invariants](tests/arb_weighted_lru_invariant.bx) check the order, shares and progress against an independent ranking. The clocked proofs cover one and three lanes. The [clocked test](tests/arb_weighted_lru_test.bx) reaches eight losses with three lanes and a cap of four.
+
+[`br_flow_mux_lru`](modules/flow_mux_lru_block.bx), [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) and [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) route the winning word in the same cycle. **`_unstable` means the offer can change during backpressure.** All three muxes are deterministic. The current inputs and arbiter state uniquely determine the outputs on each cycle.
+
+While `pop_ready` is low, every `push_ready` bit is low and the arbiter holds its state unless reset. The mux still evaluates the live inputs each cycle.
+
+- `pop_valid_unstable` is high whenever any lane is valid. It stays high through a stall if producers hold valid until acceptance. It can fall if all producers withdraw their requests.
+- `pop_data_unstable` follows the current winner. A higher-priority arrival can change the offered word even if every stalled producer holds its data stable. **Sample the word only when both `pop_valid_unstable` and `pop_ready` are high.** Exactly one bit of `push_valid & push_ready` is high on that cycle.
+
+**An idle lane can be ready in `br_flow_mux_lru`.** When `pop_ready` is high, each lane sees `push_ready` if no higher-priority lane is valid. Its own valid bit has no effect on its readiness. For example, immediately after reset with `pop_ready = 1`, `push_valid = 0b100` gives `push_ready = 0b111`. Only lane two transfers. With a single lane, `push_ready` always follows `pop_ready`. The two weighted muxes assert ready only for the valid winner.
+
+The [LRU transition](modules/flow_mux_lru.x) moves the accepted lane behind all peers. Since reset or its last transfer, a lane can lose at most `N - 1` pops to rivals while valid. Stalls and gaps in its requests preserve the count. A continuously valid lane therefore transfers by the `N`th cycle with `pop_ready` high, assuming no intervening reset. The [DSLX contracts](tests/flow_mux_lru_contract.x) and [BX invariants](tests/flow_mux_lru_invariant.bx) check the full ready mask, the live word and the service bound. In the [three-lane test](tests/flow_mux_lru_test.bx), a new lane preempts the stalled offer and another arrives just as ready returns. Lane two then wins the third pop after two competing transfers.
+
+In the [clocked weighted LRU example](tests/flow_mux_weighted_lru_test.bx), the mux offers `0xa0`, then `0xc2`, then `0xb1` as higher-priority lanes join during a stall. Valid stays high throughout. When the consumer raises `pop_ready`, it accepts only `0xb1`. The other two lanes are still waiting.
+
+The singleton passes its input word through even when idle and has no flops. An idle multi-lane mux drives zero. Bedrock expects legal, positive weights that remain stable during traffic. [Round-robin handshake proof](tests/flow_mux_weighted_rr_invariant.bx)
+
+The [weighted LRU mux](modules/flow_mux_weighted_lru.x) counts completed pops toward the arbiter's service guarantees. With multiple lanes and a fixed nonempty set of valid producers, a round starts at refill and ends when the active balances reach zero. Each active lane transfers exactly as many words in a complete round as its weight at refill. Since reset or its last transfer, a lane can lose at most `(N - 1) × A` transfers to rivals while valid, where `A` is the balance cap. Stalls and gaps in that lane's requests preserve the count. Eventual service for a continuously valid lane requires recurring `pop_ready` and no intervening reset. The [DSLX contracts](tests/flow_mux_weighted_lru_contract.x) and [BX invariants](tests/flow_mux_weighted_lru_invariant.bx) cover the singleton and three lanes. In the same clocked example, the balance cap is four. Lane zero waits through eight competing pops and wins the ninth.
+
+If you embed selected DSLX sources for either weighted mux, include the shared [`flow_mux_weighted.x`](modules/flow_mux_weighted.x) (`FLOW_MUX_WEIGHTED_DSLX`). The round-robin entry points and output type are unchanged.
+
+[`br_flow_mux_lru_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_lru_stable_block.bx) buffers the LRU winner before presenting it to the consumer. Even with one lane, a push into an empty buffer becomes visible one cycle later. **A stalled head stays valid and unchanged** until it pops or reset empties the buffer. The internal winner can change freely during that stall.
+
+- With `REGISTER_POP_READY = false` (default), a single forward register can replace its head on the same cycle it pops.
+- With `REGISTER_POP_READY = true`, a skid slot can accept a second word behind a stalled head. A full buffer reopens for pushes one cycle after a pop. There is no combinational path from `pop_ready` to `push_ready`.
+
+The [transition](modules/flow_mux_lru_stable.x) updates LRU order on **accepted pushes**, including pushes into the skid slot. A continuously valid lane can lose to at most `N - 1` competing pushes before acceptance, assuming no intervening reset. This bounds admissions, not elapsed cycles or downstream pops. Reset restores lower-index priority and clears occupancy. Payload flops can still capture on that edge.
+
+Bedrock's default integration checks require producers to hold valid and data while stalled. The [DSLX contracts](tests/flow_mux_lru_stable_contract.x) and [BX invariants](tests/flow_mux_lru_stable_invariant.bx) check queue order, output stability and fairness even if those inputs change. The [three-lane example](tests/flow_mux_lru_stable_test.bx) reaches the bound in both modes.
+
+In `br_flow_reg_rev`, registered `push_ready` means the buffer is empty. While empty, `pop_data` follows `push_data` even when `push_valid = 0`. An accepted word that stalls is captured and remains observable until it pops or reset empties the buffer. The payload register can capture on a reset edge. Reset restores `push_ready`, so the captured bits stay hidden until a later stalled push overwrites them. [Reverse flow transition](modules/flow_reg_rev.x) · [Clocked handshake invariant](tests/flow_reg_rev_invariant.bx)
+
+In `br_flow_reg_both`, a reverse stage feeds a forward stage. All three public outputs come from registers. When a valid head stalls, the reverse stage can accept and hold a second word. The proof relates the head to `pop_data` under `pop_valid` and the tail to the skid register when `push_ready` is low. Between reset edges, popping a full buffer makes that previously hidden tail observable on the next cycle. [Combined flow transition](modules/flow_reg_both.x) · [Clocked two-entry queue invariant](tests/flow_reg_both_invariant.bx)
+
+In `br_flow_reg_none`, ready and valid both propagate in the current cycle. When the queue is empty, `pop_data` follows `push_data` even on idle cycles. A valid word passes through immediately if the consumer is ready, or is captured and held if it stalls. A full queue offers the stored word and can accept its replacement on the same cycle that the consumer pops it. Reset empties the queue while the payload register still uses its normal capture enable. The invariant counts accepted pushes and pops and checks that independent idle inputs and uninitialized payloads give the same valid head. [Flow transition](modules/flow_reg_none.x) · [Clocked one-entry queue invariant](tests/flow_reg_none_invariant.bx)
+
+[`br_multi_xfer_reg_fwd<N, W>`](modules/multi_xfer_reg_fwd_block.bx) queues up to `N` symbols of `W` bits, with `N >= 2` and `W >= 1` (defaults 2 and 1). Counts range from zero to `N`. Lane zero is first. Each side transfers the first `min(sendable, receivable)` symbols. The pop outputs are registered. Each pop frees space for a push in the same cycle. For example, popping one from `[a, b, c]` while offering `[d, e]` to a three-lane stage leaves `[b, c, d]`. Bedrock’s default integration checks require the producer to put the unaccepted symbols first in the next cycle’s offer, unchanged and in order. Here the next offer must start with `e` unless reset clears the obligation.
+
+The [transition](modules/multi_xfer_reg_fwd.x) preserves unconsumed symbols in order, even when more symbols arrive during a stall. A reset edge clears the count and every lane. The [DSLX contract](tests/multi_xfer_reg_fwd_contract.x) and [BX invariant](tests/multi_xfer_reg_fwd_invariant.bx) compare all outputs with an independent queue for `(N, W) = (2, 1), (3, 8), (4, 3)`. Unused output lanes stay zero. Input lanes outside the accepted prefix cannot affect the stored queue. These binary proofs allow arbitrary input data on each cycle, including changes to rejected offers.
+
+[`br_flow_buffer<D, W, REGISTER_PUSH, REGISTER_POP>`](modules/flow_buffer_block.bx) selects among the flow registers and the bypass FIFO. The defaults are `D = 1`, `W = 1`, `REGISTER_PUSH = (D > 1)` and `REGISTER_POP = true`. Width must be positive. Bedrock’s assertion and coverage switches are omitted.
+
+| Depth | Supported register settings | Implementation |
+|---|---|---|
+| 0 | Both flags ignored | Direct wires, including during reset |
+| 1 | Neither side or either side alone | One flow register |
+| 2 | All four combinations | Two one-entry stages |
+| 3 or more | Registered push, either pop setting | Bypass FIFO with a flop array |
+
+At positive depth, registering push readiness prevents a full buffer from accepting a replacement on the same cycle it pops. With registered pop outputs, a push into an empty buffer becomes visible one cycle later. Otherwise the word is visible immediately. Reset empties the buffer at the edge. At depth zero, a stalled output stays stable only if the producer holds valid and data.
+
+The [queue invariant](tests/flow_buffer_invariant.bx) checks every legal mode at depths zero through five with five-bit words. At positive depths it checks the stage and FIFO cores, where the proof can inspect hidden words. In these cores, independent unreset storage and different payloads on idle or rejected pushes cannot affect a valid output. A stalled head stays valid and stable until a pop or reset. Without a reset, a push offer implies a valid head this cycle or the next. While no new pushes are accepted, at most `D` ready cycles drain the queue, even with intervening stalls. [Clocked timing tests](tests/flow_buffer_test.bx)
+
+In `br_credit_counter`, the stored balance, available credits, and decrement-ready signal are observable every cycle. A reset edge samples `initial_value`, so that input must be known on the edge that establishes the balance. With known controls and `withhold`, the accounting invariant shows that varying `incr` while `incr_valid = 0`, or `decr` while `decr_valid = 0`, leaves both the observations and the next balance unchanged in the binary model. [Credit counter transition](modules/credit_counter.x) · [Clocked accounting invariant](tests/credit_counter_invariant.bx)
+
+In [`br_credit_sender`](modules/credit_sender_block.bx), each `push_ready[i] && push_valid[i]` spends one credit. A single flow can be ready while idle. With multiple flows, only the round-robin winners are ready. Under Bedrock’s default push protocol, each stalled producer holds valid and its word until acceptance. The sender adds `pop_credit` to `credit_count` at the counter width and reserves up to `credit_withhold` before choosing winners. Returns can fund pushes immediately. With one flow and `WITHHOLD = false`, Bedrock tests the two credit sources separately. Outside reset, either nonzero source asserts ready even if their sum wraps to zero in `credit_available`. A handshake in that case violates Bedrock’s `pop_only_avail_credit_a` assertion. Keep the replenished sum representable to avoid this case.
+
+Either sender or receiver reset blocks new pushes immediately. At the edge, the sender loads `credit_initial`, discards incoming credits and gives lane zero first priority. Current `credit_count` and `credit_available` remain observable during reset. Only local reset drives `pop_sender_in_reset`. With `REGISTER_POP`, this indication and each accepted word arrive one cycle later. A pending word remains valid up to a reset edge, then validity clears. Each unreset payload register holds its last accepted word. Without registration, `pop_data[i]` always follows `push_data[i]`. In either mode, observe a word only when `pop_valid[i]` is high. [Clocked reset and delivery tests](tests/credit_sender_test.bx)
+
+The [sender contract](tests/credit_sender_contract.x) checks admission and debits against a circular scan. The [BX invariant](tests/credit_sender_invariant.bx) checks the sender in isolation for one, three and four flows, including delivery and both resets. Until the next reset, a continuous requester can be passed by at most `N - 1` competing handshakes before its own. Credit stalls can last indefinitely. For credit conservation, reload and withholding must be at most `MAX_CREDIT`, returns at most `POP_MAX`, and the balance after spending at most `MAX_CREDIT`. With `WITHHOLD = false`, withholding must be zero. The reload plus subsequent returns minus deliveries equals the stored balance plus the number of words pending delivery.
+
+The [single-flow push-credit FIFO](tests/fifo_ctrl_1r1w_push_credit_invariant.bx) requires an earlier credit for each push. Setting `REGISTER_POP` on a single-flow sender gives that cycle of separation. The FIFO proof also assumes the sender starts each allocation with zero credits. Size the sender to hold the full allocation and coordinate both resets so no word or credit from the old allocation reaches the new one, including releases delayed by the FIFO’s `REGISTER_PUSH` option.
+
+In `br_credit_receiver`, `pop_data[i]` always follows `push_data[i]`. Only `pop_valid[i]` qualifies that lane. The receiver stores no payload. All flows share one credit pool. A credit returned by the attached buffer can fund a release in the same cycle. Withholding reserves part of the pool. A stall stops new releases without blocking data or returns. Either reset suppresses pop valids and new releases and reloads the pool from `credit_initial`. During reset `credit_available` still reflects the current balance, returns and withholding. Only local reset is reported back to the sender. With `REGISTER_PUSH`, both the reset indication and released credits reach the sender one cycle later, even if a stall or reset has since begun. [Receiver transition](modules/credit_receiver.x) · [Clocked timing test](tests/credit_receiver_test.bx)
+
+The [receiver invariant](tests/credit_receiver_invariant.bx) checks every port in four configurations under arbitrary reset skew after local reset. The attached buffer must share local reset. For credit conservation, local reset starts with an empty buffer, no sender credits and an in-range initial pool. Each push spends a delivered credit and each return frees an occupied slot. Both may happen on the same cycle. With legal credit inputs, the pool, credits in the output register, sender credits and occupied slots sum to the initial capacity. Each sender-only reset edge must leave the buffer empty and reload the same capacity to preserve this accounting. Otherwise the proof resumes accounting at the next local reset.
+
+In `br_counter`, both the stored `value` and the combinational `value_next` are observable. Reset samples `initial_value` into storage. An increment or decrement with unknown data can affect `value_next` on the reset cycle even when the sampled reset value is known. With known controls, each change operand contributes only when its valid bit is high and the reinit policy permits the change. [Counter transition](modules/counter.x) · [Clocked count invariant](tests/counter_invariant.bx)
+
+In `br_counter_decr`, the register's clock enable is `rst || reinit || decr_valid`. Reset loads `initial_value` into storage without overriding the combinational `value_next`. Unlike the bidirectional counter, the decrement-only block corrects a count only on borrow. For example, with a maximum of six, an idle count of seven before the first reset edge is still visible as seven on both ports. [Decrement transition](modules/counter_decr.x) · [Inline assertions and clocked proofs](modules/counter_decr_block.bx)
+
+In `br_ram_addr_decoder`, tile `i` observes its address under `out_valid[i]` and its write data under `out_data_valid[i]`. A read can assert the address guard alone. At zero stages, the enabled datapath drives the input word on every tile, including idle tiles. With registered stages, reset clears the guards and each payload stage captures only under its own predecessor's guard. The clocked proof tracks the input transaction through the configured delay and checks the tile and payload when each guard is asserted. [Decoder](modules/ram_addr_decoder.x) · [Clocked transaction invariant](tests/ram_addr_decoder_invariant.bx)
+
+In `br_ram_data_rd_pipe`, all width slices of a returning depth tile must be valid together, and at most one depth tile may return a word in a cycle. The reader observes `data` when `valid` is high, after `WIDTH_STAGES + DEPTH_STAGES` cycles. Synchronous reset clears the pipeline valids. A single depth tile still drives its live or retained word during bubbles. With multiple depth tiles, an all-zero output select drives zero. [Read-data join](modules/ram_data_rd_pipe.x) · [Clocked response invariants](tests/ram_data_rd_pipe_invariant.bx)
+
+The `br_ram_flops` port covers a single-clock, full-word 1R1W RAM with one tile, zero pipeline stages, and `UseStructuredGates = 0`. Its `rd_data_valid` follows `rd_addr_valid` even for a row that has never been written. With memory reset disabled, the caller can observe arbitrary initial contents on a valid read. A write with known data establishes the addressed row's value. With bypass enabled, a simultaneous read of that row sees the new data immediately. With memory reset enabled, a reset edge establishes zero in every row. The clocked proof tracks the most recent write to an arbitrary row and checks its read data, including on idle reads. [RAM transition](modules/ram_flops.x) · [Clocked RAM invariant](tests/ram_flops_invariant.bx)
+
+[`br_ram_initializer<D, W>`](modules/ram_initializer_block.bx) drives a RAM write port for `D >= 2` rows of `W >= 1` bits (defaults 2 and 1). After the initializer has been reset, sampling `start` while idle begins a sweep on the following cycle. While `busy`, the initializer writes one row per cycle in ascending order from zero and ignores `start`, even on the last write. A held `start` begins another sweep when sampled while idle.
+
+**One uninterrupted sweep fills every row of `br_ram_flops` regardless of its initial contents.** The RAM must accept every write without competing writers. Hold `initial_value` stable from the accepted start through the final write. The initializer forwards this value directly to `wr_data` without storing it. Synchronous reset aborts the sweep and returns the initializer to idle at row zero. With RAM reset disabled, the write on the reset edge still lands and later rows retain their previous contents. Idle alone therefore does not guarantee initialization. [DSLX sweep proof](tests/ram_initializer_contract.x) · [BX proof with an arbitrary RAM row](tests/ram_initializer_invariant.bx) · [Abort and restart test](tests/ram_initializer_test.bx)
+
+The single-clock `br_ram_flops_tile` uses behavioral read muxes (`UseStructuredGates = 0`). Multiple ports may write simultaneously to distinct rows. A masked write establishes only the enabled subwords. With memory reset disabled, a valid read can therefore return a mix of known and unwritten subwords. Bypass forwards each enabled subword immediately and exposes the prior contents of the others, including on a cycle when reset clears the after-state. At depth one every read port drives the sole row even on idle cycles. At greater depths an idle read with an unused address encoding can produce `X` in Bedrock and produces zero in DSLX. [Tile transition](modules/ram_flops_tile.x) · [Clocked subword invariant](tests/ram_flops_tile_invariant.bx)
+
+In `br_ecc_secded_encoder`, `enc_valid` qualifies the data, Hsiao parity bits, and full codeword. The data width selects the same matrix as Bedrock for widths 4 through 1024. For example, five data bits produce a 13-bit codeword with five parity bits, three zero padding bits, and the five data bits in descending significance. Each optional register adds one cycle. A registered codeword can hold arbitrary bits before its first capture, including in the padding. Every valid codeword has zero padding. [Hsiao encoder](modules/ecc_secded_encoder.x) · [Clocked encoder](modules/ecc_secded_encoder_block.bx)
+
+In `br_ecc_secded_decoder`, the channel carries the encoder’s data and parity bits. Padding is implicit. On a valid transaction with one changed channel bit, the decoder sets `dec_error_ce` and restores the entire transmitted word, including parity. With two distinct changed bits, it sets `dec_error_due` and forwards the received word. `dec_valid` covers both cases. The optional input, syndrome, and output registers each add one cycle. [SECDED decoder](modules/ecc_secded_decoder.x) · [Clocked decoder](modules/ecc_secded_decoder_block.bx)
+
+In `br_ecc_sed_encoder`, the consumer observes the codeword when `enc_valid` is high. Its low bits carry the input word and its high bit gives the codeword even parity. Enabling the input register delays the data before encoding. Enabling the output register delays the complete codeword. Each adds one cycle, and a reset edge clears the registered valids. With both disabled, the codeword follows the live input even while `data_valid` is low. [Parity encoder](modules/ecc_sed_encoder.x) · [Clocked encoder](modules/ecc_sed_encoder_block.bx)
+
+In `br_ecc_sed_decoder`, `dec_valid` guards the received codeword, its low data bits, and both error flags. Odd parity sets both flags, and the decoder forwards the received bits unchanged even when it detects an error. With both registers disabled, the raw outputs follow the live codeword even when `rcv_valid` is low. Each enabled stage adds one cycle and captures its payload when its incoming valid is high. Synchronous reset clears the registered valids. [Parity decoder](modules/ecc_sed_decoder.x) · [Clocked decoder](modules/ecc_sed_decoder_block.bx)
+
+### Allocating and returning IDs
+
+[`br_tracker_sequence<N, A, ID_WIDTH>`](modules/tracker_sequence_block.bx) allocates consecutive IDs modulo `N` and frees them in allocation order. It requires `N >= 2`, `1 <= A <= N` and `ID_WIDTH >= ceil(log2(N))`. The defaults are two IDs, a batch limit of one and the minimum ID width. A synchronous reset edge frees every ID and starts the sequence at zero.
+
+All candidate IDs and both counts reflect the current state, even during reset. The first `alloc_sendable = min(A, free_entry_count)` IDs are free. The caller takes the first `min(alloc_receivable, alloc_sendable)` of them. When `dealloc_valid` is high, `dealloc_size` must be in `1..=min(A, allocated_entry_count)`. That many of the oldest live IDs become free at the edge. They cannot fund an allocation on the same edge. When `dealloc_valid` is low, the size is ignored.
+
+The [DSLX contract](tests/tracker_sequence_contract.x) models the live IDs as a circular interval. The [BX invariants](tests/tracker_sequence_invariant.bx) track the actual accepted IDs in a queue. They check wraparound, no live ID reuse and `free_entry_count + allocated_entry_count = N`. Taking all `N` IDs in one batch leaves the cursor unchanged and the free count at zero. The [clocked tests](tests/tracker_sequence_test.bx) exercise a full ring starting at a nonzero ID and simultaneous allocation and return.
+
+[`br_tracker_reorder<N, ID_WIDTH>`](modules/tracker_reorder_block.bx) allocates one ID at a time, accepts completions in any order and retires IDs in allocation order. It requires `N >= 2` and `ID_WIDTH >= ceil(log2(N))`. The defaults are two entries and the minimum ID width.
+
+- An `alloc_valid && alloc_ready` handshake allocates the offered ID. Each `dealloc_valid` must name an unfinished ID allocated on an earlier edge. The tracker records the completion even while retirement is stalled.
+- Once the oldest ID's completion is recorded, `dealloc_complete_valid && dealloc_complete_ready` retires it. The ID counts as allocated until that edge. A full tracker can offer it again on the following cycle. Both offers remain stable under backpressure.
+- Outputs describe the current state, including while reset is asserted. A synchronous reset edge cancels all outstanding work, clears both cursors and the completion bitmap, and frees all IDs.
+
+The [DSLX contract](tests/tracker_reorder_contract.x) and [BX queue proof](tests/tracker_reorder_invariant.bx) check ordering, count conservation and no live ID reuse under the completion rule above. The [clocked test](tests/tracker_reorder_test.bx) completes IDs in order 2, 0, 1 and retires them in order 0, 1, 2. A separate BX invariant proves that the retirement cursor stays below `N` after reset for **all binary inputs**, even illegal completions. This rules out an undefined [Bedrock bitmap read](https://github.com/xlsynth/bedrock-rtl/blob/ce71c1da052f8f1b38cc0d51bffa582f2ec0d563/tracker/rtl/br_tracker_reorder.sv#L132-L137) at unused cursor encodings. The hardware ignores the input ID while `dealloc_valid` is low, although Bedrock's simulation assertion still requires its padding bits to be zero.
+
+[`br_tracker_reorder_buffer_ctrl_1r1w<N, ID_WIDTH, W, L, REGISTER_POP>`](modules/tracker_reorder_buffer_ctrl_1r1w_block.bx) adds payloads to the reorder tracker. It uses the same ID bounds and defaults, a positive payload width `W` (default 1), fixed RAM read latency `L` (default 0) and optional registered pop outputs (default off). The caller supplies the ID-indexed 1R1W RAM. The controller has a separate `L + 2` entry response FIFO backed by a flop array.
+
+- Each valid unordered response must name an unfinished ID allocated on an earlier edge. It writes the payload to that ID's RAM address. Reads issue in allocation order, each reserving a FIFO slot until the consumer pops the payload.
+- **The ID is freed on read issue.** The RAM must accept every request and return the word sampled at issue exactly `L` cycles later, with `ram_rd_data_valid` aligned to the delayed read strobe. A new owner can overwrite the same row before the old read returns. For `L = 0`, [`read_request`](modules/tracker_reorder_buffer_ctrl_1r1w.x) determines the strobe independently of the response.
+- An empty FIFO can forward a returning word immediately. `REGISTER_POP` adds one cycle. The pop port carries data only. `resp_pending` stays high while any accepted allocation awaits a pop, including during RAM latency and backpressure.
+- Reset blocks read issue and acceptance of RAM responses immediately. Allocation offers, RAM writes and buffered pops stay live until the edge. That edge discards outstanding work and restores the FIFO credits. The RAM must flush its read-valid pipeline. The registered credit interface keeps new reads blocked for one more cycle.
+
+The [DSLX contract](tests/tracker_reorder_buffer_ctrl_1r1w_contract.x) and [BX invariants](tests/tracker_reorder_buffer_ctrl_1r1w_invariant.bx) track a [queue of allocations](tests/tracker_reorder_buffer_ctrl_1r1w_model.x) through RAM, in-flight reads and buffered responses. They check payload order, credit conservation, `resp_pending` and absence of simultaneous reads and writes to the same row. The [clocked regression](tests/tracker_reorder_buffer_ctrl_1r1w_test.bx) overwrites reused IDs both in flight and behind a stalled pop.
+
+[`br_tracker_reorder_buffer_flops<N, ID_WIDTH, W, REGISTER_POP>`](modules/tracker_reorder_buffer_flops_block.bx) includes the backing storage. It connects the controller at `L = 0` to an `N × W` flop array with a combinational read, no write bypass and no array reset. An enabled write still updates its row on a reset edge. The controller has two response slots in either pop mode. Registering the pop adds one cycle before the first response is offered.
+
+The controller's bounds and defaults apply. In particular, `N >= 2` and `ID_WIDTH` defaults to `ceil(log2(N))`. [Bedrock's wrapper](https://github.com/xlsynth/bedrock-rtl/blob/ce71c1da052f8f1b38cc0d51bffa582f2ec0d563/tracker/rtl/br_tracker_reorder_buffer_flops.sv#L8-L18) defaults to one ID bit and requires an explicit width for more than two entries.
+
+Under the same completion rule, the [DSLX contract](tests/tracker_reorder_buffer_flops_contract.x) and [BX invariants](tests/tracker_reorder_buffer_flops_invariant.bx) prove that every valid pop after reset carries the correct payload regardless of the initial contents of either flop array. Ignore pop data while pop valid is low. The [clocked test](tests/tracker_reorder_buffer_flops_test.bx) overwrites ID 0 while its earlier response is stalled and checks both pop modes through the last pop.
+
+[`br_tracker_freelist<N, A, D, REGISTER_ALLOC, PREALLOCATED, BYPASS, COUNT_DELAY>`](modules/tracker_freelist_block.bx) tracks `N` IDs with up to `A` allocations and `D` returns per cycle. It requires `N > A >= 1` and `D >= 1`. The defaults are two IDs, one port each way, registered allocation, no preallocated IDs, and no bypass.
+
+- The caller takes the first `min(alloc_receivable, alloc_sendable)` IDs, starting at lane zero. Every offered ID is observable, even during a stall. The [bitmap transition](modules/tracker_freelist.x) selects the lowest eligible IDs first. A registered stage appends them behind any unconsumed IDs. A direct offer can change under backpressure.
+- Each set bit of `dealloc_valid` qualifies one return ID. Valid IDs must be in range, distinct, and owned by the caller at the start of the cycle. Inactive ports can carry arbitrary IDs. With direct allocation and bypass, an ID can be returned and taken in the same cycle and remains owned.
+- A synchronous reset edge restores ownership to the `PREALLOCATED` bitmap and empties the allocation stage and count pipeline. Outputs remain live up to the edge. The single-lane forward register can capture an ID on that edge even though it clears validity. Ignore its ID when `alloc_sendable = 0`. Unused lanes in the other modes are zero after reset.
+
+| `REGISTER_ALLOC` | `BYPASS` | Minimum cycles from return to offer |
+|---|---|---:|
+| false | true | 0 |
+| false | false | 1 |
+| true | true | 1 |
+| true | false | 2 |
+
+`dealloc_count` counts valid return ports after `COUNT_DELAY` cycles. The delay ranges from zero to the latency in the table and defaults to that latency. If the count is used to return credits early, allow another `latency - COUNT_DELAY` cycles before spending those credits.
+
+The [DSLX contract](tests/tracker_freelist_contract.x) checks both bypass settings against an ascending scan. The [BX invariant](tests/tracker_freelist_invariant.bx) checks that every ID is either owned, staged, or free in the bitmap, with no overlap. On legal returns it checks order, uniqueness, and count timing. Returning `k` IDs guarantees at least `min(k, A)` offers at the latency in the table unless reset intervenes. This is a capacity guarantee. Priority and already staged IDs determine which IDs appear.
+
+The [first-cycle regression](tests/tracker_freelist_test.bx) returns a preallocated ID immediately after reset. With registered allocation and bypass, this can exceed [Bedrock’s encoder assertion bound](https://github.com/xlsynth/bedrock-rtl/blob/ce71c1da052f8f1b38cc0d51bffa582f2ec0d563/tracker/rtl/br_tracker_freelist.sv#L182-L201). The bound has no effect on selection. The port accepts the return and preserves both IDs.
+
+### Queuing IDs in external pointer RAM
+
+[`br_tracker_linked_list_ctrl<D, P, N, L>`](modules/tracker_linked_list_ctrl_block.bx) keeps one FIFO of IDs across `N` interleaved lists. The controller caches list heads and tails. An external RAM stores the links. The defaults are two IDs, one write port, one list, and zero read latency. Legal configurations have `D >= 2`, `1 <= P <= D`, `1 <= N < D`, and `L >= 0`.
+
+- Every asserted `next_tail_valid[p]` appends an ID. There is no push-side ready signal. IDs must be in range, distinct, and absent from the queue **before** this cycle's pop. A freelist feeding this controller must prevent same-cycle reuse of the popped ID.
+- Active ports append in increasing order, skipping holes. Each successive ID goes to the next list. With two lists, appending `[a, b, c, d, e]` builds the chains `a → c → e` and `b → d`. Popping alternates between the lists and returns `a, b, c, d, e` in order.
+- Apply each valid pointer write at the edge. A read samples the successor at issue. Return that value with `ptr_ram_rd_data_valid` exactly `L` cycles later, even if the address has since been reused. At zero latency the response is combinational. Observe RAM addresses and data only under their respective valid bits.
+- `items` counts all queued IDs. A nonempty queue can have `head_valid = 0` while a read is pending. Once valid, the head stays valid and stable until a pop or reset. Interleaving limits the wait for a nonempty queue's head to `max(0, L + 1 - N)` cycles.
+
+Reset empties the lists and restarts both selectors at list zero. For positive latency, flush pending RAM responses at reset so no pre-reset or reset-edge request returns afterward. Current requests stay live through that edge. Pointer registers keep their normal write enables, and the RAM contents need no initialization.
+
+The [DSLX transition](modules/tracker_linked_list_ctrl.x) separates requests from response handling so a combinational RAM can use the live read address. The [DSLX contract](tests/tracker_linked_list_ctrl_contract.x) and [BX invariants](tests/tracker_linked_list_ctrl_invariant.bx) compare against [one ordered queue](tests/tracker_linked_list_ctrl_model.x). They check occupancy, every valid head, every effective RAM operation, and absence of write/write and read/write address conflicts. The [clocked tests](tests/tracker_linked_list_ctrl_test.bx) connect a zero-latency flop array and exercise sparse, chained appends with two-cycle reads.
+
+### How to prove the valid-guarded property
+
+Run two copies with identical reset, controls, and valid input payloads. Give them independently chosen initial values for unreset payload storage and independently chosen invalid input payloads on every cycle.
+
+Prove that reset establishes equal control state and equal payload wherever a state guard is high. Then prove that each transition preserves that relation and produces equal observable outputs. The after-state check is what catches an invalid input stored today and exposed as valid several cycles later.
+
+The single-clock [`br_fifo_flops<D, W, BYPASS, REGISTER_POP>`](modules/fifo_flops_block.bx) uses one flop array with combinational reads. Capacity is always `D >= 2`. A full FIFO rejects a push even on a pop. The table counts cycles from a push into an empty FIFO to the first assertion of `pop_valid`.
+
+| `BYPASS` | `REGISTER_POP` | Flop-array rows | First valid pop |
+|---|---|---|---|
+| true | false (default) | D | Same cycle |
+| false | false | D | 1 cycle later |
+| true | true | D − 1 | 1 cycle later |
+| false | true | D | 2 cycles later |
+
+With registered outputs and no bypass, `empty` can be low a cycle before `pop_valid` goes high. This also happens when a push replaces the last word on a pop. With registered outputs and bypass, the registered head replaces one backing row, leaving a single row at depth two.
+
+Reset empties the queue at the edge. Current handshakes and status projections stay live, and enabled writes to the array and head payload still happen. The [two-copy FIFO invariant](tests/fifo_flops_invariant.bx) relates the registered head and every occupied row to an independent queue. It checks all status and handshake outputs, valid data even during a stall, and that `D` consecutive ready cycles with no pushes drain the FIFO. [DSLX contract](tests/fifo_flops_contract.x) · [Clocked timing tests](tests/fifo_flops_test.bx)
+
+[`br_fifo_flops_push_credit`](modules/fifo_flops_push_credit_block.bx) uses one tile and zero RAM pipeline stages. The table above gives its row count and pop timing. Independently, `REGISTER_PUSH` delays credit delivery and the local reset indication by one cycle. Each pop returns a credit that can fund a release immediately. Stall and withholding limit new releases. A funded push can still enter the FIFO.
+
+Either local or sender reset blocks incoming pushes and new credit releases. The current head and a previously registered credit may remain visible until the edge. At the edge the queue empties and the receiver loads `credit_initial_push`. Neither the flop array nor the head payload is reset. Only local reset is reported to the sender.
+
+The [DSLX contract](tests/fifo_flops_push_credit_contract.x) and [BX invariants](tests/fifo_flops_push_credit_invariant.bx) check all eight modes. Every valid head matches the oldest accepted word, even under backpressure, regardless of uninitialized payloads. The [credit invariant](tests/fifo_push_credit_model.bx) proves that funded pushes have space and that the receiver pool, pending delivery, sender balance and queued items sum to the allocation. Start each allocation with zero sender credits, discard outstanding credits on reset and spend only credits delivered on earlier cycles. The allocation must be at most `D`, even when `MAX_CREDIT > D`. Withholding must be at most `MAX_CREDIT` and zero when `WITHHOLD = false`.
+
+The `br_fifo_staging_buffer` invariant enqueues a RAM word when its read request is accepted. The RAM must return it exactly `LATENCY` cycles later and flush outstanding requests on reset. A bypass accepted in the meantime takes its place behind the read, even when the bypass and response arrive together. The proof checks issue, capacity, pop timing and every valid pop against the queue under arbitrary stalls and idle payloads. `pop_empty` accounts for outstanding reads, so `!pop_empty` can precede `pop_valid`. [Staging transition](modules/fifo_staging_buffer.x) · [Clocked staging invariant](tests/fifo_staging_buffer_invariant.bx)
+
+The port corrects an ordering bug in [Bedrock's registered staging buffer](https://github.com/xlsynth/bedrock-rtl/blob/859cf54acc1d480484882a221fc2a9994a4353e2/fifo/rtl/internal/br_fifo_staging_buffer.sv#L409-L484) when bypass is enabled and `3 <= S <= LATENCY`. All `S` slots can be reserved while the pop register is still empty. The oldest read and the newest word then share a lane in the `S - 1` entry ring. The port sends that read directly to the pop register when it returns, leaving the newer word in the ring. This preserves capacity and uses no extra flops. At `S = LATENCY = 3` with `INCLUSIVE = false`, two reads of 1 and 2 followed by a bypass of 3 pop as 1, 2, 3. Bedrock pops 3, 2, 1. [Clocked ordering regressions](tests/fifo_staging_buffer_test.bx)
+
+The single-clock `br_fifo_ctrl_1r1w` drives an external RAM. The RAM must accept every request, sample reads on issue and make a write visible to a read of that row one cycle later. With zero read latency and unregistered pop, the controller rereads the head until it pops. Otherwise it stages `LATENCY + 1` words, including the optional pop register. FIFO depth `D` must exceed staging depth. With staging and bypass, `RAM_DEPTH` can be as small as `D - LATENCY - 1`. Otherwise it must be at least `D`.
+
+The controller invariant relates the staged prefix, outstanding reads and unread RAM rows to the same ordered queue. The proof models an unreset RAM, checks that every read addresses a row written since reset, and rules out same-row read/write collisions and overwrites of unread words. It checks status projections and stability of a stalled pop. If the consumer stays ready and pushes stop, the FIFO drains within `D` cycles with bypass or `D + LATENCY + REGISTER_POP` cycles without it. The RAM write data always follows the push data, even when idle. Only valid pops and RAM writes consume their payloads. Synchronous reset empties the FIFO and requires the RAM wrapper to discard pending responses. Current requests and projected counts remain live during reset. [Controller transition](modules/fifo_ctrl_1r1w.x) · [Clocked controller invariant](tests/fifo_ctrl_1r1w_invariant.bx)
+
+The single-clock `br_fifo_ctrl_1r1w_push_credit` uses the same FIFO and external RAM contract. The sender must hold a credit from an earlier cycle for every push. A pop returns one credit, which the receiver can reissue immediately. A full FIFO still rejects a push on that cycle. `push_credit_stall` prevents new releases while previously funded pushes can continue. With `REGISTER_PUSH`, the sender sees releases and the local reset indication one cycle later. [Credit FIFO transition](modules/fifo_ctrl_1r1w_push_credit.x) · [Full FIFO timing test](tests/fifo_ctrl_1r1w_push_credit_test.bx)
+
+Either reset suppresses new pushes and credit releases. At the reset edge the FIFO empties and the receiver loads `credit_initial_push`. The sender must discard credits from before the reset. The RAM wrapper must discard pending responses on either reset. Pop and read signals and previously registered credits can remain live until that edge. The [credit FIFO invariant](tests/fifo_ctrl_1r1w_push_credit_invariant.bx) checks the queue and tracks the allocation across the receiver pool, registered credits awaiting delivery, sender credits and FIFO items. The allocation must be at most `D`, even if a larger `MAX_CREDIT` widens the counter. Withholding must be at most `MAX_CREDIT` and must be zero if `WITHHOLD = false`. Under this protocol, a funded push always has space. The [shared FIFO model](tests/fifo_ctrl_1r1w_model.bx) also proves that, absent reset, a nonempty FIFO presents its head within `LATENCY + REGISTER_POP` cycles even if the consumer is only intermittently ready. Once the FIFO drains, an exhausted sender receives a credit within one cycle if reset and stall are low and withholding is below the allocation.
+
+The [DSLX contract](tests/fifo_ctrl_1r1w_push_credit_contract.x) proves that clearing FIFO control makes unrelated FIFO states agree on all live words and controls. The [BX invariant](tests/fifo_ctrl_1r1w_push_credit_invariant.bx) checks the credit reload and reset indication. With common inputs, every subsequent output agrees, including during later resets, except `pop_data` when `pop_valid` is low. For a multi-lane bypass buffer, a RAM response outside reset must correspond to a read issued `LATENCY` cycles earlier with no intervening reset. Otherwise a stale lane pointer can determine where the response is stored.
+
+### When four-state behavior matters
+
+With a one-bit `c = X`, SystemVerilog evaluates `c ? 1'b1 : 1'b1` to `1`. The Boolean-equivalent expression `(c & 1'b1) | (~c & 1'b1)` evaluates to `X`. A two-state optimizer is free to choose either form.
+
+The gated, one-stage `br_delay_valid` gives a concrete example at the protocol boundary. First load `8'h00` with `in_valid = 1`. Then, with reset low, present `8'hFF` and `in_valid = X` on a rising edge. Both implementations produce `out_valid = X`. Bedrock’s procedural enable holds `out = 8'h00`, while the emitted BX RTL produces `out = 8'hXX`. Use case equality (`===`) to check raw outputs when that distinction matters. Other reasons to check the RTL directly include a shared bus released to `Z` or an explicit diagnostic `X`, such as Bedrock’s one-hot mux on an illegal multi-hot selection. [Clocked delay wrapper](modules/delay_valid_block.bx) · [One-hot mux simulation conditions](modules/mux_onehot.x)
+
+## Migrating reset-taking DSLX calls
+
+`counter` and `arb_weighted_rr` now offer a reset-free `transfer` with the same arguments as their existing `*_step` functions except for `rst`. Both existing APIs remain available. If you embed selected DSLX sources for weighted round-robin, include its new import `arb_weight.x` (`ARB_WEIGHT_DSLX`). On a reset edge, `br_counter` loads the live `initial_value` and `br_arb_weighted_rr` restores its initial priority and balances. Their combinational outputs stay live.
+
+In `credit_counter`, `credit_receiver`, `delay_valid`, `fifo_ctrl_1r1w`, `fifo_staging_buffer`, `flow_reg_fwd`, `flow_reg_rev` and `flow_reg_both`, replace `module::module_step(...)` with `module::transfer(...)`. Remove the reset and credit reload arguments. For example, `flow_reg_fwd::transfer(state, push_valid, push_data, pop_ready)` returns push readiness and the proposed state. The clocked `br_*` interfaces for these eight modules are unchanged. The new `fifo_ctrl_1r1w_push_credit` module uses `transfer` from the outset.
+
+For `flow_reg_none`, replace `flow_reg_none_step(state, rst, push_valid, push_data, pop_ready)` with `transfer(state, push_valid, push_data, pop_ready)`. On a reset edge, clear the proposed `valid` bit and keep the proposed `data`. The BX interface and DSLX state layout are unchanged.
+
+For `fifo_flops`, replace `fifo_flops_step(state, rst, push_valid, push_data, pop_ready)` with `transfer<D, W, BYPASS, REGISTER_POP>(state, push_valid, push_data, pop_ready)`. Apply `reset_control(proposed)` at a reset edge. The [new state](modules/fifo_flops.x) is `State<D, W, R, REGISTER_POP>`, where `R = ram_depth(D, BYPASS, REGISTER_POP)`. Pointers, status and the optional pop stage live in `state.ctrl`. The flop array remains in `state.mem`. Existing `br_fifo_flops<D, W, BYPASS>` block calls keep unregistered pop outputs by default.
+
+If the caller models reset, apply the block's reset policy around the transfer. The [forward register](modules/flow_reg_fwd_block.bx) clears validity while preserving enabled payload updates. The [FIFO controller](modules/fifo_ctrl_1r1w_block.bx) selects `reset_control(proposed)` on reset. The [push-credit controller](modules/fifo_ctrl_1r1w_push_credit_block.bx) also guards pushes and new releases and reloads the credit pool. The receiver state, also exposed by `fifo_ctrl_1r1w_push_credit_core`, no longer contains `push_receiver_in_reset`. The receiver and push-credit FIFO transfers leave that output low. BX drives it from the current or previous local reset.
