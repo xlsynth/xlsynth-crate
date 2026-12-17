@@ -1061,6 +1061,8 @@ prove_validity!(capture, { x when v });
 #[quickcheck] block fixed() -> bool { tick!(); true }"#;
     let prove =
         |flags: &[&str], ok| run(dir.path(), source, "bx-prove-all", flags, ok).map(|r| r.0);
+    let only_quickcheck = prove(&["--test-filter=fixed"], true)?;
+    assert!(only_quickcheck.starts_with("quickcheck fixed ... proved"));
     let selected = prove(
         &["--test-filter=capture|fixed", "--mode=bmc", "--max-depth=2"],
         true,

@@ -647,21 +647,27 @@ combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
-### `bx-prove-all` checks all proof targets
+### Selecting BX proof targets
+
+Each proof command checks all targets of its kind in the root file by default.
+Use `--test-filter REGEX` (alias `--test_filter`) to match the **full** source
+name of an invariant, clocked QuickCheck, or block (for direct assertions
+and validity). For example, `--test-filter 'counter.*'` selects names starting
+with `counter`. A filter matching nothing is an error. Use either a filter
+or an exact selector (`--top` or `--invariant`), not both.
+
+### `bx-prove-all` runs the three proof commands
 
 ```shell
+xlsynth-driver bx-prove-all design.bx
 xlsynth-driver bx-prove-all design.bx --test-filter 'counter.*'
 ```
 
-Without a filter, check all invariants, direct assertions, validity contracts
-and clocked QuickChecks in the root file. A failed group does not suppress
-later proofs. A file without obligations succeeds unless a filter was supplied.
+Run invariants and direct assertions, validity contracts, then clocked
+QuickChecks. Each group prepares its own proofs. A failed group does not
+stop later groups, but makes the command fail. Empty groups are skipped.
+A file without obligations succeeds unless a filter was supplied.
 `--mode` and `--max-depth` do not change QuickCheck tick schedules.
-
-All four proof commands accept `--test-filter REGEX` (alias `--test_filter`)
-to match full property or block names. One name can select both assertions
-and validity. An unmatched filter is an error. Do not combine it with
-`--top` or `--invariant`.
 
 ### `bx-prove-validity` checks validity contracts
 

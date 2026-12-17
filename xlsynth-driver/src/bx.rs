@@ -15,10 +15,10 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BlockBackend, BxProofGroup, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions,
+    BlockBackend, BlockProofKind, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions,
     ResetBehavior, SourceTracking, compile_source_file_with_import_paths, empty_package,
-    prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
-    run_tests_with_options,
+    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
+    prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -819,9 +819,67 @@ fn proof_filter(pattern: &str) -> Result<Regex, regex::Error> {
     Regex::new(&format!(r"\A(?:{pattern})\z"))
 }
 
+fn selected_names(matches: &ArgMatches) -> Result<impl Fn(&str) -> bool> {
+    let filter = matches
+        .get_one::<String>("test-filter")
+        .map(|pattern| proof_filter(pattern))
+        .transpose()
+        .context("invalid --test-filter regular expression")?;
+    Ok(move |name: &str| filter.as_ref().is_none_or(|re| re.is_match(name)))
+}
+
+/// An empty selection is an error for a standalone command, but not for
+/// one group within bx-prove-all.
+#[derive(Debug)]
+struct NoTargets(String);
+
+impl std::fmt::Display for NoTargets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn no_targets(matches: &ArgMatches, path: &Path, message: &str) -> anyhow::Error {
+    let path = path.display();
+    let message = match matches.get_one::<String>("test-filter") {
+        Some(pattern) => format!("no proof targets matched --test-filter '{pattern}' in {path}"),
+        None => format!("{path}: {message}"),
+    };
+    anyhow::Error::msg(NoTargets(message))
+}
+
+pub fn bx_prove_all(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    // Run every group, including those after a failed proof.
+    let results = [
+        prove_defaults(matches, config, BlockProofKind::Assertions),
+        prove_defaults(matches, config, BlockProofKind::Validity),
+        bx_prove_quickcheck(matches, config),
+    ];
+    let mut matched = false;
+    let mut failures = Vec::new();
+    for result in results {
+        match result {
+            Ok(()) => matched = true,
+            Err(error) if error.is::<NoTargets>() => continue,
+            Err(error) => failures.push(format!("{error:#}")),
+        }
+    }
+    if !failures.is_empty() {
+        failures.dedup();
+        bail!("{}", failures.join("; "));
+    }
+    if !matched {
+        if let Some(pattern) = matches.get_one::<String>("test-filter") {
+            bail!("no proof targets matched --test-filter '{pattern}'");
+        }
+        write_stdout_line("No BX proof obligations found");
+    }
+    Ok(())
+}
+
 pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let Some(top) = matches.get_one::<String>("top") else {
-        return run_proof_targets(matches, config, Some(BxProofGroup::Validity));
+        return prove_defaults(matches, config, BlockProofKind::Validity);
     };
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
@@ -835,7 +893,7 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             },
             &input.imports,
             input.warnings_as_errors,
-            Some(top.as_str()),
+            Some(top),
         )
         .map_err(anyhow::Error::msg)?;
         run_invariant_suite(
@@ -851,28 +909,10 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
 
 /// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    run_proof_targets(matches, config, Some(BxProofGroup::QuickCheck))
-}
-
-/// Check the union of all proof families with one compilation and solver.
-pub fn bx_prove_all(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    run_proof_targets(matches, config, None)
-}
-
-/// Run every nonempty group even when an earlier group fails.
-fn run_proof_targets(
-    matches: &ArgMatches,
-    config: &Option<ToolchainConfig>,
-    group: Option<BxProofGroup>,
-) -> Result<()> {
-    let pattern = matches.get_one::<String>("test-filter").map(String::as_str);
-    let filter = pattern
-        .map(proof_filter)
-        .transpose()
-        .context("invalid --test-filter regular expression")?;
+    let selected = selected_names(matches)?;
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
-        let all = xlsynth_bx::prepare_proof_targets(
+        let mut suite = prepare_quickcheck_proofs(
             &input.source,
             input.path,
             input.package,
@@ -882,69 +922,20 @@ fn run_proof_targets(
             },
             &input.imports,
             input.warnings_as_errors,
-            |kind, name| {
-                group.is_none_or(|g| g == kind)
-                    && filter.as_ref().is_none_or(|re| re.is_match(name))
-            },
         )
         .map_err(anyhow::Error::msg)?;
-        for warning in &all.warnings {
+        for warning in suite.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        if all.is_empty() {
-            if let Some(pattern) = pattern {
-                bail!("no proof targets matched --test-filter '{pattern}'");
-            }
-            let path = input.path.display();
-            match group {
-                Some(BxProofGroup::Invariant) => {
-                    bail!("no #[invariant] blocks or inline assertion targets in {path}")
-                }
-                Some(BxProofGroup::Validity) => bail!("{path} has no prove_validity! rules"),
-                Some(BxProofGroup::QuickCheck) => bail!("no #[quickcheck] blocks in {path}"),
-                None => write_stdout_line("No BX proof obligations found"),
-            }
-            return Ok(());
+        suite.properties.retain(|case| selected(&case.name));
+        if suite.properties.is_empty() {
+            return Err(no_targets(matches, input.path, "no #[quickcheck] blocks"));
         }
-        let mut failures = Vec::new();
-        for (kind, properties) in [
-            ("invariant", all.invariants),
-            ("block assertions", all.assertions),
-            ("validity", all.validity),
-        ] {
-            if properties.is_empty() {
-                continue;
-            }
-            let suite = xlsynth_bx::BxInvariantSuite {
-                properties,
-                warnings: vec![],
-            };
-            if let Err(error) =
-                run_invariant_suite(matches, input.path, suite, prover.as_ref(), kind, None)
-            {
-                failures.push(error.to_string());
-            }
-        }
-        if let Err(error) = run_quickchecks(all.quickchecks, prover.as_ref()) {
-            failures.push(error.to_string());
-        }
-        if !failures.is_empty() {
-            bail!("{}", failures.join("; "));
-        }
-        Ok(())
-    })
-}
-
-fn run_quickchecks(
-    cases: Vec<xlsynth_bx::BxProofCase>,
-    prover: &dyn xlsynth_prover::prover::Prover,
-) -> Result<()> {
-    if !cases.is_empty() {
         let mut proved = 0;
         let mut disproved = 0;
         let mut inconclusive = 0;
         let mut errors = 0;
-        for case in cases {
+        for case in suite.properties {
             let property = match case.proof {
                 Ok(property) => property,
                 Err(diagnostic) => {
@@ -1002,8 +993,8 @@ fn run_quickchecks(
         if disproved + inconclusive + errors != 0 {
             bail!("BX QuickCheck proof suite did not pass");
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Check invariants or inline assertions and distinguish reachable failures
@@ -1012,7 +1003,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
     if top.is_none() && invariant_name.is_none() {
-        return run_proof_targets(matches, config, Some(BxProofGroup::Invariant));
+        return prove_defaults(matches, config, BlockProofKind::Assertions);
     }
     let labels = matches
         .get_one::<String>("assertions")
@@ -1076,6 +1067,70 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             kind,
             labels.as_deref(),
         )
+    })
+}
+
+/// Select root blocks for the unqualified and regex-filtered commands.
+/// The assertion command also checks declared invariants.
+fn prove_defaults(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    kind: BlockProofKind,
+) -> Result<()> {
+    let selected = selected_names(matches)?;
+    let prover = bx_prover(matches)?;
+    with_bx_input(matches, config, |input| {
+        let reset = ResetBehavior {
+            active_low: matches.get_flag("reset-active-low"),
+            asynchronous: false,
+        };
+        let mut blocks = xlsynth_bx::prepare_block_proofs(
+            &input.source,
+            input.path,
+            input.package.clone(),
+            reset,
+            &input.imports,
+            input.warnings_as_errors,
+            |name| selected(name).then_some(kind),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let run = |suite: xlsynth_bx::BxInvariantSuite, label| {
+            if suite.properties.is_empty() {
+                return Ok(());
+            }
+            run_invariant_suite(matches, input.path, suite, prover.as_ref(), label, None)
+        };
+        if matches!(kind, BlockProofKind::Validity) {
+            if blocks.properties.is_empty() {
+                return Err(no_targets(
+                    matches,
+                    input.path,
+                    "has no prove_validity! rules",
+                ));
+            }
+            return run(blocks, "validity");
+        }
+        let mut invariants = xlsynth_bx::prepare_invariant_proofs(
+            &input.source,
+            input.path,
+            input.package,
+            reset,
+            &input.imports,
+            input.warnings_as_errors,
+        )
+        .map_err(anyhow::Error::msg)?;
+        invariants.properties.retain(|case| selected(&case.name));
+        if invariants.properties.is_empty() && blocks.properties.is_empty() {
+            return Err(no_targets(
+                matches,
+                input.path,
+                "no #[invariant] blocks or inline assertion targets",
+            ));
+        }
+        if !invariants.properties.is_empty() {
+            blocks.warnings.clear();
+        }
+        run(invariants, "invariant").and(run(blocks, "block assertions"))
     })
 }
 

@@ -10,7 +10,6 @@ use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck, trial_hierarchy};
-use crate::lower::LoweredModule;
 use crate::{BxWarning, ImportOptions, ResetBehavior};
 
 /// The clocked properties declared in a BX file, in source order.
@@ -37,7 +36,7 @@ pub struct BxQuickCheckProof {
     register_names: Vec<String>,
     choices: Vec<proof_bounds::Choice>,
     /// All properties share the original hardware for concrete replay.
-    replay_hardware: Arc<LoweredModule>,
+    replay_hardware: Arc<Package>,
     path: PathBuf,
     active_low: bool,
 }
@@ -97,7 +96,7 @@ impl BxQuickCheckProof {
                 proof::describe_choices(&self.choices, values),
             ));
         }
-        trial.replay_counterexample(&self.replay_hardware.package, &self.path)
+        trial.replay_counterexample(&self.replay_hardware, &self.path)
     }
 }
 
@@ -112,43 +111,22 @@ pub fn prepare_quickcheck_proofs(
     warnings_as_errors: bool,
 ) -> Result<BxProofSuite, String> {
     let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
-    Ok(BxProofSuite {
-        properties: quickcheck_cases(
-            compiled.suite.programs,
-            &compiled.checked,
-            &hardware,
-            path,
-            reset.active_low,
-        ),
-        warnings: compiled.warnings,
-    })
-}
-
-/// Build bounded properties against the same clocked hardware as induction.
-pub(super) fn quickcheck_cases(
-    programs: Vec<TestProgram>,
-    checked: &crate::CheckedModule,
-    module: &Arc<LoweredModule>,
-    path: &Path,
-    active_low: bool,
-) -> Vec<BxProofCase> {
-    let hardware = &module.package;
+    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package).package);
     let mut properties = Vec::new();
-    for program in programs {
+    for program in compiled.suite.programs {
         let Some(params) = &program.quickcheck_params else {
             continue;
         };
         let prepare = || -> Result<_, String> {
-            proof::check_block_expansion(hardware, &program.harness)?;
-            let flat = trial_hierarchy::flatten_for_trials(hardware, &program.harness)?;
+            proof::check_block_expansion(&hardware, &program.harness)?;
+            let flat = trial_hierarchy::flatten_for_trials(&hardware, &program.harness)?;
             let transition = lower_block_transition(&flat, &program.harness)?;
             let mut callees = package_with_reachable_callees(&flat, &transition.function)?;
             let checks = proof_bounds::TransitionChecks::prepare(&mut callees)?;
             let domains = quickcheck::Stimulus::for_params(
                 params,
                 transition.inputs.iter().map(|p| (p.name.as_str(), &p.ty)),
-                checked,
+                &compiled.checked,
             )?;
             let predicate =
                 proof::lower_property(&program, &transition, &domains, &callees, &checks)?;
@@ -185,14 +163,17 @@ pub(super) fn quickcheck_cases(
                     domains,
                     register_names,
                     choices,
-                    replay_hardware: Arc::clone(module),
+                    replay_hardware: Arc::clone(&hardware),
                     path: path.to_owned(),
-                    active_low,
+                    active_low: reset.active_low,
                 },
             );
         properties.push(BxProofCase { name, proof });
     }
-    properties
+    Ok(BxProofSuite {
+        properties,
+        warnings: compiled.warnings,
+    })
 }
 
 #[cfg(test)]
@@ -327,9 +308,7 @@ block store(clk, input: Op) -> Op {
         );
 
         // Removing the original circuit makes accidental replay impossible.
-        Arc::get_mut(&mut proof.replay_hardware)
-            .expect("only property")
-            .package = empty_package("missing");
+        proof.replay_hardware = Arc::new(empty_package("missing"));
         model[0] = IrValue::bool(true);
         model[3] = IrValue::bool(true);
         assert_eq!(

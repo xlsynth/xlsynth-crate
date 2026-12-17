@@ -287,8 +287,8 @@ pub fn prepare_validity_proof(
 ) -> Result<BxInvariantSuite, String> {
     let PreparedBlock {
         checked,
-        hardware,
-        program,
+        mut hardware,
+        mut program,
         warnings,
         validity,
     } = prepare_block_program(
@@ -300,21 +300,6 @@ pub fn prepare_validity_proof(
         warnings_as_errors,
         requested,
     )?;
-    let case = validity_case(&checked, &hardware, program, &validity, path)?;
-    Ok(BxInvariantSuite {
-        warnings,
-        properties: vec![case],
-    })
-}
-
-/// Build one paired transition without modifying the shared clocked package.
-pub(super) fn validity_case(
-    checked: &CheckedModule,
-    hardware: &super::LoweredModule,
-    mut program: super::InvariantProgram,
-    validity: &[crate::ast::ValidityRule],
-    path: &Path,
-) -> Result<BxInvariantCase, String> {
     let name = program.name.clone();
     let package = &hardware.package;
     if validity.is_empty() {
@@ -369,20 +354,23 @@ pub(super) fn validity_case(
         .collect();
     let harness = InvariantHarness::from_transition(
         &program,
-        checked,
+        &checked,
         transition,
         path,
         InputDomain::ValidityPair,
     )?;
     harness.check_invariants(&program)?;
-    let hardware = hardware.with_replay_package(callees);
+    hardware.package = callees;
     let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|mut proof| {
-        let contract = InputContract::compile(&mut proof, checked, &params, &guards)
+        let contract = InputContract::compile(&mut proof, &checked, &params, &guards)
             .map_err(|e| e.to_string())?;
         proof.validity = Some(Box::new(contract));
         Ok(proof)
     });
-    Ok(BxInvariantCase { name, proof })
+    Ok(BxInvariantSuite {
+        warnings,
+        properties: vec![BxInvariantCase { name, proof }],
+    })
 }
 
 /// Sample the same transition twice and expose the property followed by
