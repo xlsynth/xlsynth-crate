@@ -96,8 +96,7 @@ fn measure_row(
     Ok((step, end))
 }
 
-/// A quarter turn exchanges the footprint axes. HALO distances already
-/// refer to the four sides of the placed box.
+/// The oriented cell body in DEF units, before adding any placement halo.
 fn fixed_box(name: &str, fixed: &Fixed, geo: &Geometry) -> Result<BoxDbu> {
     let master = geo
         .masters
@@ -109,8 +108,47 @@ fn fixed_box(name: &str, fixed: &Fixed, geo: &Geometry) -> Result<BoxDbu> {
         std::mem::swap(&mut w, &mut h);
     }
     let [x, y] = fixed.at;
-    let [l, b, r, t] = fixed.halo;
-    Ok([x - l, y - b, x + w + r, y + h + t])
+    Ok([x, y, x + w, y + h])
+}
+
+/// Check fixed bodies before clipping or rounding them to sites. Halos may
+/// overlap, so include them only in the keepouts returned for movable cells.
+fn fixed_keepouts(fp: &Floorplan, geo: &Geometry) -> Result<Vec<BoxDbu>> {
+    // At a shared x coordinate, remove ending cells before adding neighbors.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    enum Edge {
+        End,
+        Start,
+    }
+
+    let mut edges = Vec::with_capacity(2 * fp.fixed.len());
+    let mut keepouts = Vec::with_capacity(fp.fixed.len());
+    for (name, fixed) in &fp.fixed {
+        let [x, y, right, top] = fixed_box(name, fixed, geo)?;
+        edges.push((x, Edge::Start, y, top, name));
+        edges.push((right, Edge::End, y, top, name));
+        let [l, b, r, t] = fixed.halo;
+        keepouts.push([x - l, y - b, right + r, top + t]);
+    }
+
+    edges.sort_unstable();
+    let mut active = BTreeMap::new();
+    for (_, edge, bottom, top, name) in edges {
+        if edge == Edge::End {
+            active.remove(&bottom);
+            continue;
+        }
+        // Active y intervals are disjoint. Of those starting below this
+        // cell's top, only the highest one needs to be checked.
+        if let Some((_, &(other_top, other))) = active.range(..top).next_back() {
+            ensure!(
+                other_top <= bottom,
+                "fixed components {other} and {name} overlap"
+            );
+        }
+        active.insert(bottom, (top, name));
+    }
+    Ok(keepouts)
 }
 
 impl Grid {
@@ -144,8 +182,8 @@ impl Grid {
         for &block in &fp.blocked {
             grid.reserve(block);
         }
-        for (name, fixed) in &fp.fixed {
-            grid.reserve(fixed_box(name, fixed, geo)?);
+        for keepout in fixed_keepouts(fp, geo)? {
+            grid.reserve(keepout);
         }
         Ok(grid)
     }
