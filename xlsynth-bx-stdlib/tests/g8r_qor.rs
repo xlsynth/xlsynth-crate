@@ -446,13 +446,13 @@ fn mul_variants_g8r_qor_snapshot() {
         QorRow { width: 16, variant: "shift_add", live_nodes: 1268, deepest_path: 43 },
         QorRow { width: 16, variant: "shift_add_ripple", live_nodes: 1308, deepest_path: 98 },
         QorRow { width: 16, variant: "shift_add_prefix", live_nodes: 1564, deepest_path: 103 },
-        QorRow { width: 16, variant: "shift_add_carry_select_default", live_nodes: 2035, deepest_path: 97 },
-        QorRow { width: 16, variant: "shift_add_carry_select_tuned", live_nodes: 2035, deepest_path: 97 },
+        QorRow { width: 16, variant: "shift_add_carry_select_default", live_nodes: 2033, deepest_path: 96 },
+        QorRow { width: 16, variant: "shift_add_carry_select_tuned", live_nodes: 2033, deepest_path: 96 },
         QorRow { width: 32, variant: "shift_add", live_nodes: 5698, deepest_path: 67 },
         QorRow { width: 32, variant: "shift_add_ripple", live_nodes: 5676, deepest_path: 212 },
         QorRow { width: 32, variant: "shift_add_prefix", live_nodes: 8029, deepest_path: 236 },
-        QorRow { width: 32, variant: "shift_add_carry_select_default", live_nodes: 9550, deepest_path: 225 },
-        QorRow { width: 32, variant: "shift_add_carry_select_tuned", live_nodes: 9595, deepest_path: 227 },
+        QorRow { width: 32, variant: "shift_add_carry_select_default", live_nodes: 9545, deepest_path: 224 },
+        QorRow { width: 32, variant: "shift_add_carry_select_tuned", live_nodes: 9594, deepest_path: 226 },
     ];
     assert_eq!(got.as_slice(), want);
 }

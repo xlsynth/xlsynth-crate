@@ -300,7 +300,7 @@ Arms joined with `|` can use wildcards and constant patterns. A visible
 constant in a tuple pattern continues to match its value.
 In BX, a field bound from a compile-time tuple
 can also be used in an arm's `const_assert!` or `const if`, just like a
-destructured `let`. Pinned DSLX v0.65.2 rejects that direct use.
+destructured `let`. The pinned DSLX frontend rejects that direct use.
 
 ## Module constants
 
@@ -354,9 +354,9 @@ the rules exercised by the pinned DSLX implementation.
 For example, `const if true { u8:7 } else { u8:1 + u16:1 }` produces
 `u8:7` even though the skipped addition has incompatible widths. Replacing
 the addition with an undeclared name is an error. The pinned DSLX sources show
-how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/frontend/parser.cc#L1479-L1511),
-[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L471-L489),
-and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/ir_convert/function_converter.cc#L5674-L5687).
+how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/frontend/parser.cc#L1554-L1597),
+[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L472-L490),
+and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/ir_convert/function_converter.cc#L6000-L6014).
 
 ```text
 block stage<T, BYPASS: bool>(clk, data: T) -> T {
