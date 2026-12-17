@@ -1057,6 +1057,56 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
 }
 
 #[test]
+fn unasserted_register_logic_does_not_require_prover_support() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block product(clk, x: u4) -> u4 {
+    reg q: u4 = 0;
+    let (lo, hi) = umulp(x, x);
+    q := lo + hi;
+    q
+}
+#[invariant] block unrelated(clk) -> bool { true }"#;
+    let prove = |src, args: &[&str], ok| run(dir.path(), src, "bx-prove-invariant", args, ok);
+    assert_eq!(
+        prove(source, &[], true)?,
+        prove(source, &["--invariant=unrelated"], true)?
+    );
+    let checked = source.replace("q := lo + hi;", "q := lo + hi; assert!(q == 0);");
+    let (_, error) = prove(&checked, &[], false)?;
+    assert!(
+        error.contains("reachable partial-product multiply"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn validity_selects_concrete_wrappers_without_proving_templates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block lane<N: u32>(clk, v: bool, x: uN[N]) -> uN[N] {
+    reg data: uN[N] = 0;
+    data := if v { x } else { uN[N]:0 };
+    data
+}
+prove_validity!(lane, { x when v });
+pub block wrapper(clk, v: bool, x: u8) -> u8 {
+    let data = lane<8>(v, x);
+    data
+}
+prove_validity!(wrapper, { x when v });"#;
+    let prove = |args: &[&str], ok| run(dir.path(), source, "bx-prove-validity", args, ok);
+    let expected = prove(&["--top=wrapper"], true)?;
+    assert_eq!(prove(&[], true)?, expected);
+    assert_eq!(prove(&["--test-filter=.*"], true)?, expected);
+    let (report, error) = prove(&["--top=lane"], false)?;
+    assert!(
+        report.is_empty() && error.contains("needs a concrete instantiation"),
+        "{report}{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn each_proof_command_checks_exact_lists_in_source_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = r#"block a(clk, v: bool, x: bool) -> bool { reg q: bool = false; q := v && x; q }
@@ -1123,6 +1173,10 @@ fn empty_proof_suites_succeed_only_without_a_selector() -> Result<()> {
         run(dir.path(), "pub block broken(", command, &[], false)?;
         let invalid = "pub block broken(x: u8) -> bool { x }";
         run(dir.path(), invalid, command, &[], false)?;
+        let unlinked = r#"extern block child(clk, x: u8) -> u8;
+pub block wrapper(clk, x: u8) -> u8 { let y = child(x); y }"#;
+        let (_, error) = run(dir.path(), unlinked, command, &[], false)?;
+        assert!(error.contains("no linked IR block"), "{error}");
     }
     Ok(())
 }

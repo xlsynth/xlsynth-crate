@@ -703,7 +703,9 @@ An open induction step is inconclusive. A selected block without rules,
 counterexamples, inconclusive results and errors return a nonzero exit status.
 
 - `--top BLOCK,...` selects contracts on the listed concrete blocks. Without a
-  selector all contracts are checked, even if there is a unique public block.
+  selector the driver checks every concrete root with a contract, including
+  private blocks. For a parametric block, declare the contract on a concrete
+  wrapper and select that wrapper.
 - `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
   `bmc` checks a bounded prefix only.
 - `--max-depth <K>` sets the maximum induction depth or number of sampled
