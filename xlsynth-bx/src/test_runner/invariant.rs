@@ -32,8 +32,9 @@ use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
-/// The root file's declared invariants in source order, or a single joint
-/// proof of a selected block's inline assertions or validity contract.
+/// Proofs of declared invariants, block assertions or validity contracts
+/// in source order. A block's assertions form one joint proof.
+#[derive(Default)]
 pub struct BxInvariantSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxInvariantCase>,
@@ -196,6 +197,71 @@ pub fn prepare_selected_invariant_proofs(
     })
 }
 
+/// The direct block obligations supported by the induction commands.
+#[derive(Clone, Copy)]
+pub enum BlockProofKind {
+    Assertions,
+    Validity,
+}
+
+/// Apply the existing single-block checks to matching root declarations.
+/// An unselected block or a block without obligations contributes no cases.
+pub fn prepare_block_proofs(
+    source: &str,
+    path: &Path,
+    package: &Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    select: impl Fn(&str) -> Option<BlockProofKind>,
+) -> Result<BxInvariantSuite, String> {
+    let (root, imports) = crate::bx_import::read(source, options, false)?;
+    let mut suite = BxInvariantSuite::default();
+    for block in &root.blocks {
+        let name = block.name.as_str();
+        let check = match select(name) {
+            Some(BlockProofKind::Assertions) if !block.is_parametric() => {
+                prepare_block_assertion_proof(
+                    source,
+                    path,
+                    package.clone(),
+                    reset,
+                    options,
+                    warnings_as_errors,
+                    name,
+                )
+            }
+            Some(BlockProofKind::Validity) if !block.validity.is_empty() => prepare_validity_proof(
+                source,
+                path,
+                package.clone(),
+                reset,
+                options,
+                warnings_as_errors,
+                Some(name),
+            ),
+            _ => continue,
+        };
+        match check {
+            Ok(result) => {
+                suite.warnings = result.warnings;
+                suite.properties.extend(result.properties);
+            }
+            Err(reason) => suite.properties.push(BxInvariantCase {
+                name: block.name.clone(),
+                proof: Err(reason),
+            }),
+        }
+    }
+    if suite.properties.is_empty() {
+        // An empty selection still requires well-typed source.
+        let mut checked = crate::check::check_sources(&root, imports, options)
+            .map_err(crate::bx_import::diagnostic)?;
+        suite.warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+    }
+    Ok(suite)
+}
+
 /// Prove a concrete block's inline assertions, including those in children,
 /// and check that marked out-of-range operations cannot change sampled data
 /// outputs or committed registers. The suite uses the same typed input
@@ -228,7 +294,8 @@ pub struct BlockAssertionSelection<'a> {
 }
 
 /// Restrict the joint proof to the selected assertion labels while retaining
-/// the checks on sampled outputs and committed register values.
+/// the checks on sampled outputs and committed register values. Blocks
+/// with neither assertions nor marked accesses produce an empty suite.
 pub fn prepare_selected_block_assertion_proof(
     source: &str,
     path: &Path,
@@ -238,101 +305,6 @@ pub fn prepare_selected_block_assertion_proof(
     warnings_as_errors: bool,
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
-    let prepared = prepare_block_program(
-        source,
-        path,
-        package,
-        reset,
-        options,
-        warnings_as_errors,
-        Some(selection.top),
-    )?;
-    let top = selection.top;
-    let mut suite = block_assertions(prepared, path, selection)?;
-    if suite.properties.is_empty() {
-        suite.properties.push(BxInvariantCase {
-            name: top.to_owned(),
-            proof: Err(format!("block '{top}' has no reachable inline assertions")),
-        });
-    }
-    Ok(suite)
-}
-
-/// The direct block obligations supported by the induction commands.
-#[derive(Clone, Copy)]
-pub enum BlockProofKind {
-    Assertions,
-    Validity,
-}
-
-/// Apply the existing single-block checks to matching root declarations.
-/// An unselected block or a block without obligations contributes no cases.
-pub fn prepare_block_proofs(
-    source: &str,
-    path: &Path,
-    package: Package,
-    reset: ResetBehavior,
-    options: &ImportOptions<'_>,
-    warnings_as_errors: bool,
-    select: impl Fn(&str) -> Option<BlockProofKind>,
-) -> Result<BxInvariantSuite, String> {
-    let (root, _) = crate::bx_import::read(source, options, false)?;
-    let mut suite = BxInvariantSuite {
-        warnings: Vec::new(),
-        properties: Vec::new(),
-    };
-    for block in root.blocks {
-        let name = block.name.as_str();
-        let check = match select(name) {
-            Some(BlockProofKind::Assertions) if !block.is_parametric() => prepare_block_program(
-                source,
-                path,
-                package.clone(),
-                reset,
-                options,
-                warnings_as_errors,
-                Some(name),
-            )
-            .and_then(|prepared| {
-                block_assertions(
-                    prepared,
-                    path,
-                    BlockAssertionSelection {
-                        top: name,
-                        labels: None,
-                    },
-                )
-            }),
-            Some(BlockProofKind::Validity) if !block.validity.is_empty() => prepare_validity_proof(
-                source,
-                path,
-                package.clone(),
-                reset,
-                options,
-                warnings_as_errors,
-                Some(name),
-            ),
-            _ => continue,
-        };
-        match check {
-            Ok(result) => {
-                suite.warnings = result.warnings;
-                suite.properties.extend(result.properties);
-            }
-            Err(reason) => suite.properties.push(BxInvariantCase {
-                name: block.name,
-                proof: Err(reason),
-            }),
-        }
-    }
-    Ok(suite)
-}
-
-fn block_assertions(
-    prepared: PreparedBlock,
-    path: &Path,
-    selection: BlockAssertionSelection<'_>,
-) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
     let PreparedBlock {
         checked,
@@ -340,7 +312,15 @@ fn block_assertions(
         program,
         warnings,
         ..
-    } = prepared;
+    } = prepare_block_program(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        Some(top),
+    )?;
     // Match source labels before flattening uniquifies repeated child labels.
     // Only blocks reachable from this top can satisfy a requested label.
     let mut hierarchy;

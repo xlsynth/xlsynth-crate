@@ -2489,12 +2489,6 @@ prove_validity!(capture, { req.1 when req.0, out.data when out.valid });
         fs::write(root.join("capture.bx"), text)?;
         Ok(driver(root, &["bx-prove-validity", "capture.bx"])?)
     };
-    let missing = run(source.split_once("prove_validity!").unwrap().0)?;
-    assert!(!missing.status.success());
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
-        "{missing:?}"
-    );
     let with_assertion = source.replace(
         "valid := req.0;",
         "valid := req.0; assert!(req.0 == req.0, \"identity\");",
