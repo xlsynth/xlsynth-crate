@@ -322,7 +322,9 @@ cargo +nightly fuzz run --sanitizer none fuzz_pir_memo_eval_equiv -- -max_len=8
 Generate a pure function large enough to memoize and call it both directly
 and in a map of 64 to 129 lanes. Every operation is invertible so a stale
 result is visible at the output. Check the compiled block against the PIR
-interpreter on repeated clocks and on changes to one scalar or lane. On
+interpreter on changes to one scalar or lane. Hold each input vector for
+three clocks. Registering the scalar result exercises repeated calls while
+the pipeline advances, then whole-block reuse when it stops changing. On
 supported hosts, require both sites to use memoization.
 
 ## `fuzz_pir_block_compiler_eval_equiv`

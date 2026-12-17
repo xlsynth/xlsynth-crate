@@ -26,6 +26,12 @@ outputs using `output(index)`. To bind a caller's port order once, use
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
+If a tick leaves every register unchanged and the block and its callees
+have no event sites, the instance saves the inputs. An identical drive on
+the next tick reuses the published outputs. An active pipeline still
+advances even if the inputs stay constant. Settling or restoring a snapshot
+clears the saved inputs.
+
 A prepared instance can reuse the last result of an expensive, pure call
 when all its input bits match. For a bit-sliced map the comparison covers
 one group of up to 64 lanes at a time. The block still advances on every

@@ -456,6 +456,8 @@ top block dut(clk: clock, i: bits[2], j: bits[2], data: bits[8], mask: bits[8], 
                 IrValue::bool(i % 23 == 0),
             ]
         })
+        // A repeated read must observe the preceding edge's writes.
+        .flat_map(|inputs| [inputs.clone(), inputs])
         .collect::<Vec<_>>();
     compare_clocks(ir, "dut", RegisterInit::Random { seed: 13 }, &clocks);
 }

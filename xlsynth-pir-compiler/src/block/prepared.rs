@@ -48,22 +48,11 @@ impl Samples<'_> {
         (word >> (8 * shift)) & layout.mask()
     }
 
-    /// Copy a whole register (element zero) or one addressed array element.
-    pub(super) fn copy_to(&self, index: usize, dest: &mut NativeValueStorage, element: usize) {
+    /// A sample can start partway through a storage word.
+    pub(super) fn bytes(&self, index: usize) -> &[u8] {
         let field = &self.fields[index];
-        let bytes = field.layout.byte_count();
-        debug_assert!(field.offset + bytes <= mem::size_of_val(self.storage.words.as_slice()));
-        debug_assert!(element * bytes + bytes <= mem::size_of_val(dest.words.as_slice()));
-        // SAFETY: the field is part of the result tuple. Its layout matches
-        // one destination element, the index was bounds checked, and the two
-        // allocations are disjoint.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.storage.as_ptr().add(field.offset),
-                dest.as_mut_ptr().add(element * bytes),
-                bytes,
-            );
-        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.storage.words);
+        &bytes[field.offset..field.offset + field.layout.byte_count()]
     }
 }
 
@@ -92,6 +81,10 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    // The caller lends us inputs for one tick. After an idle tick, keep a
+    // copy so we can reuse the outputs while those inputs repeat. A state
+    // change, settle or restore invalidates the copy.
+    idle_inputs: Option<Vec<IrValue>>,
 }
 
 impl CompiledBlock {
@@ -151,6 +144,7 @@ impl CompiledBlock {
             pointers: Vec::with_capacity(compiler.param_layouts().len()),
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            idle_inputs: None,
         })
     }
 
@@ -221,6 +215,7 @@ impl PreparedBlockInstance<'_> {
     /// order. Register writes, assertions, traces and covers are only
     /// observed at clock edges.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
+        self.idle_inputs = None;
         self.evaluate(inputs, 0..self.inputs.len())?;
         self.publish_outputs();
         Ok(())
@@ -312,10 +307,18 @@ impl PreparedBlockInstance<'_> {
     fn tick_in_order(
         &mut self,
         inputs: &[IrValue],
-        order: impl Iterator<Item = usize>,
+        order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.evaluate(inputs, order)?;
+        // Bindings can change between ticks, so compare by port. A match
+        // skips evaluate(), including its input validation. Iterator equality
+        // checks the count and IrValue equality includes the type.
+        if let Some(saved) = &self.idle_inputs
+            && order.clone().map(|i| &saved[i]).eq(inputs)
+        {
+            return Ok(BlockCycleEvents::default());
+        }
+        self.evaluate(inputs, order.clone())?;
         let mut result = self.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
@@ -334,22 +337,53 @@ impl PreparedBlockInstance<'_> {
 
         // All old-state reads and conflict checks are complete. A disabled
         // write leaves even a large array in place.
+        // Repeating an edge must still fire events, including in callees.
+        let mut unchanged = self.block.compiler.metadata().event_sites.is_empty();
         for (reg, &source) in self.sources.iter().enumerate() {
             let dest = &mut self.registers[reg];
             match source {
                 BlockRegisterSource::Hold => continue,
                 BlockRegisterSource::Reset(_) => {
+                    unchanged = false;
                     let reset = self.resets[reg].as_ref().expect("prepared reset value");
                     dest.words.copy_from_slice(&reset.words);
                 }
                 BlockRegisterSource::Sample(index) => {
                     if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
-                        write.commit(dest, &samples);
-                    } else {
-                        samples.copy_to(index, dest, 0);
+                        // Always commit, even after another register changed.
+                        unchanged &= write.commit(dest, &samples);
+                        continue;
                     }
+
+                    let sample = samples.bytes(index);
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut dest.words);
+                    let current = &mut bytes[..sample.len()];
+                    // Stop comparing after the first change. Treat whole-array
+                    // writes as changes to avoid scanning a large memory.
+                    if unchanged
+                        && !matches!(
+                            samples.fields[index].layout.as_ref(),
+                            NativeValueLayout::Array { .. }
+                        )
+                        && sample == current
+                    {
+                        continue;
+                    }
+                    current.copy_from_slice(sample);
+                    unchanged = false;
                 }
             }
+        }
+
+        if unchanged {
+            let saved = self
+                .idle_inputs
+                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
+            for (value, i) in inputs.iter().zip(order) {
+                saved[i].clone_from(value);
+            }
+        } else {
+            self.idle_inputs = None;
         }
         self.publish_outputs();
         Ok(events)
@@ -414,6 +448,7 @@ impl PreparedBlockInstance<'_> {
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
         self.block.plan.validate_state(state)?;
         self.registers = self.block.native_registers(state)?;
+        self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
     }
