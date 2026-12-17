@@ -900,7 +900,10 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             active_low: matches.get_flag("reset-active-low"),
             asynchronous: false,
         };
-        let mut suite = input.block_proofs(reset, BlockProofKind::Validity, &selected)?;
+        let kind = BlockProofKind::Validity {
+            explicit: matches!(selected, ProofSelection::Names(_)),
+        };
+        let mut suite = input.block_proofs(reset, kind, &selected)?;
         selected.select(
             &mut suite.properties,
             |c| &c.name,
