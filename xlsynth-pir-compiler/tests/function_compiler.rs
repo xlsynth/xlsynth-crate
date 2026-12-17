@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    PirFunctionCompiler, ScalarLayout, WideBitsLayout,
+    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_to_clif,
 };
 
 fn compile(ir: &str) -> PirFunctionCompiler {
@@ -2422,6 +2422,52 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, shift: bits[8] id=3, replacement: bit
     );
 }
 
+/// Check the emitted instructions as well as the runtime scratch plan.
+fn assert_direct_lowering(ir: &str) {
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+    let function = clif.entry_function();
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            assert!(
+                !function.dfg.insts[inst].opcode().is_call(),
+                "unexpected call in {}",
+                function.display()
+            );
+        }
+    }
+    assert_eq!(clif.scratch_bytes, 0);
+}
+
+#[test]
+fn direct_wide_one_hot_matches_both_priorities_across_limb_boundaries() {
+    for width in [64, 65, 127, 128, 129, 257] {
+        let sparse = IrBits::from_lsb_fn(width, |i| matches!(i, 3 | 63 | 64 | 127 | 184));
+        let mut inputs = vec![
+            vec![bits(width, 0)],
+            vec![IrValue::all_ones_bits(width)],
+            vec![IrValue::Bits(sparse)],
+        ];
+        for bit in 0..width {
+            let single = IrBits::from_lsb_fn(width, |i| i == bit);
+            inputs.push(vec![IrValue::Bits(single)]);
+        }
+        for lsb_prio in [false, true] {
+            let result_width = width + 1;
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1) -> bits[{result_width}] {{
+  ret hot: bits[{result_width}] = one_hot(x, lsb_prio={lsb_prio}, id=2)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
 #[test]
 fn direct_wide_dynamic_bit_slice_does_not_require_runtime_scratch() {
     let ir = r#"package test
@@ -2430,8 +2476,7 @@ fn f(x: bits[257] id=1, shift: bits[129] id=2) -> bits[96] {
   ret sliced: bits[96] = dynamic_bit_slice(x, shift, width=96, id=3)
 }
 "#;
-    let compiler = compile(ir);
-    assert_eq!(compiler.scratch_byte_count(), 0);
+    assert_direct_lowering(ir);
     assert_matches_evaluator(
         ir,
         &[
@@ -2459,8 +2504,7 @@ fn f(index: bits[129] id=1) -> bits[257] {
   ret decoded: bits[257] = decode(index, width=257, id=2)
 }
 "#;
-    let compiler = compile(ir);
-    assert_eq!(compiler.scratch_byte_count(), 0);
+    assert_direct_lowering(ir);
     assert_matches_evaluator(
         ir,
         &[
