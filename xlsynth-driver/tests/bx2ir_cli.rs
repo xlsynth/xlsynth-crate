@@ -2450,6 +2450,10 @@ prove_validity!(leaky, { x when v });
         let result = driver(root, &args)?;
         assert!(!result.status.success(), "{result:?}");
         let report = std::str::from_utf8(&result.stdout)?;
+        assert!(
+            std::str::from_utf8(&result.stderr)?.contains("BX validity suite did not pass"),
+            "{result:?}"
+        );
         assert!(report.contains("validity safe ... proved"), "{report}");
         assert!(report.contains("validity leaky ... DISPROVED"), "{report}");
         let proved = stdout(root, &select_safe)?;

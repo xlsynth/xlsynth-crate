@@ -322,7 +322,8 @@ fn time_limit_arg() -> Arg {
 
 pub fn bx_prove_invariant_command() -> Command {
     let command = add_bx_source_args(
-        Command::new("bx-prove-invariant").arg(test_filter_arg().conflicts_with_all(["top", "invariant"]))
+        Command::new("bx-prove-invariant")
+            .arg(test_filter_arg().conflicts_with_all(["top", "invariant"]))
             .about("Checks BX invariants and inline block assertions by k-induction or bounded model checking"),
     )
     .arg(
@@ -799,9 +800,9 @@ fn bx_prover(matches: &ArgMatches) -> Result<Box<dyn xlsynth_prover::prover::Pro
 }
 
 pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    if !matches.contains_id("top") {
+    let Some(top) = matches.get_one::<String>("top") else {
         return run_proof_targets(matches, config, ProofScope::Validity);
-    }
+    };
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let suite = xlsynth_bx::prepare_validity_proof(
@@ -814,7 +815,7 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             },
             &input.imports,
             input.warnings_as_errors,
-            matches.get_one::<String>("top").map(String::as_str),
+            Some(top.as_str()),
         )
         .map_err(anyhow::Error::msg)?;
         run_invariant_suite(
@@ -849,6 +850,27 @@ impl ProofScope {
             Self::QuickCheck => kind == BxProofKind::QuickCheck,
         }
     }
+
+    fn no_targets(self, path: &Path, pattern: Option<&str>) -> Result<()> {
+        let path = path.display();
+        if let Some(pattern) = pattern {
+            bail!("no proof targets matched --test-filter '{pattern}' in {path}");
+        }
+        match self {
+            Self::Invariant => {
+                bail!("no #[invariant] blocks or inline assertion targets in {path}")
+            }
+            Self::Validity => bail!("{path} has no prove_validity! rules"),
+            Self::QuickCheck => bail!("no #[quickcheck] blocks in {path}"),
+        }
+    }
+}
+
+/// Check the pattern on its own so an unmatched parenthesis cannot close
+/// the group and bypass the full-name anchors.
+fn proof_filter(pattern: &str) -> Result<Regex, regex::Error> {
+    Regex::new(pattern)?;
+    Regex::new(&format!(r"\A(?:{pattern})\z"))
 }
 
 /// Run every nonempty group even when an earlier group fails.
@@ -857,9 +879,9 @@ fn run_proof_targets(
     config: &Option<ToolchainConfig>,
     scope: ProofScope,
 ) -> Result<()> {
-    let filter = matches
-        .get_one::<String>("test-filter")
-        .map(|pattern| Regex::new(&format!(r"\A(?:{pattern})\z")))
+    let pattern = matches.get_one::<String>("test-filter").map(String::as_str);
+    let filter = pattern
+        .map(proof_filter)
         .transpose()
         .context("invalid --test-filter regular expression")?;
     let prover = bx_prover(matches)?;
@@ -877,11 +899,13 @@ fn run_proof_targets(
             |kind, name| scope.includes(kind) && filter.as_ref().is_none_or(|re| re.is_match(name)),
         )
         .map_err(anyhow::Error::msg)?;
-        for warning in all.warnings {
+        for warning in &all.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
+        if all.is_empty() {
+            return scope.no_targets(input.path, pattern);
+        }
         let mut failures = Vec::new();
-        let mut total = all.quickchecks.len();
         for (kind, properties) in [
             ("invariant", all.invariants),
             ("block assertions", all.assertions),
@@ -890,7 +914,6 @@ fn run_proof_targets(
             if properties.is_empty() {
                 continue;
             }
-            total += properties.len();
             let suite = xlsynth_bx::BxInvariantSuite {
                 properties,
                 warnings: vec![],
@@ -898,33 +921,13 @@ fn run_proof_targets(
             if let Err(error) =
                 run_invariant_suite(matches, input.path, suite, prover.as_ref(), kind, None)
             {
-                failures.push(format!("{kind}: {error}"));
+                failures.push(error.to_string());
             }
         }
         if !all.quickchecks.is_empty()
             && let Err(error) = run_quickcheck_cases(all.quickchecks, prover.as_ref())
         {
             failures.push(error.to_string());
-        }
-        if total == 0 {
-            if let Some(pattern) = matches.get_one::<String>("test-filter") {
-                bail!(
-                    "no proof targets matched --test-filter '{pattern}' in {}",
-                    input.path.display()
-                );
-            }
-            match scope {
-                ProofScope::Invariant => bail!(
-                    "no #[invariant] blocks or inline assertion targets in {}",
-                    input.path.display()
-                ),
-                ProofScope::Validity => {
-                    bail!("{} has no prove_validity! rules", input.path.display())
-                }
-                ProofScope::QuickCheck => {
-                    bail!("no #[quickcheck] blocks in {}", input.path.display())
-                }
-            }
         }
         if !failures.is_empty() {
             bail!("{}", failures.join("; "));
@@ -1006,6 +1009,9 @@ fn run_quickcheck_cases(
 pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
+    if top.is_none() && invariant_name.is_none() {
+        return run_proof_targets(matches, config, ProofScope::Invariant);
+    }
     let labels = matches
         .get_one::<String>("assertions")
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
@@ -1021,9 +1027,6 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     } else {
         None
     };
-    if top.is_none() && invariant_name.is_none() {
-        return run_proof_targets(matches, config, ProofScope::Invariant);
-    }
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
@@ -1100,6 +1103,10 @@ fn run_invariant_suite(
     let results = check_invariant_suite(suite, prover, mode, depth)
         .map_err(|reason| anyhow!("{reason} in {}", path.display()))?;
     let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) = (0, 0, 0, 0, 0);
+    let suffix = labels
+        .as_ref()
+        .map(|names| format!(" [{}]", names.join(",")))
+        .unwrap_or_default();
     for case in results {
         let (status, diagnostic) = match case.result {
             Ok(InvariantResult::Proved { depth }) => {
@@ -1123,10 +1130,6 @@ fn run_invariant_suite(
                 ("ERROR".into(), Some(error))
             }
         };
-        let suffix = labels
-            .as_ref()
-            .map(|names| format!(" [{}]", names.join(",")))
-            .unwrap_or_default();
         write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
         if let Some(message) = diagnostic {
             eprintln!("{message}");
@@ -1136,7 +1139,7 @@ fn run_invariant_suite(
         "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
     ));
     if disproved + inconclusive + errors != 0 {
-        bail!("BX invariant suite did not pass");
+        bail!("BX {kind} suite did not pass");
     }
     Ok(())
 }

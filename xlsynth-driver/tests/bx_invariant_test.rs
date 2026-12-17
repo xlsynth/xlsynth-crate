@@ -1034,6 +1034,10 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
         (vec!["--test-filter=range"], "no proof targets matched"),
         (vec!["--test-filter=["], "invalid --test-filter"),
         (
+            vec!["--test-filter=unrelated)|(?:range"],
+            "invalid --test-filter",
+        ),
+        (
             vec!["--test-filter=.*", "--top=check_range"],
             "cannot be used with",
         ),
@@ -1045,24 +1049,5 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
         let (_, error) = run(dir.path(), source, command, &args, false)?;
         assert!(error.contains(expected), "{error}");
     }
-    Ok(())
-}
-
-#[test]
-fn quickcheck_filter_matches_the_full_name_before_proving() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source = r#"#[quickcheck] block fixed() -> bool { tick!(); true }
-#[quickcheck] block fixed_bad() -> bool { tick!(); false }"#;
-    let (report, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-quickcheck",
-        &["--test-filter=fixed"],
-        true,
-    )?;
-    assert_eq!(
-        report,
-        "quickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
-    );
     Ok(())
 }
