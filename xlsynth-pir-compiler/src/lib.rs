@@ -357,6 +357,8 @@ pub struct PirFunctionCompiler {
     memoized_sites: usize,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
+    // Only a direct aggregate copy supports identical input/output storage.
+    identity_input: Option<usize>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     metadata: CompiledFunctionMetadata,
@@ -589,7 +591,17 @@ impl PirFunctionCompiler {
         // SAFETY: `entrypoint_ptr` denotes the finalized function just defined
         // with the exact `NativeEntrypoint` signature above.
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
+        let identity_input = match top_plan.result_layout {
+            NativeValueLayout::Array { .. } | NativeValueLayout::Tuple { .. } => top
+                .ret_node_ref
+                .and_then(|ret| match top.get_node(ret).payload {
+                    NodePayload::Unop(Unop::Identity, arg) => top.param_index(arg),
+                    _ => top.param_index(ret),
+                }),
+            _ => None,
+        };
         Ok(Self {
+            identity_input,
             batched_sites: batches.sites,
             memoized_sites,
             _code: code,
@@ -643,11 +655,9 @@ impl PirFunctionCompiler {
     /// and writable for the result layout. Values must obey their bits-width
     /// invariants.
     ///
-    /// Generated code requires the full limb range of a wide bits result
-    /// to be disjoint from every input. The `run_native` methods check this
-    /// and return [`CompilerError::InvalidArgument`] on overlap before calling
-    /// the generated code. An aggregate identity copy permits identical
-    /// input and output storage, but not partial overlap.
+    /// The `run_native` methods reject overlapping input and output ranges
+    /// before execution. An aggregate identity copy may reuse its input
+    /// buffer exactly.
     pub unsafe fn run_native(
         &self,
         inputs: &[*const u8],
@@ -741,6 +751,20 @@ impl PirFunctionCompiler {
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
+        self.validate_buffers(inputs, output, scratch, scratch_byte_count)?;
+        // SAFETY: the caller supplies valid storage and we checked the
+        // argument ranges and scratch requirements above.
+        unsafe { self.run_bound(inputs, output, scratch, context) }
+    }
+
+    /// Validate caller-provided ranges before any result field is written.
+    fn validate_buffers(
+        &self,
+        inputs: &[*const u8],
+        output: *const u8,
+        scratch: *const u8,
+        scratch_byte_count: usize,
+    ) -> Result<(), CompilerError> {
         if inputs.len() != self.param_layouts.len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} input pointers, got {}",
@@ -748,26 +772,25 @@ impl PirFunctionCompiler {
                 inputs.len()
             )));
         }
-        if inputs
-            .iter()
-            .zip(&self.param_layouts)
-            .any(|(pointer, layout)| layout.byte_count() != 0 && pointer.is_null())
-            || (self.result_layout.byte_count() != 0 && output.is_null())
-        {
-            return Err(CompilerError::InvalidArgument(
-                "nonempty native input/output pointers must be non-null".to_string(),
-            ));
+        let size = self.result_layout.byte_count();
+        if size != 0 && output.is_null() {
+            return Err(CompilerError::InvalidArgument("null native output".into()));
         }
-        // A wide result can overwrite an input limb before a later output
-        // limb reads it. For example, an update at bit 64 consumes update[0]
-        // only after writing output[0].
-        if let NativeValueLayout::WideBits(wide) = &self.result_layout {
-            for (i, (&input, layout)) in inputs.iter().zip(&self.param_layouts).enumerate() {
-                if native_ranges_overlap(output, wide.byte_count(), input, layout.byte_count()) {
-                    return Err(CompilerError::InvalidArgument(format!(
-                        "wide result overlaps input {i}"
-                    )));
-                }
+        for (i, (&input, layout)) in inputs.iter().zip(&self.param_layouts).enumerate() {
+            if layout.byte_count() != 0 && input.is_null() {
+                return Err(CompilerError::InvalidArgument(format!(
+                    "null native input {i}"
+                )));
+            }
+            // A tuple field can overwrite an input needed by a later field.
+            // Check the whole output, including nested aggregates.
+            if input == output && self.identity_input == Some(i) {
+                continue;
+            }
+            if native_ranges_overlap(output, size, input, layout.byte_count()) {
+                return Err(CompilerError::InvalidArgument(format!(
+                    "native result overlaps input {i}"
+                )));
             }
         }
         if scratch_byte_count < self.scratch_byte_count {
@@ -784,9 +807,24 @@ impl PirFunctionCompiler {
                 self.scratch_alignment
             )));
         }
-        // SAFETY: the caller upholds the pointer and layout contract stated
-        // above; the function was finalized with this exact ABI.
+        Ok(())
+    }
+
+    /// Execute with previously checked argument, output and scratch buffers.
+    ///
+    /// # Safety
+    /// All buffers must satisfy the native ABI and be disjoint as required
+    /// by `run_native_with_scratch_and_context`.
+    unsafe fn run_bound(
+        &self,
+        inputs: &[*const u8],
+        output: *mut u8,
+        scratch: *mut u8,
+        context: &mut ExecutionContext<'_>,
+    ) -> Result<(), CompilerError> {
         let mut raw_context = context.raw_context();
+        // SAFETY: the function was finalized with this ABI and the caller
+        // guarantees the buffer contract.
         let status =
             unsafe { (self.entrypoint)(inputs.as_ptr(), output, scratch, &mut raw_context) };
         if status == 0 {
