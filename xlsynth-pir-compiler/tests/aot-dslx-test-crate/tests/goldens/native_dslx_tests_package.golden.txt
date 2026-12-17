@@ -84,8 +84,7 @@ pub mod bar {
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
                 xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-                xlsynth_pir_runtime_wide_unary_op,
+                xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
             };
 
             unsafe extern "C" {
@@ -110,7 +109,6 @@ pub mod bar {
                     xlsynth_pir_record_cover_predicate as *const () as usize,
                     xlsynth_pir_record_trace as *const () as usize,
                     xlsynth_pir_runtime_wide_binop as *const () as usize,
-                    xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                     xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                     xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                     xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -252,8 +250,7 @@ pub mod events {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -278,7 +275,6 @@ pub mod events {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -420,8 +416,7 @@ pub mod foo {
                 xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
                 xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
                 xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-                xlsynth_pir_runtime_wide_unary_op,
+                xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
             };
 
             unsafe extern "C" {
@@ -446,7 +441,6 @@ pub mod foo {
                     xlsynth_pir_record_cover_predicate as *const () as usize,
                     xlsynth_pir_record_trace as *const () as usize,
                     xlsynth_pir_runtime_wide_binop as *const () as usize,
-                    xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                     xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                     xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                     xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -613,8 +607,7 @@ pub mod frobber {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -639,7 +632,6 @@ pub mod frobber {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -901,8 +893,7 @@ pub mod gizmo_types {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -927,7 +918,6 @@ pub mod gizmo_types {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -1068,8 +1058,7 @@ pub mod invokes_and_loop {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -1094,7 +1083,6 @@ pub mod invokes_and_loop {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -1440,8 +1428,7 @@ pub mod parametric_forms {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -1466,7 +1453,6 @@ pub mod parametric_forms {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -1630,8 +1616,7 @@ pub mod parametric_imports {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -1656,7 +1641,6 @@ pub mod parametric_imports {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,
@@ -1862,8 +1846,7 @@ pub mod tuple_shapes {
             xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
             xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
             xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-            xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-            xlsynth_pir_runtime_wide_unary_op,
+            xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
         };
 
         unsafe extern "C" {
@@ -1888,7 +1871,6 @@ pub mod tuple_shapes {
                 xlsynth_pir_record_cover_predicate as *const () as usize,
                 xlsynth_pir_record_trace as *const () as usize,
                 xlsynth_pir_runtime_wide_binop as *const () as usize,
-                xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
                 xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
                 xlsynth_pir_runtime_wide_unary_op as *const () as usize,
                 xlsynth_pir_runtime_wide_mulp as *const () as usize,

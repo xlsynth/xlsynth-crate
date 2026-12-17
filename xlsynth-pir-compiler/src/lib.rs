@@ -41,8 +41,7 @@ pub use xlsynth_pir_compiler_runtime::{
 };
 use xlsynth_pir_compiler_runtime::{
     xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_dynamic_bit_slice,
-    xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
+    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp, xlsynth_pir_runtime_wide_unary_op,
 };
 
 type NativeEntrypoint = CompiledEntrypoint;
@@ -525,10 +524,6 @@ impl PirFunctionCompiler {
         builder.symbol(
             "xlsynth_pir_runtime_wide_binop",
             xlsynth_pir_runtime_wide_binop as *const u8,
-        );
-        builder.symbol(
-            "xlsynth_pir_runtime_wide_dynamic_bit_slice",
-            xlsynth_pir_runtime_wide_dynamic_bit_slice as *const u8,
         );
         builder.symbol(
             "xlsynth_pir_runtime_wide_unary_op",
@@ -3948,23 +3943,24 @@ fn lower_function(
             )?,
             NodePayload::OneHot { arg, lsb_prio } => {
                 let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
-                    lower_runtime_wide_unary_op(
+                if let NativeValueLayout::WideBits(wide) = &layout {
+                    let destination = materialized_destination(
                         builder,
-                        function,
                         *node_ref,
                         return_node,
                         output_pointer,
                         scratch_pointer,
                         scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        &values,
-                        &layout,
-                        WideUnaryOp::OneHot,
-                        usize::from(*lsb_prio),
-                    )?
+                    )?;
+                    lower_wide_one_hot(
+                        builder,
+                        destination,
+                        computed_value_for(&values, *arg)?,
+                        &arg_layout,
+                        *wide,
+                        *lsb_prio,
+                    )?;
+                    ComputedValue::Address(destination)
                 } else {
                     let result_layout = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
@@ -4581,7 +4577,6 @@ fn function_uses_runtime_bits_callback(
                 | NodePayload::ExtClz { .. }
                 | NodePayload::ExtNormalizeLeft { .. }
                 | NodePayload::ExtMaskLow { .. }
-                | NodePayload::OneHot { .. }
         );
         if !may_call_runtime {
             continue;
@@ -5476,6 +5471,57 @@ fn lower_direct_decode(
             "decode result is not bits-typed".into(),
         )),
     }
+}
+
+/// Isolate one bit per limb, allowing only the first nonzero limb in priority
+/// order to contribute. The extra output bit reports an all-zero input.
+fn lower_wide_one_hot(
+    builder: &mut FunctionBuilder<'_>,
+    destination: Value,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    result_layout: WideBitsLayout,
+    lsb_prio: bool,
+) -> Result<(), CompilerError> {
+    let input_bits = bits_bit_count(input_layout)?;
+    let limbs = input_bits.div_ceil(64);
+    let last_limb = result_layout.limb_count - 1;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut seen = zero;
+    let mut high = zero;
+    for i in 0..limbs {
+        let limb = if lsb_prio { i } else { limbs - 1 - i };
+        let word = load_raw_bits_limb(builder, input.clone(), input_layout, limb)?;
+        let mask = if lsb_prio {
+            // x & -x isolates the lowest set bit.
+            builder.ins().ineg(word)
+        } else {
+            // CLIF masks shift counts, so clz(0) shifts by zero. ANDing
+            // with the input below also clears the result in that case.
+            let top = builder.ins().iconst(types::I64, i64::MIN);
+            let leading = builder.ins().clz(word);
+            builder.ins().ushr(top, leading)
+        };
+        let isolated = builder.ins().band(word, mask);
+        let first = builder.ins().icmp_imm(IntCC::Equal, seen, 0);
+        let selected = builder.ins().select(first, isolated, zero);
+        seen = builder.ins().bor(seen, word);
+        if limb == last_limb {
+            high = selected;
+        } else {
+            store_wide_limb(builder, destination, result_layout, limb, selected);
+        }
+    }
+
+    // The sentinel shares the high result limb with data unless the input
+    // fills a whole number of limbs, in which case high is still zero.
+    let empty = builder.ins().icmp_imm(IntCC::Equal, seen, 0);
+    let sentinel = builder
+        .ins()
+        .iconst(types::I64, (1u64 << (input_bits % 64)) as i64);
+    let last = builder.ins().select(empty, sentinel, high);
+    store_wide_limb(builder, destination, result_layout, last_limb, last);
+    Ok(())
 }
 
 fn lower_wide_bitwise_unop(
