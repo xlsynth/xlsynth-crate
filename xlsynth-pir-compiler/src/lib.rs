@@ -3324,16 +3324,36 @@ fn lower_function(
                 )?;
                 ComputedValue::Address(destination)
             }
+            NodePayload::Binop(op @ (Binop::Shll | Binop::Shrl | Binop::Shra), lhs, rhs)
+                if is_wide_bits(&layout)
+                    || is_wide_bits(&NativeValueLayout::from_type(
+                        &function.get_node(*rhs).ty,
+                    )?) =>
+            {
+                let count_layout = NativeValueLayout::from_type(&function.get_node(*rhs).ty)?;
+                let offset = lower_dynamic_bit_offset(
+                    builder,
+                    computed_value_for(&values, *rhs)?,
+                    &count_layout,
+                    bits_bit_count(&layout)?,
+                )?;
+                lower_limb_shift(
+                    builder,
+                    computed_value_for(&values, *lhs)?,
+                    &layout,
+                    &layout,
+                    offset,
+                    *op,
+                    node_destination,
+                )?
+            }
             NodePayload::Binop(
                 op @ (Binop::Umul
                 | Binop::Smul
                 | Binop::Udiv
                 | Binop::Sdiv
                 | Binop::Umod
-                | Binop::Smod
-                | Binop::Shll
-                | Binop::Shrl
-                | Binop::Shra),
+                | Binop::Smod),
                 lhs,
                 rhs,
             ) if is_wide_bits(&layout)
@@ -3347,9 +3367,6 @@ fn lower_function(
                     Binop::Sdiv => WideBinaryOp::Sdiv,
                     Binop::Umod => WideBinaryOp::Umod,
                     Binop::Smod => WideBinaryOp::Smod,
-                    Binop::Shll => WideBinaryOp::Shll,
-                    Binop::Shrl => WideBinaryOp::Shrl,
-                    Binop::Shra => WideBinaryOp::Shra,
                     _ => unreachable!("wide runtime binop branch"),
                 };
                 lower_runtime_wide_binop(
@@ -4468,10 +4485,7 @@ fn function_uses_runtime_bits_callback(
                     | Binop::Umod
                     | Binop::Smod
                     | Binop::Umulp
-                    | Binop::Smulp
-                    | Binop::Shll
-                    | Binop::Shrl
-                    | Binop::Shra,
+                    | Binop::Smulp,
                 _,
                 _
             )
@@ -4958,6 +4972,19 @@ fn load_dynamic_zero_limb(
     limb: Value,
     offset_in_bounds: Value,
 ) -> Result<Value, CompilerError> {
+    load_dynamic_limb(builder, input, input_layout, limb, offset_in_bounds, None)
+}
+
+/// Load only from valid addresses, extending the top partial limb as well
+/// as out-of-range limbs when an arithmetic shift supplies a sign fill.
+fn load_dynamic_limb(
+    builder: &mut FunctionBuilder<'_>,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    limb: Value,
+    offset_in_bounds: Value,
+    sign_fill: Option<Value>,
+) -> Result<Value, CompilerError> {
     let limb_count = bits_limb_count(input_layout)?;
     let limb_is_in_bounds =
         builder
@@ -4985,8 +5012,20 @@ fn load_dynamic_zero_limb(
             ));
         }
     };
-    let zero = builder.ins().iconst(types::I64, 0);
-    Ok(builder.ins().select(valid, raw, zero))
+    let fill = sign_fill.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+    let raw = if let (Some(sign), NativeValueLayout::WideBits(wide)) = (sign_fill, input_layout)
+        && !wide.bit_count.is_multiple_of(LIMB_BITS)
+    {
+        let last = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, limb, (limb_count - 1) as i64);
+        let padding = builder.ins().band_imm(sign, !wide.high_mask() as i64);
+        let extended = builder.ins().bor(raw, padding);
+        builder.ins().select(last, extended, raw)
+    } else {
+        raw
+    };
+    Ok(builder.ins().select(valid, raw, fill))
 }
 
 /// Shift the update and its write mask together. Each destination word gets
@@ -6092,6 +6131,94 @@ fn lower_count_result<'a>(
     })
 }
 
+/// Shift an arbitrary-width value by whole limbs and then by the remaining
+/// bits. Normalization can also widen or narrow the result of a left shift.
+fn lower_limb_shift<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    result_layout: &NativeValueLayout,
+    offset: DynamicBitOffset,
+    op: Binop,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let signed = op == Binop::Shra;
+    let fill = if signed {
+        let negative = bit_sign_condition(builder, input.clone(), input_layout)?;
+        let ones = builder.ins().iconst(types::I64, -1);
+        builder.ins().select(negative, ones, zero)
+    } else {
+        zero
+    };
+
+    if result_layout.as_scalar().is_some() {
+        // A scalar shifted by a wide count still needs the full range check.
+        return lower_bits_from_limbs(builder, result_layout, destination, |builder, _| {
+            let word = load_extended_bits_limb(builder, input.clone(), input_layout, 0, signed)?;
+            let shifted = match op {
+                Binop::Shll => builder.ins().ishl(word, offset.low_bits),
+                Binop::Shrl => builder.ins().ushr(word, offset.low_bits),
+                Binop::Shra => builder.ins().sshr(word, offset.low_bits),
+                _ => unreachable!("expected a shift"),
+            };
+            Ok(builder.ins().select(offset.in_bounds, shifted, fill))
+        });
+    }
+
+    let wide = expect_wide_layout(result_layout)?;
+    let destination = destination(builder)?;
+    let whole = builder
+        .ins()
+        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
+    let part = builder
+        .ins()
+        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let aligned = builder.ins().icmp_imm(IntCC::Equal, part, 0);
+    let reverse = builder.ins().irsub_imm(part, LIMB_BITS as i64);
+    let left = op == Binop::Shll;
+    // Walk in the shift direction so each adjacent word is loaded only once.
+    let mut previous = fill;
+    for step in 0..wide.limb_count {
+        let limb = if left {
+            step
+        } else {
+            wide.limb_count - 1 - step
+        };
+        let index = if left {
+            // Unsigned underflow denotes a word below the input.
+            builder.ins().irsub_imm(whole, limb as i64)
+        } else {
+            builder.ins().iadd_imm(whole, limb as i64)
+        };
+        let word = load_dynamic_limb(
+            builder,
+            input.clone(),
+            input_layout,
+            index,
+            offset.in_bounds,
+            signed.then_some(fill),
+        )?;
+        let (main, spill) = if left {
+            (
+                builder.ins().ishl(word, part),
+                builder.ins().ushr(previous, reverse),
+            )
+        } else {
+            (
+                builder.ins().ushr(word, part),
+                builder.ins().ishl(previous, reverse),
+            )
+        };
+        // CLIF masks the shift count, so a shift by 64 would keep the spill.
+        let spill = builder.ins().select(aligned, zero, spill);
+        let value = builder.ins().bor(main, spill);
+        store_wide_limb(builder, destination, wide, limb, value);
+        previous = word;
+    }
+    Ok(ComputedValue::Address(destination))
+}
+
 /// Shift by the leading-zero count plus the static offset. The optional
 /// second field receives the original count, without the offset.
 fn lower_ext_normalize_left<'a>(
@@ -6114,41 +6241,32 @@ fn lower_ext_normalize_left<'a>(
         _ => (layout, None),
     };
     let width = bits_bit_count(normalized_layout)?;
-    let zero = builder.ins().iconst(types::I64, 0);
-    let shift = builder.ins().iadd_imm(clz, shift_offset.min(width) as i64);
-    let whole = builder.ins().ushr_imm(shift, 6);
-    let part = builder.ins().band_imm(shift, 63);
-    let aligned = builder.ins().icmp_imm(IntCC::Equal, part, 0);
-    let reverse = builder.ins().irsub_imm(part, 64);
+    let low_bits = builder.ins().iadd_imm(clz, shift_offset.min(width) as i64);
     let in_bounds = builder
         .ins()
-        .icmp_imm(IntCC::UnsignedLessThan, shift, width as i64);
-    let mut previous = zero;
-    let next_word = |builder: &mut FunctionBuilder<'a>, limb: usize| {
-        if normalized_layout.as_scalar().is_some() {
-            // A scalar result only needs the low input word.
-            let word = load_raw_bits_limb(builder, input.clone(), input_layout, 0)?;
-            let shifted = builder.ins().ishl(word, shift);
-            return Ok(builder.ins().select(in_bounds, shifted, zero));
-        }
-        // Unsigned subtraction underflows below the input. The checked
-        // load supplies zero there and above the last input word.
-        let index = builder.ins().irsub_imm(whole, limb as i64);
-        let word = load_dynamic_zero_limb(builder, input.clone(), input_layout, index, in_bounds)?;
-        let low = builder.ins().ushr(previous, reverse);
-        let low = builder.ins().select(aligned, zero, low);
-        let high = builder.ins().ishl(word, part);
-        previous = word;
-        Ok(builder.ins().bor(high, low))
-    };
+        .icmp_imm(IntCC::UnsignedLessThan, low_bits, width as i64);
+    let value = lower_limb_shift(
+        builder,
+        input,
+        input_layout,
+        normalized_layout,
+        DynamicBitOffset {
+            low_bits,
+            in_bounds,
+        },
+        Binop::Shll,
+        |builder| match tuple {
+            Some((_, pointer)) => Ok(pointer),
+            None => destination(builder),
+        },
+    )?;
     if let Some((base, pointer)) = tuple {
-        let value = lower_bits_from_limbs(builder, normalized_layout, |_| Ok(pointer), next_word)?;
         if normalized_layout.as_scalar().is_some() {
             store_value_to_storage(builder, pointer, value, normalized_layout)?;
         }
         Ok(ComputedValue::Address(base))
     } else {
-        lower_bits_from_limbs(builder, normalized_layout, destination, next_word)
+        Ok(value)
     }
 }
 

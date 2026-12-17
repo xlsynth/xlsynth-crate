@@ -285,8 +285,11 @@ Main additional failure modes surfaced:
 - Incorrect little-endian `u64` limb storage or high-limb masking.
 - Incorrect direct limb lowering for wide bitwise, comparison, slice, concat,
   selection, or add-family operations.
-- Incorrect runtime-helper semantics for wide multiply, divide, shifts,
-  dynamic bit updates, encoding operations, or extension operations.
+- Incorrect cross-limb shifts, sign fill, or overshift handling when the
+  value or shift amount is wider than 64 bits.
+- Incorrect direct lowering of dynamic bit updates, encoding, or extensions.
+- Incorrect runtime-helper semantics for wide multiply, partial products,
+  division, or remainder.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.
 
