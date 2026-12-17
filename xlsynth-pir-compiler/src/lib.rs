@@ -3516,15 +3516,25 @@ fn lower_function(
                         node.text_id
                     )));
                 }
-                if let NativeValueLayout::WideBits(wide) = &layout {
-                    let destination = materialized_destination(
+                // A whole-limb slice needs no shift or mask. Parameters
+                // and call results live for the entire invocation. Other
+                // sources may be recycled as soon as this node finishes.
+                if *width > LIMB_BITS
+                    && width.is_multiple_of(LIMB_BITS)
+                    && start.is_multiple_of(LIMB_BITS)
+                    && matches!(
+                        function.get_node(*arg).payload,
+                        NodePayload::Param | NodePayload::Invoke { .. }
+                    )
+                {
+                    let base = expect_address(computed_value_for(&values, *arg)?)?;
+                    ComputedValue::Address(pointer_at_offset(
                         builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                    )?;
+                        base,
+                        *start / u8::BITS as usize,
+                    ))
+                } else if let NativeValueLayout::WideBits(wide) = &layout {
+                    let destination = node_destination(builder)?;
                     lower_wide_static_slice(
                         builder,
                         destination,
@@ -5618,50 +5628,50 @@ fn lower_wide_concat(
     values: &[Option<ComputedValue>],
     result_layout: WideBitsLayout,
 ) -> Result<(), CompilerError> {
-    write_zero_value_to_storage(
-        builder,
-        destination,
-        &NativeValueLayout::WideBits(result_layout),
-    )?;
+    // Concat lists the high bits first. Walk from the low end and keep
+    // the unfinished limb in SSA so we only write each output word once.
     let mut offset = 0usize;
+    let mut pending = None;
     for arg in args.iter().rev() {
-        let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-        let arg_width = bits_bit_count(&arg_layout)?;
-        let arg_value = computed_value_for(values, *arg)?;
-        for source_limb in 0..arg_width.div_ceil(64) {
-            let value = load_raw_bits_limb(builder, arg_value.clone(), &arg_layout, source_limb)?;
-            let destination_limb = (offset / 64) + source_limb;
-            let shift = offset % 64;
-            if destination_limb < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb);
-                let positioned = if shift == 0 {
-                    value
-                } else {
-                    builder.ins().ishl_imm(value, shift as i64)
-                };
-                let combined = builder.ins().bor(current, positioned);
+        let layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+        let width = bits_bit_count(&layout)?;
+        let source = computed_value_for(values, *arg)?;
+        for limb in 0..width.div_ceil(LIMB_BITS) {
+            let value = load_raw_bits_limb(builder, source.clone(), &layout, limb)?;
+            let shift = offset % LIMB_BITS;
+            let word = if let Some(low) = pending {
+                let high = builder.ins().ishl_imm(value, shift as i64);
+                builder.ins().bor(low, high)
+            } else {
+                value
+            };
+
+            let bits = (width - limb * LIMB_BITS).min(LIMB_BITS);
+            let end = shift + bits;
+            pending = if end < LIMB_BITS {
+                Some(word)
+            } else {
                 store_wide_limb(
                     builder,
                     destination,
                     result_layout,
-                    destination_limb,
-                    combined,
+                    offset / LIMB_BITS,
+                    word,
                 );
-            }
-            if shift != 0 && destination_limb + 1 < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb + 1);
-                let positioned = builder.ins().ushr_imm(value, (64 - shift) as i64);
-                let combined = builder.ins().bor(current, positioned);
-                store_wide_limb(
-                    builder,
-                    destination,
-                    result_layout,
-                    destination_limb + 1,
-                    combined,
-                );
-            }
+                // Only a crossing operand contributes bits to the next word.
+                (end > LIMB_BITS).then(|| builder.ins().ushr_imm(value, (LIMB_BITS - shift) as i64))
+            };
+            offset += bits;
         }
-        offset += arg_width;
+    }
+    if let Some(word) = pending {
+        store_wide_limb(
+            builder,
+            destination,
+            result_layout,
+            offset / LIMB_BITS,
+            word,
+        );
     }
     if offset != result_layout.bit_count {
         return Err(CompilerError::InvalidFunction(

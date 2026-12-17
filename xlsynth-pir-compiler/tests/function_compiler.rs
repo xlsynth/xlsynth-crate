@@ -2450,6 +2450,28 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> (bits[129], bits[
 }
 
 #[test]
+fn concat_packs_aligned_slices_across_word_boundaries() {
+    // The parameter can be borrowed, but the inverted value lives in
+    // scratch. The low tag forces both slices across word boundaries.
+    assert_matches_evaluator(
+        r#"package test
+
+fn f(x: bits[192] id=1, y: bits[192] id=2, tag: bits[3] id=3) -> bits[259] {
+  high: bits[128] = bit_slice(x, start=64, width=128, id=4)
+  inverted: bits[192] = not(y, id=5)
+  low: bits[128] = bit_slice(inverted, start=0, width=128, id=6)
+  ret result: bits[259] = concat(high, low, tag, id=7)
+}
+"#,
+        &[vec![
+            wide_bits("bits[192]:0x1234_5678_9abc_def0_0000_0000_0000_0000"),
+            wide_bits("bits[192]:0xfedc_ba98_7654_3210"),
+            bits(3, 5),
+        ]],
+    );
+}
+
+#[test]
 fn wide_runtime_backed_operations_match_evaluator() {
     assert_matches_evaluator(
         r#"package test
