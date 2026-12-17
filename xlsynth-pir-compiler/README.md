@@ -26,6 +26,13 @@ outputs using `output(index)`. To bind a caller's port order once, use
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
+A prepared instance can reuse the last result of an expensive, pure call
+when all its input bits match. For a bit-sliced map the comparison covers
+one group of up to 64 lanes at a time. The block still advances on every
+tick. Calls that can emit an event always run. Entries use at most 1 MiB
+per instance and stay out of snapshots because they depend only on their
+arguments.
+
 By default, assertions are checked even on reset edges. Call
 `tick_without_assertions(&inputs)` on an edge where the testbench masks
 hardware assertions. This also masks assertions in callees. Conflicting writes,

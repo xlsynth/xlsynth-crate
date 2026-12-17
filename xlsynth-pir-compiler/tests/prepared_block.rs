@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_pir::IrValue;
+use std::fmt::Write;
+
 use xlsynth_pir::block_eval::{BlockEvalError, BlockValueKind, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::CompilerError;
 use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError};
 
@@ -250,4 +252,59 @@ top block dut(clk: clock, i: bits[2], out: bits[8]) {
         instance.output(0).unwrap(),
         IrValue::make_ubits(8, 0).unwrap()
     );
+}
+
+#[test]
+fn memoization_checks_every_argument_and_preserves_covers() {
+    for with_cover in [false, true] {
+        let mut ir = String::from(
+            r#"package design
+fn mix(x: bits[129] id=1, y: bits[64] id=2) -> bits[64] {
+  v0: bits[64] = bit_slice(x, start=65, width=64, id=3)
+"#,
+        );
+        if with_cover {
+            ir.push_str(
+                r#"  flag: bits[1] = bit_slice(y, start=0, width=1, id=4)
+  hit: () = cover(flag, label="sample", id=5)
+"#,
+            );
+        }
+        // Keep the body above the cost threshold with and without the cover.
+        for i in 1..=256 {
+            writeln!(ir, "  v{i}: bits[64] = add(v{}, y, id={})", i - 1, i + 5).unwrap();
+        }
+        ir.push_str(
+            r#"  ret result: bits[64] = add(v256, y, id=262)
+}
+top block dut(clk: clock, x: bits[129], y: bits[64], q: bits[64]) {
+  x: bits[129] = input_port(name=x, id=263)
+  y: bits[64] = input_port(name=y, id=264)
+  result: bits[64] = invoke(x, y, to_apply=mix, id=265)
+  q: () = output_port(result, name=q, id=266)
+}"#,
+        );
+        let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let block = CompiledBlock::compile(&package, "dut").unwrap();
+        if let Some(count) = block.memoized_sites() {
+            assert_eq!(count, usize::from(!with_cover));
+        }
+        let mut instance = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+        for (high, y) in [(0, 1), (0, 1), (1, 1), (1, 3), (1, 3)] {
+            let mut bytes = [0; 17];
+            bytes[16] = high;
+            let x = IrValue::Bits(IrBits::from_le_bytes(129, &bytes).unwrap());
+            let edge = instance
+                .tick(&[x, IrValue::make_ubits(64, y).unwrap()])
+                .unwrap();
+            if with_cover {
+                assert!(matches!(&edge.cover_counts[..], [hit] if hit.count == 1));
+            }
+            let expected = (u64::from(high) << 63) + 257 * y;
+            assert_eq!(
+                instance.output(0).unwrap(),
+                IrValue::make_ubits(64, expected).unwrap()
+            );
+        }
+    }
 }

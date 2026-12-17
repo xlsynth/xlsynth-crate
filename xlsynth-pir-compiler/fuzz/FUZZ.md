@@ -311,6 +311,20 @@ clock. This exercises the native packing and unpacking that the
 [direct map proof](#direct-maps) trusts. A 67-lane block, for example,
 must put the last three results back in the correct lanes.
 
+## `fuzz_pir_memo_eval_equiv`
+
+From `xlsynth-pir-compiler`, run
+
+```bash
+cargo +nightly fuzz run --sanitizer none fuzz_pir_memo_eval_equiv -- -max_len=8
+```
+
+Generate a pure function large enough to memoize and call it both directly
+and in a map of 64 to 129 lanes. Every operation is invertible so a stale
+result is visible at the output. Check the compiled block against the PIR
+interpreter on repeated clocks and on changes to one scalar or lane. On
+supported hosts, require both sites to use memoization.
+
 ## `fuzz_pir_block_compiler_eval_equiv`
 
 Run from `xlsynth-pir-compiler`.

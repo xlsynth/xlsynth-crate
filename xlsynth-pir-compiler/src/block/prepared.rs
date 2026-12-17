@@ -85,6 +85,9 @@ pub struct PreparedBlockInstance<'block> {
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
     fields: &'block [NativeTupleFieldLayout],
+    // The JIT keeps memoized arguments and results past the temporary region.
+    // Zeroed validity bytes make the first access miss, even for all-zero
+    // inputs.
     scratch: Vec<u64>,
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,

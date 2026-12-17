@@ -1090,6 +1090,14 @@ argument packing and result order, including partial batches. On hosts that
 support bit-slicing, falling back to scalar calls fails the test.
 [Run the batch target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_batch_eval_equiv).
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_memo_eval_equiv.rs
+
+Compare memoized scalar calls and bit-sliced maps against the PIR interpreter
+across ticks and settles. Exercise a cold zero key, repeated inputs and changes
+in individual lanes, including the final partial group.
+
+[Run the memoization target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_memo_eval_equiv).
+
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
 
 Runs random PIR blocks through Cranelift and the PIR block interpreter with
