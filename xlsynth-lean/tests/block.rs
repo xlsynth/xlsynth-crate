@@ -346,7 +346,10 @@ example (q : State) (x : Input) : (reset q x).next.noConfusion = 1 := rfl
 // A port named mk must remain distinct from the constructor and from ports
 // with trailing underscores when proofs construct and observe an input.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn qualified_constructors_preserve_port_projections() {
     let package = Parser::new(
         r#"package ports
