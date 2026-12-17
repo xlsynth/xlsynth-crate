@@ -701,6 +701,41 @@ fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
 }
 
 #[test]
+fn native_wide_slice_update_rejects_overlap_before_writing() {
+    let compiler = compile(
+        r#"package test
+
+fn f(x: bits[128] id=1, start: bits[128] id=2, update: bits[128] id=3, empty: bits[0] id=4) -> bits[128] {
+  ret result: bits[128] = bit_slice_update(x, start, update, id=5)
+}
+"#,
+    );
+    // Leave a word before each input so the result can overlap either
+    // end of that input without touching another.
+    let mut words = [0u64, 11, 22, 0, 64, 0, 0, 33, 44, 0, 0];
+    let before = words;
+    let base = words.as_mut_ptr();
+    let at = |i| base.wrapping_add(i).cast::<u8>();
+    let inputs: [*const u8; 4] = [at(1), at(4), at(7), at(9)];
+
+    for i in 0..9 {
+        // SAFETY: all pointers address aligned storage of the required
+        // size. The native boundary rejects overlap before entering the JIT.
+        let result = unsafe { compiler.run_native(&inputs, at(i)) };
+        assert!(
+            matches!(result, Err(CompilerError::InvalidArgument(_))),
+            "word {i}: {result:?}"
+        );
+        assert_eq!(words, before);
+    }
+
+    // SAFETY: the output starts just past the replacement. The empty
+    // input at the same address occupies no bytes.
+    unsafe { compiler.run_native(&inputs, at(9)).unwrap() };
+    assert_eq!(words[9..], [11, 33]);
+}
+
+#[test]
 fn native_aggregate_copy_allows_exact_input_output_aliasing() {
     let compiler = compile(
         r#"package test
