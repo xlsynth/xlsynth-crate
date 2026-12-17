@@ -9,15 +9,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
+use regex::Regex;
 use xlsynth::dslx;
 use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
-    SourceTracking, compile_source_file_with_import_paths, empty_package,
-    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
-    prepare_selected_invariant_proofs, run_tests_with_options,
+    BlockBackend, BxProofKind, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions,
+    ResetBehavior, SourceTracking, compile_source_file_with_import_paths, empty_package,
+    prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
+    run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -272,9 +273,18 @@ pub fn bx2ir_command() -> Command {
         )
 }
 
+fn test_filter_arg() -> Arg {
+    Arg::new("test-filter")
+        .long("test-filter")
+        .visible_alias("test_filter")
+        .value_name("REGEX")
+        .help("Select proof targets whose full source name matches the regular expression")
+}
+
 pub fn bx_prove_validity_command() -> Command {
     let command = add_bx_source_args(
         Command::new("bx-prove-validity")
+            .arg(test_filter_arg().conflicts_with("top"))
             .about("Checks observable output agreement by k-induction or bounded model checking"),
     )
     .arg(
@@ -292,6 +302,7 @@ pub fn bx_prove_validity_command() -> Command {
 
 pub fn bx_prove_quickcheck_command() -> Command {
     let command = Command::new("bx-prove-quickcheck")
+        .arg(test_filter_arg())
         .about("Proves clocked QuickCheck properties over their bounded tick schedules");
     add_bx_source_args(command)
         .arg(crate::solver_arg_with_toolchain(
@@ -311,8 +322,8 @@ fn time_limit_arg() -> Arg {
 
 pub fn bx_prove_invariant_command() -> Command {
     let command = add_bx_source_args(
-        Command::new("bx-prove-invariant")
-            .about("Checks BX invariants or inline block assertions by k-induction or bounded model checking"),
+        Command::new("bx-prove-invariant").arg(test_filter_arg().conflicts_with_all(["top", "invariant"]))
+            .about("Checks BX invariants and inline block assertions by k-induction or bounded model checking"),
     )
     .arg(
         Arg::new("top")
@@ -344,11 +355,7 @@ pub fn bx_prove_invariant_command() -> Command {
             .help("Read an induction tactic for the selected invariant from a JSON file"),
     )
     .arg(
-        Arg::new("engine")
-            .long("engine")
-            .value_parser(["bitwuzla"])
-            .default_value("bitwuzla")
-            .help("Proof engine"),
+        crate::solver_arg_with_toolchain("SMT solver for the proof", false).visible_alias("engine"),
     );
     invariant_args(command)
 }
@@ -792,6 +799,9 @@ fn bx_prover(matches: &ArgMatches) -> Result<Box<dyn xlsynth_prover::prover::Pro
 }
 
 pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    if !matches.contains_id("top") {
+        return run_proof_targets(matches, config, ProofScope::Validity);
+    }
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let suite = xlsynth_bx::prepare_validity_proof(
@@ -820,9 +830,41 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
 
 /// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    run_proof_targets(matches, config, ProofScope::QuickCheck)
+}
+
+/// Proof families selected by each command before applying the name filter.
+#[derive(Clone, Copy)]
+enum ProofScope {
+    Invariant,
+    Validity,
+    QuickCheck,
+}
+
+impl ProofScope {
+    fn includes(self, kind: BxProofKind) -> bool {
+        match self {
+            Self::Invariant => matches!(kind, BxProofKind::Invariant | BxProofKind::Assertions),
+            Self::Validity => kind == BxProofKind::Validity,
+            Self::QuickCheck => kind == BxProofKind::QuickCheck,
+        }
+    }
+}
+
+/// Run every nonempty group even when an earlier group fails.
+fn run_proof_targets(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    scope: ProofScope,
+) -> Result<()> {
+    let filter = matches
+        .get_one::<String>("test-filter")
+        .map(|pattern| Regex::new(&format!(r"\A(?:{pattern})\z")))
+        .transpose()
+        .context("invalid --test-filter regular expression")?;
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
-        let suite = prepare_quickcheck_proofs(
+        let all = xlsynth_bx::prepare_proof_targets(
             &input.source,
             input.path,
             input.package,
@@ -832,78 +874,131 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             },
             &input.imports,
             input.warnings_as_errors,
+            |kind, name| scope.includes(kind) && filter.as_ref().is_none_or(|re| re.is_match(name)),
         )
         .map_err(anyhow::Error::msg)?;
-        for warning in suite.warnings {
+        for warning in all.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        if suite.properties.is_empty() {
-            bail!("no #[quickcheck] blocks in {}", input.path.display());
-        }
-        let mut proved = 0;
-        let mut disproved = 0;
-        let mut inconclusive = 0;
-        let mut errors = 0;
-        for case in suite.properties {
-            let property = match case.proof {
-                Ok(property) => property,
-                Err(diagnostic) => {
-                    inconclusive += 1;
-                    write_stdout_line(&format!("quickcheck {} ... INCONCLUSIVE", case.name));
-                    eprintln!("{diagnostic}");
-                    continue;
-                }
+        let mut failures = Vec::new();
+        let mut total = all.quickchecks.len();
+        for (kind, properties) in [
+            ("invariant", all.invariants),
+            ("block assertions", all.assertions),
+            ("validity", all.validity),
+        ] {
+            if properties.is_empty() {
+                continue;
+            }
+            total += properties.len();
+            let suite = xlsynth_bx::BxInvariantSuite {
+                properties,
+                warnings: vec![],
             };
-            let result = match property.package.get_top_fn() {
-                Some(top) => {
-                    prover.prove_ir_fn_quickcheck(&ProverFn::new(top, Some(&property.package)))
-                }
-                None => BoolPropertyResult::Error("proof package has no top function".into()),
-            };
-            let (status, diagnostic) = match result {
-                BoolPropertyResult::Proved => {
-                    proved += 1;
-                    ("proved", None)
-                }
-                BoolPropertyResult::Disproved { inputs, .. } => {
-                    let inputs: Vec<_> = inputs.into_iter().map(|input| input.value).collect();
-                    match property.replay(&inputs) {
-                        Ok(trace) => {
-                            disproved += 1;
-                            ("DISPROVED", Some(trace))
-                        }
-                        Err(error) => {
-                            errors += 1;
-                            (
-                                "ERROR",
-                                Some(format!("counterexample replay failed: {error}")),
-                            )
-                        }
-                    }
-                }
-                BoolPropertyResult::Inconclusive(reason) => {
-                    inconclusive += 1;
-                    ("INCONCLUSIVE", Some(reason))
-                }
-                BoolPropertyResult::Error(error)
-                | BoolPropertyResult::ToolchainDisproved(error) => {
-                    errors += 1;
-                    ("ERROR", Some(error))
-                }
-            };
-            write_stdout_line(&format!("quickcheck {} ... {status}", case.name));
-            if let Some(message) = diagnostic {
-                eprintln!("{message}");
+            if let Err(error) =
+                run_invariant_suite(matches, input.path, suite, prover.as_ref(), kind, None)
+            {
+                failures.push(format!("{kind}: {error}"));
             }
         }
-        write_stdout_line(&format!(
-            "{proved} proved; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
-        ));
-        if disproved + inconclusive + errors != 0 {
-            bail!("BX QuickCheck proof suite did not pass");
+        if !all.quickchecks.is_empty()
+            && let Err(error) = run_quickcheck_cases(all.quickchecks, prover.as_ref())
+        {
+            failures.push(error.to_string());
+        }
+        if total == 0 {
+            if let Some(pattern) = matches.get_one::<String>("test-filter") {
+                bail!(
+                    "no proof targets matched --test-filter '{pattern}' in {}",
+                    input.path.display()
+                );
+            }
+            match scope {
+                ProofScope::Invariant => bail!(
+                    "no #[invariant] blocks or inline assertion targets in {}",
+                    input.path.display()
+                ),
+                ProofScope::Validity => {
+                    bail!("{} has no prove_validity! rules", input.path.display())
+                }
+                ProofScope::QuickCheck => {
+                    bail!("no #[quickcheck] blocks in {}", input.path.display())
+                }
+            }
+        }
+        if !failures.is_empty() {
+            bail!("{}", failures.join("; "));
         }
         Ok(())
     })
+}
+
+fn run_quickcheck_cases(
+    properties: Vec<xlsynth_bx::BxProofCase>,
+    prover: &dyn xlsynth_prover::prover::Prover,
+) -> Result<()> {
+    let mut proved = 0;
+    let mut disproved = 0;
+    let mut inconclusive = 0;
+    let mut errors = 0;
+    for case in properties {
+        let property = match case.proof {
+            Ok(property) => property,
+            Err(diagnostic) => {
+                inconclusive += 1;
+                write_stdout_line(&format!("quickcheck {} ... INCONCLUSIVE", case.name));
+                eprintln!("{diagnostic}");
+                continue;
+            }
+        };
+        let result = match property.package.get_top_fn() {
+            Some(top) => {
+                prover.prove_ir_fn_quickcheck(&ProverFn::new(top, Some(&property.package)))
+            }
+            None => BoolPropertyResult::Error("proof package has no top function".into()),
+        };
+        let (status, diagnostic) = match result {
+            BoolPropertyResult::Proved => {
+                proved += 1;
+                ("proved", None)
+            }
+            BoolPropertyResult::Disproved { inputs, .. } => {
+                let inputs: Vec<_> = inputs.into_iter().map(|input| input.value).collect();
+                match property.replay(&inputs) {
+                    Ok(trace) => {
+                        disproved += 1;
+                        ("DISPROVED", Some(trace))
+                    }
+                    Err(error) => {
+                        errors += 1;
+                        (
+                            "ERROR",
+                            Some(format!("counterexample replay failed: {error}")),
+                        )
+                    }
+                }
+            }
+            BoolPropertyResult::Inconclusive(reason) => {
+                inconclusive += 1;
+                ("INCONCLUSIVE", Some(reason))
+            }
+            BoolPropertyResult::Error(error) | BoolPropertyResult::ToolchainDisproved(error) => {
+                errors += 1;
+                ("ERROR", Some(error))
+            }
+        };
+        write_stdout_line(&format!("quickcheck {} ... {status}", case.name));
+        if let Some(message) = diagnostic {
+            eprintln!("{message}");
+        }
+    }
+    write_stdout_line(&format!(
+        "{proved} proved; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
+    ));
+    if disproved + inconclusive + errors != 0 {
+        bail!("BX QuickCheck proof suite did not pass");
+    }
+    Ok(())
 }
 
 /// Check invariants or inline assertions and distinguish reachable failures
@@ -926,19 +1021,10 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     } else {
         None
     };
-    let choice = matches
-        .get_one::<String>("engine")
-        .expect("clap supplies a default engine")
-        .parse::<SolverChoice>()
-        .map_err(anyhow::Error::msg)?;
-    let prover = prover_for_choice_with_limits(
-        choice,
-        None,
-        SolverLimits {
-            time_limit_per_ms: matches.get_one::<u64>("time-limit-ms").copied(),
-            ..Default::default()
-        },
-    );
+    if top.is_none() && invariant_name.is_none() {
+        return run_proof_targets(matches, config, ProofScope::Invariant);
+    }
+    let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
             active_low: matches.get_flag("reset-active-low"),

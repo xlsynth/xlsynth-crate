@@ -40,8 +40,8 @@ pub use parser::outline::{
 };
 pub use parser::parse_module;
 pub use test_runner::invariant::{
-    BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
-    prepare_block_assertion_proof, prepare_invariant_proofs,
+    BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite, BxProofKind,
+    BxProofTargets, prepare_block_assertion_proof, prepare_invariant_proofs, prepare_proof_targets,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
     prepare_validity_proof,
 };

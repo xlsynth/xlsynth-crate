@@ -141,6 +141,21 @@ block observe(clk, rst, enable: bool) -> bool {
         bounded,
         "block assertions wrapper ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
     );
+    // The imported child contributes to the wrapper, not a separate entry
+    // point.
+    let (all, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-invariant",
+        &["--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        all,
+        format!(
+            "invariant observe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n{bounded}"
+        )
+    );
     for selection in ["--top=wrapper", "--invariant=observe"] {
         for mode in ["--mode=bmc", "--mode=induction"] {
             let (report, trace) = run(
@@ -982,5 +997,72 @@ block guarded(clk, i: u2) -> u8 {
         );
         assert!(trace.contains("node 3=bits[8]:"), "{trace}");
     }
+    Ok(())
+}
+
+#[test]
+fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block check_range(x: u8) -> u8 {
+    assert!(x < u8:10);
+    x
+}
+#[invariant] block unrelated_property(clk, x: u8) -> bool {
+    (x % u8:10) < u8:10
+}"#;
+    let command = "bx-prove-invariant";
+    let invariant = "invariant unrelated_property ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n";
+    let assertion = "block assertions check_range ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n";
+    let (all, _) = run(dir.path(), source, command, &[], false)?;
+    assert_eq!(all, format!("{invariant}{assertion}"));
+    for flag in [
+        "--test-filter=unrelated_.*",
+        "--invariant=unrelated_property",
+    ] {
+        let (report, _) = run(dir.path(), source, command, &[flag], true)?;
+        assert_eq!(report, invariant);
+    }
+    let (report, _) = run(
+        dir.path(),
+        source,
+        command,
+        &["--test_filter=check_range"],
+        false,
+    )?;
+    assert_eq!(report, assertion);
+    for (args, expected) in [
+        (vec!["--test-filter=range"], "no proof targets matched"),
+        (vec!["--test-filter=["], "invalid --test-filter"),
+        (
+            vec!["--test-filter=.*", "--top=check_range"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--test-filter=.*", "--invariant=unrelated_property"],
+            "cannot be used with",
+        ),
+    ] {
+        let (_, error) = run(dir.path(), source, command, &args, false)?;
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn quickcheck_filter_matches_the_full_name_before_proving() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"#[quickcheck] block fixed() -> bool { tick!(); true }
+#[quickcheck] block fixed_bad() -> bool { tick!(); false }"#;
+    let (report, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-quickcheck",
+        &["--test-filter=fixed"],
+        true,
+    )?;
+    assert_eq!(
+        report,
+        "quickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
     Ok(())
 }

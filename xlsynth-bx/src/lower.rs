@@ -144,6 +144,15 @@ pub(crate) struct LoweredModule {
 }
 
 impl LoweredModule {
+    /// Preserve source symbol mappings for a proof-specific replay package.
+    pub(crate) fn with_replay_package(&self, package: Package) -> Self {
+        Self {
+            package,
+            block_symbols: self.block_symbols.clone(),
+            function_aliases: self.function_aliases.clone(),
+        }
+    }
+
     fn new(
         module: &CheckedModule,
         package: Package,
@@ -368,7 +377,7 @@ fn lower_checked_module(
 
 /// IR symbols for library blocks, their prelinked externs, and generated
 /// specializations. Parent instances use the same mapping as definitions.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BlockSymbols {
     renamed: BTreeMap<String, String>,
 }

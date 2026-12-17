@@ -360,6 +360,7 @@ pub fn run_tests_with_options(
         package,
         clocked_package,
         warnings,
+        ..
     } = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
     let clocked = &clocked_package.as_ref().unwrap_or(&package).package;
     let mut tests: Vec<_> = suite
@@ -417,6 +418,7 @@ pub fn run_tests_with_options(
 
 /// Checked testbench actions and their combinational and clocked harnesses.
 struct CompiledTests {
+    blocks: Vec<crate::ast::Block>,
     suite: TestSuite,
     checked: CheckedModule,
     package: LoweredModule,
@@ -478,6 +480,7 @@ fn compile_tests(
         None
     };
     Ok(CompiledTests {
+        blocks: root.blocks,
         suite,
         checked,
         package,

@@ -647,14 +647,23 @@ combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
-### `bx-prove-validity` checks a block's validity contract
+### Selecting BX proof targets
+
+Each proof command checks all targets of its kind in the root file by default.
+Use `--test-filter REGEX` (alias `--test_filter`) to match the **full** source
+name of an invariant, clocked QuickCheck, or block (for direct assertions
+and validity). For example, `--test-filter 'counter.*'` selects names starting
+with `counter`. A filter matching nothing is an error. Use either a filter
+or an exact selector (`--top` or `--invariant`), not both.
+
+### `bx-prove-validity` checks validity contracts
 
 ```shell
 xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
 xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --max-depth 8
 ```
 
-Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Checks each root block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
 Write port rules as `x when valid_in` or `out.data when out.valid`.
 Only register lemmas use a prefix, as in `state data_q when valid_q`.
 Two copies may differ on invalid inputs but must always agree on observable
@@ -669,8 +678,8 @@ replays the initialized trace with inputs and registers for both copies.
 An open induction step is inconclusive. Missing rules, counterexamples,
 inconclusive results and errors return a nonzero exit status.
 
-- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
-  unique `pub block`. If neither is unique, specify `--top` explicitly.
+- `--top <BLOCK>` selects one contract. Without a selector all contracts
+  are checked, even if there is a unique public block. Put contracts on concrete blocks.
 - `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
   `bmc` checks a bounded prefix only.
 - `--max-depth <K>` sets the maximum induction depth or number of sampled
@@ -738,7 +747,11 @@ sampled prefix. The command checks every named `#[lemma]` by default. An
 arbitrary out-of-range results of marked array operations cannot change
 the selected observations or any committed register.
 Both modes also check inline `assert!` statements in the selected hierarchy.
-Use `--top` for a direct proof without an invariant harness.
+In addition to invariant harnesses, the default checks direct assertions
+and observable marked accesses for each concrete block declared in the file.
+This includes private blocks with independent inputs, without any restrictions
+a parent may impose. Imported and parametric children contribute through their
+callers. Use `--top` for one direct proof or `--invariant` for one harness.
 
 ```shell
 xlsynth-driver bx-prove-invariant parity.bx --engine=bitwuzla --max-depth 8
@@ -746,7 +759,7 @@ xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
 xlsynth-driver bx-prove-invariant counter.bx --top counter
 ```
 
-- `--engine bitwuzla` uses the in-process Bitwuzla engine (default). Build the
+- `--solver` (alias `--engine`) defaults to in-process Bitwuzla. Build the
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
 - `--top BLOCK` checks the conjunction of the inline assertions in a concrete
