@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Quadratic placement with capacity-weighted recursive bisection. The
-//! continuous solution supplies targets for legalization.
+//! Spring-based quadratic placement for a mapped netlist.
+//!
+//! Model each non-clock net as a set of springs between cell centers and
+//! I/O pins, with weights normalized per net. Small nets use a clique.
+//! Large nets use a star to keep the number of springs linear. I/O pins
+//! and fixed cell centers stay anchored while the solver relaxes the other
+//! vertices to reduce the weighted sum of squared spring lengths.
+//!
+//! Springs alone can pull several cells to the same location. Recursive
+//! bisection distributes cell area according to each region's available
+//! placement capacity. Each round increases the pull toward the resulting
+//! spreading targets. Cells can still overlap, so the legalizer searches
+//! for compatible sites near the final positions.
 
 use super::{Placement, Point, Rect};
 
 impl Placement {
-    /// Solve over cell centers with IO and fixed-macro anchors. The clique
-    /// model is normalized per net. Star vertices bound work for large nets.
+    /// Return one continuous center position per instance, in netlist order.
     pub(super) fn targets(&self) -> Vec<Point> {
         let core = self.grid.bounds();
         let center = [(core[0] + core[2]) * 0.5, (core[1] + core[3]) * 0.5];

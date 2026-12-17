@@ -48,7 +48,13 @@ before reflecting the drawing into the oriented placement box.
 
 ### Scope of the legality check
 
-The checker rebuilds every rectangle against the immutable site map. It
+When building the site map, the reader checks the oriented rectangles of
+all DEF `FIXED` and `COVER` components in database units. It rejects any
+positive-area overlap and names both components. Edges may touch and
+halos may overlap. The grid excludes all sites touched by the components,
+their halos or placement blockages from movable placement.
+
+The checker rebuilds each movable cell against the immutable site map. It
 checks row compatibility, orientation, occupancy, excluded regions and the
 supported horizontal spacing constraints. It recomputes the wire loads
 from the placed pin locations.
@@ -73,11 +79,9 @@ solution. It does not prove infeasibility.
 
 ## Placement and timing
 
-1. **Initial placement.** Construct a normalized quadratic clique graph for
-   small nets and introduce star vertices for high fanout. Use fixed IOs and
-   fixed cell centers as anchors. Relax vertex locations, recursively bisect
-   the region in proportion to usable capacity, then strengthen the spreading
-   targets. Cell areas for spreading come from LEF dimensions.
+1. **Initial placement.** A [quadratic placer](#spring-based-quadratic-placement)
+   finds target cell centers. Connections pull cells together while
+   spreading distributes them according to available placement area.
 1. **Legalization.** Place taller and wider cells first. Search increasing
    Manhattan distance in site coordinates, weighted by row pitch. Check the
    resulting rows after each insertion.
@@ -87,6 +91,61 @@ solution. It does not prove infeasibility.
    fF/µm, and convert fF to Liberty units. Use dense Prim to find the
    length. Exclude dangling drivers, ideal inputs and clocks. Deduce clocks
    from Liberty pin and gate roles.
+
+### Spring-based quadratic placement
+
+Consider a buffer between two fixed I/O pins on the same horizontal line.
+Each of its two nets acts like a spring pulling the buffer toward one pin.
+
+```text
+  A ----------- [BUF] ----------- Y
+x = 0          x = ?           x = 100
+```
+
+With equal spring weights, the cost is `x² + (x − 100)²`. It is smallest
+at `x = 50`, halfway between the pins. Moving twice as far from a pin
+quadruples that spring's contribution to the cost.
+
+For a complete netlist, the placer builds a graph from non-clock nets.
+Each distinct cell on a net contributes its center, and each I/O pin
+contributes its assigned location. Small nets connect every pair of
+vertices (a clique). Large nets connect each vertex to a single movable
+helper vertex (a star). Each edge from `i` to `j` acts like a spring
+with weight `w_ij`. The quadratic cost sums the weighted squared
+distances over all edges.
+
+```math
+E_{\mathrm{nets}} = \sum_{(i,j) \in \mathcal{E}} w_{ij}
+\left((x_i-x_j)^2 + (y_i-y_j)^2\right)
+```
+
+I/O pins and fixed cell centers stay in place. Each relaxation sweep
+updates the other vertices in turn, using the weighted average of each
+vertex's neighbors as its equilibrium position.
+
+### Why cells need spreading
+
+Several cells can minimize their spring costs at the same location.
+To spread them out, the placer recursively splits each region in half.
+It uses LEF dimensions to divide the cells between the two halves in
+proportion to the usable area on each side.
+
+For example, consider four equal cells and eight sites. Blockages (`#`)
+leave one usable site on the left and three on the right. The first
+split assigns one cell to the left half and three to the right.
+
+```text
+                       Left   |  Right
+Available sites      # # # .  |  . . . #
+One legal placement  # # # A  |  B C D #
+```
+
+Each movable cell gets an additional spring pulling it toward the
+centroid of the usable area in its final region. The solver recomputes
+these targets and strengthens the spreading springs over successive
+rounds. The resulting cell centers can still overlap. The legalizer
+assigns cells to compatible sites near those centers. Wire estimation
+then uses the actual pin locations on the legalized cells.
 
 ## Initial placement parameters
 
