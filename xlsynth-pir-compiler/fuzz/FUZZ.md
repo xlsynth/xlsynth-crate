@@ -96,7 +96,8 @@ shift guard and narrowing a shift count before the bounds check.
 
 - [ISLE to SMT](src/validate/isle_to_smt.rs) parses the embedded specs and
   translates result expressions, including shift masks, to solver terms.
-  It checks requirements statically and implements ISLE's `popcnt` primitive.
+  It checks requirements statically and implements ISLE's `popcnt`, `clz`
+  and `rev` primitives. The `ctz` specification composes `clz` with `rev`.
 - [CLIF to SMT](src/validate/clif_to_smt.rs) connects SSA operands and results,
   binds immediates and dispatches memory operations. Four local scalar
   adapters handle `iconst`, `ireduce`, `select` and `bitrev`.
