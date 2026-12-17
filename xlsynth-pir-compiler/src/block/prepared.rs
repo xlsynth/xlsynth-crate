@@ -48,6 +48,23 @@ impl Samples<'_> {
         (word >> (8 * shift)) & layout.mask()
     }
 
+    /// Check a register before overwriting its old value.
+    fn unchanged(&self, index: usize, dest: &NativeValueStorage) -> bool {
+        let field = &self.fields[index];
+        // A whole-array assignment may copy a large memory. Assume it
+        // changed. Indexed writes report holds directly in Write::commit.
+        if matches!(field.layout.as_ref(), NativeValueLayout::Array { .. }) {
+            return false;
+        }
+        let bytes = field.layout.byte_count();
+        // SAFETY: the sample and register have the same layout and both
+        // buffers start zeroed. Unequal padding can only prevent reuse.
+        unsafe {
+            std::slice::from_raw_parts(self.storage.as_ptr().add(field.offset), bytes)
+                == std::slice::from_raw_parts(dest.as_ptr(), bytes)
+        }
+    }
+
     /// Copy a whole register (element zero) or one addressed array element.
     pub(super) fn copy_to(&self, index: usize, dest: &mut NativeValueStorage, element: usize) {
         let field = &self.fields[index];
@@ -92,6 +109,8 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    // Present only when the published outputs apply to another identical tick.
+    idle_inputs: Option<Vec<IrValue>>,
 }
 
 impl CompiledBlock {
@@ -151,6 +170,7 @@ impl CompiledBlock {
             pointers: Vec::with_capacity(compiler.param_layouts().len()),
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            idle_inputs: None,
         })
     }
 
@@ -221,6 +241,7 @@ impl PreparedBlockInstance<'_> {
     /// order. Register writes, assertions, traces and covers are only
     /// observed at clock edges.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
+        self.idle_inputs = None;
         self.evaluate(inputs, 0..self.inputs.len())?;
         self.publish_outputs();
         Ok(())
@@ -312,10 +333,17 @@ impl PreparedBlockInstance<'_> {
     fn tick_in_order(
         &mut self,
         inputs: &[IrValue],
-        order: impl Iterator<Item = usize>,
+        order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.evaluate(inputs, order)?;
+        // A caller can switch bindings between ticks. Compare by port,
+        // including the number and types of the supplied values.
+        if let Some(saved) = &self.idle_inputs
+            && order.clone().map(|i| &saved[i]).eq(inputs)
+        {
+            return Ok(BlockCycleEvents::default());
+        }
+        self.evaluate(inputs, order.clone())?;
         let mut result = self.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
@@ -334,22 +362,39 @@ impl PreparedBlockInstance<'_> {
 
         // All old-state reads and conflict checks are complete. A disabled
         // write leaves even a large array in place.
+        // Repeating an edge must still fire events, including in callees.
+        let mut unchanged = self.block.compiler.metadata().event_sites.is_empty();
         for (reg, &source) in self.sources.iter().enumerate() {
             let dest = &mut self.registers[reg];
             match source {
                 BlockRegisterSource::Hold => continue,
                 BlockRegisterSource::Reset(_) => {
+                    unchanged = false;
                     let reset = self.resets[reg].as_ref().expect("prepared reset value");
                     dest.words.copy_from_slice(&reset.words);
                 }
                 BlockRegisterSource::Sample(index) => {
                     if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
-                        write.commit(dest, &samples);
+                        // Always commit, even after an earlier register
+                        // changed.
+                        unchanged &= write.commit(dest, &samples);
                     } else {
+                        unchanged = unchanged && samples.unchanged(index, dest);
                         samples.copy_to(index, dest, 0);
                     }
                 }
             }
+        }
+
+        if unchanged {
+            let saved = self
+                .idle_inputs
+                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
+            for (value, i) in inputs.iter().zip(order) {
+                saved[i].clone_from(value);
+            }
+        } else {
+            self.idle_inputs = None;
         }
         self.publish_outputs();
         Ok(events)
@@ -414,6 +459,7 @@ impl PreparedBlockInstance<'_> {
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
         self.block.plan.validate_state(state)?;
         self.registers = self.block.native_registers(state)?;
+        self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
     }

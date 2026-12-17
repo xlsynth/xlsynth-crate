@@ -38,7 +38,9 @@ fuzz_target!(|data: &[u8]| {
             _ => xs[rng.gen_range(0..64)] = bits(2),
         }
         let inputs = vec![scalar.clone(), IrValue::make_array(&xs).unwrap()];
-        clocks.extend([inputs.clone(), inputs]);
+        // After a new scalar, the second tick sees the updated register.
+        // Only the third can reuse the entire tick.
+        clocks.extend([inputs.clone(), inputs.clone(), inputs]);
     }
     let compiled =
         block_equiv::compare_block(&pkg, "dut", RegisterInit::AllZeros, &clocks, |_| false);
@@ -71,11 +73,14 @@ fn mix(x: bits[{width}] id=1) -> bits[{width}] {{
         ir,
         r#"}}
 top block dut(clk: clock, s: bits[{width}], a: bits[{width}][{lanes}], q: bits[{width}], r: bits[{width}][{lanes}]) {{
+  reg prev(bits[{width}])
   s: bits[{width}] = input_port(name=s, id=260)
   a: bits[{width}][{lanes}] = input_port(name=a, id=261)
   v: bits[{width}] = invoke(s, to_apply=mix, id=262)
   vs: bits[{width}][{lanes}] = map(a, to_apply=mix, id=263)
-  q: () = output_port(v, name=q, id=264)
+  old: bits[{width}] = register_read(register=prev, id=266)
+  w: () = register_write(v, register=prev, id=267)
+  q: () = output_port(old, name=q, id=264)
   r: () = output_port(vs, name=r, id=265)
 }}"#
     )?;

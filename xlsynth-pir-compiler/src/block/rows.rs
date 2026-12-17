@@ -157,28 +157,33 @@ impl Projection<'_> {
 impl Write {
     /// Apply the base first so later writes win and an out-of-bounds update
     /// preserves the effects of earlier writes.
-    pub(super) fn commit(&self, mem: &mut NativeValueStorage, samples: &Samples<'_>) {
+    /// Return true only if the selected path leaves the array untouched.
+    pub(super) fn commit(&self, mem: &mut NativeValueStorage, samples: &Samples<'_>) -> bool {
         match self {
-            Self::Hold => { /* The register already contains its old value. */ }
-            Self::Replace(image) => mem.words.copy_from_slice(&image.words),
+            Self::Hold => true,
+            Self::Replace(image) => {
+                mem.words.copy_from_slice(&image.words);
+                false
+            }
             Self::Select { selector, arms } => {
-                arms[samples.scalar(*selector) as usize].commit(mem, samples);
+                arms[samples.scalar(*selector) as usize].commit(mem, samples)
             }
             Self::Update {
                 base,
                 indices,
                 data,
             } => {
-                base.commit(mem, samples);
+                let held = base.commit(mem, samples);
                 let mut offset = 0;
                 for index in indices {
                     let i = samples.scalar(index.field);
                     if i >= index.count as u64 {
-                        return;
+                        return held;
                     }
                     offset = offset * index.count + i as usize;
                 }
                 samples.copy_to(*data, mem, offset);
+                false
             }
         }
     }
