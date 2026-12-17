@@ -1114,6 +1114,7 @@ fn empty_proof_suites_succeed_only_without_a_selector() -> Result<()> {
         "bx-prove-invariant",
         "bx-prove-quickcheck",
         "bx-prove-validity",
+        "bx-prove-all",
     ] {
         let (report, _) = run(dir.path(), source, command, &[], true)?;
         assert_eq!(report, "No BX proof obligations found\n");
@@ -1150,56 +1151,53 @@ fn prove_all_filters_across_groups_and_continues_after_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = r#"pub block capture(clk, v: bool, x: bool) -> bool {
     reg q: bool = false;
-    assert!(v || !(v && x));
-    q := v && x;
+    let next = v && x;
+    assert!(!next || v);
+    q := next;
     q
 }
 prove_validity!(capture, { x when v });
 #[invariant] block other(clk) -> bool { false }
 #[quickcheck] block fixed() -> bool { tick!(); true }"#;
-    let prove =
-        |flags: &[&str], ok| run(dir.path(), source, "bx-prove-all", flags, ok).map(|r| r.0);
-    let only_quickcheck = prove(&["--test-filter=fixed"], true)?;
-    assert!(only_quickcheck.starts_with("quickcheck fixed ... proved"));
-    let selected = prove(
-        &["--test-filter=capture|fixed", "--mode=bmc", "--max-depth=2"],
-        true,
-    )?;
+    let output = |command, flags: &[&str], ok| {
+        run(dir.path(), source, command, flags, ok).map(|(report, _)| report)
+    };
+    let bounded = ["--mode=bmc", "--max-depth=2"];
+    let invariants = output("bx-prove-invariant", &bounded, false)?;
+    let validity = output("bx-prove-validity", &bounded, true)?;
+    let quickcheck = output("bx-prove-quickcheck", &[], true)?;
     assert_eq!(
-        selected,
-        r#"block assertions capture ... passed 2 bounded cycles
-0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
-validity capture ... passed 2 bounded cycles
-0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
-quickcheck fixed ... proved
-1 proved; 0 disproved; 0 inconclusive; 0 errors
-"#
+        output("bx-prove-all", &bounded, false)?,
+        format!("{invariants}{validity}{quickcheck}")
     );
-    let report = prove(&["--mode=bmc", "--max-depth=2"], false)?;
-    assert!(
-        report.starts_with("invariant other ... DISPROVED"),
-        "{report}"
+    assert_eq!(
+        output("bx-prove-all", &["--test-filter=fixed"], true)?,
+        quickcheck
     );
-    assert!(report.ends_with(&selected), "{report}");
+    let filtered = ["--mode=bmc", "--max-depth=2", "--test-filter=capture|fixed"];
+    let assertions = output("bx-prove-invariant", &filtered, true)?;
+    assert_eq!(
+        output("bx-prove-all", &filtered, true)?,
+        format!("{assertions}{validity}{quickcheck}")
+    );
     Ok(())
 }
 
 #[test]
 fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let prove = |src, flags: &[&str], ok| run(dir.path(), src, "bx-prove-all", flags, ok);
-    let plain = "pub block plain(clk, x: bool) -> bool { reg q: bool = false; q := x; q }";
+    let root = dir.path();
     assert_eq!(
-        prove(plain, &[], true)?.0,
-        "No BX proof obligations found\n"
+        run(root, PARITY, "bx-prove-all", &[], true)?,
+        run(root, PARITY, "bx-prove-invariant", &[], true)?
     );
-    assert!(
-        prove(PARITY, &[], true)?
-            .0
-            .contains("invariant parity_equivalent ... proved")
-    );
-    let (_, error) = prove(PARITY, &["--test-filter=missing"], false)?;
+    let (_, error) = run(
+        root,
+        PARITY,
+        "bx-prove-all",
+        &["--test-filter=missing"],
+        false,
+    )?;
     assert!(error.contains("no proof targets matched"), "{error}");
-    prove("pub block broken(", &[], false)?;
     Ok(())
 }

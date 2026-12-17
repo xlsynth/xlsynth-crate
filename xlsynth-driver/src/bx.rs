@@ -830,18 +830,16 @@ enum ProofSelection<'a> {
 }
 
 impl<'a> ProofSelection<'a> {
-    fn from_args(matches: &'a ArgMatches, flag: &str) -> Result<Self> {
-        if let Some(values) = matches.get_many::<String>(flag) {
+    fn from_args(matches: &'a ArgMatches, flag: Option<&str>) -> Result<Self> {
+        if let Some(flag) = flag
+            && let Some(values) = matches.get_many::<String>(flag)
+        {
             let names: BTreeSet<_> = values.map(|name| name.trim()).collect();
             if names.contains("") {
                 bail!("--{flag} expects a nonempty name");
             }
             return Ok(Self::Names(names));
         }
-        Self::from_filter(matches)
-    }
-
-    fn from_filter(matches: &ArgMatches) -> Result<Self> {
         match matches.get_one::<String>("test-filter") {
             Some(pattern) => Ok(Self::Filter(
                 proof_filter(pattern).context("invalid --test-filter regular expression")?,
@@ -877,19 +875,27 @@ impl<'a> ProofSelection<'a> {
     }
 }
 
-/// Each runner reports whether it found any targets. Evaluate every group
-/// before deciding whether the complete selection was empty or failed.
-pub fn bx_prove_all(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_filter(matches)?;
-    let results = [
-        prove_invariants(matches, config, &selected, None, None),
-        prove_validity(matches, config, &selected),
-        prove_quickchecks(matches, config, &selected),
-    ];
+/// Returns true if the group ran any proofs.
+type ProofGroup = fn(&ArgMatches, &Option<ToolchainConfig>, &ProofSelection<'_>) -> Result<bool>;
+
+/// Run each requested group, then handle failures and unmatched filters once.
+pub fn bx_prove(
+    command: &str,
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+) -> Result<()> {
+    let (name_flag, groups): (Option<&str>, &[ProofGroup]) = match command {
+        "bx-prove-invariant" => (Some("invariant"), &[prove_invariants]),
+        "bx-prove-validity" => (Some("top"), &[prove_validity]),
+        "bx-prove-quickcheck" => (Some("quickcheck"), &[prove_quickchecks]),
+        "bx-prove-all" => (None, &[prove_invariants, prove_validity, prove_quickchecks]),
+        _ => unreachable!("BX proof command"),
+    };
+    let selected = ProofSelection::from_args(matches, name_flag)?;
     let mut matched = false;
     let mut failures = Vec::new();
-    for result in results {
-        match result {
+    for prove in groups {
+        match prove(matches, config, &selected) {
             Ok(found) => matched |= found,
             Err(error) => failures.push(format!("{error:#}")),
         }
@@ -898,17 +904,13 @@ pub fn bx_prove_all(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> R
         failures.dedup();
         bail!("{}", failures.join("; "));
     }
-    finish_proofs(matches, matched)
-}
-
-fn finish_proofs(matches: &ArgMatches, matched: bool) -> Result<()> {
     if matched {
         return Ok(());
     }
-    let path = matches
-        .get_one::<PathBuf>("input")
-        .expect("clap requires BX_FILE");
     if let Some(pattern) = matches.get_one::<String>("test-filter") {
+        let path = matches
+            .get_one::<PathBuf>("input")
+            .expect("clap requires BX_FILE");
         bail!(
             "no proof targets matched --test-filter '{pattern}' in {}",
             path.display()
@@ -937,11 +939,6 @@ impl BxInput<'_> {
         )
         .map_err(anyhow::Error::msg)
     }
-}
-
-pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "top")?;
-    finish_proofs(matches, prove_validity(matches, config, &selected)?)
 }
 
 fn prove_validity(
@@ -977,11 +974,6 @@ fn prove_validity(
 }
 
 /// Proves each clocked property and reports any solver counterexample.
-pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "quickcheck")?;
-    finish_proofs(matches, prove_quickchecks(matches, config, &selected)?)
-}
-
 fn prove_quickchecks(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
@@ -1080,21 +1072,30 @@ fn prove_quickchecks(
 
 /// Check invariants or inline assertions and distinguish reachable failures
 /// from induction steps that remain open.
-pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "invariant")?;
-    let top = matches.get_one::<String>("top").map(String::as_str);
-    let invariant_name = match &selected {
+fn prove_invariants(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    selected: &ProofSelection<'_>,
+) -> Result<bool> {
+    // Only bx-prove-invariant accepts --top and its assertion labels.
+    let (top, labels) = match matches.try_get_one::<String>("top") {
+        Ok(Some(top)) => (Some(top.as_str()), matches.get_many::<String>("assertions")),
+        _ => (None, None),
+    };
+    let invariant_name = match selected {
         ProofSelection::Names(names) if names.len() == 1 => names.first().copied(),
         _ => None,
     };
-    let labels = matches.get_many::<String>("assertions").map(|values| {
+    let labels = labels.map(|values| {
         let mut seen = BTreeSet::new();
         values
             .map(|name| name.trim())
             .filter(|name| seen.insert(*name))
             .collect::<Vec<_>>()
     });
-    let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
+    let tactic = if matches!(selected, ProofSelection::Names(_))
+        && let Some(path) = matches.get_one::<PathBuf>("tactic-json")
+    {
         if invariant_name.is_none() {
             bail!("--tactic-json requires exactly one --invariant");
         }
@@ -1109,28 +1110,6 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     } else {
         None
     };
-    let block = top.map(|top| xlsynth_bx::BlockAssertionSelection {
-        top,
-        labels: labels.as_deref(),
-    });
-    let invariant = invariant_name.map(|name| InvariantSelection {
-        name,
-        tactic: tactic.as_ref(),
-    });
-    finish_proofs(
-        matches,
-        prove_invariants(matches, config, &selected, block, invariant)?,
-    )
-}
-
-fn prove_invariants(
-    matches: &ArgMatches,
-    config: &Option<ToolchainConfig>,
-    selected: &ProofSelection<'_>,
-    block: Option<xlsynth_bx::BlockAssertionSelection<'_>>,
-    invariant: Option<InvariantSelection<'_>>,
-) -> Result<bool> {
-    let labels = block.as_ref().and_then(|b| b.labels);
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
@@ -1141,10 +1120,16 @@ fn prove_invariants(
             if suite.properties.is_empty() {
                 return Ok(());
             }
-            run_invariant_suite(matches, input.path, suite, prover.as_ref(), label, labels)
+            run_invariant_suite(
+                matches,
+                input.path,
+                suite,
+                prover.as_ref(),
+                label,
+                labels.as_deref(),
+            )
         };
-        if let Some(block) = block {
-            let top = block.top;
+        if let Some(top) = top {
             let suite = prepare_selected_block_assertion_proof(
                 &input.source,
                 input.path,
@@ -1152,7 +1137,10 @@ fn prove_invariants(
                 reset,
                 &input.imports,
                 input.warnings_as_errors,
-                block,
+                xlsynth_bx::BlockAssertionSelection {
+                    top,
+                    labels: labels.as_deref(),
+                },
             )
             .map_err(anyhow::Error::msg)?;
             if suite.properties.is_empty() {
@@ -1168,7 +1156,10 @@ fn prove_invariants(
             reset,
             &input.imports,
             input.warnings_as_errors,
-            invariant,
+            invariant_name.map(|name| InvariantSelection {
+                name,
+                tactic: tactic.as_ref(),
+            }),
         )
         .map_err(anyhow::Error::msg)?;
         selected.select(

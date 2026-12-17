@@ -668,18 +668,17 @@ Exact lists run each named target once in declaration order. An unknown
 name, an empty list entry, or a filter matching nothing is an error.
 Ordinary `#[test]` cases run under `bx-test`.
 
-### `bx-prove-all` runs the three proof commands
+### `bx-prove-all` runs all three proof groups
 
 ```shell
 xlsynth-driver bx-prove-all design.bx
 xlsynth-driver bx-prove-all design.bx --test-filter 'counter.*'
 ```
 
-Run invariants and direct assertions, validity contracts, then clocked
-QuickChecks. Each group prepares its own proofs. A failed group does not
-stop later groups, but makes the command fail. Empty groups are skipped.
-A file without obligations succeeds unless a filter was supplied.
-`--mode` and `--max-depth` do not change QuickCheck tick schedules.
+The driver runs invariants and assertions, validity contracts, then clocked
+QuickChecks. It skips empty groups and continues after failures. The command
+fails if any group fails or if a filter matches no targets across all groups.
+`--mode` and `--max-depth` leave QuickCheck tick schedules unchanged.
 
 ### `bx-prove-validity` checks validity contracts
 
