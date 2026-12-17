@@ -2506,6 +2506,72 @@ fn f(x: bits[{width}] id=1) -> bits[{result_width}] {{
     }
 }
 
+/// Check cross-word carries, sign extension, and counts whose low word
+/// alone would incorrectly select an in-range shift.
+#[test]
+fn direct_shifts_match_evaluator_across_limb_boundaries() {
+    for (width, count_width) in [
+        (0usize, 129),
+        (7, 129),
+        (64, 65),
+        (65, 0),
+        (65, 8),
+        (127, 64),
+        (128, 8),
+        (129, 129),
+        (257, 16),
+        (4096, 129),
+    ] {
+        let mut counts = vec![bits(count_width, 0)];
+        if count_width != 0 {
+            for count in [
+                1,
+                63,
+                64,
+                65,
+                127,
+                128,
+                width.saturating_sub(1),
+                width,
+                width + 1,
+            ] {
+                counts.push(bits(count_width, count as u64));
+            }
+            counts.push(IrValue::all_ones_bits(count_width));
+        }
+        if count_width > 64 {
+            counts.push(IrValue::Bits(IrBits::from_lsb_fn(count_width, |i| {
+                i == 0 || i + 1 == count_width
+            })));
+        }
+        let mut inputs = Vec::new();
+        for negative in [false, true] {
+            let x = IrValue::Bits(IrBits::from_lsb_fn(width, |i| {
+                if i + 1 == width {
+                    negative
+                } else {
+                    i % 5 == 0 || i % 64 == 63
+                }
+            }));
+            for count in &counts {
+                inputs.push(vec![x.clone(), count.clone()]);
+            }
+        }
+        for op in ["shll", "shrl", "shra"] {
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1, n: bits[{count_width}] id=2) -> bits[{width}] {{
+  ret shifted: bits[{width}] = {op}(x, n, id=3)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
 #[test]
 fn direct_wide_dynamic_bit_slice_does_not_require_runtime_scratch() {
     let ir = r#"package test
