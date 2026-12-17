@@ -5,7 +5,7 @@ use xlsynth_vast::{VastFile, VastFileType};
 #[test]
 fn indexed_part_select_preserves_start_expression_and_result_precedence() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("slices");
+    let module = file.add_module("slices").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let index_type = file.make_bit_vector_type(3, false).unwrap();
     let data = file.add_input(module, "data", &byte).unwrap();
@@ -37,7 +37,7 @@ endmodule
 #[should_panic(expected = "indexed part-select width must be positive")]
 fn indexed_part_select_rejects_zero_width() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("slices");
+    let module = file.add_module("slices").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let data = file.add_input(module, "data", &byte).unwrap();
     let subject = file.make_indexable_expression(&data.to_expr());
@@ -50,7 +50,7 @@ fn indexed_part_select_rejects_zero_width() {
 fn indexed_part_select_rejects_foreign_start() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let mut other = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("slices");
+    let module = file.add_module("slices").unwrap();
     let byte = file.make_bit_vector_type(8, false).unwrap();
     let data = file.add_input(module, "data", &byte).unwrap();
     let subject = file.make_indexable_expression(&data.to_expr());
@@ -63,7 +63,7 @@ fn indexed_part_select_rejects_foreign_start() {
 fn indexed_part_select_rejects_foreign_subject() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
     let mut other = VastFile::new(VastFileType::SystemVerilog);
-    let module = other.add_module("slices");
+    let module = other.add_module("slices").unwrap();
     let byte = other.make_bit_vector_type(8, false).unwrap();
     let data = other.add_input(module, "data", &byte).unwrap();
     let subject = other.make_indexable_expression(&data.to_expr());

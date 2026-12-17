@@ -1,0 +1,8 @@
+package reserved_simple_type
+
+top block reserved_simple_type(data: bits[8], result: bits[8]) {
+  data: bits[8] = input_port(name=data, sv_type="module", id=1)
+  result: () = output_port(data, name=result, id=2)
+}
+
+// EXPECT-ERROR: Cannot emit type: `module` is a reserved SystemVerilog keyword

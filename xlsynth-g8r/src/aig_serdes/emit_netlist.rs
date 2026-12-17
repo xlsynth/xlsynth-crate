@@ -570,7 +570,7 @@ pub fn emit_netlist_with_version_and_port_style(
         vast::VastFileType::Verilog
     };
     let mut file = vast::VastFile::new(file_type);
-    let module = file.add_module(&design.name);
+    let module = file.add_module(&design.name).map_err(|e| e.to_string())?;
     let bit_type = file
         .make_bit_vector_type(1, false)
         .map_err(|e| e.to_string())?;

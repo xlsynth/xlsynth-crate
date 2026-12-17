@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn test_logical_or_reduce_various_arity() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("lor");
+        let module = file.add_module("lor").unwrap();
 
         // Inputs: scalar logic signals
         let scalar = file.make_scalar_type();
@@ -359,7 +359,7 @@ endmodule
     #[test]
     fn test_add_registers_with_reset_and_enable() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("regs_rst_en");
+        let module = file.add_module("regs_rst_en").unwrap();
 
         let bit1 = file.make_bit_vector_type(1, false).unwrap();
         let u8 = file.make_bit_vector_type(8, false).unwrap();
@@ -438,7 +438,7 @@ endmodule
     #[test]
     fn test_add_registers_no_reset_path() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("regs_no_rst");
+        let module = file.add_module("regs_no_rst").unwrap();
 
         let bit1 = file.make_bit_vector_type(1, false).unwrap();
         let u8 = file.make_bit_vector_type(8, false).unwrap();
@@ -501,7 +501,7 @@ endmodule
     fn test_add_registers_mixed_resets() {
         // Mixed resets are now supported; verify generated output
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("regs_mixed");
+        let module = file.add_module("regs_mixed").unwrap();
 
         let bit1 = file.make_bit_vector_type(1, false).unwrap();
         let u8 = file.make_bit_vector_type(8, false).unwrap();
@@ -572,7 +572,7 @@ endmodule
     #[test]
     fn test_add_registers_missing_reset_returns_error_without_mutating_module() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("regs_missing_rst");
+        let module = file.add_module("regs_missing_rst").unwrap();
 
         let bit1 = file.make_bit_vector_type(1, false).unwrap();
         let u8 = file.make_bit_vector_type(8, false).unwrap();
@@ -611,7 +611,7 @@ endmodule
     #[test]
     fn test_logical_or_reduce_inverted() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("lori");
+        let module = file.add_module("lori").unwrap();
 
         // Inputs: scalar logic signals
         let scalar = file.make_scalar_type();
@@ -668,7 +668,7 @@ endmodule
     #[test]
     fn test_bitwise_or_reduce_various_arity() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("bor");
+        let module = file.add_module("bor").unwrap();
 
         // Inputs: 8-bit vectors
         let u8 = file.make_bit_vector_type(8, false).unwrap();
@@ -724,7 +724,7 @@ endmodule
     #[test]
     fn logical_and_reductions_cover_empty_inverted_and_multiple_inputs() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("logical_and_reductions");
+        let module = file.add_module("logical_and_reductions").unwrap();
         let scalar = file.make_scalar_type();
         let a = file.add_input(module, "a", &scalar).unwrap().to_expr();
         let b = file.add_input(module, "b", &scalar).unwrap().to_expr();
@@ -771,7 +771,7 @@ endmodule
     #[test]
     fn bitwise_or_reduces_multidimensional_packed_array_elements_in_order() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("array_reduction");
+        let module = file.add_module("array_reduction").unwrap();
         let element = file.make_bit_vector_type(4, false).unwrap();
         let array = file.make_packed_array_type(element, &[2, 3]).unwrap();
         let input = file.add_input(module, "elements", &array).unwrap();
@@ -796,7 +796,7 @@ endmodule
     #[test]
     fn native_register_groups_can_be_added_inside_generate_loops() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("generated_register");
+        let module = file.add_module("generated_register").unwrap();
         let scalar = file.make_scalar_type();
         let clock = file.add_input(module, "clock", &scalar).unwrap();
         let data = file.add_input(module, "data", &scalar).unwrap();
@@ -872,7 +872,7 @@ endmodule
     #[should_panic(expected = "VAST handle belongs to a different file")]
     fn array_reduction_checks_foreign_subject_before_validating_dimensions() {
         let mut original = VastFile::new(VastFileType::SystemVerilog);
-        let module = original.add_module("foreign_array");
+        let module = original.add_module("foreign_array").unwrap();
         let scalar = original.make_scalar_type();
         let foreign = original.add_input(module, "foreign", &scalar).unwrap();
         let mut destination = VastFile::new(VastFileType::SystemVerilog);
@@ -884,7 +884,7 @@ endmodule
     #[test]
     fn array_reductions_reject_empty_nonpositive_and_mismatched_dimensions() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("checked_array");
+        let module = file.add_module("checked_array").unwrap();
         let element = file.make_bit_vector_type(4, false).unwrap();
         let array = file.make_packed_array_type(element, &[2, 3]).unwrap();
         let input = file.add_input(module, "elements", &array).unwrap();
@@ -923,7 +923,7 @@ endmodule
     #[test]
     fn array_reductions_account_for_previously_indexed_dimensions() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("array_row");
+        let module = file.add_module("array_row").unwrap();
         let element = file.make_bit_vector_type(4, false).unwrap();
         let array = file.make_packed_array_type(element, &[2, 3]).unwrap();
         let input = file.add_input(module, "elements", &array).unwrap();
@@ -941,7 +941,7 @@ endmodule
     #[test]
     fn array_reductions_reject_unrepresentable_element_counts() {
         let mut file = VastFile::new(VastFileType::SystemVerilog);
-        let module = file.add_module("large_array");
+        let module = file.add_module("large_array").unwrap();
         let element = file.make_scalar_type();
         let array = file
             .make_packed_array_type(element, &[i64::MAX, 3])
