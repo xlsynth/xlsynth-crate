@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use xlsynth_pir::block_eval::{BlockEvalGraph, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
-use super::{Cycle, Store, rows};
+use super::{LoweredBlock, Store, rows};
 use crate::{CompilerError, NativeTupleFieldLayout, NativeValueLayout};
 
 /// Register locations in snapshot order and operands needed at commit time.
@@ -24,7 +24,7 @@ pub(super) struct Storage {
 /// writes. Ordinary data goes straight to its next-state address.
 fn plan_result_storage(
     updates: &[RegisterUpdate],
-    rows: &[Option<Box<rows::Write>>],
+    deferred_ram_writes: &[Option<Box<rows::Write>>],
     count: usize,
 ) -> (Storage, Vec<usize>) {
     let mut storage = Storage::default();
@@ -33,7 +33,7 @@ fn plan_result_storage(
         let ram = update
             .writes
             .iter()
-            .any(|w| rows.get(w.data).is_some_and(Option::is_some));
+            .any(|w| deferred_ram_writes.get(w.data).is_some_and(Option::is_some));
         storage.ram.push(ram);
         let conflict = update.writes.len() > 1;
         if ram || conflict {
@@ -78,7 +78,7 @@ impl State {
 /// Replace the contiguous register arguments of each child with a view
 /// starting at its first field. Only port and conflict samples still need
 /// projections in the parent. Every invoke remains an effect root.
-fn group_children<'a>(
+fn group_registers_by_instance<'a>(
     f: &mut NodeGraph,
     registers: &[NodeRef],
     states: &'a HashMap<String, State>,
@@ -136,12 +136,13 @@ fn group_children<'a>(
 pub(super) fn plan_register_storage(
     mut graph: BlockEvalGraph,
     updates: &[RegisterUpdate],
-    rows: &[Option<Box<rows::Write>>],
+    deferred_ram_writes: &[Option<Box<rows::Write>>],
     id: &mut impl FnMut() -> Result<usize, CompilerError>,
     children: &HashMap<String, State>,
-) -> Result<(Cycle, State), CompilerError> {
+) -> Result<(LoweredBlock, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
-    let (mut storage, kept) = plan_result_storage(updates, rows, graph.results.len());
+    let (mut storage, kept) =
+        plan_result_storage(updates, deferred_ram_writes, graph.results.len());
     let mut param_layouts = graph.params[..input_count]
         .iter()
         .map(|&n| NativeValueLayout::from_type(graph.get_node_ty(n)))
@@ -150,7 +151,7 @@ pub(super) fn plan_register_storage(
     let mut current = Vec::new();
     let mut ram = Vec::new();
     let registers = &graph.params[input_count..];
-    let grouped = group_children(&mut graph.graph, registers, children)?;
+    let grouped = group_registers_by_instance(&mut graph.graph, registers, children)?;
     let mut groups = Vec::new();
     let mut i = 0;
     while i < registers.len() {
@@ -249,7 +250,7 @@ pub(super) fn plan_register_storage(
         slots[old] = Some(new);
     }
     Ok((
-        Cycle {
+        LoweredBlock {
             children: HashMap::new(),
             stateful: !updates.is_empty(),
             sources,

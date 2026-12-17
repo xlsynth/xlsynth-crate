@@ -83,7 +83,7 @@ fn local_cost(block: &Block) -> usize {
 /// eventful graphs flat preserves instance-specific diagnostics and the order
 /// in which independent effects fire. Array register updates must stay visible
 /// to the root's indexed-write optimization.
-pub(super) fn retained_blocks<'a>(package: &'a Package, top: &str) -> Vec<&'a Block> {
+pub(super) fn plan_block_inlining<'a>(package: &'a Package, top: &str) -> Vec<&'a Block> {
     const SMALL_BLOCK: usize = 8;
     const SINGLE_USE_BLOCK: usize = 128;
     let mut uses = HashMap::new();

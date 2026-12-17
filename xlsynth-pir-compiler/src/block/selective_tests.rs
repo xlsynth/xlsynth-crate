@@ -229,7 +229,7 @@ top block dut(clk: clock) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = BlockCompilation::prepare(&package, "dut")?.compile()?;
-    assert_eq!(code.rows.iter().flatten().count(), 1);
+    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[])?;
     assert_eq!(

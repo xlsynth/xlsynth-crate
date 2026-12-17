@@ -43,10 +43,11 @@ pub enum CompiledBlockError {
     Compiler(#[from] CompilerError),
 }
 
-/// Native input locations and independent output and next-state stores.
-pub(super) struct Cycle {
+/// One block graph with native input locations and output and next-state
+/// stores.
+pub(super) struct LoweredBlock {
     /// Only the entry owns the set of shared definitions.
-    pub(super) children: HashMap<String, Cycle>,
+    pub(super) children: HashMap<String, LoweredBlock>,
     pub(super) stateful: bool,
     pub(super) param_layouts: Vec<NativeValueLayout>,
     /// Argument index and byte offset for each port and register read.
@@ -89,11 +90,11 @@ fn callees(
     })
 }
 
-/// Executable graphs plus the top-level layout and deferred RAM writes.
-struct Cycles {
-    top: Cycle,
+/// Lowered block hierarchy and the storage and RAM writes needed at runtime.
+struct LoweredBlockProgram {
+    top: LoweredBlock,
     storage: registers::Storage,
-    rows: Vec<Option<Box<rows::Write>>>,
+    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
 }
 
 /// A validated cycle plan and its reachable functions, ready for JIT
@@ -119,7 +120,11 @@ impl BlockCompilation {
     /// Generates executable code for the previously prepared block and its
     /// callees.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let Cycles { top, storage, rows } = self.prepare_cycles()?;
+        let LoweredBlockProgram {
+            top,
+            storage,
+            deferred_ram_writes,
+        } = self.lower_blocks()?;
         let compiler = PirFunctionCompiler::compile_body(
             Some(&self.package),
             Body::Block(&top),
@@ -128,15 +133,15 @@ impl BlockCompilation {
         Ok(CompiledBlock {
             storage,
             plan: self.plan,
-            rows,
+            deferred_ram_writes,
             compiler,
         })
     }
 
     /// Bind child layouts before scheduling the caller that owns their state.
-    fn prepare_cycles(&mut self) -> Result<Cycles, CompilerError> {
+    fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
         let mut graph = self.plan.graph().clone();
-        let rows = rows::project(&self.plan, &mut graph);
+        let deferred_ram_writes = rows::project(&self.plan, &mut graph);
         self.package.for_each_fn_mut(simplify_wiring);
         simplify_graph_wiring(&mut graph.graph, &mut graph.results);
         if crate::batch::SUPPORTED
@@ -180,25 +185,25 @@ impl BlockCompilation {
                 .plan
                 .callee_register_updates(&name)
                 .expect("retained definition");
-            let (cycle, state) =
+            let (lowered, state) =
                 registers::plan_register_storage(child, updates, &[], &mut id, &states)?;
-            children.insert(name.clone(), cycle);
+            children.insert(name.clone(), lowered);
             if !updates.is_empty() {
                 states.insert(name, state);
             }
         }
-        let (mut cycle, state) = registers::plan_register_storage(
+        let (mut top, state) = registers::plan_register_storage(
             graph,
             self.plan.register_updates(),
-            &rows,
+            &deferred_ram_writes,
             &mut id,
             &states,
         )?;
-        cycle.children = children;
-        Ok(Cycles {
-            top: cycle,
+        top.children = children;
+        Ok(LoweredBlockProgram {
+            top,
             storage: state.into_storage(),
-            rows,
+            deferred_ram_writes,
         })
     }
 }
@@ -207,7 +212,7 @@ impl BlockCompilation {
 pub struct CompiledBlock {
     plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
-    rows: Vec<Option<Box<rows::Write>>>,
+    deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
     storage: registers::Storage,
 }
 

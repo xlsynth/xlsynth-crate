@@ -51,7 +51,7 @@ top block dut(clk: clock, x: bits[1]) {
         let compilation = BlockCompilation::prepare(&package, "dut")?;
         assert_eq!(compilation.retained.len(), 1);
         let mut inspect = BlockCompilation::prepare(&package, "dut")?;
-        let top = inspect.prepare_cycles()?.top;
+        let top = inspect.lower_blocks()?.top;
         let mut offsets = Vec::new();
         for node in &top.graph.nodes {
             if let NodePayload::Invoke { operands, .. } = &node.payload {

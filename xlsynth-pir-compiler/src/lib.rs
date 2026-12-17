@@ -390,7 +390,7 @@ pub struct IrExecutionResult {
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Function(&'a ir::Fn),
-    Block(&'a block::Cycle),
+    Block(&'a block::LoweredBlock),
 }
 
 impl std::ops::Deref for Body<'_> {
@@ -1068,8 +1068,8 @@ fn resolve_function<'a>(
     if function_name == top.name {
         return Ok(top);
     }
-    if let Body::Block(cycle) = top
-        && let Some(child) = cycle.children.get(function_name)
+    if let Body::Block(block) = top
+        && let Some(child) = block.children.get(function_name)
     {
         return Ok(Body::Block(child));
     }

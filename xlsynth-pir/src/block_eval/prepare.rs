@@ -450,7 +450,7 @@ pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prep
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
-    project(&Definitions::new(package), block, &mut fresh_ids(package))
+    build_block_eval_graph(&Definitions::new(package), block, &mut fresh_ids(package))
 }
 
 /// Keep only definitions still called after feedback expansion.
@@ -474,12 +474,13 @@ pub(super) fn prepare_program(
     let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
     let mut definitions = Definitions::new(package);
     let mut fresh_id = fresh_ids(package);
-    let retained = calls::retained_blocks(&hierarchy, top);
+    let retained = calls::plan_block_inlining(&hierarchy, top);
     for child in &retained {
-        let callee = project(&definitions, child, &mut fresh_id).map_err(diagnostic)?;
+        let callee =
+            build_block_eval_graph(&definitions, child, &mut fresh_id).map_err(diagnostic)?;
         definitions.callees.insert(child.name.clone(), callee);
     }
-    let mut root = project::<BlockEvalGraph>(&definitions, block, &mut fresh_id)?;
+    let mut root = build_block_eval_graph::<BlockEvalGraph>(&definitions, block, &mut fresh_id)?;
     // Walk callers before their dependencies, then restore definition order.
     let mut called = HashSet::new();
     let record_calls = |body: &BlockEvalGraph, called: &mut HashSet<String>| {
@@ -507,9 +508,9 @@ pub(super) fn prepare_program(
     Ok((root, callees))
 }
 
-/// Retry only if a retained call blocks scheduling. Each retry expands at
-/// least one instance and can only expose callees at greater depth.
-fn project<G: CycleBody>(
+/// Build the evaluation graph, inlining additional instances when a retained
+/// call prevents scheduling. Each retry expands at least one instance.
+fn build_block_eval_graph<G: CycleBody>(
     definitions: &Definitions<'_>,
     block: &Block,
     fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
@@ -518,14 +519,16 @@ fn project<G: CycleBody>(
     loop {
         let instances = elaborate(definitions, block, &inline)?;
         let name = definitions.cycle_name(&block.name);
-        if let Some(prepared) = project_cycle(&instances, name, fresh_id, &mut inline)? {
+        if let Some(prepared) = try_build_block_eval_graph(&instances, name, fresh_id, &mut inline)?
+        {
             return Ok(prepared);
         }
     }
 }
 
-/// Project the nodes in one cycle, stopping at retained call boundaries.
-fn project_cycle<G: CycleBody>(
+/// Build and schedule the graph for these instances. Return `None` only
+/// after adding instances to `inline` for the next attempt.
+fn try_build_block_eval_graph<G: CycleBody>(
     instances: &[Instance<'_>],
     function_name: String,
     fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
