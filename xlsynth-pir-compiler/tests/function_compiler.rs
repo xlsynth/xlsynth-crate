@@ -2452,6 +2452,66 @@ fn f(x: bits[257] id=1, shift: bits[129] id=2) -> bits[96] {
 }
 
 #[test]
+fn direct_wide_encode_ors_positions_across_words() {
+    let ir = r#"package test
+
+fn f(x: bits[129] id=1) -> bits[8] {
+  ret encoded: bits[8] = encode(x, id=2)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    assert_matches_evaluator(
+        ir,
+        &[
+            vec![wide_bits("bits[129]:0x0")],
+            // Bits 3, 66 and 128 contribute to the same result.
+            vec![wide_bits(
+                "bits[129]:0x1_0000_0000_0000_0004_0000_0000_0000_0008",
+            )],
+        ],
+    );
+}
+
+#[test]
+fn direct_wide_slice_update_clips_and_preserves_neighbors() {
+    let ir = r#"package test
+
+fn f(x: bits[129] id=1, start: bits[65] id=2, update: bits[8] id=3) -> bits[129] {
+  ret updated: bits[129] = bit_slice_update(x, start, update, id=4)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    let x = wide_bits("bits[129]:0x1_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff");
+    let args = ["0x3c", "0x40", "0x7f", "0x1_0000_0000_0000_0000"].map(|start| {
+        vec![
+            x.clone(),
+            wide_bits(&format!("bits[65]:{start}")),
+            bits(8, 0x5a),
+        ]
+    });
+    assert_matches_evaluator(ir, &args);
+}
+
+#[test]
+fn scalar_slice_update_checks_the_full_start_before_truncating() {
+    let ir = r#"package test
+
+fn f(x: bits[8] id=1, start: bits[65] id=2, update: bits[96] id=3) -> bits[8] {
+  ret updated: bits[8] = bit_slice_update(x, start, update, id=4)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    let args = ["0x2", "0x1_0000_0000_0000_0002"].map(|start| {
+        vec![
+            bits(8, 0xff),
+            wide_bits(&format!("bits[65]:{start}")),
+            wide_bits("bits[96]:0x1234_5678_90ab_cdef_1234_5678"),
+        ]
+    });
+    assert_matches_evaluator(ir, &args);
+}
+
+#[test]
 fn direct_wide_decode_does_not_require_runtime_scratch() {
     let ir = r#"package test
 
