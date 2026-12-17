@@ -2,6 +2,9 @@
 
 //! Two-copy validity checking with the ordinary BX invariant runner.
 
+pub mod resets;
+
+use super::super::InvariantProgram;
 use super::super::proof_bounds::{CalleeAssertion, lift_assertions};
 use super::super::quickcheck::Stimulus;
 use super::{
@@ -10,7 +13,8 @@ use super::{
     proof_function_name,
 };
 use crate::ast::{InvariantLemma, Param};
-use crate::{CheckedModule, ImportOptions, ResetBehavior};
+use crate::lower::LoweredModule;
+use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -94,7 +98,7 @@ impl InputContract {
         proof: &mut BxInvariantProof,
         checked: &CheckedModule,
         params: &[Param],
-        guards: &GuardIndex<'_>,
+        guards: &GuardIndex,
     ) -> Result<Self, BuilderError> {
         let h = &proof.harness;
         let mut batch = FunctionBatch::new(&mut proof.transition_package)?;
@@ -165,24 +169,30 @@ impl BxInvariantProof {
     }
 }
 
-/// Index port guards and their tuple prefixes once for both copies.
-struct GuardIndex<'a> {
-    by_payload: HashMap<&'a SignalPath, &'a SignalPath>,
-    tuples: HashSet<(SignalKind, &'a str, &'a [usize])>,
+/// Index the block's port guards once. Trials can change register resets,
+/// but never the port contract or which aggregate fields need comparison.
+#[derive(Default)]
+struct GuardIndex {
+    by_payload: HashMap<SignalPath, SignalPath>,
+    tuples: HashSet<SignalPath>,
 }
 
-impl<'a> GuardIndex<'a> {
-    fn new(rules: &'a [ValidityRule]) -> Self {
-        let mut by_payload = HashMap::new();
-        let mut tuples = HashSet::new();
+impl GuardIndex {
+    fn new(rules: &[ValidityRule]) -> Self {
+        let mut index = Self::default();
         for rule in rules.iter().filter(|r| r.data.kind != SignalKind::Register) {
-            let data = &rule.data;
-            by_payload.insert(data, &rule.guard);
-            for i in 0..data.indices.len() {
-                tuples.insert((data.kind, data.name.as_str(), &data.indices[..i]));
+            index
+                .by_payload
+                .insert(rule.data.clone(), rule.guard.clone());
+            let mut prefix = rule.data.clone();
+            while prefix.indices.pop().is_some() {
+                if !index.tuples.insert(prefix.clone()) {
+                    // This field and all its ancestors were already indexed.
+                    break;
+                }
             }
         }
-        Self { by_payload, tuples }
+        index
     }
 
     /// Observable inputs agree and satisfy their declared domains. Outputs
@@ -218,10 +228,7 @@ impl<'a> GuardIndex<'a> {
     ) -> Result<BValue, BuilderError> {
         let [left, right] = pair.values;
         let path = &pair.path;
-        if self
-            .tuples
-            .contains(&(path.kind, path.name.as_str(), path.indices.as_slice()))
-        {
+        if self.tuples.contains(path) {
             let Type::Tuple(fields) = b.get_type(left)? else {
                 return Err(BuilderError::InvalidOperation(
                     "expected tuple payload".into(),
@@ -285,107 +292,164 @@ pub fn prepare_validity_proof(
     warnings_as_errors: bool,
     requested: Option<&str>,
 ) -> Result<BxInvariantSuite, String> {
-    let PreparedBlock {
+    let (root, checked) = crate::parse_and_check_source(source, options, false, None)?;
+    let block = prepare_block_program(
+        &root,
         checked,
-        mut hardware,
-        mut program,
-        warnings,
-        validity,
-    } = prepare_block_program(
-        source,
         path,
         package,
         reset,
-        options,
         warnings_as_errors,
         requested,
     )?;
-    let name = program.name.clone();
-    let package = &hardware.package;
-    if validity.is_empty() {
-        return Err(format!("block '{name}' has no prove_validity! rules"));
+    if block.validity.is_empty() {
+        return Err(format!(
+            "block '{}' has no prove_validity! rules",
+            block.program.name
+        ));
     }
-    // Only this block's explicit state rules are proof obligations. Take
-    // their physical paths before flattening imports any child metadata.
-    let declared: Vec<_> = package
-        .get_block(&name)
-        .ok_or_else(|| format!("missing validity block '{name}'"))?
-        .validity
-        .iter()
-        .filter(|rule| rule.data.kind == SignalKind::Register)
-        .collect();
-    // Replay uses the original BX names and positions in declaration order.
-    program.lemmas = validity
-        .iter()
-        .filter(|rule| rule.kind == SignalKind::Register)
-        .map(|rule| InvariantLemma {
-            name: format!("state {} when {}", rule.data, rule.guard),
-            position: rule.position,
-        })
-        .collect();
-    let (flat, step) = prepare_block_transition(package, &name)?;
-    let block = flat
-        .get_top_block()
-        .ok_or("missing flattened validity block")?;
-    let rules = &block.validity;
-    validity::resolve(block, rules)?;
-    for rule in rules {
-        if rule.data.kind != SignalKind::Output && rule.guard.kind != rule.data.kind {
-            return Err(format!(
-                "'{}' requires a guard of the same signal kind for validity checking",
-                rule.data.name
-            ));
-        }
-    }
-    let mut callees = package_with_reachable_callees(&flat, &step.function)?;
-    let assertions = lift_assertions(&mut callees)?;
-    let guards = GuardIndex::new(rules);
-    let transition = paired_transition(&step, &guards, &declared, &callees, &assertions)
-        .map_err(|e| e.to_string())?;
-    let params = std::mem::take(&mut program.params);
-    program.params = params
-        .iter()
-        .flat_map(|p| {
-            paired_names(&p.name).map(|name| Param {
-                name,
-                ty: p.ty.clone(),
-            })
-        })
-        .collect();
-    let harness = InvariantHarness::from_transition(
-        &program,
-        &checked,
-        transition,
-        path,
-        InputDomain::ValidityPair,
-    )?;
-    harness.check_invariants(&program)?;
-    hardware.package = callees;
-    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|mut proof| {
-        let contract = InputContract::compile(&mut proof, &checked, &params, &guards)
-            .map_err(|e| e.to_string())?;
-        proof.validity = Some(Box::new(contract));
-        Ok(proof)
-    });
+    let model = ValidityModel::new(block, path)?;
+    let proof = model.paired_proof(&model.step, Arc::clone(&model.hardware));
     Ok(BxInvariantSuite {
-        warnings,
-        properties: vec![BxInvariantCase { name, proof }],
+        warnings: model.warnings,
+        properties: vec![BxInvariantCase {
+            name: model.program.name,
+            proof,
+        }],
     })
 }
 
-/// Sample the same transition twice and expose the property followed by
-/// the declared lemma observations, as for an ordinary BX invariant.
+/// The source contract, flattened hardware and reference transition shared
+/// by self-comparison and all reset-removal trials for a selected block.
+struct ValidityModel<'a> {
+    path: &'a Path,
+    checked: CheckedModule,
+    warnings: Vec<BxWarning>,
+    program: InvariantProgram,
+    params: Vec<Param>,
+    flat: Package,
+    step: BlockTransition,
+    hardware: Arc<LoweredModule>,
+    assertions: Vec<CalleeAssertion>,
+    guards: GuardIndex,
+    declared: Vec<ValidityRule>,
+}
+
+impl<'a> ValidityModel<'a> {
+    fn new(prepared: PreparedBlock<'_>, path: &'a Path) -> Result<Self, String> {
+        let PreparedBlock {
+            checked,
+            mut hardware,
+            mut program,
+            warnings,
+            validity,
+        } = prepared;
+        let name = &program.name;
+        // Capture the selected block's lemmas before flattening adds child
+        // metadata.
+        let declared = hardware
+            .package
+            .get_block(name)
+            .ok_or_else(|| format!("missing validity block '{name}'"))?
+            .validity
+            .iter()
+            .filter(|rule| rule.data.kind == SignalKind::Register)
+            .cloned()
+            .collect();
+        program.lemmas = validity
+            .iter()
+            .filter(|rule| rule.kind == SignalKind::Register)
+            .map(|rule| InvariantLemma {
+                name: format!("state {} when {}", rule.data, rule.guard),
+                position: rule.position,
+            })
+            .collect();
+        let (flat, mut step) = prepare_block_transition(&hardware.package, name)?;
+        let block = flat
+            .get_top_block()
+            .ok_or("missing flattened validity block")?;
+        validity::resolve(block, &block.validity)?;
+        for rule in &block.validity {
+            if rule.data.kind != SignalKind::Output && rule.guard.kind != rule.data.kind {
+                return Err(format!(
+                    "'{}' requires a guard of the same signal kind for validity checking",
+                    rule.data.name
+                ));
+            }
+        }
+        let assertions = lift_assertions(&mut step.function)?;
+        let guards = GuardIndex::new(&block.validity);
+        hardware.package = package_with_reachable_callees(&flat, &step.function)?;
+        let params = std::mem::take(&mut program.params);
+        program.params = params
+            .iter()
+            .flat_map(|p| {
+                paired_names(&p.name).map(|name| Param {
+                    name,
+                    ty: p.ty.clone(),
+                })
+            })
+            .collect();
+        Ok(Self {
+            path,
+            checked,
+            warnings,
+            program,
+            params,
+            flat,
+            step,
+            hardware: Arc::new(hardware),
+            assertions,
+            guards,
+            declared,
+        })
+    }
+
+    /// Compare the reference against a layout-compatible transition. Both
+    /// functions must already be linked into the supplied hardware package.
+    fn paired_proof(
+        &self,
+        right: &BlockTransition,
+        hardware: Arc<LoweredModule>,
+    ) -> Result<BxInvariantProof, String> {
+        let transition = paired_transition(
+            [&self.step, right],
+            &self.guards,
+            &self.declared,
+            &hardware.package,
+            &self.assertions,
+        )
+        .map_err(|e| e.to_string())?;
+        let harness = InvariantHarness::from_transition(
+            &self.program,
+            &self.checked,
+            transition,
+            self.path,
+            InputDomain::ValidityPair,
+        )?;
+        harness.check_invariants(&self.program)?;
+        let mut proof = BxInvariantProof::new(harness, hardware, None)?;
+        let contract =
+            InputContract::compile(&mut proof, &self.checked, &self.params, &self.guards)
+                .map_err(|e| e.to_string())?;
+        proof.validity = Some(Box::new(contract));
+        Ok(proof)
+    }
+}
+
+/// Compare the two sampled output vectors, followed by any state lemmas.
 fn paired_transition(
-    step: &BlockTransition,
-    guards: &GuardIndex<'_>,
-    declared: &[&ValidityRule],
+    steps: [&BlockTransition; 2],
+    guards: &GuardIndex,
+    declared: &[ValidityRule],
     callees: &Package,
     assertions: &[CalleeAssertion],
 ) -> Result<BlockTransition, BuilderError> {
+    let step = steps[0];
     let name = proof_function_name(callees, "check_validity".into());
     let mut b = FnBuilder::new(&name);
     let current = paired_parameters(&mut b, step)?;
-    let samples = invoke_both_copies(&mut b, callees, &current)?;
+    let samples = invoke_both_copies(&mut b, steps, &current)?;
     let mut outputs = Vec::with_capacity(step.outputs.len());
     for (i, port) in step.outputs.iter().enumerate() {
         let values = paired_field(&mut b, samples, i)?;
@@ -405,7 +469,7 @@ fn paired_transition(
         }
     }
     include_assertions(&mut b, assertions, samples)?;
-    build_transition(b, step, callees, predicates, samples)
+    build_transition(b, steps, callees, predicates, samples)
 }
 
 /// A state lemma requires the guards to agree, and equal payloads when
@@ -451,21 +515,18 @@ fn paired_parameters(b: &mut FnBuilder, step: &BlockTransition) -> Result<Vec<Pa
     Ok(current)
 }
 
-/// Invoke the same lowered transition with each copy's parameter values.
+/// Each transition consumes only its own inputs and current register values.
 fn invoke_both_copies(
     b: &mut FnBuilder,
-    callees: &Package,
+    steps: [&BlockTransition; 2],
     current: &[Pair],
 ) -> Result<[BValue; 2], BuilderError> {
-    let entry = callees
-        .get_top_fn()
-        .ok_or_else(|| BuilderError::InvalidOperation("missing validity transition".into()))?;
     let mut invoke = |side: usize| {
         let args = current
             .iter()
             .map(|pair| pair.values[side])
             .collect::<Vec<_>>();
-        b.invoke(entry, &args)
+        b.invoke(&steps[side].function, &args)
     };
     Ok([invoke(0)?, invoke(1)?])
 }
@@ -495,11 +556,12 @@ fn include_assertions(
 /// Return predicate outputs followed by committed state in parameter order.
 fn build_transition(
     mut b: FnBuilder,
-    step: &BlockTransition,
+    steps: [&BlockTransition; 2],
     callees: &Package,
     mut fields: Vec<BValue>,
     samples: [BValue; 2],
 ) -> Result<BlockTransition, BuilderError> {
+    let step = steps[0];
     let outputs = (0..fields.len())
         .map(|index| TransitionPort {
             name: if index == 0 {
@@ -527,14 +589,15 @@ fn build_transition(
             }));
         }
     }
-    let registers = step
-        .registers
-        .iter()
-        .flat_map(|r| {
-            paired_names(&r.name).map(|name| Register {
-                name,
-                ty: r.ty.clone(),
-                reset_value: r.reset_value.clone(),
+    let registers = (0..step.registers.len())
+        .flat_map(|i| {
+            COPIES.into_iter().zip(steps).map(move |(side, step)| {
+                let r = &step.registers[i];
+                Register {
+                    name: format!("{side}_{}", r.name),
+                    ty: r.ty.clone(),
+                    reset_value: r.reset_value.clone(),
+                }
             })
         })
         .collect();

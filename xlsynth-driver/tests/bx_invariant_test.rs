@@ -13,6 +13,9 @@ use anyhow::Result;
 #[path = "bx_invariant/composition.rs"]
 mod composition;
 
+#[path = "bx_invariant/reset_analysis.rs"]
+mod reset_analysis;
+
 const PARITY: &str = r#"#[invariant]
 block parity_equivalent(clk, rst, toggle: bool) -> bool {
     reg lhs: u2 = u2:0;
@@ -35,11 +38,22 @@ fn run(
     success: bool,
 ) -> Result<(String, String)> {
     fs::write(root.join("suite.bx"), source)?;
+    run_file(root, "suite.bx", command, flags, success)
+}
+
+/// Run against an existing fixture without changing its contents or location.
+fn run_file(
+    root: &Path,
+    input: &str,
+    command: &str,
+    flags: &[&str],
+    success: bool,
+) -> Result<(String, String)> {
     let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
         .current_dir(root)
         .env_remove("RUST_LOG")
         .env("NO_COLOR", "1")
-        .args([command, "suite.bx"])
+        .args([command, input])
         .args(flags)
         .output()?;
     let stdout = String::from_utf8(output.stdout)?;

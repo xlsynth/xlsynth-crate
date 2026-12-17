@@ -117,14 +117,14 @@ impl TransitionChecks {
 
 /// Keep each assertion distinct when moving it from a callee to its caller.
 /// The normal proof pass combines them only after replay has kept the labels.
+#[derive(PartialEq, Eq)]
 pub(super) struct CalleeAssertion {
     pub index: usize,
     pub label: String,
     pub message: String,
 }
 
-pub(super) fn lift_assertions(package: &mut Package) -> Result<Vec<CalleeAssertion>, String> {
-    let top = package.get_top_fn_mut().ok_or("missing proof transition")?;
+pub(super) fn lift_assertions(top: &mut Fn) -> Result<Vec<CalleeAssertion>, String> {
     let Type::Tuple(fields) = &top.ret_ty else {
         return Err("expected a transition result tuple".into());
     };

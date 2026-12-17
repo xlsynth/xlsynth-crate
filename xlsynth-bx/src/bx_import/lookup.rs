@@ -20,7 +20,7 @@ pub(super) struct BxUse {
 /// File lookup decisions shared by all BX modules in one compilation.
 pub(super) struct UseLookup<'a> {
     pub(super) native: DslxSourceLoader<'a>,
-    bx_files: BTreeMap<String, Option<PathBuf>>,
+    pub(super) bx_files: BTreeMap<String, Option<PathBuf>>,
 }
 
 /// Check a programmatically constructed use path before treating its names as

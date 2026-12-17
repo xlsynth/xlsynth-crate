@@ -3,6 +3,7 @@
 //! Parser for BX's structural declarations and DSLX-style value expressions.
 
 pub mod outline;
+pub(crate) mod reset_edit;
 pub(crate) mod source_bytes;
 mod test_declarations;
 
@@ -249,6 +250,20 @@ fn lex(
     function_body: Option<std::ops::Range<usize>>,
 ) -> Result<Vec<Token<'_>>, SyntaxError> {
     let mut tokens = Vec::new();
+    scan(source, dialect, function_body, |t| tokens.push(t), |_| {})?;
+    Ok(tokens)
+}
+
+/// Scan tokens and comments with the same quoting rules. A source edit can
+/// collect just the comments without allocating the parser's token buffer.
+fn scan<'s>(
+    source: &'s str,
+    dialect: Dialect,
+    function_body: Option<std::ops::Range<usize>>,
+    mut token: impl FnMut(Token<'s>),
+    mut comment: impl FnMut(SourceSpan),
+) -> Result<(), SyntaxError> {
+    let mut previous = None;
     let callback = function_body.is_some();
     let span = function_body.unwrap_or(0..source.len());
     let bytes = &source.as_bytes()[..span.end];
@@ -279,9 +294,10 @@ fn lex(
         }
         if rest.starts_with("//") {
             i += rest.find('\n').unwrap_or(rest.len());
+            comment(SourceSpan { start, end: i });
             continue;
         }
-        if let Some(comment) = rest.strip_prefix("/*") {
+        if let Some(body) = rest.strip_prefix("/*") {
             if dialect == Dialect::Bx && (dslx_item.is_some() || callback) {
                 let message = match dslx_item {
                     Some("const") => "use a // comment in a constant",
@@ -292,10 +308,11 @@ fn lex(
                 };
                 return Err(error(2, message));
             }
-            let end = comment
+            let end = body
                 .find("*/")
                 .ok_or_else(|| error(2, "unterminated block comment"))?;
             i += end + 4;
+            comment(SourceSpan { start, end: i });
             continue;
         }
         let negative_number = b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
@@ -381,10 +398,8 @@ fn lex(
         let text = &source[start..i];
         // DSLX consumes a trailing bang in a name even when '=' immediately
         // follows it. Keep BX's compact inequality spelling in block bodies.
-        let item_start = brace_depth == 0
-            && tokens
-                .last()
-                .is_none_or(|t: &Token| matches!(t.text, "pub" | ";" | "}" | "]"));
+        let item_start =
+            brace_depth == 0 && matches!(previous, None | Some("pub" | ";" | "}" | "]"));
         match text {
             "fn" | "const" | "const_assert!" | "enum" | "type"
                 if item_start && dslx_item.is_none() =>
@@ -401,9 +416,7 @@ fn lex(
                 if dslx_item == Some("fn")
                     && brace_depth == 0
                     && signature_depth == 0
-                    && tokens
-                        .last()
-                        .is_some_and(|t| !matches!(t.text, "=" | "<" | ","))
+                    && previous.is_some_and(|t| !matches!(t, "=" | "<" | ","))
                 {
                     in_function_body = true;
                 }
@@ -421,18 +434,19 @@ fn lex(
             dslx_item = None;
             in_function_body = false;
         }
-        tokens.push(Token {
+        previous = Some(text);
+        token(Token {
             text,
             start,
             character,
         });
     }
-    tokens.push(Token {
+    token(Token {
         text: "",
         start: span.end,
         character: None,
     });
-    Ok(tokens)
+    Ok(())
 }
 
 /// The DSLX outline scanner additionally recognizes backtick strings and
@@ -907,10 +921,12 @@ struct ParsedAngleArguments {
 }
 
 /// Contents of braces before determining whether they form a guard or a value.
+#[derive(Default)]
 struct Body {
     statements: Vec<Stmt>,
     origins: Vec<StatementOrigin>,
     statement_spans: Vec<SourceSpan>,
+    reset_initializers: Vec<(usize, SourceSpan)>,
     /// Narrow let diagnostics to their initializer while preserving the full
     /// statement ranges consumed by deferred-wire and timing diagnostics.
     editor_initializers: Vec<(usize, SourceSpan)>,
@@ -2924,6 +2940,7 @@ impl<'s> Parser<'s> {
                 path: None,
             },
             statements: body.statement_spans,
+            reset_initializers: body.reset_initializers,
             output: output_span,
         });
         Ok(Block {
@@ -3383,12 +3400,11 @@ impl<'s> Parser<'s> {
         guarded: bool,
         assertion_labels: &mut HashSet<String>,
     ) -> Result<Body, String> {
-        let mut statements = Vec::new();
-        let mut statement_spans = Vec::new();
-        let mut origins = Vec::new();
-        let mut editor_initializers = Vec::new();
+        let mut body = Body::default();
         while !self.eat("}") {
+            let index = body.statements.len();
             let start = self.tokens[self.pos].start;
+            let mut reset_start = None;
             let mut origin_start = start;
             let mut origin = None;
             let mut nested = Vec::new();
@@ -3398,12 +3414,13 @@ impl<'s> Parser<'s> {
                 self.pos += 1;
                 let param = self.param()?;
                 let reset = if self.eat("=") {
+                    reset_start = Some(self.tokens[self.pos - 1].start);
                     Some(self.expr()?.value)
                 } else {
                     None
                 };
                 self.shadow_callable(&param.name);
-                statements.push(Stmt::Reg {
+                body.statements.push(Stmt::Reg {
                     name: param.name,
                     ty: param.ty,
                     reset,
@@ -3431,25 +3448,26 @@ impl<'s> Parser<'s> {
                     name: name.clone(),
                     position,
                 });
-                statements.push(statement);
-                statement_spans.push(self.span_since(start));
+                body.statements.push(statement);
+                body.statement_spans.push(self.span_since(start));
                 if self.retain_sources {
-                    origins.push(StatementOrigin::leaf(self.span_since(start)));
+                    body.origins
+                        .push(StatementOrigin::leaf(self.span_since(start)));
                 }
-                statements.push(observation);
+                body.statements.push(observation);
             } else if let Some(parsed) = self.try_parse_block_let()? {
                 origin = parsed.initializer;
                 if !guarded && let Some(span) = parsed.initializer {
-                    editor_initializers.push((statements.len(), span));
+                    body.editor_initializers.push((index, span));
                 }
-                statements.push(parsed.statement);
+                body.statements.push(parsed.statement);
             } else if self.peek(0) == "const_assert!" {
                 if guarded {
                     return Err(self.error("const_assert! requires the top level of a block body"));
                 }
                 self.pos += 1;
                 let (assertion, _) = self.with_value_grammar(Self::const_assert_predicate)?;
-                statements.push(Stmt::ConstAssert(assertion));
+                body.statements.push(Stmt::ConstAssert(assertion));
             } else if self.peek(0) == "assert!"
                 && self.peek(1) == "("
                 && self.delimited_followed_by(2, "(", ")", ";")
@@ -3460,7 +3478,7 @@ impl<'s> Parser<'s> {
                 let position = self.position_at(start);
                 let (predicate, label) = self.assert_arguments(Some(assertion_labels))?;
                 self.needs_block_source = true;
-                statements.push(Stmt::Assert {
+                body.statements.push(Stmt::Assert {
                     predicate,
                     label,
                     position,
@@ -3471,14 +3489,14 @@ impl<'s> Parser<'s> {
                 let name = self.ident()?;
                 self.expect(":=")?;
                 origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
-                statements.push(Stmt::Write {
+                body.statements.push(Stmt::Write {
                     name,
                     value: self.expr()?.value,
                 });
             } else if self.peek(1) == "=" {
                 let driver = self.wire_driver()?;
                 origin = driver.initializer;
-                statements.push(driver.statement);
+                body.statements.push(driver.statement);
             } else if self.peek(1) == "." && self.peek(3) == ":=" {
                 return Err(self.error(
                     "pass child inputs as call arguments; use a deferred let for feedback",
@@ -3494,13 +3512,8 @@ impl<'s> Parser<'s> {
                     let output = self.expr_tail(expr, 0, Braces::Struct)?;
                     let span = self.span_since(start);
                     self.expect("}")?;
-                    return Ok(Body {
-                        statements,
-                        origins,
-                        statement_spans,
-                        editor_initializers,
-                        output: Some((output, span)),
-                    });
+                    body.output = Some((output, span));
+                    return Ok(body);
                 }
                 let then_body = self.nested(|p| {
                     p.with_name_scope(|p| {
@@ -3511,7 +3524,7 @@ impl<'s> Parser<'s> {
                     return Err(self.error("value-producing if requires an else arm"));
                 }
                 nested = then_body.origins;
-                statements.push(Stmt::If {
+                body.statements.push(Stmt::If {
                     condition: condition.value,
                     body: then_body.statements,
                 });
@@ -3519,32 +3532,27 @@ impl<'s> Parser<'s> {
                 let output = self.expr()?;
                 let span = self.span_since(start);
                 self.expect("}")?;
-                return Ok(Body {
-                    statements,
-                    origins,
-                    statement_spans,
-                    editor_initializers,
-                    output: Some((output, span)),
-                });
+                body.output = Some((output, span));
+                return Ok(body);
             }
             if self.retain_sources {
-                origins.push(StatementOrigin {
+                body.origins.push(StatementOrigin {
                     location: origin.unwrap_or_else(|| self.span_since(origin_start)),
                     body: nested,
                 });
             }
-            if !matches!(statements.last(), Some(Stmt::If { .. })) {
+            if !matches!(body.statements.last(), Some(Stmt::If { .. })) {
                 self.expect(";")?;
             }
-            statement_spans.push(self.span_since(start));
+            if self.retain_sources
+                && let Some(equals) = reset_start
+            {
+                body.reset_initializers
+                    .push((index, self.span_since(equals)));
+            }
+            body.statement_spans.push(self.span_since(start));
         }
-        Ok(Body {
-            statements,
-            origins,
-            statement_spans,
-            editor_initializers,
-            output: None,
-        })
+        Ok(body)
     }
 
     /// Cover the tokens consumed since the given source offset.
