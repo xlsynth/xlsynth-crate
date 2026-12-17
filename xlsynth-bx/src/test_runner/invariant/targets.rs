@@ -13,11 +13,11 @@ use crate::test_runner::proof_bounds::{executed_callee, marked};
 use crate::test_runner::{BxProofCase, compile_tests, prove};
 use crate::{BxWarning, ImportOptions, ResetBehavior};
 
-/// The proof family of a named root-module target.
+/// Each group corresponds to one proof command. Invariants include direct
+/// assertions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BxProofKind {
+pub enum BxProofGroup {
     Invariant,
-    Assertions,
     Validity,
     QuickCheck,
 }
@@ -76,7 +76,7 @@ fn assertion_candidates(package: &Package) -> BTreeSet<&str> {
     candidates
 }
 
-/// Select root-file proofs by kind and source name before building harnesses.
+/// Select root-file proofs by group and source name before building harnesses.
 /// Treat each concrete block as an independent entry point, not just the
 /// package top. Imports contribute through calls.
 pub fn prepare_proof_targets(
@@ -86,27 +86,21 @@ pub fn prepare_proof_targets(
     reset: ResetBehavior,
     options: &ImportOptions<'_>,
     warnings_as_errors: bool,
-    select: impl Fn(BxProofKind, &str) -> bool,
+    select: impl Fn(BxProofGroup, &str) -> bool,
 ) -> Result<BxProofTargets, String> {
-    let mut compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
+    let compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
     let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
     let checked = &compiled.checked;
-    compiled
-        .suite
+    let mut suite = compiled.suite;
+    suite
         .invariants
-        .retain(|p| select(BxProofKind::Invariant, &p.name));
-    compiled
-        .suite
+        .retain(|p| select(BxProofGroup::Invariant, &p.name));
+    suite
         .programs
-        .retain(|p| p.quickcheck_params.is_some() && select(BxProofKind::QuickCheck, &p.name));
-    let invariants = invariant_cases(&compiled.suite.invariants, checked, &hardware, path, None)?;
-    let quickchecks = prove::quickcheck_cases(
-        compiled.suite.programs,
-        checked,
-        &hardware,
-        path,
-        reset.active_low,
-    );
+        .retain(|p| p.quickcheck_params.is_some() && select(BxProofGroup::QuickCheck, &p.name));
+    let invariants = invariant_cases(&suite.invariants, checked, &hardware, path, None)?;
+    let quickchecks =
+        prove::quickcheck_cases(suite.programs, checked, &hardware, path, reset.active_low);
     // Build each index at most once, and only for scopes that need it.
     let candidates = LazyCell::new(|| assertion_candidates(&hardware.package));
     let blocks = LazyCell::new(|| {
@@ -119,30 +113,22 @@ pub fn prepare_proof_targets(
     let mut assertions = Vec::new();
     let mut validity = Vec::new();
     for block in compiled.blocks {
-        let contract = !block.validity.is_empty() && select(BxProofKind::Validity, &block.name);
-        let direct = !block.is_parametric()
-            && select(BxProofKind::Assertions, &block.name)
-            && candidates.contains(block.name.as_str());
-        if !direct && !contract {
-            continue;
-        }
-
-        let program = block_program(&block, blocks.get(block.name.as_str()).copied());
+        let program = || block_program(&block, blocks.get(block.name.as_str()).copied());
         let failed = |reason| BxInvariantCase {
             name: block.name.clone(),
             proof: Err(reason),
         };
-        if direct {
-            let case = program
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|program| assertion_case(program, checked, &hardware, path, None));
+        if !block.is_parametric()
+            && select(BxProofGroup::Invariant, &block.name)
+            && candidates.contains(block.name.as_str())
+        {
+            let case = program().and_then(|p| assertion_case(&p, checked, &hardware, path, None));
             if let Some(result) = case.transpose() {
                 assertions.push(result.unwrap_or_else(failed));
             }
         }
-        if contract {
-            let case = program.and_then(|program| {
+        if !block.validity.is_empty() && select(BxProofGroup::Validity, &block.name) {
+            let case = program().and_then(|program| {
                 validity::validity_case(checked, &hardware, program, &block.validity, path)
             });
             validity.push(case.unwrap_or_else(failed));

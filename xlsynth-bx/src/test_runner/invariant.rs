@@ -6,7 +6,7 @@
 pub(crate) mod clocked_model;
 mod targets;
 mod validity;
-pub use targets::{BxProofKind, BxProofTargets, prepare_proof_targets};
+pub use targets::{BxProofGroup, BxProofTargets, prepare_proof_targets};
 pub use validity::prepare_validity_proof;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

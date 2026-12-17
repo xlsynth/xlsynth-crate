@@ -647,42 +647,21 @@ combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
-### Selecting BX proof targets
-
-Each proof command checks all targets of its kind in the root file by default.
-Use `--test-filter REGEX` (alias `--test_filter`) to match the **full** source
-name of an invariant, clocked QuickCheck, or block (for direct assertions
-and validity). For example, `--test-filter 'counter.*'` selects names starting
-with `counter`. A filter matching nothing is an error. Use either a filter
-or an exact selector (`--top` or `--invariant`), not both.
-
-### `bx-prove-all` checks all proofs in a BX module
+### `bx-prove-all` checks all proof targets
 
 ```shell
-xlsynth-driver bx-prove-all design.bx
 xlsynth-driver bx-prove-all design.bx --test-filter 'counter.*'
-xlsynth-driver bx-prove-all design.bx --mode bmc --max-depth 8 --time-limit-ms 5000
 ```
 
-Checks root-file invariants, inline assertions and observable marked array
-accesses, validity contracts, and clocked QuickChecks in one invocation.
-Selection follows the same rules as the individual commands. Use
-`--test-filter REGEX` to match names across all four categories. A block
-name can select both its validity contract and its assertions. Use
-`bx-test` for simulation and unit tests.
+Without a filter, check all invariants, direct assertions, validity contracts
+and clocked QuickChecks in the root file. A failed group does not suppress
+later proofs. A file without obligations succeeds unless a filter was supplied.
+`--mode` and `--max-depth` do not change QuickCheck tick schedules.
 
-Empty groups are skipped. A well-formed file with no obligations succeeds
-with an explicit message. A failed proof does not suppress later groups;
-disproved, inconclusive, and erroneous results fail the command.
-
-- `--mode induction|bmc` (default `induction`) and `--max-depth K` (default
-  16) apply to invariants, assertions and validity. QuickChecks always
-  use their own bounded tick schedules.
-- `--solver SOLVER` defaults to Bitwuzla. `--time-limit-ms MS` sets a positive
-  per-check limit for in-process Bitwuzla (default unlimited).
-- `--link-ir FILE`, `--dslx-path DIRS`, `--dslx-stdlib-path DIR`,
-  `--warnings-as-errors` (default true), and `--reset-active-low` (default
-  false) apply to the entire module.
+All four proof commands accept `--test-filter REGEX` (alias `--test_filter`)
+to match full property or block names. One name can select both assertions
+and validity. An unmatched filter is an error. Do not combine it with
+`--top` or `--invariant`.
 
 ### `bx-prove-validity` checks validity contracts
 

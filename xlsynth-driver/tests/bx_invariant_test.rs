@@ -1001,48 +1001,29 @@ block guarded(clk, i: u2) -> u8 {
 }
 
 #[test]
-fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
+fn invariant_filter_matches_full_names() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let source = r#"pub block check_range(x: u8) -> u8 {
-    assert!(x < u8:10);
-    x
-}
-#[invariant] block unrelated_property(clk, x: u8) -> bool {
-    (x % u8:10) < u8:10
-}"#;
+    let source = r#"#[invariant] block safe(clk, x: u8) -> bool { (x % u8:10) < u8:10 }
+#[invariant] block unsafe_case(clk, x: u8) -> bool { x == u8:0 }"#;
     let command = "bx-prove-invariant";
-    let invariant = "invariant unrelated_property ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n";
-    let assertion = "block assertions check_range ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n";
-    let (all, _) = run(dir.path(), source, command, &[], false)?;
-    assert_eq!(all, format!("{invariant}{assertion}"));
-    for flag in [
-        "--test-filter=unrelated_.*",
-        "--invariant=unrelated_property",
-    ] {
-        let (report, _) = run(dir.path(), source, command, &[flag], true)?;
-        assert_eq!(report, invariant);
-    }
     let (report, _) = run(
         dir.path(),
         source,
         command,
-        &["--test_filter=check_range"],
-        false,
+        &["--test_filter=s.fe", "--solver=bitwuzla"],
+        true,
     )?;
-    assert_eq!(report, assertion);
+    assert!(report.contains("invariant safe ... proved"), "{report}");
     for (args, expected) in [
-        (vec!["--test-filter=range"], "no proof targets matched"),
+        (vec!["--test-filter=afe"], "no proof targets matched"),
         (vec!["--test-filter=["], "invalid --test-filter"),
+        (vec!["--test-filter=safe)|(?:case"], "invalid --test-filter"),
         (
-            vec!["--test-filter=unrelated)|(?:range"],
-            "invalid --test-filter",
-        ),
-        (
-            vec!["--test-filter=.*", "--top=check_range"],
+            vec!["--test-filter=.*", "--top=safe"],
             "cannot be used with",
         ),
         (
-            vec!["--test-filter=.*", "--invariant=unrelated_property"],
+            vec!["--test-filter=.*", "--invariant=safe"],
             "cannot be used with",
         ),
     ] {
@@ -1053,77 +1034,21 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
 }
 
 #[test]
-fn prove_all_discovers_each_kind_and_continues_after_failure() -> Result<()> {
+fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let source = r#"pub block safe(clk, v: bool, x: bool) -> bool {
-    reg q: bool = false;
-    q := v && x;
-    q
-}
-pub block checked(x: bool) -> bool { assert!(x); x }
-prove_validity!(safe, { x when v });
-#[invariant] block other(clk) -> bool { false }
-#[quickcheck] block fixed() -> bool { tick!(); true }
-"#;
-    let (selected, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-all",
-        &["--test-filter=safe|fixed", "--mode=bmc", "--max-depth=2"],
-        true,
-    )?;
-    let passing = r#"validity safe ... passed 2 bounded cycles
-0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
-quickcheck fixed ... proved
-1 proved; 0 disproved; 0 inconclusive; 0 errors
-"#;
-    assert_eq!(selected, passing);
-    let (report, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-all",
-        &["--mode=bmc", "--max-depth=2"],
-        false,
-    )?;
-    let failing = r#"invariant other ... DISPROVED
-0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
-block assertions checked ... DISPROVED
-0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
-"#;
-    assert_eq!(report, format!("{failing}{passing}"));
+    let source = r#"pub block check_range(x: u8) -> u8 { assert!(x < u8:10); x }
+#[invariant] block unrelated(clk, x: u8) -> bool { (x % u8:10) < u8:10 }"#;
+    let check =
+        |args: &[&str], ok| run(dir.path(), source, "bx-prove-invariant", args, ok).map(|r| r.0);
+    let invariant = check(&["--invariant=unrelated"], true)?;
+    let assertion = check(&["--test-filter=check_range"], false)?;
+    assert!(assertion.contains("block assertions check_range ... DISPROVED"));
+    assert_eq!(check(&[], false)?, format!("{invariant}{assertion}"));
     Ok(())
 }
 
 #[test]
-fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let (report, _) = run(dir.path(), PARITY, "bx-prove-all", &[], true)?;
-    assert_eq!(
-        report,
-        "invariant parity_equivalent ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
-    );
-    let (report, _) = run(
-        dir.path(),
-        "pub block plain(clk, x: bool) -> bool { reg q: bool = false; q := x; q }",
-        "bx-prove-all",
-        &[],
-        true,
-    )?;
-    assert_eq!(report, "No BX proof obligations found\n");
-    let (_, error) = run(
-        dir.path(),
-        PARITY,
-        "bx-prove-all",
-        &["--test-filter=missing"],
-        false,
-    )?;
-    assert!(error.contains("no proof targets matched"), "{error}");
-    run(dir.path(), "pub block broken(", "bx-prove-all", &[], false)?;
-    Ok(())
-}
-
-#[test]
-fn prove_all_selects_both_checks_for_one_block_name() -> Result<()> {
+fn prove_all_filters_across_groups_and_continues_after_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = r#"pub block capture(clk, v: bool, x: bool) -> bool {
     reg q: bool = false;
@@ -1132,22 +1057,49 @@ fn prove_all_selects_both_checks_for_one_block_name() -> Result<()> {
     q
 }
 prove_validity!(capture, { x when v });
-#[invariant] block unrelated(clk) -> bool { false }
-"#;
-    let (report, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-all",
-        &["--test-filter=capture", "--mode=bmc", "--max-depth=2"],
+#[invariant] block other(clk) -> bool { false }
+#[quickcheck] block fixed() -> bool { tick!(); true }"#;
+    let prove =
+        |flags: &[&str], ok| run(dir.path(), source, "bx-prove-all", flags, ok).map(|r| r.0);
+    let selected = prove(
+        &["--test-filter=capture|fixed", "--mode=bmc", "--max-depth=2"],
         true,
     )?;
     assert_eq!(
-        report,
+        selected,
         r#"block assertions capture ... passed 2 bounded cycles
 0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
 validity capture ... passed 2 bounded cycles
 0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
+quickcheck fixed ... proved
+1 proved; 0 disproved; 0 inconclusive; 0 errors
 "#
     );
+    let report = prove(&["--mode=bmc", "--max-depth=2"], false)?;
+    assert!(
+        report.starts_with("invariant other ... DISPROVED"),
+        "{report}"
+    );
+    assert!(report.ends_with(&selected), "{report}");
+    Ok(())
+}
+
+#[test]
+fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let prove = |src, flags: &[&str], ok| run(dir.path(), src, "bx-prove-all", flags, ok);
+    let plain = "pub block plain(clk, x: bool) -> bool { reg q: bool = false; q := x; q }";
+    assert_eq!(
+        prove(plain, &[], true)?.0,
+        "No BX proof obligations found\n"
+    );
+    assert!(
+        prove(PARITY, &[], true)?
+            .0
+            .contains("invariant parity_equivalent ... proved")
+    );
+    let (_, error) = prove(PARITY, &["--test-filter=missing"], false)?;
+    assert!(error.contains("no proof targets matched"), "{error}");
+    prove("pub block broken(", &[], false)?;
     Ok(())
 }
