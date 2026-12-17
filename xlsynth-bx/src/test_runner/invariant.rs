@@ -238,6 +238,101 @@ pub fn prepare_selected_block_assertion_proof(
     warnings_as_errors: bool,
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
+    let prepared = prepare_block_program(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        Some(selection.top),
+    )?;
+    let top = selection.top;
+    let mut suite = block_assertions(prepared, path, selection)?;
+    if suite.properties.is_empty() {
+        suite.properties.push(BxInvariantCase {
+            name: top.to_owned(),
+            proof: Err(format!("block '{top}' has no reachable inline assertions")),
+        });
+    }
+    Ok(suite)
+}
+
+/// The direct block obligations supported by the induction commands.
+#[derive(Clone, Copy)]
+pub enum BlockProofKind {
+    Assertions,
+    Validity,
+}
+
+/// Apply the existing single-block checks to matching root declarations.
+/// An unselected block or a block without obligations contributes no cases.
+pub fn prepare_block_proofs(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    select: impl Fn(&str) -> Option<BlockProofKind>,
+) -> Result<BxInvariantSuite, String> {
+    let (root, _) = crate::bx_import::read(source, options, false)?;
+    let mut suite = BxInvariantSuite {
+        warnings: Vec::new(),
+        properties: Vec::new(),
+    };
+    for block in root.blocks {
+        let name = block.name.as_str();
+        let check = match select(name) {
+            Some(BlockProofKind::Assertions) if !block.is_parametric() => prepare_block_program(
+                source,
+                path,
+                package.clone(),
+                reset,
+                options,
+                warnings_as_errors,
+                Some(name),
+            )
+            .and_then(|prepared| {
+                block_assertions(
+                    prepared,
+                    path,
+                    BlockAssertionSelection {
+                        top: name,
+                        labels: None,
+                    },
+                )
+            }),
+            Some(BlockProofKind::Validity) if !block.validity.is_empty() => prepare_validity_proof(
+                source,
+                path,
+                package.clone(),
+                reset,
+                options,
+                warnings_as_errors,
+                Some(name),
+            ),
+            _ => continue,
+        };
+        match check {
+            Ok(result) => {
+                suite.warnings = result.warnings;
+                suite.properties.extend(result.properties);
+            }
+            Err(reason) => suite.properties.push(BxInvariantCase {
+                name: block.name,
+                proof: Err(reason),
+            }),
+        }
+    }
+    Ok(suite)
+}
+
+fn block_assertions(
+    prepared: PreparedBlock,
+    path: &Path,
+    selection: BlockAssertionSelection<'_>,
+) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
     let PreparedBlock {
         checked,
@@ -245,15 +340,7 @@ pub fn prepare_selected_block_assertion_proof(
         program,
         warnings,
         ..
-    } = prepare_block_program(
-        source,
-        path,
-        package,
-        reset,
-        options,
-        warnings_as_errors,
-        Some(top),
-    )?;
+    } = prepared;
     // Match source labels before flattening uniquifies repeated child labels.
     // Only blocks reachable from this top can satisfy a requested label.
     let mut hierarchy;
@@ -290,12 +377,17 @@ pub fn prepare_selected_block_assertion_proof(
         // output logic the assertion prover may not support.
         harness.retain_outputs(&[], package)?;
     }
-    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|proof| {
-        if proof.checks.assertion_index.is_none() && !has_marked {
-            return Err(format!("block '{top}' has no reachable inline assertions"));
-        }
-        Ok(proof)
-    });
+    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None);
+    if !has_marked
+        && proof
+            .as_ref()
+            .is_ok_and(|p| p.checks.assertion_index.is_none())
+    {
+        return Ok(BxInvariantSuite {
+            warnings,
+            properties: Vec::new(),
+        });
+    }
     Ok(BxInvariantSuite {
         warnings,
         properties: vec![BxInvariantCase {

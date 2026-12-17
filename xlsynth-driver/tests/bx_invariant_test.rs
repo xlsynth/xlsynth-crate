@@ -141,6 +141,21 @@ block observe(clk, rst, enable: bool) -> bool {
         bounded,
         "block assertions wrapper ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
     );
+    // The imported child contributes to the wrapper, not a separate entry
+    // point.
+    let (all, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-invariant",
+        &["--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        all,
+        format!(
+            "invariant observe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n{bounded}"
+        )
+    );
     for selection in ["--top=wrapper", "--invariant=observe"] {
         for mode in ["--mode=bmc", "--mode=induction"] {
             let (report, trace) = run(
@@ -1002,6 +1017,11 @@ fn invariant_filter_matches_full_names() -> Result<()> {
     for (args, expected) in [
         (vec!["--test-filter=afe"], "no proof targets matched"),
         (vec!["--test-filter=["], "invalid --test-filter"),
+        (vec!["--test-filter=safe)|(?:case"], "invalid --test-filter"),
+        (
+            vec!["--test-filter=.*", "--top=safe"],
+            "cannot be used with",
+        ),
         (
             vec!["--test-filter=.*", "--invariant=safe"],
             "cannot be used with",
@@ -1010,5 +1030,19 @@ fn invariant_filter_matches_full_names() -> Result<()> {
         let (_, error) = run(dir.path(), source, command, &args, false)?;
         assert!(error.contains(expected), "{error}");
     }
+    Ok(())
+}
+
+#[test]
+fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block check_range(x: u8) -> u8 { assert!(x < u8:10); x }
+#[invariant] block unrelated(clk, x: u8) -> bool { (x % u8:10) < u8:10 }"#;
+    let check =
+        |args: &[&str], ok| run(dir.path(), source, "bx-prove-invariant", args, ok).map(|r| r.0);
+    let invariant = check(&["--invariant=unrelated"], true)?;
+    let assertion = check(&["--test-filter=check_range"], false)?;
+    assert!(assertion.contains("block assertions check_range ... DISPROVED"));
+    assert_eq!(check(&[], false)?, format!("{invariant}{assertion}"));
     Ok(())
 }
