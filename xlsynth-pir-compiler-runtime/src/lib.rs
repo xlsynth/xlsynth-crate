@@ -1761,6 +1761,8 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_dynamic_bit_slice(
     unsafe { write_wide_bits(dst, dst_bit_count, result) };
 }
 
+const LIMB_BITS: usize = u64::BITS as usize;
+
 /// Inserts a dynamically positioned low-to-high slice into native limb storage.
 ///
 /// # Safety
@@ -1780,7 +1782,8 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_bit_slice_update(
     // The result has separate storage. Copy the input first, truncating or
     // zero-extending it to the destination width even if the write misses.
     let width = arg_bit_count.min(dst_bit_count);
-    for i in 0..dst_bit_count.div_ceil(64) {
+    let dst_limb_count = dst_bit_count.div_ceil(LIMB_BITS);
+    for i in 0..dst_limb_count {
         // SAFETY: the source read zero-extends and i is in the destination.
         unsafe { dst.add(i).write(read_unsigned_limb(arg, width, i)) };
     }
@@ -1791,18 +1794,18 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_bit_slice_update(
     };
     let count = update_bit_count.min(width - start);
     // SAFETY: start < width, so the initialized destination is nonempty.
-    let dst = unsafe { std::slice::from_raw_parts_mut(dst, dst_bit_count.div_ceil(64)) };
-    let shift = start % 64;
-    for i in 0..count.div_ceil(64) {
-        let bits = (count - 64 * i).min(64);
+    let dst = unsafe { std::slice::from_raw_parts_mut(dst, dst_limb_count) };
+    let shift = start % LIMB_BITS;
+    for i in 0..count.div_ceil(LIMB_BITS) {
+        let bits = (count - LIMB_BITS * i).min(LIMB_BITS);
         let mask = top_limb_mask(bits);
         // SAFETY: count is at most the supplied update width.
         let word = unsafe { update.add(i).read() } & mask;
-        let j = start / 64 + i;
+        let j = start / LIMB_BITS + i;
         dst[j] = (dst[j] & !(mask << shift)) | (word << shift);
         // Only an unaligned write can spill into the next destination limb.
-        if shift + bits > 64 {
-            let spill = 64 - shift;
+        if shift + bits > LIMB_BITS {
+            let spill = LIMB_BITS - shift;
             dst[j + 1] = (dst[j + 1] & !(mask >> spill)) | (word >> spill);
         }
     }
@@ -1832,18 +1835,18 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_unary_op(
     if operation == WideUnaryOp::Encode {
         // XLS ORs the indices of *all* set bits, even for multi-hot inputs.
         let mut encoded = 0usize;
-        for i in 0..arg_bit_count.div_ceil(64) {
+        for i in 0..arg_bit_count.div_ceil(LIMB_BITS) {
             // SAFETY: i is in bounds. Ignore padding in the final limb.
             let mut word = unsafe { read_unsigned_limb(arg, arg_bit_count, i) };
             while word != 0 {
-                encoded |= 64 * i + word.trailing_zeros() as usize;
+                encoded |= LIMB_BITS * i + word.trailing_zeros() as usize;
                 word &= word - 1;
             }
         }
         // A bit index fits in one limb. Clear any higher result limbs.
-        for i in 0..dst_bit_count.div_ceil(64) {
+        for i in 0..dst_bit_count.div_ceil(LIMB_BITS) {
             let word = if i == 0 {
-                encoded as u64 & top_limb_mask(dst_bit_count.min(64))
+                encoded as u64 & top_limb_mask(dst_bit_count.min(LIMB_BITS))
             } else {
                 0
             };
