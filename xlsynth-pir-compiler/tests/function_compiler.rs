@@ -2590,6 +2590,107 @@ fn f(x: bits[129] id=1, y: bits[73] id=2, index: bits[129] id=3) -> ((bits[130],
     );
 }
 
+/// Exercise the direct lowering at every word boundary, including the
+/// all-zero sentinel and the first and last set bits of a partial word.
+#[test]
+fn direct_extension_bit_scans_match_evaluator() {
+    for width in [0usize, 7, 64, 65, 128, 129] {
+        let mut inputs = vec![vec![bits(width, 0)], vec![IrValue::all_ones_bits(width)]];
+        for bit in 0..width {
+            let single = IrBits::from_lsb_fn(width, |i| i == bit);
+            inputs.push(vec![IrValue::Bits(single)]);
+        }
+        inputs.push(vec![IrValue::Bits(IrBits::from_lsb_fn(width, |bit| {
+            matches!(bit, 0 | 28 | 63 | 64 | 119)
+        }))]);
+        let index_type = format!("bits[{}]", usize::BITS - width.leading_zeros());
+        let large_offset = format!("ext_clz(x, offset={}, new_bit_count=130, id=2)", usize::MAX);
+        for (ty, expression) in [
+            (
+                index_type.as_str(),
+                "ext_prio_encode(x, lsb_prio=true, id=2)",
+            ),
+            (
+                index_type.as_str(),
+                "ext_prio_encode(x, lsb_prio=false, id=2)",
+            ),
+            ("bits[5]", "ext_clz(x, offset=7, new_bit_count=5, id=2)"),
+            ("bits[130]", large_offset.as_str()),
+            (
+                "bits[193]",
+                "ext_normalize_left(x, shift_offset=64, normalized_bit_count=193, id=2)",
+            ),
+            (
+                "(bits[160], bits[9])",
+                "ext_normalize_left(x, shift_offset=3, normalized_bit_count=160, clz_bit_count=9, id=2)",
+            ),
+            (
+                "(bits[63], bits[130])",
+                "ext_normalize_left(x, shift_offset=0, normalized_bit_count=63, clz_bit_count=130, id=2)",
+            ),
+            (
+                "bits[65]",
+                "ext_normalize_left(x, shift_offset=65, normalized_bit_count=65, id=2)",
+            ),
+        ] {
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1) -> {ty} {{
+  ret y: {ty} = {expression}
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
+#[test]
+fn direct_mask_low_saturates_across_word_boundaries() {
+    for count_width in [8, 129] {
+        let mut inputs = [0, 1, 63, 64, 65, 127, 128, 129, 130, 255]
+            .map(|count| vec![bits(count_width, count)])
+            .to_vec();
+        if count_width > 64 {
+            inputs.push(vec![wide_bits("bits[129]:0x1_0000_0000_0000_0000")]);
+        }
+        for width in [0, 13, 64, 65, 128, 129] {
+            let ir = format!(
+                r#"package test
+
+fn f(count: bits[{count_width}] id=1) -> bits[{width}] {{
+  ret y: bits[{width}] = ext_mask_low(count, id=2)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
+#[test]
+fn wide_arithmetic_extensions_are_direct() {
+    assert_direct_lowering(
+        r#"package test
+
+fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> bits[1] {
+  ret carry: bits[1] = ext_carry_out(x, y, c, id=4)
+}
+"#,
+    );
+    assert_direct_lowering(
+        r#"package test
+
+fn f(x: bits[129] id=1, y: bits[129] id=2) -> bits[130] {
+  ret sum: bits[130] = ext_nary_add(x, y, signed=[true, false], negated=[false, true], id=3)
+}
+"#,
+    );
+}
+
 #[test]
 fn wide_extension_operations_match_evaluator() {
     assert_matches_evaluator(
