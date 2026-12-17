@@ -3,18 +3,14 @@
 use arb_lru_invariant::check_service;
 use arb_lru_model::eligible;
 use flow_mux_lru_stable_block::flow_mux_lru_stable_core;
+use flow_mux_stable_model::check_queue;
 
-// Compare the registered head and any hidden skid word with a FIFO of
-// accepted inputs. No assumptions on valid, data or downstream readiness.
 block queue_and_service<N: u32, REGISTER_POP_READY: bool>
     (clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
     let (state, ports) = flow_mux_lru_stable_core<N, 8, REGISTER_POP_READY>(valid, data, ready);
-    reg count: u2 = 0;
-    reg head: u8;
-    reg tail: u8;
-    let pop = count != 0 && ready;
-    let space = if REGISTER_POP_READY { count < 2 } else { count == 0 || pop };
-    let push = space && valid != 0;
+    let (space, queue) = check_queue<N, REGISTER_POP_READY>(
+        valid, data, ready, ports.push_ready, ports.pop_valid, ports.pop_data,
+        state.buffer_ready, state.skid_data);
     let accepted = ports.push_ready & valid;
 
     // Service means admission, even while the downstream head is stalled.
@@ -23,28 +19,7 @@ block queue_and_service<N: u32, REGISTER_POP_READY: bool>
     let requests = if space { valid } else { bits[N]:0 };
     let (rank, service) = check_service<N>(state.priority, space, requests, accepted);
     let expected_ready = if space { eligible<N>(rank, valid) } else { bits[N]:0 };
-    let word = for (i, word): (u32, u8) in 0..N {
-        if accepted[i+:u1] { data[i] } else { word }
-    }(0);
-    let kept = count - (pop as u2);
-    count := kept + (push as u2);
-    head := if pop && count == 2 { tail } else if push && kept == 0 { word } else { head };
-    tail := if push && kept == 1 { word } else { tail };
-
-    // On a reset edge discard the queue and cancel any stalled offer.
-    reg stalled: bool = false;
-    reg previous: u8;
-    stalled := ports.pop_valid && !ready;
-    previous := ports.pop_data;
-    let stable = !stalled || (ports.pop_valid && ports.pop_data == previous);
-    let occupancy = if REGISTER_POP_READY {
-        count <= 2 && (state.buffer_ready as bool) == (count < 2) &&
-        (count != 2 || (state.skid_data as u8) == tail)
-    } else {
-        count <= 1
-    };
-    service && stable && occupancy && ports.push_ready == expected_ready &&
-    ports.pop_valid == (count != 0) && (count == 0 || ports.pop_data == head)
+    queue && service && ports.push_ready == expected_ready
 }
 
 #[invariant]
