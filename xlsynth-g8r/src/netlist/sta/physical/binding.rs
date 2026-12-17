@@ -2,7 +2,6 @@
 
 //! Match the mapped netlist to physical inputs before choosing any locations.
 
-use super::super::{analyze_assign_sources, canonicalize_pin_bit_source, resolve_timing_sources};
 use super::def::{Floorplan, Orient};
 use super::grid::{Grid, Pose};
 use super::layout::Layout;
@@ -11,6 +10,7 @@ use super::{Instance, Interner, PhysicalInputs, Pin, Placement, Port, Shape, Wir
 use crate::liberty::io_defaults::capacitance_unit_in_ff;
 use crate::liberty_model::{Library, PinDirection};
 use crate::netlist::bit_ref;
+use crate::netlist::connectivity::binding::{Binding, LibraryIndex};
 use crate::netlist::normalized::{BitSource, NormalizedBitIndex, NormalizedNetlistModule};
 use crate::netlist::parse::{Net, NetlistModule, PortDirection};
 use anyhow::{Context, Result, bail, ensure};
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Shapes use Liberty indices. Only masters used by the netlist need geometry.
 struct BoundLibrary<'a> {
     library: &'a Library,
-    by_name: BTreeMap<&'a str, usize>,
+    index: LibraryIndex<'a>,
     shapes: Vec<Option<Shape>>,
     unit_ff: f64,
 }
@@ -41,15 +41,10 @@ fn bind_library<'a>(
         unit_ff > 0. && unit_ff.is_finite(),
         "invalid Liberty capacitance unit"
     );
-    let mut by_name = BTreeMap::new();
+    let index = LibraryIndex::new(library)?;
     let mut shapes = Vec::with_capacity(library.cells.len());
     let mut classes = BTreeMap::new();
-    for (index, cell) in library.cells.iter().enumerate() {
-        ensure!(
-            by_name.insert(cell.name.as_str(), index).is_none(),
-            "duplicate Liberty master {}",
-            cell.name
-        );
+    for cell in &library.cells {
         shapes.push(geometry.masters.remove(&cell.name).map(|m| {
             let mut min_run = 1;
             let mut clearance = 1;
@@ -74,7 +69,7 @@ fn bind_library<'a>(
 
     Ok(BoundLibrary {
         library,
-        by_name,
+        index,
         shapes,
         unit_ff,
     })
@@ -88,14 +83,11 @@ fn bind_instances(
     bound: &BoundLibrary<'_>,
     fp: &Floorplan,
     grid: &Grid,
-    sources: &[BitSource],
+    binding: &mut Binding<'_>,
     wires: &mut [Wire],
 ) -> Result<(Vec<Instance>, Vec<Pose>)> {
     let BoundLibrary {
-        library,
-        by_name,
-        shapes,
-        ..
+        library, shapes, ..
     } = bound;
     let mut seen = BTreeSet::new();
     let mut instances = Vec::new();
@@ -105,10 +97,10 @@ fn bind_instances(
             .resolve(inst.instance_name)
             .context("unknown instance name")?;
         ensure!(seen.insert(name), "duplicate instance {name}");
-        let master = interner.resolve(inst.type_name).context("unknown master")?;
-        let cell = *by_name
-            .get(master)
-            .with_context(|| format!("missing Liberty master {master}"))?;
+        let instance = binding.instance(i)?;
+        let cell = instance.cell_index();
+        let lib = &library.cells[cell];
+        let master = lib.name.as_str();
         let shape = shapes[cell]
             .as_ref()
             .with_context(|| format!("missing LEF master {master} for {name}"))?;
@@ -131,36 +123,15 @@ fn bind_instances(
             orient,
             cell,
         });
-        let mut pins = BTreeSet::new();
-        let lib = &library.cells[cell];
-        for conn in &inst.connections {
-            let port = interner.resolve(conn.port).context("unknown pin symbol")?;
-            ensure!(pins.insert(port), "duplicate pin {name}:{port}");
-            let pin = lib
-                .pins
-                .iter()
-                .find(|p| library.resolve_string(&p.name) == port)
-                .with_context(|| format!("missing Liberty pin {master}.{port}"))?;
-            let [source] = conn.bits.as_slice() else {
-                bail!("expected scalar connection for {name}:{port}")
+
+        instance.for_each_pin(false, |pin_idx, source| {
+            let pin = &lib.pins[pin_idx];
+            let port = library.resolve_string(&pin.name);
+            let Some(source) = source else {
+                bail!("expected scalar connection for {name}:{port}");
             };
-            // Only inputs follow assigns. Resolving an output to a constant
-            // would hide the competing driver on its declared wire.
-            let output = pin.direction == PinDirection::Output as i32;
-            let bit = if output {
-                let BitSource::Bit(bit) = *source else {
-                    bail!("output pin {name}:{port} must drive a wire")
-                };
-                bit
-            } else {
-                ensure!(
-                    pin.direction == PinDirection::Input as i32,
-                    "unsupported pin direction for {name}:{port}"
-                );
-                let BitSource::Bit(bit) = canonicalize_pin_bit_source(*source, sources) else {
-                    continue;
-                };
-                bit
+            let BitSource::Bit(bit) = source else {
+                return Ok(());
             };
             ensure!(
                 shape.geometry.pins.contains_key(port),
@@ -172,19 +143,15 @@ fn bind_instances(
                     .clock_gate
                     .as_ref()
                     .is_some_and(|g| g.clock_pin == port || g.output_pin == port);
-            if output {
-                ensure!(
-                    sources[bit.index()] == *source && wire.driver.is_none(),
-                    "multiple drivers for {}",
-                    wire.name
-                );
+            if pin.direction == PinDirection::Output as i32 {
                 wire.driver = Some(wire.pins.len());
             }
             wire.pins.push(Pin {
                 instance: i,
                 name: port.to_owned(),
             });
-        }
+            Ok(())
+        })?;
         instances.push(Instance {
             name: name.to_owned(),
             fixed: fixed.map(|f| f.at),
@@ -217,26 +184,17 @@ fn bind_ports(
                 .ports
                 .remove(&name)
                 .with_context(|| format!("missing assigned DEF pin {name}"))?;
-            let input = port.direction == PortDirection::Input;
-            ensure!(
-                input || port.direction == PortDirection::Output,
-                "unsupported inout port {name}"
-            );
             if let BitSource::Bit(root) = sources[bit.index()] {
                 let wire = &mut wires[root.index()];
-                if input {
-                    ensure!(
-                        root == bit && wire.driver.is_none() && !wire.input,
-                        "multiple drivers for {}",
-                        wire.name
-                    );
+                if port.direction == PortDirection::Input {
+                    // Distinct input ports can share a normalized bit through a
+                    // tran.
+                    ensure!(!wire.input, "multiple drivers for {}", wire.name);
                     wire.input = true;
                 }
                 wire.ports.push(Port {
                     point: at.map(|v| v as f64),
                 });
-            } else {
-                ensure!(!input, "input {name} has no wire");
             }
         }
     }
@@ -272,8 +230,7 @@ pub(super) fn bind_netlist(
 
     let bound = bind_library(library, geometry, &grid)?;
     let normalized = NormalizedNetlistModule::new(module, nets, interner)?;
-    let assigns = analyze_assign_sources(&normalized, nets, interner)?;
-    let sources = resolve_timing_sources(&assigns.bit_sources, &normalized, nets, interner)?;
+    let mut binding = Binding::new(&normalized, nets, interner, &bound.index)?;
     // The human-readable STA formatter abbreviates singleton buses.
     // DEF and SPEF need the declared bit number even on a one-bit bus.
     let render = |index| {
@@ -298,18 +255,13 @@ pub(super) fn bind_netlist(
         &bound,
         &fp,
         &grid,
-        &sources,
+        &mut binding,
         &mut wires,
     )?;
     let port_bits = fp.ports.len();
-    bind_ports(&normalized, interner, &mut fp, &sources, &mut wires)?;
-    for wire in &wires {
-        ensure!(
-            wire.input || wire.driver.is_some() || wire.pins.is_empty() && wire.ports.is_empty(),
-            "missing driver for {}",
-            wire.name
-        );
-    }
+    let binding = binding.validate()?;
+    binding.check_driven()?;
+    bind_ports(&normalized, interner, &mut fp, &binding.sources, &mut wires)?;
     let layout = Layout::new(&grid, poses);
     Ok(Placement {
         units: fp.units,
