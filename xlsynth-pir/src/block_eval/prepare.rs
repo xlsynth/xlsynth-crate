@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Elaborate one validated block hierarchy into a reusable combinational PIR
-//! function.
+//! Wire a verified hierarchy into a graph with separate output and write
+//! values, or a function for the interpreter.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
 use crate::IrValue;
@@ -11,14 +12,115 @@ use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
-use crate::ir_utils::{compact_and_toposort_with_mapping_in_place, remap_payload_with};
+use crate::ir_utils::{
+    compact_and_toposort_with_mapping_in_place, compact_graph_and_toposort_with_mapping_in_place,
+    remap_payload_with,
+};
 
 use super::BlockEvalField;
 
-/// One function and the metadata needed to translate between its tuple and a
-/// block cycle.
-pub(super) struct Prepared {
-    pub(super) function: Fn,
+/// The operations for one cycle of a block, with no synthetic return node.
+/// Sources are input ports and register reads. Each independent result is an
+/// operand of an output port or a register write, in the order used by the
+/// plan.
+#[derive(Clone, Debug)]
+pub struct BlockEvalGraph {
+    /// Operations in dependency order. Register reads refer to pre-edge state.
+    pub graph: NodeGraph,
+    /// Input ports followed by register reads, both in interface order.
+    pub params: Vec<NodeRef>,
+    /// Output data followed by reset, data and enable operands for writes.
+    pub results: Vec<NodeRef>,
+}
+
+impl Deref for BlockEvalGraph {
+    type Target = NodeGraph;
+
+    fn deref(&self) -> &NodeGraph {
+        &self.graph
+    }
+}
+
+impl DerefMut for BlockEvalGraph {
+    fn deref_mut(&mut self) -> &mut NodeGraph {
+        &mut self.graph
+    }
+}
+
+/// Elaboration wires the same nodes for both backends. Only the interpreter
+/// needs PIR function parameters and a return tuple.
+pub(super) trait CycleBody: DerefMut<Target = NodeGraph> + Sized {
+    fn finish(
+        cycle: BlockEvalGraph,
+        fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    ) -> Result<Self, String>;
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String>;
+}
+
+impl CycleBody for BlockEvalGraph {
+    fn finish(
+        cycle: BlockEvalGraph,
+        _: &mut impl FnMut() -> Result<usize, &'static str>,
+    ) -> Result<Self, String> {
+        Ok(cycle)
+    }
+
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String> {
+        let mapping = compact_graph_and_toposort_with_mapping_in_place(&mut self.graph)?;
+        for node in self.params.iter_mut().chain(&mut self.results) {
+            *node = mapping[node.index].ok_or("cycle interface refers to a removed node")?;
+        }
+        Ok(mapping)
+    }
+}
+
+impl CycleBody for Fn {
+    fn finish(
+        cycle: BlockEvalGraph,
+        fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    ) -> Result<Self, String> {
+        let BlockEvalGraph {
+            mut graph,
+            params,
+            results,
+        } = cycle;
+        for (index, &param) in params.iter().enumerate() {
+            let node = graph.get_node_mut(param);
+            node.name = Some(format!("p{index}"));
+            node.payload = NodePayload::Param;
+        }
+        let ret_ty = Type::Tuple(
+            results
+                .iter()
+                .map(|r| Box::new(graph.get_node_ty(*r).clone()))
+                .collect(),
+        );
+        let ret_node_ref = Some(NodeRef {
+            index: graph.nodes.len(),
+        });
+        graph.nodes.push(Node {
+            name: None,
+            ty: ret_ty.clone(),
+            payload: NodePayload::Tuple(results),
+            text_id: fresh_id()?,
+            pos: None,
+        });
+        Ok(Fn {
+            graph,
+            params,
+            ret_ty,
+            ret_node_ref,
+        })
+    }
+
+    fn compact(&mut self) -> Result<Vec<Option<NodeRef>>, String> {
+        compact_and_toposort_with_mapping_in_place(self)
+    }
+}
+
+/// Scheduled operations and the metadata needed to interpret a cycle.
+pub(super) struct Prepared<G = Fn> {
+    pub(super) body: G,
     pub(super) inputs: Vec<BlockEvalField>,
     pub(super) outputs: Vec<BlockEvalField>,
     pub(super) registers: Vec<BlockEvalField>,
@@ -35,19 +137,25 @@ pub(super) struct NodeOrigin {
     pub(super) text_id: usize,
 }
 
-/// All writes to one register and its shared reset, expressed as cycle result
-/// tuple indices.
-#[derive(Default)]
-pub(super) struct RegisterUpdate {
-    pub(super) reset: Option<(usize, bool, IrValue)>,
-    pub(super) writes: Vec<Write>,
+/// All writes to one register and its shared reset, indexed by cycle result
+/// position.
+#[derive(Clone, Default)]
+pub struct RegisterUpdate {
+    /// Reset bit sample, active-low flag and synchronous reset value.
+    pub reset: Option<(usize, bool, IrValue)>,
+    /// Write ports in conflict-reporting order.
+    pub writes: Vec<Write>,
 }
 
-/// The data and optional enable of a register write in the cycle result tuple.
-pub(super) struct Write {
-    pub(super) data: usize,
-    pub(super) enable: Option<usize>,
-    pub(super) node_id: usize,
+/// The data and optional enable of a register write in the cycle results.
+#[derive(Clone)]
+pub struct Write {
+    /// Write-data field in the cycle result.
+    pub data: usize,
+    /// Optional load-enable field in the cycle result.
+    pub enable: Option<usize>,
+    /// Source node used in conflict diagnostics.
+    pub node_id: usize,
 }
 
 /// One occurrence of a block with offsets for its private copy of nodes and
@@ -65,7 +173,7 @@ struct Instance<'a> {
 }
 
 impl Instance<'_> {
-    /// Returns the projected function reference for a node of this instance
+    /// Returns the projected node reference for a node of this instance
     /// before sorting.
     fn projected(&self, node: NodeRef) -> NodeRef {
         NodeRef {
@@ -174,9 +282,9 @@ fn elaborate<'a>(package: &'a Package, top: &'a Block) -> Result<Vec<Instance<'a
     Ok(instances)
 }
 
-/// Tuple elements 0..output_count are visible outputs; subsequent elements
+/// Results 0..output_count are visible outputs; subsequent elements
 /// drive register writes.
-struct CycleProjection<'a, 'pkg> {
+struct BlockEvalGraphBuilder<'a, 'pkg> {
     instances: &'a [Instance<'pkg>],
     top_inputs: HashMap<&'pkg str, NodeRef>,
     register_params: usize,
@@ -184,9 +292,8 @@ struct CycleProjection<'a, 'pkg> {
     updates: Vec<RegisterUpdate>,
 }
 
-impl CycleProjection<'_, '_> {
-    /// Projects a wire into the return tuple and gives the interpreter its
-    /// tuple position.
+impl BlockEvalGraphBuilder<'_, '_> {
+    /// Record a write operand and give the update plan its result index.
     fn project_result(&mut self, value: NodeRef) -> usize {
         let index = self.result.len();
         self.result.push(value);
@@ -300,7 +407,7 @@ impl CycleProjection<'_, '_> {
 
 /// Prepares a single top block from a package validated by the public
 /// constructor.
-pub(super) fn prepare(package: &Package, top: &str) -> Result<Prepared, String> {
+pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prepared<G>, String> {
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
@@ -324,7 +431,7 @@ pub(super) fn prepare(package: &Package, top: &str) -> Result<Prepared, String> 
         .iter()
         .map(|inst| inst.block.nodes.len())
         .sum::<usize>();
-    let mut projection = CycleProjection {
+    let mut builder = BlockEvalGraphBuilder {
         instances: &instances,
         top_inputs: block
             .input_ports()
@@ -388,7 +495,7 @@ pub(super) fn prepare(package: &Package, top: &str) -> Result<Prepared, String> 
                 payload: if source_index != 0 && matches!(node.payload, NodePayload::Nil) {
                     NodePayload::Nil
                 } else {
-                    projection.lower(index, node)?
+                    builder.lower(index, node)?
                 },
             });
             origins.push(Some(NodeOrigin {
@@ -406,59 +513,48 @@ pub(super) fn prepare(package: &Package, top: &str) -> Result<Prepared, String> 
             index: graph.nodes.len(),
         });
         graph.nodes.push(Node {
-            name: Some(format!("p{index}")),
+            name: None,
             ty: field.ty.clone(),
             text_id: fresh_id()?,
             pos: None,
-            payload: NodePayload::Param,
+            payload: if index < inputs.len() {
+                NodePayload::InputPort {
+                    name: field.name.clone(),
+                    sv_type: None,
+                }
+            } else {
+                NodePayload::RegisterRead {
+                    register: field.name.clone(),
+                }
+            },
         });
         origins.push(None);
     }
-    let ret_ty = Type::Tuple(
-        projection
-            .result
-            .iter()
-            .map(|r| Box::new(graph.get_node_ty(*r).clone()))
-            .collect(),
-    );
-    let ret_node_ref = Some(NodeRef {
-        index: graph.nodes.len(),
-    });
-    graph.nodes.push(Node {
-        name: None,
-        ty: ret_ty.clone(),
-        payload: NodePayload::Tuple(projection.result),
-        text_id: fresh_id()?,
-        pos: None,
-    });
-    origins.push(None);
-    let mut function = Fn {
-        graph,
-        params,
-        ret_ty,
-        ret_node_ref,
-    };
+    let mut body = G::finish(
+        BlockEvalGraph {
+            graph,
+            params,
+            results: builder.result,
+        },
+        &mut fresh_id,
+    )?;
     // A parent and a child can each be acyclic alone, but their wiring can
     // close a combinational loop. This also schedules reused instances for a
     // single pass per edge.
-    let mapping = schedule_with_tuple_fields(
-        &mut function,
-        compact_and_toposort_with_mapping_in_place,
-        fresh_id,
-    )
-    .map_err(|e| format!("cannot schedule block '{top}': {e}"))?;
-    let mut sorted = vec![None; function.nodes.len()];
+    let mapping = schedule_with_tuple_fields(&mut body, G::compact, fresh_id)
+        .map_err(|e| format!("cannot schedule block '{top}': {e}"))?;
+    let mut sorted = vec![None; body.nodes.len()];
     for (origin, new_ref) in origins.into_iter().zip(mapping) {
         if let Some(new_ref) = new_ref {
             sorted[new_ref.index] = origin;
         }
     }
     Ok(Prepared {
-        function,
+        body,
         inputs,
         outputs,
         registers,
-        updates: projection.updates,
+        updates: builder.updates,
         origins: sorted,
     })
 }

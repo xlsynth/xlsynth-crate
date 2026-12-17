@@ -2,10 +2,11 @@
 
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
+use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlock};
+use super::CompiledBlock;
 use crate::PirFunctionCompiler;
 
 /// Emit both calls for lane 0, then both for lane 1, etc. Only the chain
@@ -142,8 +143,8 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
 fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
     let ir = repeated_calls(13, 13, "sub", 64, 5, false).unwrap();
     let package = Parser::new(&ir).parse_and_validate_package().unwrap();
-    let BlockCompilation { plan, mut package } =
-        BlockCompilation::prepare(&package, "dut").unwrap();
+    let plan = BlockEvalPlan::prepare(&package, "dut").unwrap();
+    let mut package = package_with_reachable_callees(&package, plan.function()).unwrap();
     package.set_top_fn("mix").unwrap();
     let entry = plan.function();
     let compiler = PirFunctionCompiler::compile_package_function(&package, &entry.name).unwrap();
@@ -207,4 +208,60 @@ fn map_reuses_array_storage_instead_of_per_invoke_scratch() {
     let overhead = 2 * (size_of::<usize>() + size_of::<u64>());
     let bytes = block.compiler.scratch_byte_count();
     assert!(bytes <= arrays + concat + overhead, "used {bytes} bytes");
+}
+
+/// The first array feeds two destinations. The second has no output users.
+#[test]
+fn aggregate_stores_need_no_intermediate_result_tuple() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package stores
+top block dut(clk: clock, x: bits[64], y: bits[64], out: bits[64][2]) {
+  reg saved(bits[64][2])
+  reg unseen(bits[64][2])
+  x: bits[64] = input_port(name=x, id=1)
+  y: bits[64] = input_port(name=y, id=2)
+  prev_saved: bits[64][2] = register_read(register=saved, id=8)
+  prev_unseen: bits[64][2] = register_read(register=unseen, id=9)
+  xy: bits[64][2] = array(x, y, id=3)
+  yx: bits[64][2] = array(y, x, id=4)
+  a: () = register_write(xy, register=saved, id=5)
+  b: () = register_write(yx, register=unseen, id=6)
+  out: () = output_port(xy, name=out, id=7)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.prepare_instance(RegisterInit::AllZeros)?;
+    sim.tick(&[IrValue::make_ubits(64, 7)?, IrValue::make_ubits(64, 42)?])?;
+    let xy = IrValue::parse_typed("[bits[64]:7, bits[64]:42]")?;
+    let yx = IrValue::parse_typed("[bits[64]:42, bits[64]:7]")?;
+    assert_eq!(sim.output(0)?, xy);
+    assert_eq!(sim.snapshot()?.values(), [xy, yx]);
+    Ok(())
+}
+
+/// An array that already occupies an output has to survive its final graph
+/// use, even if an array_update could otherwise consume it in place.
+#[test]
+fn stores_remain_live_after_the_last_graph_use() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package stores
+top block dut(x: bits[8], y: bits[8], orig: bits[8][2], after: bits[8]) {
+  x: bits[8] = input_port(name=x, id=1)
+  y: bits[8] = input_port(name=y, id=2)
+  xy: bits[8][2] = array(x, y, id=3)
+  zero: bits[1] = literal(value=0, id=4)
+  yy: bits[8][2] = array_update(xy, y, indices=[zero], id=5)
+  first: bits[8] = array_index(yy, indices=[zero], id=6)
+  orig: () = output_port(xy, name=orig, id=7)
+  after: () = output_port(first, name=after, id=8)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut sim = code.prepare_instance(RegisterInit::AllZeros)?;
+    sim.tick(&[IrValue::make_ubits(8, 7)?, IrValue::make_ubits(8, 42)?])?;
+    assert_eq!(
+        sim.output(0)?,
+        IrValue::parse_typed("[bits[8]:7, bits[8]:42]")?
+    );
+    assert_eq!(sim.output(1)?, IrValue::make_ubits(8, 42)?);
+    Ok(())
 }

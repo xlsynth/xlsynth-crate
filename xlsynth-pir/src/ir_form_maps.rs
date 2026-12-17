@@ -3,7 +3,8 @@
 //! strategy.
 
 use crate::ir::{
-    ArrayTypeData, Fn, NaryOp, Node, NodePayload as P, NodeRef, Package, PackageMember, Type,
+    ArrayTypeData, Fn, NaryOp, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember,
+    Type,
 };
 use crate::ir_eval::evaluation_order;
 use crate::ir_rebase_ids::package_max_emitted_node_id;
@@ -40,7 +41,7 @@ fn may_have_effects(p: &P) -> bool {
 /// Schedule each node in the first wave that has all of its inputs.
 /// For a = f(x), b = f(a), c = f(y), d = f(c), run a and c together,
 /// then b and d, even though the input lists b before c.
-fn schedule<'a>(f: &'a Fn, bodies: &BTreeMap<&str, UnaryBody>) -> Vec<Wave<'a>> {
+fn schedule<'a>(f: &'a NodeGraph, bodies: &BTreeMap<&str, UnaryBody>) -> Vec<Wave<'a>> {
     let mut waves = vec![Wave::default()];
     let mut ready = vec![0; f.nodes.len()];
     let mut last_effect = 0;
@@ -155,6 +156,56 @@ pub fn form_maps(
     let top = package
         .get_fn(entry)
         .ok_or_else(|| format!("missing function {entry}"))?;
+    let Some(rewrite) = map_calls(package, top, std::iter::empty(), min_calls, eligible)? else {
+        return Ok(None);
+    };
+    let mut mapped = package.clone();
+    let top = mapped.get_fn_mut(entry).expect("checked entry");
+    top.nodes = rewrite.nodes;
+    for p in &mut top.params {
+        *p = rewrite.alias[p.index];
+    }
+    top.ret_node_ref = top.ret_node_ref.map(|n| rewrite.alias[n.index]);
+    mapped.members.extend(rewrite.helpers);
+    Ok(Some(mapped))
+}
+
+/// Form maps directly in a verified block evaluation graph. Retained sibling
+/// blocks occupy the same name and ID space but are never candidates for
+/// batching. Append any new unary helpers to the package. When the graph
+/// changes, return the old-to-new node mapping for inputs, outputs and register
+/// writes.
+pub fn form_maps_in_graph<'a>(
+    package: &mut Package,
+    graph: &mut NodeGraph,
+    siblings: impl IntoIterator<Item = &'a NodeGraph>,
+    min_calls: usize,
+    eligible: impl std::ops::Fn(&Fn) -> bool,
+) -> Result<Option<Vec<NodeRef>>, String> {
+    let Some(rewrite) = map_calls(package, graph, siblings, min_calls, eligible)? else {
+        return Ok(None);
+    };
+    graph.nodes = rewrite.nodes;
+    package.members.extend(rewrite.helpers);
+    Ok(Some(rewrite.alias))
+}
+
+/// A replacement graph and its new helper definitions, ready to commit once
+/// all allocations of node IDs have succeeded.
+struct MapRewrite {
+    nodes: Vec<Node>,
+    alias: Vec<NodeRef>,
+    helpers: Vec<PackageMember>,
+}
+
+/// Share wave scheduling and call packing across functions and block graphs.
+fn map_calls<'a>(
+    package: &Package,
+    top: &NodeGraph,
+    siblings: impl IntoIterator<Item = &'a NodeGraph>,
+    min_calls: usize,
+    eligible: impl std::ops::Fn(&Fn) -> bool,
+) -> Result<Option<MapRewrite>, String> {
     let min = min_calls.max(2);
     // Exclude rare or unsupported callees before scheduling. Only calls
     // we know are pure may move past their original position.
@@ -163,6 +214,10 @@ pub fn form_maps(
         if let P::Invoke { to_apply, .. } = &n.payload {
             *counts.entry(to_apply.as_str()).or_insert(0usize) += 1;
         }
+    }
+    let siblings: Vec<_> = siblings.into_iter().collect();
+    for sibling in &siblings {
+        counts.remove(sibling.name.as_str());
     }
     let mut bodies = BTreeMap::new();
     for (name, count) in counts {
@@ -206,15 +261,21 @@ pub fn form_maps(
         return Ok(None);
     }
     let mut next = package_max_emitted_node_id(package);
-    let mut fresh = || {
-        next = next.checked_add(1).ok_or("exhausted node ids")?;
-        Ok::<_, String>(next)
-    };
     let mut taken: BTreeSet<_> = package
         .members
         .iter()
         .map(|m| m.graph().name.clone())
         .collect();
+    for graph in std::iter::once(top).chain(siblings) {
+        taken.insert(graph.name.clone());
+        for node in &graph.nodes {
+            next = next.max(node.text_id);
+        }
+    }
+    let mut fresh = || {
+        next = next.checked_add(1).ok_or("exhausted node ids")?;
+        Ok::<_, String>(next)
+    };
     for (&name, unary) in &mut bodies {
         let body = &mut unary.body;
         if body.name != name {
@@ -305,19 +366,16 @@ pub fn form_maps(
             }
         }
     }
-    let mut mapped = package.clone();
-    let top = mapped.get_fn_mut(entry).expect("checked entry");
-    top.nodes = nodes;
-    for p in &mut top.params {
-        *p = alias[p.index];
-    }
-    top.ret_node_ref = top.ret_node_ref.map(|n| alias[n.index]);
-    for (name, unary) in bodies {
-        if unary.body.name != name {
-            mapped.members.push(PackageMember::Function(unary.body));
-        }
-    }
-    Ok(Some(mapped))
+    let helpers = bodies
+        .into_iter()
+        .filter(|(name, unary)| unary.body.name != *name)
+        .map(|(_, unary)| PackageMember::Function(unary.body))
+        .collect();
+    Ok(Some(MapRewrite {
+        nodes,
+        alias,
+        helpers,
+    }))
 }
 
 #[cfg(test)]
@@ -325,6 +383,53 @@ mod tests {
     use super::*;
     use crate::ir_eval::eval_fn_in_package;
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn remap_block_outputs_and_reserve_sibling_ids() -> Result<(), Box<dyn std::error::Error>> {
+        let text = r#"package calls
+fn mix(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
+  ret sum: bits[8] = add(x, y, id=3)
+}
+top block dut(x: bits[8], y: bits[8], a: bits[8], b: bits[8]) {
+  x: bits[8] = input_port(name=x, id=4)
+  y: bits[8] = input_port(name=y, id=5)
+  p: bits[8] = invoke(x, y, to_apply=mix, id=6)
+  q: bits[8] = invoke(y, x, to_apply=mix, id=7)
+  a: () = output_port(p, name=a, id=8)
+  b: () = output_port(q, name=b, id=9)
+}"#;
+        let mut package = Parser::new(text).parse_and_validate_package()?;
+        let block = package.get_top_block().ok_or("missing test block")?;
+        let outputs: Vec<_> = block
+            .output_ports()
+            .map(|p| block.output_value(p))
+            .collect();
+        let mut graph = block.graph.clone();
+        graph.name = "mix__map".into();
+        let mut sibling = NodeGraph::new("mix__map_");
+        sibling.nodes.push(graph.nodes[1].clone());
+        sibling.nodes[1].text_id = 500;
+
+        let alias = form_maps_in_graph(&mut package, &mut graph, [&sibling], 2, |_| true)?
+            .ok_or("expected a shared map")?;
+        let helper = package
+            .get_fn("mix__map__")
+            .ok_or("missing packed helper")?;
+        assert!(helper.nodes.iter().skip(1).all(|n| n.text_id > 500));
+        let mut reads = Vec::new();
+        for output in outputs {
+            let P::ArrayIndex { array, indices, .. } = &graph.get_node(alias[output.index]).payload
+            else {
+                panic!("expected map row for each output");
+            };
+            assert!(
+                matches!(&graph.get_node(*array).payload, P::Map { to_apply, .. } if *to_apply == helper.name)
+            );
+            reads.push(indices[0]);
+        }
+        assert_ne!(reads[0], reads[1]);
+        Ok(())
+    }
 
     #[test]
     fn keep_effectful_calls_in_order() {

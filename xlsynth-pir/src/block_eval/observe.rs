@@ -18,7 +18,7 @@ impl BlockObserver<'_> {
     /// Nested function callbacks use local refs and package IDs; only projected
     /// refs match both.
     fn origin(&self, node: NodeRef, text_id: usize) -> Option<&NodeOrigin> {
-        let graph = &self.prepared.function;
+        let graph = &self.prepared.body;
         if graph.nodes.get(node.index)?.text_id != text_id {
             return None;
         }
