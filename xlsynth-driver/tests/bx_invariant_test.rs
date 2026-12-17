@@ -141,21 +141,6 @@ block observe(clk, rst, enable: bool) -> bool {
         bounded,
         "block assertions wrapper ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
     );
-    // The imported child contributes to the wrapper, not a separate entry
-    // point.
-    let (all, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-invariant",
-        &["--mode=bmc", "--max-depth=2"],
-        true,
-    )?;
-    assert_eq!(
-        all,
-        format!(
-            "invariant observe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n{bounded}"
-        )
-    );
     for selection in ["--top=wrapper", "--invariant=observe"] {
         for mode in ["--mode=bmc", "--mode=induction"] {
             let (report, trace) = run(
@@ -1001,48 +986,24 @@ block guarded(clk, i: u2) -> u8 {
 }
 
 #[test]
-fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
+fn invariant_filter_matches_full_names() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let source = r#"pub block check_range(x: u8) -> u8 {
-    assert!(x < u8:10);
-    x
-}
-#[invariant] block unrelated_property(clk, x: u8) -> bool {
-    (x % u8:10) < u8:10
-}"#;
+    let source = r#"#[invariant] block safe(clk, x: u8) -> bool { (x % u8:10) < u8:10 }
+#[invariant] block unsafe_case(clk, x: u8) -> bool { x == u8:0 }"#;
     let command = "bx-prove-invariant";
-    let invariant = "invariant unrelated_property ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n";
-    let assertion = "block assertions check_range ... DISPROVED\n0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n";
-    let (all, _) = run(dir.path(), source, command, &[], false)?;
-    assert_eq!(all, format!("{invariant}{assertion}"));
-    for flag in [
-        "--test-filter=unrelated_.*",
-        "--invariant=unrelated_property",
-    ] {
-        let (report, _) = run(dir.path(), source, command, &[flag], true)?;
-        assert_eq!(report, invariant);
-    }
     let (report, _) = run(
         dir.path(),
         source,
         command,
-        &["--test_filter=check_range"],
-        false,
+        &["--test_filter=s.fe", "--solver=bitwuzla"],
+        true,
     )?;
-    assert_eq!(report, assertion);
+    assert!(report.contains("invariant safe ... proved"), "{report}");
     for (args, expected) in [
-        (vec!["--test-filter=range"], "no proof targets matched"),
+        (vec!["--test-filter=afe"], "no proof targets matched"),
         (vec!["--test-filter=["], "invalid --test-filter"),
         (
-            vec!["--test-filter=unrelated)|(?:range"],
-            "invalid --test-filter",
-        ),
-        (
-            vec!["--test-filter=.*", "--top=check_range"],
-            "cannot be used with",
-        ),
-        (
-            vec!["--test-filter=.*", "--invariant=unrelated_property"],
+            vec!["--test-filter=.*", "--invariant=safe"],
             "cannot be used with",
         ),
     ] {

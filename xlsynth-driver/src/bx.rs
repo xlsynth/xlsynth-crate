@@ -15,8 +15,8 @@ use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
 };
 use xlsynth_bx::{
-    BlockBackend, BlockProofKind, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions,
-    ResetBehavior, SourceTracking, compile_source_file_with_import_paths, empty_package,
+    BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
+    SourceTracking, compile_source_file_with_import_paths, empty_package,
     prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
     prepare_selected_invariant_proofs, run_tests_with_options,
 };
@@ -284,7 +284,6 @@ fn test_filter_arg() -> Arg {
 pub fn bx_prove_validity_command() -> Command {
     let command = add_bx_source_args(
         Command::new("bx-prove-validity")
-            .arg(test_filter_arg().conflicts_with("top"))
             .about("Checks observable output agreement by k-induction or bounded model checking"),
     )
     .arg(
@@ -324,7 +323,7 @@ pub fn bx_prove_invariant_command() -> Command {
     let command = add_bx_source_args(
         Command::new("bx-prove-invariant")
             .arg(test_filter_arg().conflicts_with_all(["top", "invariant"]))
-            .about("Checks BX invariants and inline block assertions by k-induction or bounded model checking"),
+            .about("Checks BX invariants or inline block assertions by k-induction or bounded model checking"),
     )
     .arg(
         Arg::new("top")
@@ -806,62 +805,37 @@ fn proof_filter(pattern: &str) -> Result<Regex, regex::Error> {
     Regex::new(&format!(r"\A(?:{pattern})\z"))
 }
 
-fn selected_names(matches: &ArgMatches) -> Result<impl Fn(&str) -> bool> {
-    let filter = matches
-        .get_one::<String>("test-filter")
-        .map(|pattern| proof_filter(pattern))
-        .transpose()
-        .context("invalid --test-filter regular expression")?;
-    Ok(move |name: &str| filter.as_ref().is_none_or(|re| re.is_match(name)))
-}
-
-fn no_targets(matches: &ArgMatches, path: &Path, message: &str) -> anyhow::Error {
+fn filter_proofs<T>(
+    matches: &ArgMatches,
+    cases: &mut Vec<T>,
+    name: impl Fn(&T) -> &str,
+) -> Result<()> {
     if let Some(pattern) = matches.get_one::<String>("test-filter") {
-        return anyhow!(
-            "no proof targets matched --test-filter '{pattern}' in {}",
-            path.display()
-        );
+        let filter = proof_filter(pattern).context("invalid --test-filter regular expression")?;
+        cases.retain(|case| filter.is_match(name(case)));
+        if cases.is_empty() {
+            bail!("no proof targets matched --test-filter '{pattern}'");
+        }
     }
-    anyhow!("{}: {message}", path.display())
+    Ok(())
 }
 
 pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = selected_names(matches)?;
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
-        let reset = ResetBehavior {
-            active_low: matches.get_flag("reset-active-low"),
-            asynchronous: false,
-        };
-        let suite = if let Some(top) = matches.get_one::<String>("top") {
-            xlsynth_bx::prepare_validity_proof(
-                &input.source,
-                input.path,
-                input.package,
-                reset,
-                &input.imports,
-                input.warnings_as_errors,
-                Some(top),
-            )
-        } else {
-            xlsynth_bx::prepare_block_proofs(
-                &input.source,
-                input.path,
-                input.package,
-                reset,
-                &input.imports,
-                input.warnings_as_errors,
-                |name| selected(name).then_some(BlockProofKind::Validity),
-            )
-        }
+        let suite = xlsynth_bx::prepare_validity_proof(
+            &input.source,
+            input.path,
+            input.package,
+            ResetBehavior {
+                active_low: matches.get_flag("reset-active-low"),
+                asynchronous: false,
+            },
+            &input.imports,
+            input.warnings_as_errors,
+            matches.get_one::<String>("top").map(String::as_str),
+        )
         .map_err(anyhow::Error::msg)?;
-        if suite.properties.is_empty() {
-            return Err(no_targets(
-                matches,
-                input.path,
-                "has no prove_validity! rules",
-            ));
-        }
         run_invariant_suite(
             matches,
             input.path,
@@ -875,7 +849,6 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
 
 /// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = selected_names(matches)?;
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let mut suite = prepare_quickcheck_proofs(
@@ -893,9 +866,9 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
         for warning in suite.warnings {
             eprintln!("{}", warning.display_with_root(input.path));
         }
-        suite.properties.retain(|case| selected(&case.name));
+        filter_proofs(matches, &mut suite.properties, |case| &case.name)?;
         if suite.properties.is_empty() {
-            return Err(no_targets(matches, input.path, "no #[quickcheck] blocks"));
+            bail!("no #[quickcheck] blocks in {}", input.path.display());
         }
         let mut proved = 0;
         let mut disproved = 0;
@@ -968,7 +941,6 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
 pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
-    let selected = selected_names(matches)?;
     let labels = matches
         .get_one::<String>("assertions")
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
@@ -990,46 +962,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             active_low: matches.get_flag("reset-active-low"),
             asynchronous: false,
         };
-        if top.is_none() && invariant_name.is_none() {
-            let mut invariants = xlsynth_bx::prepare_invariant_proofs(
-                &input.source,
-                input.path,
-                input.package.clone(),
-                reset,
-                &input.imports,
-                input.warnings_as_errors,
-            )
-            .map_err(anyhow::Error::msg)?;
-            invariants.properties.retain(|case| selected(&case.name));
-            let mut assertions = xlsynth_bx::prepare_block_proofs(
-                &input.source,
-                input.path,
-                input.package,
-                reset,
-                &input.imports,
-                input.warnings_as_errors,
-                |name| selected(name).then_some(BlockProofKind::Assertions),
-            )
-            .map_err(anyhow::Error::msg)?;
-            if invariants.properties.is_empty() && assertions.properties.is_empty() {
-                return Err(no_targets(
-                    matches,
-                    input.path,
-                    "no #[invariant] blocks or inline assertion targets",
-                ));
-            }
-            if !invariants.properties.is_empty() {
-                assertions.warnings.clear();
-            }
-            let run = |suite: xlsynth_bx::BxInvariantSuite, kind| {
-                if suite.properties.is_empty() {
-                    return Ok(());
-                }
-                run_invariant_suite(matches, input.path, suite, prover.as_ref(), kind, None)
-            };
-            return run(invariants, "invariant").and(run(assertions, "block assertions"));
-        }
-        let suite = if let Some(top) = top {
+        let mut suite = if let Some(top) = top {
             prepare_selected_block_assertion_proof(
                 &input.source,
                 input.path,
@@ -1057,6 +990,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             )
         }
         .map_err(anyhow::Error::msg)?;
+        filter_proofs(matches, &mut suite.properties, |case| &case.name)?;
         let kind = if top.is_some() {
             "block assertions"
         } else {
@@ -1099,10 +1033,6 @@ fn run_invariant_suite(
     let results = check_invariant_suite(suite, prover, mode, depth)
         .map_err(|reason| anyhow!("{reason} in {}", path.display()))?;
     let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) = (0, 0, 0, 0, 0);
-    let suffix = labels
-        .as_ref()
-        .map(|names| format!(" [{}]", names.join(",")))
-        .unwrap_or_default();
     for case in results {
         let (status, diagnostic) = match case.result {
             Ok(InvariantResult::Proved { depth }) => {
@@ -1126,6 +1056,10 @@ fn run_invariant_suite(
                 ("ERROR".into(), Some(error))
             }
         };
+        let suffix = labels
+            .as_ref()
+            .map(|names| format!(" [{}]", names.join(",")))
+            .unwrap_or_default();
         write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
         if let Some(message) = diagnostic {
             eprintln!("{message}");
@@ -1135,7 +1069,7 @@ fn run_invariant_suite(
         "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
     ));
     if disproved + inconclusive + errors != 0 {
-        bail!("BX {kind} suite did not pass");
+        bail!("BX invariant suite did not pass");
     }
     Ok(())
 }
