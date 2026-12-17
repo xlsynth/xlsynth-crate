@@ -77,6 +77,45 @@ fn entry_requires_the_native_calling_convention_and_signature() {
     assert!(matches!(abi::entry(sig), Err(Finding::Failure(_))));
 }
 
+/// Check both scan directions against ordinary PIR, including the count
+/// for zero and the MSB-priority one_hot that exposed the missing CLZ spec.
+#[test]
+fn leading_and_trailing_zero_counts_match_pir() {
+    let package = Parser::new(
+        r#"package scans
+
+fn scans(x: bits[33] id=1) -> (bits[34], bits[6], bits[6]) {
+  hot: bits[34] = one_hot(x, lsb_prio=false, id=2)
+  leading: bits[6] = ext_clz(x, offset=0, new_bit_count=6, id=3)
+  trailing: bits[6] = ext_prio_encode(x, lsb_prio=true, id=4)
+  ret result: (bits[34], bits[6], bits[6]) = tuple(hot, leading, trailing, id=5)
+}
+
+fn reference(x: bits[33] id=6) -> (bits[34], bits[6], bits[6]) {
+  hot: bits[34] = one_hot(x, lsb_prio=false, id=7)
+  rev: bits[33] = reverse(x, id=8)
+  first: bits[34] = one_hot(rev, lsb_prio=true, id=9)
+  last: bits[34] = one_hot(x, lsb_prio=true, id=10)
+  leading: bits[6] = encode(first, id=11)
+  trailing: bits[6] = encode(last, id=12)
+  ret result: (bits[34], bits[6], bits[6]) = tuple(hot, leading, trailing, id=13)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("reference").unwrap();
+    let code = lower_to_clif(package.get_fn("scans").unwrap()).unwrap();
+    let mut clif = code.entry_function().clone();
+    check(f, &clif, 0..code.scratch_bytes).unwrap();
+
+    // Omitting the reversal in ctz(x) = clz(rev(x)) must change the result.
+    let ctz = unique_inst(&clif, Opcode::Ctz);
+    let x = clif.dfg.inst_args(ctz)[0];
+    clif.dfg.replace(ctz).clz(x);
+    expect_counterexample(f, &clif);
+}
+
 #[test]
 fn removing_shift_guard_exposes_native_modulo_count() {
     for function in shift_samples(32, 32, 32) {
