@@ -2,6 +2,7 @@
 
 //! Parse BX command-line options and drive checking, lowering, and export.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,9 @@ use xlsynth_bx::invariant_prover::{
 };
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
-    SourceTracking, compile_source_file, empty_package, prepare_quickcheck_proofs,
-    prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
-    run_tests_with_options,
+    SourceTracking, compile_source_file_with_import_paths, empty_package,
+    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
+    prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
@@ -25,13 +26,13 @@ use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
-use xlsynth_pir::source_map::SourceRange;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
 
 use crate::common::{
     DEFAULT_WARNINGS_AS_ERRORS, ir_output_args, parse_ir_format, write_stdout, write_stdout_line,
 };
+use crate::mapped_netlist_output::{output_paths_alias, path_aliases_stream};
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
 
@@ -263,6 +264,30 @@ pub fn bx2ir_command() -> Command {
                 "Write exact BX expression ranges as JSON and include source positions in IR",
             ),
         )
+        .arg(
+            Arg::new("validity-out")
+                .long("validity-out")
+                .value_name("JSON")
+                .help("Write payload guards keyed by physical IR block name as JSON"),
+        )
+}
+
+pub fn bx_prove_validity_command() -> Command {
+    let command = add_bx_source_args(
+        Command::new("bx-prove-validity")
+            .about("Checks observable output agreement by k-induction or bounded model checking"),
+    )
+    .arg(
+        Arg::new("top")
+            .long("top")
+            .value_name("BLOCK")
+            .help("Select the block whose validity contract to check"),
+    )
+    .arg(crate::solver_arg_with_toolchain(
+        "SMT solver for the validity proof",
+        false,
+    ));
+    invariant_args(command)
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -285,7 +310,7 @@ fn time_limit_arg() -> Arg {
 }
 
 pub fn bx_prove_invariant_command() -> Command {
-    add_bx_source_args(
+    let command = add_bx_source_args(
         Command::new("bx-prove-invariant")
             .about("Checks BX invariants or inline block assertions by k-induction or bounded model checking"),
     )
@@ -324,23 +349,28 @@ pub fn bx_prove_invariant_command() -> Command {
             .value_parser(["bitwuzla"])
             .default_value("bitwuzla")
             .help("Proof engine"),
-    )
-    .arg(
-        Arg::new("mode")
-            .long("mode")
-            .value_parser(["induction", "bmc"])
-            .default_value("induction")
-            .help("Prove an unbounded invariant or check a bounded prefix"),
-    )
-    .arg(
-        Arg::new("max-depth")
-            .long("max-depth")
-            .value_name("K")
-            .default_value("16")
-            .value_parser(value_parser!(NonZeroUsize))
-            .help("Maximum induction depth or number of sampled cycles in BMC mode"),
-    )
-    .arg(time_limit_arg())
+    );
+    invariant_args(command)
+}
+
+fn invariant_args(command: Command) -> Command {
+    command
+        .arg(
+            Arg::new("mode")
+                .long("mode")
+                .value_parser(["induction", "bmc"])
+                .default_value("induction")
+                .help("Prove an unbounded invariant or check a bounded prefix"),
+        )
+        .arg(
+            Arg::new("max-depth")
+                .long("max-depth")
+                .value_name("K")
+                .default_value("16")
+                .value_parser(value_parser!(NonZeroUsize))
+                .help("Maximum induction depth or number of sampled cycles in BMC mode"),
+        )
+        .arg(time_limit_arg())
 }
 
 /// Define the Lean exporter CLI, with mutually exclusive DSLX and IR link
@@ -494,31 +524,29 @@ fn compile_input(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
     tracking: Option<SourceTracking>,
-) -> Result<(Package, Vec<SourceRange>)> {
+    import_paths: Option<&mut BTreeSet<PathBuf>>,
+) -> Result<CompiledFile> {
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
             active_low: matches.get_flag("reset-active-low"),
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let CompiledFile {
-            mut package,
-            warnings,
-            source_ranges,
-        } = compile_source_file(
+        let mut compiled = compile_source_file_with_import_paths(
             &input.source,
             input.path,
             &input.imports,
             input.package,
             reset,
             tracking,
+            import_paths,
         )
         .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
         select_top(
-            &mut package,
+            &mut compiled.package,
             matches.get_one::<String>("top").map(String::as_str),
         )?;
-        report_warnings(input.path, input.warnings_as_errors, &warnings)?;
-        Ok((package, source_ranges))
+        report_warnings(input.path, input.warnings_as_errors, &compiled.warnings)?;
+        Ok(compiled)
     })
 }
 
@@ -538,21 +566,107 @@ fn report_warnings(
     Ok(())
 }
 
+/// The optional JSON outputs share the same file-identity checks.
+struct BxSidecars<'a> {
+    source_map: Option<&'a Path>,
+    validity: Option<&'a Path>,
+}
+
+impl<'a> BxSidecars<'a> {
+    /// Reject collisions known before compilation, even for invalid BX.
+    fn from_matches(matches: &'a ArgMatches) -> Result<Self> {
+        let paths = Self {
+            source_map: matches.get_one::<String>("source-map-out").map(Path::new),
+            validity: matches.get_one::<String>("validity-out").map(Path::new),
+        };
+        if let (Some(map), Some(rules)) = (paths.source_map, paths.validity)
+            && output_paths_alias(map, rules)?
+        {
+            bail!("--validity-out and --source-map-out require different paths");
+        }
+        for path in paths.outputs() {
+            if path_aliases_stream(
+                path,
+                &same_file::Handle::stdout()?,
+                &["/dev/stdout", "/dev/fd/1"],
+            )? {
+                bail!("output '{}' must not refer to stdout", path.display());
+            }
+            if path_aliases_stream(
+                path,
+                &same_file::Handle::stderr()?,
+                &["/dev/stderr", "/dev/fd/2"],
+            )? {
+                bail!("output '{}' must not refer to stderr", path.display());
+            }
+        }
+        paths.check_inputs(
+            ["input", "link-ir"]
+                .into_iter()
+                .filter_map(|arg| matches.get_one::<PathBuf>(arg)),
+        )?;
+        Ok(paths)
+    }
+
+    fn outputs(&self) -> impl Iterator<Item = &'a Path> {
+        self.source_map.into_iter().chain(self.validity)
+    }
+
+    fn check_inputs<'p>(&self, inputs: impl IntoIterator<Item = &'p PathBuf>) -> Result<()> {
+        for input in inputs {
+            for output in self.outputs() {
+                if output_paths_alias(output, input)? {
+                    bail!(
+                        "output '{}' would overwrite input '{}'",
+                        output.display(),
+                        input.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let dest = matches.get_one::<String>("source-map-out");
-    let tracking = if dest.is_some() {
+    let sidecars = BxSidecars::from_matches(matches)?;
+    let tracking = if sidecars.source_map.is_some() {
         Some(SourceTracking::Ranges)
     } else if matches.get_flag("source-positions") {
         Some(SourceTracking::Positions)
     } else {
         None
     };
-    let (package, sources) = compile_input(matches, config, tracking)?;
-    let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    let writing_sidecars = sidecars.source_map.is_some() || sidecars.validity.is_some();
+    let mut imports = BTreeSet::new();
+    let compiled = compile_input(
+        matches,
+        config,
+        tracking,
+        writing_sidecars.then_some(&mut imports),
+    )?;
+    sidecars.check_inputs(&imports)?;
+    let package = inline_block_invokes_in_package(compiled.package).map_err(anyhow::Error::msg)?;
+    // Capture the catalog before emission consumes the package. Do not
+    // write either sidecar until the requested IR format has succeeded.
+    let validity_output = if let Some(path) = sidecars.validity {
+        let rules = xlsynth_pir::validity::catalog(&package);
+        Some((path, serde_json::to_vec_pretty(&rules)?))
+    } else {
+        None
+    };
     let ir = package.into_ir(parse_ir_format(matches))?;
-    if let Some(path) = dest {
-        fs::write(path, serde_json::to_vec_pretty(&sources)?)
-            .with_context(|| format!("failed to write BX source catalog '{path}'"))?;
+    if let Some(path) = sidecars.source_map {
+        fs::write(path, serde_json::to_vec_pretty(&compiled.source_ranges)?)
+            .with_context(|| format!("failed to write BX source catalog '{}'", path.display()))?;
+    }
+    if let Some((path, json)) = validity_output {
+        fs::write(path, json).with_context(|| {
+            format!(
+                "failed to write BX validity declarations '{}'",
+                path.display()
+            )
+        })?;
     }
     write_stdout(&ir);
     Ok(())
@@ -656,8 +770,7 @@ pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result
     })
 }
 
-/// Proves each clocked property and reports any solver counterexample.
-pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+fn bx_prover(matches: &ArgMatches) -> Result<Box<dyn xlsynth_prover::prover::Prover>> {
     let choice = matches
         .get_one::<String>("solver")
         .expect("clap supplies a default solver")
@@ -675,6 +788,39 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             ..Default::default()
         },
     );
+    Ok(prover)
+}
+
+pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let prover = bx_prover(matches)?;
+    with_bx_input(matches, config, |input| {
+        let suite = xlsynth_bx::prepare_validity_proof(
+            &input.source,
+            input.path,
+            input.package,
+            ResetBehavior {
+                active_low: matches.get_flag("reset-active-low"),
+                asynchronous: false,
+            },
+            &input.imports,
+            input.warnings_as_errors,
+            matches.get_one::<String>("top").map(String::as_str),
+        )
+        .map_err(anyhow::Error::msg)?;
+        run_invariant_suite(
+            matches,
+            input.path,
+            suite,
+            prover.as_ref(),
+            "validity",
+            None,
+        )
+    })
+}
+
+/// Proves each clocked property and reports any solver counterexample.
+pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let suite = prepare_quickcheck_proofs(
             &input.source,
@@ -763,18 +909,13 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
 /// Check invariants or inline assertions and distinguish reachable failures
 /// from induction steps that remain open.
 pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let mode = match matches.get_one::<String>("mode").map(String::as_str) {
-        Some("bmc") => InvariantMode::Bmc,
-        Some("induction") => InvariantMode::Induction,
-        _ => unreachable!("clap validates the proof mode"),
-    };
     let invariant_name = matches.get_one::<String>("invariant").map(String::as_str);
     let top = matches.get_one::<String>("top").map(String::as_str);
     let labels = matches
         .get_one::<String>("assertions")
         .map(|list| list.split(',').map(str::trim).collect::<Vec<_>>());
     let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
-        if mode == InvariantMode::Bmc {
+        if invariant_mode(matches) == InvariantMode::Bmc {
             return Err(anyhow!("Induct requires --mode induction"));
         }
         let json = fs::read_to_string(path)
@@ -785,9 +926,6 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
     } else {
         None
     };
-    let depth = *matches
-        .get_one::<NonZeroUsize>("max-depth")
-        .expect("clap supplies a default depth");
     let choice = matches
         .get_one::<String>("engine")
         .expect("clap supplies a default engine")
@@ -834,58 +972,87 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             )
         }
         .map_err(anyhow::Error::msg)?;
-        for warning in &suite.warnings {
-            eprintln!("{}", warning.display_with_root(input.path));
-        }
-        let results = check_invariant_suite(suite, prover.as_ref(), mode, depth)
-            .map_err(|reason| anyhow!("{reason} in {}", input.path.display()))?;
-        let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) =
-            (0, 0, 0, 0, 0);
-        for case in results {
-            let (status, diagnostic) = match case.result {
-                Ok(InvariantResult::Proved { depth }) => {
-                    proved += 1;
-                    (format!("proved at k={depth}"), None)
-                }
-                Ok(InvariantResult::Bounded { cycles }) => {
-                    bounded += 1;
-                    (format!("passed {cycles} bounded cycles"), None)
-                }
-                Ok(InvariantResult::Disproved { trace }) => {
-                    disproved += 1;
-                    ("DISPROVED".into(), Some(trace))
-                }
-                Ok(InvariantResult::Inconclusive { reason }) => {
-                    inconclusive += 1;
-                    ("INCONCLUSIVE".into(), Some(reason))
-                }
-                Err(error) => {
-                    errors += 1;
-                    ("ERROR".into(), Some(error))
-                }
-            };
-            let kind = if top.is_some() {
-                "block assertions"
-            } else {
-                "invariant"
-            };
-            let suffix = labels
-                .as_ref()
-                .map(|names| format!(" [{}]", names.join(",")))
-                .unwrap_or_default();
-            write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
-            if let Some(message) = diagnostic {
-                eprintln!("{message}");
-            }
-        }
-        write_stdout_line(&format!(
-            "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
-        ));
-        if disproved + inconclusive + errors != 0 {
-            bail!("BX invariant suite did not pass");
-        }
-        Ok(())
+        let kind = if top.is_some() {
+            "block assertions"
+        } else {
+            "invariant"
+        };
+        run_invariant_suite(
+            matches,
+            input.path,
+            suite,
+            prover.as_ref(),
+            kind,
+            labels.as_deref(),
+        )
     })
+}
+
+fn invariant_mode(matches: &ArgMatches) -> InvariantMode {
+    match matches.get_one::<String>("mode").map(String::as_str) {
+        Some("bmc") => InvariantMode::Bmc,
+        Some("induction") => InvariantMode::Induction,
+        _ => unreachable!("clap validates the proof mode"),
+    }
+}
+
+fn run_invariant_suite(
+    matches: &ArgMatches,
+    path: &Path,
+    suite: xlsynth_bx::BxInvariantSuite,
+    prover: &dyn xlsynth_prover::prover::Prover,
+    kind: &str,
+    labels: Option<&[&str]>,
+) -> Result<()> {
+    let mode = invariant_mode(matches);
+    let depth = *matches
+        .get_one::<NonZeroUsize>("max-depth")
+        .expect("clap supplies a default depth");
+    for warning in &suite.warnings {
+        eprintln!("{}", warning.display_with_root(path));
+    }
+    let results = check_invariant_suite(suite, prover, mode, depth)
+        .map_err(|reason| anyhow!("{reason} in {}", path.display()))?;
+    let (mut proved, mut bounded, mut disproved, mut inconclusive, mut errors) = (0, 0, 0, 0, 0);
+    for case in results {
+        let (status, diagnostic) = match case.result {
+            Ok(InvariantResult::Proved { depth }) => {
+                proved += 1;
+                (format!("proved at k={depth}"), None)
+            }
+            Ok(InvariantResult::Bounded { cycles }) => {
+                bounded += 1;
+                (format!("passed {cycles} bounded cycles"), None)
+            }
+            Ok(InvariantResult::Disproved { trace }) => {
+                disproved += 1;
+                ("DISPROVED".into(), Some(trace))
+            }
+            Ok(InvariantResult::Inconclusive { reason }) => {
+                inconclusive += 1;
+                ("INCONCLUSIVE".into(), Some(reason))
+            }
+            Err(error) => {
+                errors += 1;
+                ("ERROR".into(), Some(error))
+            }
+        };
+        let suffix = labels
+            .as_ref()
+            .map(|names| format!(" [{}]", names.join(",")))
+            .unwrap_or_default();
+        write_stdout_line(&format!("{kind} {}{suffix} ... {status}", case.name));
+        if let Some(message) = diagnostic {
+            eprintln!("{message}");
+        }
+    }
+    write_stdout_line(&format!(
+        "{proved} proved; {bounded} bounded; {disproved} disproved; {inconclusive} inconclusive; {errors} errors"
+    ));
+    if disproved + inconclusive + errors != 0 {
+        bail!("BX invariant suite did not pass");
+    }
+    Ok(())
 }
 
 /// Emit the selected BX block's raw model, readable model, and correspondence
@@ -950,8 +1117,8 @@ pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Res
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let (package, _) = compile_input(matches, config, None)?;
+        let compiled = compile_input(matches, config, None, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
-        optimize_and_lower_bx_block(&package, options).map_err(anyhow::Error::msg)
+        optimize_and_lower_bx_block(&compiled.package, options).map_err(anyhow::Error::msg)
     })
 }

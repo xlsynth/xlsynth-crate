@@ -963,6 +963,7 @@ fn main() {
         .subcommand(bx::bx2gv_command())
         .subcommand(bx::bx_test_command())
         .subcommand(bx::bx_prove_quickcheck_command())
+        .subcommand(bx::bx_prove_validity_command())
         .subcommand(bx::bx_prove_invariant_command())
         // dslx2sv-types converts all the definitions in the .x file to SV types
         .subcommand(
@@ -4270,6 +4271,11 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                     Some("bx-prove-invariant"),
                     vec![],
                 );
+            }
+        }
+        Some(("bx-prove-validity", subm)) => {
+            if let Err(error) = bx::bx_prove_validity(subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-prove-validity"), vec![]);
             }
         }
         Some(("bx-prove-quickcheck", subm)) => {

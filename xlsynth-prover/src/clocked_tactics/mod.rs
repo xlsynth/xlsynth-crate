@@ -79,6 +79,11 @@ pub trait ClockedModel {
     where
         Self: Sized;
     fn has_lemmas(&self) -> bool;
+    /// True only when the depth-one base checks the complete property over
+    /// every current state and legal input, without initialization constraints.
+    fn base_covers_all_states(&self) -> bool {
+        false
+    }
     /// Build a depth-specific query for direct induction or bounded checking.
     fn query(&self, kind: InductionObligation, depth: usize) -> Result<Package, String>;
     /// Build a one-step query for an unadorned Induct plan.

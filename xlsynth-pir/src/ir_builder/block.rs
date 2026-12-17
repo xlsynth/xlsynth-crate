@@ -18,6 +18,7 @@ use crate::ir_verify::{
     CalleeLookup, ExternModelBindings, validate_block_with_targets, validate_opaque_extern_ports,
     verify_function_signature, verify_package,
 };
+use crate::validity::{self, ValidityRule};
 
 /// A register belonging to exactly one block builder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -128,6 +129,7 @@ pub struct BlockState {
     registers: Vec<RegisterState>,
     instances: Vec<InstanceState>,
     wires: BTreeSet<usize>,
+    validity: Vec<ValidityRule>,
 }
 
 impl super::sealed::State for BlockState {
@@ -165,6 +167,11 @@ impl Builder<BlockState> {
     /// Creates an empty builder; the block name is checked when building.
     pub fn new(name: &str) -> Self {
         Self::from_state(name, BlockState::default())
+    }
+
+    /// Record payload guards. Names and projections are checked at build time.
+    pub fn set_validity(&mut self, rules: Vec<ValidityRule>) {
+        self.state.validity = rules;
     }
 
     /// Declares a typed wire that can be read before its driver is attached.
@@ -997,6 +1004,7 @@ impl Builder<BlockState> {
             graph: self.graph,
             ports: self.state.ports,
             inout_nets: self.state.inout_nets,
+            validity: self.state.validity,
             reset: self.state.reset,
             registers: self
                 .state
@@ -1034,6 +1042,7 @@ impl Builder<BlockState> {
         }
         validate_block_with_targets(&block, get_block, CalleeLookup::Verified(get_fn))
             .map_err(|error| invalid(error.to_string()))?;
+        validity::resolve(&block, &block.validity).map_err(invalid)?;
         if !has_wires && (!block.instantiations.is_empty() || !block.inout_nets.is_empty()) {
             hierarchy.check(&block, get_block, get_fn)?;
         }

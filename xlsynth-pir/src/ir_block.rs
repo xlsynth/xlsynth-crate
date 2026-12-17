@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 
 use crate::ir::{Fn, Instantiation, Node, NodeGraph, NodePayload, NodeRef, Register, Type};
+use crate::validity::ValidityRule;
 
 /// A block-local electrical net referenced by port nodes, child bindings, and
 /// local accesses.
@@ -45,6 +46,9 @@ pub struct Block {
     pub reset: Option<BlockReset>,
     pub registers: Vec<Register>,
     pub instantiations: Vec<Instantiation>,
+    /// Unproven payload guards. Export separately with
+    /// [`crate::validity::catalog`] when writing standard XLS IR.
+    pub validity: Vec<ValidityRule>,
 }
 
 /// The read and write nodes for each declared register in an unchanged block.
@@ -232,6 +236,7 @@ impl Block {
             reset: None,
             registers: Vec::new(),
             instantiations: Vec::new(),
+            validity: Vec::new(),
         };
         for node_ref in function.params {
             let node = block.get_node_mut(node_ref);
@@ -325,6 +330,7 @@ impl Block {
             reset: None,
             registers: Vec::new(),
             instantiations: Vec::new(),
+            validity: Vec::new(),
         }
     }
 

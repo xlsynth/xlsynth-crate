@@ -926,6 +926,7 @@ impl<'a> Scope<'a> {
             input_cycles: stages.inputs,
             result,
             output_cycles: stages.output,
+            validity: def.validity.clone(),
             statements,
             output: self.expr(&def.output)?,
         })

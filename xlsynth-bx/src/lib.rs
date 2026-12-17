@@ -43,6 +43,7 @@ pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
+    prepare_validity_proof,
 };
 pub use test_runner::{
     BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,
@@ -55,7 +56,7 @@ pub use xlsynth_pir::ir_builder::ResetBehavior;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use xlsynth::dslx;
 use xlsynth_pir::ir::{FileTable, Package};
@@ -92,15 +93,22 @@ pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_source(source, options, false)
+    check_source(source, options, false, None)
 }
 
 fn check_source(
     source: &str,
     options: &ImportOptions<'_>,
     retain_sources: bool,
+    dependencies: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CheckedModule, String> {
-    let (module, imports) = bx_import::read(source, options, retain_sources)?;
+    let (module, mut imports) = bx_import::read(source, options, retain_sources)?;
+    if let Some(paths) = dependencies {
+        if let Some(libraries) = &imports.libraries {
+            paths.extend(libraries.library_modules.values().map(|m| m.path.clone()));
+        }
+        imports.native.dependencies = Some(paths);
+    }
     check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
 }
 
@@ -144,7 +152,21 @@ pub fn compile_source_file(
     reset: ResetBehavior,
     tracking: Option<SourceTracking>,
 ) -> Result<CompiledFile, String> {
-    let mut checked = check_source(source, options, tracking.is_some())?;
+    compile_source_file_with_import_paths(source, path, options, package, reset, tracking, None)
+}
+
+/// Like [`compile_source_file`], optionally collecting physical BX and DSLX
+/// import paths from the same snapshot, independently of IR positions.
+pub fn compile_source_file_with_import_paths(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    package: Package,
+    reset: ResetBehavior,
+    tracking: Option<SourceTracking>,
+    dependencies: Option<&mut BTreeSet<PathBuf>>,
+) -> Result<CompiledFile, String> {
+    let mut checked = check_source(source, options, tracking.is_some(), dependencies)?;
     set_root_path(&mut checked, path);
     let (package, source_ranges) = match tracking {
         Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,

@@ -21,14 +21,21 @@ pub(super) fn legal_stimulus(
             .emit_membership(builder, &[value], &mut predicates, budget)
             .map_err(|e| format!("QuickCheck parameter '{}': {e}", param.name))?;
     }
-    match predicates.as_slice() {
+    conjunction(builder, &predicates).map_err(|e| e.to_string())
+}
+
+/// A vacuous domain or observation imposes no restriction.
+pub(super) fn conjunction(
+    builder: &mut FnBuilder,
+    terms: &[BValue],
+) -> Result<BValue, BuilderError> {
+    match terms {
         [] => builder.literal(IrValue::bool(true)),
         [one] => Ok(*one),
         many => builder
             .concat(many)
             .and_then(|bits| builder.and_reduce(bits)),
     }
-    .map_err(|e| e.to_string())
 }
 
 impl Stimulus {
@@ -65,7 +72,7 @@ impl Stimulus {
 
     /// Traverse the declared type once for a whole batch of array elements.
     /// Only project fields and elements whose type actually constrains a value.
-    fn emit_membership(
+    pub(super) fn emit_membership(
         &self,
         builder: &mut FnBuilder,
         values: &[BValue],

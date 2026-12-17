@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Word-level base and induction obligations for BX invariants and inline
-//! block assertions.
+//! block assertions, including paired validity checks.
 
 pub(crate) mod clocked_model;
+mod validity;
+pub use validity::prepare_validity_proof;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -11,17 +13,18 @@ use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
 use xlsynth_pir::dce::remove_dead_nodes_in_package;
-use xlsynth_pir::ir::{NodePayload, Package, Type};
+use xlsynth_pir::ir::{MemberType, NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_utils::operands;
 pub(crate) use xlsynth_prover::clocked_tactics::InductionObligation as BxInvariantObligation;
 
 use super::proof::{
-    MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, tag_counterexample,
+    MAX_PROOF_WORK, check_block_expansion, expanded_node_visits, invoke_pair, proof_function_name,
+    tag_counterexample,
 };
 use super::proof_bounds::{TransitionChecks, executed_callee, marked};
-use super::proof_domain::legal_stimulus;
+use super::proof_domain::{conjunction, legal_stimulus};
 use super::quickcheck::Stimulus;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
@@ -30,7 +33,7 @@ use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
 /// The root file's declared invariants in source order, or a single joint
-/// proof of a selected block's inline assertions.
+/// proof of a selected block's inline assertions or validity contract.
 pub struct BxInvariantSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxInvariantCase>,
@@ -40,6 +43,16 @@ pub struct BxInvariantSuite {
 pub struct BxInvariantCase {
     pub name: String,
     pub proof: Result<BxInvariantProof, String>,
+}
+
+/// Which input values the solver may choose each cycle.
+pub(super) enum InputDomain {
+    /// Restrict each input to values allowed by its BX type. For example,
+    /// an enum input can only take values listed in its definition.
+    Declared,
+    /// Both copies receive the same legal inputs, except that invalid
+    /// payloads may differ and contain any bit pattern.
+    ValidityPair,
 }
 
 /// The original transition, source observations, and stimulus domains shared
@@ -65,6 +78,9 @@ pub struct BxInvariantProof {
     /// terms.
     pub(super) replay_hardware: Arc<LoweredModule>,
     transition_package: Package,
+    /// Only the input contract constrains the two copies. Explicit state
+    /// lemmas are observations on the transition, not input assumptions.
+    validity: Option<Box<validity::InputContract>>,
     pub(super) checks: TransitionChecks,
     frame_work: usize,
     /// Independent child harnesses referenced by this plan.
@@ -223,29 +239,21 @@ pub fn prepare_selected_block_assertion_proof(
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
-    let (root, imports) = crate::bx_import::read(source, options, false)?;
-    let position = root
-        .blocks
-        .iter()
-        .find(|b| b.name == top)
-        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?
-        .name_position
-        .ok_or("missing block declaration position")?;
-    let mut checked = crate::check::check_sources(&root, imports, options)
-        .map_err(crate::bx_import::diagnostic)?;
-    crate::set_root_path(&mut checked, path);
-    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
-    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
-    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
-        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
-    })?;
-    let program = InvariantProgram {
-        name: top.to_owned(),
-        position,
-        harness: top.to_owned(),
-        params: block.params.clone(),
-        lemmas: Vec::new(),
-    };
+    let PreparedBlock {
+        checked,
+        hardware,
+        program,
+        warnings,
+        ..
+    } = prepare_block_program(
+        source,
+        path,
+        package,
+        reset,
+        options,
+        warnings_as_errors,
+        Some(top),
+    )?;
     // Match source labels before flattening uniquifies repeated child labels.
     // Only blocks reachable from this top can satisfy a requested label.
     let mut hierarchy;
@@ -294,6 +302,65 @@ pub fn prepare_selected_block_assertion_proof(
             name: top.to_owned(),
             proof,
         }],
+    })
+}
+
+/// The selected block and source declarations used to label proof failures.
+struct PreparedBlock {
+    checked: CheckedModule,
+    hardware: LoweredModule,
+    program: InvariantProgram,
+    warnings: Vec<BxWarning>,
+    validity: Vec<crate::ast::ValidityRule>,
+}
+
+/// Resolve a concrete block once for inline assertions or validity.
+fn prepare_block_program(
+    source: &str,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    requested: Option<&str>,
+) -> Result<PreparedBlock, String> {
+    let (root, imports) = crate::bx_import::read(source, options, false)?;
+    let mut checked = crate::check::check_sources(&root, imports, options)
+        .map_err(crate::bx_import::diagnostic)?;
+    crate::set_root_path(&mut checked, path);
+    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
+    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+    // BX lowering selects a sole block or the unique public block. PIR's
+    // get_top_block() would fall back to the first block on ambiguity.
+    let top = match (requested, &hardware.package.top) {
+        (Some(name), _) => name,
+        (None, Some((name, MemberType::Block))) => name.as_str(),
+        (None, _) => return Err("no unique top block; specify --top".into()),
+    };
+    let declaration = root
+        .blocks
+        .into_iter()
+        .find(|b| b.name == top)
+        .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?;
+    let position = declaration
+        .name_position
+        .ok_or("missing block declaration position")?;
+    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
+        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
+    })?;
+    let program = InvariantProgram {
+        name: top.to_owned(),
+        position,
+        harness: top.to_owned(),
+        params: block.params.clone(),
+        lemmas: Vec::new(),
+    };
+    Ok(PreparedBlock {
+        checked,
+        hardware,
+        program,
+        warnings,
+        validity: declaration.validity,
     })
 }
 
@@ -356,6 +423,18 @@ impl InvariantProgram {
     }
 }
 
+/// Keep flattened metadata and transition signals in the same instance
+/// namespace.
+pub(super) fn prepare_block_transition(
+    hardware: &Package,
+    top: &str,
+) -> Result<(Package, BlockTransition), String> {
+    check_block_expansion(hardware, top)?;
+    let flat = flatten_for_trials(hardware, top)?;
+    let transition = lower_block_transition(&flat, top)?;
+    Ok((flat, transition))
+}
+
 impl InvariantHarness {
     /// Resolve source-order input and observation names against the flattened
     /// block interface.
@@ -387,10 +466,8 @@ impl InvariantHarness {
         hardware: &Package,
         path: &Path,
     ) -> Result<Self, String> {
-        check_block_expansion(hardware, &program.harness)?;
-        let flat = flatten_for_trials(hardware, &program.harness)?;
-        let transition = lower_block_transition(&flat, &program.harness)?;
-        Self::from_transition(program, checked, transition, path)
+        let (_, transition) = prepare_block_transition(hardware, &program.harness)?;
+        Self::from_transition(program, checked, transition, path, InputDomain::Declared)
     }
 
     /// Binds stimulus domains and observations to an already lowered
@@ -400,6 +477,7 @@ impl InvariantHarness {
         checked: &CheckedModule,
         transition: BlockTransition,
         path: &Path,
+        domain: InputDomain,
     ) -> Result<Self, String> {
         let ports: HashMap<_, _> = transition
             .inputs
@@ -430,7 +508,13 @@ impl InvariantHarness {
             .params
             .iter()
             .zip(&input_indices)
-            .map(|(p, i)| Stimulus::new(&p.ty, &transition.inputs[*i].ty, checked))
+            .map(|(p, i)| {
+                let ty = &transition.inputs[*i].ty;
+                match domain {
+                    InputDomain::Declared => Stimulus::new(&p.ty, ty, checked),
+                    InputDomain::ValidityPair => Ok(Stimulus::Uniform(ty.clone())),
+                }
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             program: program.clone(),
@@ -512,6 +596,7 @@ impl BxInvariantProof {
             tactic: tactic.cloned(),
             replay_hardware: hardware,
             transition_package: package,
+            validity: None,
             checks,
             frame_work,
             children: BTreeMap::new(),
@@ -520,6 +605,20 @@ impl BxInvariantProof {
 
     pub(crate) fn has_lemmas(&self) -> bool {
         !self.harness.program.lemmas.is_empty()
+    }
+
+    /// Constrain every stimulus, including the inputs on the cold reset edge.
+    fn legal_inputs(
+        &self,
+        builder: &mut FnBuilder,
+        data: &[BValue],
+        budget: &mut usize,
+    ) -> Result<BValue, String> {
+        if let Some(contract) = &self.validity {
+            return contract.apply(builder, data, budget);
+        }
+        let h = &self.harness;
+        legal_stimulus(builder, &h.program.params, data, &h.domains, budget)
     }
 
     /// Construct a Boolean function over arbitrary power-up bits and fresh
@@ -566,15 +665,23 @@ impl BxInvariantProof {
         let base = obligation == BxInvariantObligation::Base;
         let starts_with_reset = base && harness.reset_index.is_some();
         let frame_count = depth.saturating_add(usize::from(!base || starts_with_reset));
-        let work = frame_count.saturating_mul(self.frame_work);
+        // A shortest counterexample cannot repeat a paired state: delete the
+        // loop and reuse the remaining legal drives. Restrict only the
+        // induction hypothesis, never initialization or a bounded trace.
+        let simple_path = self.validity.is_some() && !base && depth > 1;
+        let mut work = frame_count.saturating_mul(self.frame_work);
+        if simple_path {
+            let comparisons = depth.saturating_mul(depth - 1) / 2;
+            let fields = harness.transition.registers.len().max(1);
+            work = work
+                .saturating_add(depth)
+                .saturating_add(comparisons.saturating_mul(fields));
+        }
         let mut budget = MAX_PROOF_WORK.checked_sub(work).ok_or_else(|| format!(
             "invariant depth {depth} exceeds the symbolic unrolling limit of {MAX_PROOF_WORK} work units"
         ))?;
-        let mut name = format!("bx_prove_{}", harness.program.harness);
         let package = &self.transition_package;
-        while package.get_fn(&name).is_some() {
-            name.push('_');
-        }
+        let name = proof_function_name(package, format!("bx_prove_{}", harness.program.harness));
         let mut builder = FnBuilder::new(&name);
         let build = |error: BuilderError| error.to_string();
         let mut state = harness
@@ -619,18 +726,13 @@ impl BxInvariantProof {
         let first_output = if include_property { 0 } else { 1 };
         let mut assumptions = Vec::new();
         let mut checks = Vec::new();
+        let mut prior_states = Vec::new();
         // Only initialized base counterexamples are reported. Track ordinary
         // failures across the entire prefix, even after an earlier divergence.
         let tagged = base && include_property && !self.checks.choices.is_empty();
         let mut ordinary = Vec::new();
         for (t, (data, reset)) in frames.into_iter().enumerate() {
-            let legal = legal_stimulus(
-                &mut builder,
-                &harness.program.params,
-                &data,
-                &harness.domains,
-                &mut budget,
-            )?;
+            let legal = self.legal_inputs(&mut builder, &data, &mut budget)?;
             assumptions.push(legal);
             let mut args = vec![None; harness.transition.inputs.len()];
             for (i, value) in harness.input_indices.iter().zip(data) {
@@ -653,6 +755,13 @@ impl BxInvariantProof {
                 .map_err(build)?;
             let last = t + 1 == frame_count;
             let initial_reset = starts_with_reset && t == 0;
+            if simple_path && !last {
+                let current = builder.tuple(&state).map_err(build)?;
+                for &previous in &prior_states {
+                    assumptions.push(builder.ne(current, previous).map_err(build)?);
+                }
+                prior_states.push(current);
+            }
             let edge = if base || last {
                 &mut checks
             } else {
@@ -764,16 +873,6 @@ fn frame_work(
         .saturating_add(if runs == 2 { fields } else { 0 })
         .saturating_add(transition.inputs.len())
         .saturating_add(checks.choice_work()))
-}
-
-fn conjunction(builder: &mut FnBuilder, terms: &[BValue]) -> Result<BValue, BuilderError> {
-    match terms {
-        [] => builder.literal(IrValue::bool(true)),
-        [one] => Ok(*one),
-        many => builder
-            .concat(many)
-            .and_then(|bits| builder.and_reduce(bits)),
-    }
 }
 
 #[cfg(test)]

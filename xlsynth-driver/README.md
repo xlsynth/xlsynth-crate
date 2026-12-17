@@ -538,6 +538,15 @@ xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
   IR for `block2sv`.
+- `--validity-out <PATH>` writes a JSON map of
+  [payload guards](../xlsynth-bx/README.md#block-validity) keyed by emitted
+  IR block name. Only explicit rules are exported, using physical input,
+  output or register names and any remaining tuple indices. The map omits
+  unannotated blocks and does not record proof results. Keep it with
+  the matching IR. By default no map is written. This option works with
+  either IR format and does not change the emitted IR. Both JSON output
+  paths must be distinct from each other, the BX source, linked IR, and
+  imported BX or DSLX files.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.
@@ -637,6 +646,42 @@ See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
+
+### `bx-prove-validity` checks a block's validity contract
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --max-depth 8
+```
+
+Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Write port rules as `x when valid_in` or `out.data when out.valid`.
+Only register lemmas use a prefix, as in `state data_q when valid_q`.
+Two copies may differ on invalid inputs but must always agree on observable
+outputs, including the valid bits. They start with independent arbitrary
+register values. If the block has reset, both take an asserted reset edge
+before the first sample. Otherwise checking starts at power-up.
+
+The BX invariant runner checks the port contract directly. If induction
+stays open, raise `--max-depth` or add a `state` rule. Each such rule is a
+lemma that the runner must prove, not an assumption. A counterexample
+replays the initialized trace with inputs and registers for both copies.
+An open induction step is inconclusive. Missing rules, counterexamples,
+inconclusive results and errors return a nonzero exit status.
+
+- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
+  unique `pub block`. If neither is unique, specify `--top` explicitly.
+- `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
+  `bmc` checks a bounded prefix only.
+- `--max-depth <K>` sets the maximum induction depth or number of sampled
+  cycles for BMC. The default is 16. The initial reset edge does not count.
+- `--solver <SOLVER>` defaults to in-process Bitwuzla. Run with `--help`
+  for the choices in your build.
+- `--time-limit-ms <MS>` sets a positive time limit per Bitwuzla check.
+  The default is unlimited.
+- `--reset-active-low[=true|false]` selects synchronous reset polarity.
+  The default is active-high. Traces print `rst=true` for an asserted reset
+  with either polarity.
 
 ### `bx-prove-quickcheck` proves bounded clocked properties
 
