@@ -1671,6 +1671,9 @@ pub type Nominal = (fmt::u84, u8);"#,
         };
         let bx = "use io_types; block sample(clk, x: io_types::Native) -> u8 { x }";
         let file = root.path().join("io_types.x");
+        fs::write(&file, "type Source = u8; pub type Native = Source;")?;
+        assert!(crate::check_source_with_rust_imports(bx, &options)?.is_some());
+
         fs::write(root.path().join("wire.x"), "pub type Source = u8;")?;
         for binding in ["type Source = u8;", "use wire::Source;"] {
             let features = "#![feature(io_objects)]\n#![feature(use_syntax)]\n";

@@ -89,6 +89,10 @@ pub enum AttributeKind {
     Test,
     TestProc,
     Quickcheck,
+    TrivialNext,
+    Tabulate,
+    /// Synthesized by DSLX on the function named by `tabulate(row_md_fn=...)`.
+    TabulateRowMdFn,
 }
 
 impl AttributeKind {
@@ -101,6 +105,9 @@ impl AttributeKind {
             sys::XLS_DSLX_ATTRIBUTE_KIND_TEST => AttributeKind::Test,
             sys::XLS_DSLX_ATTRIBUTE_KIND_TEST_PROC => AttributeKind::TestProc,
             sys::XLS_DSLX_ATTRIBUTE_KIND_QUICKCHECK => AttributeKind::Quickcheck,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TRIVIAL_NEXT => AttributeKind::TrivialNext,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TABULATE => AttributeKind::Tabulate,
+            sys::XLS_DSLX_ATTRIBUTE_KIND_TABULATE_ROW_MD_FN => AttributeKind::TabulateRowMdFn,
             _ => panic!("Unknown DSLX attribute kind: {}", kind),
         }
     }
@@ -3495,6 +3502,35 @@ fn plain_fn(x: u32) -> u32 { x }
 
         let plain_fn = plain_fn.expect("plain_fn present");
         assert_eq!(plain_fn.get_attribute_count(), 0);
+    }
+
+    #[test]
+    fn test_tabulate_function_attributes() {
+        let dslx = r#"
+            fn fmt_row(x: u3) -> u3 { x }
+
+            #[tabulate(row_md_fn=fmt_row)]
+            fn identity(x: u3) -> u3 { x }
+        "#;
+        let tcm = parse_and_typecheck(dslx, "table.x", "table", &mut ImportData::default())
+            .expect("typecheck tabulated function");
+        let module = tcm.get_module();
+        for (index, expected) in [AttributeKind::TabulateRowMdFn, AttributeKind::Tabulate]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(MatchableModuleMember::Function(f)) = module.get_member(index).to_matchable()
+            else {
+                panic!("expected a function at index {index}");
+            };
+            assert_eq!(f.get_attribute_count(), 1);
+            assert_eq!(
+                f.get_attribute(0).kind(),
+                expected,
+                "{}",
+                f.get_identifier()
+            );
+        }
     }
 
     #[test]

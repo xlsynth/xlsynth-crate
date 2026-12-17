@@ -1612,15 +1612,16 @@ fn record_wire_driver(wires: &mut BTreeMap<String, bool>, name: &str) -> Result<
 }
 
 /// DSLX installs these builtin bindings before parsing any module constants.
-/// Keep the spellings in sync with GetParametricBuiltins and
-/// GetIoObjectBuiltins in the pinned frontend. Sized type keywords are already
-/// excluded by the lexer.
+/// Keep the spellings in sync with GetParametricBuiltins in the pinned
+/// frontend. Sized type keywords are already excluded by the lexer.
 pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
     is_call_builtin(name)
         || crate::import_structs::is_token_builtin(name)
         || matches!(
             name,
             "all_ones!"
+                | "emit_fmt!"
+                | "emit_cells!"
                 | "map"
                 | "decode"
                 | "bit_count"
@@ -1640,12 +1641,11 @@ pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
         )
 }
 
-/// DSLX builtin types can qualify a member in an overwritten annotation.
+/// Only unconditional builtin types can qualify an otherwise unbound name.
+/// BX does not enable DSLX's `io_objects` feature, so names like `Source`
+/// require a declaration.
 pub(crate) fn is_dslx_builtin_type(name: &str) -> bool {
-    matches!(
-        name,
-        "token" | "Source" | "Sink" | "IOResult" | "ChannelConfig"
-    )
+    name == "token"
 }
 
 /// Collect unresolved local names that can refer to type parameters.
