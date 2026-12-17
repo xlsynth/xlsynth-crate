@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_deserializer_block::flow_deserializer_core;
+use flow_serializer_block::flow_serializer_core;
+use mux_bin::select_width;
+
+// The serializer scans a live word: no input handshake until the final
+// accepted slice. Even an arbitrary change to the offer cannot advance
+// the cursor without a narrow handshake.
+block serialize<W: u32, S: u32, MSB_FIRST: bool>
+    (clk, valid: bool, data: bits[W], last: bool, count: bits[select_width(W / S)],
+     tag: u3, ready: bool) -> bool {
+    let tx = flow_serializer_core<W, S, 3, MSB_FIRST>(valid, data, last, count, tag, ready);
+    reg sent: u32 = 0;
+    let omitted = if last && W / S > 1 { count as u32 } else { 0 };
+    let final_slice = sent + 1 + omitted == W / S;
+    let lane = if MSB_FIRST { W / S - 1 - sent } else { sent };
+    if valid && ready {
+        sent := if final_slice || sent + 1 == W / S { 0 } else { sent + 1 };
+    }
+
+    // Stalled outputs must hold whenever the producer honors its contract.
+    reg stalled: bool = false;
+    reg offer: (bits[W], bool, bits[select_width(W / S)], u3);
+    reg previous: (bits[S], bool, u3);
+    let payload = (tx.pop_data, tx.pop_last, tx.pop_metadata);
+    let unchanged = valid && offer == (data, last, count, tag);
+    stalled := tx.pop_valid && !ready;
+    offer := (data, last, count, tag);
+    previous := payload;
+    let stable = !stalled || !unchanged || (tx.pop_valid && payload == previous);
+    stable && sent < W / S && sent == (tx.index as u32) &&
+    tx.push_ready == (ready && final_slice) && tx.pop_valid == valid &&
+    tx.pop_data == data[(lane * S)+:bits[S]] && tx.pop_last == (last && final_slice) &&
+    tx.pop_metadata == tag
+}
+
+// Compare against a word built in output order, one accepted slice at a
+// time. Unlike the loopback proof, this permits gaps anywhere in a word.
+block deserialize<W: u32, S: u32, MSB_FIRST: bool>
+    (clk, valid: bool, data: bits[S], last: bool, tag: u3, ready: bool) -> bool {
+    let rx = flow_deserializer_core<S, W, 3, MSB_FIRST>(valid, data, last, tag, ready);
+    reg filled: u32 = 0;
+    reg word: bits[W] = 0;
+    let full = filled + 1 == W / S;
+    let complete = valid && (full || last);
+    let lane = if MSB_FIRST { W / S - 1 - filled } else { filled };
+    let assembled = bit_slice_update(word, lane * S, data);
+    if valid && (!complete || ready) {
+        filled := if complete { 0 } else { filled + 1 };
+        word := if complete { 0 } else { assembled };
+    }
+
+    // Only already accepted slices constrain the staging registers.
+    let saved = rx.state.slices as bits[W];
+    let prefix = for (i, ok): (u32, bool) in 0..(W / S - 1) {
+        let dst = if MSB_FIRST { W / S - 1 - i } else { i };
+        ok && (i >= filled || saved[(i * S)+:bits[S]] == word[(dst * S)+:bits[S]])
+    }(true);
+    let tail = if last { W / S - 1 - filled } else { 0 };
+    let diff = assembled ^ rx.pop_data;
+    let mismatch = if MSB_FIRST { diff >> (tail * S) } else { diff << (tail * S) };
+
+    reg stalled: bool = false;
+    reg offer: (bits[S], bool, u3);
+    reg previous: (bits[W], bool, bits[select_width(W / S)], u3);
+    let payload = (rx.pop_data, rx.pop_last, rx.pop_last_dont_care_count, rx.pop_metadata);
+    let unchanged = valid && offer == (data, last, tag);
+    stalled := rx.pop_valid && !ready;
+    offer := (data, last, tag);
+    previous := payload;
+    let stable = !stalled || !unchanged || (rx.pop_valid && payload == previous);
+    stable && prefix && filled < W / S && filled == (rx.state.index as u32) &&
+    rx.push_ready == (ready || (!full && !complete)) && rx.pop_valid == complete &&
+    (!complete || (mismatch == 0 && rx.pop_last == last && rx.pop_metadata == tag &&
+                   (rx.pop_last_dont_care_count as u32) == tail))
+}
+
+block check<W: u32, S: u32>
+    (clk, valid: bool, data: bits[W], last: bool, count: bits[select_width(W / S)],
+     tag: u3, ready: bool) -> bool {
+    let a = serialize<W, S, false>(valid, data, last, count, tag, ready);
+    let b = serialize<W, S, true>(valid, data, last, count, tag, ready);
+    let c = deserialize<W, S, false>(valid, data as bits[S], last, tag, ready);
+    let d = deserialize<W, S, true>(valid, data as bits[S], last, tag, ready);
+    a && b && c && d
+}
+
+#[invariant]
+block pass_through(clk, rst, valid: bool, data: u8, last: bool, count: u1, tag: u3, ready: bool)
+    -> bool {
+    let ok = check<8, 8>(valid, data, last, count, tag, ready);
+    ok
+}
+
+#[invariant]
+block three_slices(clk, rst, valid: bool, data: u9, last: bool, count: u2, tag: u3, ready: bool)
+    -> bool {
+    let ok = check<9, 3>(valid, data, last, count, tag, ready);
+    ok
+}
+
+#[invariant]
+block four_bytes(clk, rst, valid: bool, data: u32, last: bool, count: u2, tag: u3, ready: bool)
+    -> bool {
+    let ok = check<32, 8>(valid, data, last, count, tag, ready);
+    ok
+}

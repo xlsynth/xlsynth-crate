@@ -203,6 +203,12 @@ fn lru_flow_mux_readiness_preemption_and_progress_prove() {
 }
 
 #[test]
+fn flow_serdes_slice_transitions_prove() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_serdes_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn fixed_flow_mux_priority_and_buffering_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(

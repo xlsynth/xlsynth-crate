@@ -27,6 +27,11 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_multi_xfer_reg_fwd`](modules/multi_xfer_reg_fwd_block.bx) — Buffers several symbols and transfers a variable count each cycle.
 - [`br_flow_buffer`](modules/flow_buffer_block.bx) — Selects wires, flow registers or a FIFO by depth and timing requirements.
 
+### [Flow width conversion](BEDROCK.md#flow-width-conversion)
+
+- [`br_flow_serializer`](modules/flow_serializer_block.bx) — Sends a wide word one narrow slice at a time, skipping unused final slices.
+- [`br_flow_deserializer`](modules/flow_deserializer_block.bx) — Assembles narrow slices into a wide word, completing early at packet end.
+
 ### [Flow multiplexers](BEDROCK.md#flow-multiplexers)
 
 - [`br_flow_mux_fixed`](modules/flow_mux_fixed_block.bx) — Offers the lowest-index valid input with no buffering.

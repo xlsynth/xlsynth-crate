@@ -2,7 +2,7 @@
 
 Use the [component catalog](README.md) to find a block or function. This guide describes how the ports behave, what callers must guarantee and which properties the [tests](tests) check. Some ports cover only a subset of the RTL parameters. The [FIFO staging buffer](#fifo-staging-buffer) intentionally differs from Bedrock to preserve word order.
 
-- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow multiplexers](#flow-multiplexers) · [Credits](#credits)
+- [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow multiplexers](#flow-multiplexers) · [Credits](#credits)
 - [FIFOs](#fifos) · [RAM](#ram) · [Trackers](#trackers)
 - [Counters and delays](#counters-and-delays) · [Error detection and correction](#error-detection-and-correction) · [Combinational DSLX ports](#combinational-dslx-ports)
 - [Four-state RTL comparisons](#comparing-dslx-routines-with-four-state-rtl) · [Migrating reset-taking DSLX calls](#migrating-reset-taking-dslx-calls)
@@ -86,6 +86,22 @@ The [transition](modules/multi_xfer_reg_fwd.x) preserves unconsumed symbols in o
 At positive depth, registering push readiness prevents a full buffer from accepting a replacement on the same cycle it pops. With registered pop outputs, a push into an empty buffer becomes visible one cycle later. Otherwise the word is visible immediately. Reset empties the buffer at the edge. At depth zero, a stalled output stays stable only if the producer holds valid and data.
 
 The [queue invariant](tests/flow_buffer_invariant.bx) checks every legal mode at depths zero through five with five-bit words. At positive depths it checks the stage and FIFO cores, where the proof can inspect hidden words. In these cores, independent unreset storage and different payloads on idle or rejected pushes cannot affect a valid output. A stalled head stays valid and stable until a pop or reset. Without a reset, a push offer implies a valid head this cycle or the next. While no new pushes are accepted, at most `D` ready cycles drain the queue, even with intervening stalls. [Clocked timing tests](tests/flow_buffer_test.bx)
+
+## Flow width conversion
+
+[`br_flow_serializer`](modules/flow_serializer_block.bx) and [`br_flow_deserializer`](modules/flow_deserializer_block.bx) take `<PUSH_WIDTH, POP_WIDTH, METADATA_WIDTH, MSB_FIRST>`. All widths are positive. The wide width must be an integer multiple `R` of the narrow width. Equal widths give a register-free pass-through with a one-bit count port. The defaults are `<2, 1, 1, false>` and `<1, 2, 1, false>`, respectively. The least significant slice goes first unless `MSB_FIRST` is set. Bit order within each slice never changes.
+
+**Hold the entire input offer until it transfers.** The [serializer](modules/flow_serializer.x) immediately offers the first slice and repeats the word's metadata with every slice. It stores only the slice index. The producer must keep valid, data, last, count and metadata stable until the consumer accepts the final meaningful slice. Only then does the wide input transfer.
+
+The [deserializer](modules/flow_deserializer.x) can accept intermediate slices even when the wide consumer is stalled. It stores at most `R - 1` slices. The completing slice goes directly into the output, so it transfers only when the consumer accepts the word. Keep metadata constant across the slices of each word; the completing slice supplies the output metadata.
+
+Each index uses `ceil(log2(R))` flops. Between resets it changes only on narrow transfers. The deserializer adds `POP_WIDTH - PUSH_WIDTH` data flops, loading only the slot for each accepted intermediate slice. For example, 32→8 uses two flops and 8→32 uses 26. A synchronous reset clears both indices and all stored slices, discarding partial progress without gating the current outputs.
+
+On a packet's final word, `push_last_dont_care_count` tells the serializer to skip that many **narrow slices** at the end of the transmission order, from zero through `R - 1`. The deserializer recognizes the early `last` and reports the same count. Ignore the unused output bits; they need not be zero. On non-final words the serializer ignores the count and the deserializer reports zero. For example, the [clocked test](tests/flow_serdes_test.bx) sends `0x123456` most-significant byte first with one byte omitted. It transfers `0x12`, stalls on `0x34` with `last` set, then completes with `0x1234` in the upper 16 bits.
+
+The [DSLX contracts](tests/flow_serdes_contract.x) and [BX invariants](tests/flow_serdes_invariant.bx) check each direction independently. The [round-trip proof](tests/flow_serdes_roundtrip.bx) connects the blocks directly with matching widths and order. Both BX proofs cover ratios 1, 3 and 4 in both orders. Under arbitrary downstream stalls, the two wide handshakes coincide and the reconstructed word preserves every meaningful bit, metadata and packet boundary.
+
+**Idle ready is different on the two sides.** The serializer computes `push_ready` from the slice index, downstream readiness, `push_last` and the count, even when `push_valid` is low. The [`prove_validity!` checks](tests/flow_serdes_validity.bx) let all idle payload fields vary and compare serializer readiness only on valid offers. With last and count held equal, even idle readiness is independent of data and metadata. Deserializer readiness agrees unconditionally after reset.
 
 ## Flow multiplexers
 

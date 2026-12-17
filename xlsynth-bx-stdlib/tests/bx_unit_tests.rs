@@ -245,6 +245,11 @@ fn lru_flow_mux_idle_readiness_and_stalls() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn flow_serdes_partial_word_stalls_and_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("flow_serdes_test", &["partial_word_stall_and_reset"])
+}
+
+#[test]
 fn fixed_flow_mux_stalls_and_preemption() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_fixed_test",
