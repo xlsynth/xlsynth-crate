@@ -40,8 +40,8 @@ pub use xlsynth_pir_compiler_runtime::{
     TraceValueLayout, WideBinaryOp, WideUnaryOp,
 };
 use xlsynth_pir_compiler_runtime::{
-    xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
+    native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
+    xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 };
 
 type NativeEntrypoint = CompiledEntrypoint;
@@ -638,12 +638,16 @@ impl PirFunctionCompiler {
     ///
     /// # Safety
     ///
-    /// Each input pointer must be non-null, properly aligned, and readable for
-    /// the native storage described by the corresponding [`NativeValueLayout`].
-    /// `output` must be non-null, properly aligned, and writable for the result
-    /// layout. Input and output values must obey their bits-width invariants.
-    /// When an aggregate result is copied from an input aggregate, input and
-    /// output storage must not partially overlap.
+    /// Nonempty inputs must be non-null, aligned and readable for their
+    /// [`NativeValueLayout`]. A nonempty `output` must be non-null, aligned
+    /// and writable for the result layout. Values must obey their bits-width
+    /// invariants.
+    ///
+    /// Generated code requires the full limb range of a wide bits result
+    /// to be disjoint from every input. The `run_native` methods check this
+    /// and return [`CompilerError::InvalidArgument`] on overlap before calling
+    /// the generated code. An aggregate identity copy permits identical
+    /// input and output storage, but not partial overlap.
     pub unsafe fn run_native(
         &self,
         inputs: &[*const u8],
@@ -700,8 +704,8 @@ impl PirFunctionCompiler {
     /// The input and output requirements are the same as for
     /// [`Self::run_native`]. When scratch storage is required, `scratch` must
     /// be non-null, properly aligned, writable for `scratch_byte_count` bytes,
-    /// and remain alive for this call. The scratch and output storage must not
-    /// overlap any storage read during execution.
+    /// and remain alive for this call. Scratch must be disjoint from the
+    /// inputs and output.
     pub unsafe fn run_native_with_scratch(
         &self,
         inputs: &[*const u8],
@@ -753,6 +757,18 @@ impl PirFunctionCompiler {
             return Err(CompilerError::InvalidArgument(
                 "nonempty native input/output pointers must be non-null".to_string(),
             ));
+        }
+        // A wide result can overwrite an input limb before a later output
+        // limb reads it. For example, an update at bit 64 consumes update[0]
+        // only after writing output[0].
+        if let NativeValueLayout::WideBits(wide) = &self.result_layout {
+            for (i, (&input, layout)) in inputs.iter().zip(&self.param_layouts).enumerate() {
+                if native_ranges_overlap(output, wide.byte_count(), input, layout.byte_count()) {
+                    return Err(CompilerError::InvalidArgument(format!(
+                        "wide result overlaps input {i}"
+                    )));
+                }
+            }
         }
         if scratch_byte_count < self.scratch_byte_count {
             return Err(CompilerError::InvalidArgument(format!(

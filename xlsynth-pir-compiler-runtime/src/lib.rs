@@ -10,7 +10,27 @@ use std::ptr;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
+/// Whether two native storage ranges share any bytes.
+#[inline]
+pub fn native_ranges_overlap(a: *const u8, a_bytes: usize, b: *const u8, b_bytes: usize) -> bool {
+    // Compare distances to avoid overflowing an end address.
+    if a_bytes == 0 || b_bytes == 0 {
+        return false;
+    }
+    if a.addr() <= b.addr() {
+        b.addr() - a.addr() < a_bytes
+    } else {
+        a.addr() - b.addr() < b_bytes
+    }
+}
+
 /// Native compiled-function entrypoint shared by in-memory and AOT execution.
+///
+/// # Safety
+///
+/// A wide bits result can be written one limb at a time while inputs are
+/// still being read. Its entire output range must be disjoint from every
+/// input. Callers invoking the raw entrypoint must ensure this themselves.
 pub type CompiledEntrypoint = unsafe extern "C" fn(
     inputs: *const *const u8,
     output: *mut u8,
@@ -1765,7 +1785,10 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_dynamic_bit_slice(
 ///
 /// # Safety
 ///
-/// Pointer requirements match [`xlsynth_pir_runtime_wide_binop`].
+/// Each pointer must be valid for the number of `u64` limbs implied by its
+/// bit count. The entire `dst` limb range must be disjoint from each of
+/// `arg`, `start` and `update`. Empty ranges never overlap. Violating this
+/// disjointness requirement aborts the process at the C boundary.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn xlsynth_pir_runtime_wide_bit_slice_update(
     dst: *mut u64,
@@ -1777,6 +1800,22 @@ pub unsafe extern "C" fn xlsynth_pir_runtime_wide_bit_slice_update(
     update: *const u64,
     update_bit_count: usize,
 ) {
+    let limb_bytes = |bits: usize| bits.div_ceil(u64::BITS as usize) * size_of::<u64>();
+    for (src, bits) in [
+        (arg, arg_bit_count),
+        (start, start_bit_count),
+        (update, update_bit_count),
+    ] {
+        assert!(
+            !native_ranges_overlap(
+                dst.cast(),
+                limb_bytes(dst_bit_count),
+                src.cast(),
+                limb_bytes(bits)
+            ),
+            "wide bit_slice_update destination overlaps an input"
+        );
+    }
     // SAFETY: forwarded from this callback's pointer contract.
     let arg = unsafe { read_wide_bits(arg, arg_bit_count) };
     // SAFETY: forwarded from this callback's pointer contract.
