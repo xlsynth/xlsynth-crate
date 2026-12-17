@@ -48,39 +48,11 @@ impl Samples<'_> {
         (word >> (8 * shift)) & layout.mask()
     }
 
-    /// Check a register before overwriting its old value.
-    fn unchanged(&self, index: usize, dest: &NativeValueStorage) -> bool {
+    /// A sample can start partway through a storage word.
+    pub(super) fn bytes(&self, index: usize) -> &[u8] {
         let field = &self.fields[index];
-        // A whole-array assignment may copy a large memory. Assume it
-        // changed. Indexed writes report holds directly in Write::commit.
-        if matches!(field.layout.as_ref(), NativeValueLayout::Array { .. }) {
-            return false;
-        }
-        let bytes = field.layout.byte_count();
-        // SAFETY: the sample and register have the same layout and both
-        // buffers start zeroed. Unequal padding can only prevent reuse.
-        unsafe {
-            std::slice::from_raw_parts(self.storage.as_ptr().add(field.offset), bytes)
-                == std::slice::from_raw_parts(dest.as_ptr(), bytes)
-        }
-    }
-
-    /// Copy a whole register (element zero) or one addressed array element.
-    pub(super) fn copy_to(&self, index: usize, dest: &mut NativeValueStorage, element: usize) {
-        let field = &self.fields[index];
-        let bytes = field.layout.byte_count();
-        debug_assert!(field.offset + bytes <= mem::size_of_val(self.storage.words.as_slice()));
-        debug_assert!(element * bytes + bytes <= mem::size_of_val(dest.words.as_slice()));
-        // SAFETY: the field is part of the result tuple. Its layout matches
-        // one destination element, the index was bounds checked, and the two
-        // allocations are disjoint.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.storage.as_ptr().add(field.offset),
-                dest.as_mut_ptr().add(element * bytes),
-                bytes,
-            );
-        }
+        let bytes: &[u8] = bytemuck::cast_slice(&self.storage.words);
+        &bytes[field.offset..field.offset + field.layout.byte_count()]
     }
 }
 
@@ -109,7 +81,9 @@ pub struct PreparedBlockInstance<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
-    // Present only when the published outputs apply to another identical tick.
+    // The caller lends us inputs for one tick. After an idle tick, keep a
+    // copy so we can reuse the outputs while those inputs repeat. A state
+    // change, settle or restore invalidates the copy.
     idle_inputs: Option<Vec<IrValue>>,
 }
 
@@ -336,8 +310,9 @@ impl PreparedBlockInstance<'_> {
         order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        // A caller can switch bindings between ticks. Compare by port,
-        // including the number and types of the supplied values.
+        // Bindings can change between ticks, so compare by port. A match
+        // skips evaluate(), including its input validation. Iterator equality
+        // checks the count and IrValue equality includes the type.
         if let Some(saved) = &self.idle_inputs
             && order.clone().map(|i| &saved[i]).eq(inputs)
         {
@@ -375,13 +350,27 @@ impl PreparedBlockInstance<'_> {
                 }
                 BlockRegisterSource::Sample(index) => {
                     if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
-                        // Always commit, even after an earlier register
-                        // changed.
+                        // Always commit, even after another register changed.
                         unchanged &= write.commit(dest, &samples);
-                    } else {
-                        unchanged = unchanged && samples.unchanged(index, dest);
-                        samples.copy_to(index, dest, 0);
+                        continue;
                     }
+
+                    let sample = samples.bytes(index);
+                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut dest.words);
+                    let current = &mut bytes[..sample.len()];
+                    // Stop comparing after the first change. Treat whole-array
+                    // writes as changes to avoid scanning a large memory.
+                    if unchanged
+                        && !matches!(
+                            samples.fields[index].layout.as_ref(),
+                            NativeValueLayout::Array { .. }
+                        )
+                        && sample == current
+                    {
+                        continue;
+                    }
+                    current.copy_from_slice(sample);
+                    unchanged = false;
                 }
             }
         }

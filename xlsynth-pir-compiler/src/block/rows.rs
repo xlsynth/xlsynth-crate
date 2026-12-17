@@ -182,7 +182,10 @@ impl Write {
                     }
                     offset = offset * index.count + i as usize;
                 }
-                samples.copy_to(*data, mem, offset);
+                let value = samples.bytes(*data);
+                let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut mem.words);
+                let start = offset * value.len();
+                bytes[start..start + value.len()].copy_from_slice(value);
                 false
             }
         }
