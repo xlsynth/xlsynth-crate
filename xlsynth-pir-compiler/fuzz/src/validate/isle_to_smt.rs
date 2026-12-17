@@ -126,6 +126,19 @@ impl<T: Clone> Env<'_, T> {
                 match op {
                     Op::Not | Op::BVNot => s.not(&x),
                     Op::BVNeg => s.neg(&x),
+                    Op::Rev => s.reverse(&x),
+                    Op::Clz => {
+                        let width = x.get_width();
+                        // Zero has width leading zeros. Scan from low to high
+                        // so the highest set bit determines the final count.
+                        let mut count = s.numerical(width, width as u64);
+                        for i in 0..width {
+                            let bit = s.slice(&x, i, 1);
+                            let leading = s.numerical(width, (width - 1 - i) as u64);
+                            count = s.ite(&bit, &leading, &count);
+                        }
+                        count
+                    }
                     Op::Popcnt => {
                         let width = x.get_width();
                         let mut count = s.zero(width);
