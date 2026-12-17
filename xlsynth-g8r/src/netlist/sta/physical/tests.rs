@@ -197,7 +197,11 @@ fn cell_output_cannot_drive_an_assigned_net() -> Result<()> {
         let gv = GV.replace("wire n;", &format!("wire n; assign n = {rhs};"));
         let parsed = read_gv_from_str(&gv)?;
         let error = place(&parsed, &lib, inputs(DEF, 0.5)?).unwrap_err();
-        assert_eq!(error.to_string(), "multiple drivers for n", "{gv}");
+        assert_eq!(
+            error.to_string(),
+            "net bit 'n' has 2 drivers; wired multi-driver nets are unsupported in basic STA",
+            "{gv}"
+        );
     }
     Ok(())
 }
@@ -209,7 +213,10 @@ fn cell_output_must_drive_a_wire() -> Result<()> {
         "module m(input a, output y); BUF1 l(.A(a),.Y(1'b0)); BUF1 r(.A(a),.Y(y)); endmodule",
     )?;
     let error = place(&parsed, &lib, inputs(DEF, 0.5)?).unwrap_err();
-    assert_eq!(error.to_string(), "output pin l:Y must drive a wire");
+    assert_eq!(
+        error.to_string(),
+        "instance 'l' output pin 'BUF1.Y' uses unsupported literal or unconnected binding"
+    );
     Ok(())
 }
 
