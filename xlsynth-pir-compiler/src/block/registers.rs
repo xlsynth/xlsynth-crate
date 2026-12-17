@@ -61,6 +61,76 @@ fn plan_result_storage(
     )
 }
 
+/// Layout and result numbering needed when binding retained child calls.
+pub(super) struct State {
+    ty: Type,
+    result: Type,
+    storage: Storage,
+    slots: Vec<Option<usize>>,
+}
+
+impl State {
+    pub(super) fn into_storage(self) -> Storage {
+        self.storage
+    }
+}
+
+/// Replace the contiguous register arguments of each child with a view
+/// starting at its first field. Only port and conflict samples still need
+/// projections in the parent. Every invoke remains an effect root.
+fn group_children<'a>(
+    f: &mut NodeGraph,
+    registers: &[NodeRef],
+    states: &'a HashMap<String, State>,
+) -> Result<Vec<Option<&'a State>>, CompilerError> {
+    let mut children = vec![None; registers.len()];
+    if states.is_empty() {
+        return Ok(children);
+    }
+    let positions: HashMap<_, _> = registers.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+    let mut calls = HashMap::new();
+    for (i, node) in f.nodes.iter_mut().enumerate() {
+        let P::Invoke { to_apply, operands } = &mut node.payload else {
+            continue;
+        };
+        let Some(child) = states.get(to_apply) else {
+            continue;
+        };
+        let first = operands
+            .len()
+            .checked_sub(child.storage.fields.len())
+            .ok_or_else(|| {
+                CompilerError::InvalidFunction(format!("missing register arguments for {to_apply}"))
+            })?;
+        let args = &operands[first..];
+        let Some(&base) = positions.get(&args[0]) else {
+            return Err(CompilerError::InvalidFunction(format!(
+                "missing state for {to_apply}"
+            )));
+        };
+        if registers.get(base..base + args.len()) != Some(args) || children[base].is_some() {
+            return Err(CompilerError::InvalidFunction(format!(
+                "invalid register range for {to_apply}"
+            )));
+        }
+        children[base] = Some(child);
+        operands.truncate(first + 1);
+        node.ty = child.result.clone();
+        calls.insert(i, &child.slots);
+    }
+    for node in &mut f.nodes {
+        if let P::TupleIndex { tuple, index } = &mut node.payload
+            && let Some(samples) = calls.get(&tuple.index)
+        {
+            match samples[*index] {
+                Some(new) => *index = new,
+                None => node.payload = P::Nil,
+            }
+        }
+    }
+    Ok(children)
+}
+
 /// Use one base address for each storage class. Register reads bind directly
 /// to a field of the corresponding native argument.
 pub(super) fn plan_register_storage(
@@ -68,7 +138,8 @@ pub(super) fn plan_register_storage(
     updates: &[RegisterUpdate],
     rows: &[Option<Box<rows::Write>>],
     id: &mut impl FnMut() -> Result<usize, CompilerError>,
-) -> Result<(Cycle, Storage), CompilerError> {
+    children: &HashMap<String, State>,
+) -> Result<(Cycle, State), CompilerError> {
     let input_count = graph.params.len() - updates.len();
     let (mut storage, kept) = plan_result_storage(updates, rows, graph.results.len());
     let mut param_layouts = graph.params[..input_count]
@@ -79,14 +150,25 @@ pub(super) fn plan_register_storage(
     let mut current = Vec::new();
     let mut ram = Vec::new();
     let registers = &graph.params[input_count..];
-    for (i, &n) in registers.iter().enumerate() {
+    let grouped = group_children(&mut graph.graph, registers, children)?;
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < registers.len() {
+        let child = grouped[i];
         let fields = if storage.ram[i] {
             &mut ram
         } else {
             &mut current
         };
-        fields.push(Box::new(graph.get_node_ty(n).clone()));
+        let source = graph.graph.get_node_mut(registers[i]);
+        if let Some(child) = child {
+            source.ty = child.ty.clone();
+        }
+        fields.push(Box::new(source.ty.clone()));
+        groups.push((i, child));
+        i += child.map_or(1, |c| c.storage.fields.len());
     }
+    let ty = Type::Tuple(current.clone());
     let mut next = Vec::new();
     let mut destinations = Vec::new();
     if !registers.is_empty() {
@@ -104,13 +186,27 @@ pub(super) fn plan_register_storage(
         let current_arg = param_layouts.len();
         let (mut current_fields, current_layout) = fields(current)?;
         param_layouts.push(current_layout);
-        for (i, &n) in registers.iter().enumerate() {
+        for (i, child) in groups {
+            let n = registers[i];
             let field = if storage.ram[i] {
                 let field = ram_fields.next().expect("RAM field");
                 sources.push((input_count, field.offset));
                 field
             } else {
                 let field = current_fields.next().expect("ordinary field");
+                if let Some(child) = child {
+                    // The first source now denotes the subtuple; its remaining
+                    // reads are unreachable. Preserve public snapshot order.
+                    for (j, reg) in child.storage.fields.iter().enumerate() {
+                        let offset = field.offset + reg.offset;
+                        sources.push((current_arg, if j == 0 { field.offset } else { offset }));
+                        storage.fields.push(NativeTupleFieldLayout {
+                            layout: reg.layout.clone(),
+                            offset,
+                        });
+                    }
+                    continue;
+                }
                 sources.push((current_arg, field.offset));
                 let value = next_value(&mut graph.graph, n, &updates[i], &graph.results, id)?;
                 next.push(value);
@@ -127,7 +223,8 @@ pub(super) fn plan_register_storage(
         .iter()
         .map(|&r| Box::new(graph.get_node_ty(r).clone()))
         .collect();
-    let result_layout = NativeValueLayout::from_type(&Type::Tuple(types))?;
+    let result = Type::Tuple(types);
+    let result_layout = NativeValueLayout::from_type(&result)?;
     let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
         unreachable!("constructed result layout")
     };
@@ -147,8 +244,13 @@ pub(super) fn plan_register_storage(
     for (&n, offset) in next.iter().zip(destinations) {
         stores.entry(n).or_default().push(Store::Register(offset));
     }
+    let mut slots = vec![None; operands.len()];
+    for (new, &old) in kept.iter().enumerate() {
+        slots[old] = Some(new);
+    }
     Ok((
         Cycle {
+            children: HashMap::new(),
             stateful: !updates.is_empty(),
             sources,
             next,
@@ -157,7 +259,12 @@ pub(super) fn plan_register_storage(
             result_layout,
             stores,
         },
-        storage,
+        State {
+            ty,
+            result,
+            storage,
+            slots,
+        },
     ))
 }
 

@@ -126,6 +126,23 @@ impl BlockEvalPlan<BlockEvalGraph> {
         &self.prepared.body
     }
 
+    /// Prepare the top and retained child graphs in definition order.
+    /// Ordinary function callees remain in the source package.
+    pub fn prepare_program(
+        package: &Package,
+        top: &str,
+    ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
+        Self::validate_package(package, top)?;
+        let (prepared, callees) =
+            prepare::prepare_program(package, top).map_err(BlockEvalError::Preparation)?;
+        Ok((Self::new(prepared), callees))
+    }
+
+    /// Update indices relative to a retained child's graph results.
+    pub fn callee_register_updates(&self, name: &str) -> Option<&[prepare::RegisterUpdate]> {
+        self.prepared.callee_updates.get(name).map(Vec::as_slice)
+    }
+
     /// Pair each register's old-value parameter with each of its write-data
     /// fields in the cycle result. Independent ports have distinct fields.
     pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {

@@ -9,15 +9,17 @@ use std::sync::Arc;
 
 use crate::IrValue;
 use crate::block_field_projections::schedule_with_tuple_fields;
-use crate::ir::{
-    Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
-};
+use crate::block_inline::collect_block_hierarchy;
+use crate::ir::{Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
 use crate::ir_utils::{
     compact_and_toposort_with_mapping_in_place, compact_graph_and_toposort_with_mapping_in_place,
     remap_payload_with,
 };
 
 use super::BlockEvalField;
+
+mod calls;
+use calls::Definitions;
 
 /// The operations for one cycle of a block, with no synthetic return node.
 /// Sources are input ports and register reads. Each independent result is an
@@ -126,6 +128,8 @@ pub(super) struct Prepared<G = Fn> {
     pub(super) registers: Vec<BlockEvalField>,
     pub(super) updates: Vec<RegisterUpdate>,
     pub(super) origins: Vec<Option<NodeOrigin>>,
+    // Child update indices are relative to the corresponding child graph.
+    pub(super) callee_updates: HashMap<String, Vec<RegisterUpdate>>,
 }
 
 /// Original site of a projected node, including its instance in the block
@@ -158,10 +162,11 @@ pub struct Write {
     pub node_id: usize,
 }
 
-/// One occurrence of a block with offsets for its private copy of nodes and
-/// register state.
+/// One occurrence of a block. Its node range holds either the inlined body
+/// or a call and result fields. Both use the same register preorder.
 struct Instance<'a> {
     block: &'a Block,
+    callee: Option<&'a Prepared<BlockEvalGraph>>,
     path: String,
     parent: Option<(usize, &'a str)>,
     children: HashMap<&'a str, usize>,
@@ -196,25 +201,47 @@ fn qualified(path: &str, segment: &str) -> String {
 /// Enumerates reachable instances in declaration preorder, allocating
 /// independent register slots. External blocks elaborate their behavioral
 /// model.
-fn elaborate<'a>(package: &'a Package, top: &'a Block) -> Result<Vec<Instance<'a>>, String> {
-    let blocks: HashMap<_, _> = package
-        .members
-        .iter()
-        .filter_map(|member| match member {
-            PackageMember::Block(block) => Some((block.name.as_str(), block)),
-            PackageMember::Function(_) => None,
-        })
-        .collect();
+fn elaborate<'a>(
+    definitions: &'a Definitions<'a>,
+    top: &'a Block,
+    inline: &HashSet<String>,
+) -> Result<Vec<Instance<'a>>, String> {
+    let blocks = &definitions.blocks;
     let mut instances: Vec<Instance<'a>> = Vec::new();
     let mut pending = vec![(top, String::new(), None::<(usize, &'a str)>)];
     let mut node_base = 1;
     let mut register_base = 0;
     while let Some((block, path, parent)) = pending.pop() {
-        block.reject_inouts("block evaluation")?;
         let index = instances.len();
         if let Some((parent_index, name)) = parent {
             instances[parent_index].children.insert(name, index);
         }
+        if let Some(callee) = definitions.callees.get(block.name.as_str())
+            && !inline.contains(&path)
+        {
+            let output_data = callee
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(i, port)| (port.name.as_str(), NodeRef { index: 1 + i }))
+                .collect();
+            instances.push(Instance {
+                block,
+                callee: Some(callee),
+                path,
+                parent,
+                node_base,
+                register_base,
+                output_data,
+                children: HashMap::new(),
+                register_index: HashMap::new(),
+                child_inputs: HashMap::new(),
+            });
+            node_base += 1 + callee.body.results.len();
+            register_base += callee.registers.len();
+            continue;
+        }
+        block.reject_inouts("block evaluation")?;
         if block.reset.as_ref().is_some_and(|reset| reset.asynchronous) {
             return Err(format!(
                 "block '{}' at instance '{path}' has an unsupported asynchronous reset",
@@ -267,6 +294,7 @@ fn elaborate<'a>(package: &'a Package, top: &'a Block) -> Result<Vec<Instance<'a
             .collect();
         instances.push(Instance {
             block,
+            callee: None,
             path,
             parent,
             children: HashMap::new(),
@@ -405,34 +433,134 @@ impl BlockEvalGraphBuilder<'_, '_> {
     }
 }
 
-/// Prepares a single top block from a package validated by the public
-/// constructor.
+/// Allocate distinct IDs for the entire projection, including retained calls.
+/// The source functions keep their original IDs for diagnostics.
+fn fresh_ids(package: &Package) -> impl FnMut() -> Result<usize, &'static str> {
+    let used_ids: HashSet<_> = package
+        .members
+        .iter()
+        .flat_map(|member| member.graph().nodes.iter().map(|node| node.text_id))
+        .collect();
+    let mut ids = (1..=usize::MAX).filter(move |id| !used_ids.contains(id));
+    move || ids.next().ok_or("exhausted PIR node IDs")
+}
+
+/// Keep all instances visible to the interpreter's node observers.
 pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prepared<G>, String> {
     let block = package
         .get_block(top)
         .ok_or_else(|| format!("block '{top}' not found"))?;
-    let instances = elaborate(package, block)?;
+    project(&Definitions::new(package), block, &mut fresh_ids(package))
+}
+
+/// Keep only definitions still called after feedback expansion.
+pub(super) fn prepare_program(
+    package: &Package,
+    top: &str,
+) -> Result<(Prepared<BlockEvalGraph>, Vec<BlockEvalGraph>), String> {
+    let block = package
+        .get_block(top)
+        .ok_or_else(|| format!("block '{top}' not found"))?;
+    if block.instantiations.is_empty() {
+        return Ok((prepare(package, top)?, Vec::new()));
+    }
+    // A child prepared in isolation reports paths relative to its own root.
+    // On failure prefer the original top-relative diagnostic, if available.
+    let diagnostic = |error| {
+        prepare::<BlockEvalGraph>(package, top)
+            .err()
+            .unwrap_or(error)
+    };
+    let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
+    let mut definitions = Definitions::new(package);
+    let mut fresh_id = fresh_ids(package);
+    let retained = calls::retained_blocks(&hierarchy, top);
+    for child in &retained {
+        let callee = project(&definitions, child, &mut fresh_id).map_err(diagnostic)?;
+        definitions.callees.insert(child.name.clone(), callee);
+    }
+    let mut root = project::<BlockEvalGraph>(&definitions, block, &mut fresh_id)?;
+    // Walk callers before their dependencies, then restore definition order.
+    let mut called = HashSet::new();
+    let record_calls = |body: &BlockEvalGraph, called: &mut HashSet<String>| {
+        for node in &body.nodes {
+            if let NodePayload::Invoke { to_apply, .. } = &node.payload {
+                called.insert(to_apply.clone());
+            }
+        }
+    };
+    record_calls(&root.body, &mut called);
+    let mut callees = Vec::new();
+    for block in retained.into_iter().rev() {
+        let callee = definitions
+            .callees
+            .remove(&block.name)
+            .expect("prepared definition");
+        if called.contains(&callee.body.name) {
+            record_calls(&callee.body, &mut called);
+            root.callee_updates
+                .insert(callee.body.name.clone(), callee.updates);
+            callees.push(callee.body);
+        }
+    }
+    callees.reverse();
+    Ok((root, callees))
+}
+
+/// Retry only if a retained call blocks scheduling. Each retry expands at
+/// least one instance and can only expose callees at greater depth.
+fn project<G: CycleBody>(
+    definitions: &Definitions<'_>,
+    block: &Block,
+    fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+) -> Result<Prepared<G>, String> {
+    let mut inline = HashSet::new();
+    loop {
+        let instances = elaborate(definitions, block, &inline)?;
+        let name = definitions.cycle_name(&block.name);
+        if let Some(prepared) = project_cycle(&instances, name, fresh_id, &mut inline)? {
+            return Ok(prepared);
+        }
+    }
+}
+
+/// Project the nodes in one cycle, stopping at retained call boundaries.
+fn project_cycle<G: CycleBody>(
+    instances: &[Instance<'_>],
+    function_name: String,
+    fresh_id: &mut impl FnMut() -> Result<usize, &'static str>,
+    inline: &mut HashSet<String>,
+) -> Result<Option<Prepared<G>>, String> {
+    let block = instances[0].block;
     let fields = |port| BlockEvalField {
         name: block.port_name(port).to_owned(),
         ty: block.port_type(port).clone(),
     };
     let inputs: Vec<_> = block.input_ports().map(fields).collect();
     let outputs: Vec<_> = block.output_ports().map(fields).collect();
-    let registers: Vec<_> = instances
-        .iter()
-        .flat_map(|inst| {
-            inst.block.registers.iter().map(|reg| BlockEvalField {
+    let mut registers = Vec::new();
+    for inst in instances {
+        if let Some(callee) = inst.callee {
+            // Descendant names are already escaped within their own scope.
+            registers.extend(callee.registers.iter().map(|reg| BlockEvalField {
+                name: format!("{}.{}", inst.path, reg.name),
+                ty: reg.ty.clone(),
+            }));
+        } else {
+            registers.extend(inst.block.registers.iter().map(|reg| BlockEvalField {
                 name: qualified(&inst.path, &reg.name),
                 ty: reg.ty.clone(),
-            })
-        })
-        .collect();
-    let param_base = 1 + instances
-        .iter()
-        .map(|inst| inst.block.nodes.len())
-        .sum::<usize>();
+            }));
+        }
+    }
+    let last = instances.last().expect("at least the root");
+    let param_base = last.node_base
+        + last.callee.map_or_else(
+            || last.block.nodes.len(),
+            |callee| 1 + callee.body.results.len(),
+        );
     let mut builder = BlockEvalGraphBuilder {
-        instances: &instances,
+        instances,
         top_inputs: block
             .input_ports()
             .enumerate()
@@ -454,34 +582,14 @@ pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prep
             .map(|_| RegisterUpdate::default())
             .collect(),
     };
-    // A block and a package function can share a name. The projected cycle
-    // function must not shadow an ordinary callee when the backend packages it.
-    let function_name = if package.get_fn(top).is_some() {
-        let names: HashSet<_> = package
-            .members
-            .iter()
-            .map(|m| m.graph().name.as_str())
-            .collect();
-        (0..=names.len())
-            .map(|n| format!("{top}__cycle_{n}"))
-            .find(|name| !names.contains(name.as_str()))
-            .expect("more candidate cycle names than occupied member names")
-    } else {
-        top.to_owned()
-    };
     let mut graph = NodeGraph::new(function_name);
     let mut origins = vec![None];
-    // Projected text IDs must never collide with real function callees, whose
-    // observers use their own node-index space and whose cover counters are
-    // keyed by text ID.
-    let used_ids: HashSet<_> = package
-        .members
-        .iter()
-        .flat_map(|member| member.graph().nodes.iter().map(|node| node.text_id))
-        .collect();
-    let mut ids = (1..=usize::MAX).filter(|id| !used_ids.contains(id));
-    let mut fresh_id = || ids.next().ok_or("exhausted PIR node IDs");
     for (index, inst) in instances.iter().enumerate() {
+        if let Some(callee) = inst.callee {
+            builder.emit_call(inst, callee, &mut graph, fresh_id)?;
+            origins.resize(graph.nodes.len(), None);
+            continue;
+        }
         let path: Arc<str> = Arc::from(inst.path.as_str());
         for (source_index, node) in inst.block.nodes.iter().enumerate() {
             graph.nodes.push(Node {
@@ -536,27 +644,31 @@ pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prep
             params,
             results: builder.result,
         },
-        &mut fresh_id,
+        fresh_id,
     )?;
     // A parent and a child can each be acyclic alone, but their wiring can
     // close a combinational loop. This also schedules reused instances for a
     // single pass per edge.
-    let mapping = schedule_with_tuple_fields(&mut body, G::compact, fresh_id)
-        .map_err(|e| format!("cannot schedule block '{top}': {e}"))?;
+    let mapping = match schedule_with_tuple_fields(&mut body, G::compact, fresh_id) {
+        Ok(mapping) => mapping,
+        Err(_) if calls::expand_feedback(&body, instances, inline)? => return Ok(None),
+        Err(e) => return Err(format!("cannot schedule block '{}': {e}", block.name)),
+    };
     let mut sorted = vec![None; body.nodes.len()];
     for (origin, new_ref) in origins.into_iter().zip(mapping) {
         if let Some(new_ref) = new_ref {
             sorted[new_ref.index] = origin;
         }
     }
-    Ok(Prepared {
+    Ok(Some(Prepared {
         body,
         inputs,
         outputs,
         registers,
         updates: builder.updates,
         origins: sorted,
-    })
+        callee_updates: HashMap::new(),
+    }))
 }
 
 #[cfg(test)]

@@ -45,6 +45,8 @@ pub enum CompiledBlockError {
 
 /// Native input locations and independent output and next-state stores.
 pub(super) struct Cycle {
+    /// Only the entry owns the set of shared definitions.
+    pub(super) children: HashMap<String, Cycle>,
     pub(super) stateful: bool,
     pub(super) param_layouts: Vec<NativeValueLayout>,
     /// Argument index and byte offset for each port and register read.
@@ -63,9 +65,16 @@ pub(super) enum Store {
 }
 
 /// Retain the ordinary PIR functions needed by this graph in dependency order.
-fn callees(package: &Package, graph: &ir::NodeGraph) -> Result<Package, CompilerError> {
-    let names = direct_function_references(graph)
-        .into_iter()
+fn callees(
+    package: &Package,
+    graph: &BlockEvalGraph,
+    retained: &[BlockEvalGraph],
+) -> Result<Package, CompilerError> {
+    let blocks: HashSet<_> = retained.iter().map(|g| g.name.as_str()).collect();
+    let names = std::iter::once(graph)
+        .chain(retained)
+        .flat_map(|g| direct_function_references(&g.graph))
+        .filter(|name| !blocks.contains(name))
         .collect::<Vec<_>>();
     let functions = reachable_functions_in_dependency_order(package, &names)
         .map_err(CompilerError::InvalidFunction)?;
@@ -80,24 +89,52 @@ fn callees(package: &Package, graph: &ir::NodeGraph) -> Result<Package, Compiler
     })
 }
 
+/// Executable graphs plus the top-level layout and deferred RAM writes.
+struct Cycles {
+    top: Cycle,
+    storage: registers::Storage,
+    rows: Vec<Option<Box<rows::Write>>>,
+}
+
 /// A validated cycle plan and its reachable functions, ready for JIT
 /// compilation.
 pub struct BlockCompilation {
     plan: BlockEvalPlan<BlockEvalGraph>,
     package: Package,
+    retained: Vec<BlockEvalGraph>,
 }
 
 impl BlockCompilation {
     /// Resolve hierarchy wiring while preserving independent block sinks.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
-        let plan = BlockEvalPlan::<BlockEvalGraph>::prepare_graph(package, top)?;
-        let package = callees(package, &plan.graph().graph)?;
-        Ok(Self { plan, package })
+        let (plan, retained) = BlockEvalPlan::prepare_program(package, top)?;
+        let package = callees(package, plan.graph(), &retained)?;
+        Ok(Self {
+            plan,
+            package,
+            retained,
+        })
     }
 
     /// Generates executable code for the previously prepared block and its
     /// callees.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
+        let Cycles { top, storage, rows } = self.prepare_cycles()?;
+        let compiler = PirFunctionCompiler::compile_body(
+            Some(&self.package),
+            Body::Block(&top),
+            NodeSchedule::Interpreter,
+        )?;
+        Ok(CompiledBlock {
+            storage,
+            plan: self.plan,
+            rows,
+            compiler,
+        })
+    }
+
+    /// Bind child layouts before scheduling the caller that owns their state.
+    fn prepare_cycles(&mut self) -> Result<Cycles, CompilerError> {
         let mut graph = self.plan.graph().clone();
         let rows = rows::project(&self.plan, &mut graph);
         self.package.for_each_fn_mut(simplify_wiring);
@@ -106,7 +143,7 @@ impl BlockCompilation {
             && let Some(mapping) = xlsynth_pir::ir_form_maps::form_maps_in_graph(
                 &mut self.package,
                 &mut graph.graph,
-                std::iter::empty(),
+                self.retained.iter().map(|c| &c.graph),
                 crate::batch::LANES,
                 crate::batch::eligible,
             )
@@ -117,25 +154,51 @@ impl BlockCompilation {
             }
         }
         let mut ids = (1..=usize::MAX).filter({
-            let used: HashSet<_> = graph.nodes.iter().map(|n| n.text_id).collect();
+            let used: HashSet<_> = std::iter::once(&graph)
+                .chain(&self.retained)
+                .flat_map(|g| &g.nodes)
+                .map(|n| n.text_id)
+                .chain(
+                    self.package
+                        .members
+                        .iter()
+                        .flat_map(|m| m.graph().nodes.iter().map(|n| n.text_id)),
+                )
+                .collect();
             move |id| !used.contains(id)
         });
         let mut id = || {
             ids.next()
                 .ok_or_else(|| CompilerError::InvalidFunction("exhausted PIR node IDs".into()))
         };
-        let (cycle, storage) =
-            registers::plan_register_storage(graph, self.plan.register_updates(), &rows, &mut id)?;
-        let compiler = PirFunctionCompiler::compile_body(
-            Some(&self.package),
-            Body::Block(&cycle),
-            NodeSchedule::Interpreter,
+        let mut children = HashMap::new();
+        let mut states = HashMap::new();
+        for mut child in self.retained.drain(..) {
+            simplify_graph_wiring(&mut child.graph, &mut child.results);
+            let name = child.name.clone();
+            let updates = self
+                .plan
+                .callee_register_updates(&name)
+                .expect("retained definition");
+            let (cycle, state) =
+                registers::plan_register_storage(child, updates, &[], &mut id, &states)?;
+            children.insert(name.clone(), cycle);
+            if !updates.is_empty() {
+                states.insert(name, state);
+            }
+        }
+        let (mut cycle, state) = registers::plan_register_storage(
+            graph,
+            self.plan.register_updates(),
+            &rows,
+            &mut id,
+            &states,
         )?;
-        Ok(CompiledBlock {
-            storage,
-            plan: self.plan,
+        cycle.children = children;
+        Ok(Cycles {
+            top: cycle,
+            storage: state.into_storage(),
             rows,
-            compiler,
         })
     }
 }
@@ -276,3 +339,9 @@ mod optimization_tests;
 
 #[cfg(test)]
 mod packed_tests;
+
+#[cfg(test)]
+mod hybrid_tests;
+
+#[cfg(test)]
+mod selective_tests;
