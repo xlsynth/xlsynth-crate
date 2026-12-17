@@ -120,6 +120,11 @@ pub(super) struct Kernels {
 }
 
 impl Kernels {
+    /// Only bit-sliced maps can skip independent groups of lanes.
+    pub(super) fn contains(&self, body: &str) -> bool {
+        self.ids.contains_key(body)
+    }
+
     /// The prover captures the same CLIF bodies and IDs the JIT would compile.
     pub(super) fn new(
         module: &mut JITModule,
@@ -206,9 +211,37 @@ fn maps<'a>(plan: &'a PlannedFunction<'_>) -> impl Iterator<Item = (NodeRef, &'a
 }
 
 impl Kernel {
-    pub(super) fn emit(&self, b: &mut FunctionBuilder<'_>, input: Value, output: Value) {
-        // The caller invokes run() once for the whole array. Its first
-        // argument is the JIT function that evaluates one group of 64.
+    /// A changed lane only invalidates its group of up to 64 elements.
+    pub(super) fn emit(
+        &self,
+        b: &mut FunctionBuilder<'_>,
+        input: Value,
+        output: Value,
+        scratch: Value,
+        memo: Option<crate::memo::Entry>,
+    ) -> Result<(), CompilerError> {
+        let Some(mut entry) = memo else {
+            self.emit_run(b, input, output, self.count);
+            return Ok(());
+        };
+        for base in (0..self.count).step_by(LANES) {
+            let live = (self.count - base).min(LANES);
+            let x = crate::pointer_at_offset(b, input, base * self.input);
+            let y = crate::pointer_at_offset(b, output, base * self.output);
+            entry.emit(
+                b,
+                scratch,
+                &[(x, live * self.input)],
+                y,
+                live * self.output,
+                |b| self.emit_run(b, x, y, live),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Invoke the runner on a contiguous range of live lanes.
+    fn emit_run(&self, b: &mut FunctionBuilder<'_>, input: Value, output: Value, count: usize) {
         // The pointers and usize arguments all fit I64 on supported hosts.
         let mut sig = Signature::new(b.func.signature.call_conv);
         sig.params = vec![AbiParam::new(types::I64); 6];
@@ -216,7 +249,7 @@ impl Kernel {
         let target = b.ins().iconst(types::I64, run as *const () as i64);
         let entry = b.ins().func_addr(types::I64, self.entry);
         let [count, src, dst] =
-            [self.count, self.input, self.output].map(|v| b.ins().iconst(types::I64, v as i64));
+            [count, self.input, self.output].map(|v| b.ins().iconst(types::I64, v as i64));
         b.ins()
             .call_indirect(sig, target, &[entry, input, output, count, src, dst]);
     }

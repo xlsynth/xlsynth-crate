@@ -6,6 +6,7 @@
 
 pub mod aot;
 mod batch;
+mod memo;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::eligible as is_batch_candidate;
@@ -350,6 +351,7 @@ impl CompilerError {
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
     batched_sites: usize,
+    memoized_sites: usize,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -573,15 +575,19 @@ impl PirFunctionCompiler {
             Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
             None => (package, top),
         };
-        let planned = plan_reachable_functions(package, top, schedule)?;
-        let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
-            CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
-        })?;
-
+        let mut planned = plan_reachable_functions(package, top, schedule)?;
         let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
         let batches = batch::Kernels::new(module, &planned, None)?;
+        // A prepared block instance owns zeroed storage across ticks. Public
+        // function entrypoints accept arbitrary caller-supplied scratch.
+        let memoized_sites = if batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter) {
+            memo::plan(&mut planned, &top.name, &batches)
+        } else {
+            0
+        };
+        let top_plan = &planned.plans[&top.name];
         define_planned_functions(module, &planned, &function_ids, &batches)?;
         module
             .finalize_definitions()
@@ -594,6 +600,7 @@ impl PirFunctionCompiler {
         let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
         Ok(Self {
             batched_sites: batches.sites,
+            memoized_sites,
             _code: code,
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
@@ -1290,7 +1297,7 @@ fn lower_planned_function<M: PirModule>(
             &function_targets,
             &maps,
             runtime_callbacks,
-            pointer_type,
+            module.target_config(),
             &mut function_builder,
         )?;
         function_builder.finalize();
@@ -1731,6 +1738,7 @@ struct ScratchPlan {
 /// Scratch for the argument pointers and result storage of an invoke or map.
 #[derive(Debug)]
 struct CallScratchPlan {
+    memo_offset: Option<usize>,
     pointer_array_offset: Option<usize>,
     scalar_operand_offsets: Vec<Option<usize>>,
     output_offset: Option<usize>,
@@ -1906,6 +1914,7 @@ impl ScratchPlan {
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
+                    memo_offset: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
                     output_offset,
@@ -2922,9 +2931,10 @@ fn lower_function(
     function_targets: &HashMap<String, FuncRef>,
     maps: &HashMap<NodeRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
-    pointer_type: ClifType,
+    config: isa::TargetFrontendConfig,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
+    let pointer_type = config.pointer_type();
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -3071,7 +3081,7 @@ fn lower_function(
                 execution_context,
                 scratch_plan,
                 function_targets,
-                pointer_type,
+                config,
             )?,
             NodePayload::CountedFor {
                 init,
@@ -4063,7 +4073,7 @@ fn lower_call(
     execution_context: Value,
     scratch_plan: &ScratchPlan,
     function_targets: &HashMap<String, FuncRef>,
-    pointer_type: ClifType,
+    config: isa::TargetFrontendConfig,
 ) -> Result<ComputedValue, CompilerError> {
     let plan = scratch_plan.call_sites.get(&node_ref).ok_or_else(|| {
         CompilerError::InvalidFunction(format!(
@@ -4071,6 +4081,10 @@ fn lower_call(
             function.get_node(node_ref).text_id
         ))
     })?;
+    let pointer_type = config.pointer_type();
+    let memo = plan
+        .memo_offset
+        .map(|offset| memo::Entry { offset, config });
     let inputs_pointer = plan
         .pointer_array_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
@@ -4084,6 +4098,7 @@ fn lower_call(
     })?;
     match &function.get_node(node_ref).payload {
         NodePayload::Invoke { operands, .. } => {
+            let mut args = Vec::new();
             for (index, operand) in operands.iter().enumerate() {
                 let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
                 let pointer = invoke_operand_pointer(
@@ -4094,6 +4109,9 @@ fn lower_call(
                     scratch_pointer,
                     pointer_type,
                 )?;
+                if memo.is_some() {
+                    args.push((pointer, layout.byte_count()));
+                }
                 builder.ins().store(
                     MemFlags::new(),
                     pointer,
@@ -4101,14 +4119,28 @@ fn lower_call(
                     (index * std::mem::size_of::<*const u8>()) as i32,
                 );
             }
-            emit_checked_compiled_function_call(
-                builder,
-                target,
-                inputs_pointer,
-                output_pointer,
-                scratch_pointer,
-                execution_context,
-            );
+            let invoke = |b: &mut FunctionBuilder<'_>| {
+                emit_checked_compiled_function_call(
+                    b,
+                    target,
+                    inputs_pointer,
+                    output_pointer,
+                    scratch_pointer,
+                    execution_context,
+                )
+            };
+            if let Some(mut entry) = memo {
+                entry.emit(
+                    builder,
+                    scratch_pointer,
+                    &args,
+                    output_pointer,
+                    result_layout.byte_count(),
+                    invoke,
+                )?;
+            } else {
+                invoke(builder);
+            }
         }
         NodePayload::Map { array, .. } => {
             let input_layout = NativeValueLayout::from_type(&function.get_node(*array).ty)?;
@@ -4138,7 +4170,13 @@ fn lower_call(
             if let Some(kernel) = kernel {
                 // The kernel writes the same contiguous array as the loop
                 // below. Consumers still use the ordinary map result layout.
-                kernel.emit(builder, array_pointer, output_pointer);
+                kernel.emit(
+                    builder,
+                    array_pointer,
+                    output_pointer,
+                    scratch_pointer,
+                    memo,
+                )?;
                 return Ok(ComputedValue::Address(output_pointer));
             }
             // Keep a single native call site regardless of array length. The

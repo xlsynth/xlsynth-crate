@@ -104,6 +104,13 @@ impl CompiledBlock {
         crate::batch::SUPPORTED.then_some(self.compiler.batched_sites)
     }
 
+    /// Number of call sites guarded by a previous-input comparison. The
+    /// differential fuzzer checks that it actually exercises memoization.
+    #[doc(hidden)]
+    pub fn memoized_sites(&self) -> Option<usize> {
+        crate::batch::SUPPORTED.then_some(self.compiler.memoized_sites)
+    }
+
     /// Data inputs in port order, including wired reset pins. The clock is
     /// implicit.
     pub fn inputs(&self) -> &[BlockEvalField] {
