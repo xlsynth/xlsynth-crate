@@ -1066,3 +1066,77 @@ fn quickcheck_filter_matches_the_full_name_before_proving() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn prove_all_discovers_each_kind_and_continues_after_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block safe(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    q := v && x;
+    q
+}
+pub block checked(x: bool) -> bool { assert!(x); x }
+prove_validity!(safe, { x when v });
+#[invariant] block other(clk) -> bool { false }
+#[quickcheck] block fixed() -> bool { tick!(); true }
+"#;
+    let (selected, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-all",
+        &["--test-filter=safe|fixed", "--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        selected,
+        "validity safe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\nquickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    let (report, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-all",
+        &["--mode=bmc", "--max-depth=2"],
+        false,
+    )?;
+    assert_eq!(
+        report,
+        r#"invariant other ... DISPROVED
+0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
+block assertions checked ... DISPROVED
+0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
+validity safe ... passed 2 bounded cycles
+0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
+quickcheck fixed ... proved
+1 proved; 0 disproved; 0 inconclusive; 0 errors
+"#
+    );
+    Ok(())
+}
+
+#[test]
+fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (report, _) = run(dir.path(), PARITY, "bx-prove-all", &[], true)?;
+    assert_eq!(
+        report,
+        "invariant parity_equivalent ... proved at k=1\n1 proved; 0 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    let (report, _) = run(
+        dir.path(),
+        "pub block plain(clk, x: bool) -> bool { reg q: bool = false; q := x; q }",
+        "bx-prove-all",
+        &[],
+        true,
+    )?;
+    assert_eq!(report, "No BX proof obligations found\n");
+    let (_, error) = run(
+        dir.path(),
+        PARITY,
+        "bx-prove-all",
+        &["--test-filter=missing"],
+        false,
+    )?;
+    assert!(error.contains("no proof targets matched"), "{error}");
+    run(dir.path(), "pub block broken(", "bx-prove-all", &[], false)?;
+    Ok(())
+}

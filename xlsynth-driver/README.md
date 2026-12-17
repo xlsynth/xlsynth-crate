@@ -656,6 +656,34 @@ and validity). For example, `--test-filter 'counter.*'` selects names starting
 with `counter`. A filter matching nothing is an error. Use either a filter
 or an exact selector (`--top` or `--invariant`), not both.
 
+### `bx-prove-all` checks all proofs in a BX module
+
+```shell
+xlsynth-driver bx-prove-all design.bx
+xlsynth-driver bx-prove-all design.bx --test-filter 'counter.*'
+xlsynth-driver bx-prove-all design.bx --mode bmc --max-depth 8 --time-limit-ms 5000
+```
+
+Checks root-file invariants, inline assertions and observable marked array
+accesses, validity contracts, and clocked QuickChecks in one invocation.
+Selection follows the same rules as the individual commands. Use
+`--test-filter REGEX` to match names across all four categories. A block
+name can select both its validity contract and its assertions. Use
+`bx-test` for simulation and unit tests.
+
+Empty groups are skipped. A well-formed file with no obligations succeeds
+with an explicit message. A failed proof does not suppress later groups;
+disproved, inconclusive, and erroneous results fail the command.
+
+- `--mode induction|bmc` (default `induction`) and `--max-depth K` (default
+  16) apply to invariants, assertions and validity. QuickChecks always
+  use their own bounded tick schedules.
+- `--solver SOLVER` defaults to Bitwuzla. `--time-limit-ms MS` sets a positive
+  per-check limit for in-process Bitwuzla (default unlimited).
+- `--link-ir FILE`, `--dslx-path DIRS`, `--dslx-stdlib-path DIR`,
+  `--warnings-as-errors` (default true), and `--reset-active-low` (default
+  false) apply to the entire module.
+
 ### `bx-prove-validity` checks validity contracts
 
 ```shell

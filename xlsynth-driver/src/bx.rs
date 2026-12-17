@@ -281,6 +281,14 @@ fn test_filter_arg() -> Arg {
         .help("Select proof targets whose full source name matches the regular expression")
 }
 
+pub fn bx_prove_all_command() -> Command {
+    let command = Command::new("bx-prove-all")
+        .about("Check root BX invariants, assertions, validity contracts and clocked QuickChecks");
+    invariant_args(add_bx_source_args(command).arg(test_filter_arg()).arg(
+        crate::solver_arg_with_toolchain("SMT solver for all proofs", false),
+    ))
+}
+
 pub fn bx_prove_validity_command() -> Command {
     let command = add_bx_source_args(
         Command::new("bx-prove-validity")
@@ -833,9 +841,15 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
     run_proof_targets(matches, config, ProofScope::QuickCheck)
 }
 
+/// Check the union of all proof families with one compilation and solver.
+pub fn bx_prove_all(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    run_proof_targets(matches, config, ProofScope::All)
+}
+
 /// Proof families selected by each command before applying the name filter.
 #[derive(Clone, Copy)]
 enum ProofScope {
+    All,
     Invariant,
     Validity,
     QuickCheck,
@@ -844,6 +858,7 @@ enum ProofScope {
 impl ProofScope {
     fn includes(self, kind: BxProofKind) -> bool {
         match self {
+            Self::All => true,
             Self::Invariant => matches!(kind, BxProofKind::Invariant | BxProofKind::Assertions),
             Self::Validity => kind == BxProofKind::Validity,
             Self::QuickCheck => kind == BxProofKind::QuickCheck,
@@ -914,6 +929,7 @@ fn run_proof_targets(
                 );
             }
             match scope {
+                ProofScope::All => write_stdout_line("No BX proof obligations found"),
                 ProofScope::Invariant => bail!(
                     "no #[invariant] blocks or inline assertion targets in {}",
                     input.path.display()
