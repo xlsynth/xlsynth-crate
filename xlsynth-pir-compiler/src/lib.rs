@@ -5165,6 +5165,21 @@ fn lower_direct_decode<'a>(
     })
 }
 
+/// Isolate the lowest or highest set bit of a 64-bit word.
+fn isolate_priority_bit(builder: &mut FunctionBuilder<'_>, word: Value, lsb_prio: bool) -> Value {
+    let mask = if lsb_prio {
+        // x & -x isolates the lowest set bit.
+        builder.ins().ineg(word)
+    } else {
+        // Move the top bit down to the first one. For zero, the final
+        // AND clears the mask regardless of CLIF shift-count masking.
+        let top = builder.ins().iconst(types::I64, i64::MIN);
+        let leading = builder.ins().clz(word);
+        builder.ins().ushr(top, leading)
+    };
+    builder.ins().band(word, mask)
+}
+
 /// Isolate one bit per limb, allowing only the first nonzero limb in priority
 /// order to contribute. The extra output bit reports an all-zero input.
 fn lower_wide_one_hot(
@@ -5184,17 +5199,7 @@ fn lower_wide_one_hot(
     for i in 0..limbs {
         let limb = if lsb_prio { i } else { limbs - 1 - i };
         let word = load_raw_bits_limb(builder, input.clone(), input_layout, limb)?;
-        let mask = if lsb_prio {
-            // x & -x isolates the lowest set bit.
-            builder.ins().ineg(word)
-        } else {
-            // CLIF masks shift counts, so clz(0) shifts by zero. ANDing
-            // with the input below also clears the result in that case.
-            let top = builder.ins().iconst(types::I64, i64::MIN);
-            let leading = builder.ins().clz(word);
-            builder.ins().ushr(top, leading)
-        };
-        let isolated = builder.ins().band(word, mask);
+        let isolated = isolate_priority_bit(builder, word, lsb_prio);
         let first = builder.ins().icmp_imm(IntCC::Equal, seen, 0);
         let selected = builder.ins().select(first, isolated, zero);
         seen = builder.ins().bor(seen, word);
@@ -7185,6 +7190,7 @@ fn lower_one_hot_sel(
     }
 }
 
+/// Widen before selecting the extra bit for an all-zero input.
 fn lower_one_hot(
     builder: &mut FunctionBuilder<'_>,
     arg: Value,
@@ -7192,23 +7198,18 @@ fn lower_one_hot(
     result_layout: ScalarLayout,
     lsb_prio: bool,
 ) -> Value {
-    let mut result = builder.ins().iconst(
-        result_layout.clif_type(),
-        (1u64 << arg_layout.bit_count) as i64,
-    );
-    let indices: Box<dyn Iterator<Item = usize>> = if lsb_prio {
-        Box::new((0..arg_layout.bit_count).rev())
+    let word = resize_integer_type_unsigned(builder, arg, arg_layout, types::I64);
+    let selected = isolate_priority_bit(builder, word, lsb_prio);
+    let empty = builder.ins().icmp_imm(IntCC::Equal, word, 0);
+    let sentinel = builder
+        .ins()
+        .iconst(types::I64, (1u64 << arg_layout.bit_count) as i64);
+    let result = builder.ins().select(empty, sentinel, selected);
+    if result_layout.clif_type() == types::I64 {
+        result
     } else {
-        Box::new(0..arg_layout.bit_count)
-    };
-    for index in indices {
-        let selected = bit_is_set(builder, arg, arg_layout, index);
-        let one_hot = builder
-            .ins()
-            .iconst(result_layout.clif_type(), (1u64 << index) as i64);
-        result = builder.ins().select(selected, one_hot, result);
+        builder.ins().ireduce(result_layout.clif_type(), result)
     }
-    mask_value(builder, result, result_layout)
 }
 
 /// Encode ORs every set bit's index. A nonempty limb contributes its base

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use cranelift_codegen::ir::Opcode;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
@@ -2439,19 +2440,56 @@ fn assert_direct_lowering(ir: &str) {
     assert_eq!(clif.scratch_bytes, 0);
 }
 
+/// A scalar one_hot needs at most one select for the all-zero sentinel.
 #[test]
-fn direct_wide_one_hot_matches_both_priorities_across_limb_boundaries() {
-    for width in [64, 65, 127, 128, 129, 257] {
-        let sparse = IrBits::from_lsb_fn(width, |i| matches!(i, 3 | 63 | 64 | 127 | 184));
-        let mut inputs = vec![
-            vec![bits(width, 0)],
-            vec![IrValue::all_ones_bits(width)],
-            vec![IrValue::Bits(sparse)],
-        ];
-        for bit in 0..width {
-            let single = IrBits::from_lsb_fn(width, |i| i == bit);
-            inputs.push(vec![IrValue::Bits(single)]);
-        }
+fn scalar_one_hot_avoids_a_select_per_bit() {
+    for lsb_prio in [false, true] {
+        let ir = format!(
+            r#"package test
+
+fn f(x: bits[63] id=1) -> bits[64] {{
+  ret hot: bits[64] = one_hot(x, lsb_prio={lsb_prio}, id=2)
+}}
+"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+        let function = clif.entry_function();
+        let selects = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .filter(|&inst| function.dfg.insts[inst].opcode() == Opcode::Select)
+            .count();
+        assert!(
+            selects <= 1,
+            "emitted {selects} selects for lsb_prio={lsb_prio}"
+        );
+    }
+}
+
+#[test]
+fn direct_one_hot_matches_both_priorities_across_carrier_boundaries() {
+    for width in [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+    ] {
+        let inputs = if width <= 9 {
+            (0..1u64 << width)
+                .map(|x| vec![bits(width, x)])
+                .collect::<Vec<_>>()
+        } else {
+            let sparse = IrBits::from_lsb_fn(width, |i| matches!(i, 3 | 9 | 63 | 64 | 127 | 184));
+            let mut inputs = vec![
+                vec![bits(width, 0)],
+                vec![IrValue::all_ones_bits(width)],
+                vec![IrValue::Bits(sparse)],
+            ];
+            for bit in 0..width {
+                let single = IrBits::from_lsb_fn(width, |i| i == bit);
+                inputs.push(vec![IrValue::Bits(single)]);
+            }
+            inputs
+        };
         for lsb_prio in [false, true] {
             let result_width = width + 1;
             let ir = format!(
