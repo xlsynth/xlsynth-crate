@@ -250,8 +250,14 @@ fn substitute_lhs(lhs: &Lhs, substs: &BTreeMap<String, u32>) -> Lhs {
                 .map(|index| substitute_expr(index, substs))
                 .collect(),
         },
-        Lhs::Slice { base, msb, lsb } => Lhs::Slice {
+        Lhs::Slice {
+            base,
+            indices,
+            msb,
+            lsb,
+        } => Lhs::Slice {
             base: base.clone(),
+            indices: indices.clone(),
             msb: substitute_expr(msb, substs),
             lsb: substitute_expr(lsb, substs),
         },

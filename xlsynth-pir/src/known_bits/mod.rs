@@ -147,7 +147,7 @@ impl KnownValue {
     }
 }
 
-/// Unconditional facts for one immutable operation graph, including dead nodes.
+/// Unconditional facts for the analyzed nodes of one immutable graph.
 ///
 /// Facts cannot remain in use across a mutation of the analyzed graph:
 ///
@@ -171,7 +171,7 @@ impl<'ir> KnownBitsAnalysis<'ir> {
         self.graph
     }
 
-    /// Borrows a node's facts; invalid references and Nil slots return `None`.
+    /// Returns `None` for invalid references, Nil slots and unanalyzed nodes.
     pub fn get(&self, node: NodeRef) -> Option<&KnownValue> {
         self.values.get(node.index)?.as_ref()
     }
@@ -186,7 +186,7 @@ impl<'ir> KnownBitsAnalysis<'ir> {
         self.get(node)?.leaf(path)
     }
 
-    /// Iterates in graph storage order, excluding reserved/deleted Nil slots.
+    /// Iterates over analyzed nodes in graph storage order.
     pub fn iter(&self) -> impl Iterator<Item = (NodeRef, &KnownValue)> {
         self.values
             .iter()
@@ -208,7 +208,7 @@ pub fn analyze_fn(function: &ir::Fn) -> Result<KnownBitsAnalysis<'_>, AnalysisEr
             "function return does not match its signature",
         ));
     }
-    analyze_graph(&function.graph)
+    analyze_graph(&function.graph, None)
 }
 
 /// Analyzes block dataflow over arbitrary inputs and current register values.
@@ -225,14 +225,60 @@ pub fn analyze_block(block: &ir::Block) -> Result<KnownBitsAnalysis<'_>, Analysi
             "block graph must start with a Nil sentinel",
         ));
     }
-    analyze_graph(&block.graph)
+    analyze_graph(&block.graph, None)
 }
 
-/// Validates local graph contracts before evaluating all nodes once.
-fn analyze_graph(graph: &NodeGraph) -> Result<KnownBitsAnalysis<'_>, AnalysisError> {
+/// Analyzes only the scalar cones feeding the requested bits nodes. A scalar
+/// operation consuming an aggregate is treated as unknown, avoiding expansion
+/// of potentially large arrays. Nodes outside the cones have no facts.
+pub fn analyze_scalar_cones<'a>(
+    graph: &'a NodeGraph,
+    roots: &[NodeRef],
+) -> Result<KnownBitsAnalysis<'a>, AnalysisError> {
+    analyze_graph(graph, Some(roots))
+}
+
+/// Validates local graph contracts before evaluating selected nodes once.
+fn analyze_graph<'a>(
+    graph: &'a NodeGraph,
+    scalar_roots: Option<&[NodeRef]>,
+) -> Result<KnownBitsAnalysis<'a>, AnalysisError> {
     crate::analysis_utils::validate_graph(graph)?;
     let mut values = vec![None; graph.nodes.len()];
-    for reference in ir_utils::get_topological(graph) {
+    let mut order = ir_utils::get_topological(graph);
+    if let Some(roots) = scalar_roots {
+        let mut needed = vec![false; graph.nodes.len()];
+        for root in roots {
+            if !graph
+                .nodes
+                .get(root.index)
+                .is_some_and(|node| matches!(node.ty, Type::Bits(_)))
+            {
+                return Err(AnalysisError::new("scalar analysis requires bits roots"));
+            }
+            needed[root.index] = true;
+        }
+        for &reference in order.iter().rev() {
+            if !needed[reference.index] {
+                continue;
+            }
+            let node = graph.get_node(reference);
+            let operands = ir_utils::operands(&node.payload);
+            if operands
+                .iter()
+                .any(|&arg| !matches!(graph.get_node_ty(arg), Type::Bits(_)))
+            {
+                values[reference.index] = Some(KnownValue::unknown(&node.ty));
+                needed[reference.index] = false;
+            } else {
+                for arg in operands {
+                    needed[arg.index] = true;
+                }
+            }
+        }
+        order.retain(|r| needed[r.index]);
+    }
+    for reference in order {
         let node = &graph.nodes[reference.index];
         if matches!(node.payload, NodePayload::Nil) {
             // Transforms leave typed holes; these are not operations or values.

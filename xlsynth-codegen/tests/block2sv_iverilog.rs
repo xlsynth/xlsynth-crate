@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Compiles block2sv fixtures and checks their behavior with Icarus Verilog.
+
 use pretty_assertions::assert_eq;
 #[allow(dead_code)]
 #[path = "support/block2sv_goldens.rs"]
@@ -8,8 +10,14 @@ use fixtures::*;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
+use xlsynth_pir::block2fn::combinational_block_to_fn;
+use xlsynth_pir::ir::Type;
+use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package, eval_fn_in_package_value};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type;
+use xlsynth_pir::random_inputs::generate_argument_sets_from_seed;
+use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_test_helpers::rtl_sim::{Bindings, Icarus, Interface, LogicValue};
 
 /// Compiles every successful fixture with a second SystemVerilog frontend.
 #[test]
@@ -57,6 +65,48 @@ fn block2sv_generated_fixtures_compile_with_iverilog() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// Packs aggregate ports with array element zero and tuple tails at the LSB.
+fn packed_port(value: &IrValue, ty: &Type) -> Result<LogicValue, String> {
+    let mut bits = Vec::new();
+    flatten_ir_value_to_lsb0_bits_for_type(value, ty, &mut bits)?;
+    Ok(LogicValue::from_bits(&IrBits::from_lsb_is_0(&bits)))
+}
+
+/// Compares emitted updates with PIR before inlining or unrolling the block.
+#[test]
+fn array_updates_match_pir_evaluation() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/block2sv/arrays");
+    for name in [
+        "counted_for_updates.golden.ir",
+        "singleton_updates.golden.ir",
+        "constant_aggregate_updates.golden.ir",
+    ] {
+        let path = directory.join(name);
+        let fixture = parse_golden_fixture(&path, &fs::read_to_string(&path)?)?;
+        let package = Parser::new(&fixture.source).parse_and_verify_package()?;
+        let block = package
+            .get_top_block()
+            .expect("array fixture has a top block");
+        let function = combinational_block_to_fn(block)?;
+        let generated = execute_golden_fixture(&fixture)?;
+        let mut simulator = Icarus::new(&generated, Interface::from_block(block, None)?)?;
+        for args in generate_argument_sets_from_seed(&function, 0, 32) {
+            let mut inputs = Bindings::new();
+            for (param, arg) in function.param_nodes().zip(&args) {
+                inputs.insert(param.param_name().to_owned(), packed_port(arg, &param.ty)?);
+            }
+            let expected = eval_fn_in_package_value(&package, &function, &args);
+            let actual = simulator.evaluate(&inputs)?;
+            assert_eq!(
+                actual.outputs["out"],
+                packed_port(&expected, &function.ret_ty)?,
+                "{name}: {inputs:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Simulates packed ports across flat connections, hierarchy, and custom types.
@@ -493,7 +543,7 @@ fn block2sv_extension_operators_match_pir_evaluation() {
             panic!("extension fixture has no top block");
         };
         assert_eq!(block.output_ports().count(), 1);
-        let function = xlsynth_pir::block2fn::combinational_block_to_fn(block).unwrap();
+        let function = combinational_block_to_fn(block).unwrap();
         let func = &function;
         let generated = execute_golden_fixture(&fixture).expect("generate extension RTL");
 
