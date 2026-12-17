@@ -124,7 +124,7 @@ fn wave_boundaries_partial_vectors_and_scalar_fallback() {
                 "{width}-bit {op}, stages={stages}, chained={chain}"
             );
         }
-        let mut instance = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+        let mut instance = block.new_continuation(RegisterInit::AllZeros).unwrap();
         let oracle = BlockEvaluator::prepare(&package, "dut").unwrap();
         let state = oracle.initial_state(RegisterInit::AllZeros).unwrap();
         let pattern = "01".repeat(width / 2);
@@ -230,7 +230,7 @@ top block dut(clk: clock, x: bits[64], y: bits[64], out: bits[64][2]) {
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     assert_eq!(code.compiler.scratch_byte_count(), 0);
-    let mut sim = code.prepare_instance(RegisterInit::AllZeros)?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[IrValue::make_ubits(64, 7)?, IrValue::make_ubits(64, 42)?])?;
     let xy = IrValue::parse_typed("[bits[64]:7, bits[64]:42]")?;
     let yx = IrValue::parse_typed("[bits[64]:42, bits[64]:7]")?;
@@ -256,7 +256,7 @@ top block dut(x: bits[8], y: bits[8], orig: bits[8][2], after: bits[8]) {
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
-    let mut sim = code.prepare_instance(RegisterInit::AllZeros)?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     sim.tick(&[IrValue::make_ubits(8, 7)?, IrValue::make_ubits(8, 42)?])?;
     assert_eq!(
         sim.output(0)?,

@@ -346,7 +346,7 @@ The first eight input bytes seed the initial register values and 32 cycles of
 bytes select the topology and generate the package.
 
 Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
-a persistent `PreparedBlockInstance::tick` advance independently. The target
+a persistent `BlockContinuation::tick` advance independently. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
 cycle. It also checks that settling between edges produces the expected
 outputs without changing registers. Failed assertions must produce the same

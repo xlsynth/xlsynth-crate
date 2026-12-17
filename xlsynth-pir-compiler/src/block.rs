@@ -7,23 +7,23 @@
 //! explicit, and reset pins are ordinary required inputs. A failed step leaves
 //! the original state usable. Traces and covers are collected by default.
 //!
-//! [`PreparedBlockInstance`] reuses native storage across edges. Both paths
+//! [`BlockContinuation`] reuses native storage across edges. Both paths
 //! support assertion, trace and cover events. Per-node observers are
 //! available through the PIR interpreter.
 
 mod prepared;
+mod registers;
 mod rows;
-pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
+pub use prepared::{BlockContinuation, BlockInputBinding, BlockOutputPort};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
-    BlockEvalPlan, BlockRegisterSource, BlockState, RegisterInit, simplify_graph_wiring,
-    simplify_wiring,
+    BlockEvalPlan, BlockState, RegisterInit, simplify_graph_wiring, simplify_wiring,
 };
-use xlsynth_pir::ir::{self, NodeRef, Package, Type};
+use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::direct_function_references;
@@ -43,37 +43,23 @@ pub enum CompiledBlockError {
     Compiler(#[from] CompilerError),
 }
 
-/// Native output locations keyed by their producing nodes. A single value
-/// can feed multiple ports and register writes, including overlapping uses.
+/// Native input locations and independent output and next-state stores.
 pub(super) struct Cycle {
+    pub(super) stateful: bool,
+    pub(super) param_layouts: Vec<NativeValueLayout>,
+    /// Argument index and byte offset for each port and register read.
+    pub(super) sources: Vec<(usize, usize)>,
+    pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
     pub(super) result_layout: NativeValueLayout,
-    pub(super) stores: HashMap<NodeRef, Vec<usize>>,
+    pub(super) stores: HashMap<NodeRef, Vec<Store>>,
 }
 
-impl Cycle {
-    /// Assign disjoint result slots in interface order. No tuple is created
-    /// in the graph and none of the producers must be kept alive until exit.
-    fn new(graph: BlockEvalGraph) -> Result<Self, CompilerError> {
-        let types = graph
-            .results
-            .iter()
-            .map(|&r| Box::new(graph.get_node_ty(r).clone()))
-            .collect();
-        let result_layout = NativeValueLayout::from_type(&Type::Tuple(types))?;
-        let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
-            unreachable!("constructed tuple layout")
-        };
-        let mut stores = HashMap::<_, Vec<_>>::new();
-        for (&source, field) in graph.results.iter().zip(fields) {
-            stores.entry(source).or_default().push(field.offset);
-        }
-        Ok(Self {
-            graph,
-            result_layout,
-            stores,
-        })
-    }
+/// Byte offset into one of the block's private output allocations.
+#[derive(Clone, Copy)]
+pub(super) enum Store {
+    Result(usize),
+    Register(usize),
 }
 
 /// Retain the ordinary PIR functions needed by this graph in dependency order.
@@ -130,14 +116,23 @@ impl BlockCompilation {
                 *r = mapping[r.index];
             }
         }
-        let cycle = Cycle::new(graph)?;
+        let mut ids = (1..=usize::MAX).filter({
+            let used: HashSet<_> = graph.nodes.iter().map(|n| n.text_id).collect();
+            move |id| !used.contains(id)
+        });
+        let mut id = || {
+            ids.next()
+                .ok_or_else(|| CompilerError::InvalidFunction("exhausted PIR node IDs".into()))
+        };
+        let (cycle, storage) =
+            registers::plan_register_storage(graph, self.plan.register_updates(), &rows, &mut id)?;
         let compiler = PirFunctionCompiler::compile_body(
             Some(&self.package),
             Body::Block(&cycle),
             NodeSchedule::Interpreter,
         )?;
         Ok(CompiledBlock {
-            fixed_writes: self.plan.fixed_write_sources(),
+            storage,
             plan: self.plan,
             rows,
             compiler,
@@ -150,7 +145,7 @@ pub struct CompiledBlock {
     plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
     rows: Vec<Option<Box<rows::Write>>>,
-    fixed_writes: Option<Vec<BlockRegisterSource<'static>>>,
+    storage: registers::Storage,
 }
 
 impl CompiledBlock {
@@ -213,13 +208,13 @@ impl CompiledBlock {
         options: ExecutionOptions,
     ) -> Result<BlockCycleResult, CompiledBlockError> {
         self.plan.validate_state(state)?;
-        let mut instance = self.instance_from_state(state, options)?;
-        let events = instance.tick(inputs)?;
+        let mut continuation = self.continuation_from_state(state, options)?;
+        let events = continuation.tick(inputs)?;
         Ok(BlockCycleResult {
             outputs: (0..self.outputs().len())
-                .map(|i| instance.output(i))
+                .map(|i| continuation.output(i))
                 .collect::<Result<_, _>>()?,
-            next_state: instance.snapshot()?,
+            next_state: continuation.snapshot()?,
             trace_messages: events.trace_messages,
             cover_counts: events.cover_counts,
         })
@@ -278,3 +273,6 @@ impl CompiledBlock {
 
 #[cfg(test)]
 mod optimization_tests;
+
+#[cfg(test)]
+mod packed_tests;

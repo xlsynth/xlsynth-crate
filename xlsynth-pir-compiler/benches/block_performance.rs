@@ -303,7 +303,7 @@ fn allocation_controls() {
         ("collect_all", ExecutionOptions::collect_all()),
     ] {
         let mut instance = compiled
-            .prepare_instance_with_options(RegisterInit::AllZeros, options)
+            .new_continuation_with_options(RegisterInit::AllZeros, options)
             .unwrap();
         let mut inputs = scalar.clocks.iter().cycle();
         let allocations = allocations_per_clock(|| {
@@ -319,7 +319,7 @@ fn allocation_controls() {
             .parse_and_validate_package()
             .unwrap();
         let compiled = CompiledBlock::compile(&package, "dut").unwrap();
-        let mut instance = compiled.prepare_instance(RegisterInit::AllZeros).unwrap();
+        let mut instance = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
         let mut inputs = fixture.clocks.iter().cycle();
         let allocations = allocations_per_clock(|| {
             black_box(instance.tick(inputs.next().unwrap()).unwrap());
@@ -376,7 +376,7 @@ fn bench_blocks(c: &mut Criterion) {
         let eval = BlockEvaluator::prepare(&package, "dut").unwrap();
         let mut reference = eval.initial_state(RegisterInit::AllZeros).unwrap();
         let mut state = compiled.initial_state(RegisterInit::AllZeros).unwrap();
-        let mut instance = compiled.prepare_instance(RegisterInit::AllZeros).unwrap();
+        let mut instance = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
         for inputs in fixture.clocks.iter().cycle().take(16) {
             let expected = eval.step(&reference, inputs).unwrap();
             let actual = compiled.step(&state, inputs).unwrap();

@@ -258,9 +258,9 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
     let compiled = CompiledBlock::compile(&package, "pair").unwrap();
     let other = CompiledBlock::compile(&package, "pair").unwrap();
     let mut first = compiled
-        .prepare_instance(RegisterInit::Random { seed: 4 })
+        .new_continuation(RegisterInit::Random { seed: 4 })
         .unwrap();
-    let mut second = compiled.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut second = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
     let initial = first.snapshot().unwrap();
     let sibling_initial = second.snapshot().unwrap();
     let clocks = [
@@ -296,7 +296,7 @@ fn instances_restore_typed_snapshots_and_reject_foreign_states() {
     );
     assert!(
         compiled
-            .prepare_instance(RegisterInit::Supplied(vec![IrValue::bool(true); 2]))
+            .new_continuation(RegisterInit::Supplied(vec![IrValue::bool(true); 2]))
             .is_err()
     );
 }

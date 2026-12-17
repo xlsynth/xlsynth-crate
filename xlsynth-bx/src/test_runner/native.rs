@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Clock and sample a procedural BX test using a persistent Cranelift instance.
+//! Clock and sample a procedural BX test using a persistent Cranelift
+//! continuation.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -9,7 +10,7 @@ use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit};
 use xlsynth_pir::ir::{Block, Package};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir_compiler::ExecutionOptions;
-use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError, PreparedBlockInstance};
+use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
 use super::backends::ConcreteCircuit;
 use super::{ClockedHarness, Observed};
@@ -41,7 +42,7 @@ pub(super) fn compile(
 /// must settle the current circuit, since tick returns pre-edge outputs.
 pub(super) struct NativeSimulation<'a> {
     compiled: &'a CompiledBlock,
-    instance: PreparedBlockInstance<'a>,
+    continuation: BlockContinuation<'a>,
     ports: HashMap<&'a str, usize>,
     inputs: Vec<IrValue>,
     block: &'a Block,
@@ -50,12 +51,12 @@ pub(super) struct NativeSimulation<'a> {
 
 impl<'a> NativeSimulation<'a> {
     pub(super) fn new(compiled: &'a CompiledBlock, block: &'a Block) -> Result<Self, String> {
-        let instance = compiled
-            .prepare_instance_with_options(RegisterInit::AllZeros, ExecutionOptions::default())
+        let continuation = compiled
+            .new_continuation_with_options(RegisterInit::AllZeros, ExecutionOptions::default())
             .map_err(|e| e.to_string())?;
         Ok(Self {
             compiled,
-            instance,
+            continuation,
             ports: compiled
                 .inputs()
                 .iter()
@@ -86,7 +87,9 @@ impl ConcreteCircuit for NativeSimulation<'_> {
             .compiled
             .initial_state(RegisterInit::Supplied(values))
             .map_err(|e| e.to_string())?;
-        self.instance.restore(&state).map_err(|e| e.to_string())?;
+        self.continuation
+            .restore(&state)
+            .map_err(|e| e.to_string())?;
         self.settled = false;
         for (drive, field) in self.inputs.iter_mut().zip(self.compiled.inputs()) {
             *drive = zero_ir_value_for_type(&field.ty);
@@ -105,7 +108,7 @@ impl ConcreteCircuit for NativeSimulation<'_> {
     }
 
     fn registers(&self) -> Result<BTreeMap<String, IrValue>, String> {
-        let state = self.instance.snapshot().map_err(|e| e.to_string())?;
+        let state = self.continuation.snapshot().map_err(|e| e.to_string())?;
         Ok(self
             .block
             .registers
@@ -141,9 +144,9 @@ impl ClockedHarness for NativeSimulation<'_> {
         // BX masks hardware assertions for the entire reset edge, including
         // linked callees whose PIR assertions have no reset guard.
         let edge = if in_reset {
-            self.instance.tick_without_assertions(&self.inputs)
+            self.continuation.tick_without_assertions(&self.inputs)
         } else {
-            self.instance.tick(&self.inputs)
+            self.continuation.tick(&self.inputs)
         };
         match edge {
             Ok(_) => Ok(()),
@@ -162,12 +165,12 @@ impl ClockedHarness for NativeSimulation<'_> {
 
     fn sample(&mut self, index: usize) -> Result<Observed, ExecutionError> {
         if !self.settled {
-            self.instance
+            self.continuation
                 .settle(&self.inputs)
                 .map_err(|e| e.to_string())?;
             self.settled = true;
         }
-        self.instance
+        self.continuation
             .output(index)
             .map(Observed::Known)
             .map_err(|e| e.to_string().into())
