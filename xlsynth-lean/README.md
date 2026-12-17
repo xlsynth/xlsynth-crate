@@ -807,7 +807,15 @@ XLSYNTH_LEAN=/path/to/lean/bin/lean \
 With the same `XLSYNTH_LEAN` setting, run the CLI proof tests with
 `cargo test -p xlsynth-driver --features lean-tests --test g8r_lean_test`.
 
+With `lean-tests` enabled, the block and parametric call tests run without
+`--ignored`. DSLX evaluation also requires the matching XLS library.
 The block tests check BX field order across a BX constructor and a separately compiled DSLX selector.
+
+The `parametric_calls` suite compares Lean and DSLX execution on concrete
+inputs. It also deliberately redirects a call to verify that the comparison
+detects the mismatch. The suite does not check the generated correspondence
+proofs. The `imported_parametric_helpers_preserve_instances` block test checks
+those proofs for a smaller example with multiple specializations.
 
 Ubuntu 24.04 CI runs this suite with the official Linux x86-64 Lean release.
 When updating `lean/lean-toolchain`, update the [release checksum](../scripts/lean_linux_x64.sha256) to match.
