@@ -3675,13 +3675,24 @@ fn lower_function(
             }
             NodePayload::ExtMaskLow { count } => {
                 let count_layout = NativeValueLayout::from_type(&function.get_node(*count).ty)?;
-                lower_ext_mask_low(
-                    builder,
-                    computed_value_for(&values, *count)?,
-                    &count_layout,
-                    &layout,
-                    node_destination,
-                )?
+                if is_wide_bits(&layout) || is_wide_bits(&count_layout) {
+                    lower_wide_ext_mask_low(
+                        builder,
+                        computed_value_for(&values, *count)?,
+                        &count_layout,
+                        &layout,
+                        node_destination,
+                    )?
+                } else {
+                    let result_layout = require_scalar_layout(&layout)?;
+                    let count = scalar_value_for(builder, &mut values, *count)?;
+                    ComputedValue::Scalar(lower_ext_mask_low(
+                        builder,
+                        count,
+                        require_scalar_layout(&count_layout)?,
+                        result_layout,
+                    ))
+                }
             }
             NodePayload::ExtNaryAdd { terms, arch: _ } => {
                 let has_wide_term = terms.iter().try_fold(false, |found, term| {
@@ -6191,8 +6202,13 @@ fn lower_bit_scan(
                 builder.ins().iadd_imm(leading, width as i64 - base - 64)
             }
         };
-        let set = builder.ins().icmp_imm(IntCC::NotEqual, word, 0);
-        result = builder.ins().select(set, candidate, result);
+        // CLZ of a zero low word already gives the full logical width.
+        if limb == 0 && matches!(scan, BitScan::LeadingZeros) {
+            result = candidate;
+        } else {
+            let set = builder.ins().icmp_imm(IntCC::NotEqual, word, 0);
+            result = builder.ins().select(set, candidate, result);
+        }
     }
     Ok(result)
 }
@@ -6252,6 +6268,12 @@ fn lower_ext_normalize_left<'a>(
         .icmp_imm(IntCC::UnsignedLessThan, shift, width as i64);
     let mut previous = zero;
     let next_word = |builder: &mut FunctionBuilder<'a>, limb: usize| {
+        if normalized_layout.as_scalar().is_some() {
+            // A scalar result only needs the low input word.
+            let word = load_raw_bits_limb(builder, input.clone(), input_layout, 0)?;
+            let shifted = builder.ins().ishl(word, shift);
+            return Ok(builder.ins().select(in_bounds, shifted, zero));
+        }
         // Unsigned subtraction underflows below the input. The checked
         // load supplies zero there and above the last input word.
         let index = builder.ins().irsub_imm(whole, limb as i64);
@@ -6274,7 +6296,7 @@ fn lower_ext_normalize_left<'a>(
 }
 
 /// Saturate the count before splitting it into full words and a partial mask.
-fn lower_ext_mask_low<'a>(
+fn lower_wide_ext_mask_low<'a>(
     builder: &mut FunctionBuilder<'a>,
     count: ComputedValue,
     count_layout: &NativeValueLayout,
@@ -6302,6 +6324,31 @@ fn lower_ext_mask_low<'a>(
         let bits = builder.ins().select(tail, partial, zero);
         Ok(builder.ins().select(full, ones, bits))
     })
+}
+
+/// Lowers generation of a low-bit mask with saturating large counts.
+fn lower_ext_mask_low(
+    builder: &mut FunctionBuilder<'_>,
+    count: Value,
+    count_layout: ScalarLayout,
+    result_layout: ScalarLayout,
+) -> Value {
+    let saturated = builder.ins().icmp_imm(
+        IntCC::UnsignedGreaterThanOrEqual,
+        count,
+        result_layout.bit_count as i64,
+    );
+    let zero_count = builder.ins().iconst(count_layout.clif_type(), 0);
+    let safe_count = builder.ins().select(saturated, zero_count, count);
+    let shift = resize_unsigned(builder, safe_count, count_layout, result_layout);
+    let one = builder.ins().iconst(result_layout.clif_type(), 1);
+    let power = builder.ins().ishl(one, shift);
+    let mask = builder.ins().isub(power, one);
+    let all_ones = builder
+        .ins()
+        .iconst(result_layout.clif_type(), result_layout.mask() as i64);
+    let selected = builder.ins().select(saturated, all_ones, mask);
+    mask_value(builder, selected, result_layout)
 }
 
 /// Lowers signed/unsigned and optionally negated terms into a modular sum.
