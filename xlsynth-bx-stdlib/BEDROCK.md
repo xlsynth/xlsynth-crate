@@ -91,14 +91,20 @@ The [queue invariant](tests/flow_buffer_invariant.bx) checks every legal mode at
 
 ### Live offers and backpressure
 
-[`br_flow_mux_rr`](modules/flow_mux_rr_block.bx), [`br_flow_mux_lru`](modules/flow_mux_lru_block.bx), [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) and [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) route the winning word in the same cycle. **`_unstable` means the offer can change during backpressure.** All four muxes are deterministic. The current inputs and arbiter state uniquely determine the outputs on each cycle.
+[`br_flow_mux_fixed`](modules/flow_mux_fixed_block.bx), [`br_flow_mux_rr`](modules/flow_mux_rr_block.bx), [`br_flow_mux_lru`](modules/flow_mux_lru_block.bx), [`br_flow_mux_weighted_rr`](modules/flow_mux_weighted_rr_block.bx) and [`br_flow_mux_weighted_lru`](modules/flow_mux_weighted_lru_block.bx) route the winning word in the same cycle. **`_unstable` means the offer can change during backpressure.** All five muxes are deterministic. The current inputs and arbiter state uniquely determine the outputs on each cycle.
 
 While `pop_ready` is low, every `push_ready` bit is low and the arbiter holds its state unless reset. The mux still evaluates the live inputs each cycle.
 
 - `pop_valid_unstable` is high whenever any lane is valid. It stays high through a stall if producers hold valid until acceptance. It can fall if all producers withdraw their requests.
 - `pop_data_unstable` follows the current winner. A higher-priority arrival can change the offered word even if every stalled producer holds its data stable. **Sample the word only when both `pop_valid_unstable` and `pop_ready` are high.** After reset, exactly one bit of `push_valid & push_ready` is high on each such cycle.
 
-**An idle lane can be ready in `br_flow_mux_rr` and `br_flow_mux_lru`.** When `pop_ready` is high, each lane sees `push_ready` if no higher-priority lane is valid. Its own valid bit has no effect on its readiness. For example, immediately after reset with `pop_ready = 1`, `push_valid = 0b100` gives `push_ready = 0b111`. Only lane two transfers. With a single lane, `push_ready` always follows `pop_ready`. The two weighted muxes assert ready only for the valid winner.
+**An idle lane can be ready in `br_flow_mux_fixed`, `br_flow_mux_rr` and `br_flow_mux_lru`.** When `pop_ready` is high, each lane sees `push_ready` if no higher-priority lane is valid. Its own valid bit has no effect on its readiness. For example, immediately after reset with `pop_ready = 1`, `push_valid = 0b100` gives `push_ready = 0b111`. Only lane two transfers. With a single lane, `push_ready` always follows `pop_ready`. The two weighted muxes assert ready only for the valid winner.
+
+### Fixed priority
+
+The [fixed mux](modules/flow_mux_fixed.x) always selects the lowest-index valid lane. It has no flops. A single lane passes its word through even when idle; an idle multi-lane mux drives zero. Neither the live nor the [buffered version](modules/flow_mux_fixed_stable.x) guarantees fairness: if lane zero stays valid, it wins every admission.
+
+In the [clocked example](tests/flow_mux_fixed_test.bx), lane two offers a word while the consumer is stalled. Lane one and then lane zero preempt the live offer. The stable muxes have already accepted lane two, so its word still pops first.
 
 ### Round-robin selection
 
@@ -124,17 +130,22 @@ If you embed selected DSLX sources for either weighted mux, include the shared [
 
 ### Stable outputs
 
-[`br_flow_mux_rr_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_rr_stable_block.bx) and [`br_flow_mux_lru_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_lru_stable_block.bx) buffer the winning word before presenting it to the consumer. Even with one lane, a push into an empty buffer becomes visible one cycle later. **A stalled head stays valid and unchanged** until it pops or reset empties the buffer. The internal winner can change freely during that stall.
+[`br_flow_mux_fixed_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_fixed_stable_block.bx), [`br_flow_mux_rr_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_rr_stable_block.bx) and [`br_flow_mux_lru_stable<N, W, REGISTER_POP_READY>`](modules/flow_mux_lru_stable_block.bx) buffer the winning word before presenting it to the consumer. Even with one lane, a push into an empty buffer becomes visible one cycle later. **A stalled head stays valid and unchanged** until it pops or reset empties the buffer. The internal winner can change freely during that stall.
 
 - With `REGISTER_POP_READY = false` (default), a single forward register can replace its head on the same cycle it pops.
 - With `REGISTER_POP_READY = true`, a skid slot can accept a second word behind a stalled head. A full buffer reopens for pushes one cycle after a pop. There is no combinational path from `pop_ready` to `push_ready`.
 
-The [round-robin](modules/flow_mux_rr_stable.x) and [LRU](modules/flow_mux_lru_stable.x) transitions update priority on **accepted pushes**, including pushes into the skid slot. A continuously valid lane can lose to at most `N - 1` competing pushes before acceptance, assuming no intervening reset. This bounds admissions, not elapsed cycles or downstream pops. Reset restores lower-index priority and clears occupancy. Payload flops can still capture on that edge.
+All three use the [same output stage](modules/flow_mux_core_stable.x). Reset clears occupancy, but the unreset payload flops can still capture on that edge. If you embed selected DSLX sources, include `FLOW_MUX_CORE_STABLE_DSLX`. The round-robin and LRU entry points and types are unchanged.
+
+The [round-robin](modules/flow_mux_rr_stable.x) and [LRU](modules/flow_mux_lru_stable.x) transitions update priority on **accepted pushes**, including pushes into the skid slot. A continuously valid lane can lose to at most `N - 1` competing pushes before acceptance, assuming no intervening reset. This bounds admissions, not elapsed cycles or downstream pops. Reset restores lower-index priority.
 
 For example, if lane one is the first to push in a three-lane mux and then all lanes are valid, round-robin next admits lane two, whereas LRU admits lane zero. In either case lane one's word pops first. For the round-robin DSLX state, initialize `last_grant` one-hot at bit `N - 1` for multiple lanes. The singleton has no cursor bits. Start with `pop_valid` clear and, if present, `buffer_ready` set.
 
-Bedrock's default integration checks require producers to hold valid and data while stalled. The proofs check queue order, output stability and fairness even if those inputs change. Both examples reach the admission bound in both modes.
+Bedrock's default integration checks require producers to hold valid and data while stalled. The [shared FIFO model](tests/flow_mux_stable_model.bx) checks order and output stability even if those inputs change. Each policy has a separate check of the entire ready mask. The round-robin and LRU examples reach their admission bounds in both modes.
 
+The [`prove_validity!` checks](tests/flow_mux_validity.bx) vary each idle lane's data independently for the live fixed mux and all three stable muxes in both modes. After reset, the two executions must agree on every ready and valid bit, every valid output word, arbitration state and any occupied skid word. This proves independence from unobserved data in two-valued logic, not four-state gate-level X propagation.
+
+- Fixed (live and stable): [DSLX contracts](tests/flow_mux_fixed_contract.x), [BX invariants](tests/flow_mux_fixed_invariant.bx), [clocked example](tests/flow_mux_fixed_test.bx).
 - Round-robin: [DSLX contracts](tests/flow_mux_rr_stable_contract.x), [BX invariants](tests/flow_mux_rr_stable_invariant.bx), [clocked example](tests/flow_mux_rr_stable_test.bx).
 - LRU: [DSLX contracts](tests/flow_mux_lru_stable_contract.x), [BX invariants](tests/flow_mux_lru_stable_invariant.bx), [clocked example](tests/flow_mux_lru_stable_test.bx).
 

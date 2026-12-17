@@ -119,6 +119,12 @@ library_sources! {
     "flow_fork_select_multihot.x" => FLOW_FORK_SELECT_MULTIHOT_DSLX, flow_fork_select_multihot_path;
     "flow_join.x" => FLOW_JOIN_DSLX, flow_join_path;
     "flow_join_select_multihot.x" => FLOW_JOIN_SELECT_MULTIHOT_DSLX, flow_join_select_multihot_path;
+    "flow_mux_core_stable.x" => FLOW_MUX_CORE_STABLE_DSLX, flow_mux_core_stable_path;
+    "flow_mux_fixed.x" => FLOW_MUX_FIXED_DSLX, flow_mux_fixed_path;
+    "flow_mux_fixed_block.bx" => FLOW_MUX_FIXED_BLOCK_BX, flow_mux_fixed_block_path;
+    "flow_mux_fixed_stable.x" => FLOW_MUX_FIXED_STABLE_DSLX, flow_mux_fixed_stable_path;
+    "flow_mux_fixed_stable_block.bx" =>
+        FLOW_MUX_FIXED_STABLE_BLOCK_BX, flow_mux_fixed_stable_block_path;
     "flow_mux_lru.x" => FLOW_MUX_LRU_DSLX, flow_mux_lru_path;
     "flow_mux_lru_block.bx" => FLOW_MUX_LRU_BLOCK_BX, flow_mux_lru_block_path;
     "flow_mux_lru_stable.x" => FLOW_MUX_LRU_STABLE_DSLX, flow_mux_lru_stable_path;

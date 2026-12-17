@@ -7,9 +7,12 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use xlsynth_bx::invariant_prover::{
-    InvariantMode, InvariantResult, check_invariant_suite, prove_invariant_file,
+    InvariantMode, InvariantReport, InvariantResult, check_invariant_suite, prove_invariant_file,
 };
-use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, prepare_block_assertion_proof};
+use xlsynth_bx::{
+    ImportOptions, ResetBehavior, empty_package, prepare_block_assertion_proof,
+    prepare_validity_proof,
+};
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
@@ -436,6 +439,47 @@ fn weighted_round_robin_tracks_credits_and_bounds_waiting() -> Result<(), Box<dy
 fn lru_flow_mux_tracks_offers_and_bounds_competing_pops() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_lru_invariant",
+        &["single_lane", "three_lanes", "five_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn idle_lanes_cannot_affect_observable_flow_mux_outputs() -> Result<(), Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_mux_validity.bx");
+    let imports = ImportOptions {
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
+        ..Default::default()
+    };
+    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
+    for top in ["single_lane", "three_lanes"] {
+        let suite = prepare_validity_proof(
+            include_str!("flow_mux_validity.bx"),
+            &path,
+            empty_package("flow_mux_validity"),
+            ResetBehavior::default(),
+            &imports,
+            true,
+            Some(top),
+        )?;
+        let results = check_invariant_suite(
+            suite,
+            prover.as_ref(),
+            InvariantMode::Induction,
+            NonZeroUsize::MIN,
+        )?;
+        InvariantReport {
+            properties: results.collect(),
+        }
+        .require_all_proved(&[top])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_flow_mux_preserves_priority_and_order() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_fixed_invariant",
         &["single_lane", "three_lanes", "five_lanes"],
         NonZeroUsize::MIN,
     )

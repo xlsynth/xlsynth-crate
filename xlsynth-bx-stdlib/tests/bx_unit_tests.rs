@@ -245,6 +245,17 @@ fn lru_flow_mux_idle_readiness_and_stalls() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn fixed_flow_mux_stalls_and_preemption() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_fixed_test",
+        &[
+            "fixed_priority_and_stalled_head",
+            "singleton_passthrough_and_capture",
+        ],
+    )
+}
+
+#[test]
 fn stable_lru_flow_mux_stalls_and_service() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "flow_mux_lru_stable_test",
