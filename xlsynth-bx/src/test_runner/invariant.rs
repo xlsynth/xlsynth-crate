@@ -4,7 +4,9 @@
 //! block assertions, including paired validity checks.
 
 pub(crate) mod clocked_model;
+mod targets;
 mod validity;
+pub use targets::{BxProofKind, BxProofTargets, prepare_proof_targets};
 pub use validity::prepare_validity_proof;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,138 +33,6 @@ use super::{InvariantProgram, compile_tests};
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
-
-/// The proof family of a named root-module target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BxProofKind {
-    Invariant,
-    Assertions,
-    Validity,
-    QuickCheck,
-}
-
-/// Proof obligations in the root module, sharing one checked and lowered
-/// design.
-pub struct BxProofTargets {
-    pub warnings: Vec<BxWarning>,
-    pub invariants: Vec<BxInvariantCase>,
-    pub assertions: Vec<BxInvariantCase>,
-    pub validity: Vec<BxInvariantCase>,
-    pub quickchecks: Vec<super::BxProofCase>,
-}
-
-/// Propagate potential checks through calls and instances before flattening.
-/// The assertion harness subsequently filters unobservable marked operations.
-fn assertion_candidates(package: &Package) -> BTreeSet<&str> {
-    let mut callers: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut pending = Vec::new();
-    for member in &package.members {
-        let graph = member.graph();
-        let name = graph.name.as_str();
-        for node in &graph.nodes {
-            if matches!(node.payload, NodePayload::Assert { .. }) || marked(&node.payload) {
-                pending.push(name);
-            }
-            if let Some(child) = executed_callee(node) {
-                callers.entry(child).or_default().push(name);
-            }
-        }
-        if let xlsynth_pir::ir::PackageMember::Block(block) = member {
-            for child in block
-                .instantiations
-                .iter()
-                .filter_map(|i| i.referenced_block())
-            {
-                callers.entry(child).or_default().push(name);
-            }
-        }
-    }
-    let mut candidates = BTreeSet::new();
-    while let Some(name) = pending.pop() {
-        if candidates.insert(name) {
-            pending.extend(callers.remove(name).unwrap_or_default());
-        }
-    }
-    candidates
-}
-
-/// Select root-file proofs by kind and source name before building harnesses.
-/// Treat each concrete block as an independent entry point, not just the
-/// package top. Imports contribute through calls.
-pub fn prepare_proof_targets(
-    source: &str,
-    path: &Path,
-    package: Package,
-    reset: ResetBehavior,
-    options: &ImportOptions<'_>,
-    warnings_as_errors: bool,
-    select: impl Fn(BxProofKind, &str) -> bool,
-) -> Result<BxProofTargets, String> {
-    let mut compiled = compile_tests(source, path, package, reset, options, warnings_as_errors)?;
-    let hardware = Arc::new(compiled.clocked_package.unwrap_or(compiled.package));
-    let checked = &compiled.checked;
-    compiled
-        .suite
-        .invariants
-        .retain(|p| select(BxProofKind::Invariant, &p.name));
-    compiled
-        .suite
-        .programs
-        .retain(|p| p.quickcheck_params.is_some() && select(BxProofKind::QuickCheck, &p.name));
-    let invariants = invariant_cases(&compiled.suite.invariants, checked, &hardware, path, None)?;
-    let quickchecks = super::prove::quickcheck_cases(
-        compiled.suite.programs,
-        checked,
-        &hardware,
-        path,
-        reset.active_low,
-    );
-    let mut candidates = None;
-    let mut assertions = Vec::new();
-    let mut validity = Vec::new();
-    for block in compiled.blocks {
-        let contract = !block.validity.is_empty() && select(BxProofKind::Validity, &block.name);
-        if block.is_parametric() {
-            if contract {
-                validity.push(BxInvariantCase {
-                    name: block.name,
-                    proof: Err("declare the validity contract on a concrete wrapper".into()),
-                });
-            }
-            continue;
-        }
-        if select(BxProofKind::Assertions, &block.name)
-            && candidates
-                .get_or_insert_with(|| assertion_candidates(&hardware.package))
-                .contains(block.name.as_str())
-        {
-            let case = block_program(checked, &block)
-                .and_then(|program| assertion_case(&program, checked, &hardware, path, None));
-            if let Some(case) = case.transpose() {
-                assertions.push(case.unwrap_or_else(|reason| BxInvariantCase {
-                    name: block.name.clone(),
-                    proof: Err(reason),
-                }));
-            }
-        }
-        if contract {
-            let case = block_program(checked, &block).and_then(|program| {
-                validity::validity_case(checked, &hardware, program, &block.validity, path)
-            });
-            validity.push(case.unwrap_or_else(|reason| BxInvariantCase {
-                name: block.name,
-                proof: Err(reason),
-            }));
-        }
-    }
-    Ok(BxProofTargets {
-        warnings: compiled.warnings,
-        invariants,
-        assertions,
-        validity,
-        quickchecks,
-    })
-}
 
 /// The root file's declared invariants in source order, or a single joint
 /// proof of a selected block's inline assertions or validity contract.
@@ -509,7 +379,8 @@ fn prepare_block_program(
         .into_iter()
         .find(|b| b.name == top)
         .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?;
-    let program = block_program(&checked, &declaration)?;
+    let block = checked.blocks().iter().find(|b| b.name == top);
+    let program = block_program(&declaration, block)?;
     Ok(PreparedBlock {
         checked,
         hardware,
@@ -519,25 +390,27 @@ fn prepare_block_program(
     })
 }
 
+/// Pair a source declaration with the concrete ports used by its harness.
 fn block_program(
-    checked: &CheckedModule,
     declaration: &crate::ast::Block,
+    block: Option<&crate::typed::CheckedBlock>,
 ) -> Result<InvariantProgram, String> {
     let top = declaration.name.as_str();
     let position = declaration
         .name_position
         .ok_or("missing block declaration position")?;
-    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
-        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
+    let block = block.ok_or_else(|| {
+        format!(
+            "block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments"
+        )
     })?;
-    let program = InvariantProgram {
+    Ok(InvariantProgram {
         name: top.to_owned(),
         position,
         harness: top.to_owned(),
         params: block.params.clone(),
         lemmas: Vec::new(),
-    };
-    Ok(program)
+    })
 }
 
 /// Check whether a marked operation contributes to a data output or register

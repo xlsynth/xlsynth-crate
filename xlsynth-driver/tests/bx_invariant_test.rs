@@ -1034,6 +1034,10 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
         (vec!["--test-filter=range"], "no proof targets matched"),
         (vec!["--test-filter=["], "invalid --test-filter"),
         (
+            vec!["--test-filter=unrelated)|(?:range"],
+            "invalid --test-filter",
+        ),
+        (
             vec!["--test-filter=.*", "--top=check_range"],
             "cannot be used with",
         ),
@@ -1045,25 +1049,6 @@ fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
         let (_, error) = run(dir.path(), source, command, &args, false)?;
         assert!(error.contains(expected), "{error}");
     }
-    Ok(())
-}
-
-#[test]
-fn quickcheck_filter_matches_the_full_name_before_proving() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let source = r#"#[quickcheck] block fixed() -> bool { tick!(); true }
-#[quickcheck] block fixed_bad() -> bool { tick!(); false }"#;
-    let (report, _) = run(
-        dir.path(),
-        source,
-        "bx-prove-quickcheck",
-        &["--test-filter=fixed"],
-        true,
-    )?;
-    assert_eq!(
-        report,
-        "quickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
-    );
     Ok(())
 }
 
@@ -1087,10 +1072,12 @@ prove_validity!(safe, { x when v });
         &["--test-filter=safe|fixed", "--mode=bmc", "--max-depth=2"],
         true,
     )?;
-    assert_eq!(
-        selected,
-        "validity safe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\nquickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
-    );
+    let passing = r#"validity safe ... passed 2 bounded cycles
+0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
+quickcheck fixed ... proved
+1 proved; 0 disproved; 0 inconclusive; 0 errors
+"#;
+    assert_eq!(selected, passing);
     let (report, _) = run(
         dir.path(),
         source,
@@ -1098,18 +1085,12 @@ prove_validity!(safe, { x when v });
         &["--mode=bmc", "--max-depth=2"],
         false,
     )?;
-    assert_eq!(
-        report,
-        r#"invariant other ... DISPROVED
+    let failing = r#"invariant other ... DISPROVED
 0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
 block assertions checked ... DISPROVED
 0 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors
-validity safe ... passed 2 bounded cycles
-0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
-quickcheck fixed ... proved
-1 proved; 0 disproved; 0 inconclusive; 0 errors
-"#
-    );
+"#;
+    assert_eq!(report, format!("{failing}{passing}"));
     Ok(())
 }
 
@@ -1138,5 +1119,35 @@ fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
     )?;
     assert!(error.contains("no proof targets matched"), "{error}");
     run(dir.path(), "pub block broken(", "bx-prove-all", &[], false)?;
+    Ok(())
+}
+
+#[test]
+fn prove_all_selects_both_checks_for_one_block_name() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block capture(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    assert!(v || !(v && x));
+    q := v && x;
+    q
+}
+prove_validity!(capture, { x when v });
+#[invariant] block unrelated(clk) -> bool { false }
+"#;
+    let (report, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-all",
+        &["--test-filter=capture", "--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        report,
+        r#"block assertions capture ... passed 2 bounded cycles
+0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
+validity capture ... passed 2 bounded cycles
+0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors
+"#
+    );
     Ok(())
 }
