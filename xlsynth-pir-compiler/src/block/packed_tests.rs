@@ -134,6 +134,9 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
 #[test]
 fn whole_and_indexed_writes_share_one_ram() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package ports
+fn read_mem(x: bits[8][2] id=12) -> bits[8][2] {
+  ret data: bits[8][2] = identity(x, id=13)
+}
 top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bits[8][2]) {
   reg mem(bits[8][2])
   reg captured(bits[8][2])
@@ -146,12 +149,15 @@ top block dut(clk: clock, row: bits[1], full: bits[1], value: bits[8][2], y: bit
   a: () = register_write(next, register=mem, load_enable=row, id=7)
   b: () = register_write(value, register=mem, load_enable=full, id=8)
   last: bits[8][2] = register_read(register=captured, id=9)
-  c: () = register_write(old, register=captured, id=10)
+  sample: bits[8][2] = invoke(old, to_apply=read_mem, id=14)
+  c: () = register_write(sample, register=captured, id=10)
   y: () = output_port(last, name=y, id=11)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let code = CompiledBlock::compile(&package, "dut")?;
     assert_eq!(code.storage.ram, [true, false]);
+    // Both whole and indexed writes must invalidate the cached read.
+    assert_eq!(code.call_deps.flags.len(), 1);
     let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let mut state = oracle.initial_state(RegisterInit::AllZeros)?;

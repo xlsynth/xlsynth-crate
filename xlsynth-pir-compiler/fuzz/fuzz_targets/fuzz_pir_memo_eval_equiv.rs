@@ -29,15 +29,21 @@ fuzz_target!(|data: &[u8]| {
     let bits = |x| IrValue::make_ubits(width, x).unwrap();
     let mut xs = vec![bits(0); lanes];
     let mut clocks = Vec::new();
-    let mut scalar = bits(0);
+    let mut scalar = 0;
     for i in 0..4 {
         match i {
             0 => {} // A cold zero key must miss.
-            1 => scalar = bits(rng.gen_range(1..1 << width)),
-            2 => xs[lanes - 1] = bits(1),
+            1 => scalar = rng.gen_range(1..1 << width),
+            2 => {
+                // Change the port but keep the sliced argument identical.
+                // This forces a scalar memo hit past the dependency guard.
+                scalar |= 1 << width;
+                xs[lanes - 1] = bits(1);
+            }
             _ => xs[rng.gen_range(0..64)] = bits(2),
         }
-        let inputs = vec![scalar.clone(), IrValue::make_array(&xs).unwrap()];
+        let port = IrValue::make_ubits(width + 1, scalar).unwrap();
+        let inputs = vec![port, IrValue::make_array(&xs).unwrap()];
         // After a new scalar, the second tick sees the updated register.
         // Only the third can reuse the entire tick.
         clocks.extend([inputs.clone(), inputs.clone(), inputs]);
@@ -49,9 +55,10 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-/// Every operation is invertible, so changing one input bit must change
-/// its corresponding output. Keep the body large enough to opt into reuse.
+/// Each operation in mix is invertible, so changing any bit passed to
+/// mix must change its output. Keep the body large enough to opt into reuse.
 fn block_ir(rng: &mut StdRng, width: usize, lanes: usize) -> Result<String, std::fmt::Error> {
+    let port_width = width + 1;
     let mut ir = format!(
         r#"package memo
 fn mix(x: bits[{width}] id=1) -> bits[{width}] {{
@@ -72,11 +79,12 @@ fn mix(x: bits[{width}] id=1) -> bits[{width}] {{
     writeln!(
         ir,
         r#"}}
-top block dut(clk: clock, s: bits[{width}], a: bits[{width}][{lanes}], q: bits[{width}], r: bits[{width}][{lanes}]) {{
+top block dut(clk: clock, s: bits[{port_width}], a: bits[{width}][{lanes}], q: bits[{width}], r: bits[{width}][{lanes}]) {{
   reg prev(bits[{width}])
-  s: bits[{width}] = input_port(name=s, id=260)
+  s: bits[{port_width}] = input_port(name=s, id=260)
   a: bits[{width}][{lanes}] = input_port(name=a, id=261)
-  v: bits[{width}] = invoke(s, to_apply=mix, id=262)
+  arg: bits[{width}] = bit_slice(s, start=0, width={width}, id=268)
+  v: bits[{width}] = invoke(arg, to_apply=mix, id=262)
   vs: bits[{width}][{lanes}] = map(a, to_apply=mix, id=263)
   old: bits[{width}] = register_read(register=prev, id=266)
   w: () = register_write(v, register=prev, id=267)

@@ -127,16 +127,27 @@ impl BlockCompilation {
             storage,
             deferred_ram_writes,
         } = self.lower_blocks()?;
-        let compiler = PirFunctionCompiler::compile_body(
+        let (compiler, mut call_deps) = PirFunctionCompiler::compile_body(
             Some(&self.package),
             Body::Block(&top),
             NodeSchedule::Interpreter,
         )?;
+        // Only registers actually read by guarded calls need comparison.
+        if !call_deps.readers.is_empty() {
+            for (i, field) in storage.fields.iter().enumerate() {
+                let source = self.plan.inputs().len() + i;
+                if !storage.ram[i] && !call_deps.readers[source].is_empty() {
+                    let range = field.offset..field.offset + field.layout.byte_count();
+                    call_deps.registers.push((source, range));
+                }
+            }
+        }
         Ok(CompiledBlock {
             storage,
             plan: self.plan,
             deferred_ram_writes,
             compiler,
+            call_deps,
         })
     }
 
@@ -214,6 +225,7 @@ impl BlockCompilation {
 pub struct CompiledBlock {
     plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
+    call_deps: crate::call_dependencies::CallDependencies,
     deferred_ram_writes: Vec<Option<Box<rows::Write>>>,
     storage: registers::Storage,
 }

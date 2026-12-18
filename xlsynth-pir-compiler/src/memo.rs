@@ -10,7 +10,6 @@ use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, condcodes::IntCC, type
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{NodePayload, Type};
-use xlsynth_pir::ir_utils::is_observable_effect_root;
 
 use crate::{
     CompilerError, PlannedFunction, PlannedFunctions, batch, emit_nonoverlapping_memory_copy,
@@ -43,7 +42,7 @@ pub(super) fn plan(
     let leaves: HashMap<_, _> = planned
         .plans
         .values()
-        .filter(|p| pure_leaf(p))
+        .filter(|p| memoizable(p))
         .map(|p| {
             let bytes = p
                 .param_layouts
@@ -102,22 +101,18 @@ pub(super) fn plan(
     sites
 }
 
-/// Event roots include nested calls and loops. Restrict keys and results to
-/// plain bits, so comparisons never read uninitialized aggregate padding.
-fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
-    let Some(f) = p.function.as_function() else {
+/// Argument comparisons and result copies require padding-free values.
+fn memoizable(p: &PlannedFunction<'_>) -> bool {
+    let Some(f) = p.pure_leaf() else {
         return false;
     };
     p.order.len() >= MIN_MAP_NODES
         && !f.params.is_empty()
-        && f.ffi_proto().is_none()
-        && p.event_sites.is_empty()
         && matches!(f.ret_ty, Type::Bits(1..))
         && f.param_nodes().all(|n| matches!(n.ty, Type::Bits(1..)))
-        && p.order.iter().all(|&r| {
-            let n = f.get_node(r);
-            matches!(n.ty, Type::Bits(_)) && !is_observable_effect_root(&n.payload)
-        })
+        && p.order
+            .iter()
+            .all(|&r| matches!(f.get_node(r).ty, Type::Bits(_)))
 }
 
 impl Entry {
