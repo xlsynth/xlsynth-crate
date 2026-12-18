@@ -1402,6 +1402,8 @@ pub struct BlockSource {
     pub(crate) origins: Option<BodyOrigins>,
     pub file: SourceFile,
     pub(crate) statements: Vec<SourceSpan>,
+    /// Statement index and range from `=` through `;` for register resets.
+    pub(crate) reset_initializers: Vec<(usize, SourceSpan)>,
     pub(crate) output: SourceSpan,
 }
 

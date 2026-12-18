@@ -18,7 +18,7 @@ use crate::ast::{
     CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
-use crate::editor::EditorFiles;
+use crate::editor::{EditorFiles, editor_file_identity};
 use crate::import_structs::DslxSourceLoader;
 use crate::parser;
 use declaration_order::DeclarationOrder;
@@ -424,7 +424,65 @@ pub(crate) struct LinkedSources {
 pub(crate) struct SourceImports<'a> {
     pub(crate) declaration_orders: Vec<DeclarationOrder>,
     pub libraries: Option<LinkedSources>,
+    /// Keep every BX lookup spelling, even when multiple names share a library.
+    bx_files: BTreeMap<String, Option<PathBuf>>,
     pub native: DslxSourceLoader<'a>,
+}
+
+impl<'a> SourceImports<'a> {
+    /// BX lookup is complete. The DSLX loader will record any additional
+    /// imports discovered during type checking.
+    pub(crate) fn track(&mut self, mut tracking: ImportTracking<'a>) {
+        tracking.record_bx(self);
+        self.native.dependencies = Some(tracking);
+    }
+}
+
+/// A source copy must resolve each BX and DSLX module to the same file.
+#[derive(Default, PartialEq, Eq)]
+pub(crate) struct ImportBindings {
+    bx: BTreeMap<String, PathBuf>,
+    dslx: BTreeMap<String, PathBuf>,
+}
+
+/// Sidecar collision checks need file paths. A rewrite also needs the file
+/// bound to each module name.
+pub(crate) enum ImportTracking<'a> {
+    Paths(&'a mut BTreeSet<PathBuf>),
+    Bindings(&'a mut ImportBindings),
+}
+
+impl ImportTracking<'_> {
+    /// The linker merges aliases of a file. Rewrites must also preserve
+    /// every name that resolved to that file before linking.
+    fn record_bx(&mut self, imports: &mut SourceImports<'_>) {
+        match self {
+            Self::Paths(paths) => {
+                if let Some(libraries) = &imports.libraries {
+                    paths.extend(libraries.library_modules.values().map(|m| m.path.clone()));
+                }
+            }
+            Self::Bindings(bindings) => {
+                for (subject, path) in std::mem::take(&mut imports.bx_files) {
+                    if let Some(path) = path {
+                        bindings.bx.insert(subject, editor_file_identity(&path));
+                    }
+                }
+            }
+        }
+    }
+
+    /// DSLX imports can be discovered lazily, after the BX graph is linked.
+    pub(crate) fn record_dslx(&mut self, subject: String, path: PathBuf) {
+        match self {
+            Self::Paths(paths) => {
+                paths.insert(path);
+            }
+            Self::Bindings(bindings) => {
+                bindings.dslx.insert(subject, editor_file_identity(&path));
+            }
+        }
+    }
 }
 
 /// An imported file awaiting resolution of its uses before its body is parsed.
@@ -928,6 +986,7 @@ impl<'a> Graph<'a> {
         }
         Ok(SourceImports {
             libraries: linked.then_some(self.linked),
+            bx_files: self.lookup.bx_files,
             native: self.lookup.native,
             declaration_orders: self.declaration_orders,
         })
