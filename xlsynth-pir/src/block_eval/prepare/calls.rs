@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Project shared block definitions into cycle calls. A call samples
-//! its entire subtree. Only the root plan commits writes, after the edge.
+//! Emit calls to shared blocks and identify calls that prevent scheduling.
+//! A call samples its entire subtree. Only the root plan commits writes, after
+//! the edge.
 
 use std::collections::{HashMap, HashSet};
 
 use super::{BlockEvalGraph, BlockEvalGraphBuilder, Instance, Prepared, RegisterUpdate, Write};
-use crate::ir::{
-    Block, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember, Type, Unop,
-};
+use crate::ir::{Block, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember, Type};
 use crate::ir_utils::get_sccs;
 
 /// Shared definitions indexed by the original block name. The package verifier
@@ -53,103 +52,6 @@ impl<'a> Definitions<'a> {
             })
             .expect("more candidate cycle names than occupied member names")
     }
-}
-
-/// Estimate work local to a definition, excluding wiring and tuple packing.
-fn local_cost(block: &Block) -> usize {
-    block
-        .nodes
-        .iter()
-        .filter(|node| {
-            !matches!(
-                node.payload,
-                P::Nil
-                    | P::InputPort { .. }
-                    | P::OutputPort { .. }
-                    | P::RegisterRead { .. }
-                    | P::RegisterWrite { .. }
-                    | P::InstantiationInput { .. }
-                    | P::InstantiationOutput { .. }
-                    | P::Tuple(_)
-                    | P::TupleIndex { .. }
-                    | P::Unop(Unop::Identity, _)
-                    | P::Literal(_)
-            )
-        })
-        .count()
-}
-
-/// Choose retained definitions in a reachable, verified hierarchy. Keeping
-/// eventful graphs flat preserves instance-specific diagnostics and the order
-/// in which independent effects fire. Array register updates must stay visible
-/// to the root's indexed-write optimization.
-pub(super) fn plan_block_inlining<'a>(package: &'a Package, top: &str) -> Vec<&'a Block> {
-    const SMALL_BLOCK: usize = 8;
-    const SINGLE_USE_BLOCK: usize = 128;
-    let mut uses = HashMap::new();
-    for member in &package.members {
-        if member.graph().nodes.iter().any(|node| {
-            matches!(
-                node.payload,
-                P::Assert { .. } | P::Trace { .. } | P::Cover { .. }
-            )
-        }) {
-            return Vec::new();
-        }
-        if let PackageMember::Block(b) = member {
-            for inst in &b.instantiations {
-                *uses
-                    .entry(inst.referenced_block().expect("modeled hierarchy"))
-                    .or_insert(0) += 1;
-            }
-        }
-    }
-    let mut retained = Vec::new();
-    let mut costs = HashMap::new();
-    // A combinational child may also compute a row update on behalf of
-    // a parent register. Preserve array-valued paths in that case.
-    let has_array_registers = package.members.iter().any(|member| {
-        matches!(member, PackageMember::Block(b) if b.registers.iter().any(|r| matches!(r.ty, Type::Array(_))))
-    });
-    let mut array_state = HashSet::new();
-    for member in &package.members {
-        let PackageMember::Block(block) = member else {
-            continue;
-        };
-        if block.name == top {
-            continue;
-        }
-        let name = block.name.as_str();
-        let mut cost = local_cost(block);
-        let mut has_array = block
-            .registers
-            .iter()
-            .any(|r| matches!(r.ty, Type::Array(_)));
-        for inst in &block.instantiations {
-            let child = inst.referenced_block().expect("modeled hierarchy");
-            has_array |= array_state.contains(child);
-            cost = cost.saturating_add(costs[child]);
-        }
-        if has_array {
-            array_state.insert(name);
-        }
-        let array_path = has_array
-            || (has_array_registers
-                && block
-                    .output_ports()
-                    .any(|r| matches!(block.port_type(r), Type::Array(_))));
-        let limit = if uses[name] == 1 {
-            SINGLE_USE_BLOCK
-        } else {
-            SMALL_BLOCK
-        };
-        if !array_path && cost > limit {
-            retained.push(block);
-            cost = 1;
-        }
-        costs.insert(name, cost);
-    }
-    retained
 }
 
 impl RegisterUpdate {

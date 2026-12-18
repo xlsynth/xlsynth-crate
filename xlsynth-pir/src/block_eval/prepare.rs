@@ -10,7 +10,9 @@ use std::sync::Arc;
 use crate::IrValue;
 use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::block_inline::collect_block_hierarchy;
-use crate::ir::{Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, Type, Unop};
+use crate::ir::{
+    Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
+};
 use crate::ir_utils::{
     compact_and_toposort_with_mapping_in_place, compact_graph_and_toposort_with_mapping_in_place,
     remap_payload_with,
@@ -457,6 +459,7 @@ pub(super) fn prepare<G: CycleBody>(package: &Package, top: &str) -> Result<Prep
 pub(super) fn prepare_program(
     package: &Package,
     top: &str,
+    plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
 ) -> Result<(Prepared<BlockEvalGraph>, Vec<BlockEvalGraph>), String> {
     let block = package
         .get_block(top)
@@ -472,9 +475,35 @@ pub(super) fn prepare_program(
             .unwrap_or(error)
     };
     let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
+    // Keep event sites in the top graph for instance-specific diagnostics
+    // and preserve the order of independent events, including in functions.
+    if hierarchy.members.iter().any(|member| {
+        member.graph().nodes.iter().any(|node| {
+            matches!(
+                node.payload,
+                NodePayload::Assert { .. } | NodePayload::Trace { .. } | NodePayload::Cover { .. }
+            )
+        })
+    }) {
+        return Ok((prepare(package, top)?, Vec::new()));
+    }
+
+    // Use definition order regardless of the policy's selection order.
+    let names = plan_block_inlining(&hierarchy);
+    let retained: Vec<_> = hierarchy
+        .members
+        .iter()
+        .filter_map(|member| match member {
+            PackageMember::Block(child)
+                if child.name != top && names.contains(child.name.as_str()) =>
+            {
+                Some(child)
+            }
+            _ => None,
+        })
+        .collect();
     let mut definitions = Definitions::new(package);
     let mut fresh_id = fresh_ids(package);
-    let retained = calls::plan_block_inlining(&hierarchy, top);
     for child in &retained {
         let callee =
             build_block_eval_graph(&definitions, child, &mut fresh_id).map_err(diagnostic)?;

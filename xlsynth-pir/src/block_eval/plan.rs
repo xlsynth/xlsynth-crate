@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -126,15 +126,19 @@ impl BlockEvalPlan<BlockEvalGraph> {
         &self.prepared.body
     }
 
-    /// Prepare the top and retained child graphs in definition order.
+    /// Prepare the top graph and its retained child graphs in definition order.
+    /// The policy receives the verified, reachable hierarchy and returns the
+    /// names of child blocks to keep as calls. Preparation may still inline
+    /// instances to preserve event order or break call-induced cycles.
     /// Ordinary function callees remain in the source package.
     pub fn prepare_program(
         package: &Package,
         top: &str,
+        plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
     ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
         Self::validate_package(package, top)?;
-        let (prepared, callees) =
-            prepare::prepare_program(package, top).map_err(BlockEvalError::Preparation)?;
+        let (prepared, callees) = prepare::prepare_program(package, top, plan_block_inlining)
+            .map_err(BlockEvalError::Preparation)?;
         Ok((Self::new(prepared), callees))
     }
 
@@ -468,7 +472,32 @@ fn value_matches_type(value: &IrValue, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_eval::test_fixtures::{CALLED_COVER, MODELED_EXTERNAL, SIBLING_STATE};
     use crate::ir_parser::Parser;
+
+    /// A policy can request calls even for tiny blocks. Event ordering and
+    /// feedback still take precedence over the policy.
+    #[test]
+    fn retain_calls_when_scheduling_and_events_allow() -> Result<(), Box<dyn std::error::Error>> {
+        for (ir, top, child, expected) in [
+            (MODELED_EXTERNAL, "top", "delay_model", Some("delay_model")),
+            (CALLED_COVER, "pair", "leaf", None),
+            (SIBLING_STATE, "pair", "leaf", None),
+        ] {
+            let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+            let (_, callees) =
+                BlockEvalPlan::prepare_program(&package, top, |_| HashSet::from([child]))?;
+            assert_eq!(
+                callees
+                    .iter()
+                    .map(|graph| graph.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected.as_slice(),
+                "{ir}"
+            );
+        }
+        Ok(())
+    }
 
     /// Scheduling must remap both the data input and the later register
     /// read while preserving the two independent roots.

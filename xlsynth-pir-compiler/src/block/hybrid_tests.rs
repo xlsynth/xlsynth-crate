@@ -3,11 +3,11 @@
 use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlock, CompiledBlockError};
+use super::{BlockCompilation, CompiledBlockError};
 use crate::NativeValueLayout;
 
 /// Each child needs a single current-state argument in scratch and one
@@ -187,9 +187,9 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
   y: () = output_port(prev, name=y, id=57)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
-    let (_, program) = BlockEvalPlan::prepare_program(&package, "dut")?;
-    assert_eq!(program.len(), 2);
-    let code = CompiledBlock::compile(&package, "dut")?;
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 2);
+    let code = compilation.compile()?;
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 913 };
     let mut sim = code.new_continuation(init.clone())?;

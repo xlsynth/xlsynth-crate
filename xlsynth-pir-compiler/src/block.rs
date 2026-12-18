@@ -11,6 +11,7 @@
 //! support assertion, trace and cover events. Per-node observers are
 //! available through the PIR interpreter.
 
+mod block_inlining;
 mod prepared;
 mod registers;
 mod rows;
@@ -108,7 +109,8 @@ pub struct BlockCompilation {
 impl BlockCompilation {
     /// Resolve hierarchy wiring while preserving independent block sinks.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
-        let (plan, retained) = BlockEvalPlan::prepare_program(package, top)?;
+        let (plan, retained) =
+            BlockEvalPlan::prepare_program(package, top, block_inlining::plan_block_inlining)?;
         let package = callees(package, plan.graph(), &retained)?;
         Ok(Self {
             plan,
