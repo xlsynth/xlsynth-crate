@@ -204,6 +204,14 @@ fn flow_fork_select_multihot_quickchecks_prove() {
 }
 
 #[test]
+fn flow_fork_select_multihot_pending_quickchecks_prove() {
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        xlsynth_bx_stdlib::flow_fork_select_multihot_pending_ctrl_path(),
+        &[xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
 fn flow_valve_quickchecks_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::flow_valve_path(),

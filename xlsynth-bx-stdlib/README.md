@@ -133,6 +133,7 @@ These names identify the Bedrock RTL components. The links lead to their DSLX fu
 - [`bit_scans`](modules/bit_scans.x) — Prefix scans, population counts and carry propagation helpers.
 - [`clz_variants`](modules/clz_variants.x) — Linear, prefix-mask and grouped leading-zero counters.
 - [`arb_weight`](modules/arb_weight.x) — Balance and refill logic shared by the weighted arbiters.
+- [`flow_fork_select_multihot_pending`](modules/flow_fork_select_multihot_pending_block.bx) — Multicasts to selected lanes that can [accept independently](BEDROCK.md#forks-joins-and-valves), using one history bit per lane.
 - [`flow_mux_core_stable`](modules/flow_mux_core_stable.x) — Shares the output register and optional skid slot across stable muxes.
 - [`flow_mux_weighted`](modules/flow_mux_weighted.x) — Routes a weighted grant to the flow interface.
 - [`ecc_secded_parity`](modules/ecc_secded_parity.x) — Hsiao parity equations and syndrome matching.
