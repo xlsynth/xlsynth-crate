@@ -17,7 +17,7 @@ use crate::ir_verify::{
 /// an instance. Expose selected tuple fields first, then expand calls on
 /// remaining cycles one level at a time. Multiple sites can be necessary,
 /// and a batch may include more than the minimum needed to break a cycle.
-pub fn inline_block_invokes_for_acyclicity(mut package: Package) -> Result<Package, String> {
+pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, String> {
     verify_package_structure(&package).map_err(|error| error.to_string())?;
     let mut last_id = package_max_emitted_node_id(&package);
     let mut changed = BTreeSet::new();
