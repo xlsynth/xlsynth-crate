@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::block_inline::inline_all_blocks_in_package;
 use crate::dce::remove_dead_nodes;
-use crate::ir::{self, Block, BlockPort, MemberType, NodePayload, NodeRef, PackageMember, Type};
+use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
 use crate::ir_eval::eval_pure_if_supported;
+use crate::ir_inline::package_with_reachable_callees;
 use crate::ir_parser::Parser;
 use crate::ir_utils::{compact_and_toposort_in_place, compute_users, operands, verify_no_cycle};
 use crate::{IrBits, IrValue};
@@ -63,28 +64,33 @@ pub fn block_package_to_fn(
     })
 }
 
+/// Converts the selected block and retains just the functions its result calls.
+pub fn block_package_to_fn_package(
+    pkg: &ir::Package,
+    options: &Block2FnOptions,
+) -> Result<ir::Package, String> {
+    let result = block_package_to_fn(pkg, options)?;
+    package_with_reachable_callees(pkg, &result.function)
+}
+
+fn parse_block_ir(block_ir_text: &str) -> Result<ir::Package, String> {
+    Parser::new(block_ir_text)
+        .parse_and_validate_package()
+        .map_err(|e| format!("parse block IR: {e}"))
+}
+
 pub fn block_ir_to_fn(
     block_ir_text: &str,
     options: &Block2FnOptions,
 ) -> Result<Block2FnResult, String> {
-    let mut parser = Parser::new(block_ir_text);
-    let pkg = parser
-        .parse_and_validate_package()
-        .map_err(|e| format!("parse block IR: {e}"))?;
-    block_package_to_fn(&pkg, options)
+    block_package_to_fn(&parse_block_ir(block_ir_text)?, options)
 }
 
 pub fn block_ir_to_fn_package(
     block_ir_text: &str,
     options: &Block2FnOptions,
 ) -> Result<ir::Package, String> {
-    let result = block_ir_to_fn(block_ir_text, options)?;
-    Ok(ir::Package {
-        name: result.package_name,
-        file_table: ir::FileTable::new(),
-        members: vec![PackageMember::Function(result.function.clone())],
-        top: Some((result.function.name.clone(), MemberType::Function)),
-    })
+    block_package_to_fn_package(&parse_block_ir(block_ir_text)?, options)
 }
 
 /// Projects a combinational block's ordered interface into a function
@@ -650,8 +656,40 @@ fn ir_value_ones(bit_count: usize) -> Result<IrValue, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{MemberType, PackageMember};
     use crate::ir_parser::Parser;
     use crate::ir_query::{find_matching_nodes, matches_node, parse_query};
+
+    #[test]
+    fn projected_package_keeps_only_reachable_helpers() -> Result<(), String> {
+        let ir = r#"package design
+fn invert(x: bits[8] id=1) -> bits[8] {
+  ret flipped: bits[8] = not(x, id=2)
+}
+fn helper(x: bits[8] id=3) -> bits[8] {
+  ret y: bits[8] = invoke(x, to_apply=invert, id=4)
+}
+fn unused(x: bits[8] id=5) -> bits[8] {
+  ret y: bits[8] = identity(x, id=6)
+}
+top block design_top(x: bits[8], out: bits[8]) {
+  x: bits[8] = input_port(name=x, id=7)
+  y: bits[8] = invoke(x, to_apply=helper, id=8)
+  out: () = output_port(y, name=out, id=9)
+}
+"#;
+        let package = block_ir_to_fn_package(ir, &Block2FnOptions::default())?;
+        crate::ir_verify::verify_package(&package).map_err(|e| e.to_string())?;
+        assert_eq!(package.name, "design");
+        assert_eq!(
+            package.top,
+            Some(("design_top".into(), MemberType::Function))
+        );
+        assert!(package.get_fn("helper").is_some());
+        assert!(package.get_fn("invert").is_some());
+        assert!(package.get_fn("unused").is_none());
+        Ok(())
+    }
 
     #[test]
     fn no_op_eco_roundtrip_preserves_ordinary_blocks_exactly() {

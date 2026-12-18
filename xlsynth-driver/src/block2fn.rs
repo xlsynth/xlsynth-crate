@@ -5,8 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use clap::ArgMatches;
 
 use crate::toolchain_config::ToolchainConfig;
-use xlsynth_pir::block2fn::{Block2FnOptions, block_package_to_fn};
-use xlsynth_pir::ir::{FileTable, MemberType, Package, PackageMember};
+use xlsynth_pir::block2fn::{Block2FnOptions, block_package_to_fn_package};
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
 
@@ -43,16 +42,10 @@ pub fn handle_block2fn(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
         tie_input_ports,
         drop_output_ports,
     };
-    let result = block_package_to_fn(&pkg, &options).unwrap_or_else(|e| {
+    let package = block_package_to_fn_package(&pkg, &options).unwrap_or_else(|e| {
         eprintln!("Failed to convert block IR to function package: {e}");
         std::process::exit(1);
     });
-    let package = Package {
-        name: result.package_name,
-        file_table: FileTable::new(),
-        top: Some((result.function.name.clone(), MemberType::Function)),
-        members: vec![PackageMember::Function(result.function)],
-    };
     println!("{}", crate::common::emit_ir(matches, package));
 }
 

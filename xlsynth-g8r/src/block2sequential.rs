@@ -10,6 +10,7 @@ use xlsynth_pir::block_inline::{
     extract_modeled_block_hierarchy, inline_all_blocks_in_package,
     reject_reachable_opaque_extern_blocks,
 };
+use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::dce::remove_dead_nodes;
 use xlsynth_pir::ir::{
     self, Block, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef, PackageMember,
@@ -170,16 +171,19 @@ fn lower_block_package_with_clock_policy(
         .map_err(|e| format!("block2sequential: input package validation failed: {e}"))?;
     validate_hierarchical_sequential_metadata(package, &top_name, child_clock)?;
     let mut inlined_package = package.clone();
-    inlined_package.top = Some((top_name, MemberType::Block));
+    inlined_package.top = Some((top_name.clone(), MemberType::Block));
     inline_all_blocks_in_package(&mut inlined_package)
         .map_err(|e| format!("block2sequential: block inlining failed: {e}"))?;
-    ir_verify::verify_package(&inlined_package)
+    // The transition function is lowered without a package. Resolve calls
+    // while their definitions are still available, bounding loop expansion
+    // as in block2sv.
+    const MAX_ADDED_NODES: usize = 1 << 24;
+    let mut inliner = BlockInvokeInliner::new(&inlined_package)
         .map_err(|e| format!("block2sequential: inlined package validation failed: {e}"))?;
-
-    let block = inlined_package
-        .get_top_block()
-        .ok_or_else(|| "block2sequential: package has no selected block".to_string())?;
-    lower_block_to_sequential_gate_fn_with_controls(block, gatify_options)
+    let block = inliner
+        .inline_block_with_unrolling(&top_name, MAX_ADDED_NODES)
+        .map_err(|e| format!("block2sequential: call inlining failed: {e}"))?;
+    lower_block_to_sequential_gate_fn_with_controls(&block, gatify_options)
 }
 
 /// Lowers an already flattened/inlined block into a sequential gate function
