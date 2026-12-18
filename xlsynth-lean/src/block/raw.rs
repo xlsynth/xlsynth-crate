@@ -1254,7 +1254,7 @@ fn register_update(
             "(if {} == (L.BitVec.ofNat 1 {}) then {} else {enabled})",
             operand(*signal)?,
             u8::from(!behavior.active_low),
-            LocalRenderer::Block.literal(value)
+            LocalRenderer::block_reset_literal(value)
         ))
     } else {
         Ok(enabled)

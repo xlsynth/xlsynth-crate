@@ -222,6 +222,28 @@ impl LocalRenderer {
         }
     }
 
+    /// Render register resets without expanding identical aggregate rows.
+    /// Ordinary literals and nonuniform entries retain their element order.
+    pub(crate) fn block_reset_literal(value: &IrValue) -> String {
+        let fields = |xs: &[IrValue]| xs.iter().map(Self::block_reset_literal).collect::<Vec<_>>();
+        match value {
+            IrValue::Bits(_) | IrValue::Token => Self::Block.literal(value),
+            IrValue::Tuple(xs) => tuple(&fields(xs)),
+            IrValue::Array(xs) => {
+                let rows = xs.elements();
+                if let [row @ (IrValue::Array(_) | IrValue::Tuple(_)), rest @ ..] = rows
+                    && !rest.is_empty()
+                    && rest.iter().all(|other| other == row)
+                {
+                    let row = Self::block_reset_literal(row);
+                    format!("(_root_.Vector.replicate {} ({row}))", rows.len())
+                } else {
+                    Self::Block.vector_literal(&fields(rows))
+                }
+            }
+        }
+    }
+
     /// Keep ordinary Lean syntax in public function models and name the library
     /// operations explicitly in block equations.
     fn infix(self, name: &str, symbol: &str, a: &str, b: &str) -> String {

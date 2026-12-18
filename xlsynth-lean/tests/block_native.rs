@@ -1522,6 +1522,36 @@ example (q : State) (x : Input) : (reset q x).next = ⟨0, 3⟩ := by rfl
     check_bundle(bundle, "swap registers");
 }
 
+// Verifies: Equal tuple rows reset alike and can be updated independently.
+// Catches: Sharing state or changing the readable model's tuple encoding.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn bx_reset_rows_remain_independent_after_a_write() {
+    let mut bundle = bx_bundle(
+        r#"
+block ram(clk, i: u1, byte: u8) -> u8 {
+    reg row: (u8, bool)[2] = [(u8:7, false), (u8:7, false)];
+    row := update(row, i, (byte, true));
+    row[i].0
+}
+"#,
+    );
+    bundle.files.push((
+        "ReadAfterWrite.lean".into(),
+        r#"
+import ReadableCorrespondence
+open XlsReadable
+example (q : State) (x : Input) :
+    let cleared := (reset q x).next
+    let written := step cleared { x with rst := false, i := false, byte := 19 }
+    (observe written { x with i := false }, observe written { x with i := true }) = (19, 7) := by
+  rfl'
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "write after uniform tuple reset");
+}
+
 // Verifies: Empty output is unit and a singleton register stays a tuple.
 // Catches: Flattening the singleton or emitting an invalid empty interface.
 #[test]
