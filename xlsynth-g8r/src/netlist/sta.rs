@@ -65,8 +65,12 @@ use crate::liberty::timing_table::TimingTableArrayView;
 use crate::liberty_model::{LuTableTemplate, Pin, PinDirection, StringId, TimingArc, TimingTable};
 use crate::liberty_proto::{TimingSense as WireTimingSense, TimingType as WireTimingType};
 use crate::netlist::bit_ref::NetBit;
-use crate::netlist::normalized::{BitExpr, BitSource, NormalizedBitIndex, NormalizedNetlistModule};
-use crate::netlist::parse::{Net, NetIndex, NetlistModule, PortDirection};
+use crate::netlist::connectivity::binding::{
+    Binding, LibraryIndex, analyze_assign_sources, canonicalize_pin_bit_source,
+    resolve_timing_sources,
+};
+use crate::netlist::normalized::{BitSource, NormalizedBitIndex, NormalizedNetlistModule};
+use crate::netlist::parse::{Net, NetIndex, NetlistModule};
 use anyhow::{Result, anyhow};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
@@ -471,8 +475,7 @@ impl StaReport {
 /// specific to each analysis.
 pub struct PreparedStaLibrary<'a> {
     library: &'a crate::liberty_model::Library,
-    cell_by_name: HashMap<&'a str, usize>,
-    pin_by_cell: Vec<HashMap<&'a str, usize>>,
+    index: LibraryIndex<'a>,
     related_pin_names: FxHashMap<StringId, SmallVec<[&'a str; 1]>>,
     coverage: Vec<PreparedCellCoverage>,
 }
@@ -976,38 +979,20 @@ impl<'a> PreparedStaLibrary<'a> {
 
     /// Builds name indexes and lazily prepares STA coverage for this library.
     pub fn new(library: &'a crate::liberty_model::Library) -> Result<Self> {
-        let mut cell_by_name = HashMap::with_capacity(library.cells.len());
-        let mut pin_by_cell = Vec::with_capacity(library.cells.len());
+        let index = LibraryIndex::new(library)?;
         let mut related_pin_names = FxHashMap::default();
-        for (cell_idx, cell) in library.cells.iter().enumerate() {
-            if cell_by_name.insert(cell.name.as_str(), cell_idx).is_some() {
-                return Err(anyhow!(
-                    "library defines cell '{}' more than once; duplicate cell names are unsupported in basic STA",
-                    cell.name
-                ));
-            }
-            let mut pin_map = HashMap::with_capacity(cell.pins.len());
-            for (pin_idx, pin) in cell.pins.iter().enumerate() {
-                let pin_name = library.resolve_string(&pin.name);
-                if pin_map.insert(pin_name, pin_idx).is_some() {
-                    return Err(anyhow!(
-                        "library cell '{}' defines pin '{}' more than once; duplicate pin names are unsupported in basic STA",
-                        cell.name,
-                        pin_name
-                    ));
-                }
+        for cell in &library.cells {
+            for pin in &cell.pins {
                 for arc in &pin.timing_arcs {
                     related_pin_names.entry(arc.related_pin).or_insert_with(|| {
                         split_related_pin_names(library.resolve_string(&arc.related_pin)).collect()
                     });
                 }
             }
-            pin_by_cell.push(pin_map);
         }
         Ok(Self {
             library,
-            cell_by_name,
-            pin_by_cell,
+            index,
             related_pin_names,
             coverage: (0..library.cells.len())
                 .map(|_| PreparedCellCoverage::default())
@@ -1161,16 +1146,16 @@ impl<'a> PreparedStaLibrary<'a> {
     }
 
     fn cell_index(&self, cell_name: &str) -> Option<usize> {
-        self.cell_by_name.get(cell_name).copied()
+        self.index.cell_index(cell_name)
     }
 
     fn pin(&self, cell_idx: usize, pin_name: &str) -> Option<&Pin> {
-        let pin_idx = *self.pin_by_cell.get(cell_idx)?.get(pin_name)?;
+        let pin_idx = self.pin_index(cell_idx, pin_name)?;
         self.library.cells.get(cell_idx)?.pins.get(pin_idx)
     }
 
     fn pin_index(&self, cell_idx: usize, pin_name: &str) -> Option<usize> {
-        self.pin_by_cell.get(cell_idx)?.get(pin_name).copied()
+        self.index.pin_index(cell_idx, pin_name)
     }
 
     /// Borrows the parsed related-pin names of an arc in this indexed library.
@@ -1185,20 +1170,6 @@ pub(crate) type EdgeLoadCapacitance = crate::netlist::electrical::RiseFall<f64>;
 struct NetEndpoint {
     inst_idx: usize,
     pin_name: String,
-}
-
-use crate::netlist::connectivity::directed::resolve_dense;
-
-#[derive(Clone, Debug)]
-struct UnsupportedAssignSource {
-    lhs_bits: Vec<NormalizedBitIndex>,
-    rendered_lhs: String,
-}
-
-#[derive(Clone, Debug)]
-struct AssignSourceAnalysis {
-    bit_sources: Vec<Option<BitSource>>,
-    unsupported_sources: Vec<UnsupportedAssignSource>,
 }
 
 type PinBitSource = BitSource;
@@ -1515,170 +1486,77 @@ fn analyze_max_arrival_proto_with_mode(
     let normalized = NormalizedNetlistModule::new(module, nets, interner)?;
     let instance_count = normalized.instances.len();
     let bit_count = normalized.bit_count();
-    let assign_analysis = analyze_assign_sources(&normalized, nets, interner)?;
-    let assign_sources = assign_analysis.bit_sources;
-    let resolved_timing_sources =
-        resolve_timing_sources(assign_sources.as_slice(), &normalized, nets, interner)?;
 
-    let mut instance_cell_indices: Vec<usize> = Vec::with_capacity(instance_count);
-    let mut instance_cell_names: Vec<String> = Vec::with_capacity(instance_count);
-    let mut instance_pin_sources: Vec<HashMap<String, Vec<PinBitSource>>> =
-        Vec::with_capacity(instance_count);
-    let mut instance_known_pin_values: Vec<HashMap<String, bool>> =
-        Vec::with_capacity(instance_count);
-    let mut instance_timing_related_input_pins: Vec<HashSet<String>> =
-        Vec::with_capacity(instance_count);
-    let mut instance_output_pin_orders: Vec<Vec<usize>> = Vec::with_capacity(instance_count);
-    let mut instance_is_sequential: Vec<bool> = Vec::with_capacity(instance_count);
+    let mut binding = Binding::new(&normalized, nets, interner, &lib.index)?;
+    let mut instance_cell_indices = Vec::with_capacity(instance_count);
+    let mut instance_pin_sources = Vec::with_capacity(instance_count);
+    let mut instance_timing_related_input_pins = Vec::with_capacity(instance_count);
+    let mut instance_output_pin_orders = Vec::with_capacity(instance_count);
+    let mut instance_is_sequential = Vec::with_capacity(instance_count);
+    let mut bit_drivers = vec![None; bit_count];
+    let mut bit_loads = vec![Vec::new(); bit_count];
+    let mut bit_constant_values = vec![None; bit_count];
 
-    let mut bit_drivers: Vec<Vec<NetEndpoint>> = vec![Vec::new(); bit_count];
-    let mut bit_loads: Vec<Vec<NetEndpoint>> = vec![Vec::new(); bit_count];
-    let mut bit_constant_values: Vec<Option<bool>> = vec![None; bit_count];
-
-    for (inst_idx, inst) in normalized.instances.iter().enumerate() {
-        let cell_name = resolve_symbol(interner, inst.type_name, "cell type")?;
-        let cell_idx = lib.cell_index(cell_name.as_str()).ok_or_else(|| {
-            anyhow!(
-                "instance '{}' references unknown cell '{}'",
-                resolve_symbol(interner, inst.instance_name, "instance name")
-                    .unwrap_or_else(|_| "<unknown>".to_string()),
-                cell_name
-            )
-        })?;
+    for inst_idx in 0..instance_count {
+        let instance = binding.instance(inst_idx)?;
+        let cell_idx = instance.cell_index();
         lib.validate_driver_semantics(cell_idx)
             .map_err(anyhow::Error::msg)?;
-        instance_cell_indices.push(cell_idx);
-        instance_cell_names.push(cell_name.clone());
-        let is_sequential = is_sequential_boundary_cell(&lib.library.cells[cell_idx]);
-        instance_is_sequential.push(is_sequential);
-        let no_combinational_inputs = HashSet::new();
-        let timing_related_input_pins = if analysis_mode.uses_register_boundaries() && is_sequential
-        {
-            &no_combinational_inputs
+        let cell = &library.cells[cell_idx];
+        let is_sequential = is_sequential_boundary_cell(cell);
+        let register_boundary = analysis_mode.uses_register_boundaries() && is_sequential;
+        let timing_related_input_pins = if register_boundary {
+            HashSet::new()
         } else {
-            lib.timing_related_input_pins(cell_idx)?
+            lib.timing_related_input_pins(cell_idx)?.clone()
         };
 
-        let mut pin_sources: HashMap<String, Vec<PinBitSource>> = HashMap::new();
-        let mut known_pin_values = HashMap::new();
-        for (position, connection) in inst.connections.iter().enumerate() {
-            let pin_name = resolve_symbol(interner, connection.port, "pin name")?;
-            if pin_sources.contains_key(pin_name.as_str()) {
-                return Err(anyhow!(
-                    "instance '{}' of '{}' connects pin '{}' more than once; duplicate pin bindings are unsupported in basic STA",
-                    resolve_symbol(interner, inst.instance_name, "instance name")
-                        .unwrap_or_else(|_| "<unknown>".to_string()),
-                    cell_name,
-                    pin_name
-                ));
-            }
-            let pin = lib.pin(cell_idx, pin_name.as_str()).ok_or_else(|| {
-                anyhow!(
-                    "instance '{}' of '{}' references unknown pin '{}'",
-                    resolve_symbol(interner, inst.instance_name, "instance name")
-                        .unwrap_or_else(|_| "<unknown>".to_string()),
-                    cell_name,
-                    pin_name
-                )
-            })?;
-            let pin_bit_sources = if pin.direction == PinDirection::Input as i32 {
-                connection
-                    .bits
-                    .iter()
-                    .map(|&source| canonicalize_pin_bit_source(source, &resolved_timing_sources))
-                    .collect()
-            } else {
-                connection.bits.clone()
-            };
-            if pin_bit_sources.len() > 1 {
-                return Err(anyhow!(
-                    "instance '{}' pin '{}.{}' connects {} bits; basic STA requires scalar cell pin connections after bit expansion",
-                    resolve_symbol(interner, inst.instance_name, "instance name")
-                        .unwrap_or_else(|_| "<unknown>".to_string()),
-                    cell_name,
-                    pin_name,
-                    pin_bit_sources.len()
-                ));
-            }
-            if pin.direction == PinDirection::Output as i32
-                && !matches!(pin_bit_sources.as_slice(), [PinBitSource::Bit(_)])
-            {
-                // An explicitly open register output (e.g. .QN()) drives
-                // no path. Keep its binding for duplicate-pin validation.
-                if analysis_mode.uses_register_boundaries()
-                    && is_sequential
-                    && matches!(
-                        module.instances[inst.raw_index.0].connections[position].1,
-                        crate::netlist::parse::NetRef::Unconnected
-                    )
-                {
-                    pin_sources.insert(pin_name, Vec::new());
-                    continue;
-                }
-                return Err(anyhow!(
-                    "instance '{}' output pin '{}.{}' uses unsupported literal or unconnected binding",
-                    resolve_symbol(interner, inst.instance_name, "instance name")
-                        .unwrap_or_else(|_| "<unknown>".to_string()),
-                    cell_name,
-                    pin_name
-                ));
-            }
-            for source in &pin_bit_sources {
-                match pin.direction {
-                    d if d == PinDirection::Output as i32 => match source {
-                        PinBitSource::Bit(bit_idx) => {
-                            bit_drivers[bit_idx.index()].push(NetEndpoint {
-                                inst_idx,
-                                pin_name: pin_name.clone(),
-                            });
-                            if pin.timing_arcs.is_empty() {
-                                bit_constant_values[bit_idx.index()] = lib.timing_constant(
-                                    cell_idx,
-                                    lib.pin_index(cell_idx, &pin_name).expect("validated pin"),
-                                )?;
-                            }
-                        }
-                        PinBitSource::Literal(_) | PinBitSource::Unknown => unreachable!(),
-                    },
-                    d if d == PinDirection::Input as i32 => match source {
-                        PinBitSource::Bit(bit_idx) => {
-                            bit_loads[bit_idx.index()].push(NetEndpoint {
-                                inst_idx,
-                                pin_name: pin_name.clone(),
-                            })
-                        }
-                        PinBitSource::Literal(value) => {
-                            known_pin_values.insert(pin_name.clone(), *value);
-                        }
-                        PinBitSource::Unknown => {}
-                    },
-                    _ => {
-                        return Err(anyhow!(
-                            "instance '{}' pin '{}.{}' has unsupported direction value {}",
-                            resolve_symbol(interner, inst.instance_name, "instance name")
-                                .unwrap_or_else(|_| "<unknown>".to_string()),
-                            cell_name,
-                            pin_name,
-                            pin.direction
-                        ));
+        let mut pins = HashMap::new();
+        instance.for_each_pin(register_boundary, |pin_idx, source| {
+            let pin = &cell.pins[pin_idx];
+            let name = library.resolve_string(&pin.name);
+            if let Some(BitSource::Bit(bit)) = source {
+                if pin.direction == PinDirection::Input as i32 {
+                    bit_loads[bit.index()].push(NetEndpoint {
+                        inst_idx,
+                        pin_name: name.to_owned(),
+                    });
+                } else {
+                    bit_drivers[bit.index()] = Some(inst_idx);
+                    if pin.timing_arcs.is_empty() {
+                        bit_constant_values[bit.index()] =
+                            lib.timing_constant(cell_idx, pin_idx)?;
                     }
                 }
             }
-            pin_sources.insert(pin_name, pin_bit_sources);
-        }
-        let output_pin_order = if analysis_mode.uses_register_boundaries() && is_sequential {
-            register_output_pin_order(lib.library, cell_idx, &pin_sources)
+            pins.insert(name.to_owned(), source.into_iter().collect());
+            Ok(())
+        })?;
+        let output_pin_order = if register_boundary {
+            register_output_pin_order(library, cell_idx, &pins)
         } else {
-            combinational_output_pin_evaluation_order(&lib, cell_idx, &pin_sources)?
+            combinational_output_pin_evaluation_order(lib, cell_idx, &pins)?
         };
-        instance_pin_sources.push(pin_sources);
-        instance_known_pin_values.push(known_pin_values);
-        instance_timing_related_input_pins.push(timing_related_input_pins.clone());
+        instance_cell_indices.push(cell_idx);
+        instance_pin_sources.push(pins);
+        instance_is_sequential.push(is_sequential);
+        instance_timing_related_input_pins.push(timing_related_input_pins);
         instance_output_pin_orders.push(output_pin_order);
     }
+    let binding = binding.validate()?;
+    let resolved_timing_sources = &binding.sources;
+    // Count each output bit once, before following directed assigns.
+    let module_output_bits: Vec<_> = binding
+        .bits
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.output.then_some(NormalizedBitIndex::new(i)))
+        .collect();
 
     // Populate condition inputs before timing evaluation because pins used only
     // in `when` predicates do not create topological timing dependencies.
+    let mut instance_known_pin_values: Vec<HashMap<String, bool>> =
+        (0..instance_count).map(|_| HashMap::new()).collect();
     for (inst_idx, (pin_sources, known_pin_values)) in instance_pin_sources
         .iter()
         .zip(instance_known_pin_values.iter_mut())
@@ -1691,89 +1569,27 @@ fn analyze_max_arrival_proto_with_mode(
             if pin.direction != PinDirection::Input as i32 {
                 continue;
             }
-            let [PinBitSource::Bit(bit_idx)] = sources.as_slice() else {
-                continue;
+            let value = match sources.as_slice() {
+                [PinBitSource::Literal(value)] => Some(*value),
+                [PinBitSource::Bit(bit)] => bit_constant_values[bit.index()],
+                _ => None,
             };
-            if let Some(value) = bit_constant_values[bit_idx.index()] {
+            if let Some(value) = value {
                 known_pin_values.insert(pin_name.clone(), value);
             }
         }
     }
-
-    let mut module_output_bits = Vec::new();
-    let mut has_module_output = vec![false; bit_count];
-    let mut is_module_input = vec![false; bit_count];
-    for port in &normalized.ports {
-        let port_name = resolve_symbol(interner, port.name, "port name")
-            .unwrap_or_else(|_| "<unknown>".to_string());
-        match port.direction {
-            PortDirection::Input => {
-                for bit_idx in &port.bits {
-                    is_module_input[bit_idx.index()] = true;
-                }
-            }
-            PortDirection::Output => {
-                for bit_idx in &port.bits {
-                    if !has_module_output[bit_idx.index()] {
-                        has_module_output[bit_idx.index()] = true;
-                        module_output_bits.push(*bit_idx);
-                    }
-                }
-            }
-            PortDirection::Inout => {
-                return Err(anyhow!(
-                    "module port '{}' is inout; basic STA only supports input and output ports",
-                    port_name
-                ));
-            }
-        }
-    }
-    module_output_bits.sort_unstable();
-    let mut has_resolved_module_output = vec![false; bit_count];
-    for bit_idx in &module_output_bits {
-        if let BitSource::Bit(source_bit_idx) = resolved_timing_sources[bit_idx.index()] {
-            has_resolved_module_output[source_bit_idx.index()] = true;
-        }
-    }
-
-    reject_live_unsupported_assigns(
-        assign_analysis.unsupported_sources.as_slice(),
-        assign_sources.as_slice(),
-        bit_loads.as_slice(),
-        has_module_output.as_slice(),
-        &normalized,
-        nets,
-        interner,
-    )?;
 
     let mut successors: Vec<Vec<usize>> = vec![Vec::new(); instance_count];
     let mut indegree: Vec<usize> = vec![0; instance_count];
     // Only internal numeric identities are hashed, and the set is never
     // iterated: successor order still follows the normalized netlist.
     let mut seen_edges: FxHashSet<(usize, usize)> = FxHashSet::default();
-    for (bit_idx, drivers) in bit_drivers.iter().enumerate() {
-        let has_assign_source = assign_sources[bit_idx].is_some();
-        if is_module_input[bit_idx] && (!drivers.is_empty() || has_assign_source) {
-            let bit_name = normalized.render_bit(NormalizedBitIndex::new(bit_idx), nets, interner);
-            return Err(anyhow!(
-                "module input bit '{}' also has an internal driver; basic STA does not support multiply driven primary inputs",
-                bit_name
-            ));
-        }
-        if drivers.len() > 1 || (!drivers.is_empty() && has_assign_source) {
-            let bit_name = normalized.render_bit(NormalizedBitIndex::new(bit_idx), nets, interner);
-            return Err(anyhow!(
-                "net bit '{}' has {} drivers; wired multi-driver nets are unsupported in basic STA",
-                bit_name,
-                drivers.len() + usize::from(has_assign_source)
-            ));
-        }
-    }
 
     // Keep this separate from timing and `when` evaluation: newly inferred
     // constants only determine which functional input arcs must be present.
     let coverage_known_pin_values = CoverageConstantPropagation {
-        lib: &lib,
+        lib,
         cell_indices: &instance_cell_indices,
         pin_sources: &instance_pin_sources,
         output_pin_orders: &instance_output_pin_orders,
@@ -1782,18 +1598,18 @@ fn analyze_max_arrival_proto_with_mode(
     .run();
 
     for (source_bit_idx, loads) in bit_loads.iter().enumerate() {
-        let Some(driver) = bit_drivers[source_bit_idx].first() else {
+        let Some(driver) = bit_drivers[source_bit_idx] else {
             continue;
         };
         for load in loads {
             if !instance_timing_related_input_pins[load.inst_idx].contains(&load.pin_name) {
                 continue;
             }
-            if load.inst_idx == driver.inst_idx {
+            if load.inst_idx == driver {
                 continue;
             }
-            if seen_edges.insert((driver.inst_idx, load.inst_idx)) {
-                successors[driver.inst_idx].push(load.inst_idx);
+            if seen_edges.insert((driver, load.inst_idx)) {
+                successors[driver].push(load.inst_idx);
                 indegree[load.inst_idx] += 1;
             }
         }
@@ -1807,7 +1623,7 @@ fn analyze_max_arrival_proto_with_mode(
             let pin = lib.pin(cell_idx, load.pin_name.as_str()).ok_or_else(|| {
                 anyhow!(
                     "could not resolve load pin '{}.{}' while computing output load",
-                    instance_cell_names[load.inst_idx],
+                    library.cells[cell_idx].name,
                     load.pin_name
                 )
             })?;
@@ -1815,7 +1631,7 @@ fn analyze_max_arrival_proto_with_mode(
                 pin,
                 &format_args!(
                     "load pin '{}.{}'",
-                    instance_cell_names[load.inst_idx], load.pin_name
+                    library.cells[cell_idx].name, load.pin_name
                 ),
             )?;
             cap.rise += pin_cap.rise;
@@ -1833,10 +1649,10 @@ fn analyze_max_arrival_proto_with_mode(
     }
 
     for (bit, cap) in bit_load_capacitance.iter_mut().enumerate() {
-        if !bit_drivers[bit].is_empty() {
+        if bit_drivers[bit].is_some() {
             options
                 .wire_load
-                .add_to(cap, bit_loads[bit].len(), has_resolved_module_output[bit])?;
+                .add_to(cap, bit_loads[bit].len(), binding.bits[bit].drives_output)?;
         }
     }
 
@@ -1867,28 +1683,14 @@ fn analyze_max_arrival_proto_with_mode(
     });
     let mut bit_timing_sets: Vec<Option<SignalTimingSet>> = vec![None; bit_count];
 
-    for (bit_idx, drivers) in bit_drivers.iter().enumerate() {
-        if !drivers.is_empty() {
-            continue;
-        }
-        match resolved_timing_sources[bit_idx] {
-            BitSource::Literal(_) | BitSource::Unknown => continue,
-            BitSource::Bit(source_bit_idx) if source_bit_idx.index() != bit_idx => {
-                continue;
+    if !analysis_mode.uses_register_boundaries() {
+        binding.check_driven()?;
+    }
+    if analysis_mode.launches_primary_inputs() {
+        for (bit, connections) in binding.bits.iter().enumerate() {
+            if connections.input {
+                bit_timing_sets[bit] = Some(source_timing_set.clone());
             }
-            BitSource::Bit(_) => {}
-        }
-        if is_module_input[bit_idx] && analysis_mode.launches_primary_inputs() {
-            bit_timing_sets[bit_idx] = Some(source_timing_set.clone());
-            continue;
-        }
-        if (!bit_loads[bit_idx].is_empty() || has_resolved_module_output[bit_idx])
-            && !analysis_mode.uses_register_boundaries()
-        {
-            return Err(anyhow!(
-                "net bit '{}' is undriven and is not a module input; basic STA does not support floating source nets",
-                normalized.render_bit(NormalizedBitIndex::new(bit_idx), nets, interner)
-            ));
         }
     }
 
@@ -1992,7 +1794,7 @@ fn analyze_max_arrival_proto_with_mode(
 
     let mut worst_output: Option<EdgeTimingCandidate> = None;
     let mut cell_levels = 0usize;
-    for bit_idx in &module_output_bits {
+    for bit_idx in module_output_bits {
         let timing_source = resolved_timing_sources[bit_idx.index()];
         let timing_set = if analysis_mode.uses_register_boundaries()
             && matches!(timing_source, BitSource::Literal(_) | BitSource::Unknown)
@@ -2011,13 +1813,13 @@ fn analyze_max_arrival_proto_with_mode(
             }
             return Err(anyhow!(
                 "missing timing result for module output net bit '{}'",
-                normalized.render_bit(*bit_idx, nets, interner)
+                normalized.render_bit(bit_idx, nets, interner)
             ));
         };
         let output_timing = timing_set.worst_arrival_candidate().ok_or_else(|| {
             anyhow!(
                 "missing edge timing candidates for module output net bit '{}'",
-                normalized.render_bit(*bit_idx, nets, interner)
+                normalized.render_bit(bit_idx, nets, interner)
             )
         })?;
         worst_output = Some(match worst_output {
@@ -2025,8 +1827,8 @@ fn analyze_max_arrival_proto_with_mode(
             None => output_timing,
         });
         if let BitSource::Bit(source_bit_idx) = timing_source {
-            if let Some(driver) = bit_drivers[source_bit_idx.index()].first() {
-                cell_levels = cell_levels.max(instance_levels[driver.inst_idx]);
+            if let Some(driver) = bit_drivers[source_bit_idx.index()] {
+                cell_levels = cell_levels.max(instance_levels[driver]);
             }
         }
     }
@@ -2057,7 +1859,7 @@ fn analyze_max_arrival_proto_with_mode(
                 }
                 validate_constraint_tables_once(
                     lib.library,
-                    &instance_cell_names[inst_idx],
+                    &library.cells[cell_idx].name,
                     pin_name,
                     setup_arcs.as_slice(),
                     &mut evaluation,
@@ -2080,7 +1882,7 @@ fn analyze_max_arrival_proto_with_mode(
                         &mut evaluation,
                         &format_args!(
                             "{}.{} (instance '{}') setup",
-                            instance_cell_names[inst_idx],
+                            library.cells[cell_idx].name,
                             pin_name,
                             interner
                                 .resolve(normalized.instances[inst_idx].instance_name)
@@ -2983,133 +2785,6 @@ pub fn validate_output_pin_for_basic_sta(
         }
     }
     Ok(())
-}
-
-/// Classifies continuous assigns into live-STA-supported bit sources and
-/// unsupported sources that may still be harmless if they are unused.
-fn analyze_assign_sources(
-    normalized: &NormalizedNetlistModule<'_>,
-    nets: &[Net],
-    interner: &StringInterner<StringBackend<SymbolU32>>,
-) -> Result<AssignSourceAnalysis> {
-    let mut sources = vec![None; normalized.bit_count()];
-    let mut unsupported_sources = Vec::new();
-    for assign in &normalized.assigns {
-        if let Some(rhs_sources) = supported_assign_bit_sources(assign.rhs_bits.as_slice()) {
-            for (lhs_bit_idx, rhs_source) in assign.lhs_bits.iter().copied().zip(rhs_sources) {
-                if sources[lhs_bit_idx.index()].is_some() {
-                    let bit_name = normalized.render_bit(lhs_bit_idx, nets, interner);
-                    return Err(anyhow!(
-                        "net bit '{}' has multiple continuous assign drivers; wired multi-driver nets are unsupported in basic STA",
-                        bit_name
-                    ));
-                }
-                sources[lhs_bit_idx.index()] = Some(rhs_source);
-            }
-        } else {
-            unsupported_sources.push(UnsupportedAssignSource {
-                lhs_bits: assign.lhs_bits.clone(),
-                rendered_lhs: assign.rendered_lhs.clone(),
-            });
-        }
-    }
-    Ok(AssignSourceAnalysis {
-        bit_sources: sources,
-        unsupported_sources,
-    })
-}
-
-/// Returns supported zero-delay assign bit sources, or `None` for unsupported
-/// expression shapes.
-fn supported_assign_bit_sources(rhs_bits: &[BitExpr]) -> Option<Vec<BitSource>> {
-    rhs_bits
-        .iter()
-        .map(|bit| match bit {
-            BitExpr::Source(source) => Some(*source),
-            BitExpr::Not(_) | BitExpr::And(_, _) | BitExpr::Or(_, _) | BitExpr::Xor(_, _) => None,
-        })
-        .collect()
-}
-
-/// Rejects unsupported continuous assigns only when they drive timing-live
-/// bits.
-fn reject_live_unsupported_assigns(
-    unsupported_sources: &[UnsupportedAssignSource],
-    assign_sources: &[Option<BitSource>],
-    bit_loads: &[Vec<NetEndpoint>],
-    has_module_output: &[bool],
-    normalized: &NormalizedNetlistModule<'_>,
-    nets: &[Net],
-    interner: &StringInterner<StringBackend<SymbolU32>>,
-) -> Result<()> {
-    if unsupported_sources.is_empty() {
-        return Ok(());
-    }
-    let mut live = vec![false; normalized.bit_count()];
-    for bit_idx in 0..normalized.bit_count() {
-        live[bit_idx] = !bit_loads[bit_idx].is_empty() || has_module_output[bit_idx];
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for (bit_idx, source) in assign_sources.iter().enumerate() {
-            if !live[bit_idx] {
-                continue;
-            }
-            let Some(BitSource::Bit(source_bit)) = source else {
-                continue;
-            };
-            if !live[source_bit.index()] {
-                live[source_bit.index()] = true;
-                changed = true;
-            }
-        }
-    }
-    for unsupported in unsupported_sources {
-        if unsupported
-            .lhs_bits
-            .iter()
-            .any(|bit_idx| live[bit_idx.index()])
-        {
-            let live_names: Vec<String> = unsupported
-                .lhs_bits
-                .iter()
-                .filter(|bit_idx| live[bit_idx.index()])
-                .map(|bit_idx| normalized.render_bit(*bit_idx, nets, interner))
-                .collect();
-            return Err(anyhow!(
-                "basic STA only supports literal, alias, slice, or concat continuous assigns for live bits; unsupported assign to '{}' drives live bit(s): {}",
-                unsupported.rendered_lhs,
-                live_names.join(", ")
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn canonicalize_pin_bit_source(
-    source: PinBitSource,
-    resolved_timing_sources: &[BitSource],
-) -> PinBitSource {
-    match source {
-        BitSource::Bit(bit) => resolved_timing_sources[bit.index()],
-        BitSource::Literal(_) | BitSource::Unknown => source,
-    }
-}
-
-/// Resolves zero-delay continuous-assign aliases once for all timing lookups.
-fn resolve_timing_sources(
-    assign_sources: &[Option<BitSource>],
-    normalized: &NormalizedNetlistModule<'_>,
-    nets: &[Net],
-    interner: &StringInterner<StringBackend<SymbolU32>>,
-) -> Result<Vec<BitSource>> {
-    resolve_dense(assign_sources).map_err(|bit| {
-        anyhow!(
-            "continuous assign aliases contain a cycle involving net bit '{}'",
-            normalized.render_bit(bit, nets, interner)
-        )
-    })
 }
 
 fn timing_set_for_resolved_source<'a>(
@@ -4449,6 +4124,8 @@ fn resolve_symbol(
 
 #[cfg(test)]
 mod tests {
+    mod binding;
+
     use super::*;
     use crate::liberty::model::{
         LIBERTY_FORMAT_MAGIC_V4, LIBERTY_FORMAT_MAGIC_V5, library_from_proto, library_to_proto,
