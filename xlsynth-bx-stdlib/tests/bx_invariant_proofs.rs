@@ -16,6 +16,24 @@ use xlsynth_bx::{
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn csr_mem_interface_holds_requests_and_accounts_for_aborts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "csr_mem_interface_invariant",
+        &["all_modes"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
+fn csr_mem_interface_ignores_invalid_and_unstrobed_bytes() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "csr_mem_interface_validity",
+        &["byte_lanes"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn counter_decr_tracks_qualified_decrements_and_loads() -> Result<(), Box<dyn Error>> {
     prove_invariants_at_path(
         xlsynth_bx_stdlib::counter_decr_block_path(),
@@ -446,7 +464,11 @@ fn lru_flow_mux_tracks_offers_and_bounds_competing_pops() -> Result<(), Box<dyn 
 
 #[test]
 fn idle_lanes_cannot_affect_observable_flow_mux_outputs() -> Result<(), Box<dyn Error>> {
-    prove_validity("flow_mux_validity", &["single_lane", "three_lanes"])
+    prove_validity(
+        "flow_mux_validity",
+        &["single_lane", "three_lanes"],
+        NonZeroUsize::MIN,
+    )
 }
 
 #[test]
@@ -454,6 +476,7 @@ fn flow_serdes_idle_payloads_cannot_affect_transfers() -> Result<(), Box<dyn Err
     prove_validity(
         "flow_serdes_validity",
         &["serializer", "serializer_ready", "deserializer"],
+        NonZeroUsize::MIN,
     )
 }
 
@@ -742,7 +765,11 @@ fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<d
 }
 
 /// Proves each named two-copy contract with independent idle payloads.
-fn prove_validity(module: &str, expected: &[&str]) -> Result<(), Box<dyn Error>> {
+fn prove_validity(
+    module: &str,
+    expected: &[&str],
+    max_depth: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
     let source = std::fs::read_to_string(&path)?;
     let imports = ImportOptions {
@@ -760,12 +787,8 @@ fn prove_validity(module: &str, expected: &[&str]) -> Result<(), Box<dyn Error>>
             true,
             Some(top),
         )?;
-        let results = check_invariant_suite(
-            suite,
-            prover.as_ref(),
-            InvariantMode::Induction,
-            NonZeroUsize::MIN,
-        )?;
+        let results =
+            check_invariant_suite(suite, prover.as_ref(), InvariantMode::Induction, max_depth)?;
         InvariantReport {
             properties: results.collect(),
         }

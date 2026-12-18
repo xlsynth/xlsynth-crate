@@ -65,6 +65,10 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_ram_flops_tile`](modules/ram_flops_tile_block.bx) — Supports multiple read and write ports and masked writes on one clock.
 - [`br_ram_initializer`](modules/ram_initializer_block.bx) — Writes a supplied value to each RAM row in turn.
 
+### [CSR memory interface](BEDROCK.md#csr-memory-interface)
+
+- [`br_csr_mem_interface`](modules/csr_mem_interface_block.bx) — Bridges single-outstanding CSR transactions to a backpressured 1RW memory.
+
 ### [Trackers](BEDROCK.md#trackers)
 
 - [`br_tracker_sequence`](modules/tracker_sequence_block.bx) — Allocates consecutive IDs and frees them in order, including across wraparound.

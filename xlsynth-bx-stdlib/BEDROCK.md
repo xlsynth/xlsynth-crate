@@ -3,7 +3,7 @@
 Use the [component catalog](README.md) to find a block or function. This guide describes how the ports behave, what callers must guarantee and which properties the [tests](tests) check. Some ports cover only a subset of the RTL parameters. The [FIFO staging buffer](#fifo-staging-buffer) intentionally differs from Bedrock to preserve word order.
 
 - [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow multiplexers](#flow-multiplexers) · [Credits](#credits)
-- [FIFOs](#fifos) · [RAM](#ram) · [Trackers](#trackers)
+- [FIFOs](#fifos) · [RAM](#ram) · [CSR memory interface](#csr-memory-interface) · [Trackers](#trackers)
 - [Counters and delays](#counters-and-delays) · [Error detection and correction](#error-detection-and-correction) · [Combinational DSLX ports](#combinational-dslx-ports)
 - [Four-state RTL comparisons](#comparing-dslx-routines-with-four-state-rtl) · [Migrating reset-taking DSLX calls](#migrating-reset-taking-dslx-calls)
 
@@ -251,6 +251,22 @@ The single-clock `br_ram_flops_tile` uses behavioral read muxes (`UseStructuredG
 [`br_ram_initializer<D, W>`](modules/ram_initializer_block.bx) drives a RAM write port for `D >= 2` rows of `W >= 1` bits (defaults 2 and 1). After the initializer has been reset, sampling `start` while idle begins a sweep on the following cycle. While `busy`, the initializer writes one row per cycle in ascending order from zero and ignores `start`, even on the last write. A held `start` begins another sweep when sampled while idle.
 
 **One uninterrupted sweep fills every row of `br_ram_flops` regardless of its initial contents.** The RAM must accept every write without competing writers. Hold `initial_value` stable from the accepted start through the final write. The initializer forwards this value directly to `wr_data` without storing it. Synchronous reset aborts the sweep and returns the initializer to idle at row zero. With RAM reset disabled, the write on the reset edge still lands and later rows retain their previous contents. Idle alone therefore does not guarantee initialization. [DSLX sweep proof](tests/ram_initializer_contract.x) · [BX proof with an arbitrary RAM row](tests/ram_initializer_invariant.bx) · [Abort and restart test](tests/ram_initializer_test.bx)
+
+## CSR memory interface
+
+[`br_csr_mem_interface<A, C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS, ENABLE_PARTIAL_WRITES>`](modules/csr_mem_interface_block.bx) connects Bedrock's CSR bus (SCB) to an external single-port memory. It stores one pending request, not the memory itself. Pulse `req_valid` once per transaction. Do not issue another request while one is outstanding or assert `req_abort` with a new request. The memory accepts an offer on `mem_access_valid && mem_access_ready` and supplies exactly one `mem_read_data_valid` return per accepted read. With neither interface registered, return reads no earlier than the cycle after issue to avoid a combinational SCB response.
+
+**Addressing and strobes.** The CSR bus has `A` byte-address bits and `C` data bits (32 or 64). The memory has `D` words of `W` bits (a power of two from 8 through `C`), fitting in that byte range. The [transition](modules/csr_mem_interface.x) removes the byte offset and takes the low memory address bits, at least one even at depth one. If only offset bits exist, BX supplies zero for the missing address bit; Bedrock's slice extends past the port. Decode the range and check permissions upstream. Bedrock's `EnableAddressRangeCheck` controls assertions only, unused row codes pass through, `req_privileged` and `req_secure` are ignored, and `resp_decerr` is always false.
+
+Write strobes, not address bits, select a single `W`-bit lane of the bus. A misaligned access, a write spanning lanes or a partial write with partial writes disabled returns `resp_slverr` without accessing memory. An aligned write with no strobes succeeds without accessing memory. Read data is replicated across all lanes and the memory supplies the read error bit.
+
+**Timing and abort.** Registering memory outputs delays the first offer by one cycle. Otherwise an offer can pass through immediately. Both modes hold a stalled offer until acceptance or abort. Before the optional response register, local completions take one cycle, writes respond on acceptance with registered memory outputs or one cycle after acceptance otherwise, and reads respond on the memory return. Registering responses adds one cycle to all three paths. The registered data holds the last returned word even on writes; observe it only on read responses.
+
+An abort drops a still-stalled request at the edge. **A handshake on the abort edge still counts.** An accepted write is acknowledged and a late read return is forwarded. There are no response tags or stale-return filters: ensure any late response drains before reusing the interface. Synchronous reset clears all state to zero without masking current outputs. Coordinate reset with the memory so an old read cannot be mistaken for a new one.
+
+**Bedrock checks versus hardware.** The port follows synthesized behavior. With assertions enabled, Bedrock's mux can flag multi-lane strobes even though the bridge handles them as an error. Its request buffer also checks for no offer the cycle after abort, which can flag a fresh fall-through request. Neither check gates the datapath. The RTL range checker compares a truncated byte address against a word count even when idle; its separate static capacity check can overflow at 31 or more address bits. The port checks capacity using bit widths instead.
+
+The [DSLX contracts](tests/csr_mem_interface_contract.x) check lane selection, errors and response timing. The [BX scoreboard](tests/csr_mem_interface_invariant.bx) checks all eight modes across arbitrary stalls, aborts and read returns, including overlapping response sources. The [validity proof](tests/csr_mem_interface_validity.bx) varies idle requests, disabled write bytes and invalid read returns independently and compares every response bit, even when idle. [Clocked abort and reset examples](tests/csr_mem_interface_test.bx)
 
 ## Trackers
 

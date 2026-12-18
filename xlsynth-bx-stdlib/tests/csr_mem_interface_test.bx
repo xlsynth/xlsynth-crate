@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_mem_interface_block::br_csr_mem_interface;
+
+#[test]
+block abort_stalled_or_accepted() {
+    reg valid: bool;
+    reg abort: bool;
+    reg ready: bool;
+    let p = br_csr_mem_interface<8, 32, 8, 16, false, false, true>(
+        valid, true, 6, 0xabcd1234, 4, false, false, abort, ready, false, 0, false);
+    let events = (p.mem_access_valid, p.resp_valid);
+    tick!(rst: true);
+
+    // The upper lane supplies the word; only its low byte is enabled.
+    valid := true;
+    abort := false;
+    ready := false;
+    assert_eq(events, (true, false));
+    assert_eq((p.mem_access_addr, p.mem_access_wr_data, p.mem_access_wr_strb), (3, 0xabcd, 1));
+    tick!();
+    valid := false;
+    abort := true;
+    assert_eq(events, (true, false));
+    tick!();
+    abort := false;
+    assert_eq(events, (false, false));
+
+    // A fresh request can fall through immediately after abort. This
+    // time the memory accepts it on the abort edge.
+    valid := true;
+    assert_eq(events, (true, false));
+    tick!();
+    valid := false;
+    ready := true;
+    abort := true;
+    assert_eq(events, (true, false));
+    tick!();
+    abort := false;
+    assert_eq(events, (false, true));
+    assert_eq(p.resp_slverr, false);
+    tick!();
+    assert_eq(events, (false, false));
+}
+
+#[test]
+block late_read_and_reset() {
+    reg valid: bool;
+    reg abort: bool;
+    reg returning: bool;
+    let p = br_csr_mem_interface<8, 32, 8, 16, true, true>(
+        valid, false, 2, 0, 0, false, false, abort, true, returning, 0x5eed, true);
+    let events = (p.mem_access_valid, p.resp_valid);
+    tick!(rst: true);
+
+    valid := true;
+    abort := false;
+    returning := false;
+    assert_eq(events, (false, false));
+    tick!();
+    valid := false;
+    assert_eq(events, (true, false));
+    tick!();
+    // The accepted read cannot be recalled. Its response still arrives.
+    abort := true;
+    assert_eq(events, (false, false));
+    tick!();
+    abort := false;
+    returning := true;
+    assert_eq(events, (false, false));
+    tick!();
+    returning := false;
+    assert_eq(events, (false, true));
+    assert_eq((p.resp_rdata, p.resp_slverr), (0x5eed5eed, true));
+    tick!();
+
+    // Registered response fields hold while idle, then reset to zero.
+    assert_eq(events, (false, false));
+    assert_eq((p.resp_rdata, p.resp_slverr), (0x5eed5eed, true));
+    valid := true;
+    tick!();
+    valid := false;
+    assert_eq(events, (true, false));
+    tick!(rst: true);
+    assert_eq(events, (false, false));
+    assert_eq((p.resp_rdata, p.resp_slverr), (0, false));
+}

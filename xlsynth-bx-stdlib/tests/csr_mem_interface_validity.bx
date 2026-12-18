@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_mem_interface::Output;
+use csr_mem_interface_block::br_csr_mem_interface;
+
+struct Byte { enabled: bool, data: u8 }
+
+// Compare every response bit, including held data. A stalled memory offer
+// is observable just like an accepted one, but only enabled bytes matter.
+fn observed(o: Output<32, 8, 16>) -> Output<32, 8, 16> {
+    let writing = o.mem_access_valid && o.mem_access_wr_en;
+    let strb = if writing { o.mem_access_wr_strb } else { 0 };
+    let lo = if strb[0+:u1] { o.mem_access_wr_data as u8 } else { 0 };
+    let hi = if strb[1+:u1] { o.mem_access_wr_data[8+:u8] } else { 0 };
+    Output<32, 8, 16> {
+        mem_access_addr: if o.mem_access_valid { o.mem_access_addr } else { 0 },
+        mem_access_wr_en: writing,
+        mem_access_wr_strb: strb,
+        mem_access_wr_data: hi ++ lo,
+        ..o
+    }
+}
+
+// On idle cycles choose write=false: both the raw write bit and the entire
+// write payload can then vary independently. Reads also ignore that payload.
+// For writes each byte has its own strobe, independent of all other lanes.
+pub block byte_lanes(
+    clk, valid: bool, write: bool, addr: u8, privileged: bool, secure: bool,
+    idle_write: bool, unused: (u32, u4), b0: Byte, b1: Byte, b2: Byte, b3: Byte,
+    abort: bool, ready: bool, returning: bool, read_data: u16, read_err: bool)
+    -> Output<32, 8, 16>[8] {
+    let req_write = if valid { write } else { idle_write };
+    let data = b3.data ++ b2.data ++ b1.data ++ b0.data;
+    let mask = b3.enabled ++ b2.enabled ++ b1.enabled ++ b0.enabled;
+    let (wdata, wstrb) = if write { (data, mask) } else { unused };
+    unroll_map! mode in 0..8 {
+        let ports = br_csr_mem_interface<8, 32, 8, 16, {(mode & 4) != 0},
+                                         {(mode & 2) != 0}, {(mode & 1) != 0}>(
+            valid, req_write, addr, wdata, wstrb, privileged, secure, abort, ready,
+            returning, read_data, read_err);
+        observed(ports)
+    }
+}
+
+prove_validity!(byte_lanes, {
+    addr when valid,
+    privileged when valid,
+    secure when valid,
+    idle_write when valid,
+    unused when write,
+    b0.data when b0.enabled,
+    b1.data when b1.enabled,
+    b2.data when b2.enabled,
+    b3.data when b3.enabled,
+    read_data when returning,
+    read_err when returning,
+});

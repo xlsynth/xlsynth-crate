@@ -85,6 +85,8 @@ library_sources! {
     "credit_receiver_block.bx" => CREDIT_RECEIVER_BLOCK_BX, credit_receiver_block_path;
     "credit_sender.x" => CREDIT_SENDER_DSLX, credit_sender_path;
     "credit_sender_block.bx" => CREDIT_SENDER_BLOCK_BX, credit_sender_block_path;
+    "csr_mem_interface.x" => CSR_MEM_INTERFACE_DSLX, csr_mem_interface_path;
+    "csr_mem_interface_block.bx" => CSR_MEM_INTERFACE_BLOCK_BX, csr_mem_interface_block_path;
     "delay.x" => DELAY_DSLX, delay_path;
     "delay_block.bx" => DELAY_BLOCK_BX, delay_block_path;
     "delay_valid.x" => DELAY_VALID_DSLX, delay_valid_path;
