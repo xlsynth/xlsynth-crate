@@ -563,3 +563,16 @@ extern fn zero_trip(key: u2) -> u2;
     );
     Ok(())
 }
+
+#[test]
+fn quickcheck_filter_matches_the_full_name_before_proving() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"#[quickcheck] block fixed() -> bool { tick!(); true }
+#[quickcheck] block fixed_bad() -> bool { tick!(); false }"#;
+    let (report, _) = prove(dir.path(), source, &["--test-filter=fixed"], true)?;
+    assert_eq!(
+        report,
+        "quickcheck fixed ... proved\n1 proved; 0 disproved; 0 inconclusive; 0 errors\n"
+    );
+    Ok(())
+}
