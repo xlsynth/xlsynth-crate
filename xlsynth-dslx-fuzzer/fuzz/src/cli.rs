@@ -591,7 +591,7 @@ fn prepare_converter_output(
     })
 }
 
-fn rejection(tool: &str, output: &Output, modules: &[SourceModule]) -> CheckFailure {
+pub(super) fn rejection(tool: &str, output: &Output, modules: &[SourceModule]) -> CheckFailure {
     CheckFailure::ConverterRejected(format!(
         "{tool} failed ({}): {}\n{modules:#?}",
         output.status,
@@ -619,7 +619,10 @@ pub(super) fn run_converter(
 }
 
 /// Creates the same entry module and import tree for each CLI stage.
-fn write_modules(modules: &[SourceModule], directory: &Path) -> Result<(), CheckFailure> {
+pub(super) fn write_modules(
+    modules: &[SourceModule],
+    directory: &Path,
+) -> Result<(), CheckFailure> {
     for module in modules {
         let stem = Path::new(&module.name);
         if !stem
@@ -641,7 +644,7 @@ fn write_modules(modules: &[SourceModule], directory: &Path) -> Result<(), Check
 }
 
 /// Captures the child status and diagnostic, including termination by signal.
-fn run_dslx_tool(
+pub(super) fn run_dslx_tool(
     tool: &Path,
     stdlib: &Path,
     directory: &Path,

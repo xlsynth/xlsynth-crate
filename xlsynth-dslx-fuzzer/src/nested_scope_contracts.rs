@@ -2,8 +2,19 @@
 
 //! Checks which lexical definitions a sibling expression reads during folding.
 
-use crate::converter_contracts::ContractCase;
+use crate::audit_contracts::AuditCase;
+use crate::converter_contracts::{ContractCase, scalar_identity};
+use std::fmt::Display;
 use xlsynth_pir::{FnBuilder, IrValue, ir};
+
+/// Returns the outer declaration and a block that evaluates to the inner value.
+fn bindings(outer: impl Display, inner: impl Display, renamed: bool) -> (String, String) {
+    let name = if renamed { "m" } else { "n" };
+    (
+        format!("let n = {outer};"),
+        format!("{{ let {name} = {inner}; {name} }}"),
+    )
+}
 
 /// Builds two differently scoped bindings and reads both in one expression.
 /// The oracle resolves each operand by its binding, independent of its name.
@@ -12,9 +23,12 @@ pub(crate) fn generate(data: &[u8]) -> Result<ContractCase, String> {
     let flags = byte(2);
     let outer = data.get(3).copied().unwrap_or(2);
     let inner = data.get(4).copied().unwrap_or(7);
-    let inner_name = if flags & 1 == 0 { "n" } else { "m" };
-    let outer_binding = format!("let n = u8:{outer};");
-    let inner_block = format!("({{ let {inner_name} = u8:{inner}; {inner_name} }})");
+    let (outer_binding, block) = bindings(
+        format_args!("u8:{outer}"),
+        format_args!("u8:{inner}"),
+        flags & 1 != 0,
+    );
+    let inner_block = format!("({block})");
     let inner_operand = (inner_block.as_str(), inner);
     let outer_operand = ("n", outer);
     // Either textual order is legal. In a constexpr consumer the converter
@@ -102,11 +116,147 @@ pub(crate) fn generate(data: &[u8]) -> Result<ContractCase, String> {
     Ok(ContractCase::single(family, source, package.to_string()))
 }
 
+/// Observes a folded bound through either a singleton array or the induction
+/// variable of a one-iteration loop. The loop uses three-bit bounds so every
+/// generated index selects a bit of the runtime input.
+pub(crate) fn singleton_range(data: &[u8]) -> AuditCase {
+    let flags = data.first().copied().unwrap_or_default();
+    let bit_loop = flags & 2 != 0;
+    let (ty, mask) = if bit_loop { ("u3", 7) } else { ("u8", 255) };
+    let outer = data.get(1).copied().unwrap_or(1) & mask;
+    let inner = data.get(2).copied().unwrap_or(2) & mask;
+    let (binding, block) = bindings(
+        format_args!("{ty}:{outer}"),
+        format_args!("{ty}:{inner}"),
+        flags & 1 != 0,
+    );
+    let (expression, value) = if flags & 4 == 0 {
+        (format!("({block}) + n"), inner.wrapping_add(outer) & mask)
+    } else {
+        (format!("match false {{ true => {block}, _ => n }}"), outer)
+    };
+    let locals = format!("{binding}\n    let y = {expression};");
+    let (case, assertion) = if bit_loop {
+        let source = format!(
+            r#"pub fn main(x: u8) -> u1 {{
+    {locals}
+    for (i, _) in y..=y {{ x[i+:u1] }}(u1:0)
+}}
+"#
+        );
+        let reference = format!(
+            r#"package expected
+
+top fn main(x: bits[8] id=1) -> bits[1] {{
+  ret result: bits[1] = bit_slice(x, start={value}, width=1, id=2)
+}}
+"#
+        );
+        (
+            ContractCase::single("nested_scope_range_loop", source, reference),
+            format!("assert_eq(main(u8:{}), u1:1);", 1u8 << value),
+        )
+    } else {
+        let source = format!(
+            r#"pub fn main() -> u8 {{
+    {locals}
+    (y..=y)[0]
+}}
+"#
+        );
+        let reference = format!(
+            r#"package expected
+
+top fn main() -> bits[8] {{
+  ret result: bits[8] = literal(value={value}, id=1)
+}}
+"#
+        );
+        (
+            ContractCase::single("nested_scope_singleton_range", source, reference),
+            format!("assert_eq(main(), u8:{value});"),
+        )
+    };
+    let mut runtime_module = case.modules[0].clone();
+    runtime_module.text.push_str(&format!(
+        "#[test]\nfn literal_runtime() {{ {assertion} }}\n"
+    ));
+    AuditCase::BoundCall {
+        case,
+        runtime_module: Some(runtime_module),
+    }
+}
+
+/// Requires a module assertion known to hold under lexical scoping to compile.
+pub(crate) fn const_assert(data: &[u8]) -> ContractCase {
+    let flags = data.first().copied().unwrap_or_default();
+    let outer = flags & 2 != 0;
+    let inner = flags & 4 == 0;
+    let (binding, block) = bindings(outer, inner, flags & 1 != 0);
+    let op = if inner == outer { "==" } else { "!=" };
+    let source = format!(
+        r#"const_assert!({{
+    {binding}
+    ({block}) {op} n
+}});
+pub fn main(x: u8) -> u8 {{ x }}
+"#
+    );
+    ContractCase::single("nested_scope_const_assert", source, scalar_identity(8))
+}
+
 #[cfg(test)]
 mod tests {
     use super::generate;
+    use crate::audit_contracts::{AuditCase, generate_v20};
     use std::path::Path;
     use xlsynth::{DslxConvertOptions, IrPackage, XlsIrValue, convert_dslx_to_ir_text};
+
+    #[test]
+    fn singleton_range_oracles_follow_lexical_scope_and_bound_width()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (flags, outer, inner, expected) in [
+            (0, 1, 2, 3),   // Singleton from the reduced sum.
+            (0, 255, 2, 1), // Addition wraps at eight bits.
+            (2, 7, 3, 2),   // The loop index wraps at three bits.
+            (4, 1, 2, 1),   // Only the outer binding is live.
+            (6, 7, 2, 7),
+        ] {
+            let AuditCase::BoundCall {
+                case,
+                runtime_module: Some(runtime),
+            } = generate_v20(&[4, flags, outer, inner])?
+            else {
+                panic!("expected a range with both IR and bytecode checks");
+            };
+            let package = IrPackage::parse_ir(&case.expected_ir, None)?;
+            let function = package.get_function("main")?;
+            let assertion = if flags & 2 == 0 {
+                assert_eq!(
+                    function.interpret(&[])?,
+                    XlsIrValue::make_ubits(8, expected)?
+                );
+                format!("assert_eq(main(), u8:{expected});")
+            } else {
+                for bit in 0..8 {
+                    let input = XlsIrValue::make_ubits(8, 1 << bit)?;
+                    assert_eq!(
+                        function.interpret(&[input])?,
+                        XlsIrValue::make_ubits(1, u64::from(bit == expected))?
+                    );
+                }
+                format!("assert_eq(main(u8:{}), u1:1);", 1 << expected)
+            };
+            assert_eq!(
+                runtime.text,
+                format!(
+                    "{}#[test]\nfn literal_runtime() {{ {assertion} }}\n",
+                    case.modules[0].text
+                )
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn alpha_renaming_changes_only_the_inner_binding() -> Result<(), String> {

@@ -4,6 +4,7 @@ pub mod bx;
 pub mod campaign;
 pub mod cli;
 pub mod native;
+pub mod traversal;
 
 // Keep the native coverage runtime linked for probes and integration tests as
 // well as fuzz binaries; the instrumented DSO calls its exported callbacks.

@@ -55,3 +55,39 @@ DSLX_FUZZ_GRAMMAR=mission-local-v2 DSLX_FUZZ_CONVERTER="$XLSYNTH_TOOLS/ir_conver
   cargo fuzz run --sanitizer none --features with-bitwuzla-system \
   fuzz_dslx_semantics repros/signed_loop_observer.input
 ```
+
+## Traversal examples
+
+These reductions reproduced with stock XLS v0.66.0 and the local campaign
+build at `79fb15ed9`. The seed bytes below select the corresponding cases
+in [fuzz_dslx_traversal](../fuzz/FUZZ.md#traversal-consistency).
+
+- [shadowed_select.x](shadowed_select.x) computes `i = 1 ^ 0` and reads
+  bit `i` of `u2:2` four ways. Bytecode returns `(1, 1, 0, 0)`. Unoptimized
+  IR returns `(1, 0, 0, 0)`. Renaming only the inner `n` to `m` gives
+  `(1, 1, 1, 1)` in both. The four positions are a dynamic slice (`0a 38`),
+  an index from a singleton range (`0a 08`), a static slice (`0a 18`),
+  and a value-parametric call (`0a 28`). Only the range position differs
+  between the engines. A comparison between them alone misses the last two.
+- [slice_start_assert.x](slice_start_assert.x) passes the bytecode test.
+  The converter reports a missing implicit token for `assert!` in a
+  dynamic slice start (`07 18`). Moving the block into a preceding
+  `let j = ...` and slicing at `j` succeeds (`07 19`).
+- [array_size_assert.x](array_size_assert.x) returns one in bytecode.
+  The IR also computes one but reports a failed assertion in the array
+  element (`02 02`). Binding the array first makes both execute the check.
+- [ellipsis_visits.x](ellipsis_visits.x) returns three true bits in both
+  engines (`00 00 01`). Bytecode visits `mark` three times and the IR JIT
+  visits it once. Binding the element first gives one visit in each engine.
+  This is a trace difference with no observed wrong return value.
+
+Run bytecode independently of lowering and inspect the original IR from
+this directory. Substitute any example's filename for `shadowed_select.x`.
+
+```sh
+file=shadowed_select.x
+dslx_interpreter_main --dslx_stdlib_path="$DSLX_STDLIB_PATH" \
+  --lower_to_ir=false --compare=none --evaluator=dslx-interpreter \
+  --logtostderr --stderrthreshold=0 --log_prefix=false "$file"
+ir_converter_main --dslx_stdlib_path="$DSLX_STDLIB_PATH" --emit_assert=true "$file"
+```

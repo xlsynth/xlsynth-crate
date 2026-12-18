@@ -50,6 +50,7 @@ mod self_dimension_contracts;
 mod signed_array_cast_contracts;
 mod signed_call_contracts;
 pub mod sum_pattern;
+pub mod traversal;
 mod tuple_literal_contracts;
 pub mod tuple_pattern;
 mod unrolled_loop_contracts;

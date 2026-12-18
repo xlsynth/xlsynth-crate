@@ -70,8 +70,8 @@ pub enum AuditCase {
         raw_runtime_module: SourceModule,
         runtime_module: SourceModule,
     },
-    /// Typecheck an integer literal used in a call, prove the emitted IR, and
-    /// optionally evaluate the original binding with a DSLX bytecode test.
+    /// Typecheck the source, prove the emitted IR, and optionally evaluate the
+    /// original binding with a DSLX bytecode test.
     BoundCall {
         case: ContractCase,
         runtime_module: Option<SourceModule>,
@@ -360,6 +360,19 @@ pub fn generate_v19(data: &[u8]) -> Result<AuditCase, String> {
             options,
         ))),
         _ => generate_v18(options),
+    }
+}
+
+/// Checks lexical bindings in range bounds and module assertions.
+/// A zero prefix preserves audit-v19 inputs.
+pub fn generate_v20(data: &[u8]) -> Result<AuditCase, String> {
+    let (&selector, options) = data.split_first().unwrap_or((&0, &[]));
+    match selector % 16 {
+        4 => Ok(nested_scope_contracts::singleton_range(options)),
+        5 => Ok(AuditCase::Semantic(nested_scope_contracts::const_assert(
+            options,
+        ))),
+        _ => generate_v19(options),
     }
 }
 

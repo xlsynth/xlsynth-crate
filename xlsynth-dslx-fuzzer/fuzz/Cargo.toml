@@ -47,6 +47,13 @@ doc = false
 required-features = ["has-bitwuzla"]
 
 [[bin]]
+name = "fuzz_dslx_traversal"
+path = "fuzz_targets/fuzz_dslx_traversal.rs"
+test = false
+doc = false
+required-features = ["has-bitwuzla"]
+
+[[bin]]
 name = "fuzz_bx_converter_contracts"
 path = "fuzz_targets/fuzz_bx_converter_contracts.rs"
 test = false

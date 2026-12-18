@@ -380,6 +380,18 @@ with the configured DSLX converter and compares the two emitted functions
 over all inputs. The campaign counts equivalent BX and DSLX behavior
 separately and retains differences for triage. [Target guide](xlsynth-dslx-fuzzer/fuzz/FUZZ.md)
 
+### xlsynth-dslx-fuzzer/fuzz/fuzz_targets/fuzz_dslx_traversal.rs
+
+Checks how DSLX bytecode and standalone IR conversion evaluate the same
+function. For every pair of Boolean inputs it compares returned bits,
+assertion failures and per-site trace counts with each other and with a
+Rust model. It varies lexical scope, constexpr consumers, imported
+specializations, slice starts, aggregate construction and nested control
+flow. It distinguishes wrong IR results from wrong results shared by both
+engines, missing or repeated visits, and converter failures. See the
+[target guide](xlsynth-dslx-fuzzer/fuzz/FUZZ.md#traversal-consistency)
+for seed encodings and replay.
+
 ### xlsynth-dslx-fuzzer/fuzz/fuzz_targets/fuzz_dslx_converter_contracts.rs
 
 Varies DSLX source names, expressions and types to exercise specific converter
@@ -459,6 +471,10 @@ a self-referential parametric width either produces correct IR or receives a
 normal source diagnostic. It retains typechecker crashes and compares
 imported scalar aliases on another alias's right-hand side against qualified
 controls with independent IR.
+The `audit-v20` grammar checks lexical scope when folding the bounds of
+singleton ranges. It compares bytecode and standalone IR with an independent
+value or bit selection, including a shadowed binding in an inactive match arm.
+It also requires true module assertions over nested bindings to compile.
 The [target guide](xlsynth-dslx-fuzzer/fuzz/FUZZ.md) lists the properties and
 how to retain each failure for replay.
 

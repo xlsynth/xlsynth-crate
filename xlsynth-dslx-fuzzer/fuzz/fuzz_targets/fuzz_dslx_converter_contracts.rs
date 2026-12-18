@@ -51,6 +51,7 @@ fuzz_target!(init: {
         Some(name) if name == "audit-v17" => audit_contracts::generate_v17,
         Some(name) if name == "audit-v18" => audit_contracts::generate_v18,
         Some(name) if name == "audit-v19" => audit_contracts::generate_v19,
+        Some(name) if name == "audit-v20" => audit_contracts::generate_v20,
         Some(name) => panic!("unknown DSLX_FUZZ_CONTRACT_GRAMMAR {name:?}"),
     };
     let config = Config { converter, optimizer, stdlib, campaign: Campaign::from_env(true), generate };

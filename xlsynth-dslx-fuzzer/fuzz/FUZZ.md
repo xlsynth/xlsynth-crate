@@ -24,6 +24,60 @@ proof, and `I` for a solver limit. Checker errors still stop the worker. To
 reproduce a finding with its full diagnostic, replay the saved file with the
 same grammar and converter and unset `DSLX_FINDINGS_DIR`.
 
+## Traversal consistency
+
+`fuzz_dslx_traversal` generates functions of two Boolean inputs. It converts
+the original sources with assertions enabled, then appends four tests to the
+entry file for bytecode execution with IR lowering disabled. It runs the
+standalone converter's unoptimized IR through the JIT on the same four inputs.
+An independent Rust truth table checks results and assertion conditions even
+when both engines agree. The target compares counts of individually tagged
+traces on successful calls without assuming an order between independent
+effects. For inline aggregate operands where evaluation counts are in
+question, it checks the two engines against one another.
+
+Set `DSLX_FUZZ_CONVERTER` to the standalone `ir_converter_main` beside the
+matching `dslx_interpreter_main`. Use the corresponding stdlib and libxls.
+From the repository root, with the system Bitwuzla build environment set up,
+run a bounded campaign with a dedicated corpus.
+
+```sh
+mkdir -p traversal/corpus
+DSLX_FINDINGS_DIR="$PWD/traversal/findings" DSLX_PROOF_RESULTS="$PWD/traversal/results" \
+  cargo fuzz run --fuzz-dir xlsynth-dslx-fuzzer/fuzz --features with-bitwuzla-system \
+  --sanitizer none fuzz_dslx_traversal traversal/corpus -- -max_len=7 -runs=2000
+```
+
+Replace the corpus argument with a retained input and unset
+`DSLX_FINDINGS_DIR` for a failing replay. The first byte selects a family,
+the second varies its spelling, and the third sets an array size or loop
+length. Up to four more bytes wrap the call in an `if`, `match`, discarded
+binding or two-iteration loop, optionally swapping arguments. Examples in hex
+and their controls are below.
+
+| Input | Expression or property | Control |
+| --- | --- | --- |
+| `00 00 01`, `01 00 01`, `03 00 01` | Array ellipsis, struct update, priority selection with ellipsis | Set byte two to `01` to bind the operand first |
+| `02 02` | Inline checked call in `array_size` | `02 03` binds the array first |
+| `04 02`, `05 02`, `06 02 03` | Discarded result, nested branch and loop with an assertion | Clear bit 1 of byte two for trace only |
+| `07 18`, `08 18` | Assertion in a slice start or array index | `07 19`, `08 19` bind the index first |
+| `07 04`, `08 04` | Imported parametric helper in the address | `07 00`, `08 00` use a local helper |
+| `09 00`, `09 01` | Parameter or local as a single match pattern | `09 02` uses a fresh name |
+| `0a 00` | Same helper evaluated at compile time and runtime | `0a 01` renames the inner binding |
+| `0a 08`, `0a 18`, `0a 28` | Same index folded into a range, static slice or value parameter | `0a 38` uses a dynamic slice. Set bit 0 of byte two to rename the inner binding |
+| `0b 00` | Same-named helpers in two modules | `0b 04` uses one module |
+
+The ledger records a successful check as `P`, including agreement on a clean
+nonexhaustive-match diagnostic for a deliberately omitted fallback.
+Discrepancies (`D`) are grouped by family and highest-priority difference
+across all four inputs. `IrValue`, `SharedValue` and `BytecodeValue` identify
+which results disagree with the model. `Failure` covers assertion and
+unmatched-pattern behavior, and `Visits` covers trace counts alone.
+Tool rejection (`R`) and invalid emitted IR (`X`) are separate.
+See the [reduced examples](../repros/README.md#traversal-examples).
+
+## Converter contracts
+
 `fuzz_dslx_converter_contracts` exercises focused properties of the standalone
 C++ converter. Mutations vary builtin map names and module paths, one-hot
 priority expressions, named payload patterns, array casts, enum membership,
@@ -364,6 +418,26 @@ and imported scalar aliases.
   the direct `use` spelling but exports an enum.
 
 Prefix any audit-v18 input with one zero byte to preserve it in audit-v19.
+
+Select `DSLX_FUZZ_CONTRACT_GRAMMAR=audit-v20` to exercise lexical scoping
+during constexpr evaluation. The following seeds are given in hex.
+
+- `04` binds `n = u8:1` and computes `y = ({ let n = u8:2; n }) + n`.
+  Bytecode and the standalone converter must return `3` for `(y..=y)[0]`.
+  The third and fourth bytes vary the outer and inner values. The reference
+  adds them with wrapping arithmetic at the declared width.
+- `04 06` puts the inner binding in the inactive arm of `match false`.
+  The selected arm supplies the outer value as both bounds of a one-iteration
+  loop. Its induction variable selects a bit of a runtime `u8`. The bytecode
+  test sets just the expected bit, and the IR proof checks all input values.
+  The second byte selects the loop (bit 1) and the match (bit 2) independently.
+- `05` requires a module-level `const_assert!` comparing an inner `true`
+  with an outer `false` to compile. Mutations vary both Booleans and choose
+  equality or inequality so that the assertion holds under lexical scoping.
+
+Bit 0 of the second byte renames only the inner binding. The corresponding
+controls are `04 01`, `04 07`, and `05 01`. Prefix any audit-v19 input
+with one zero byte to preserve it in audit-v20.
 
 Replay a retained finding with the same grammar and the retained seed file.
 The target recreates the import tree from the seed, including nested modules.
