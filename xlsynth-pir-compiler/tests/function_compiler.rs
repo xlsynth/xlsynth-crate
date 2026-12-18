@@ -736,6 +736,30 @@ fn f(x: bits[128] id=1, start: bits[128] id=2, update: bits[128] id=3, empty: bi
 }
 
 #[test]
+fn native_tuple_rejects_overlap_before_writing_any_field() {
+    let compiler = compile(
+        r#"package test
+
+fn f(x: bits[128] id=1) -> (bits[64], bits[128]) {
+  tag: bits[64] = literal(value=0, id=2)
+  ret result: (bits[64], bits[128]) = tuple(tag, x, id=3)
+}
+"#,
+    );
+    let mut words = [11u64, 22, 33, 44, 55];
+    let before = words;
+    let output = words.as_mut_ptr().cast::<u8>();
+    for i in 0..3 {
+        // SAFETY: both ranges fit in words. Even an input overlapping
+        // only the last field must be rejected before writing the tag.
+        let input = words.as_ptr().wrapping_add(i).cast::<u8>();
+        let result = unsafe { compiler.run_native(&[input], output) };
+        assert!(matches!(result, Err(CompilerError::InvalidArgument(_))));
+        assert_eq!(words, before);
+    }
+}
+
+#[test]
 fn native_aggregate_copy_allows_exact_input_output_aliasing() {
     let compiler = compile(
         r#"package test
@@ -745,17 +769,18 @@ fn f(values: bits[16][4] id=1) -> bits[16][4] {
 }
 "#,
     );
-    let mut values = [11u16, 22, 33, 44];
-    let inputs = [std::ptr::from_ref(&values).cast::<u8>()];
+    let mut values = [11u16, 22, 33, 44, 55];
+    let base = values.as_mut_ptr();
+    let inputs = [base.cast_const().cast::<u8>()];
 
-    // SAFETY: `values` carries the published native array layout. Exact
-    // input/output aliasing is supported by the aggregate memmove lowering.
+    // SAFETY: both destinations fit four aligned elements. Only the exact
+    // identity copy may reuse the input storage.
     unsafe {
-        compiler
-            .run_native(&inputs, std::ptr::from_mut(&mut values).cast())
-            .expect("native aggregate identity should execute in place");
+        let partial = compiler.run_native(&inputs, base.add(1).cast());
+        assert!(matches!(partial, Err(CompilerError::InvalidArgument(_))));
+        compiler.run_native(&inputs, base.cast()).unwrap();
     }
-    assert_eq!(values, [11, 22, 33, 44]);
+    assert_eq!(values, [11, 22, 33, 44, 55]);
 }
 
 #[test]
@@ -2421,6 +2446,28 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> (bits[129], bits[
                 bits(1, 0),
             ],
         ],
+    );
+}
+
+#[test]
+fn concat_packs_aligned_slices_across_word_boundaries() {
+    // The parameter can be borrowed, but the inverted value lives in
+    // scratch. The low tag forces both slices across word boundaries.
+    assert_matches_evaluator(
+        r#"package test
+
+fn f(x: bits[192] id=1, y: bits[192] id=2, tag: bits[3] id=3) -> bits[259] {
+  high: bits[128] = bit_slice(x, start=64, width=128, id=4)
+  inverted: bits[192] = not(y, id=5)
+  low: bits[128] = bit_slice(inverted, start=0, width=128, id=6)
+  ret result: bits[259] = concat(high, low, tag, id=7)
+}
+"#,
+        &[vec![
+            wide_bits("bits[192]:0x1234_5678_9abc_def0_0000_0000_0000_0000"),
+            wide_bits("bits[192]:0xfedc_ba98_7654_3210"),
+            bits(3, 5),
+        ]],
     );
 }
 

@@ -128,7 +128,7 @@ impl CompiledBlock {
                 CompilerError::InvalidFunction("block cycle must return a tuple".into()).into(),
             );
         };
-        Ok(PreparedBlockInstance {
+        let mut instance = PreparedBlockInstance {
             block: self,
             inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
             registers: self.native_registers(state)?,
@@ -145,7 +145,9 @@ impl CompiledBlock {
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
             idle_inputs: None,
-        })
+        };
+        instance.bind_arguments()?;
+        Ok(instance)
     }
 
     /// Convert every register before publishing a new state.
@@ -252,6 +254,27 @@ impl PreparedBlockInstance<'_> {
         self.tick_in_order(inputs, binding.indices.iter().copied(), true)
     }
 
+    /// Bind the inputs and registers in ABI order at setup and restore.
+    /// Either sample buffer can be the destination on the next call.
+    fn bind_arguments(&mut self) -> Result<(), CompilerError> {
+        self.pointers.clear();
+        self.pointers.extend(
+            self.inputs
+                .iter_mut()
+                .chain(&mut self.registers)
+                .map(|arg| arg.as_mut_ptr().cast_const()),
+        );
+        for output in [&self.samples, &self.last_samples] {
+            self.block.compiler.validate_buffers(
+                &self.pointers,
+                output.as_ptr(),
+                self.scratch.as_ptr().cast(),
+                self.scratch.len() * size_of::<u64>(),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Evaluates the input drives and committed registers into private samples.
     fn evaluate(
         &mut self,
@@ -279,24 +302,16 @@ impl PreparedBlockInstance<'_> {
                 )?;
             }
         }
-        self.pointers.clear();
-        self.pointers.extend(
-            self.inputs
-                .iter()
-                .chain(&self.registers)
-                .map(NativeValueStorage::as_ptr),
-        );
         self.context.clear();
         // SAFETY: argument storage matches the input/register layouts, sample
         // storage matches the result layout, and the u64 scratch slab is
         // aligned for all supported native types. Their allocations are
         // disjoint and live for the entire call.
         unsafe {
-            compiler.run_native_with_scratch_and_context(
+            compiler.run_bound(
                 &self.pointers,
                 self.samples.as_mut_ptr(),
                 self.scratch.as_mut_ptr().cast(),
-                self.scratch.len() * size_of::<u64>(),
                 &mut self.context,
             )?;
         }
@@ -352,27 +367,30 @@ impl PreparedBlockInstance<'_> {
                     if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
                         // Always commit, even after another register changed.
                         unchanged &= write.commit(dest, &samples);
-                        continue;
+                    } else {
+                        let sample = samples.bytes(index);
+                        let bytes: &[u8] = bytemuck::cast_slice(&dest.words);
+                        // Stop comparing after the first change. Treat
+                        // whole-array writes as changes to avoid scanning a
+                        // large memory.
+                        if unchanged
+                            && !matches!(
+                                samples.fields[index].layout.as_ref(),
+                                NativeValueLayout::Array { .. }
+                            )
+                            && sample == &bytes[..sample.len()]
+                        {
+                            continue;
+                        }
+                        bytemuck::cast_slice_mut(&mut dest.words)[..sample.len()]
+                            .copy_from_slice(sample);
+                        unchanged = false;
                     }
-
-                    let sample = samples.bytes(index);
-                    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut dest.words);
-                    let current = &mut bytes[..sample.len()];
-                    // Stop comparing after the first change. Treat whole-array
-                    // writes as changes to avoid scanning a large memory.
-                    if unchanged
-                        && !matches!(
-                            samples.fields[index].layout.as_ref(),
-                            NativeValueLayout::Array { .. }
-                        )
-                        && sample == current
-                    {
-                        continue;
-                    }
-                    current.copy_from_slice(sample);
-                    unchanged = false;
                 }
             }
+            // Refresh just the written register. Taking a mutable slice of
+            // its words can invalidate a cached pointer without moving it.
+            self.pointers[self.inputs.len() + reg] = dest.as_ptr();
         }
 
         if unchanged {
@@ -448,6 +466,7 @@ impl PreparedBlockInstance<'_> {
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
         self.block.plan.validate_state(state)?;
         self.registers = self.block.native_registers(state)?;
+        self.bind_arguments()?;
         self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
