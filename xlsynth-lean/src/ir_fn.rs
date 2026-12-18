@@ -9,9 +9,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use xlsynth_pir::IrValue;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
 use xlsynth_pir::ir::{
-    Binop, Fn as IrFn, FunctionType, Node, NodePayload as P, NodeRef, Package, PackageMember, Type,
+    Binop, Fn as IrFn, FunctionType, NaryOp, Node, NodePayload as P, NodeRef, Package,
+    PackageMember, Type, Unop,
 };
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::compact_and_toposort_in_place;
@@ -300,9 +302,20 @@ fn emit_binding(
             local_rhs(f, reference, cases, name)?
         }
     };
-    let ty = LocalRenderer::Function.lean_type(&n.ty);
-    write!(out, "let {} : {ty} := {e}", variable(reference)).unwrap();
+    let_prefix(out, n, &variable(reference));
+    out.push_str(&e);
     Ok(())
+}
+
+/// Start a binding for either a complete value or a scalar with a pending
+/// numeral.
+fn let_prefix(out: &mut String, n: &Node, name: &str) {
+    write!(out, "let {name}").unwrap();
+    // BitVec.ofNat already gives a scalar literal its checked width.
+    if !word_operation(&n.payload) && !matches!(&n.payload, P::Literal(IrValue::Bits(_))) {
+        write!(out, " : {}", LocalRenderer::Function.lean_type(&n.ty)).unwrap();
+    }
+    out.push_str(" := ");
 }
 
 fn local_rhs(
@@ -326,6 +339,20 @@ fn local_rhs(
             RenderError::Invalid(reason) => LeanError::InvalidIr(reason),
             RenderError::Operand(never) => match never {},
         })
+}
+
+/// PIR checks that the operands determine the result width. Each operand
+/// occurs once in the rendered expression, so it can itself be an expression.
+fn word_operation(payload: &P) -> bool {
+    matches!(
+        payload,
+        P::Binop(Binop::Add | Binop::Sub, _, _)
+            | P::Unop(Unop::Neg | Unop::Not | Unop::Reverse, _)
+            | P::Nary(
+                NaryOp::And | NaryOp::Or | NaryOp::Xor | NaryOp::Nand | NaryOp::Nor,
+                _
+            )
+    )
 }
 
 #[cfg(test)]
@@ -383,7 +410,7 @@ mod tests {
         // first would build all 192 before the first XOR, instead of 65.
         let source = fold_source(FOLD_INPUTS, 65, true);
         let (_, second) = source.split_once("def xls_segment_1_2 :").unwrap();
-        assert!(second.split("\n\n").next().unwrap().contains(" ^^^ "));
+        assert!(second.split("\n\n").next().unwrap().contains("BitVec.xor"));
     }
 
     #[test]
@@ -448,7 +475,9 @@ top fn f(x: bits[8] id=1) -> (bits[8][65], bits[8]) {{
         let module = export_ir_function(&pkg, None, &name).unwrap();
         // The array is the 65th binding. Splitting here would pass all
         // 32 words to a second definition just to build the vector.
-        assert!(!module.lean_source().contains("def xls_segment_"));
+        let source = module.lean_source();
+        assert!(!source.contains("def xls_segment_"));
+        assert!(source.contains("let n2 := BitVec.ofNat 8 0x0\n"));
     }
 
     #[test]

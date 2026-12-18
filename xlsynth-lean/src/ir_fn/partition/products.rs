@@ -144,7 +144,7 @@ fn tuple(a: String, b: String) -> String {
 /// Reuse a whole subtree only if it has the same layout on both sides.
 pub(super) fn adapt(
     child: &super::Ports,
-    name: &str,
+    segment: &str,
     input: &[Field],
     output: &[Field],
     incoming: Layout,
@@ -152,12 +152,12 @@ pub(super) fn adapt(
     input_type: &str,
 ) -> String {
     if child.input == input && child.output == output {
-        return format!("{name}.run");
+        return format!("{segment}.run");
     }
     let mut paths = BTreeMap::new();
     incoming.index(input, "p".into(), &mut paths);
     let arg = incoming.project(&child.input, &paths);
-    let call = format!("{name}.run ({arg})");
+    let call = format!("{segment}.run ({arg})");
     if child.output == output {
         return format!("(fun (p : {input_type}) => {call})");
     }

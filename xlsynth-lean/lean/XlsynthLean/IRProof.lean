@@ -71,6 +71,68 @@ elab "xls_unfold " fn:ident : tactic => do
   let names := ((decl :: aliases).map mkIdent).toArray
   evalTactic (← `(tactic| simp only [$[$names:ident],*]))
 
+section
+
+open Lean Meta Elab Tactic
+
+private def stageBody (stage : Expr) : MetaM Expr := do
+  let some fn := stage.getAppFn.constName? | throwError "expected a named XLS function"
+  let (name, _) := resolveXlsAliases (← getEnv) fn
+  let .defnInfo info ← getConstInfo name | throwError "expected a definition for {name}"
+  return info.value
+
+/-- Expose shared groups once, preserving local lets and calls to other XLS
+    functions. Keep type names until after matching the operator. -/
+private def expandGroups (env : Environment) (body : Expr) (expandPairs := false) : CoreM Expr :=
+  Core.transform body (pre := fun e => do
+    -- Ordinary Nat literals contain no generated helpers. Keep their
+    -- applications intact instead of rebuilding each one.
+    if let mkApp3 (.const ``OfNat.ofNat _) (.const ``Nat _) (mkRawNatLit _)
+        (.app (.const ``instOfNatNat _) (mkRawNatLit _)) := e then
+      return .done e
+    if let some name := e.constName? then
+      if let some (.defnInfo info) := env.find? name then
+        -- Visit a segment's lambda once, keeping its varying literals
+        -- as arguments at each use.
+        if info.type.getForallBody.isAppOfArity ``Segment 2 || info.type.isAppOfArity ``WordRun 1 then
+          return .visit info.value
+        -- Two models can give the same bundle of wires different type names.
+        -- Expose the product once instead of reducing each use during comparison.
+        if expandPairs && info.type.isSort && info.value.isAppOfArity ``Prod 2 &&
+            info.levelParams.isEmpty && (getReducibilityStatusCore env name matches .reducible) then
+          return .visit info.value
+    return .continue)
+
+/-- Close an equality of named XLS applications by replacing an operator in the
+    left function using the supplied equality. Calls to other functions stay folded. -/
+elab "xls_congr " law:term : tactic => withMainContext do
+  let h ← instantiateMVars (← elabTerm law none)
+  if h.hasExprMVar then throwError "operator equality has unsolved goals"
+  let some (type, a, b) := (← inferType h).eq? | throwError "expected an operator equality"
+  let goal ← getMainGoal
+  let some (_, lhs, rhs) := (← instantiateMVars (← goal.getType)).eq? |
+    throwError "expected an equality of XLS applications"
+  let env ← getEnv
+  let body ← expandGroups env (← stageBody lhs)
+  let abstracted ← withLocalDeclD `op type fun x => do
+    -- Match the exact operator, including application prefixes like `@BitVec.add 32`.
+    let body := body.replace fun e => if e == a then some x else none
+    unless body.hasFVar do throwError "operator does not occur in {lhs.getAppFn}"
+    return body.abstract #[x]
+  -- Reject a mismatched right side before closing the goal, so `first` can try
+  -- another tactic without asking the kernel to reduce unrelated operations.
+  -- Substitute inside shared terms. Leave the caller's arguments untouched.
+  let replaced := abstracted.instantiateBetaRevRange 0 1 #[b]
+  let left ← expandGroups env replaced (expandPairs := true)
+  let right ← expandGroups env (← stageBody rhs) (expandPairs := true)
+  unless ← withReducible (isDefEq (mkAppN left lhs.getAppArgs) (mkAppN right rhs.getAppArgs)) do
+    throwError "replacing the operator does not give the right-hand side"
+  let f := mkLambda `op .default type (mkAppN abstracted lhs.getAppArgs)
+  goal.assign (← mkCongrArg f h)
+  replaceMainGoal []
+
+end
+
 /-- Expose a one-bit XLS selector to bit-vector reasoning. -/
 theorem sel_bit (s : BitVec 1) (x y d : α) :
     #[x, y].getD s.toNat d = (bif s.getLsbD 0 then y else x) := by

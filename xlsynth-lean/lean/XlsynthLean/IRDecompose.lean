@@ -19,11 +19,13 @@ structure CallSite where
   application : Expr
 
 /-- The opened let bindings and return expression of a fully applied XLS stage.
-    `calls` lists direct calls to the selected helper reachable from the return.
+    `reachable` lists bindings used in the return, following local dependencies.
+    `calls` lists reachable bindings whose value is headed by the selected helper.
     `downstream` lists the other reachable bindings that depend on those results,
     including calls to other helpers. Both lists preserve binding order. -/
 structure CallSlice where
   bindings : Array Expr
+  reachable : Array Expr
   output : Expr
   calls : Array CallSite
   downstream : Array Expr
@@ -61,6 +63,15 @@ private def groupRun? (e : Expr) : Option Expr := do
     else some e
   guard (run.isAppOfArity ``Segment.run 4)
   return run
+
+/-- Recover the nested operations of one binding at its actual operands. -/
+private def openWordRun (env : Environment) (rhs : Expr) : Expr := Id.run do
+  let app := rhs.consumeMData
+  if app.getAppNumArgs == 2 then
+    if let some (.defnInfo info) := app.getAppFn.constName?.bind env.find? then
+      if info.type.isAppOfArity ``WordRun 1 then
+        return info.value.beta app.getAppArgs
+  return rhs
 
 /-- Recover original lets from the emitted composition, giving every use
     of a shared group fresh locals. Keep caller arguments abstract until
@@ -107,7 +118,7 @@ private partial def openGroups (body : Expr) (params args : Array Expr)
       bindings := bindings'
       locals := locals.push output
     else
-      let rhs := projectTerms rhs
+      let rhs := projectTerms (openWordRun (← getEnv) rhs)
       let ty := tail.letType!.instantiateRev locals
       let id ← mkFreshFVarId
       ctx := ctx.mkLetDecl id tail.letName! (ty.replaceFVars params args) (rhs.replaceFVars params args)
@@ -165,11 +176,17 @@ private def withStageBindings (stage : Expr) (inspect : Bool)
 
 /-- Inspect calls to `helper` within the fully applied, named `stage`.
     Reachability follows local values, stopping at the bodies of called functions.
+    Set `expandChains := false` to inspect direct calls to other functions in
+    the same export without opening intervening call-free chains. Operations
+    inside a folded chain are then absent from the slice. Even with expansion,
+    an operator can be nested inside a binding. To find it, search `output`
+    and the values of `reachable` with `Expr.find?`.
     Use the expressions inside `k`, or close them with `mkLetFVars slice.bindings`
     before returning. Otherwise the caller loses the local declarations they reference. -/
-def sliceCalls (stage : Expr) (helper : Name) (k : CallSlice → MetaM α) : MetaM α := do
+def sliceCalls (stage : Expr) (helper : Name) (k : CallSlice → MetaM α)
+    (expandChains : Bool := true) : MetaM α := do
   let callee := (resolveXlsAliases (← getEnv) helper).1
-  withStageBindings stage true fun bindings live output => do
+  withStageBindings stage expandChains fun bindings live output => do
     let mut reached : FVarIdSet := {}
     let mut calls := #[]
     let mut downstream := #[]
@@ -181,7 +198,7 @@ def sliceCalls (stage : Expr) (helper : Name) (k : CallSlice → MetaM α) : Met
       else if (rhs.find? fun e => e.isFVar && reached.contains e.fvarId!).isSome then
         downstream := downstream.push binding
         reached := reached.insert binding.fvarId!
-    k {bindings, output, calls, downstream}
+    k {bindings, reachable := live, output, calls, downstream}
 
 /-- Instantiate one contract with this call's actual operands, then refold the
     call in the proposition to its shared node by definitional equality. -/

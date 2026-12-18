@@ -654,6 +654,23 @@ low end. Within a tuple its last field is least significant, and within an
 array its first element is least significant. Every array dimension in the
 selected function and its callees must have positive length.
 
+Generated functions call `BitVec.add`, `BitVec.sub`, `BitVec.and`,
+`BitVec.or` and `BitVec.xor` directly. This saves Lean work on large
+models. After regeneration a proof that rewrites `+` or uses a
+`simp only` rule for `-` can stop matching. Add `BitVec.add_eq` and
+`BitVec.sub_eq` to the simplification rules to restore the usual
+notation. For a repeated rewrite it can be cheaper to give the library
+lemma the exact type used by the model.
+
+```lean
+private theorem sub_as_add {w : Nat} (x y : BitVec w) :
+    BitVec.sub x y = BitVec.add x (-y) := BitVec.sub_eq_add_neg x y
+```
+
+Now `simp only [sub_as_add, BitVec.neg_neg]` can simplify subtraction
+of a negated word in one pass. A proof that rewrites addition as a
+function should match `@BitVec.add w` instead of `HAdd.hAdd`.
+
 The exporter supports pure arithmetic (including mixed-width signed and
 unsigned multiply), bitwise operations, comparisons, shifts, reductions,
 slices and updates, extensions, encoding/decoding, ordinary, priority and
@@ -685,11 +702,36 @@ Proof preparation calls `export_ir_function` for each side. Execution and
 proof use the same executable Lean model. For large XLS functions, the
 exporter splits the calculation into smaller typed definitions. Each
 definition accepts the inputs it needs and returns values used later.
-Groups that match exactly can reuse a definition. Each application retains
-its own arguments. For short functions that would pass many intermediate
+Groups that match exactly can reuse a definition. Groups that differ
+only in scalar literals can also share a definition. For example, if
+three groups use `(5, 9)`, `(17, 9)` and `(5, 9)`, the first constant
+becomes an argument. The second stays fixed at 9. Both uses of the
+first pair refer to the same application of the shared definition.
+Each numeral enters `BitVec.ofNat` at its original width.
+
+Groups with scalar literals and the same wiring can also take bit
+reversal, negation or bitwise complement as an argument. For example,
+one group can reverse a word and add 5 while another complements the
+word and adds 17. If an operator sequence already repeats, the exporter
+keeps those operators in the shared definition. This avoids passing
+the same functions at every use.
+
+After regeneration, proofs that name a group or rewrite a specific
+literal or operator in its body may need to change. Use `xls_open` to see the
+actual values, or `xls_congr` with an equality of the operators that
+holds for any value of those operands.
+
+For short functions that would pass many intermediate
 values between definitions, the exporter keeps those values local. It can
 group the local bindings into several Lean elaboration steps within the
-same definition.
+same definition. In a long chain, the exporter can put several consecutive
+word operations in one expression when each intermediate has just one use.
+For example, an addition followed by subtraction can become
+`BitVec.sub y (BitVec.add x y)`. Different groups can also reuse the
+same short expression, passing their own two operands to it. `xls_open`
+and `sliceCalls` expose those operations at each use. An operation inside
+another expression has no local binding of its own. `xls_congr` can rewrite
+operators inside the shared expression.
 
 A pure function might compute thousands of words before using any of
 them. The exporter can interleave those calculations with their consumers
@@ -742,6 +784,35 @@ leaves an intermediate step through the full chain of lets. Lean can
 exceed its recursion limit checking that step. `xls_open zeta` lets
 Lean check the change directly. Use plain `xls_open` when the names
 or the shared intermediate values help with the proof.
+
+When two functions differ by the same rewrite throughout a large graph,
+import `XlsynthLean.IRProof` and give `xls_congr` an equality between the
+operators themselves. For example, suppose one function uses addition and
+the other subtracts the negated second operand.
+
+```lean
+private theorem subtract_neg :
+    @BitVec.add 32 = (fun x y => BitVec.sub x (-y)) := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.neg_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_congr subtract_neg
+```
+
+This proves equality of the entire result, including any returned array.
+The tactic treats the left function as a function of the operator and
+applies Lean's `congrArg` once. It follows aliases and generated groups
+but leaves calls to other XLS functions and the arguments of the stage
+alone. The operator must occur exactly as written on the left of the
+law. After substitution, the tactic opens the groups and their reducible
+pair types on both sides. This lets Lean compare the same wiring even
+when the two models give its types different names. The comparison uses
+reducible definitions. It can reject a valid equality if, for example,
+swapping the operands also changes the order of the inputs to a group.
+Use `calc` with named intermediate functions if other rewrites are needed.
+Lean checks the proof as usual.
 
 Use `xls_cut` when a proof can proceed from a helper's contract without
 opening its implementation.
@@ -912,12 +983,34 @@ with `conv` and run `xls_open`.
 Lean metaprograms that used `exportedNodes` or the declaration names in
 `CallSlice.downstream` can inspect local expressions inside a callback. For example,
 `XlsynthLean.IR.sliceCalls stage helper fun s => pure s.calls.size`
-counts reachable calls. In the callback, `s.output` is the stage result,
-`s.bindings` are its local lets, and each site in `s.calls` pairs a local
+counts reachable direct calls to the helper. In the callback, `s.output`
+is the stage result, `s.bindings` are its local lets, and each site in `s.calls` pairs a local
 result with its typed application. `s.downstream` lists other reachable
 bindings that depend on a selected result, including calls to other helpers.
 Use these expressions in the callback's local context, or close an expression with
 `mkLetFVars s.bindings` before returning it. Calls follow binding order.
+
+For a large stage, use
+`XlsynthLean.IR.sliceCalls (expandChains := false) stage helper fun s => pure s.calls.size`
+to count direct calls to another XLS function. Like `xls_cut`, this can
+leave an entire chain of arithmetic in one binding or in the output.
+For example, after a helper call followed by 65 additions, the slice can
+contain the call and just one downstream binding.
+
+Use the default expansion to search for a nested operator. For example,
+`BitVec.add (BitVec.sub x k) k` has just one binding, headed by addition.
+Querying `BitVec.sub` gives no site in `s.calls` for that subtraction.
+This callback finds it and skips unused bindings.
+
+```lean
+XlsynthLean.IR.sliceCalls stage ``BitVec.sub fun s => do
+  let hasSub := fun (e : Lean.Expr) => (e.find? (·.isAppOfArity ``BitVec.sub 3)).isSome
+  if hasSub s.output then return true
+  for binding in s.reachable do
+    if hasSub (← binding.fvarId!.getDecl).value then return true
+  return false
+```
+
 When migrating a proof that distinguishes independent calls by number, check
 which arguments correspond to each numbered hypothesis.
 The routing example applies distinct contracts on the two sides of an

@@ -10,18 +10,23 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
+use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Fn as IrFn, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_utils::{is_observable_effect_root, operands};
 
-use super::{emit_binding, emit_bindings};
+use super::{emit_binding, emit_bindings, let_prefix, word_operation};
 use crate::LeanError;
-use crate::local_expr::LocalRenderer;
+use crate::local_expr::{LocalRenderer, WordUnary};
 use crate::segments::Stage;
 
+mod literals;
 mod products;
 mod tables;
+mod words;
+use literals::{LiteralLeaves, Slots};
 use products::{Layout, adapt};
 use tables::Tables;
+use words::WordRuns;
 
 /// Bound nested lets even for a run consisting entirely of unary operations.
 pub(super) const MAX_LEAF_OPERATIONS: usize = 160;
@@ -30,25 +35,92 @@ pub(super) const MAX_LEAF_OPERATIONS: usize = 160;
 // displace subsequent cuts.
 pub(super) const GROUPS_PER_LEAF: usize = 64;
 
-fn function_leaves(f: &IrFn, operations: &[NodeRef], uses: &[usize]) -> Vec<Vec<NodeRef>> {
+const LOCAL_LEAVES: usize = 4;
+
+/// A single-use unary operation or constructor can share its neighbor's group.
+fn paired(payload: &P, uses: usize, arity: impl FnOnce() -> usize) -> bool {
+    uses == 1 && (matches!(payload, P::Tuple(_) | P::Array(_)) || arity() == 1)
+}
+
+/// Count the uses in this topological order. A computed wire becomes live
+/// at its last read and leaves the live set at its definition.
+struct WireUses {
+    counts: Vec<usize>,
+    peak: usize,
+    restarts: Vec<usize>,
+}
+
+fn wire_uses(f: &IrFn, operations: &[NodeRef]) -> WireUses {
+    let mut counts = vec![0; f.nodes.len()];
+    let result = f.ret_node_ref.unwrap();
+    counts[result.index] = 1;
+    let mut live = usize::from(!matches!(f.get_node(result).payload, P::Param));
+    let mut peak = live;
+    let mut restarts = Vec::new();
+    let mut pending = None;
+    for (i, &op) in operations.iter().enumerate().rev() {
+        let uses = counts[op.index];
+        let payload = &f.get_node(op).payload;
+        let args = operands(payload);
+        // Repeated subgraphs often pass one result to several operations
+        // in the next copy. Restart there so a partial leaf at the end of
+        // the first copy does not shift the cuts in every following copy.
+        if live == 1 && uses > 1 {
+            pending = Some((i + 1, 0));
+        }
+        // Each candidate starts a fresh count, even if the last gap was
+        // short. Dense sequences of small joins keep their ordinary cuts.
+        if let Some((end, groups)) = &mut pending
+            && !paired(payload, uses, || args.len())
+        {
+            *groups += 1;
+            if *groups > LOCAL_LEAVES * GROUPS_PER_LEAF {
+                restarts.push(*end);
+                pending = None;
+            }
+        }
+        live -= usize::from(uses != 0);
+        for arg in args {
+            if counts[arg.index] == 0 && !matches!(f.get_node(arg).payload, P::Param | P::Nil) {
+                live += 1;
+            }
+            counts[arg.index] += 1;
+        }
+        peak = peak.max(live);
+    }
+    restarts.reverse();
+    WireUses {
+        counts,
+        peak,
+        restarts,
+    }
+}
+
+fn function_leaves(
+    f: &IrFn,
+    operations: &[NodeRef],
+    uses: &[usize],
+    restarts: &[usize],
+) -> Vec<Vec<NodeRef>> {
     let mut leaves = Vec::new();
     let mut leaf = Vec::new();
     let mut groups = 0;
-    for &op in operations {
+    let mut cuts = restarts.iter().copied().peekable();
+    for (i, &op) in operations.iter().enumerate() {
         let payload = &f.get_node(op).payload;
         // Pack each ready vector before the cut. Count a single-use
         // constructor with its inputs, but still charge for joins.
-        let single_use = uses[op.index] == 1;
-        let constructor = single_use && matches!(payload, P::Tuple(_) | P::Array(_));
+        let paired = paired(payload, uses[op.index], || operands(payload).len());
+        let constructor = paired && matches!(payload, P::Tuple(_) | P::Array(_));
         let vector = matches!(payload, P::Array(_) | P::ArrayConcat(_));
-        if leaf.len() == MAX_LEAF_OPERATIONS
+        if cuts.next_if_eq(&i).is_some()
+            || leaf.len() == MAX_LEAF_OPERATIONS
             || (groups >= GROUPS_PER_LEAF && !vector && !constructor)
         {
             leaves.push(std::mem::take(&mut leaf));
             groups = 0;
         }
         leaf.push(op);
-        let paired = constructor || (single_use && operands(payload).len() == 1);
         if !paired {
             groups += 1;
         }
@@ -62,7 +134,7 @@ fn function_leaves(f: &IrFn, operations: &[NodeRef], uses: &[usize]) -> Vec<Vec<
 /// Count each value once at its producer, regardless of how many later
 /// leaves read it. Stop considering this layout beyond four bounded leaves.
 fn prefer_local_bindings(f: &IrFn, leaves: &[Vec<NodeRef>], uses: &[usize]) -> bool {
-    if !(2..=4).contains(&leaves.len()) {
+    if !(2..=LOCAL_LEAVES).contains(&leaves.len()) {
         return false;
     }
     let mut uses = uses.to_vec();
@@ -109,8 +181,8 @@ fn has_wide_live_set(f: &IrFn, ops: &[NodeRef]) -> bool {
 }
 
 /// A single result may stand for these operations in a cut. Each step
-/// uses the previous result, has no other consumer inside the chain, and
-/// actually reads every input in Lean. In particular an array update with
+/// consumes the previous result once and can transform a side input
+/// before using it. Every input must be read in Lean. An array update with
 /// an empty index path can ignore its old array, so it cannot be treated
 /// as depending on all its PIR operands here.
 struct Chain {
@@ -138,8 +210,29 @@ fn chains(f: &IrFn, ops: &[NodeRef], uses: &[usize]) -> Option<Vec<Chain>> {
                 P::Nary(_, args) if args.len() == 2 => (),
                 _ => break,
             }
-            let args = operands(payload);
             let previous = (end > start).then(|| ops[end - 1]);
+            let mut args = operands(payload);
+            let mut step = 1;
+            // Treat sub(p, neg(key)) like add(p, key) for chain discovery.
+            // At the first step the consumer determines input order. The
+            // leaf still emits both operations in their original order.
+            if let P::Unop(_, input) = payload
+                && word_operation(payload)
+                && previous != Some(*input)
+                && (previous.is_none() || inputs.contains(input))
+                && uses[ops[end].index] == 1
+                && let Some(&next) = ops.get(end + 1)
+                && word_operation(&f.get_node(next).payload)
+            {
+                let mut reads = operands(&f.get_node(next).payload);
+                if reads.len() == 2
+                    && let Some(side) = reads.iter_mut().find(|r| **r == ops[end])
+                {
+                    *side = *input;
+                    args = reads;
+                    step = 2;
+                }
+            }
             if previous.is_some_and(|p| uses[p.index] != 1 || !args.contains(&p)) {
                 break;
             }
@@ -153,11 +246,11 @@ fn chains(f: &IrFn, ops: &[NodeRef], uses: &[usize]) -> Option<Vec<Chain>> {
                 inputs.truncate(old_len);
                 break;
             }
-            end += 1;
+            end += step;
         }
         end = end.max(start + 1);
         let leaves = if end - start > GROUPS_PER_LEAF {
-            function_leaves(f, &ops[start..end], uses)
+            function_leaves(f, &ops[start..end], uses, &[])
         } else {
             Vec::new()
         };
@@ -375,6 +468,20 @@ struct Export<'a> {
     callee: &'a dyn Fn(&str) -> Result<String, LeanError>,
 }
 
+/// Exact type and value used both as a sharing key and as the Lean declaration.
+fn segment_body(input: &str, output: &str, term: &str) -> String {
+    format!("_root_.XlsynthLean.IR.Segment ({input}) ({output}) := ⟨{term}⟩")
+}
+
+fn has_scalar_literal(f: &IrFn, ops: &[NodeRef]) -> bool {
+    ops.iter()
+        .any(|&r| matches!(f.get_node(r).payload, P::Literal(IrValue::Bits(_))))
+}
+
+fn declare_segment(out: &mut String, head: &str, body: &str) {
+    writeln!(out, "@[reducible] def {head} : {body}\n").unwrap();
+}
+
 impl Export<'_> {
     fn local(&self, node: NodeRef) -> String {
         format!("n{}", self.f.get_node(node).text_id)
@@ -385,10 +492,10 @@ impl Export<'_> {
         ops: &[NodeRef],
         tables: &Tables,
         wires: &Ports,
-        incoming: Layout,
-        outgoing: Layout,
+        (incoming, outgoing): (Layout, Layout),
         result_type: &str,
-    ) -> Result<String, LeanError> {
+        runs: Option<&WordRuns>,
+    ) -> Result<(String, Slots<'_>), LeanError> {
         let inputs = incoming.leaf_inputs(&wires.input);
         // Names relative to this leaf let identical typed definitions share
         // code even when their applications use different source wires.
@@ -405,32 +512,53 @@ impl Export<'_> {
             )
             .unwrap();
         }
-        emit_bindings(
-            &mut body,
-            self.f,
-            ops,
-            self.callee,
-            &|r| value(Field::from(r)),
-            &|r| tables.root(r).map(value),
-        )?;
+        let variable = |r| value(Field::from(r));
+        let mut slots = Slots::default();
+        if let Some(runs) = runs {
+            runs.bindings(&mut body, self, ops, &variable)?;
+        } else {
+            let table = |r| tables.root(r).map(value);
+            let bind_unary = has_scalar_literal(self.f, ops);
+            for &r in ops {
+                let node = self.f.get_node(r);
+                if let P::Literal(IrValue::Bits(bits)) = &node.payload {
+                    body.push_str("  ");
+                    let_prefix(&mut body, node, &variable(r));
+                    slots.bind(&mut body, bits);
+                    body.push('\n');
+                } else if bind_unary
+                    && let P::Unop(op, arg) = node.payload
+                    && let Some(op) = WordUnary::from_pir(op)
+                    && let Type::Bits(width) = node.ty
+                {
+                    body.push_str("  ");
+                    let_prefix(&mut body, node, &variable(r));
+                    slots.bind_unary(&mut body, &variable(arg), width, op);
+                    body.push('\n');
+                } else {
+                    emit_bindings(&mut body, self.f, &[r], self.callee, &variable, &table)?;
+                }
+            }
+        }
         let result = outgoing.value(&wires.output, value);
         write!(body, "  {result}").unwrap();
-        Ok(body)
+        Ok((body, slots))
     }
 
     /// Emit children first so a repeated join can refer to the same two
-    /// definitions. Share only exact matches, including the argument and
-    /// result types, all literals and all projections.
+    /// definitions. A shared leaf can take literals and unary operators as
+    /// arguments. Join keys include those arguments and all transport
+    /// projections.
     fn segments(
         &self,
         out: &mut String,
         ns: &str,
         leaves: &[Vec<NodeRef>],
         result: NodeRef,
-        inputs: Option<&[NodeRef]>,
+        chain_inputs: Option<&[NodeRef]>,
     ) -> Result<String, LeanError> {
         let tables = Tables::new(self.f, leaves);
-        let Plan { ports, ranks } = plan(leaves, self.f, result, &tables, inputs);
+        let Plan { ports, ranks } = plan(leaves, self.f, result, &tables, chain_inputs);
         let root = Stage {
             start: 0,
             end: leaves.len(),
@@ -445,56 +573,92 @@ impl Export<'_> {
         };
         let mut types = HashMap::new();
         let mut definitions = HashMap::new();
-        let mut names = BTreeMap::<Stage, String>::new();
         writeln!(out, "namespace {ns}\n").unwrap();
+        let runs = if chain_inputs.is_some() {
+            Some(WordRuns::declare(out, self.f, leaves)?)
+        } else {
+            None
+        };
         let interior = Layout::Interior(&ranks);
+        let input_layout = |start| if start == 0 { Layout::Entry } else { interior };
+        let mut literal_leaves = LiteralLeaves::default();
+        if runs.is_none() {
+            for (start, ops) in leaves.iter().enumerate() {
+                if !has_scalar_literal(self.f, ops) {
+                    continue;
+                }
+                let stage = Stage {
+                    start,
+                    end: start + 1,
+                };
+                let wires = &ports[&stage];
+                let incoming = input_layout(start);
+                let input = incoming.ty(&wires.input, &ty, &mut types, out);
+                let output = interior.ty(&wires.output, &ty, &mut types, out);
+                let (term, slots) =
+                    self.leaf(ops, &tables, wires, (incoming, interior), &output, None)?;
+                literal_leaves.record(stage, input, output, term, slots);
+            }
+        }
+        let mut segments = literal_leaves.declare(out);
+        let has_literal_leaves = !segments.is_empty();
         for stage in root.postorder() {
+            if has_literal_leaves && stage.children().is_none() && segments.contains_key(&stage) {
+                continue;
+            }
             let wires = &ports[&stage];
-            let incoming = if stage.start == 0 {
-                Layout::Entry
-            } else {
-                interior
-            };
-            let a = incoming.ty(&wires.input, &ty, &mut types, out);
-            let b = interior.ty(&wires.output, &ty, &mut types, out);
+            let incoming = input_layout(stage.start);
+            let input_type = incoming.ty(&wires.input, &ty, &mut types, out);
+            let output_type = interior.ty(&wires.output, &ty, &mut types, out);
             let term = if let Some((left, right)) = stage.children() {
-                let mid = interior.ty(&wires.middle, &ty, &mut types, out);
+                let middle_type = interior.ty(&wires.middle, &ty, &mut types, out);
                 let first = adapt(
                     &ports[&left],
-                    &names[&left],
+                    &segments[&left],
                     &wires.input,
                     &wires.middle,
                     incoming,
                     interior,
-                    &a,
+                    &input_type,
                 );
                 let second = adapt(
                     &ports[&right],
-                    &names[&right],
+                    &segments[&right],
                     &wires.middle,
                     &wires.output,
                     interior,
                     interior,
-                    &mid,
+                    &middle_type,
                 );
                 format!("fun w => _root_.XlsynthLean.IR.joinAt w ({first}, {second})")
             } else {
-                self.leaf(&leaves[stage.start], &tables, wires, incoming, interior, &b)?
+                let (term, slots) = self.leaf(
+                    &leaves[stage.start],
+                    &tables,
+                    wires,
+                    (incoming, interior),
+                    &output_type,
+                    runs.as_ref(),
+                )?;
+                assert!(slots.is_empty(), "literal leaves were already declared");
+                term
             };
-            let body = format!("_root_.XlsynthLean.IR.Segment ({a}) ({b}) := ⟨{term}⟩");
+            let body = segment_body(&input_type, &output_type, &term);
             let name = definitions.entry(body).or_insert_with_key(|body| {
                 let name = stage.name();
-                writeln!(out, "@[reducible] def {name} : {body}\n").unwrap();
+                declare_segment(out, &name, body);
                 name
             });
-            names.insert(stage, name.clone());
+            segments.insert(stage, name.clone());
         }
         writeln!(out, "end {ns}\n").unwrap();
         let input = Layout::Entry.value(&ports[&root].input, |wire| match wire {
             Field::Source(index) => self.local(NodeRef { index }),
             Field::Table(_) => unreachable!("a table must be built inside the function"),
         });
-        Ok(format!("{ns}.{}.run {input}", names[&root]))
+        // Only parameterized leaves can be applications. The root
+        // is a named join, or a lone leaf with no variation.
+        Ok(format!("{ns}.{}.run {input}", segments[&root]))
     }
 
     fn plain(&self, out: &mut String, ops: &[NodeRef]) -> Result<(), LeanError> {
@@ -540,21 +704,16 @@ pub(super) fn emit(
     let f = scheduled.as_ref();
     let export = Export { f, callee };
     let result = f.ret_node_ref.unwrap();
-    let mut uses = vec![0; f.nodes.len()];
-    uses[result.index] += 1;
-    for &op in ops {
-        for arg in operands(&f.get_node(op).payload) {
-            uses[arg.index] += 1;
-        }
-    }
+    let mut wires = wire_uses(f, ops);
     // Keep calls visible in short callers and outline long recurrences.
     // For other functions, decide below whether to keep the bindings local.
-    if let Some(chains) = chains(f, ops, &uses)
+    if let Some(chains) = chains(f, ops, &wires.counts)
         && (!chains.is_empty()
             || ops
                 .iter()
                 .any(|&r| matches!(f.get_node(r).payload, P::Invoke { .. } | P::Map { .. })))
     {
+        drop(wires);
         let mut body = header.to_owned();
         let mut first = 0;
         for chain in chains {
@@ -581,27 +740,37 @@ pub(super) fn emit(
         export.plain(&mut body, &ops[first..])?;
         writeln!(out, "{body}  {}\n", export.local(result)).unwrap();
     } else {
-        let mut leaves = function_leaves(f, ops, &uses);
-        if leaves.len() == 1 || prefer_local_bindings(f, &leaves, &uses) {
-            out.push_str(header);
-            return export.local_body(out, ops, result);
+        let mut layout = None;
+        if ops.len() <= LOCAL_LEAVES * MAX_LEAF_OPERATIONS {
+            let leaves = function_leaves(f, ops, &wires.counts, &[]);
+            if leaves.len() == 1 || prefer_local_bindings(f, &leaves, &wires.counts) {
+                out.push_str(header);
+                return export.local_body(out, ops, result);
+            }
+            if wires.restarts.is_empty() {
+                layout = Some(leaves);
+            }
         }
         // Expanded arrays already have a schedule. For other pure graphs,
         // try to avoid large products by computing values near their uses.
         // Operand order can make that traversal worse, so only switch if
         // it brings the entire live set within the ordinary group width.
         if matches!(scheduled, Cow::Borrowed(_))
-            && has_wide_live_set(f, ops)
+            && wires.peak > GROUPS_PER_LEAF
             && !ops
                 .iter()
                 .any(|&op| is_observable_effect_root(&f.get_node(op).payload))
         {
             let order = super::arrays::result_order(f, ops);
             if !has_wide_live_set(f, &order) {
-                leaves = function_leaves(f, &order, &uses);
+                drop(wires);
+                wires = wire_uses(f, &order);
+                layout = Some(function_leaves(f, &order, &wires.counts, &wires.restarts));
             }
         }
-        drop(uses);
+        let leaves =
+            layout.unwrap_or_else(|| function_leaves(f, ops, &wires.counts, &wires.restarts));
+        drop(wires);
         let term = export.segments(out, function, &leaves, result, None)?;
         writeln!(out, "{header}  {term}\n").unwrap();
     }
@@ -636,6 +805,78 @@ mod tests {
             ["a", "b", "c", "d"][i].to_string()
         });
         assert_eq!(bundle, "((a, c), (b, d))");
+    }
+
+    #[test]
+    fn restart_at_isolated_fanout_but_not_dense_or_bypassed_wires() {
+        let span = LOCAL_LEAVES * GROUPS_PER_LEAF;
+        let restarts = |prefix, bypass| {
+            let mut ir = String::from("package p\ntop fn f(x: bits[8] id=1) -> bits[8] {\n");
+            // A negated operand adds a node, but must not push a gap of
+            // exactly four leaves over the restart threshold.
+            ir.push_str("  nx: bits[8] = neg(x, id=2)\n");
+            let mut last = String::from("nx");
+            for i in 0..prefix + 2 * span {
+                let rhs = if i < prefix { "x" } else { last.as_str() };
+                writeln!(ir, "  v{i}: bits[8] = add({last}, {rhs}, id={})", i + 3).unwrap();
+                last = format!("v{i}");
+            }
+            let rhs = if bypass { "v0" } else { "x" };
+            writeln!(
+                ir,
+                "  ret out: bits[8] = xor({last}, {rhs}, id={})\n}}",
+                prefix + 2 * span + 3
+            )
+            .unwrap();
+            let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+            let (f, ops) = super::super::arrays::schedule(pkg.get_fn("f").unwrap()).unwrap();
+            let wires = wire_uses(&f, &ops);
+            assert_eq!(wires.peak, peak_live_wires(&f, &ops, usize::MAX));
+            wires.restarts
+        };
+        assert!(restarts(span, false).is_empty());
+        assert_eq!(restarts(span + 1, false), [span + 2]);
+        assert!(restarts(span + 2, true).is_empty());
+    }
+
+    #[test]
+    fn scheduling_wires_near_their_uses_exposes_two_restarts() {
+        let mut ir =
+            String::from("package p\ntop fn f(x: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n");
+        // In the source order, these wires bypass both reused results.
+        for id in 3..=67 {
+            writeln!(ir, "  v{id}: bits[8] = sub(x, k, id={id})").unwrap();
+        }
+        let mut last = "x".to_owned();
+        let mut id = 68;
+        // The second run starts with the first doubling.
+        for length in [257, 256] {
+            for _ in 0..length {
+                writeln!(ir, "  v{id}: bits[8] = xor({last}, x, k, id={id})").unwrap();
+                last = format!("v{id}");
+                id += 1;
+            }
+            writeln!(ir, "  v{id}: bits[8] = add({last}, {last}, id={id})").unwrap();
+            last = format!("v{id}");
+            id += 1;
+        }
+        for side in 3..=67 {
+            let ret = if side == 67 { "ret " } else { "" };
+            writeln!(ir, "  {ret}v{id}: bits[8] = sub({last}, v{side}, id={id})").unwrap();
+            last = format!("v{id}");
+            id += 1;
+        }
+        ir.push_str("}\n");
+
+        let pkg = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let (f, ops) = super::super::arrays::schedule(pkg.get_fn("f").unwrap()).unwrap();
+        assert!(wire_uses(&f, &ops).restarts.is_empty());
+        let narrow = super::super::arrays::result_order(&f, &ops);
+        assert_eq!(wire_uses(&f, &narrow).restarts, [257, 514]);
+        let module = LeanModuleName::new("Repeated").unwrap();
+        let model = export_ir_function(&pkg, None, &module).unwrap();
+        // Five leaves per run and three for the final doubling and fold.
+        assert!(model.lean_source().contains("xls_segment_0_13"));
     }
 
     #[test]
@@ -700,6 +941,52 @@ mod tests {
     }
 
     #[test]
+    fn shared_runs_pass_the_actual_operands_in_order() {
+        let export = || {
+            unrolled(4 * GROUPS_PER_LEAF, |i, previous| {
+                if i % GROUPS_PER_LEAF == 8 + i / GROUPS_PER_LEAF {
+                    format!("key, {previous}")
+                } else {
+                    format!("{previous}, key")
+                }
+            })
+        };
+        let source = export();
+        assert_eq!(source, export());
+        // Each distinct leaf subtracts the key eight times in several
+        // positions. The one expression with a reversed subtraction must
+        // keep its own operands.
+        assert_eq!(source.matches("def xls_word_").count(), 1);
+        assert_eq!(source.matches("BitVec.sub ").count(), 8 + 4 * 8);
+    }
+
+    #[test]
+    fn repeated_uses_within_a_leaf_can_change_the_best_group_length() {
+        // Three distinct leaves each have two kinds of eight-step blocks.
+        // One recurs in full. Only the first half of the other recurs.
+        // Both lengths qualify. Changing the frequencies switches the winner.
+        for (full_copies, definitions, applications) in [(7, 1, 21), (1, 3, 27)] {
+            let source = unrolled(3 * GROUPS_PER_LEAF, |i, previous| {
+                let leaf = i / GROUPS_PER_LEAF;
+                let block = i % GROUPS_PER_LEAF / 8;
+                // Set bits mark the steps that subtract from the key.
+                let order = if block < full_copies {
+                    [0, 2]
+                } else {
+                    [4, 8 + 2 * leaf]
+                };
+                if order[i % 8 / 4] & (1 << (i % 4)) != 0 {
+                    format!("key, {previous}")
+                } else {
+                    format!("{previous}, key")
+                }
+            });
+            assert_eq!(source.matches("def xls_word_").count(), definitions);
+            assert_eq!(source.matches(":= xls_word_").count(), applications);
+        }
+    }
+
+    #[test]
     fn share_identical_definitions_but_keep_each_application() {
         let export = |change_operand| {
             unrolled(8 * GROUPS_PER_LEAF, |i, previous| {
@@ -717,8 +1004,8 @@ mod tests {
         // Changing a single subtraction in one repeated leaf creates
         // one new body. Its parents must also use the new definition.
         assert_eq!(
-            changed.matches("  let n").count(),
-            same.matches("  let n").count() + GROUPS_PER_LEAF
+            changed.matches("BitVec.sub ").count(),
+            same.matches("BitVec.sub ").count() + GROUPS_PER_LEAF
         );
         assert!(same.contains("def xls_segment_1_2 "));
         assert!(!same.contains("def xls_segment_5_6 "));
@@ -804,15 +1091,17 @@ mod tests {
             let exported = export_ir_function(&package, None, &name).unwrap();
             let source = exported.lean_source();
             let (first, second) = source.split_once("def xls_segment_1_2").unwrap();
-            assert_eq!(
-                first.matches("  let ").count(),
-                if with_neg { 128 } else { 64 }
-            );
-            assert_eq!(
-                second.matches("  let ").count(),
-                if with_neg { 2 } else { 1 }
-            );
+            let op = if with_neg {
+                "BitVec.sub "
+            } else {
+                "BitVec.add "
+            };
+            assert_eq!(first.matches(op).count(), 64);
+            assert_eq!(second.matches(op).count(), 1);
             assert!(second.contains("IR.joinAt w "));
+            // The first negation reads y first, but the subtraction
+            // takes x first. Both recurrences must receive (x, y).
+            assert!(second.contains("ir_step.chain_0.xls_segment_0_2.run (n1, n2)"));
         }
     }
 
@@ -833,7 +1122,15 @@ mod tests {
             .lean_source()
             .split_once("def xls_segment_1_2")
             .unwrap();
-        assert_eq!(first.matches("  let ").count(), MAX_LEAF_OPERATIONS);
+        let count = |s: &str| {
+            s.lines()
+                .filter(|line| line.starts_with("  let "))
+                .map(|line| line.matches('-').count())
+                .sum::<usize>()
+        };
+        assert_eq!(count(first), MAX_LEAF_OPERATIONS);
+        assert_eq!(count(second), 1);
+        assert!(first.matches("  let ").count() < MAX_LEAF_OPERATIONS);
         assert_eq!(second.matches("  let ").count(), 1);
     }
 }
