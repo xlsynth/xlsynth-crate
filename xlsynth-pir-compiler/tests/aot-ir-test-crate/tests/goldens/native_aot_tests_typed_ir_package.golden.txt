@@ -1089,7 +1089,7 @@ pub mod native_aot_tests {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 73;
+        const SCRATCH_BYTE_COUNT: usize = 33;
         const SCRATCH_ALIGNMENT: usize = 8;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });

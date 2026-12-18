@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Private calls between retained blocks. Exported entrypoints and ordinary
-//! PIR functions keep the pointer-table ABI and checked status return.
+//! Native arguments for internal invokes of PIR functions and retained blocks.
+//! Entry points and calls that can report events use the checked pointer ABI.
 
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value};
+use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{NodePayload, NodeRef};
 
 use super::{
-    Body, CompilerError, ComputedValue, NativeValueLayout, PlannedFunction, ScalarLayout,
-    address_value_for, pointer_at_offset, scalar_value_for,
+    Body, CallScratchPlan, CompilerError, ComputedValue, NativeValueLayout, PlannedFunction,
+    ScalarLayout, address_value_for, mask_value, memo, pointer_at_offset, scalar_value_for,
+    zero_sized_computed_value,
 };
 
-/// A retained block takes one native argument per port or packed state
+/// A private call takes one native argument per input or packed state
 /// slice, followed by the required result, scratch and next-state pointers.
-pub(super) struct BlockAbi {
+pub(super) struct InternalCallAbi {
     /// None means that the caller supplies a result buffer. An empty vector
     /// means a state-only block with no return values.
     pub returns: Option<Vec<ScalarLayout>>,
     pub scratch: bool,
 }
 
-impl BlockAbi {
+impl InternalCallAbi {
     /// Plan in callee-first order. Only unchecked calls can occur in a body
     /// with no status return. Scratch, when needed by a descendant, is still
     /// relative to the root's allocation.
@@ -31,9 +33,11 @@ impl BlockAbi {
         plan: &PlannedFunction<'_>,
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Option<Self> {
-        let Body::Block(block) = plan.function else {
+        if let Body::Function(f) = plan.function
+            && f.ffi_proto().is_some()
+        {
             return None;
-        };
+        }
         // Bound native stack arguments and stay well below Cranelift's
         // signature limits for designs with exceptionally many ports.
         if !plan.event_sites.is_empty() || plan.param_layouts.len() > 64 {
@@ -41,9 +45,9 @@ impl BlockAbi {
         }
         let mut scratch = plan.scratch_plan.byte_count != 0;
         for &node in &plan.order {
-            match &block.graph.get_node(node).payload {
+            match &plan.function.get_node(node).payload {
                 NodePayload::Invoke { to_apply, .. } => {
-                    scratch |= callees[to_apply].block_abi.as_ref()?.scratch;
+                    scratch |= callees[to_apply].internal_abi.as_ref()?.scratch;
                 }
                 // These use ordinary function calls with a checked status.
                 NodePayload::Map { .. } | NodePayload::CountedFor { .. } => return None,
@@ -51,18 +55,17 @@ impl BlockAbi {
             }
         }
 
-        // Two integer returns fit both x86-64 and AArch64. The result order
-        // includes any controls the root needs to detect conflicting writes.
-        let NativeValueLayout::Tuple { fields, .. } = &plan.result_layout else {
-            return None;
-        };
-        let returns = if fields.len() <= 2 {
-            fields
-                .iter()
-                .map(|f| f.layout.as_scalar().filter(|s| s.bit_count != 0))
-                .collect()
-        } else {
-            None
+        // Only block results have a tuple that the builder guarantees is
+        // consumed solely through projections. Ordinary tuples stay in memory.
+        let returns = match (&plan.function, &plan.result_layout) {
+            (Body::Function(_), NativeValueLayout::Scalar(s)) if s.bit_count != 0 => Some(vec![*s]),
+            (Body::Block(_), NativeValueLayout::Tuple { fields, .. }) if fields.len() <= 2 => {
+                fields
+                    .iter()
+                    .map(|f| f.layout.as_scalar().filter(|s| s.bit_count != 0))
+                    .collect()
+            }
+            _ => None,
         };
         Some(Self { returns, scratch })
     }
@@ -103,14 +106,15 @@ impl BlockAbi {
         callee: &PlannedFunction<'_>,
         operands: &[NodeRef],
         values: &mut [Option<ComputedValue>],
-        output_offset: Option<usize>,
+        site: Option<&CallScratchPlan>,
         scratch: Value,
         next_state: Option<Value>,
+        config: TargetFrontendConfig,
     ) -> Result<ComputedValue, CompilerError> {
         let layouts = &callee.param_layouts;
         if operands.len() != layouts.len() {
             return Err(CompilerError::InvalidFunction(
-                "block call argument count mismatch".into(),
+                "internal call argument count mismatch".into(),
             ));
         }
         let mut args = Vec::with_capacity(operands.len() + 3);
@@ -131,7 +135,7 @@ impl BlockAbi {
             args.push(value);
         }
         let output = if self.returns.is_none() {
-            let pointer = match output_offset {
+            let pointer = match site.and_then(|s| s.output_offset) {
                 Some(offset) => pointer_at_offset(builder, scratch, offset),
                 None if callee.result_layout.byte_count() == 0 => {
                     let ty = builder.func.dfg.value_type(scratch);
@@ -139,7 +143,7 @@ impl BlockAbi {
                 }
                 None => {
                     return Err(CompilerError::InvalidFunction(
-                        "missing retained block result storage".into(),
+                        "missing internal call result storage".into(),
                     ));
                 }
             };
@@ -152,10 +156,51 @@ impl BlockAbi {
             args.push(scratch);
         }
         args.extend(next_state);
+        // The top-level block may cache a pure function call. Compare its
+        // declared inputs only, excluding the trailing hidden pointers.
+        if let Some(offset) = site.and_then(|s| s.memo_offset) {
+            let key = args
+                .iter()
+                .zip(layouts)
+                .map(|(&value, layout)| match layout.as_scalar() {
+                    Some(scalar) => memo::Input::Scalar(value, scalar),
+                    None => memo::Input::Buffer(value, layout.byte_count()),
+                })
+                .collect::<Vec<_>>();
+            let result = match output {
+                Some(ptr) => memo::Output::Buffer(ptr, callee.result_layout.byte_count()),
+                None => memo::Output::Scalar(
+                    callee
+                        .result_layout
+                        .as_scalar()
+                        .expect("memoized scalar function"),
+                ),
+            };
+            let scalar =
+                memo::Entry { offset, config }.emit(builder, scratch, &key, result, |b| {
+                    let call = b.ins().call(target, &args);
+                    b.inst_results(call).first().copied()
+                })?;
+            return Ok(match scalar {
+                Some(value) => ComputedValue::Scalar(value),
+                None => ComputedValue::Address(output.expect("buffered memo result")),
+            });
+        }
         let call = builder.ins().call(target, &args);
-        Ok(match output {
-            Some(pointer) => ComputedValue::Address(pointer),
-            None => ComputedValue::BlockResults(call),
+        Ok(match (output, callee.function) {
+            (Some(_), _) if callee.result_layout.byte_count() == 0 => {
+                zero_sized_computed_value(&callee.result_layout)
+            }
+            (Some(pointer), _) => ComputedValue::Address(pointer),
+            (None, Body::Block(_)) => ComputedValue::BlockResults(call),
+            (None, Body::Function(_)) => {
+                let value = builder.inst_results(call)[0];
+                let scalar = callee
+                    .result_layout
+                    .as_scalar()
+                    .expect("direct scalar function");
+                ComputedValue::Scalar(mask_value(builder, value, scalar))
+            }
         })
     }
 }
@@ -176,7 +221,7 @@ impl EntryBuffers {
         plan: &PlannedFunction<'_>,
         pointer_type: Type,
     ) -> Self {
-        let Some(abi) = &plan.block_abi else {
+        let Some(abi) = &plan.internal_abi else {
             let args = builder.block_params(entry);
             return Self {
                 output_pointer: args[1],

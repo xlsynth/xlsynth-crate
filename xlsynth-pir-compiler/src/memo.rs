@@ -13,8 +13,8 @@ use xlsynth_pir::ir::{NodePayload, Type};
 use xlsynth_pir::ir_utils::is_observable_effect_root;
 
 use crate::{
-    CompilerError, PlannedFunction, PlannedFunctions, batch, emit_nonoverlapping_memory_copy,
-    pointer_at_offset,
+    CompilerError, PlannedFunction, PlannedFunctions, ScalarLayout, batch,
+    emit_nonoverlapping_memory_copy, mask_value, pointer_at_offset,
 };
 
 // Bound storage per block and unrolling per map. Comparing inputs and
@@ -89,11 +89,8 @@ pub(super) fn plan(
         let Some(end) = offset.checked_add(bytes) else {
             continue;
         };
-        let call = cycle
-            .scratch_plan
-            .call_sites
-            .get_mut(&node)
-            .expect("planned call site");
+        // A direct scalar invoke needs no other per-call storage.
+        let call = cycle.scratch_plan.call_sites.entry(node).or_default();
         call.memo_offset = Some(offset);
         planned.scratch_byte_count = end;
         remaining -= bytes;
@@ -120,6 +117,20 @@ fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
         })
 }
 
+/// Scalar keys come directly from SSA. Buffers are compared byte for byte.
+#[derive(Clone, Copy)]
+pub(super) enum Input {
+    Scalar(Value, ScalarLayout),
+    Buffer(Value, usize),
+}
+
+/// A cached call either produces an SSA result or fills the caller's buffer.
+#[derive(Clone, Copy)]
+pub(super) enum Output {
+    Scalar(ScalarLayout),
+    Buffer(Value, usize),
+}
+
 impl Entry {
     /// Emit one lookup and advance to the next group. The entry layout is
     /// [valid | argument bytes in order | result bytes]. Equality includes
@@ -128,60 +139,103 @@ impl Entry {
         &mut self,
         b: &mut FunctionBuilder<'_>,
         scratch: Value,
-        args: &[(Value, usize)],
-        output: Value,
-        size: usize,
-        compute: impl FnOnce(&mut FunctionBuilder<'_>),
-    ) -> Result<(), CompilerError> {
+        args: &[Input],
+        output: Output,
+        compute: impl FnOnce(&mut FunctionBuilder<'_>) -> Option<Value>,
+    ) -> Result<Option<Value>, CompilerError> {
         let valid = pointer_at_offset(b, scratch, self.offset);
         self.offset += 1;
         let start = self.offset;
         // The entire entry starts zeroed, so even the first comparison is
         // safe. The valid bit distinguishes a cold entry from a zero key.
         let mut hit = b.ins().load(types::I8, MemFlags::new(), valid, 0);
-        for &(value, bytes) in args {
+        for &arg in args {
             let saved = pointer_at_offset(b, scratch, self.offset);
-            let equal = b.emit_small_memory_compare(
-                self.config,
-                IntCC::Equal,
-                value,
-                saved,
-                bytes as u64,
-                NonZeroU8::MIN,
-                NonZeroU8::MIN,
-                MemFlags::new(),
-            );
+            let equal = match arg {
+                Input::Scalar(value, layout) => {
+                    self.offset += layout.byte_count;
+                    let prev = b.ins().load(layout.clif_type(), MemFlags::new(), saved, 0);
+                    b.ins().icmp(IntCC::Equal, value, prev)
+                }
+                Input::Buffer(pointer, bytes) => {
+                    self.offset += bytes;
+                    b.emit_small_memory_compare(
+                        self.config,
+                        IntCC::Equal,
+                        pointer,
+                        saved,
+                        bytes as u64,
+                        NonZeroU8::MIN,
+                        NonZeroU8::MIN,
+                        MemFlags::new(),
+                    )
+                }
+            };
             hit = b.ins().band(hit, equal);
-            self.offset += bytes;
         }
         let result = pointer_at_offset(b, scratch, self.offset);
-        self.offset += size;
         let reuse = b.create_block();
         let miss = b.create_block();
         let done = b.create_block();
+        if let Output::Scalar(layout) = output {
+            b.append_block_param(done, layout.clif_type());
+        }
         b.ins().brif(hit, reuse, &[], miss, &[]);
         b.switch_to_block(reuse);
         b.seal_block(reuse);
-        emit_nonoverlapping_memory_copy(b, output, result, size)?;
-        b.ins().jump(done, &[]);
+        match output {
+            Output::Buffer(ptr, size) => {
+                self.offset += size;
+                emit_nonoverlapping_memory_copy(b, ptr, result, size)?;
+                b.ins().jump(done, &[]);
+            }
+            Output::Scalar(layout) => {
+                self.offset += layout.byte_count;
+                let cached = b.ins().load(layout.clif_type(), MemFlags::new(), result, 0);
+                b.ins().jump(done, &[cached.into()]);
+            }
+        }
 
         b.switch_to_block(miss);
         b.seal_block(miss);
         // A failed call returns from the cycle function before publishing
         // anything. The previous entry therefore remains consistent.
-        compute(b);
+        let computed = compute(b);
         let mut offset = start;
-        for &(value, bytes) in args {
+        for &arg in args {
             let saved = pointer_at_offset(b, scratch, offset);
-            emit_nonoverlapping_memory_copy(b, saved, value, bytes)?;
-            offset += bytes;
+            match arg {
+                Input::Scalar(value, layout) => {
+                    b.ins().store(MemFlags::new(), value, saved, 0);
+                    offset += layout.byte_count;
+                }
+                Input::Buffer(pointer, bytes) => {
+                    emit_nonoverlapping_memory_copy(b, saved, pointer, bytes)?;
+                    offset += bytes;
+                }
+            }
         }
-        emit_nonoverlapping_memory_copy(b, result, output, size)?;
+        let scalar = match output {
+            Output::Buffer(ptr, size) => {
+                emit_nonoverlapping_memory_copy(b, result, ptr, size)?;
+                None
+            }
+            Output::Scalar(layout) => {
+                let value =
+                    mask_value(b, computed.expect("direct call returns one scalar"), layout);
+                b.ins().store(MemFlags::new(), value, result, 0);
+                Some(value)
+            }
+        };
         let one = b.ins().iconst(types::I8, 1);
         b.ins().store(MemFlags::new(), one, valid, 0);
-        b.ins().jump(done, &[]);
+        if let Some(value) = scalar {
+            b.ins().jump(done, &[value.into()]);
+        } else {
+            b.ins().jump(done, &[]);
+        }
         b.switch_to_block(done);
         b.seal_block(done);
-        Ok(())
+        Ok(b.block_params(done).first().copied())
     }
 }

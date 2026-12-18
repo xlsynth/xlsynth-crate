@@ -321,11 +321,13 @@ fn mix(x: bits[129] id=1, y: bits[64] id=2) -> bits[64] {
         ir.push_str(
             r#"  ret result: bits[64] = add(v256, y, id=262)
 }
-top block dut(clk: clock, x: bits[129], y: bits[64], q: bits[64]) {
+top block dut(clk: clock, x: bits[129], y: bits[64], bias: bits[64], q: bits[64]) {
   x: bits[129] = input_port(name=x, id=263)
   y: bits[64] = input_port(name=y, id=264)
-  result: bits[64] = invoke(x, y, to_apply=mix, id=265)
-  q: () = output_port(result, name=q, id=266)
+  bias: bits[64] = input_port(name=bias, id=265)
+  result: bits[64] = invoke(x, y, to_apply=mix, id=266)
+  combined: bits[64] = xor(result, bias, id=267)
+  q: () = output_port(combined, name=q, id=268)
 }"#,
         );
         let package = Parser::new(&ir).parse_and_validate_package().unwrap();
@@ -334,21 +336,81 @@ top block dut(clk: clock, x: bits[129], y: bits[64], q: bits[64]) {
             assert_eq!(count, usize::from(!with_cover));
         }
         let mut instance = block.new_continuation(RegisterInit::AllZeros).unwrap();
-        for (high, y) in [(0, 1), (0, 1), (1, 1), (1, 3), (1, 3)] {
+        // Change an input outside the memo key so repeated arguments reach
+        // the call-site cache even when the block would otherwise be idle.
+        let keys = [
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (1, 3),
+            (1, 3),
+            (1, (1u64 << 63) | 3),
+        ];
+        for (bias, (high, y)) in (0u64..).zip(keys) {
             let mut bytes = [0; 17];
             bytes[16] = high;
             let x = IrValue::Bits(IrBits::from_le_bytes(129, &bytes).unwrap());
             let edge = instance
-                .tick(&[x, IrValue::make_ubits(64, y).unwrap()])
+                .tick(&[
+                    x,
+                    IrValue::make_ubits(64, y).unwrap(),
+                    IrValue::make_ubits(64, bias).unwrap(),
+                ])
                 .unwrap();
             if with_cover {
                 assert!(matches!(&edge.cover_counts[..], [hit] if hit.count == 1));
             }
-            let expected = (u64::from(high) << 63) + 257 * y;
+            let expected = (u64::from(high) << 63).wrapping_add(257u64.wrapping_mul(y)) ^ bias;
             assert_eq!(
                 instance.output(0).unwrap(),
                 IrValue::make_ubits(64, expected).unwrap()
             );
         }
+    }
+}
+
+#[test]
+fn memoized_scalar_argument_with_wide_result() {
+    let mut ir = String::from(
+        r#"package design
+fn expand(x: bits[5] id=1) -> bits[65] {
+  v0: bits[5] = identity(x, id=2)
+"#,
+    );
+    // Cross the memoization threshold while preserving x modulo 32.
+    for i in 1..=256 {
+        writeln!(ir, "  v{i}: bits[5] = add(v{}, x, id={})", i - 1, i + 2).unwrap();
+    }
+    ir.push_str(
+        r#"  zeros: bits[60] = literal(value=0, id=259)
+  ret result: bits[65] = concat(v256, zeros, id=260)
+}
+top block dut(clk: clock, x: bits[5], tag: bits[1], q: bits[65], t: bits[1]) {
+  x: bits[5] = input_port(name=x, id=261)
+  tag: bits[1] = input_port(name=tag, id=262)
+  result: bits[65] = invoke(x, to_apply=expand, id=263)
+  q: () = output_port(result, name=q, id=264)
+  t: () = output_port(tag, name=t, id=265)
+}"#,
+    );
+    let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+    let block = CompiledBlock::compile(&package, "dut").unwrap();
+    if let Some(count) = block.memoized_sites() {
+        assert_eq!(count, 1);
+    }
+    let mut instance = block.new_continuation(RegisterInit::AllZeros).unwrap();
+    for (i, x) in [1u8, 1, 17, 17, 0, 0].into_iter().enumerate() {
+        let tag = IrValue::bool(i % 2 != 0);
+        instance
+            .tick(&[IrValue::make_ubits(5, u64::from(x)).unwrap(), tag.clone()])
+            .unwrap();
+        let mut bytes = [0; 9];
+        bytes[7] = x << 4;
+        bytes[8] = x >> 4;
+        assert_eq!(
+            instance.output(0).unwrap(),
+            IrValue::Bits(IrBits::from_le_bytes(65, &bytes).unwrap())
+        );
+        assert_eq!(instance.output(1).unwrap(), tag);
     }
 }

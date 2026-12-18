@@ -54,19 +54,22 @@ the selected RAM updates and swaps the ordinary state buffers. A failed
 tick or a call to `settle` does neither. Snapshots combine the two kinds
 of storage in register preorder.
 
-Retained blocks with no events or checked callees take scalar inputs through
-64 bits by value and aggregate or wider inputs by address. A child with
-one or two nonempty scalar results returns them directly. A child with no
+Internal PIR functions and retained blocks with no events or checked callees
+take scalar inputs through 64 bits by value and wider or aggregate inputs by
+address. An internal function returns a nonempty scalar through 64 bits
+directly. A retained block returns up to two nonempty scalars directly,
+including any controls needed to detect conflicting writes. A block without
 results needs no result buffer. Other result shapes use a per-call buffer.
-The result count includes any controls needed at commit time to detect
-conflicting writes. These private calls omit the
-execution context and status check. They pass the scratch pointer only
-when the child or a descendant needs it.
+These private calls omit the execution context and status check. They pass
+the scratch pointer only when the callee or a descendant needs it.
 
-The public entrypoint and ordinary PIR functions keep the checked calling
-convention with an argument pointer table. Blocks with more than 64 native
-inputs (including packed state) also use this convention to bound native
-stack arguments. Each continuation shares one scratch buffer across calls.
+Public entry points keep the checked calling convention with an argument
+pointer table. Map and counted-loop bodies, foreign functions, and callees
+with more than 64 inputs (including packed state) also keep this convention.
+A function used by both a map and an ordinary invoke has one checked
+signature for both calls.
+
+Each continuation shares one scratch buffer across calls.
 It contains distinct regions for each compiled body's temporaries and each
 call site's argument and result storage, where needed. Repeated calls share
 the callee's temporaries. The convenience method `step` creates a new
