@@ -4335,6 +4335,7 @@ xlsynth-driver ir-fn-lean-check --target-dir target-lean --lean /path/to/lean \
 - `--target-dir <DIR>` and `--lean <PATH>` select the prepared target and Lean executable. Both are required.
 - `--proof <PATH>` is the required Lean module defining the theorem.
 - `--proof-theorem <NAME>` is the required Lean declaration name, including its namespace, such as `AdderProof.equivalent`.
+- `--model-jobs 1` (default) compiles `Generated.Lhs` and then `Generated.Rhs`. Use `--model-jobs 2` to compile the independent models concurrently with two Lean workers each. Allow four CPU cores and enough memory for both builds. Both must succeed before the checker builds `Target`.
 - `--reject-native-checks` allows only `propext`, `Classical.choice` and `Quot.sound` throughout the proof's dependencies. By default the verifier also accepts native Boolean checks that replay successfully.
 - `--proof-root <DIR>` resolves Lean module paths and defaults to the directory containing `--proof`.
 - `--proof-source <PATH>` supplies a project module imported by the proof or its dependencies. Repeat for each additional module. The checker supplies the [tactic library](../xlsynth-lean/README.md#using-the-tactic-library) when a proof imports `XlsynthTactics`.

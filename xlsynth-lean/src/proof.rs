@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
 use xlsynth_g8r::aig::GateFn;
 
 use crate::gate_fn::export_gate_fn_aag;
 use crate::ir_proof::FIXED_IR_PROOF_FILES;
-use crate::process::{resolve_lean_executable, run_lean_process};
-use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, write_file};
+use crate::process::{ProcessOutput, resolve_lean_executable, run_lean_process};
+use crate::support::{AIG_PROOF_SUPPORT, IR, IR_SUPPORT, Module, TOOLCHAIN_PATH, write_file};
 use crate::{InterfaceDirection, LeanError, LeanModuleName};
 
 mod block;
@@ -24,7 +25,9 @@ import UserProof
 example : Target.Equivalent := UserProof.equivalent
 "#;
 
-const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", "Target.lean", "Check.lean"];
+const TARGET_MODULE: &str = "Target.lean";
+const TARGET_ARTIFACTS: &[&str] = &["Lhs.aag", "Rhs.aag", TARGET_MODULE, "Check.lean"];
+const IR_MODELS: [&str; 2] = ["Generated/Lhs.lean", "Generated/Rhs.lean"];
 
 const TACTIC_SOURCES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/tactics.rs"));
 
@@ -45,7 +48,7 @@ impl LeanEquivalenceTarget {
         write_file(root, Path::new("Lhs.aag"), self.lhs_aag.as_bytes())?;
         write_file(root, Path::new("Rhs.aag"), self.rhs_aag.as_bytes())?;
         let target_source = target_source(self.input_count, self.output_count);
-        write_file(root, Path::new("Target.lean"), target_source.as_bytes())?;
+        write_file(root, Path::new(TARGET_MODULE), target_source.as_bytes())?;
         write_file(root, Path::new("Check.lean"), CHECK_SOURCE.as_bytes())
     }
 }
@@ -149,6 +152,24 @@ pub enum LeanIrAxiomPolicy {
     RejectNativeChecks,
 }
 
+/// How to compile the two generated IR models before building the target.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LeanIrModelCompilation {
+    /// Compile Lhs, then Rhs, using Lean's default thread count.
+    #[default]
+    Sequential,
+    /// Compile independent models concurrently with `-j2` per Lean process.
+    /// Both models must fit in memory together.
+    Parallel,
+}
+
+/// Model compilation and theorem verification settings for an IR proof.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LeanIrProofOptions {
+    pub axiom_policy: LeanIrAxiomPolicy,
+    pub model_compilation: LeanIrModelCompilation,
+}
+
 /// Captured diagnostics from a successful equivalence proof check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeanProofOutput {
@@ -163,6 +184,13 @@ pub struct LeanProofOutput {
     pub stderr: String,
 }
 
+impl LeanProofOutput {
+    fn append(&mut self, output: &ProcessOutput) {
+        self.stdout.push_str(&output.stdout);
+        self.stderr.push_str(&output.stderr);
+    }
+}
+
 /// A failed proof invocation with its available version and process
 /// diagnostics.
 #[derive(Debug, thiserror::Error)]
@@ -173,11 +201,10 @@ pub struct LeanProofFailure {
     pub error: Box<LeanError>,
     /// Version reported by Lean, if the version query succeeded.
     pub lean_version: Option<String>,
-    /// Combined standard output from completed compilation steps and the failed
-    /// process.
+    /// Standard output through the first failure in build order. If Lhs
+    /// fails, output from a concurrent Rhs build is omitted.
     pub stdout: String,
-    /// Combined standard error from completed compilation steps and the failed
-    /// process.
+    /// Standard error through the same first failure as `stdout`.
     pub stderr: String,
 }
 
@@ -249,17 +276,13 @@ pub fn run_equivalence_proof(
         .paths()
         .chain(TARGET_ARTIFACTS.iter().copied())
         .collect::<Vec<_>>();
-    let modules = AIG_PROOF_SUPPORT
-        .module_paths()
-        .chain(["Target.lean"])
-        .collect::<Vec<_>>();
     run_prepared_proof(
         lean_executable,
         target_root,
         ProofInputs::Aig(proof_sources),
         work_root,
         &artifacts,
-        &modules,
+        LeanIrModelCompilation::Sequential,
     )
 }
 
@@ -280,7 +303,7 @@ pub fn run_ir_function_equivalence_proof(
     )
 }
 
-/// Checks the named IR equivalence theorem and enforces the given axiom policy.
+/// Compiles the models sequentially and enforces the given IR axiom policy.
 pub fn run_ir_function_equivalence_proof_with_policy(
     lean_executable: &Path,
     target_root: &Path,
@@ -288,25 +311,41 @@ pub fn run_ir_function_equivalence_proof_with_policy(
     work_root: &Path,
     policy: LeanIrAxiomPolicy,
 ) -> Result<LeanProofOutput, LeanProofFailure> {
-    let proof_modules = [
-        "XlsynthLean/IRProof.lean",
-        "XlsynthLean/IRDecompose.lean",
-        "Generated/Lhs.lean",
-        "Generated/Rhs.lean",
-        "Target.lean",
-    ];
-    let modules = IR_SUPPORT
-        .module_paths()
-        .chain(proof_modules)
+    run_ir_function_equivalence_proof_with_options(
+        lean_executable,
+        target_root,
+        proof_sources,
+        work_root,
+        LeanIrProofOptions {
+            axiom_policy: policy,
+            ..Default::default()
+        },
+    )
+}
+
+/// Checks the named IR equivalence theorem with the selected model build mode
+/// and axiom policy. Parallel builds wait for both models and report the
+/// Lhs error if both fail.
+pub fn run_ir_function_equivalence_proof_with_options(
+    lean_executable: &Path,
+    target_root: &Path,
+    proof_sources: &LeanIrProofSources,
+    work_root: &Path,
+    options: LeanIrProofOptions,
+) -> Result<LeanProofOutput, LeanProofFailure> {
+    let artifacts = IR_SUPPORT
+        .paths()
+        .chain(IR_MODELS)
+        .chain([TARGET_MODULE])
+        .chain(FIXED_IR_PROOF_FILES.iter().map(|&(path, _)| path))
         .collect::<Vec<_>>();
-    let artifacts = IR_SUPPORT.paths().chain(proof_modules).collect::<Vec<_>>();
     run_prepared_proof(
         lean_executable,
         target_root,
-        ProofInputs::Ir(proof_sources, policy),
+        ProofInputs::Ir(proof_sources, options.axiom_policy),
         work_root,
         &artifacts,
-        &modules,
+        options.model_compilation,
     )
 }
 
@@ -325,7 +364,7 @@ fn run_prepared_proof(
     proof_sources: ProofInputs<'_>,
     work_root: &Path,
     artifacts: &[&str],
-    modules: &[&str],
+    model_compilation: LeanIrModelCompilation,
 ) -> Result<LeanProofOutput, LeanProofFailure> {
     let lean_executable = resolve_lean_executable(lean_executable)?;
     let work_root = absolute_path(work_root)?;
@@ -334,23 +373,21 @@ fn run_prepared_proof(
         ProofInputs::Aig(_) => &[][..],
         ProofInputs::Ir(..) => FIXED_IR_PROOF_FILES,
     };
-    copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
+    let deferred = copy_prepared_target(target_root, &work_root, artifacts, fixed_files)?;
     run_with_diagnostics(&lean_executable, &work_root, |result| {
-        let generated_modules = modules.iter().map(PathBuf::from).collect::<Vec<_>>();
-        for relative in &generated_modules {
-            compile_module(
-                &lean_executable,
-                &work_root,
-                relative,
-                "generated target compilation",
-                result,
-            )?;
-        }
+        let generated_modules = compile_target(
+            &lean_executable,
+            &work_root,
+            proof_sources,
+            model_compilation,
+            result,
+        )?;
         check_proof_against_target(
             &lean_executable,
             &work_root,
             &generated_modules,
             proof_sources,
+            deferred,
             result,
         )
     })
@@ -387,15 +424,33 @@ fn check_proof_against_target(
     work: &Path,
     target_modules: &[PathBuf],
     proof_sources: ProofInputs<'_>,
+    deferred: DeferredProofLibraries,
     result: &mut LeanProofOutput,
 ) -> Result<(), LeanError> {
     let ir_selection = match proof_sources {
         ProofInputs::Aig(_) => None,
         ProofInputs::Ir(ir, policy) => Some((&ir.theorem, policy)),
     };
-    let target_objects = read_compiled_modules(work, target_modules)?;
+    let mut target_objects = read_compiled_modules(work, target_modules)?;
     let mut proof_modules = stage_proof_sources(proof_sources, work, target_modules)?;
-    for relative in order_proof_modules(lean, work, &mut proof_modules, target_modules)? {
+    let order = order_proof_modules(
+        lean,
+        work,
+        &mut proof_modules,
+        target_modules,
+        deferred.sources,
+    )?;
+    if !order.libraries.is_empty() {
+        compile_ir_libraries(
+            lean,
+            work,
+            order.libraries,
+            &deferred.toolchain_pin,
+            &mut target_objects,
+            result,
+        )?;
+    }
+    for relative in order.modules {
         compile_module(lean, work, &relative, "user proof compilation", result)?;
     }
     verify_compiled_proof(
@@ -406,6 +461,103 @@ fn check_proof_against_target(
         ir_selection,
         result,
     )
+}
+
+/// Builds the support modules, the IR models (if any), then their target.
+fn compile_target(
+    lean: &Path,
+    root: &Path,
+    inputs: ProofInputs<'_>,
+    mode: LeanIrModelCompilation,
+    result: &mut LeanProofOutput,
+) -> Result<Vec<PathBuf>, LeanError> {
+    let (support, model_compilation) = match inputs {
+        ProofInputs::Aig(_) => (AIG_PROOF_SUPPORT, None),
+        ProofInputs::Ir(..) => (IR_SUPPORT, Some(mode)),
+    };
+    let compile = |path: &str, flags: &[&str]| {
+        run_module_compilation(
+            lean,
+            root,
+            Path::new(path),
+            "generated target compilation",
+            flags,
+        )
+    };
+    let mut modules = Vec::new();
+    for path in support.module_paths() {
+        result.append(&compile(path, &[])?);
+        modules.push(PathBuf::from(path));
+    }
+    if let Some(mode) = model_compilation {
+        match mode {
+            LeanIrModelCompilation::Sequential => {
+                for path in IR_MODELS {
+                    result.append(&compile(path, &[])?);
+                }
+            }
+            LeanIrModelCompilation::Parallel => {
+                let [lhs, rhs] = IR_MODELS;
+                let flags = ["-j2"];
+                thread::scope(|scope| -> Result<(), LeanError> {
+                    let left = thread::Builder::new()
+                        .spawn_scoped(scope, || compile(lhs, &flags))
+                        .map_err(|source| LeanError::Io {
+                            operation: "starting model compilation thread",
+                            path: root.join(lhs),
+                            source,
+                        })?;
+                    let right = compile(rhs, &flags);
+                    // Wait for both processes before propagating either
+                    // failure. Keep the same diagnostic order as a sequential
+                    // build.
+                    let left = left
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    result.append(&left?);
+                    result.append(&right?);
+                    Ok(())
+                })?;
+            }
+        }
+        modules.extend(IR_MODELS.map(PathBuf::from));
+    }
+    result.append(&compile(TARGET_MODULE, &[])?);
+    modules.push(PathBuf::from(TARGET_MODULE));
+    Ok(modules)
+}
+
+/// Discovery selects libraries, but no files from the proof directory can
+/// supply their trusted inputs. Use the original IR module and toolchain pin.
+fn compile_ir_libraries(
+    lean: &Path,
+    work_root: &Path,
+    libraries: &[Module],
+    toolchain: &[u8],
+    target_objects: &mut BTreeMap<PathBuf, Vec<u8>>,
+    result: &mut LeanProofOutput,
+) -> Result<(), LeanError> {
+    let build = tempfile::tempdir().map_err(LeanError::TemporaryDirectory)?;
+    let root = build.path();
+    write_file(root, Path::new(TOOLCHAIN_PATH), toolchain)?;
+    for (path, bytes) in target_objects.iter() {
+        if path.starts_with("XlsynthLean") {
+            write_file(root, path, bytes)?;
+        }
+    }
+    let mut modules = Vec::new();
+    for &(name, source) in libraries {
+        let path = Path::new(name);
+        write_file(root, path, source)?;
+        compile_module(lean, root, path, "IR proof library compilation", result)?;
+        modules.push(path.to_path_buf());
+    }
+    let objects = read_compiled_modules(root, &modules)?;
+    for (path, bytes) in &objects {
+        write_file(work_root, path, bytes)?;
+    }
+    target_objects.extend(objects);
+    Ok(())
 }
 
 /// Reads the public .olean and any split module parts that Lean emitted.
@@ -495,8 +647,7 @@ fn verify_compiled_proof(
         }
     }
     let output = run_lean_process(lean, root, &[], "equivalence check", &args)?;
-    result.stdout.push_str(&output.stdout);
-    result.stderr.push_str(&output.stderr);
+    result.append(&output);
     if output.stdout.lines().last() != Some("xlsynth: verified UserProof.equivalent") {
         return Err(LeanError::Protocol(
             "equivalence verifier exited without confirming the root theorem".into(),
@@ -576,13 +727,22 @@ fn prepare_empty_work_directory(root: &Path) -> Result<(), LeanError> {
     Ok(())
 }
 
-/// Copies only the fixed artifacts for the selected target kind.
+/// Inputs for trusted libraries that may be compiled after proof discovery.
+/// Block proofs have no deferred libraries because the spec may import them.
+#[derive(Default)]
+struct DeferredProofLibraries {
+    sources: &'static [Module],
+    toolchain_pin: Vec<u8>,
+}
+
+/// Capture the toolchain pin before Lean sees any candidate sources.
 fn copy_prepared_target(
     source_root: &Path,
     work_root: &Path,
     artifacts: &[&str],
-    fixed_files: &[(&str, &[u8])],
-) -> Result<(), LeanError> {
+    fixed_files: &'static [Module],
+) -> Result<DeferredProofLibraries, LeanError> {
+    let mut toolchain = Vec::new();
     for relative in artifacts {
         if let Some((_, contents)) = fixed_files.iter().find(|(path, _)| path == relative) {
             write_file(work_root, Path::new(relative), contents)?;
@@ -595,8 +755,14 @@ fn copy_prepared_target(
             source,
         })?;
         write_file(work_root, Path::new(relative), &contents)?;
+        if *relative == TOOLCHAIN_PATH {
+            toolchain = contents;
+        }
     }
-    Ok(())
+    Ok(DeferredProofLibraries {
+        sources: fixed_files,
+        toolchain_pin: toolchain,
+    })
 }
 
 /// Stages the declared modules and generates the fixed root theorem.
@@ -796,23 +962,39 @@ fn stage_tactics(
     Ok(available)
 }
 
-/// Append imported tactics to the replay list, keeping the IR entry first.
-/// Return the separate dependency order needed for compilation.
+/// The checker builds the trusted libraries in isolation, then compiles the
+/// declared proof modules in dependency order.
+struct ProofOrder {
+    libraries: &'static [Module],
+    modules: Vec<PathBuf>,
+}
+
+/// Order every declared proof module, including helpers the entry does not
+/// import. An import of a fixed library requires all earlier libraries too.
+/// Append other tactics to the replay list, keeping the IR entry first.
 fn order_proof_modules(
     lean_executable: &Path,
     work_root: &Path,
     proof_modules: &mut Vec<PathBuf>,
     generated_modules: &[PathBuf],
-) -> Result<Vec<PathBuf>, LeanError> {
+    libraries: &'static [Module],
+) -> Result<ProofOrder, LeanError> {
     let canonical_root = fs::canonicalize(work_root).map_err(|source| LeanError::Io {
         operation: "canonicalizing proof work directory",
         path: work_root.to_path_buf(),
         source,
     })?;
     let mut proof_set = proof_modules.iter().cloned().collect::<BTreeSet<_>>();
-    let generated_set = generated_modules.iter().cloned().collect::<BTreeSet<_>>();
+    // Keep target libraries out of proof replay even when they have
+    // only been staged as source.
+    let generated_set = generated_modules
+        .iter()
+        .cloned()
+        .chain(libraries.iter().map(|(path, _)| PathBuf::from(path)))
+        .collect::<BTreeSet<_>>();
     let mut available = stage_tactics(work_root, &generated_set)?;
     let mut pending = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+    let mut required = 0;
     let mut next = 0;
     while let Some(relative) = proof_modules.get(next).cloned() {
         next += 1;
@@ -844,6 +1026,11 @@ fn order_proof_modules(
             }
             if proof_set.contains(dependency) {
                 dependencies.insert(dependency.to_path_buf());
+            } else if let Some(i) = libraries
+                .iter()
+                .position(|(p, _)| Path::new(p) == dependency)
+            {
+                required = required.max(i + 1);
             } else if !generated_set.contains(dependency) {
                 return Err(LeanError::InvalidProofSources(format!(
                     "{} imports undeclared proof module {}",
@@ -878,7 +1065,10 @@ fn order_proof_modules(
             ordered.push(module);
         }
     }
-    Ok(ordered)
+    Ok(ProofOrder {
+        libraries: &libraries[..required],
+        modules: ordered,
+    })
 }
 
 /// Compiles one module and appends its diagnostics to the successful-run
@@ -890,18 +1080,34 @@ fn compile_module(
     operation: &'static str,
     result: &mut LeanProofOutput,
 ) -> Result<(), LeanError> {
+    result.append(&run_module_compilation(
+        lean_executable,
+        work_root,
+        relative,
+        operation,
+        &[],
+    )?);
+    Ok(())
+}
+
+/// Runs Lean for a single module, keeping its diagnostics local to the build.
+fn run_module_compilation(
+    lean_executable: &Path,
+    work_root: &Path,
+    relative: &Path,
+    operation: &'static str,
+    flags: &[&str],
+) -> Result<ProcessOutput, LeanError> {
     let source = work_root.join(relative);
-    let args = vec![
+    let mut args = flags.iter().map(OsString::from).collect::<Vec<_>>();
+    args.extend([
         OsString::from("-R"),
         work_root.as_os_str().to_os_string(),
         OsString::from("-o"),
         source.with_extension("olean").into_os_string(),
         source.into_os_string(),
-    ];
-    let output = run_lean_process(lean_executable, work_root, &[work_root], operation, &args)?;
-    result.stdout.push_str(&output.stdout);
-    result.stderr.push_str(&output.stderr);
-    Ok(())
+    ]);
+    run_lean_process(lean_executable, work_root, &[work_root], operation, &args)
 }
 
 /// Checks ordered port metadata before performing any proof I/O.
@@ -972,6 +1178,48 @@ mod tests {
         verify_compiled_proof, write_file,
     };
 
+    #[cfg(feature = "lean-tests")]
+    #[test]
+    fn delayed_ir_library_build_uses_the_captured_module_and_toolchain() {
+        let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pin = root.join(super::TOOLCHAIN_PATH);
+        let ir = Path::new("XlsynthLean/IR.lean");
+        let mut output = LeanProofOutput {
+            lean_version: String::new(),
+            native_checks_replayed: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        crate::support::write_toolchain(root).unwrap();
+        let toolchain = std::fs::read(&pin).unwrap();
+        let source = br#"def capturedPin := include_str "../lean-toolchain""#;
+        write_file(root, ir, source).unwrap();
+        compile_module(&lean, root, ir, "compiling test fixture", &mut output).unwrap();
+        let mut objects = read_compiled_modules(root, &[ir.to_path_buf()]).unwrap();
+
+        // Neither file is available after discovery.
+        let ir_object = root.join(ir.with_extension("olean"));
+        std::fs::remove_file(&ir_object).unwrap();
+        std::fs::remove_file(&pin).unwrap();
+        let library = br#"import XlsynthLean.IR
+example : capturedPin = (include_str "../lean-toolchain") := rfl
+"#;
+        super::compile_ir_libraries(
+            &lean,
+            root,
+            &[("XlsynthLean/IRProof.lean", library)],
+            &toolchain,
+            &mut objects,
+            &mut output,
+        )
+        .unwrap();
+        assert!(objects.contains_key(Path::new("XlsynthLean/IRProof.olean")));
+        assert!(!ir_object.exists());
+        assert!(!pin.exists());
+    }
+
     #[test]
     fn theorem_selector_accepts_names_and_rejects_lean_expressions() {
         for name in ["equivalent", "Adder.Proofs.eq'", "Adder.eq₁"] {
@@ -1000,12 +1248,15 @@ mod tests {
         write_file(root, Path::new("Helper.lean"), b"import XlsynthTactics\n").unwrap();
         // One bundled module is also an explicitly supplied proof helper.
         super::stage_tactics(root, &Default::default()).unwrap();
-        let mut replay = vec![
+        let supplied = [
             "Entry.lean".into(),
             "Helper.lean".into(),
             "XlsynthTactics/KernelRfl.lean".into(),
         ];
-        order_proof_modules(&lean, root, &mut replay, &[]).unwrap();
+        // AIG proofs replay the IR tactics along with the other helpers.
+        let mut replay = supplied.to_vec();
+        let order = order_proof_modules(&lean, root, &mut replay, &[], &[]).unwrap();
+        assert!(order.libraries.is_empty());
 
         // A module omitted from replay would be treated as a trusted import.
         assert_eq!(replay[0], Path::new("Entry.lean"));
@@ -1019,6 +1270,22 @@ mod tests {
         for module in ["IR", "IRProof", "IRDecompose"] {
             assert!(replay.contains(&PathBuf::from(format!("XlsynthLean/{module}.lean"))));
         }
+
+        // The same imports in an IR proof select both deferred libraries
+        // for isolated compilation. All other tactics still undergo replay.
+        let mut expected_ir_replay = replay;
+        expected_ir_replay.retain(|path| !path.starts_with("XlsynthLean"));
+        let mut replay = supplied.to_vec();
+        let order = order_proof_modules(
+            &lean,
+            root,
+            &mut replay,
+            &[super::IR.0.into()],
+            super::FIXED_IR_PROOF_FILES,
+        )
+        .unwrap();
+        assert_eq!(order.libraries.len(), 2);
+        assert_eq!(replay, expected_ir_replay);
     }
 
     #[test]
@@ -1047,7 +1314,7 @@ mod tests {
     fn verify_compiled_fixture(
         target: &str,
         replacement: Option<&str>,
-        proof: &str,
+        modules: &[(&str, &str)],
     ) -> Result<(), LeanError> {
         let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
         let dir = tempfile::tempdir().unwrap();
@@ -1065,19 +1332,17 @@ mod tests {
         };
 
         compile("Target.lean", target).unwrap();
-        let original = read_compiled_modules(root, &["Target.lean".into()]).unwrap();
+        let original = read_compiled_modules(root, &["Target.lean".into()])
+            .unwrap_or_else(|error| panic!("reading compiled target {target}: {error}"));
         if let Some(replacement) = replacement {
             compile("Target.lean", replacement).unwrap();
         }
-        compile("UserProof.lean", proof).unwrap();
-        verify_compiled_proof(
-            &lean,
-            root,
-            original,
-            &["UserProof.lean".into()],
-            None,
-            &mut output,
-        )
+        let mut paths = Vec::new();
+        for &(name, source) in modules {
+            compile(name, source).unwrap();
+            paths.push(name.into());
+        }
+        verify_compiled_proof(&lean, root, original, &paths, None, &mut output)
     }
 
     #[cfg(feature = "lean-tests")]
@@ -1087,7 +1352,10 @@ mod tests {
         let failure = verify_compiled_fixture(
             "axiom premise : True\nabbrev Target.Equivalent := (fun _ : True => True) premise",
             None,
-            "import Target\ntheorem UserProof.equivalent : True := True.intro",
+            &[(
+                "UserProof.lean",
+                "import Target\ntheorem UserProof.equivalent : True := True.intro",
+            )],
         )
         .unwrap_err();
         assert!(
@@ -1099,25 +1367,45 @@ mod tests {
     #[cfg(feature = "lean-tests")]
     #[test]
     fn rejects_a_precompiled_proof_for_a_different_target() {
-        // Its declared type has the correct name, but its proof body only
-        // typechecks against the second definition of Target.Equivalent.
-        let failure = verify_compiled_fixture(
-            "abbrev Target.Equivalent : Prop := (0 : Nat) = 1",
-            Some("abbrev Target.Equivalent : Prop := (0 : Nat) = 0"),
-            "import Target\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
-        )
-        .unwrap_err();
-        assert!(
-            matches!(
-                &failure,
-                LeanError::ProcessFailed {
-                    operation: "equivalence check",
-                    stderr,
-                    ..
-                } if stderr.contains("while replaying declaration 'UserProof.equivalent'")
-                    && stderr.contains("declaration type mismatch")
+        let target = |root_rhs: u32, helper_rhs: u32| {
+            format!(
+                "abbrev Target.Equivalent : Prop := (0 : Nat) = {root_rhs}\n\
+                 abbrev Target.Other : Prop := (0 : Nat) = {helper_rhs}"
+            )
+        };
+        let matching = target(0, 0);
+        let modules = [
+            (
+                "Helper.lean",
+                "import Target\ntheorem Helper.unused : Target.Other := rfl",
             ),
-            "unexpected error: {failure}"
-        );
+            (
+                "UserProof.lean",
+                "import Helper\ntheorem UserProof.equivalent : Target.Equivalent := rfl",
+            ),
+        ];
+        verify_compiled_fixture(&matching, None, &modules).unwrap();
+
+        // The declaration names match in every target. Replay must check even
+        // imported declarations that the selected theorem does not depend on.
+        for (original, declaration) in [
+            (target(1, 0), "UserProof.equivalent"),
+            (target(0, 1), "Helper.unused"),
+        ] {
+            let failure = verify_compiled_fixture(&original, Some(&matching), &modules)
+                .expect_err("accepted a proof compiled against a different target");
+            let context = format!("while replaying declaration '{declaration}'");
+            assert!(
+                matches!(
+                    &failure,
+                    LeanError::ProcessFailed {
+                        operation: "equivalence check",
+                        stderr,
+                        ..
+                    } if stderr.contains(&context) && stderr.contains("declaration type mismatch")
+                ),
+                "expected a replay failure for {declaration}, got: {failure}"
+            );
+        }
     }
 }

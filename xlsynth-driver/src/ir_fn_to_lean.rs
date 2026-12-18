@@ -41,7 +41,7 @@ pub fn command() -> Command {
 
 pub fn handle(matches: &ArgMatches) -> Result<(), String> {
     let path = matches.get_one::<PathBuf>("ir").expect("required path");
-    let package = parse_package(path)?;
+    let package = parse_package(&mut read_parser(path)?)?;
     let module = LeanModuleName::new(matches.get_one::<String>("module").expect("module default"))
         .map_err(|e| e.to_string())?;
     let function = export_ir_function(
@@ -91,12 +91,25 @@ pub fn prepare_command() -> Command {
 }
 
 pub fn handle_prepare(matches: &ArgMatches) -> Result<(), String> {
-    let lhs = parse_package(matches.get_one::<PathBuf>("lhs").expect("required lhs"))?;
-    let rhs = parse_package(matches.get_one::<PathBuf>("rhs").expect("required rhs"))?;
+    // Read each input in order, even when the paths match (e.g. a pipe).
+    // Identical text needs only one parse and verification. Release the large
+    // source buffers before exporting either independently selected top.
+    let (lhs, rhs) = {
+        let mut left = read_parser(matches.get_one::<PathBuf>("lhs").expect("required lhs"))?;
+        let lhs = parse_package(&mut left)?;
+        let mut right = read_parser(matches.get_one::<PathBuf>("rhs").expect("required rhs"))?;
+        let rhs = if left.source() == right.source() {
+            None
+        } else {
+            drop(left);
+            Some(parse_package(&mut right)?)
+        };
+        (lhs, rhs)
+    };
     prepare_ir_function_equivalence_target(
         &lhs,
         matches.get_one::<String>("lhs-top").map(String::as_str),
-        &rhs,
+        rhs.as_ref().unwrap_or(&lhs),
         matches.get_one::<String>("rhs-top").map(String::as_str),
     )
     .and_then(|target| {
@@ -109,10 +122,14 @@ pub fn handle_prepare(matches: &ArgMatches) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-fn parse_package(path: &Path) -> Result<Package, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-    Parser::new(&text)
+fn read_parser(path: &Path) -> Result<Parser, String> {
+    std::fs::read_to_string(path)
+        .map(Parser::from_string)
+        .map_err(|e| format!("reading {}: {e}", path.display()))
+}
+
+fn parse_package(parser: &mut Parser) -> Result<Package, String> {
+    parser
         .parse_and_validate_package()
         .map_err(|e| e.to_string())
 }

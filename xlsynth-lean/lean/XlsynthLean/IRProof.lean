@@ -1,8 +1,12 @@
 -- SPDX-License-Identifier: Apache-2.0
 import XlsynthLean.IR
 import Std.Tactic.BVDecide
-import Lean
+import Lean.Elab.Tactic.Basic
+import Lean.Elab.Tactic.ElabTerm
+import Lean.Elab.Command
 import Lean.Meta.Native
+import Lean.Meta.Transform
+import Lean.Util.CollectAxioms
 
 /-! Tactics for unfolding exported XLS functions and simplifying their word-level operations.
 `#check_ir_axioms` audits the axioms used by a completed theorem and replays native Boolean checks. -/

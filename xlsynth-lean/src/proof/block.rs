@@ -9,9 +9,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::{
-    LeanIrAxiomPolicy, LeanIrProofSources, LeanProofFailure, LeanProofOutput, LeanTheoremName,
-    ProofInputs, absolute_path, check_proof_against_target, compile_module, copy_source,
-    order_proof_modules, prepare_empty_work_directory, proof_module_name, run_with_diagnostics,
+    DeferredProofLibraries, LeanIrAxiomPolicy, LeanIrProofSources, LeanProofFailure,
+    LeanProofOutput, LeanTheoremName, ProofInputs, absolute_path, check_proof_against_target,
+    compile_module, copy_source, order_proof_modules, prepare_empty_work_directory,
+    proof_module_name, run_with_diagnostics,
 };
 use crate::LeanError;
 use crate::ir_proof::FIXED_IR_PROOF_FILES;
@@ -84,7 +85,8 @@ pub(crate) fn check_block_proof(
         for relative in &spec {
             copy_source(spec_dir.join(relative), &work, relative)?;
         }
-        for relative in order_proof_modules(&lean, &work, &mut spec, &target_modules)? {
+        let order = order_proof_modules(&lean, &work, &mut spec, &target_modules, &[])?;
+        for relative in order.modules {
             compile_module(&lean, &work, &relative, "spec compilation", result)?;
         }
         target_modules.extend(spec);
@@ -110,6 +112,7 @@ pub(crate) fn check_block_proof(
             &work,
             &target_modules,
             ProofInputs::Ir(&sources, LeanIrAxiomPolicy::ReplayNativeChecks),
+            DeferredProofLibraries::default(),
             result,
         )
     })

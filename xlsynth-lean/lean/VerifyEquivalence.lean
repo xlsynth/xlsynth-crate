@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: Apache-2.0
 
-import Lean
+import Lean.Util.CollectAxioms
 import Lean.Meta.Native
 import Lean.Replay
 
@@ -17,21 +17,38 @@ private def requireOrigin (env : Environment) (decl moduleName : Name) : IO Unit
   unless env.header.modules[index.toNat]?.any (·.module == moduleName) do
     throw <| IO.userError s!"{decl} must be declared by module {moduleName}"
 
+private def target : Import := { module := `Target }
+
+/-- Finish one of the verifier's two imports from the state just after Target.
+Both environments start with the same Target dependency closure. Traverse the
+remaining roots independently so the replay environment never inherits proof
+declarations or their module indices. Both environments refer to the same
+mapped regions, which stay mapped until this verifier process exits. -/
+private def importWithTarget (base : ImportState) (rest : Array Import) : IO Environment := do
+  for imp in rest do
+    if imp.module matches .anonymous then
+      throw <| IO.userError "import failed, trying to import module with anonymous name"
+  withImporting do
+    let (_, state) ← (importModulesCore rest).run base
+    finalizeImport state (#[target] ++ rest) {} (leakEnv := false) (loadExts := false)
+
 /-- Recheck the proof modules against their trusted imports, excluding the
 previously elaborated user declarations from the starting kernel environment. -/
-private def replayProof (env : Environment) (proofModules : List Name) : IO Environment := do
-  let mut imports : Array Import := #[{ module := `Target }]
+private def replayProof (base : ImportState) (env : Environment)
+    (proofModules : List Name) : IO Environment := do
+  let mut imports : Array Import := #[]
   let mut constants : Std.HashMap Name ConstantInfo := {}
   for name in proofModules do
     let some index := env.getModuleIdx? name
       | throw <| IO.userError s!"missing proof module {name}"
     let data := env.header.moduleData[index.toNat]!
     for dep in data.imports do
-      unless proofModules.contains dep.module || imports.any (·.module == dep.module) do
+      unless dep.module == target.module || proofModules.contains dep.module ||
+          imports.any (·.module == dep.module) do
         imports := imports.push dep
     for ci in data.constants do
       constants := constants.insert ci.name ci
-  let trusted ← importModules imports {} (loadExts := false)
+  let trusted ← importWithTarget base imports
   for name in proofModules do
     if (trusted.getModuleIdx? name).isSome then
       throw <| IO.userError s!"trusted imports depend on proof module {name}"
@@ -72,13 +89,14 @@ def main (args : List String) : IO Unit := do
     | _ => throw <| IO.userError "expected aig, or an IR mode followed by a theorem and its defining module"
   let builtin ← getBuiltinSearchPath (← getBuildDir)
   searchPathRef.set (builtin ++ [System.FilePath.mk root])
-  let env ← importModules #[{ module := `Target }, { module := `UserProof }] {} (loadExts := false)
+  let (_, base) ← withImporting (importModulesCore #[target]).run
+  let env ← importWithTarget base #[{ module := `UserProof }]
   let theoremName := `UserProof.equivalent
   let targetName := `Target.Equivalent
   requireOrigin env targetName `Target
   requireOrigin env theoremName `UserProof
   let imported := (modules.map String.toName).filter fun name => (env.getModuleIdx? name).isSome
-  let checked ← replayProof env (`UserProof :: imported)
+  let checked ← replayProof base env (`UserProof :: imported)
   let some (.thmInfo thm) := checked.toKernelEnv.find? theoremName
     | throw <| IO.userError s!"expected a theorem named {theoremName}"
   -- We generate this wrapper. Require its literal reference to the original

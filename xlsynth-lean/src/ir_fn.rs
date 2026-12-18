@@ -6,18 +6,18 @@
 //! Each function has local lets for its computations and refers to callees by
 //! name.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
 use xlsynth_pir::ir::{
-    Binop, Fn as IrFn, FunctionType, NaryOp, Node, NodePayload as P, NodeRef, Package,
-    PackageMember, Type, Unop,
+    Binop, Fn as IrFn, FunctionType, NaryOp, Node, NodePayload as P, NodeRef, Package, Type, Unop,
 };
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir_utils::compact_and_toposort_in_place;
-use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::ir_utils::compact_and_toposort;
+use xlsynth_pir::ir_verify::verify_functions;
 
 use crate::local_expr::{
     LeanOperand, LocalRenderer, RenderError, bit_width, write_body_elaboration_limits,
@@ -132,35 +132,25 @@ pub fn export_ir_function(
 
 /// Checks and normalizes reachable helpers in Lean declaration order. The
 /// enclosing exporter can inspect their signatures and size its module first.
-pub(crate) fn prepare_function_defs(
-    package: &Package,
+pub(crate) fn prepare_function_defs<'pkg>(
+    package: &'pkg Package,
     roots: &[&str],
-) -> Result<Vec<IrFn>, LeanError> {
+) -> Result<Vec<Cow<'pkg, IrFn>>, LeanError> {
     let functions =
         reachable_functions_in_dependency_order(package, roots).map_err(LeanError::InvalidIr)?;
-    let mut reachable = Package {
-        name: package.name.clone(),
-        file_table: package.file_table.clone(),
-        members: Vec::with_capacity(functions.len()),
-        top: None,
-    };
+    let mut prepared = Vec::with_capacity(functions.len());
     for f in functions {
         for node in &f.nodes {
             check_supported(f, node)?;
         }
-        let mut f = f.clone();
-        compact_and_toposort_in_place(&mut f).map_err(LeanError::InvalidIr)?;
-        reachable.members.push(PackageMember::Function(f));
+        prepared.push(compact_and_toposort(f).map_err(LeanError::InvalidIr)?);
     }
-    verify_package(&reachable).map_err(|e| LeanError::InvalidIr(e.to_string()))?;
-    let mut prepared = Vec::with_capacity(reachable.members.len());
-    for member in reachable.members {
-        if let PackageMember::Function(mut f) = member {
-            if f.nodes.iter().any(|n| n.payload.is_extension_op()) {
-                desugar_extensions_in_fn(&mut f)
-                    .map_err(|e| LeanError::InvalidIr(e.to_string()))?;
-            }
-            prepared.push(f);
+    let reachable: Vec<_> = prepared.iter().map(Cow::as_ref).collect();
+    verify_functions(&reachable).map_err(|e| LeanError::InvalidIr(e.to_string()))?;
+    for f in &mut prepared {
+        if f.nodes.iter().any(|n| n.payload.is_extension_op()) {
+            desugar_extensions_in_fn(f.to_mut())
+                .map_err(|e| LeanError::InvalidIr(e.to_string()))?;
         }
     }
     Ok(prepared)
@@ -547,6 +537,40 @@ top fn f(x: bits[8] id=3) -> bits[8][65] {
         let name = LeanModuleName::new("Limits").unwrap();
         let module = export_ir_function(&pkg, None, &name).unwrap();
         assert!(!module.lean_source().contains("set_option maxRecDepth"));
+    }
+
+    #[test]
+    fn preparation_borrows_unchanged_helpers_and_lowers_extensions_privately() {
+        // Lowering extended assigns local IDs 5 and 6, which plain already
+        // uses. Check package-wide uniqueness before creating those nodes.
+        let mut package = Parser::new(
+            r#"package mixed
+fn plain(x: bits[8] id=5) -> bits[8] {
+  ret copy: bits[8] = identity(x, id=6)
+}
+fn extended(y: bits[8] id=3) -> bits[4] {
+  ret encoded: bits[4] = ext_prio_encode(y, lsb_prio=false, id=4)
+}
+fn unused(z: bits[8] id=1) -> bits[8] {
+  ret copy: bits[8] = identity(z, id=2)
+}"#,
+        )
+        .parse_and_validate_package()
+        .unwrap();
+        package.get_fn_mut("unused").unwrap().ret_node_ref = None;
+        let before = format!("{package:?}");
+        let prepared = prepare_function_defs(&package, &["plain", "extended"]).unwrap();
+        assert_eq!(prepared.len(), 2);
+        let plain = prepared.iter().find(|f| f.name == "plain").unwrap();
+        assert!(std::ptr::eq(
+            plain.as_ref(),
+            package.get_fn("plain").unwrap()
+        ));
+        let extended = prepared.iter().find(|f| f.name == "extended").unwrap();
+        assert!(matches!(extended, Cow::Owned(_)));
+        assert!(!extended.nodes.iter().any(|n| n.payload.is_extension_op()));
+        assert_eq!(format!("{package:?}"), before);
+        assert!(prepare_function_defs(&package, &["unused"]).is_err());
     }
 
     #[test]

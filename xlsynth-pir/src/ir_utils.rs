@@ -6,6 +6,7 @@ use crate::IrValue;
 use crate::ir::{self, Binop, Fn, NaryOp, Node, NodeGraph, NodePayload, NodeRef, Package, Type};
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Content address used by the cone and MFFC manifests. Hash the final text
@@ -710,6 +711,29 @@ pub fn find_node_by_name(f: &NodeGraph, name: &str) -> Option<NodeRef> {
     })
 }
 
+/// Returns the same layout as [`compact_and_toposort_in_place`], borrowing
+/// the input if every node keeps its index. Otherwise the result owns the
+/// reordered nodes. As with in-place compaction, a function may still be
+/// under construction and have no return node.
+pub fn compact_and_toposort(f: &Fn) -> Result<Cow<'_, Fn>, String> {
+    let Some(compacted) = prepare_function_compaction(f)? else {
+        return Ok(Cow::Borrowed(f));
+    };
+    let mut result = Fn {
+        graph: NodeGraph {
+            name: f.name.clone(),
+            nodes: Vec::new(),
+            outer_attrs: f.outer_attrs.clone(),
+            inner_attrs: f.inner_attrs.clone(),
+        },
+        params: f.params.clone(),
+        ret_ty: f.ret_ty.clone(),
+        ret_node_ref: f.ret_node_ref,
+    };
+    compacted.install(&mut result);
+    Ok(Cow::Owned(result))
+}
+
 /// Compacts and reorders the nodes of a function in place.
 ///
 /// Keeps the reserved `Nil` sentinel at index zero and places parameters next,
@@ -724,7 +748,10 @@ pub fn find_node_by_name(f: &NodeGraph, name: &str) -> Option<NodeRef> {
 ///
 /// Invalid references and cycles return `Err` without modifying the function.
 pub fn compact_and_toposort_in_place(f: &mut Fn) -> Result<(), String> {
-    compact_and_toposort_with_mapping_in_place(f).map(|_| ())
+    if let Some(compacted) = prepare_function_compaction(f)? {
+        compacted.install(f);
+    }
+    Ok(())
 }
 
 /// Prepared graph storage and the mapping for owner-held references.
@@ -817,6 +844,30 @@ pub fn compact_graph_and_toposort_with_mapping_in_place(
 pub fn compact_and_toposort_with_mapping_in_place(
     f: &mut Fn,
 ) -> Result<Vec<Option<NodeRef>>, String> {
+    match prepare_function_compaction(f)? {
+        Some(compacted) => Ok(compacted.install(f)),
+        None => Ok((0..f.nodes.len())
+            .map(|index| Some(NodeRef { index }))
+            .collect()),
+    }
+}
+
+impl GraphCompaction {
+    // Preparation checks the signature and return and retains every non-Nil
+    // node, so installing the new layout cannot fail halfway through.
+    fn install(self, f: &mut Fn) -> Vec<Option<NodeRef>> {
+        f.ret_node_ref = f
+            .ret_node_ref
+            .map(|node| self.mapping[node.index].expect("return node is retained"));
+        for parameter in &mut f.params {
+            *parameter = self.mapping[parameter.index].expect("parameter node is retained");
+        }
+        f.nodes = self.nodes;
+        self.mapping
+    }
+}
+
+fn prepare_function_compaction(f: &Fn) -> Result<Option<GraphCompaction>, String> {
     f.check_pir_layout_invariants()?;
     if let Some(return_ref) = f.ret_node_ref {
         if f.nodes
@@ -829,18 +880,24 @@ pub fn compact_and_toposort_with_mapping_in_place(
             ));
         }
     }
-    let compacted = prepare_graph_compaction(&f.graph, &f.params)?;
-    // The signature and return were validated above, and all non-Nil nodes
-    // are retained, so interface remapping cannot fail after graph preparation.
-    let return_ref = f
-        .ret_node_ref
-        .map(|node| compacted.mapping[node.index].expect("return node is retained"));
-    for parameter in &mut f.params {
-        *parameter = compacted.mapping[parameter.index].expect("parameter node is retained");
+    // The signature check guarantees the Nil sentinel at zero. If parameters
+    // are already first and every operand precedes its user, topo_from_nodes
+    // visits each root with all dependencies already emitted. With no holes,
+    // rebuilding the nodes would leave every index unchanged.
+    let params_in_order = f
+        .params
+        .iter()
+        .enumerate()
+        .all(|(i, param)| param.index == i + 1);
+    if params_in_order
+        && f.nodes.iter().enumerate().skip(1).all(|(i, node)| {
+            !matches!(node.payload, NodePayload::Nil)
+                && operands(&node.payload).iter().all(|r| r.index < i)
+        })
+    {
+        return Ok(None);
     }
-    f.ret_node_ref = return_ref;
-    f.nodes = compacted.nodes;
-    Ok(compacted.mapping)
+    prepare_graph_compaction(&f.graph, &f.params).map(Some)
 }
 
 /// A compact list of nodes that directly consume one IR value.

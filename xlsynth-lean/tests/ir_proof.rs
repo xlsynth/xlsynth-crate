@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 #[cfg(feature = "lean-tests")]
 use xlsynth_lean::{
-    LeanError, LeanIrAxiomPolicy, LeanIrProofSources, LeanTheoremName,
-    run_ir_function_equivalence_proof, run_ir_function_equivalence_proof_with_policy,
+    LeanError, LeanIrAxiomPolicy, LeanIrModelCompilation, LeanIrProofOptions, LeanIrProofSources,
+    LeanTheoremName, run_ir_function_equivalence_proof,
+    run_ir_function_equivalence_proof_with_options, run_ir_function_equivalence_proof_with_policy,
 };
 use xlsynth_lean::{LeanModuleName, export_ir_function, prepare_ir_function_equivalence_target};
 use xlsynth_pir::ir_parser::Parser;
@@ -127,6 +128,11 @@ fn checks_ir_proofs_and_rejects_unproved_assumptions() {
             .join("good/XlsynthTactics/KernelRfl.olean")
             .exists()
     );
+    let libraries = dir.path().join("good/XlsynthLean");
+    for module in ["IRProof", "IRDecompose"] {
+        assert!(libraries.join(format!("{module}.lean")).is_file());
+        assert!(!libraries.join(format!("{module}.olean")).exists());
+    }
 
     fs::write(
         &sources.module,
@@ -202,9 +208,17 @@ theorem Proof.unfinished : Target.Equivalent := Helper.unfinished
     )
     .unwrap();
 
-    let replayed =
-        run_ir_function_equivalence_proof(&lean, &target, &sources, &dir.path().join("default"))
-            .unwrap();
+    let replayed = run_ir_function_equivalence_proof_with_options(
+        &lean,
+        &target,
+        &sources,
+        &dir.path().join("parallel"),
+        LeanIrProofOptions {
+            model_compilation: LeanIrModelCompilation::Parallel,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(replayed.native_checks_replayed, Some(2));
 
     let run = |sources: &LeanIrProofSources, policy, work_dir| {
@@ -236,6 +250,77 @@ theorem Proof.unfinished : Target.Equivalent := Helper.unfinished
         let failure = run(&sources, policy, work_dir).unwrap_err();
         assert!(failure.stderr.contains("sorryAx"), "{failure}");
     }
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn failed_parallel_model_waits_for_its_sibling_and_stops_before_target() {
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    let pkg = Parser::new(IDENTITY).parse_and_validate_package().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let work = dir.path().join("work");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    for (model, source) in [
+        ("Lhs", "#check missingLhs\n"),
+        ("Rhs", "#eval IO.println \"completedRhs\"\n"),
+    ] {
+        // The real model processes report their own arguments before either
+        // diagnostic. This also catches an omitted limit on two-core hosts.
+        #[cfg(target_os = "linux")]
+        let source = format!(
+            r#"#eval do
+  IO.FS.writeBinFile "{model}.args" (← IO.FS.readBinFile "/proc/self/cmdline")
+{source}"#
+        );
+        fs::write(target.join(format!("Generated/{model}.lean")), source).unwrap();
+    }
+    // Make Target compile even without Lhs so an unintended build leaves
+    // evidence.
+    fs::write(
+        target.join("Target.lean"),
+        "def Target.Equivalent := True\n",
+    )
+    .unwrap();
+    let sources = LeanIrProofSources {
+        root: dir.path().into(),
+        module: dir.path().join("Proof.lean"),
+        theorem: LeanTheoremName::new("equivalent").unwrap(),
+        modules: vec![],
+    };
+    fs::write(
+        &sources.module,
+        "import Target\ntheorem equivalent : Target.Equivalent := True.intro\n",
+    )
+    .unwrap();
+    let failure = run_ir_function_equivalence_proof_with_options(
+        &lean,
+        &target,
+        &sources,
+        &work,
+        LeanIrProofOptions {
+            model_compilation: LeanIrModelCompilation::Parallel,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(failure.to_string().contains("missingLhs"), "{failure}");
+    assert!(!failure.stdout.contains("completedRhs"));
+    assert!(work.join("Generated/Rhs.olean").is_file());
+    #[cfg(target_os = "linux")]
+    for model in ["Lhs", "Rhs"] {
+        let args = fs::read(work.join(format!("{model}.args"))).unwrap();
+        assert!(
+            args.split(|&byte| byte == 0).any(|arg| arg == b"-j2"),
+            "{model} compiled without -j2"
+        );
+    }
+    assert!(!work.join("Target.olean").exists());
+    assert!(!work.join("Proof.lean").exists());
+    assert!(!work.join("UserProof.lean").exists());
 }
 
 #[cfg(feature = "lean-tests")]
@@ -491,6 +576,8 @@ theorem add_commutes : Target.Equivalent := by
         modules: vec![plain],
     };
     run_ir_function_equivalence_proof(&lean, &target, &sources, &root.join("work")).unwrap();
+    assert!(root.join("work/XlsynthLean/IRProof.olean").is_file());
+    assert!(!root.join("work/XlsynthLean/IRDecompose.olean").exists());
 
     // Importing a theorem does not make it a declaration of the selected
     // module.
@@ -506,6 +593,50 @@ theorem add_commutes : Target.Equivalent := by
             .contains("add_commutes must be declared by module OnlyImports"),
         "unexpected error: {failure}",
     );
+}
+
+/// Even a helper the proof does not import must compile. Only the driver
+/// supplies the two trusted tactic libraries it needs.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn builds_bundled_libraries_for_an_unreferenced_helper() {
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    let pkg = Parser::new(IDENTITY).parse_and_validate_package().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let target = root.join("target");
+    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    for module in ["IRProof", "IRDecompose"] {
+        fs::write(
+            target.join(format!("XlsynthLean/{module}.lean")),
+            "invalid Lean source",
+        )
+        .unwrap();
+    }
+    let sources = LeanIrProofSources {
+        root: root.into(),
+        module: root.join("Identity.lean"),
+        theorem: LeanTheoremName::new("identity_proof").unwrap(),
+        modules: vec![root.join("Helper.lean")],
+    };
+    fs::write(
+        &sources.module,
+        "import Target\ntheorem identity_proof : Target.Equivalent := by intro first second; rfl\n",
+    )
+    .unwrap();
+    fs::write(
+        &sources.modules[0],
+        "import XlsynthLean.IRDecompose\n#check XlsynthLean.IR.sliceCalls\n",
+    )
+    .unwrap();
+    let work = root.join("checked");
+    run_ir_function_equivalence_proof(&lean, &target, &sources, &work).unwrap();
+    assert!(work.join("Helper.olean").is_file());
+    assert!(work.join("XlsynthLean/IRProof.olean").is_file());
+    assert!(work.join("XlsynthLean/IRDecompose.olean").is_file());
 }
 
 // Verifies: Each routing call's contract uses its own control operand.
