@@ -1,0 +1,7 @@
+{
+  "_spdx": "SPDX-License-Identifier: Apache-2.0",
+  "jobs": 4,
+  "cases": [
+    {"family": "sha256", "size": 1, "workflow": "model", "ir": "sha256.opt.ir", "top": "__sha256__main"}
+  ]
+}

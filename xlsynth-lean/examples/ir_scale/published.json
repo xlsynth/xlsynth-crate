@@ -1,0 +1,10 @@
+{
+  "_spdx": "SPDX-License-Identifier: Apache-2.0",
+  "jobs": 4,
+  "cases": [
+    {"family": "pr", "size": 6144, "workflow": "model", "limits": "published"},
+    {"family": "pr", "size": 6144, "workflow": "model", "limits": "published", "proof_only": true},
+    {"family": "pr", "size": 6144, "workflow": "model", "limits": "published", "partition_size": 256},
+    {"family": "pr", "size": 6144, "workflow": "model", "limits": "published", "partition_size": 256, "proof_only": true}
+  ]
+}

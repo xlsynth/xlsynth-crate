@@ -644,6 +644,9 @@ the stored source artifacts.
 
 ## Word-level IR functions
 
+The [function benchmarks](examples/ir_scale/README.md) measure the time to
+build and run a generated model and the time to check a proof about it.
+
 `export_ir_function(&package, top, &module_name)` exports a PIR package entry
 as a `LeanFunction`. Its `write_to` method writes one model file, which imports
 the project's `XlsynthLean.IR` module. The generated `eval` accepts arguments
