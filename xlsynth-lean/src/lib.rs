@@ -32,7 +32,8 @@ pub use gate_fn::{
     CircuitInterface, CircuitPort, LeanCircuitBundle, LeanExportOptions, LeanModuleName,
     WrittenLeanCircuit, export_gate_fn,
 };
-pub use ir_fn::{LeanFunction, export_ir_function};
+pub use ir_fn::partition::{LeanFunctionExportOptions, write_ir_function_modules};
+pub use ir_fn::{LeanFunction, export_ir_function, export_ir_function_for_proofs};
 pub use ir_proof::{LeanIrFunctionEquivalenceTarget, prepare_ir_function_equivalence_target};
 pub use proof::{
     LeanEquivalenceTarget, LeanIrAxiomPolicy, LeanIrProofSources, LeanProofFailure,

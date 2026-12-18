@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: Apache-2.0
+package partition
+
+fn twice(x: bits[9] id=1) -> bits[9] {
+  ret doubled: bits[9] = add(x, x, id=2)
+}
+
+top fn update(a: bits[9][2] id=3, i: bits[1] id=4, x: bits[9] id=5) -> (bits[9][2], bits[9]) {
+  doubled: bits[9][2] = map(a, to_apply=twice, id=6)
+  old: bits[9] = array_index(doubled, indices=[i], id=7)
+  sum: bits[9] = add(old, x, id=8)
+  updated: bits[9][2] = array_update(doubled, sum, indices=[i], id=9)
+  masked: bits[9] = xor(sum, old, id=10)
+  ret pair: (bits[9][2], bits[9]) = tuple(updated, masked, id=11)
+}

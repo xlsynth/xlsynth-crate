@@ -5,7 +5,7 @@ use std::{fmt::Write as _, path::PathBuf, sync::OnceLock};
 
 #[cfg(feature = "lean-tests")]
 use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
-use xlsynth_lean::{LeanError, LeanModuleName, export_ir_function};
+use xlsynth_lean::{LeanError, LeanModuleName, export_ir_function, export_ir_function_for_proofs};
 #[cfg(feature = "lean-tests")]
 use xlsynth_lean::{LeanEvaluator, LeanFunctionInputs};
 use xlsynth_pir::ir_parser::Parser;
@@ -50,6 +50,17 @@ fn emits_typed_lean_for_array_map() {
         std::fs::read_to_string(root.join("Generated/Function.lean")).unwrap(),
         f.lean_source()
     );
+}
+
+#[test]
+fn proof_only_keeps_the_executable_evaluators_types_and_terms() {
+    let pkg = Parser::new(MAP).parse_and_validate_package().unwrap();
+    let module = LeanModuleName::new("Generated.Function").unwrap();
+    let proof = export_ir_function_for_proofs(&pkg, None, &module).unwrap();
+    let expected = include_str!("goldens/word_map.lean")
+        .replace("\ndef ", "\nnoncomputable def ")
+        .replace("\nabbrev ", "\nnoncomputable abbrev ");
+    assert_eq!(proof.lean_source(), expected);
 }
 
 #[test]
