@@ -10,7 +10,7 @@ use std::rc::Rc;
 use super::conditions::ScalarConstant;
 use super::dimensions::BuiltinWidthConstraint;
 use super::expressions::Local;
-use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, Term};
+use super::{BindingInference, BodyChecker, ImportResolver, Member, StructTable, StructUse, Term};
 use crate::ast::{
     CallParametricRef, CallbackParam, Expr, Param, ParametricBinding, SourceNode,
     StructArgumentRef, StructDef, StructLiteralArgs, StructParametricRef, Type,
@@ -1431,17 +1431,17 @@ impl<'m> BindingInference<'_, 'm> {
         value
     }
 
-    /// Build a constructor or annotated struct in the current lexical scope.
+    /// Build struct constraints in the current lexical scope.
     pub(super) fn lexical_struct(
         &mut self,
         name: &str,
         args: StructLiteralArgs<'_>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         if self.aliases.contains_key(name) || self.types.is_some_and(|types| types.declares(name)) {
             return None;
         }
-        self.applied_struct(name, args, None, is_annotation)
+        self.applied_struct(name, args, None, usage)
     }
 
     /// Resolve an imported nominal type once its explicit constexpr arguments
@@ -1513,10 +1513,10 @@ impl<'m> BindingInference<'_, 'm> {
         name: &str,
         args: StructLiteralArgs<'_>,
         outer: Option<&CallBindings>,
-        is_annotation: bool,
+        usage: StructUse,
     ) -> Option<Term> {
         let Some(declaration) = self.structs.template(name) else {
-            return self.imported_record(name, args, outer, is_annotation);
+            return self.imported_record(name, args, outer, usage == StructUse::Annotation);
         };
         let mut formals = CallBindings {
             zero_binding: self.decls.zero_binding(name),
@@ -1558,6 +1558,9 @@ impl<'m> BindingInference<'_, 'm> {
                                 self.same(actual, formal);
                             }
                             self.dimension(Some(expr), formal, outer)
+                        }
+                        None if usage == StructUse::Pattern => {
+                            self.dimension(None, formal, Some(&formals))
                         }
                         _ => self.dimension(parameter.default.as_ref(), formal, Some(&formals)),
                     };
@@ -1734,7 +1737,7 @@ impl<'m> BindingInference<'_, 'm> {
     fn formal(&mut self, ty: &Type, bindings: &CallBindings) -> Term {
         if let Some((name, args)) = ty.struct_application() {
             return self
-                .applied_struct(name, args, Some(bindings), /* is_annotation= */ true)
+                .applied_struct(name, args, Some(bindings), StructUse::Annotation)
                 .unwrap_or_else(|| self.fresh());
         }
         match ty {

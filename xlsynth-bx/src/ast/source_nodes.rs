@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Traverse source annotations and expressions with optional lexical scope
+//! tracking.
+
 use std::collections::BTreeSet;
 
 use super::{
@@ -92,10 +95,7 @@ impl<'a> SourceNode<'a> {
                     pending.push(Annotation(ty));
                     pending.extend(init.iter().map(Expression));
                 }
-                TestStmtKind::Let(binding) => {
-                    pending.push(Expression(&binding.value));
-                    pending.extend(binding.ty.iter().map(Annotation));
-                }
+                TestStmtKind::Let(binding) => pending.push_let(binding),
                 TestStmtKind::Property(expr)
                 | TestStmtKind::Assign { value: expr, .. }
                 | TestStmtKind::Assert {
@@ -442,6 +442,9 @@ trait SourceQueue<'a>: Extend<SourceNode<'a>> {
         self.bind_pattern(&binding.pattern);
         self.push(Expression(&binding.value));
         self.extend(binding.ty.iter().map(Annotation));
+        if let BindingPattern::Struct { ty, .. } = &binding.pattern {
+            self.push(Annotation(ty));
+        }
     }
 
     /// Visit the iterable and seed in the enclosing scope before binding the

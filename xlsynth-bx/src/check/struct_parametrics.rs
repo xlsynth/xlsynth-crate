@@ -1061,7 +1061,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     args.len() < template.value_parametrics.len() + template.type_params.len()
                 }) =>
             {
-                self.splat_base_with_prefix(base, name, args)
+                self.struct_value_with_prefix(base, name, args, /* structural= */ false)
             }
             StructApplication::Named(name)
                 if !self.local_type_aliases.contains_key(name)
@@ -1084,13 +1084,14 @@ impl<'m> BodyChecker<'_, 'm> {
         }
     }
 
-    /// Merge the outer prefix with a base constructor's own arguments. Its
-    /// fields or its splat can still determine the remaining arguments.
-    pub(super) fn splat_base_with_prefix(
+    /// Supply a pattern or update's explicit prefix to a constructor or
+    /// loop seed. Only a directly bound unrolled loop may instantiate children.
+    pub(super) fn struct_value_with_prefix(
         &mut self,
         value: &Expr,
         name: &str,
         prefix: &[BoundStructArgument],
+        structural: bool,
     ) -> Result<TypedExpr, String> {
         let literal = match value {
             Expr::For(fold) => {
@@ -1102,12 +1103,14 @@ impl<'m> BodyChecker<'_, 'm> {
                 return self.unroll(
                     fold,
                     CarryContext::StructPrefix { name, args: prefix },
-                    false,
+                    structural,
                 );
             }
             Expr::Scope { statements, result } => {
                 return self.with_scope_result(statements, |checker| {
-                    checker.splat_base_with_prefix(result, name, prefix)
+                    checker.struct_value_with_prefix(
+                        result, name, prefix, /* structural= */ false,
+                    )
                 });
             }
             Expr::If { .. } | Expr::Match { .. } => {
@@ -1166,7 +1169,12 @@ impl<'m> BodyChecker<'_, 'm> {
         }
         match self.common_hint_with_prefix(items, Some((name, prefix)))? {
             super::CommonTypeHint::FromExpr(index) => {
-                let anchor = self.splat_base_with_prefix(items[index], name, prefix)?;
+                let anchor = self.struct_value_with_prefix(
+                    items[index],
+                    name,
+                    prefix,
+                    /* structural= */ false,
+                )?;
                 self.check_siblings(items, index, anchor)
             }
             super::CommonTypeHint::Inferred(ty) => {
@@ -1201,18 +1209,50 @@ impl<'m> BodyChecker<'_, 'm> {
         let Type::Named(canonical) = base else {
             return Err(format!("struct splat base must be a struct, got {base}"));
         };
-        let (name, prefix) = source.parts();
-        let matched = self.struct_instance_matches(name, prefix, canonical)?;
-        let matches = match matched {
-            Some(matches) => matches,
-            None => self.struct_application_type(source)? == *base,
-        };
-        if !matches {
+        if !self.struct_application_matches(source, canonical)? {
             return Err(format!(
                 "struct splat base type {base} does not match '{source}'"
             ));
         }
         Ok(())
+    }
+
+    /// Only a complete pattern fixes the RHS type. Omitted arguments (even
+    /// defaulted ones) can come from an existing specialization on the RHS.
+    pub(super) fn struct_pattern_context(
+        &mut self,
+        source: StructApplication<'_>,
+    ) -> Result<Option<Type>, String> {
+        let (name, args) = source.parts();
+        if !self.local_type_aliases.contains_key(name)
+            && !self.type_bindings().is_some_and(|b| b.declares(name))
+        {
+            let arity = if let Some(def) = self.structs.template(name) {
+                Some(def.type_params.len() + def.value_parametrics.len())
+            } else {
+                self.resolver.lookup(name)?.and_then(|(module, member)| {
+                    self.resolver.struct_template_arity(&module, &member)
+                })
+            };
+            if arity.is_some_and(|arity| args.len() < arity) {
+                return Ok(None);
+            }
+        }
+        self.struct_application_type(source).map(Some)
+    }
+
+    /// Both update bases and let initializers supply omitted arguments, but
+    /// never permit a different declaration with a compatible layout.
+    pub(super) fn struct_application_matches(
+        &mut self,
+        source: StructApplication<'_>,
+        canonical: &str,
+    ) -> Result<bool, String> {
+        let (name, prefix) = source.parts();
+        if let Some(matches) = self.struct_instance_matches(name, prefix, canonical)? {
+            return Ok(matches);
+        }
+        Ok(matches!(self.struct_application_type(source)?, Type::Named(name) if name == canonical))
     }
 
     /// Check the written argument prefix against an existing native or
@@ -1652,10 +1692,10 @@ impl<'m> BodyChecker<'_, 'm> {
 }
 
 /// Index supplied fields for checking in declaration order.
-pub(super) fn struct_field_map<'e>(
+pub(super) fn struct_field_map<'e, T>(
     source: StructApplication<'_>,
-    fields: &'e [(String, Expr)],
-) -> Result<BTreeMap<&'e str, &'e Expr>, String> {
+    fields: &'e [(String, T)],
+) -> Result<BTreeMap<&'e str, &'e T>, String> {
     let mut supplied = BTreeMap::new();
     for (field, value) in fields {
         if supplied.insert(field.as_str(), value).is_some() {
@@ -1663,6 +1703,29 @@ pub(super) fn struct_field_map<'e>(
         }
     }
     Ok(supplied)
+}
+
+/// Check named fields against a declaration, visiting each supplied item
+/// at its physical tuple index. A rest marker or update base permits holes.
+pub(super) fn align_struct_fields<'a, 'd, T>(
+    source: StructApplication<'_>,
+    fields: &'a [(String, T)],
+    allow_missing: bool,
+    declared: impl Iterator<Item = &'d str>,
+    mut visit: impl FnMut(usize, &'a T),
+) -> Result<(), String> {
+    let mut supplied = struct_field_map(source, fields)?;
+    for (index, name) in declared.enumerate() {
+        if let Some(item) = supplied.remove(name) {
+            visit(index, item);
+        } else if !allow_missing {
+            return Err(format!("missing field '{source}.{name}'"));
+        }
+    }
+    if let Some(field) = supplied.keys().next() {
+        return Err(format!("unknown field '{source}.{field}'"));
+    }
+    Ok(())
 }
 
 /// Check whether a type annotation or constexpr expression refers to an

@@ -767,9 +767,17 @@ impl<'a> Scope<'a> {
     }
 
     fn binding(&mut self, binding: &LetBinding) -> Result<LetBinding, String> {
+        let pattern = match &binding.pattern {
+            BindingPattern::Struct { ty, fields, rest } => BindingPattern::Struct {
+                ty: self.ty(ty)?,
+                fields: fields.clone(),
+                rest: *rest,
+            },
+            pattern => copy_pattern(pattern, 0)?,
+        };
         let result = LetBinding {
             instance_name: binding.instance_name.clone(),
-            pattern: copy_pattern(&binding.pattern, 0)?,
+            pattern,
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
         };
@@ -1682,6 +1690,9 @@ fn copy_pattern(pattern: &BindingPattern, depth: usize) -> Result<BindingPattern
     Ok(match pattern {
         BindingPattern::Name(name) => BindingPattern::Name(name.clone()),
         BindingPattern::Rest => BindingPattern::Rest,
+        BindingPattern::Struct { .. } => {
+            return Err("struct pattern requires a top-level let binding".into());
+        }
         BindingPattern::Tuple(fields) => BindingPattern::Tuple(
             fields
                 .iter()
