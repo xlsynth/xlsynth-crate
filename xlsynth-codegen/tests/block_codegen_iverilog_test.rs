@@ -536,6 +536,34 @@ fn signed_and_unsigned_division_corner_cases_follow_xls_semantics() {
 }
 
 #[test]
+fn signed_division_and_remainder_cross_the_i64_overflow_boundary() {
+    let ir = include_str!("goldens/block2sv/arithmetic/signed_division_overflow.golden.ir");
+    let generated = emit(ir, &BlockCodegenOptions::default());
+    // Change one input at a time around the overflowing pair in a single
+    // simulation. A guard on a separate wire can lag an operand transition.
+    for (lhs, rhs, quotient, remainder) in [
+        (1, -1, -1, 0),
+        (i64::MIN, -1, i64::MIN, 0),
+        (i64::MIN, i64::MIN, 1, 0),
+        (i64::MIN, -1, i64::MIN, 0),
+        (-1, -1, 1, 0),
+        (i64::MIN, -1, i64::MIN, 0),
+        (i64::MIN + 1, -1, i64::MAX, 0),
+        (i64::MIN, -1, i64::MIN, 0),
+        (i64::MIN, 3, i64::MIN / 3, i64::MIN % 3),
+        (i64::MIN, 0, i64::MIN, 0),
+        (1, 0, i64::MAX, 0),
+    ] {
+        let inputs = [("lhs", 64, lhs as u64), ("rhs", 64, rhs as u64)];
+        let values = evaluate(&generated, &inputs);
+        let actual_quotient = output(&values, "quotient") as i64;
+        let actual_remainder = output(&values, "remainder") as i64;
+        assert_eq!(actual_quotient, quotient, "{lhs} / {rhs}");
+        assert_eq!(actual_remainder, remainder, "{lhs} % {rhs}");
+    }
+}
+
+#[test]
 fn arbitrary_width_arithmetic_and_literals_match_native_xls_bits() {
     let ir = r#"package public_wide
 

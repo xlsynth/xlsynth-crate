@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package signed_division_overflow
+
+top block signed_division(lhs: bits[64], rhs: bits[64], quotient: bits[64], remainder: bits[64]) {
+  lhs: bits[64] = input_port(name=lhs, id=1)
+  rhs: bits[64] = input_port(name=rhs, id=2)
+  divided: bits[64] = sdiv(lhs, rhs, id=3)
+  modulo: bits[64] = smod(lhs, rhs, id=4)
+  quotient: () = output_port(divided, name=quotient, id=5)
+  remainder: () = output_port(modulo, name=remainder, id=6)
+}
+
+// Some simulators evaluate both arms of a ternary and trap on
+// INT64_MIN / -1 or INT64_MIN % -1.
+// OPTIONS: # BlockCodegenOptions defaults
+// EXPECT-SV: module signed_division(
+// EXPECT-SV:   input logic [63:0] lhs,
+// EXPECT-SV:   input logic [63:0] rhs,
+// EXPECT-SV:   output logic [63:0] quotient,
+// EXPECT-SV:   output logic [63:0] remainder
+// EXPECT-SV: );
+// EXPECT-SV:   function automatic logic [63:0] sdiv_64b (input logic [63:0] lhs, input logic [63:0] rhs);
+// EXPECT-SV:     begin
+// EXPECT-SV:       if (lhs == 64'h8000_0000_0000_0000 && rhs == 64'hffff_ffff_ffff_ffff) begin
+// EXPECT-SV:         sdiv_64b = 64'h8000_0000_0000_0000;
+// EXPECT-SV:       end else begin
+// EXPECT-SV:         sdiv_64b = rhs == 64'h0000_0000_0000_0000 ? (lhs[63] ? 64'h8000_0000_0000_0000 : 64'h7fff_ffff_ffff_ffff) : $unsigned($signed(lhs) / $signed(rhs));
+// EXPECT-SV:       end
+// EXPECT-SV:     end
+// EXPECT-SV:   endfunction
+// EXPECT-SV:   function automatic logic [63:0] smod_64b (input logic [63:0] lhs, input logic [63:0] rhs);
+// EXPECT-SV:     begin
+// EXPECT-SV:       if (lhs == 64'h8000_0000_0000_0000 && rhs == 64'hffff_ffff_ffff_ffff) begin
+// EXPECT-SV:         smod_64b = 64'h0000_0000_0000_0000;
+// EXPECT-SV:       end else begin
+// EXPECT-SV:         smod_64b = rhs == 64'h0000_0000_0000_0000 ? 64'h0000_0000_0000_0000 : $unsigned($signed(lhs) % $signed(rhs));
+// EXPECT-SV:       end
+// EXPECT-SV:     end
+// EXPECT-SV:   endfunction
+// EXPECT-SV:   logic [63:0] divided;
+// EXPECT-SV:   logic [63:0] modulo;
+// EXPECT-SV:   assign divided = sdiv_64b(lhs, rhs);
+// EXPECT-SV:   assign modulo = smod_64b(lhs, rhs);
+// EXPECT-SV:   assign quotient = divided;
+// EXPECT-SV:   assign remainder = modulo;
+// EXPECT-SV: endmodule

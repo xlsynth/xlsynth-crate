@@ -2205,6 +2205,35 @@ top block invalid_label(clk: clock, predicate: bits[1], result: bits[1]) {{
     }
 }
 
+#[test]
+fn vastly_evaluates_signed_division_and_remainder_helpers() {
+    let ir = include_str!("goldens/block2sv/arithmetic/signed_division_overflow.golden.ir");
+    let rtl = emit(ir, &BlockCodegenOptions::default());
+    let module = compile_combo_module(&rtl).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    for (lhs, rhs, quotient, remainder) in [
+        (i64::MIN, -1_i64, i64::MIN, 0_i64),
+        (-7, 3, -2, -1),
+        (7, 0, i64::MAX, 0),
+    ] {
+        let inputs = [("lhs", lhs), ("rhs", rhs)]
+            .into_iter()
+            .map(|(name, value)| {
+                (
+                    name.to_owned(),
+                    Value4::from_u64(64, Signedness::Unsigned, value as u64),
+                )
+            })
+            .collect();
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        assert_eq!(outputs["quotient"].to_u64_if_known(), Some(quotient as u64));
+        assert_eq!(
+            outputs["remainder"].to_u64_if_known(),
+            Some(remainder as u64)
+        );
+    }
+}
+
 /// Builds a four-state input in the same bit order as a binary SV literal.
 fn logic_vector<const N: usize>(bits: [LogicBit; N]) -> Value4 {
     Value4::from_bits_msb_first(N as u32, Signedness::Unsigned, &bits)
