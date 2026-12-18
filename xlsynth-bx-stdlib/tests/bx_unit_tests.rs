@@ -10,6 +10,15 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn csr_demux_routes_to_memory_and_translates_at_delivery() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_clocked_tests(
+        "csr_demux_test",
+        &["memory_leaf_and_miss", "live_base_and_abort"],
+    )
+}
+
+#[test]
 fn csr_mem_interface_abort_and_reset_edges() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "csr_mem_interface_test",

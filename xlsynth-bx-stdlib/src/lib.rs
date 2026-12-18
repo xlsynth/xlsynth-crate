@@ -85,6 +85,8 @@ library_sources! {
     "credit_receiver_block.bx" => CREDIT_RECEIVER_BLOCK_BX, credit_receiver_block_path;
     "credit_sender.x" => CREDIT_SENDER_DSLX, credit_sender_path;
     "credit_sender_block.bx" => CREDIT_SENDER_BLOCK_BX, credit_sender_block_path;
+    "csr_demux.x" => CSR_DEMUX_DSLX, csr_demux_path;
+    "csr_demux_block.bx" => CSR_DEMUX_BLOCK_BX, csr_demux_block_path;
     "csr_mem_interface.x" => CSR_MEM_INTERFACE_DSLX, csr_mem_interface_path;
     "csr_mem_interface_block.bx" => CSR_MEM_INTERFACE_BLOCK_BX, csr_mem_interface_block_path;
     "delay.x" => DELAY_DSLX, delay_path;
@@ -92,6 +94,7 @@ library_sources! {
     "delay_valid.x" => DELAY_VALID_DSLX, delay_valid_path;
     "delay_valid_block.bx" => DELAY_VALID_BLOCK_BX, delay_valid_block_path;
     "delay_valid_nr_block.bx" => DELAY_VALID_NR_BLOCK_BX, delay_valid_nr_block_path;
+    "demux_addr_decode.x" => DEMUX_ADDR_DECODE_DSLX, demux_addr_decode_path;
     "demux_bin.x" => DEMUX_BIN_DSLX, demux_bin_path;
     "demux_onehot.x" => DEMUX_ONEHOT_DSLX, demux_onehot_path;
     "ecc_secded_decoder.x" => ECC_SECDED_DECODER_DSLX, ecc_secded_decoder_path;
