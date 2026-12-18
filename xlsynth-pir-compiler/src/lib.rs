@@ -6,6 +6,7 @@
 
 pub mod aot;
 mod batch;
+mod block_abi;
 mod literals;
 mod memo;
 /// The map proof generator samples bodies within the JIT's cost budget.
@@ -18,6 +19,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ptr;
 
+use block_abi::{BlockAbi, EntryBuffers};
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
     AbiParam, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
@@ -477,6 +479,7 @@ struct PlannedFunction<'a> {
     order: Vec<NodeRef>,
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
+    block_abi: Option<BlockAbi>,
 }
 
 /// Package-reachable lowering work shared by JIT and AOT compilation.
@@ -640,6 +643,14 @@ impl PirFunctionCompiler {
             } else {
                 format!("xlsynth_pir_fn_{index}")
             };
+            let plan = &planned.plans[function_name];
+            let sig = if let Some(abi) = &plan.block_abi {
+                &abi.signature(plan, module.make_signature(), pointer_type)
+            } else if plan.function.has_state() {
+                &cycle_signature
+            } else {
+                &signature
+            };
             let function_id = module
                 .declare_function(
                     &symbol,
@@ -648,11 +659,7 @@ impl PirFunctionCompiler {
                     } else {
                         Linkage::Local
                     },
-                    if planned.plans[function_name].function.has_state() {
-                        &cycle_signature
-                    } else {
-                        &signature
-                    },
+                    sig,
                 )
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
@@ -1190,7 +1197,7 @@ fn plan_reachable_functions<'a>(
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
         let mut scratch_plan =
-            ScratchPlan::for_function(function, &order, &function_param_layouts)?;
+            ScratchPlan::for_function(function, &order, &function_param_layouts, &plans)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1201,17 +1208,19 @@ fn plan_reachable_functions<'a>(
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
         let event_sites = append_event_metadata(&function, &order, &mut metadata)?;
-        plans.insert(
-            function_name.clone(),
-            PlannedFunction {
-                function,
-                param_layouts,
-                result_layout,
-                order,
-                scratch_plan,
-                event_sites,
-            },
-        );
+        let mut plan = PlannedFunction {
+            function,
+            param_layouts,
+            result_layout,
+            order,
+            scratch_plan,
+            event_sites,
+            block_abi: None,
+        };
+        if function_name != &top.name {
+            plan.block_abi = BlockAbi::plan(&plan, &plans);
+        }
+        plans.insert(function_name.clone(), plan);
     }
     Ok(PlannedFunctions {
         function_names,
@@ -1482,10 +1491,7 @@ fn lower_planned_function<M: PirModule>(
         let mut function_builder =
             FunctionBuilder::new(&mut context.func, &mut function_builder_context);
         lower_function(
-            plan.function,
-            &plan.order,
-            &plan.scratch_plan,
-            &plan.event_sites,
+            plan,
             planned,
             &function_targets,
             &maps,
@@ -1986,6 +1992,7 @@ impl ScratchPlan {
         body: Body<'_>,
         order: &[NodeRef],
         function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+        callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
         let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
@@ -2061,7 +2068,19 @@ impl ScratchPlan {
         }
         for node_ref in order {
             let operands = match &function.get_node(*node_ref).payload {
-                NodePayload::Invoke { operands, .. } => operands.as_slice(),
+                NodePayload::Invoke { operands, to_apply } => {
+                    if let Some(abi) = &callees[to_apply].block_abi {
+                        if abi.returns.is_some() {
+                            // Direct arguments and results occupy no call-site
+                            // scratch.
+                            continue;
+                        }
+                        // Only the result needs storage for this call.
+                        &[][..]
+                    } else {
+                        operands.as_slice()
+                    }
+                }
                 NodePayload::Map { array, .. } => std::slice::from_ref(array),
                 _ => continue,
             };
@@ -2694,6 +2713,8 @@ fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -
 
 #[derive(Clone)]
 enum ComputedValue {
+    /// The block builder only consumes these via tuple_index projections.
+    BlockResults(cranelift_codegen::ir::Inst),
     Scalar(Value),
     ScalarAddress {
         pointer: Value,
@@ -3109,10 +3130,7 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
-    body: Body<'_>,
-    order: &[NodeRef],
-    scratch_plan: &ScratchPlan,
-    event_sites: &HashMap<NodeRef, u32>,
+    plan: &PlannedFunction<'_>,
     planned: &PlannedFunctions<'_>,
     function_targets: &HashMap<String, FuncRef>,
     maps: &HashMap<NodeRef, batch::Kernel>,
@@ -3121,6 +3139,10 @@ fn lower_function(
     literals: &mut LiteralPool,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
+    let body = plan.function;
+    let order = &plan.order;
+    let scratch_plan = &plan.scratch_plan;
+    let event_sites = &plan.event_sites;
     let function = &*body;
     let function_param_layouts = &planned.function_param_layouts;
     let config = module.target_config();
@@ -3129,10 +3151,16 @@ fn lower_function(
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
-    let inputs_pointer = builder.block_params(entry)[0];
-    let output_pointer = builder.block_params(entry)[1];
-    let scratch_pointer = builder.block_params(entry)[2];
-    let execution_context = builder.block_params(entry)[3];
+    let direct_results = plan
+        .block_abi
+        .as_ref()
+        .is_some_and(|abi| abi.returns.is_some());
+    let EntryBuffers {
+        output_pointer,
+        scratch_pointer,
+        execution_context,
+        next_state,
+    } = EntryBuffers::bind(builder, entry, plan, pointer_type);
     if let Some(offset) = scratch_plan.gate_zero_offset {
         let gate_zero_pointer = pointer_at_offset(builder, scratch_pointer, offset);
         emit_memory_zero(
@@ -3141,7 +3169,6 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
-    let next_state = body.has_state().then(|| builder.block_params(entry)[4]);
     let parameter_indices = body
         .params()
         .iter()
@@ -3187,7 +3214,7 @@ fn lower_function(
                 scratch_plan,
             )
         };
-        let value = match &node.payload {
+        let mut value = match &node.payload {
             NodePayload::Param
             | NodePayload::InputPort { .. }
             | NodePayload::RegisterRead { .. } => {
@@ -3201,14 +3228,27 @@ fn lower_function(
                     Body::Function(_) => (param_index, 0),
                     Body::Block(c) => c.sources[param_index],
                 };
-                let param_pointer = builder.ins().load(
-                    pointer_type,
-                    MemFlags::new(),
-                    inputs_pointer,
-                    (param_index * std::mem::size_of::<*const u8>()) as i32,
-                );
-                let pointer = pointer_at_offset(builder, param_pointer, offset);
-                load_value_from_storage(builder, pointer, &layout)
+                if plan.block_abi.is_some() {
+                    let arg = builder.block_params(entry)[param_index];
+                    // A scalar register read can still be a field of a packed
+                    // state pointer. Consult the argument's native layout.
+                    if let Some(scalar) = plan.param_layouts[param_index].as_scalar() {
+                        ComputedValue::Scalar(mask_value(builder, arg, scalar))
+                    } else {
+                        let pointer = pointer_at_offset(builder, arg, offset);
+                        load_value_from_storage(builder, pointer, &layout)
+                    }
+                } else {
+                    let inputs_pointer = builder.block_params(entry)[0];
+                    let param_pointer = builder.ins().load(
+                        pointer_type,
+                        MemFlags::new(),
+                        inputs_pointer,
+                        (param_index * std::mem::size_of::<*const u8>()) as i32,
+                    );
+                    let pointer = pointer_at_offset(builder, param_pointer, offset);
+                    load_value_from_storage(builder, pointer, &layout)
+                }
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3318,21 +3358,42 @@ fn lower_function(
                 } else {
                     None
                 };
-                lower_call(
-                    builder,
-                    function,
-                    *node_ref,
-                    to_apply,
-                    maps.get(node_ref),
-                    &values,
-                    &layout,
-                    child_next,
-                    scratch_pointer,
-                    execution_context,
-                    scratch_plan,
-                    function_targets,
-                    config,
-                )?
+                if let Some(abi) = &callee.block_abi {
+                    let NodePayload::Invoke { operands, .. } = &node.payload else {
+                        return Err(CompilerError::InvalidFunction(
+                            "cannot map a retained block".into(),
+                        ));
+                    };
+                    abi.emit_call(
+                        builder,
+                        function_targets[to_apply],
+                        callee,
+                        operands,
+                        &mut values,
+                        scratch_plan
+                            .call_sites
+                            .get(node_ref)
+                            .and_then(|s| s.output_offset),
+                        scratch_pointer,
+                        child_next,
+                    )?
+                } else {
+                    lower_call(
+                        builder,
+                        function,
+                        *node_ref,
+                        to_apply,
+                        maps.get(node_ref),
+                        &values,
+                        &layout,
+                        child_next,
+                        scratch_pointer,
+                        execution_context,
+                        scratch_plan,
+                        function_targets,
+                        config,
+                    )?
+                }
             }
             NodePayload::CountedFor {
                 init,
@@ -4235,6 +4296,11 @@ fn lower_function(
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
         for (i, &store) in stores.iter().enumerate() {
+            if direct_results && matches!(store, block::Store::Result(_)) {
+                // Capture a deferred load while its backing scratch is live.
+                value = ComputedValue::Scalar(materialize_scalar(builder, value)?);
+                continue;
+            }
             let dest = if i == 0 {
                 output_pointer
             } else {
@@ -4254,8 +4320,18 @@ fn lower_function(
             store_value_to_storage(builder, output_pointer, result, &result_layout)?;
         }
     }
-    let success = builder.ins().iconst(types::I32, 0);
-    builder.ins().return_(&[success]);
+    if let (Body::Block(block), Some(abi)) = (body, &plan.block_abi) {
+        let mut results = Vec::new();
+        if abi.returns.is_some() {
+            for &source in &block.graph.results {
+                results.push(scalar_value_for(builder, &mut values, source)?);
+            }
+        }
+        builder.ins().return_(&results);
+    } else {
+        let success = builder.ins().iconst(types::I32, 0);
+        builder.ins().return_(&[success]);
+    }
     Ok(())
 }
 
@@ -4646,6 +4722,9 @@ fn invoke_operand_pointer(
             Ok(pointer)
         }
         ComputedValue::Address(pointer) => Ok(pointer),
+        ComputedValue::BlockResults(_) => Err(CompilerError::InvalidFunction(
+            "block results must be projected before use as arguments".into(),
+        )),
         ComputedValue::ZeroSizedBits | ComputedValue::ZeroSized => {
             Ok(builder.ins().iconst(pointer_type, 0))
         }
@@ -4749,6 +4828,11 @@ fn lower_trace_operand_pointers(
             ComputedValue::Address(pointer) => pointer,
             ComputedValue::ZeroSizedBits => builder.ins().iconst(pointer_type, 0),
             ComputedValue::ZeroSized => builder.ins().iconst(pointer_type, 0),
+            ComputedValue::BlockResults(_) => {
+                return Err(CompilerError::InvalidFunction(
+                    "block results must be projected before tracing".into(),
+                ));
+            }
         };
         builder.ins().store(
             MemFlags::new(),
@@ -7062,6 +7146,13 @@ fn lower_tuple_index(
     if result_layout.byte_count() == 0 {
         return Ok(zero_sized_computed_value(result_layout));
     }
+    if let Some(ComputedValue::BlockResults(call)) = values[tuple.index] {
+        let result = builder.inst_results(call)[index];
+        let scalar = result_layout
+            .as_scalar()
+            .expect("direct scalar block result");
+        return Ok(ComputedValue::Scalar(mask_value(builder, result, scalar)));
+    }
     let tuple_pointer = address_value_for(values, tuple)?;
     if let NativeValueLayout::Scalar(layout) = result_layout {
         Ok(ComputedValue::ScalarAddress {
@@ -8524,9 +8615,11 @@ fn materialize_scalar(
             materialize_deferred_scalar_array_index(builder, *value)
         }
         ComputedValue::ZeroSizedBits => Ok(builder.ins().iconst(types::I8, 0)),
-        ComputedValue::Address(_) | ComputedValue::ZeroSized => Err(
-            CompilerError::InvalidFunction("array value used as a scalar".into()),
-        ),
+        ComputedValue::Address(_) | ComputedValue::ZeroSized | ComputedValue::BlockResults(_) => {
+            Err(CompilerError::InvalidFunction(
+                "array value used as a scalar".into(),
+            ))
+        }
     }
 }
 
@@ -8534,6 +8627,7 @@ fn expect_address(value: ComputedValue) -> Result<Value, CompilerError> {
     match value {
         ComputedValue::Address(value) => Ok(value),
         ComputedValue::Scalar(_)
+        | ComputedValue::BlockResults(_)
         | ComputedValue::ScalarAddress { .. }
         | ComputedValue::ScalarArrayIndex(_)
         | ComputedValue::ZeroSizedBits
