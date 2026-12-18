@@ -248,32 +248,7 @@ pub(crate) fn emit_function(
     let result_type = renderer.lean_type(&f.ret_ty);
     let header = format!("def {function}{signature} : {result_type} :=\n");
     let (scheduled, operations) = arrays::schedule(f)?;
-    if operations.len() > partition::GROUPS_PER_LEAF {
-        return partition::emit(out, scheduled, callee_name, &function, &header, &operations);
-    }
-    let f = scheduled.as_ref();
-    let local = |r: NodeRef| format!("n{}", f.get_node(r).text_id);
-    out.push_str(&header);
-    emit_bindings(out, f, &operations, callee_name, &local, &|_| None)?;
-    writeln!(out, "  {}\n", local(f.ret_node_ref.unwrap())).unwrap();
-    Ok(())
-}
-
-/// Emit the local bindings of one definition.
-fn emit_bindings(
-    out: &mut String,
-    f: &IrFn,
-    operations: &[NodeRef],
-    callee_name: &dyn Fn(&str) -> Result<String, LeanError>,
-    variable: &dyn Fn(NodeRef) -> String,
-    table: &dyn Fn(NodeRef) -> Option<String>,
-) -> Result<(), LeanError> {
-    for &reference in operations {
-        out.push_str("  ");
-        emit_binding(out, f, reference, callee_name, variable, table)?;
-        out.push('\n');
-    }
-    Ok(())
+    partition::emit(out, scheduled, callee_name, &function, &header, &operations)
 }
 
 fn emit_binding(
@@ -282,7 +257,7 @@ fn emit_binding(
     reference: NodeRef,
     callee_name: &dyn Fn(&str) -> Result<String, LeanError>,
     variable: &dyn Fn(NodeRef) -> String,
-    table: &dyn Fn(NodeRef) -> Option<String>,
+    table: Option<String>,
 ) -> Result<(), LeanError> {
     let name = |r| LeanOperand::Atom(variable(r));
     let n = f.get_node(reference);
@@ -297,10 +272,7 @@ fn emit_binding(
         P::Invoke { to_apply, operands } => {
             invoke_expr(callee_name(to_apply)?, operands.iter().copied().map(name))
         }
-        _ => {
-            let cases = table(reference).map(|items| format!("(List.toArray ({items} []))"));
-            local_rhs(f, reference, cases, name)?
-        }
+        _ => local_rhs(f, reference, table, name)?,
     };
     let_prefix(out, n, &variable(reference));
     out.push_str(&e);

@@ -671,6 +671,15 @@ Now `simp only [sub_as_add, BitVec.neg_neg]` can simplify subtraction
 of a negated word in one pass. A proof that rewrites addition as a
 function should match `@BitVec.add w` instead of `HAdd.hAdd`.
 
+After regeneration, an indexed, priority or one-hot select with more than
+32 choices can use balanced `Array.append` calls or `List.toArray`, even
+in a short function. A rewrite that matches one array literal such as
+`#[a, b, ...]` can stop matching. Use `xls_open` to locate the lookup.
+If it refers to generated `xls_cases_*` definitions, inspect those to
+recover the order and repetitions of the case wires. Where possible,
+prove which value the index or mask selects without depending on how
+the table was built.
+
 The exporter supports pure arithmetic (including mixed-width signed and
 unsigned multiply), bitwise operations, comparisons, shifts, reductions,
 slices and updates, extensions, encoding/decoding, ordinary, priority and
