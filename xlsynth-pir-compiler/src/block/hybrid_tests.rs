@@ -10,8 +10,7 @@ use xlsynth_pir::ir_parser::Parser;
 use super::{BlockCompilation, CompiledBlockError};
 use crate::NativeValueLayout;
 
-/// Each child needs a single current-state argument in scratch and one
-/// next-state pointer passed directly, regardless of register count.
+/// Both state pointers travel directly, regardless of register count.
 #[test]
 fn one_state_pointer_per_call() -> Result<(), Box<dyn std::error::Error>> {
     for count in [12, 100] {
@@ -75,11 +74,8 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(a.layout, b.layout);
         assert_eq!(a.offset, a.layout.alignment());
         assert_eq!(b.offset, a.offset + a.layout.byte_count());
-        let pointer = size_of::<usize>().next_multiple_of(a.layout.alignment());
-        let limit = 2 * pointer;
         assert_eq!(code.compiler.result_layout().byte_count(), 0);
-        let scratch = code.compiler.scratch_byte_count();
-        assert!(scratch <= limit, "used {scratch} bytes, limit {limit}");
+        assert_eq!(code.compiler.scratch_byte_count(), 0);
 
         let init = RegisterInit::Random { seed: 91 };
         let mut sim = code.new_continuation(init.clone())?;
@@ -115,7 +111,7 @@ enum Drive {
 #[test]
 fn nested_holds_after_settle_and_ram_conflict() -> Result<(), Box<dyn std::error::Error>> {
     let ir = r#"package mixed
-block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
+block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], selected: bits[8]) {
   #![reset(port="rst", asynchronous=false, active_low=false)]
   reg r(bits[8], reset_value=23)
   rst: bits[1] = input_port(name=rst, id=1)
@@ -133,6 +129,9 @@ block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   j: bits[8] = sub(i, d, id=13)
   w: () = register_write(j, register=r, load_enable=en, reset=rst, id=14)
   y: () = output_port(q, name=y, id=15)
+  words: bits[8][2] = array(q, j, id=58)
+  item: bits[8] = array_index(words, indices=[en], id=59)
+  selected: () = output_port(item, name=selected, id=60)
 }
 block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   reg sum(bits[8])
@@ -149,10 +148,12 @@ block pair(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8]) {
   br: () = instantiation_input(rst, instantiation=b, port_name=rst, id=24)
   be: () = instantiation_input(en, instantiation=b, port_name=en, id=25)
   bd: () = instantiation_input(inv, instantiation=b, port_name=d, id=26)
-  x1: bits[8] = instantiation_output(instantiation=a, port_name=y, id=27)
+  x1: bits[8] = instantiation_output(instantiation=a, port_name=selected, id=27)
   x2: bits[8] = instantiation_output(instantiation=b, port_name=y, id=28)
-  x3: bits[8] = add(x1, d, id=29)
-  x4: bits[8] = sub(x2, d, id=30)
+  ya: bits[8] = instantiation_output(instantiation=a, port_name=y, id=61)
+  sb: bits[8] = instantiation_output(instantiation=b, port_name=selected, id=62)
+  x3: bits[8] = add(x1, ya, id=29)
+  x4: bits[8] = sub(x2, sb, id=30)
   x5: bits[8] = xor(x3, x4, id=31)
   x6: bits[8] = add(q, x5, id=32)
   x7: bits[8] = xor(x6, inv, id=33)
@@ -190,6 +191,9 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 2);
     let code = compilation.compile()?;
+    // Only the leaf needs scratch for its two-element array. The intermediate
+    // block must still pass that pointer on, and both outputs return directly.
+    assert_eq!(code.compiler.scratch_byte_count(), 2);
     let oracle = BlockEvaluator::prepare(&package, "dut")?;
     let init = RegisterInit::Random { seed: 913 };
     let mut sim = code.new_continuation(init.clone())?;
