@@ -53,6 +53,15 @@ pub(crate) fn schedule_with_tuple_fields<G: DerefMut<Target = NodeGraph>, T>(
 /// Returns whether any field could bypass a whole-value dependency.
 pub(crate) fn materialize_tuple_fields(
     graph: &mut NodeGraph,
+    fresh_id: impl FnMut() -> Result<usize, &'static str>,
+) -> Result<bool, String> {
+    materialize_selected_tuple_fields(graph, |_| true, fresh_id)
+}
+
+/// Project only the requested reads, sharing producers across those paths.
+pub(crate) fn materialize_selected_tuple_fields(
+    graph: &mut NodeGraph,
+    selected: impl Fn(NodeRef) -> bool,
     mut fresh_id: impl FnMut() -> Result<usize, &'static str>,
 ) -> Result<bool, String> {
     let mut fields = FieldNodes {
@@ -66,6 +75,7 @@ pub(crate) fn materialize_tuple_fields(
             tuple,
             index: field,
         } = node.payload
+            && selected(NodeRef { index })
             && matches!(
                 graph
                     .nodes
