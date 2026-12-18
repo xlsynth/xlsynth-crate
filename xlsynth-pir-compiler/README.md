@@ -1,12 +1,22 @@
 # Compiled PIR blocks
 
 `block::CompiledBlock::compile(&package, top)` accepts a parsed or built PIR
-package. The compiler wires the hierarchy into a single operation graph
-and schedules output ports, register write operands and observable effects
-as independent roots. Input ports and register reads are native sources.
-Each result is written when its producer runs. Multiple ports can share a
-producer, and aggregate results can be built directly in their first
-destination. The PIR interpreter continues to use a cycle function.
+package. The compiler schedules a PIR operation graph directly for the top
+and each retained definition. Instances share the compiled code and keep
+independent registers. Output ports, next-state writes and observable
+effects are independent scheduling roots. Aggregate results can be built
+directly in their first destination. Each call reads the current registers
+and writes a separate next-state buffer. The top commits all updates after
+checking the edge. The interpreter keeps its cycle function.
+
+The compiler inlines blocks with up to eight operations, or up to 128 at
+a single static call site. This estimate excludes wiring, literals and
+tuple packing. When whole calls would introduce a dependency cycle, the
+compiler expands the calls in the cyclic components and retries. Paths
+needed by indexed array register updates stay inline. Hierarchies with
+assertions, traces or covers use the flat projection to preserve event
+order and instance diagnostics. A caller that already flattened the
+package, including the BX test runner, uses one block graph.
 
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to
@@ -31,16 +41,25 @@ them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
 Ordinary registers occupy two aligned buffers with identical layouts.
-The compiled cycle reads current state through one pointer and writes
-next state directly through another. It evaluates resets, enables and
-holds using the current register values.
+Each retained stateful child receives one pointer into the current buffer
+and one into the next buffer, both at the same fixed byte offset. The JIT
+evaluates synchronous resets, enables and holds in the child. Its parent
+only needs space for output ports and controls needed to check conflicting
+writes. Even a child with no connected outputs runs to update its state.
 
-Arrays with recognized indexed writes use a single allocation.
-The JIT returns the indices, data and controls for these updates.
+Arrays with recognized indexed writes use a single allocation at the
+root. The JIT returns the indices, data and controls for these updates.
 After checking all events and write conflicts, a successful tick applies
 the selected RAM updates and swaps the ordinary state buffers. A failed
 tick or a call to `settle` does neither. Snapshots combine the two kinds
 of storage in register preorder.
+
+One scratch buffer per continuation contains an aligned region for
+each compiled function. Repeated calls share the callee's temporaries.
+The caller reserves separate argument pointers, scalar argument storage,
+and a typed result for each call site. Aggregate arguments pass by address.
+These regions are sized during compilation and reused across ticks. The
+convenience method `step` creates a new continuation for each call.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on

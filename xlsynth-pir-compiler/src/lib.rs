@@ -390,7 +390,7 @@ pub struct IrExecutionResult {
 #[derive(Clone, Copy)]
 enum Body<'a> {
     Function(&'a ir::Fn),
-    Block(&'a block::Cycle),
+    Block(&'a block::LoweredBlock),
 }
 
 impl std::ops::Deref for Body<'_> {
@@ -1068,6 +1068,11 @@ fn resolve_function<'a>(
     if function_name == top.name {
         return Ok(top);
     }
+    if let Body::Block(block) = top
+        && let Some(child) = block.children.get(function_name)
+    {
+        return Ok(Body::Block(child));
+    }
     package
         .and_then(|package| package.get_fn(function_name))
         .map(Body::Function)
@@ -1444,7 +1449,7 @@ fn lower_planned_function<M: PirModule>(
             &plan.order,
             &plan.scratch_plan,
             &plan.event_sites,
-            &planned.function_param_layouts,
+            planned,
             &function_targets,
             &maps,
             runtime_callbacks,
@@ -3063,7 +3068,7 @@ fn lower_function(
     order: &[NodeRef],
     scratch_plan: &ScratchPlan,
     event_sites: &HashMap<NodeRef, u32>,
-    function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+    planned: &PlannedFunctions<'_>,
     function_targets: &HashMap<String, FuncRef>,
     maps: &HashMap<NodeRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
@@ -3071,6 +3076,7 @@ fn lower_function(
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
     let function = &*body;
+    let function_param_layouts = &planned.function_param_layouts;
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -3243,20 +3249,53 @@ fn lower_function(
                 );
                 ComputedValue::ZeroSized
             }
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => lower_call(
-                builder,
-                function,
-                *node_ref,
-                to_apply,
-                maps.get(node_ref),
-                &values,
-                &layout,
-                scratch_pointer,
-                execution_context,
-                scratch_plan,
-                function_targets,
-                config,
-            )?,
+            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
+                let callee = &planned.plans[to_apply];
+                let child_next = if callee.function.has_state() {
+                    let Body::Block(caller) = body else {
+                        return Err(CompilerError::InvalidFunction(
+                            "only blocks can call stateful blocks".into(),
+                        ));
+                    };
+                    let NodePayload::Invoke { operands, .. } = &node.payload else {
+                        return Err(CompilerError::InvalidFunction(
+                            "cannot map a stateful block".into(),
+                        ));
+                    };
+                    // The last operand is a direct view into the current
+                    // buffer. Both buffers have exactly the same hierarchy
+                    // layout.
+                    let src = operands
+                        .last()
+                        .and_then(|r| parameter_indices.get(r))
+                        .ok_or_else(|| {
+                            CompilerError::InvalidFunction("missing child state".into())
+                        })?;
+                    let (_, offset) = caller.sources[*src];
+                    Some(pointer_at_offset(
+                        builder,
+                        next_state.expect("stateful caller"),
+                        offset,
+                    ))
+                } else {
+                    None
+                };
+                lower_call(
+                    builder,
+                    function,
+                    *node_ref,
+                    to_apply,
+                    maps.get(node_ref),
+                    &values,
+                    &layout,
+                    child_next,
+                    scratch_pointer,
+                    execution_context,
+                    scratch_plan,
+                    function_targets,
+                    config,
+                )?
+            }
             NodePayload::CountedFor {
                 init,
                 trip_count,
@@ -3966,7 +4005,22 @@ fn lower_function(
                 }
             }
             NodePayload::TupleIndex { tuple, index } => {
-                lower_tuple_index(builder, *tuple, *index, &values, &layout, function, node)?
+                // Reuse a callee's result layout across all of its output
+                // projections.
+                let source = function.get_node(*tuple);
+                let tuple_layout = match &source.payload {
+                    NodePayload::Invoke { to_apply, .. } => &planned.plans[to_apply].result_layout,
+                    _ => &NativeValueLayout::from_type(&source.ty)?,
+                };
+                lower_tuple_index(
+                    builder,
+                    *tuple,
+                    *index,
+                    &values,
+                    &layout,
+                    tuple_layout,
+                    node,
+                )?
             }
             // Concrete execution always clamps reads and ignores out-of-range
             // updates, regardless of the assumed_in_bounds annotation.
@@ -4177,6 +4231,7 @@ fn lower_call(
     kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
+    next_state: Option<Value>,
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
@@ -4235,6 +4290,7 @@ fn lower_call(
                     output_pointer,
                     scratch_pointer,
                     execution_context,
+                    next_state,
                 )
             };
             if let Some(mut entry) = memo {
@@ -4326,6 +4382,7 @@ fn lower_call(
                 output_element,
                 scratch_pointer,
                 execution_context,
+                None,
             );
             let next = builder.ins().iadd_imm(index, 1);
             builder.ins().jump(header, &[next.into()]);
@@ -4460,6 +4517,7 @@ fn lower_counted_for(
         output_pointer,
         scratch_pointer,
         execution_context,
+        None,
     );
     let next_carry = load_value_from_storage(builder, output_pointer, result_layout);
     store_nonoverlapping_value_to_storage(builder, carry_pointer, next_carry, result_layout)?;
@@ -4483,16 +4541,30 @@ fn emit_checked_compiled_function_call(
     output_pointer: Value,
     scratch_pointer: Value,
     execution_context: Value,
+    next_state: Option<Value>,
 ) {
-    let call = builder.ins().call(
-        target,
-        &[
-            inputs_pointer,
-            output_pointer,
-            scratch_pointer,
-            execution_context,
-        ],
-    );
+    let call = if let Some(next) = next_state {
+        builder.ins().call(
+            target,
+            &[
+                inputs_pointer,
+                output_pointer,
+                scratch_pointer,
+                execution_context,
+                next,
+            ],
+        )
+    } else {
+        builder.ins().call(
+            target,
+            &[
+                inputs_pointer,
+                output_pointer,
+                scratch_pointer,
+                execution_context,
+            ],
+        )
+    };
     let status = builder.inst_results(call)[0];
     let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
     let return_status = builder.create_block();
@@ -7004,10 +7076,9 @@ fn lower_tuple_index(
     index: usize,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
-    function: &ir::NodeGraph,
+    tuple_layout: &NativeValueLayout,
     node: &ir::Node,
 ) -> Result<ComputedValue, CompilerError> {
-    let tuple_layout = NativeValueLayout::from_type(&function.get_node(tuple).ty)?;
     let NativeValueLayout::Tuple { fields, .. } = tuple_layout else {
         return Err(CompilerError::InvalidFunction(format!(
             "tuple_index operand is not a tuple at {}",

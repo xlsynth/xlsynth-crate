@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::Arc;
 
 use rand::SeedableRng;
 use rand_pcg::Pcg64Mcg;
 
-use super::prepare::{self, BlockEvalGraph, Prepared};
+use super::block_eval_graph_builder::{self, CycleBody, Prepared};
 use super::{
     BlockAssumptionFailure, BlockCoverCount, BlockCycleResult, BlockEvalError, BlockEvalField,
-    BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    BlockEvalGraph, BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    RegisterUpdate, RegisterWrite,
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
@@ -126,6 +127,28 @@ impl BlockEvalPlan<BlockEvalGraph> {
         &self.prepared.body
     }
 
+    /// Prepare the top graph and its retained child graphs in definition order.
+    /// The policy receives the verified, reachable hierarchy and returns the
+    /// names of child blocks to keep as calls. Preparation may still inline
+    /// instances to preserve event order or break call-induced cycles.
+    /// Ordinary function callees remain in the source package.
+    pub fn prepare_program(
+        package: &Package,
+        top: &str,
+        plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
+    ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
+        Self::validate_package(package, top)?;
+        let (prepared, callees) =
+            block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)
+                .map_err(BlockEvalError::Preparation)?;
+        Ok((Self::new(prepared), callees))
+    }
+
+    /// Update indices relative to a retained child's graph results.
+    pub fn callee_register_updates(&self, name: &str) -> Option<&[RegisterUpdate]> {
+        self.prepared.callee_updates.get(name).map(Vec::as_slice)
+    }
+
     /// Pair each register's old-value parameter with each of its write-data
     /// fields in the cycle result. Independent ports have distinct fields.
     pub fn register_write_samples(&self) -> impl Iterator<Item = (NodeRef, usize)> + '_ {
@@ -136,10 +159,11 @@ impl BlockEvalPlan<BlockEvalGraph> {
 impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
     fn prepare_cycle(package: &Package, top: &str) -> Result<Self, BlockEvalError>
     where
-        G: prepare::CycleBody,
+        G: CycleBody,
     {
         Self::validate_package(package, top)?;
-        let prepared = prepare::prepare(package, top).map_err(BlockEvalError::Preparation)?;
+        let prepared =
+            block_eval_graph_builder::prepare(package, top).map_err(BlockEvalError::Preparation)?;
         Ok(Self::new(prepared))
     }
 
@@ -225,7 +249,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
 
     /// One update for each register in public snapshot order. Reset, enable
     /// and data indices refer to the corresponding cycle results.
-    pub fn register_updates(&self) -> &[prepare::RegisterUpdate] {
+    pub fn register_updates(&self) -> &[RegisterUpdate] {
         &self.prepared.updates
     }
 
@@ -341,7 +365,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         {
             return Ok(BlockRegisterSource::Reset(value));
         }
-        let mut enabled: Option<&prepare::Write> = None;
+        let mut enabled: Option<&RegisterWrite> = None;
         for write in &update.writes {
             if write.enable.is_none_or(&mut sample_bit) {
                 if let Some(first) = enabled {
@@ -451,7 +475,32 @@ fn value_matches_type(value: &IrValue, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block_eval::test_fixtures::{CALLED_COVER, MODELED_EXTERNAL, SIBLING_STATE};
     use crate::ir_parser::Parser;
+
+    /// A policy can request calls even for tiny blocks. Event ordering and
+    /// feedback still take precedence over the policy.
+    #[test]
+    fn retain_calls_when_scheduling_and_events_allow() -> Result<(), Box<dyn std::error::Error>> {
+        for (ir, top, child, expected) in [
+            (MODELED_EXTERNAL, "top", "delay_model", Some("delay_model")),
+            (CALLED_COVER, "pair", "leaf", None),
+            (SIBLING_STATE, "pair", "leaf", None),
+        ] {
+            let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+            let (_, callees) =
+                BlockEvalPlan::prepare_program(&package, top, |_| HashSet::from([child]))?;
+            assert_eq!(
+                callees
+                    .iter()
+                    .map(|graph| graph.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected.as_slice(),
+                "{ir}"
+            );
+        }
+        Ok(())
+    }
 
     /// Scheduling must remap both the data input and the later register
     /// read while preserving the two independent roots.

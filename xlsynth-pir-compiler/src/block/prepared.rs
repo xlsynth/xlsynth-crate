@@ -403,7 +403,12 @@ impl BlockContinuation<'_> {
                     dest.copy_from_slice(&bytemuck::cast_slice(&reset.words)[..dest.len()]);
                 }
                 BlockRegisterSource::Sample(index) => {
-                    if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
+                    if let Some(write) = self
+                        .block
+                        .deferred_ram_writes
+                        .get(index)
+                        .and_then(Option::as_deref)
+                    {
                         unchanged &= write.commit(dest, &samples);
                     } else {
                         // Another port on the same RAM writes a full image.

@@ -74,7 +74,7 @@ top block dut(clk: clock, rst: bits[1], x: bits[1]) {
         [0, 0, 1]
     );
     assert_eq!(code.storage.ram, [false, true, false]);
-    assert_eq!(code.rows.iter().flatten().count(), 1);
+    assert_eq!(code.deferred_ram_writes.iter().flatten().count(), 1);
     let mut sim = code.new_continuation(RegisterInit::Supplied(vec![
         IrValue::bool(false),
         IrValue::parse_typed("[bits[8]:0, bits[8]:0]")?,
