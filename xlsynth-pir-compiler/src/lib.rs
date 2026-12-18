@@ -44,7 +44,21 @@ use xlsynth_pir_compiler_runtime::{
     xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 };
 
-type NativeEntrypoint = CompiledEntrypoint;
+/// Internal cycle functions receive an additional writable state pointer.
+/// The ordinary function ABI, including exported AOT code, stays unchanged.
+type CycleEntrypoint = unsafe extern "C" fn(
+    *const *const u8,
+    *mut u8,
+    *mut u8,
+    *mut RawExecutionContext,
+    *mut u8,
+) -> i32;
+
+/// Finalized entrypoint with its corresponding calling convention.
+enum NativeEntrypoint {
+    Function(CompiledEntrypoint),
+    Cycle(CycleEntrypoint),
+}
 
 /// Selects the order in which native code evaluates PIR nodes in the entry
 /// function and its callees.
@@ -239,17 +253,17 @@ impl NativeValueLayout {
                 let mut alignment = 1usize;
                 for field_ty in field_types {
                     let layout = Self::from_type(field_ty)?;
-                    byte_count = align_up(byte_count, layout.alignment())?;
-                    fields.push(NativeTupleFieldLayout {
-                        layout: Box::new(layout.clone()),
-                        offset: byte_count,
-                    });
-                    byte_count = byte_count.checked_add(layout.byte_count()).ok_or_else(|| {
+                    let offset = align_up(byte_count, layout.alignment())?;
+                    byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
                         CompilerError::UnsupportedType(format!(
                             "native tuple layout size overflow for {ty}"
                         ))
                     })?;
                     alignment = alignment.max(layout.alignment());
+                    fields.push(NativeTupleFieldLayout {
+                        layout: Box::new(layout),
+                        offset,
+                    });
                 }
                 byte_count = align_up(byte_count, alignment)?;
                 Ok(Self::Tuple {
@@ -398,6 +412,10 @@ impl<'a> Body<'a> {
         }
     }
 
+    fn has_state(self) -> bool {
+        matches!(self, Self::Block(c) if c.stateful)
+    }
+
     fn return_node(self) -> Option<NodeRef> {
         self.as_function().and_then(|f| f.ret_node_ref)
     }
@@ -408,7 +426,13 @@ impl<'a> Body<'a> {
             Self::Function(_) => &[],
             Self::Block(c) => &c.graph.results,
         };
-        self.return_node().into_iter().chain(fields.iter().copied())
+        let next: &[NodeRef] = match self {
+            Self::Block(c) => &c.next,
+            Self::Function(_) => &[],
+        };
+        self.return_node()
+            .into_iter()
+            .chain(fields.iter().chain(next).copied())
     }
 
     fn has_destination(self, n: NodeRef) -> bool {
@@ -426,6 +450,9 @@ impl<'a> Body<'a> {
     }
 
     fn param_layouts(self) -> Result<Vec<NativeValueLayout>, CompilerError> {
+        if let Self::Block(c) = self {
+            return Ok(c.param_layouts.clone());
+        }
         self.params()
             .iter()
             .map(|&n| NativeValueLayout::from_type(self.get_node_ty(n)))
@@ -601,6 +628,8 @@ impl PirFunctionCompiler {
         let mut module = JITModule::new(builder);
         let pointer_type = module.target_config().pointer_type();
         let signature = compiled_function_signature(&mut module, pointer_type);
+        let mut cycle_signature = signature.clone();
+        cycle_signature.params.push(AbiParam::new(pointer_type));
         let mut function_ids = BTreeMap::new();
         for (index, function_name) in planned.function_names.iter().enumerate() {
             let is_top = function_name == &top.name;
@@ -617,7 +646,11 @@ impl PirFunctionCompiler {
                     } else {
                         Linkage::Local
                     },
-                    &signature,
+                    if planned.plans[function_name].function.has_state() {
+                        &cycle_signature
+                    } else {
+                        &signature
+                    },
                 )
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
@@ -650,7 +683,7 @@ impl PirFunctionCompiler {
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
         let batches = batch::Kernels::new(module, &planned, None)?;
-        // A prepared block instance owns zeroed storage across ticks. Public
+        // A block continuation owns zeroed storage across ticks. Public
         // function entrypoints accept arbitrary caller-supplied scratch.
         let memoized_sites = if batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter) {
             memo::plan(&mut planned, &top.name, &batches)
@@ -665,9 +698,17 @@ impl PirFunctionCompiler {
 
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
-        // SAFETY: `entrypoint_ptr` denotes the finalized function just defined
-        // with the exact `NativeEntrypoint` signature above.
-        let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
+        // SAFETY: jit_module uses the same condition to select the exact
+        // four- or five-pointer C signature for this finalized symbol.
+        let entrypoint = if top.has_state() {
+            NativeEntrypoint::Cycle(unsafe {
+                std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
+            })
+        } else {
+            NativeEntrypoint::Function(unsafe {
+                std::mem::transmute::<*const u8, CompiledEntrypoint>(entrypoint_ptr)
+            })
+        };
         Ok(Self {
             batched_sites: batches.sites,
             memoized_sites,
@@ -820,6 +861,21 @@ impl PirFunctionCompiler {
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
+        // SAFETY: this public entrypoint only accepts ordinary functions.
+        unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
+    }
+
+    /// The caller additionally supplies a disjoint, writable next buffer of
+    /// the last parameter's layout for a stateful cycle.
+    unsafe fn run_native_entry(
+        &self,
+        inputs: &[*const u8],
+        output: *mut u8,
+        scratch: *mut u8,
+        scratch_byte_count: usize,
+        context: &mut ExecutionContext<'_>,
+        next: Option<*mut u8>,
+    ) -> Result<(), CompilerError> {
         if inputs.len() != self.param_layouts.len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} input pointers, got {}",
@@ -866,8 +922,19 @@ impl PirFunctionCompiler {
         // SAFETY: the caller upholds the pointer and layout contract stated
         // above; the function was finalized with this exact ABI.
         let mut raw_context = context.raw_context();
-        let status =
-            unsafe { (self.entrypoint)(inputs.as_ptr(), output, scratch, &mut raw_context) };
+        let status = match (&self.entrypoint, next) {
+            (NativeEntrypoint::Function(entry), None) => unsafe {
+                entry(inputs.as_ptr(), output, scratch, &mut raw_context)
+            },
+            (NativeEntrypoint::Cycle(entry), Some(next)) => unsafe {
+                entry(inputs.as_ptr(), output, scratch, &mut raw_context, next)
+            },
+            _ => {
+                return Err(CompilerError::InvalidArgument(
+                    "wrong cycle destination".into(),
+                ));
+            }
+        };
         if status == 0 {
             Ok(())
         } else {
@@ -1375,7 +1442,6 @@ fn lower_planned_function<M: PirModule>(
         lower_function(
             plan.function,
             &plan.order,
-            &plan.param_layouts,
             &plan.scratch_plan,
             &plan.event_sites,
             &planned.function_param_layouts,
@@ -2995,7 +3061,6 @@ fn declare_runtime_callbacks<M: Module>(
 fn lower_function(
     body: Body<'_>,
     order: &[NodeRef],
-    param_layouts: &[NativeValueLayout],
     scratch_plan: &ScratchPlan,
     event_sites: &HashMap<NodeRef, u32>,
     function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
@@ -3023,6 +3088,7 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
+    let next_state = body.has_state().then(|| builder.block_params(entry)[4]);
     let parameter_indices = body
         .params()
         .iter()
@@ -3047,10 +3113,16 @@ fn lower_function(
             Body::Function(_) => &[],
         };
         let result_base = output_pointer;
-        let output_pointer = match stores.first() {
-            Some(&offset) => pointer_at_offset(builder, result_base, offset),
-            None => result_base,
+        let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
+            let (base, offset) = match store {
+                block::Store::Result(offset) => (result_base, offset),
+                block::Store::Register(offset) => (next_state.expect("stateful cycle"), offset),
+            };
+            pointer_at_offset(builder, base, offset)
         };
+        let output_pointer = stores
+            .first()
+            .map_or(result_base, |&store| destination(builder, store));
         let return_node = body.has_destination(*node_ref).then_some(*node_ref);
         let node_destination = |builder: &mut FunctionBuilder<'_>| {
             materialized_destination(
@@ -3072,13 +3144,18 @@ fn lower_function(
                         node.text_id
                     ))
                 })?;
+                let (param_index, offset) = match body {
+                    Body::Function(_) => (param_index, 0),
+                    Body::Block(c) => c.sources[param_index],
+                };
                 let param_pointer = builder.ins().load(
                     pointer_type,
                     MemFlags::new(),
                     inputs_pointer,
                     (param_index * std::mem::size_of::<*const u8>()) as i32,
                 );
-                load_value_from_storage(builder, param_pointer, &param_layouts[param_index])
+                let pointer = pointer_at_offset(builder, param_pointer, offset);
+                load_value_from_storage(builder, pointer, &layout)
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -4065,11 +4142,11 @@ fn lower_function(
         };
         // Store before releasing the producer or its backing storage. For
         // direct aggregate producers the first field is already populated.
-        for (i, &offset) in stores.iter().enumerate() {
+        for (i, &store) in stores.iter().enumerate() {
             let dest = if i == 0 {
                 output_pointer
             } else {
-                pointer_at_offset(builder, result_base, offset)
+                destination(builder, store)
             };
             if !matches!(value, ComputedValue::Address(src) if src == dest) {
                 store_nonoverlapping_value_to_storage(builder, dest, value.clone(), &layout)?;

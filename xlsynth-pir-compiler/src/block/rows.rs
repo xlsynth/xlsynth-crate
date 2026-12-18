@@ -149,11 +149,11 @@ impl Write {
     /// Apply the base first so later writes win and an out-of-bounds update
     /// preserves the effects of earlier writes.
     /// Return true only if the selected path leaves the array untouched.
-    pub(super) fn commit(&self, mem: &mut NativeValueStorage, samples: &Samples<'_>) -> bool {
+    pub(super) fn commit(&self, mem: &mut [u8], samples: &Samples<'_>) -> bool {
         match self {
             Self::Hold => true,
             Self::Replace(image) => {
-                mem.words.copy_from_slice(&image.words);
+                mem.copy_from_slice(&bytemuck::cast_slice(&image.words)[..mem.len()]);
                 false
             }
             Self::Select { selector, arms } => {
@@ -174,9 +174,8 @@ impl Write {
                     offset = offset * index.count + i as usize;
                 }
                 let value = samples.bytes(*data);
-                let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut mem.words);
                 let start = offset * value.len();
-                bytes[start..start + value.len()].copy_from_slice(value);
+                mem[start..start + value.len()].copy_from_slice(value);
                 false
             }
         }

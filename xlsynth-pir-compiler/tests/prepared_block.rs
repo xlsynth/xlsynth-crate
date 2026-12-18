@@ -51,14 +51,14 @@ fn port_bindings_check_names_owners_and_value_shapes() {
     let other_port = other.bind_output("out").unwrap();
     let port = code.bind_output("out").unwrap();
     let binding = code.bind_inputs(&["y", "data", "x"]).unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let values = [
         IrValue::bool(false),
         IrValue::make_ubits(8, 42).unwrap(),
         IrValue::bool(true),
     ];
     let mut peer = code
-        .prepare_instance(RegisterInit::Supplied(vec![values[1].clone(); 2]))
+        .new_continuation(RegisterInit::Supplied(vec![values[1].clone(); 2]))
         .unwrap();
     assert!(instance.read_output(&port).is_err());
     assert!(instance.tick_bound(&other_binding, &values).is_err());
@@ -102,7 +102,7 @@ fn output_and_register_commit_is_atomic_and_restore_discards_old_outputs() {
     let code = CompiledBlock::compile(&package, "dut").unwrap();
     let other = CompiledBlock::compile(&package, "dut").unwrap();
     let foreign = other.initial_state(RegisterInit::AllZeros).unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let zero = IrValue::make_ubits(8, 0).unwrap();
     let a = IrValue::make_ubits(8, 13).unwrap();
     let b = IrValue::make_ubits(8, 24).unwrap();
@@ -165,7 +165,7 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
     let package = Parser::new(source).parse_and_validate_package().unwrap();
     let code = CompiledBlock::compile(&package, "dut").unwrap();
     let reversed = code.bind_inputs(&["en", "d"]).unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let zero = instance.snapshot().unwrap();
 
     // The same caller values drive different ports after rebinding.
@@ -210,7 +210,7 @@ top block dut(clk: clock, d: bits[1], out: bits[1]) {
 }"#;
     let package = Parser::new(source).parse_and_validate_package().unwrap();
     let code = CompiledBlock::compile(&package, "dut").unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let low = [IrValue::bool(false)];
     let high = [IrValue::bool(true)];
 
@@ -240,7 +240,7 @@ fn marked_child_read_clamps_during_settle_and_tick() {
         .parse_and_validate_package()
         .unwrap();
     let code = CompiledBlock::compile(&package, "parent").unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let data = IrValue::parse_typed("[bits[8]:11, bits[8]:22]").unwrap();
     let out_of_bounds = [data, IrValue::make_ubits(2, 2).unwrap()];
     instance.settle(&out_of_bounds).unwrap();
@@ -279,7 +279,7 @@ top block dut(clk: clock, i: bits[2], out: bits[8]) {
 }"#;
     let package = Parser::new(source).parse_and_validate_package().unwrap();
     let code = CompiledBlock::compile(&package, "dut").unwrap();
-    let mut instance = code.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut instance = code.new_continuation(RegisterInit::AllZeros).unwrap();
     let inputs = [IrValue::make_ubits(2, 3).unwrap()];
     // Even once q stops changing, every masked tick must fire both events.
     for _ in 0..3 {
@@ -333,7 +333,7 @@ top block dut(clk: clock, x: bits[129], y: bits[64], q: bits[64]) {
         if let Some(count) = block.memoized_sites() {
             assert_eq!(count, usize::from(!with_cover));
         }
-        let mut instance = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+        let mut instance = block.new_continuation(RegisterInit::AllZeros).unwrap();
         for (high, y) in [(0, 1), (0, 1), (1, 1), (1, 3), (1, 3)] {
             let mut bytes = [0; 17];
             bytes[16] = high;
