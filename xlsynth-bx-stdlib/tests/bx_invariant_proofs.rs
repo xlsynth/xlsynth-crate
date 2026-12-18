@@ -446,34 +446,33 @@ fn lru_flow_mux_tracks_offers_and_bounds_competing_pops() -> Result<(), Box<dyn 
 
 #[test]
 fn idle_lanes_cannot_affect_observable_flow_mux_outputs() -> Result<(), Box<dyn Error>> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_mux_validity.bx");
-    let imports = ImportOptions {
-        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
-        ..Default::default()
-    };
-    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
-    for top in ["single_lane", "three_lanes"] {
-        let suite = prepare_validity_proof(
-            include_str!("flow_mux_validity.bx"),
-            &path,
-            empty_package("flow_mux_validity"),
-            ResetBehavior::default(),
-            &imports,
-            true,
-            Some(top),
-        )?;
-        let results = check_invariant_suite(
-            suite,
-            prover.as_ref(),
-            InvariantMode::Induction,
-            NonZeroUsize::MIN,
-        )?;
-        InvariantReport {
-            properties: results.collect(),
-        }
-        .require_all_proved(&[top])?;
-    }
-    Ok(())
+    prove_validity("flow_mux_validity", &["single_lane", "three_lanes"])
+}
+
+#[test]
+fn flow_serdes_idle_payloads_cannot_affect_transfers() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "flow_serdes_validity",
+        &["serializer", "serializer_ready", "deserializer"],
+    )
+}
+
+#[test]
+fn flow_serdes_preserve_slice_order_and_stalled_offers() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_serdes_invariant",
+        &["pass_through", "three_slices", "four_bytes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn flow_serdes_round_trip_preserves_meaningful_slices() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_serdes_roundtrip",
+        &["pass_through", "three_slices", "four_bytes"],
+        NonZeroUsize::MIN,
+    )
 }
 
 #[test]
@@ -740,6 +739,39 @@ fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<d
         ],
         NonZeroUsize::MIN,
     )
+}
+
+/// Proves each named two-copy contract with independent idle payloads.
+fn prove_validity(module: &str, expected: &[&str]) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
+    let source = std::fs::read_to_string(&path)?;
+    let imports = ImportOptions {
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
+        ..Default::default()
+    };
+    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
+    for &top in expected {
+        let suite = prepare_validity_proof(
+            &source,
+            &path,
+            empty_package(module),
+            ResetBehavior::default(),
+            &imports,
+            true,
+            Some(top),
+        )?;
+        let results = check_invariant_suite(
+            suite,
+            prover.as_ref(),
+            InvariantMode::Induction,
+            NonZeroUsize::MIN,
+        )?;
+        InvariantReport {
+            properties: results.collect(),
+        }
+        .require_all_proved(&[top])?;
+    }
+    Ok(())
 }
 
 /// Proves every named clocked contract in a BX fixture by induction.
