@@ -67,12 +67,20 @@ the next tick reuses the published outputs. An active pipeline still
 advances even if the inputs stay constant. Settling or restoring a snapshot
 clears the saved inputs.
 
-A continuation can reuse the last result of an expensive, pure call
-when all its input bits match. For a bit-sliced map the comparison covers
-one group of up to 64 lanes at a time. The block still advances on every
-tick. Calls that can emit an event always run. Entries use at most 1 MiB
-per continuation and stay out of snapshots because they depend only on their
-arguments.
+The JIT traces pure calls in the root block back to the input ports and
+registers they read. For example, if only a counter changes, a call that
+reads just a data port can reuse its result without packing arguments.
+Each guarded call has one validity byte in scratch. The continuation saves
+the packed values of watched ports and clears the affected bytes when a
+port changes or a register update commits. Restoring a snapshot clears all
+these bytes. Stateful children and calls that can emit events always run.
+
+Even if a source changes, the arguments can still match. For example, a
+call might read only the low bits of a port. The argument cache can reuse
+expensive pure calls in this case. For a bit-sliced map the comparison covers
+one group of up to 64 lanes at a time. Argument cache entries use at most
+1 MiB per continuation and stay out of snapshots because they depend only
+on their arguments.
 
 By default, assertions are checked even on reset edges. Call
 `tick_without_assertions(&inputs)` on an edge where the testbench masks

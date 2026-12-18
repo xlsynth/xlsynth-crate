@@ -6,6 +6,7 @@
 
 pub mod aot;
 mod batch;
+mod call_dependencies;
 mod literals;
 mod memo;
 /// The map proof generator samples bodies within the JIT's cost budget.
@@ -479,6 +480,21 @@ struct PlannedFunction<'a> {
     event_sites: HashMap<NodeRef, u32>,
 }
 
+impl<'a> PlannedFunction<'a> {
+    /// Both forms of call reuse must preserve events and foreign calls.
+    /// Effect roots include nested calls and loops.
+    fn pure_leaf(&self) -> Option<&'a ir::Fn> {
+        let f = self.function.as_function()?;
+        (f.ffi_proto().is_none()
+            && self.event_sites.is_empty()
+            && self
+                .order
+                .iter()
+                .all(|&r| !is_observable_effect_root(&f.get_node(r).payload)))
+        .then_some(f)
+    }
+}
+
 /// Package-reachable lowering work shared by JIT and AOT compilation.
 struct PlannedFunctions<'a> {
     function_names: Vec<String>,
@@ -670,7 +686,8 @@ impl PirFunctionCompiler {
             Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
             None => (package, top),
         };
-        Self::compile_body(package, Body::Function(top), schedule)
+        let (compiler, _) = Self::compile_body(package, Body::Function(top), schedule)?;
+        Ok(compiler)
     }
 
     /// Share machine-code generation across PIR functions and direct block
@@ -679,7 +696,7 @@ impl PirFunctionCompiler {
         package: Option<&ir::Package>,
         top: Body<'_>,
         schedule: NodeSchedule,
-    ) -> Result<Self, CompilerError> {
+    ) -> Result<(Self, call_dependencies::CallDependencies), CompilerError> {
         let mut planned = plan_reachable_functions(package, top, schedule)?;
         let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
         let mut code = JitCode(Some(module));
@@ -692,6 +709,7 @@ impl PirFunctionCompiler {
         } else {
             0
         };
+        let call_deps = call_dependencies::plan(&mut planned, &top.name);
         let top_plan = &planned.plans[&top.name];
         let mut literals = LiteralPool::default();
         define_planned_functions(module, &planned, &function_ids, &batches, &mut literals)?;
@@ -713,7 +731,7 @@ impl PirFunctionCompiler {
                 std::mem::transmute::<*const u8, CompiledEntrypoint>(entrypoint_ptr)
             })
         };
-        Ok(Self {
+        let compiler = Self {
             batched_sites: batches.sites,
             memoized_sites,
             _code: code,
@@ -723,7 +741,8 @@ impl PirFunctionCompiler {
             metadata: planned.metadata,
             scratch_byte_count: planned.scratch_byte_count,
             scratch_alignment: planned.scratch_alignment,
-        })
+        };
+        Ok((compiler, call_deps))
     }
 
     /// Returns the native layouts for function parameters.
@@ -1939,6 +1958,7 @@ struct ScratchPlan {
 /// Scratch for the argument pointers and result storage of an invoke or map.
 #[derive(Debug)]
 struct CallScratchPlan {
+    valid_offset: Option<usize>,
     memo_offset: Option<usize>,
     pointer_array_offset: Option<usize>,
     scalar_operand_offsets: Vec<Option<usize>>,
@@ -2116,6 +2136,7 @@ impl ScratchPlan {
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
+                    valid_offset: None,
                     memo_offset: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
@@ -4297,6 +4318,18 @@ fn lower_call(
     let target = function_targets.get(to_apply).copied().ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing lowered function target '{to_apply}'"))
     })?;
+    // Skip packing and memo lookup as well as the call. The output slot
+    // belongs to this site and cannot be reused for in-place array updates.
+    let guard = plan.valid_offset.map(|offset| {
+        let valid = pointer_at_offset(builder, scratch_pointer, offset);
+        let ready = builder.ins().load(types::I8, MemFlags::new(), valid, 0);
+        let run = builder.create_block();
+        let done = builder.create_block();
+        builder.ins().brif(ready, done, &[], run, &[]);
+        builder.switch_to_block(run);
+        builder.seal_block(run);
+        (valid, done)
+    });
     match &function.get_node(node_ref).payload {
         NodePayload::Invoke { operands, .. } => {
             let mut args = Vec::new();
@@ -4379,56 +4412,64 @@ fn lower_call(
                     scratch_pointer,
                     memo,
                 )?;
-                return Ok(ComputedValue::Address(output_pointer));
-            }
-            // Keep a single native call site regardless of array length. The
-            // callee still runs for every zero-sized element to preserve
-            // events.
-            let header = builder.create_block();
-            let body = builder.create_block();
-            let done = builder.create_block();
-            let index = builder.append_block_param(header, pointer_type);
-            let zero = builder.ins().iconst(pointer_type, 0);
-            builder.ins().jump(header, &[zero.into()]);
-            builder.switch_to_block(header);
-            let in_bounds =
+            } else {
+                // Keep a single native call site regardless of array length.
+                // The callee still runs for every zero-sized element to
+                // preserve events.
+                let header = builder.create_block();
+                let body = builder.create_block();
+                let done = builder.create_block();
+                let index = builder.append_block_param(header, pointer_type);
+                let zero = builder.ins().iconst(pointer_type, 0);
+                builder.ins().jump(header, &[zero.into()]);
+                builder.switch_to_block(header);
+                let in_bounds =
+                    builder
+                        .ins()
+                        .icmp_imm(IntCC::UnsignedLessThan, index, *element_count as i64);
+                builder.ins().brif(in_bounds, body, &[], done, &[]);
+                builder.switch_to_block(body);
+                builder.seal_block(body);
+                let input_element = array_element_pointer_from_address_index(
+                    builder,
+                    array_pointer,
+                    index,
+                    element.byte_count(),
+                );
+                let output_element = array_element_pointer_from_address_index(
+                    builder,
+                    output_pointer,
+                    index,
+                    result_element.byte_count(),
+                );
                 builder
                     .ins()
-                    .icmp_imm(IntCC::UnsignedLessThan, index, *element_count as i64);
-            builder.ins().brif(in_bounds, body, &[], done, &[]);
-            builder.switch_to_block(body);
-            builder.seal_block(body);
-            let input_element = array_element_pointer_from_address_index(
-                builder,
-                array_pointer,
-                index,
-                element.byte_count(),
-            );
-            let output_element = array_element_pointer_from_address_index(
-                builder,
-                output_pointer,
-                index,
-                result_element.byte_count(),
-            );
-            builder
-                .ins()
-                .store(MemFlags::new(), input_element, inputs_pointer, 0);
-            emit_checked_compiled_function_call(
-                builder,
-                target,
-                inputs_pointer,
-                output_element,
-                scratch_pointer,
-                execution_context,
-                None,
-            );
-            let next = builder.ins().iadd_imm(index, 1);
-            builder.ins().jump(header, &[next.into()]);
-            builder.seal_block(header);
-            builder.switch_to_block(done);
-            builder.seal_block(done);
+                    .store(MemFlags::new(), input_element, inputs_pointer, 0);
+                emit_checked_compiled_function_call(
+                    builder,
+                    target,
+                    inputs_pointer,
+                    output_element,
+                    scratch_pointer,
+                    execution_context,
+                    None,
+                );
+                let next = builder.ins().iadd_imm(index, 1);
+                builder.ins().jump(header, &[next.into()]);
+                builder.seal_block(header);
+                builder.switch_to_block(done);
+                builder.seal_block(done);
+            }
         }
         _ => unreachable!("expected invoke or map in call lowering"),
+    }
+    if let Some((valid, done)) = guard {
+        // An error exits the cycle function before publishing this result.
+        let one = builder.ins().iconst(types::I8, 1);
+        builder.ins().store(MemFlags::new(), one, valid, 0);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
     }
     Ok(load_value_from_storage(
         builder,

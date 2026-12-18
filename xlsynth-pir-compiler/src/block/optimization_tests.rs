@@ -2,11 +2,11 @@
 
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_parser::Parser;
 
-use super::CompiledBlock;
+use super::{CompiledBlock, CompiledBlockError};
 use crate::PirFunctionCompiler;
 
 /// Emit both calls for lane 0, then both for lane 1, etc. Only the chain
@@ -264,4 +264,64 @@ top block dut(x: bits[8], y: bits[8], orig: bits[8][2], after: bits[8]) {
     );
     assert_eq!(sim.output(1)?, IrValue::make_ubits(8, 42)?);
     Ok(())
+}
+
+#[test]
+fn pure_calls_track_evaluated_inputs_and_committed_registers() {
+    let ir = r#"package dependencies
+fn inc(x: bits[8] id=1) -> bits[8] {
+  one: bits[8] = literal(value=1, id=2)
+  ret sum: bits[8] = add(x, one, id=3)
+}
+top block dut(clk: clock, x: bits[8], load: bits[1], hold: bits[1], y: bits[8]) {
+  reg r(bits[8])
+  x: bits[8] = input_port(name=x, id=4)
+  load: bits[1] = input_port(name=load, id=5)
+  hold: bits[1] = input_port(name=hold, id=6)
+  old: bits[8] = register_read(register=r, id=7)
+  a: bits[8] = invoke(x, to_apply=inc, id=8)
+  b: bits[8] = add(a, old, id=9)
+  c: bits[8] = invoke(b, to_apply=inc, id=10)
+  y: () = output_port(c, name=y, id=11)
+  w: () = register_write(x, register=r, load_enable=load, id=12)
+  h: () = register_write(old, register=r, load_enable=hold, id=13)
+}"#;
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let block = CompiledBlock::compile(&package, "dut").unwrap();
+    assert_eq!(block.call_deps.flags.len(), 2);
+    let mut dut = block.new_continuation(RegisterInit::AllZeros).unwrap();
+    let zero = dut.snapshot().unwrap();
+    let byte = |x| IrValue::make_ubits(8, x).unwrap();
+    let inputs = |x, load, hold| [byte(x), IrValue::bool(load), IrValue::bool(hold)];
+
+    // y = x + r + 2. Both calls run before the conflicting writes fail.
+    dut.tick(&inputs(1, false, false)).unwrap();
+    assert!(matches!(
+        dut.tick(&inputs(2, true, true)),
+        Err(CompiledBlockError::Evaluation(
+            BlockEvalError::ConflictingWrites { .. }
+        ))
+    ));
+    assert_eq!(dut.output(0).unwrap(), byte(3));
+
+    // Retry with the last committed input. The scratch results came from x=2.
+    let retry = inputs(1, true, false);
+    dut.tick(&retry).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(3));
+    dut.tick(&retry).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(4));
+
+    dut.restore(&zero).unwrap();
+    dut.tick(&retry).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(3));
+
+    // A second settle replaces the first one before the clock edge.
+    dut.settle(&inputs(3, true, false)).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(6));
+    let load_four = inputs(4, true, false);
+    dut.settle(&load_four).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(7));
+    dut.commit().unwrap();
+    dut.settle(&load_four).unwrap();
+    assert_eq!(dut.output(0).unwrap(), byte(10));
 }

@@ -91,6 +91,9 @@ pub struct BlockContinuation<'block> {
     // copy so we can reuse the outputs while those inputs repeat. A state
     // change, settle or restore invalidates the copy.
     idle_inputs: Option<Vec<IrValue>>,
+    // Cached calls describe the last evaluation, even if its edge failed.
+    // Save only the packed ports those calls read, separately from idle_inputs.
+    previous_inputs: Vec<Option<NativeValueStorage>>,
 }
 
 /// Committed state in the two storage classes of the root cycle.
@@ -199,6 +202,13 @@ impl CompiledBlock {
             has_outputs: false,
             settled: false,
             idle_inputs: None,
+            previous_inputs: inputs
+                .iter()
+                .zip(&self.call_deps.readers)
+                .map(|(layout, readers)| {
+                    (!readers.is_empty()).then(|| NativeValueStorage::zeroed(layout))
+                })
+                .collect(),
         })
     }
 
@@ -336,7 +346,14 @@ impl BlockContinuation<'_> {
                     value,
                 )?;
             }
-            self.pointers[index] = self.inputs[index].as_ptr();
+            let input = &self.inputs[index];
+            if let Some(Some(saved)) = self.previous_inputs.get_mut(index)
+                && saved.words != input.words
+            {
+                self.block.call_deps.invalidate(&mut self.scratch, index);
+                saved.words.copy_from_slice(&input.words);
+            }
+            self.pointers[index] = input.as_ptr();
         }
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
@@ -435,6 +452,16 @@ impl BlockContinuation<'_> {
         let mut unchanged = !published
             && self.block.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
+        let deps = &self.block.call_deps;
+        if !unchanged && !deps.readers.is_empty() {
+            let current: &[u8] = bytemuck::cast_slice(&self.registers.current.words);
+            let next: &[u8] = bytemuck::cast_slice(&self.next.words);
+            for (source, range) in &deps.registers {
+                if current[range.clone()] != next[range.clone()] {
+                    deps.invalidate(&mut self.scratch, *source);
+                }
+            }
+        }
         let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
         for (i, &reg) in storage.checked.iter().enumerate() {
             if !storage.ram[reg] {
@@ -445,7 +472,6 @@ impl BlockContinuation<'_> {
             match self.sources[i] {
                 BlockRegisterSource::Hold => continue,
                 BlockRegisterSource::Reset(_) => {
-                    unchanged = false;
                     let reset = self.resets[i].as_ref().expect("prepared reset value");
                     dest.copy_from_slice(&bytemuck::cast_slice(&reset.words)[..dest.len()]);
                 }
@@ -456,13 +482,18 @@ impl BlockContinuation<'_> {
                         .get(index)
                         .and_then(Option::as_deref)
                     {
-                        unchanged &= write.commit(dest, &samples);
+                        if write.commit(dest, &samples) {
+                            continue;
+                        }
                     } else {
                         // Another port on the same RAM writes a full image.
                         dest.copy_from_slice(samples.bytes(index));
-                        unchanged = false;
                     }
                 }
+            }
+            unchanged = false;
+            if !deps.readers.is_empty() {
+                deps.invalidate(&mut self.scratch, self.inputs.len() + reg);
             }
         }
         mem::swap(&mut self.registers.current, &mut self.next);
@@ -536,6 +567,8 @@ impl BlockContinuation<'_> {
         self.settled = false;
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
+        let flags: &mut [u8] = bytemuck::cast_slice_mut(&mut self.scratch);
+        flags[self.block.call_deps.flags.clone()].fill(0);
         self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
