@@ -5,6 +5,12 @@
 use std::path::Path;
 
 #[test]
+fn csr_mem_interface_decodes_accesses_and_times_responses() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/csr_mem_interface_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn counter_decr_modes_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::counter_decr_path(),

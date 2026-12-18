@@ -10,6 +10,14 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn csr_mem_interface_abort_and_reset_edges() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "csr_mem_interface_test",
+        &["abort_stalled_or_accepted", "late_read_and_reset"],
+    )
+}
+
+#[test]
 fn weighted_lru_reaches_its_service_bound() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_weighted_lru_test",
