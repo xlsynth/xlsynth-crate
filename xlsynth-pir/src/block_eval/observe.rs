@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::prepare::{NodeOrigin, Prepared};
+use super::block_eval_graph_builder::{NodeOrigin, Prepared};
 use crate::IrValue;
 use crate::corners::{CornerEvent, FailureEvent};
 use crate::ir::NodeRef;

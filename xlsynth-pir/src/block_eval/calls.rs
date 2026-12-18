@@ -6,7 +6,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{BlockEvalGraph, BlockEvalGraphBuilder, Instance, Prepared, RegisterUpdate, Write};
+use super::block_eval_graph_builder::{
+    BlockEvalGraph, BlockEvalGraphBuilder, Instance, Prepared, RegisterUpdate, Write,
+};
 use crate::ir::{Block, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember, Type};
 use crate::ir_utils::get_sccs;
 

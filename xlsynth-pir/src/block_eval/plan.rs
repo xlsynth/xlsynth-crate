@@ -7,10 +7,11 @@ use std::sync::Arc;
 use rand::SeedableRng;
 use rand_pcg::Pcg64Mcg;
 
-use super::prepare::{self, BlockEvalGraph, Prepared};
+use super::block_eval_graph_builder::{self, CycleBody, Prepared};
 use super::{
     BlockAssumptionFailure, BlockCoverCount, BlockCycleResult, BlockEvalError, BlockEvalField,
-    BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    BlockEvalGraph, BlockEvalSite, BlockRuntimeFailure, BlockState, BlockValueKind, RegisterInit,
+    RegisterUpdate, RegisterWrite,
 };
 use crate::IrValue;
 use crate::block_inline::reject_reachable_opaque_extern_blocks;
@@ -137,13 +138,14 @@ impl BlockEvalPlan<BlockEvalGraph> {
         plan_block_inlining: impl FnOnce(&Package) -> HashSet<&str>,
     ) -> Result<(Self, Vec<BlockEvalGraph>), BlockEvalError> {
         Self::validate_package(package, top)?;
-        let (prepared, callees) = prepare::prepare_program(package, top, plan_block_inlining)
-            .map_err(BlockEvalError::Preparation)?;
+        let (prepared, callees) =
+            block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)
+                .map_err(BlockEvalError::Preparation)?;
         Ok((Self::new(prepared), callees))
     }
 
     /// Update indices relative to a retained child's graph results.
-    pub fn callee_register_updates(&self, name: &str) -> Option<&[prepare::RegisterUpdate]> {
+    pub fn callee_register_updates(&self, name: &str) -> Option<&[RegisterUpdate]> {
         self.prepared.callee_updates.get(name).map(Vec::as_slice)
     }
 
@@ -157,10 +159,11 @@ impl BlockEvalPlan<BlockEvalGraph> {
 impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
     fn prepare_cycle(package: &Package, top: &str) -> Result<Self, BlockEvalError>
     where
-        G: prepare::CycleBody,
+        G: CycleBody,
     {
         Self::validate_package(package, top)?;
-        let prepared = prepare::prepare(package, top).map_err(BlockEvalError::Preparation)?;
+        let prepared =
+            block_eval_graph_builder::prepare(package, top).map_err(BlockEvalError::Preparation)?;
         Ok(Self::new(prepared))
     }
 
@@ -246,7 +249,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
 
     /// One update for each register in public snapshot order. Reset, enable
     /// and data indices refer to the corresponding cycle results.
-    pub fn register_updates(&self) -> &[prepare::RegisterUpdate] {
+    pub fn register_updates(&self) -> &[RegisterUpdate] {
         &self.prepared.updates
     }
 
@@ -362,7 +365,7 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
         {
             return Ok(BlockRegisterSource::Reset(value));
         }
-        let mut enabled: Option<&prepare::Write> = None;
+        let mut enabled: Option<&RegisterWrite> = None;
         for write in &update.writes {
             if write.enable.is_none_or(&mut sample_bit) {
                 if let Some(first) = enabled {

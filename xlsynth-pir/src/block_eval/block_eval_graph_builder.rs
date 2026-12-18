@@ -19,9 +19,7 @@ use crate::ir_utils::{
 };
 
 use super::BlockEvalField;
-
-mod calls;
-use calls::Definitions;
+use super::calls::{self, Definitions};
 
 /// The operations for one cycle of a block, with no synthetic return node.
 /// Sources are input ports and register reads. Each independent result is an
@@ -166,23 +164,23 @@ pub struct Write {
 
 /// One occurrence of a block. Its node range holds either the inlined body
 /// or a call and result fields. Both use the same register preorder.
-struct Instance<'a> {
+pub(super) struct Instance<'a> {
     block: &'a Block,
-    callee: Option<&'a Prepared<BlockEvalGraph>>,
-    path: String,
-    parent: Option<(usize, &'a str)>,
+    pub(super) callee: Option<&'a Prepared<BlockEvalGraph>>,
+    pub(super) path: String,
+    pub(super) parent: Option<(usize, &'a str)>,
     children: HashMap<&'a str, usize>,
-    node_base: usize,
-    register_base: usize,
+    pub(super) node_base: usize,
+    pub(super) register_base: usize,
     register_index: HashMap<&'a str, usize>,
-    child_inputs: HashMap<(&'a str, &'a str), NodeRef>,
+    pub(super) child_inputs: HashMap<(&'a str, &'a str), NodeRef>,
     output_data: HashMap<&'a str, NodeRef>,
 }
 
 impl Instance<'_> {
     /// Returns the projected node reference for a node of this instance
     /// before sorting.
-    fn projected(&self, node: NodeRef) -> NodeRef {
+    pub(super) fn projected(&self, node: NodeRef) -> NodeRef {
         NodeRef {
             index: self.node_base + node.index,
         }
@@ -314,12 +312,12 @@ fn elaborate<'a>(
 
 /// Results 0..output_count are visible outputs; subsequent elements
 /// drive register writes.
-struct BlockEvalGraphBuilder<'a, 'pkg> {
-    instances: &'a [Instance<'pkg>],
+pub(super) struct BlockEvalGraphBuilder<'a, 'pkg> {
+    pub(super) instances: &'a [Instance<'pkg>],
     top_inputs: HashMap<&'pkg str, NodeRef>,
-    register_params: usize,
-    result: Vec<NodeRef>,
-    updates: Vec<RegisterUpdate>,
+    pub(super) register_params: usize,
+    pub(super) result: Vec<NodeRef>,
+    pub(super) updates: Vec<RegisterUpdate>,
 }
 
 impl BlockEvalGraphBuilder<'_, '_> {

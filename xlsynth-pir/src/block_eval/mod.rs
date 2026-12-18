@@ -31,16 +31,17 @@
 //! # }
 //! ```
 
+mod block_eval_graph_builder;
+mod calls;
 mod observe;
 mod plan;
-mod prepare;
 mod wiring;
 pub use wiring::{simplify_graph_wiring, simplify_wiring};
 #[doc(hidden)]
 pub mod test_fixtures;
 
+pub use block_eval_graph_builder::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
 pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockRegisterSource};
-pub use prepare::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
 use std::fmt;
 use std::sync::Arc;
 
