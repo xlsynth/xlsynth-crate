@@ -419,6 +419,36 @@ mod tests {
     }
 
     #[test]
+    fn full_and_reachable_views_preserve_provenance_order() {
+        let full = r#"fn example(x: bits[2] = [%1, %2]) -> (out: bits[1] = [%4]) {
+  %0 = literal(false)
+  %3 = and(x[0], x[1], tags=[unused])
+  %4 = and(x[0], not(x[0]))
+  %0 provenance=[10]
+  %1 provenance=[11]
+  %2 provenance=[12]
+  %3 provenance=[13, 14]
+  %4 provenance=[15]
+  out[0] = %4
+}"#;
+        let graph = GateFn::try_from(full).unwrap();
+        assert_eq!(graph.to_string_including_dead_nodes(), full);
+        // The unused input and constant retain provenance in the reachable
+        // view, while the disconnected AND and its provenance disappear.
+        assert_eq!(
+            graph.to_string(),
+            r#"fn example(x: bits[2] = [%1, %2]) -> (out: bits[1] = [%4]) {
+  %4 = and(x[0], not(x[0]))
+  %0 provenance=[10]
+  %1 provenance=[11]
+  %2 provenance=[12]
+  %4 provenance=[15]
+  out[0] = %4
+}"#
+        );
+    }
+
+    #[test]
     fn test_round_trip_preserves_pir_provenance() {
         let mut g = setup_simple_graph().g;
         for (idx, node) in g.gates.iter_mut().enumerate() {
