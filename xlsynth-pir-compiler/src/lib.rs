@@ -6,6 +6,7 @@
 
 pub mod aot;
 mod batch;
+mod literals;
 mod memo;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
@@ -19,15 +20,16 @@ use std::ptr;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, ExtFuncData, ExternalName, FuncRef, InstBuilder, LibCall, MemFlags, Signature,
-    Type as ClifType, Value, types,
+    AbiParam, ExtFuncData, ExternalName, FuncRef, GlobalValue, GlobalValueData, InstBuilder,
+    LibCall, MemFlags, Signature, Type as ClifType, Value, types,
 };
 use cranelift_codegen::isa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
+use literals::LiteralPool;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
@@ -691,7 +693,9 @@ impl PirFunctionCompiler {
             0
         };
         let top_plan = &planned.plans[&top.name];
-        define_planned_functions(module, &planned, &function_ids, &batches)?;
+        let mut literals = LiteralPool::default();
+        define_planned_functions(module, &planned, &function_ids, &batches, &mut literals)?;
+        literals.define(module)?;
         module
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -1022,7 +1026,8 @@ fn compiled_function_signature<M: Module>(module: &mut M, pointer_type: ClifType
     signature
 }
 
-/// PIR callees have different placement guarantees in JIT and object code.
+/// PIR functions and data have different placement guarantees in JIT and object
+/// code.
 trait PirModule: Module {
     fn declare_pir_callee(
         &mut self,
@@ -1030,6 +1035,14 @@ trait PirModule: Module {
         function: &mut cranelift_codegen::ir::Function,
     ) -> FuncRef {
         self.declare_func_in_func(id, function)
+    }
+
+    fn declare_pir_literal(
+        &self,
+        id: DataId,
+        function: &mut cranelift_codegen::ir::Function,
+    ) -> GlobalValue {
+        self.declare_data_in_func(id, function)
     }
 }
 
@@ -1046,6 +1059,20 @@ impl PirModule for JITModule {
         // allocations can exceed the ±2 GiB range of an x86-64 relative call.
         function.dfg.ext_funcs[target].colocated = false;
         target
+    }
+
+    fn declare_pir_literal(
+        &self,
+        id: DataId,
+        function: &mut cranelift_codegen::ir::Function,
+    ) -> GlobalValue {
+        let global = self.declare_data_in_func(id, function);
+        // JIT code and read-only data also live in separate allocations.
+        let GlobalValueData::Symbol { colocated, .. } = &mut function.global_values[global] else {
+            unreachable!("module data must be a symbol")
+        };
+        *colocated = false;
+        global
     }
 }
 
@@ -1210,6 +1237,9 @@ pub struct PackageClif {
     /// Generated bodies keyed by the index of their namespace-zero external
     /// name. Imported runtime functions have no body here.
     pub functions: BTreeMap<u32, cranelift_codegen::ir::Function>,
+    /// Read-only native images keyed by the index of their namespace-one
+    /// symbol.
+    pub literal_data: BTreeMap<u32, Box<[u8]>>,
     /// Size in bytes of the scratch buffer passed to the top function.
     pub scratch_bytes: usize,
     /// Process address of the trusted 64-lane pack/call/unpack routine, if
@@ -1247,12 +1277,15 @@ fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageCl
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top, schedule)?;
     let mut functions = BTreeMap::new();
     let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
+    let mut literals = LiteralPool::default();
     for name in &planned.function_names {
-        let context = lower_planned_function(&mut module, &planned, name, &ids, &batches)?;
+        let context =
+            lower_planned_function(&mut module, &planned, name, &ids, &batches, &mut literals)?;
         functions.insert(ids[name].as_u32(), context.func);
     }
     Ok(PackageClif {
         entry: ids[&top.name].as_u32(),
+        literal_data: literals.into_data(),
         functions,
         scratch_bytes: planned.scratch_byte_count,
         batch_run: batch::SUPPORTED.then_some(batch::run as *const () as u64),
@@ -1374,14 +1407,17 @@ pub fn compile_aot_package(
         all_function_ids.push(function_ids);
     }
 
+    let mut literals = LiteralPool::default();
     for (planned_entrypoint, function_ids) in planned_entrypoints.iter().zip(&all_function_ids) {
         define_planned_functions(
             &mut module,
             &planned_entrypoint.planned,
             function_ids,
             &batch::Kernels::default(),
+            &mut literals,
         )?;
     }
+    literals.define(&mut module)?;
 
     let object_code = module
         .finish()
@@ -1429,6 +1465,7 @@ fn lower_planned_function<M: PirModule>(
     function_name: &str,
     function_ids: &BTreeMap<String, FuncId>,
     batches: &batch::Kernels,
+    literals: &mut LiteralPool,
 ) -> Result<cranelift_codegen::Context, CompilerError> {
     let plan = &planned.plans[function_name];
     let mut context = module.make_context();
@@ -1453,7 +1490,8 @@ fn lower_planned_function<M: PirModule>(
             &function_targets,
             &maps,
             runtime_callbacks,
-            module.target_config(),
+            module,
+            literals,
             &mut function_builder,
         )?;
         function_builder.finalize();
@@ -1467,9 +1505,11 @@ fn define_planned_functions<M: PirModule>(
     planned: &PlannedFunctions<'_>,
     function_ids: &BTreeMap<String, FuncId>,
     batches: &batch::Kernels,
+    literals: &mut LiteralPool,
 ) -> Result<(), CompilerError> {
     for name in &planned.function_names {
-        let mut context = lower_planned_function(module, planned, name, function_ids, batches)?;
+        let mut context =
+            lower_planned_function(module, planned, name, function_ids, batches, literals)?;
         module
             .define_function(function_ids[name], &mut context)
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -1519,12 +1559,15 @@ fn compile_reachable_aot(
         function_ids.insert(function_name.clone(), function_id);
     }
 
+    let mut literals = LiteralPool::default();
     define_planned_functions(
         &mut module,
         &planned,
         &function_ids,
         &batch::Kernels::default(),
+        &mut literals,
     )?;
+    literals.define(&mut module)?;
     let object_code = module
         .finish()
         .emit()
@@ -1588,7 +1631,8 @@ fn jit_builder(flags: &[(&str, &str)]) -> Result<JITBuilder, CompilerError> {
         .map_err(|error| CompilerError::Backend(error.to_string()))
 }
 
-/// Owns executable memory throughout compilation and every borrowed call.
+/// Owns executable code and its read-only literal data for the lifetime of
+/// every entrypoint and block continuation.
 struct JitCode(Option<JITModule>);
 
 impl Drop for JitCode {
@@ -2490,8 +2534,9 @@ fn plan_scratch_storage_owners(
                 origins.push(BackingStorageOrigin::SharedGateZero);
             }
             if origins.is_empty() && layout.is_memory_backed() {
-                // Inputs, call results, and return destinations are real
-                // buffers even though none uses a reusable scratch slot.
+                // Inputs, read-only literals, call results, and return
+                // destinations must never be reused for in-place updates, even
+                // through aliases.
                 origins.push(BackingStorageOrigin::NonReusable(*node_ref));
             }
             origins
@@ -2617,7 +2662,8 @@ fn align_up(value: usize, alignment: usize) -> Result<usize, CompilerError> {
 fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -> bool {
     match layout {
         NativeValueLayout::WideBits(_) => match &node.payload {
-            NodePayload::Param
+            NodePayload::Literal(_)
+            | NodePayload::Param
             | NodePayload::InputPort { .. }
             | NodePayload::RegisterRead { .. }
             | NodePayload::Unop(Unop::Identity, _)
@@ -2633,8 +2679,7 @@ fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -
         },
         NativeValueLayout::Array { .. } | NativeValueLayout::Tuple { .. } => match &node.payload {
             NodePayload::ArrayUpdate { indices, .. } => !indices.is_empty(),
-            NodePayload::Literal(_)
-            | NodePayload::Array(_)
+            NodePayload::Array(_)
             | NodePayload::Tuple(_)
             | NodePayload::ArrayConcat(_)
             | NodePayload::ArraySlice { .. }
@@ -3072,11 +3117,13 @@ fn lower_function(
     function_targets: &HashMap<String, FuncRef>,
     maps: &HashMap<NodeRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
-    config: isa::TargetFrontendConfig,
+    module: &mut dyn PirModule,
+    literals: &mut LiteralPool,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
     let function = &*body;
     let function_param_layouts = &planned.function_param_layouts;
+    let config = module.target_config();
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -3176,16 +3223,7 @@ fn lower_function(
                 NativeValueLayout::WideBits(_)
                 | NativeValueLayout::Array { .. }
                 | NativeValueLayout::Tuple { .. } => {
-                    let destination = materialized_destination(
-                        builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                    )?;
-                    lower_literal_to_storage(builder, destination, literal, &layout)?;
-                    ComputedValue::Address(destination)
+                    ComputedValue::Address(literals.address(module, builder, &layout, literal)?)
                 }
             },
             NodePayload::AfterAll(_) => ComputedValue::ZeroSized,
@@ -6911,79 +6949,6 @@ fn lower_scalar_literal(
         .map_err(|error| CompilerError::Value(error.to_string()))?;
     layout.validate_value(value)?;
     Ok(builder.ins().iconst(layout.clif_type(), value as i64))
-}
-
-fn lower_literal_to_storage(
-    builder: &mut FunctionBuilder<'_>,
-    destination: Value,
-    literal: &IrValue,
-    layout: &NativeValueLayout,
-) -> Result<(), CompilerError> {
-    if layout.byte_count() == 0 {
-        return Ok(());
-    }
-    match layout {
-        NativeValueLayout::Scalar(scalar) => {
-            let value = lower_scalar_literal(builder, literal, *scalar)?;
-            builder.ins().store(MemFlags::new(), value, destination, 0);
-        }
-        NativeValueLayout::WideBits(wide) => {
-            let bits = literal
-                .as_bits()
-                .map_err(|error| CompilerError::Value(error.to_string()))?;
-            let bytes = bits.to_le_bytes();
-            for limb_index in 0..wide.limb_count {
-                let start = limb_index * std::mem::size_of::<u64>();
-                let mut limb_bytes = [0u8; std::mem::size_of::<u64>()];
-                if start < bytes.len() {
-                    let end = bytes.len().min(start + std::mem::size_of::<u64>());
-                    limb_bytes[..end - start].copy_from_slice(&bytes[start..end]);
-                }
-                let value = builder
-                    .ins()
-                    .iconst(types::I64, u64::from_le_bytes(limb_bytes) as i64);
-                builder.ins().store(
-                    MemFlags::new(),
-                    value,
-                    destination,
-                    (limb_index * std::mem::size_of::<u64>()) as i32,
-                );
-            }
-        }
-        NativeValueLayout::Array {
-            element,
-            element_count,
-        } => {
-            let elements = literal
-                .as_elements()
-                .map_err(|error| CompilerError::Value(error.to_string()))?;
-            if elements.len() != *element_count {
-                return Err(CompilerError::InvalidFunction(
-                    "literal array element count disagrees with its PIR type".into(),
-                ));
-            }
-            for (index, child) in elements.iter().enumerate() {
-                let pointer = pointer_at_offset(builder, destination, index * element.byte_count());
-                lower_literal_to_storage(builder, pointer, child, element)?;
-            }
-        }
-        NativeValueLayout::Tuple { fields, .. } => {
-            let elements = literal
-                .as_elements()
-                .map_err(|error| CompilerError::Value(error.to_string()))?;
-            if elements.len() != fields.len() {
-                return Err(CompilerError::InvalidFunction(
-                    "literal tuple field count disagrees with its PIR type".into(),
-                ));
-            }
-            for (field, child) in fields.iter().zip(elements.iter()) {
-                let pointer = pointer_at_offset(builder, destination, field.offset);
-                lower_literal_to_storage(builder, pointer, child, field.layout.as_ref())?;
-            }
-        }
-        NativeValueLayout::Token => {}
-    }
-    Ok(())
 }
 
 fn lower_array_construction(

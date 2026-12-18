@@ -6,7 +6,7 @@ use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_to_clif,
+    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_package_to_clif, lower_to_clif,
 };
 
 fn compile(ir: &str) -> PirFunctionCompiler {
@@ -116,6 +116,32 @@ top fn f(x: bits[8] id=6) -> bits[8] {
     );
     assert_eq!(compiler.run_u64(&[41]).expect("execute"), 42);
     assert!(compiler.scratch_byte_count() > 0);
+}
+
+#[test]
+fn callee_and_caller_share_the_same_literal_image() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn leaf() -> bits[8][3] {
+  ret data: bits[8][3] = literal(value=[1, 2, 3], id=1)
+}
+
+top fn f(s: bits[1] id=2) -> bits[8][3] {
+  a: bits[8][3] = invoke(to_apply=leaf, id=3)
+  b: bits[8][3] = literal(value=[1, 2, 3], id=4)
+  ret result: bits[8][3] = sel(s, cases=[a, b], id=5)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let clif = lower_package_to_clif(&package)?;
+    assert_eq!(clif.functions.len(), 2);
+    assert_eq!(clif.literal_data.len(), 1);
+    assert_eq!(
+        clif.literal_data.values().next().unwrap().as_ref(),
+        &[1, 2, 3]
+    );
+    Ok(())
 }
 
 #[test]
@@ -1455,6 +1481,7 @@ fn f(index: bits[4] id=1) -> bits[3] {
 }
 "#,
     );
+    assert_eq!(compiler.scratch_byte_count(), 0);
     assert_eq!(compiler.run_u64(&[0]).expect("execute"), 0);
     assert_eq!(compiler.run_u64(&[2]).expect("execute"), 4);
     assert_eq!(compiler.run_u64(&[15]).expect("execute"), 6);
@@ -2041,6 +2068,32 @@ fn f(selector: bits[1] id=1, a: bits[8] id=2, b: bits[8] id=3, index: bits[1] id
             .expect("transitively preserved scratch execution"),
         bits(8, 20)
     );
+}
+
+/// The array view dies at the update, but its literal is shared by all calls.
+#[test]
+fn array_update_preserves_nested_literal_across_calls() -> Result<(), Box<dyn std::error::Error>> {
+    let compiler = compile(
+        r#"package test
+
+fn f(index: bits[1] id=1) -> bits[65][2] {
+  pair: (bits[8], bits[65][2]) = literal(value=(7, [0x10000000000000001, 2]), id=2)
+  source: bits[65][2] = tuple_index(pair, index=1, id=3)
+  replacement: bits[65] = literal(value=0x10000000000000003, id=4)
+  ret updated: bits[65][2] = array_update(source, replacement, indices=[index], id=5)
+}
+"#,
+    );
+    assert_eq!(compiler.scratch_byte_count(), 0);
+    assert_eq!(
+        compiler.run_ir_values(&[bits(1, 0)])?,
+        IrValue::parse_typed("[bits[65]:0x10000000000000003, bits[65]:2]")?
+    );
+    assert_eq!(
+        compiler.run_ir_values(&[bits(1, 1)])?,
+        IrValue::parse_typed("[bits[65]:0x10000000000000001, bits[65]:0x10000000000000003]")?
+    );
+    Ok(())
 }
 
 #[test]
