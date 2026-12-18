@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_select_multihot_pending_ctrl::{Output, transfer};
+
+// Hold valid, selection and the externally routed payload stable until
+// push_valid && push_ready. Each selected consumer may accept independently.
+// Synchronous reset forgets prior accepts without masking the live outputs.
+pub block flow_fork_select_multihot_pending<N: u32>
+    (clk, push_valid: bool, push_select_multihot: bits[N], pop_ready: bits[N]) -> Output<N> {
+    reg accepted: bits[N] = 0;
+    let (output, next) = transfer(accepted, push_valid, push_select_multihot, pop_ready);
+    accepted := next;
+    output
+}

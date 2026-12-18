@@ -124,6 +124,10 @@ library_sources! {
     "flow_deserializer_block.bx" => FLOW_DESERIALIZER_BLOCK_BX, flow_deserializer_block_path;
     "flow_fork.x" => FLOW_FORK_DSLX, flow_fork_path;
     "flow_fork_select_multihot.x" => FLOW_FORK_SELECT_MULTIHOT_DSLX, flow_fork_select_multihot_path;
+    "flow_fork_select_multihot_pending_block.bx" =>
+        FLOW_FORK_SELECT_MULTIHOT_PENDING_BLOCK_BX, flow_fork_select_multihot_pending_block_path;
+    "flow_fork_select_multihot_pending_ctrl.x" =>
+        FLOW_FORK_SELECT_MULTIHOT_PENDING_CTRL_DSLX, flow_fork_select_multihot_pending_ctrl_path;
     "flow_join.x" => FLOW_JOIN_DSLX, flow_join_path;
     "flow_join_select_multihot.x" => FLOW_JOIN_SELECT_MULTIHOT_DSLX, flow_join_select_multihot_path;
     "flow_mux_core_stable.x" => FLOW_MUX_CORE_STABLE_DSLX, flow_mux_core_stable_path;

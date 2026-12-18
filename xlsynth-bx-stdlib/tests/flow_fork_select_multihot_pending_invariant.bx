@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_fork_select_multihot_pending_block::flow_fork_select_multihot_pending;
+
+// A producer can offer any new mask immediately after completion, but
+// must hold the original offer while any delivery is outstanding. Each
+// lane's readiness is unconstrained, including on later reset cycles.
+block exactly_once<N: u32>(clk, offer: bool, mask: bits[N], ready: bits[N]) -> bool {
+    reg outstanding: bits[N] = 0;
+    reg held_mask: bits[N];
+    let stalled = outstanding != 0;
+    let valid = stalled || offer;
+    let selected = if stalled { held_mask } else { mask };
+    held_mask := selected;
+    let ports = flow_fork_select_multihot_pending<N>(valid, selected, ready);
+
+    // Each selected lane sees valid until its first ready cycle. A reset
+    // edge cancels the remaining deliveries without masking live outputs.
+    let due = if stalled { outstanding } else { selected };
+    let expected_valid = if valid { due } else { 0 };
+    outstanding := expected_valid & !ready;
+    ports.pop_valid == expected_valid && ports.push_ready == ((due & ready) == due)
+}
+
+#[invariant]
+block single_lane(clk, rst, offer: bool, mask: bool, ready: bool) -> bool {
+    let ok = exactly_once<1>(offer, mask, ready);
+    ok
+}
+
+#[invariant]
+block three_lanes(clk, rst, offer: bool, mask: u3, ready: u3) -> bool {
+    let ok = exactly_once<3>(offer, mask, ready);
+    ok
+}
+
+#[invariant]
+block eight_lanes(clk, rst, offer: bool, mask: u8, ready: u8) -> bool {
+    let ok = exactly_once<8>(offer, mask, ready);
+    ok
+}
