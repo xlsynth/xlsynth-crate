@@ -19,7 +19,7 @@ use crate::ir_utils::{
 };
 
 use super::BlockEvalField;
-use super::calls::{self, Definitions};
+use super::block_call_lowering::{self, Definitions};
 
 /// The operations for one cycle of a block, with no synthetic return node.
 /// Sources are input ports and register reads. Each independent result is an
@@ -681,7 +681,9 @@ fn try_build_block_eval_graph<G: CycleBody>(
     // single pass per edge.
     let mapping = match schedule_with_tuple_fields(&mut body, G::compact, fresh_id) {
         Ok(mapping) => mapping,
-        Err(_) if calls::expand_feedback(&body, instances, inline)? => return Ok(None),
+        Err(_) if block_call_lowering::expand_feedback(&body, instances, inline)? => {
+            return Ok(None);
+        }
         Err(e) => return Err(format!("cannot schedule block '{}': {e}", block.name)),
     };
     let mut sorted = vec![None; body.nodes.len()];

@@ -31,8 +31,8 @@
 //! # }
 //! ```
 
+mod block_call_lowering;
 mod block_eval_graph_builder;
-mod calls;
 mod observe;
 mod plan;
 mod wiring;
