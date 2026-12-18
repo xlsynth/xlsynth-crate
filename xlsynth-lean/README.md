@@ -699,6 +699,12 @@ as soon as it is computed. This avoids passing a large product of saved
 words between definitions. Calls and other observable operations keep
 their existing order.
 
+A checked proof establishes a property of the generated Lean function.
+Applying that result to the original XLS implementation relies on the
+Rust exporter connecting the groups correctly. For example, swapping two
+wires of the same width could produce a function that typechecks but
+computes the wrong answer.
+
 When updating the exporter, regenerate prepared targets and rebuild their
 imports together. Existing proofs may need changes, particularly if they
 depend on generated names or the order of local `let` bindings. Compatibility
@@ -828,8 +834,9 @@ directory automatically.
 Try `xls_kernel_rfl` when `rfl` is slow on two large circuit expressions that
 compute the same term by unfolding definitions. It asks the kernel to compare
 the two sides directly, then supplies a reflexivity proof. It requires an
-equality with no unresolved metavariables. A mismatch fails immediately, so
-another tactic can use a hypothesis or rewrite the goal.
+equality with no unresolved metavariables. If the kernel finds a mismatch,
+the tactic reports it so `first` can try another tactic. The comparison
+itself can be expensive.
 
 ```lean
 import XlsynthTactics.KernelRfl
@@ -840,6 +847,17 @@ example (a b : BitVec 8) (h : a = b) : a = b := by
 
 The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
 proof and cases where the tactic leaves the goal for another tactic.
+
+After regenerating a model,
+`theorem model_eq : New.eval = Old.eval := rfl` can hit the recursion
+limit. Lean can check the equality and still exceed the limit while
+registering the theorem for `dsimp`. Try `:= by rfl` first. If the
+comparison itself hits the recursion limit, try
+`:= by xls_kernel_rfl`.
+
+Both tactic forms skip the registration. If `dsimp only [model_eq]`
+stops rewriting a goal like `P New.eval` in a client proof, use
+`rw [model_eq]` to get `P Old.eval`.
 
 ### Following a single bit through a packed word
 
