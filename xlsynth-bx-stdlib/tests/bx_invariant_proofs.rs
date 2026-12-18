@@ -16,6 +16,24 @@ use xlsynth_bx::{
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
 
 #[test]
+fn csr_demux_conserves_transactions_across_retimed_paths() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "csr_demux_invariant",
+        &["onehot", "decode_miss", "decode_default"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
+fn csr_demux_ignores_invalid_payloads_and_unstrobed_bytes() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "csr_demux_validity",
+        &["paths"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
 fn csr_mem_interface_holds_requests_and_accounts_for_aborts() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "csr_mem_interface_invariant",

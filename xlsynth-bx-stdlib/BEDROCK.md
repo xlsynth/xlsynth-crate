@@ -3,7 +3,7 @@
 Use the [component catalog](README.md) to find a block or function. This guide describes how the ports behave, what callers must guarantee and which properties the [tests](tests) check. Some ports cover only a subset of the RTL parameters. The [FIFO staging buffer](#fifo-staging-buffer) intentionally differs from Bedrock to preserve word order.
 
 - [Arbitration](#arbitration) · [Flow registers and buffers](#flow-registers-and-buffers) · [Flow width conversion](#flow-width-conversion) · [Flow multiplexers](#flow-multiplexers) · [Credits](#credits)
-- [FIFOs](#fifos) · [RAM](#ram) · [CSR memory interface](#csr-memory-interface) · [Trackers](#trackers)
+- [FIFOs](#fifos) · [RAM](#ram) · [CSR routing](#csr-routing) · [CSR memory interface](#csr-memory-interface) · [Trackers](#trackers)
 - [Counters and delays](#counters-and-delays) · [Error detection and correction](#error-detection-and-correction) · [Combinational DSLX ports](#combinational-dslx-ports)
 - [Four-state RTL comparisons](#comparing-dslx-routines-with-four-state-rtl) · [Migrating reset-taking DSLX calls](#migrating-reset-taking-dslx-calls)
 
@@ -252,6 +252,20 @@ The single-clock `br_ram_flops_tile` uses behavioral read muxes (`UseStructuredG
 
 **One uninterrupted sweep fills every row of `br_ram_flops` regardless of its initial contents.** The RAM must accept every write without competing writers. Hold `initial_value` stable from the accepted start through the final write. The initializer forwards this value directly to `wr_data` without storing it. Synchronous reset aborts the sweep and returns the initializer to idle at row zero. With RAM reset disabled, the write on the reset edge still lands and later rows retain their previous contents. Idle alone therefore does not guarantee initialization. [DSLX sweep proof](tests/ram_initializer_contract.x) · [BX proof with an arbitrary RAM row](tests/ram_initializer_invariant.bx) · [Abort and restart test](tests/ram_initializer_test.bx)
 
+## CSR routing
+
+[`br_csr_demux_select_onehot<A, C, N, RETIME>`](modules/csr_demux_block.bx) routes a CSR request to one of `N` downstreams. Supply a one-hot-or-zero selection on each valid request. With no selection, the demux returns `DECERR` one cycle later with zero read data and no slave error. The address width `A` must be positive and the data width `C` must be 32 or 64.
+
+[`br_csr_demux`](modules/csr_demux_block.bx) uses the [address decoder](modules/demux_addr_decode.x) to supply that selection. When `HAS_DEFAULT` is true, the last lane takes misses instead of generating a local error. It has an outgoing mask but no base or size. At least one explicit range is required.
+
+**Hold the selected base stable from issue through delivery on a normalized, delayed lane.** The demux selects a lane at issue using the masked address, but forwards the original address. At delivery it subtracts the **live** base on normalized lanes, then applies the outgoing mask. Changing the base in flight can change the delivered address without changing the destination. Sizes and unselected bases need not stay fixed.
+
+**Timing and abort.** `Timing<3> { stages: [0, 2, 1] }` gives lane 0 a direct path, lane 1 two cycles **each way** and lane 2 one cycle each way. Abort is broadcast with each lane's forward delay, independently of valid. It does not flush requests, replies or a pending decode error. Synchronous reset clears registered valid bits, abort history and the local error. Payload flops still capture on their normal enables, and direct paths remain live.
+
+**One outstanding request.** Do not issue with abort or while waiting for a reply. A downstream may reply at most once, after delivery. The [response mux](modules/csr_demux.x) uses returning valid bits, not the current selection. Simultaneous replies are ORed, not arbitrated. After a timeout, drain or rule out any late reply before reusing the bus.
+
+The [DSLX contracts](tests/csr_demux_contract.x) check routing, lane ordering and response merging. The [BX scoreboard](tests/csr_demux_invariant.bx) checks transaction conservation, timing and payloads for the three delays above, with explicit selection and with decoding both with and without a default. It does not assume eventual replies. The [validity proof](tests/csr_demux_validity.bx) varies idle requests, unstrobed bytes and invalid replies independently. Bases are live configuration even when upstream valid is low. The [clocked tests](tests/csr_demux_test.bx) connect a memory interface and show what happens if a base changes too early.
+
 ## CSR memory interface
 
 [`br_csr_mem_interface<A, C, D, W, REGISTER_MEM_OUTPUTS, REGISTER_RESPONSE_OUTPUTS, ENABLE_PARTIAL_WRITES>`](modules/csr_mem_interface_block.bx) connects Bedrock's CSR bus (SCB) to an external single-port memory. It stores one pending request, not the memory itself. Pulse `req_valid` once per transaction. Do not issue another request while one is outstanding or assert `req_abort` with a new request. The memory accepts an offer on `mem_access_valid && mem_access_ready` and supplies exactly one `mem_read_data_valid` return per accepted read. With neither interface registered, return reads no earlier than the cycle after issue to avoid a combinational SCB response.
@@ -392,6 +406,8 @@ These ports are functions rather than clocked BX blocks. The `br_*` names identi
 ### Data routing and shifts
 
 [`br_mux_bin`](modules/mux_bin.x) clears both data and valid for unused indices. [`br_mux_bin_array`](modules/mux_bin_array.x) applies this rule independently to each output. [`br_mux_onehot`](modules/mux_onehot.x) expects at most one selection. A singleton always passes its input through; with multiple lanes an empty selection returns zero.
+
+[`br_demux_addr_decode`](modules/demux_addr_decode.x) compares the masked address against each live range `[base, base + size)`. Zero size disables a range; an `A`-bit size cannot span all `2^A` addresses. Enabled ranges must not wrap or overlap. An overlap selects every matching lane. Bedrock's `addr_valid` and optional checks for power-of-two sizes, alignment and masks that preserve offset bits affect assertions only. The [DSLX contract](tests/demux_addr_decode_contract.x) checks selection and translation separately, including the optional default used by [CSR routing](#csr-routing).
 
 [`br_demux_bin`](modules/demux_bin.x) and [`br_demux_onehot`](modules/demux_onehot.x) broadcast the word to every lane. Only valid is routed. Use an in-range binary index on valid cycles or a one-hot-or-zero mask.
 

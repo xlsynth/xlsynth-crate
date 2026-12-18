@@ -65,6 +65,11 @@ Component names link to source files. Section headings link to the corresponding
 - [`br_ram_flops_tile`](modules/ram_flops_tile_block.bx) — Supports multiple read and write ports and masked writes on one clock.
 - [`br_ram_initializer`](modules/ram_initializer_block.bx) — Writes a supplied value to each RAM row in turn.
 
+### [CSR routing](BEDROCK.md#csr-routing)
+
+- [`br_csr_demux_select_onehot`](modules/csr_demux_block.bx) — Routes CSR requests by one-hot selection with independent pipeline depths per downstream.
+- [`br_csr_demux`](modules/csr_demux_block.bx) — Routes CSR requests by address range, with optional normalization, masks and a default downstream.
+
 ### [CSR memory interface](BEDROCK.md#csr-memory-interface)
 
 - [`br_csr_mem_interface`](modules/csr_mem_interface_block.bx) — Bridges single-outstanding CSR transactions to a backpressured 1RW memory.
@@ -108,6 +113,7 @@ These names identify the Bedrock RTL components. The links lead to their DSLX fu
 - [`br_mux_bin`](modules/mux_bin.x) — Selects a word by binary index and reports whether the index is in range.
 - [`br_mux_bin_array`](modules/mux_bin_array.x) — Selects several words independently from the same input array.
 - [`br_mux_onehot`](modules/mux_onehot.x) — Selects a word with a one-hot mask.
+- [`br_demux_addr_decode`](modules/demux_addr_decode.x) — Decodes a masked address and translates each forwarded address independently.
 - [`br_demux_bin`](modules/demux_bin.x) — Broadcasts data and routes valid by binary index.
 - [`br_demux_onehot`](modules/demux_onehot.x) — Broadcasts data and routes valid by one-hot mask.
 - [`br_shift_left`](modules/shift_left.x) — Shifts symbols toward higher lane indices and fills vacated lanes.
