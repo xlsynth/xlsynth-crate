@@ -86,6 +86,7 @@ pub struct BlockContinuation<'block> {
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
+    settled: bool,
     // The caller lends us inputs for one tick. After an idle tick, keep a
     // copy so we can reuse the outputs while those inputs repeat. A state
     // change, settle or restore invalidates the copy.
@@ -196,6 +197,7 @@ impl CompiledBlock {
             pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
+            settled: false,
             idle_inputs: None,
         })
     }
@@ -258,7 +260,21 @@ impl BlockContinuation<'_> {
         self.idle_inputs = None;
         self.evaluate(inputs, 0..self.inputs.len())?;
         self.publish_outputs();
+        self.settled = true;
         Ok(())
+    }
+
+    /// Advance one edge using the most recent settle, without evaluating again.
+    /// The caller must settle again if any input has changed. Each settle can
+    /// be consumed once, including on an edge error. Outputs remain pre-edge.
+    pub fn commit(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
+        if !self.settled {
+            return Err(CompilerError::InvalidArgument(
+                "commit requires a fresh successful settle".into(),
+            )
+            .into());
+        }
+        self.apply_edge(true).map(|(events, _)| events)
     }
 
     /// Advances one edge with inputs in the block's declared order.
@@ -284,6 +300,7 @@ impl BlockContinuation<'_> {
         inputs: &[IrValue],
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
         if !ptr::eq(self.block, binding.block) {
+            self.settled = false;
             return Err(CompilerError::InvalidArgument(
                 "input binding belongs to another compiled block".into(),
             )
@@ -298,6 +315,7 @@ impl BlockContinuation<'_> {
         inputs: &[IrValue],
         order: impl Iterator<Item = usize>,
     ) -> Result<(), CompiledBlockError> {
+        self.settled = false;
         if inputs.len() != self.inputs.len() {
             return Err(BlockEvalError::ValueCount {
                 kind: BlockValueKind::Input,
@@ -364,6 +382,30 @@ impl BlockContinuation<'_> {
             return Ok(BlockCycleEvents::default());
         }
         self.evaluate(inputs, order.clone())?;
+        let (events, unchanged) = self.apply_edge(check_assertions)?;
+        if unchanged {
+            let saved = self
+                .idle_inputs
+                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
+            for (value, i) in inputs.iter().zip(order) {
+                saved[i].clone_from(value);
+            }
+        } else {
+            self.idle_inputs = None;
+        }
+        self.publish_outputs();
+        Ok(events)
+    }
+
+    /// Apply pending register and RAM writes and report whether a tick
+    /// can reuse its outputs on identical inputs.
+    fn apply_edge(
+        &mut self,
+        check_assertions: bool,
+    ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
+        // A settle publishes its samples before the edge. A tick keeps them
+        // private until the edge succeeds, preserving outputs on failure.
+        let published = mem::take(&mut self.settled);
         let mut result = self.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
@@ -371,7 +413,11 @@ impl BlockContinuation<'_> {
         let events = self.block.decode_events(result)?;
         let storage = &self.block.storage;
         let samples = Samples {
-            storage: &self.samples,
+            storage: if published {
+                &self.last_samples
+            } else {
+                &self.samples
+            },
             fields: &storage.write_fields,
         };
         // Preserve declaration order for diagnostics. No RAM is modified if
@@ -386,7 +432,8 @@ impl BlockContinuation<'_> {
         // Both allocations start zeroed, including padding. A difference in
         // padding can at most prevent an idle cache hit. RAM is excluded so
         // testing for idle never scans the contents of a projected memory.
-        let mut unchanged = self.block.compiler.metadata().event_sites.is_empty()
+        let mut unchanged = !published
+            && self.block.compiler.metadata().event_sites.is_empty()
             && self.registers.current.words == self.next.words;
         let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
         for (i, &reg) in storage.checked.iter().enumerate() {
@@ -420,18 +467,7 @@ impl BlockContinuation<'_> {
         }
         mem::swap(&mut self.registers.current, &mut self.next);
 
-        if unchanged {
-            let saved = self
-                .idle_inputs
-                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
-            for (value, i) in inputs.iter().zip(order) {
-                saved[i].clone_from(value);
-            }
-        } else {
-            self.idle_inputs = None;
-        }
-        self.publish_outputs();
-        Ok(events)
+        Ok((events, unchanged))
     }
 
     /// Exposes the completed samples and recycles the previous output buffer.
@@ -497,6 +533,7 @@ impl BlockContinuation<'_> {
 
     /// Restores registers from this compiled block and clears sampled outputs.
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
+        self.settled = false;
         self.block.plan.validate_state(state)?;
         self.registers = Registers::from_block_state(state, self.block)?;
         self.idle_inputs = None;
