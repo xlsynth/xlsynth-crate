@@ -18,6 +18,16 @@ assertions, traces or covers use the flat projection to preserve event
 order and instance diagnostics. A caller that already flattened the
 package, including the BX test runner, uses one block graph.
 
+The JIT makes a separate decision for ordinary function invokes. After
+forming maps it visits callees before callers, counting previously expanded
+descendants in the cost. It can inline up to 64 operations at a shared
+callee or 128 at a single site. A caller can copy up to 4,096 operations,
+with a total limit of 16,384 per compilation. Large operand lists have a
+separate limit. Calls that exceed a limit keep their normal calling
+convention. Foreign functions, eventful callees, map and loop bodies, and
+large leaves eligible for result caching stay out of line. CLIF capture
+uses the same decisions. AOT compilation keeps its original call graph.
+
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to
 `step`. The `inputs()`, `outputs()`, and `registers()` slices describe the

@@ -6,6 +6,7 @@
 
 pub mod aot;
 mod batch;
+mod function_inlining;
 mod internal_abi;
 mod literals;
 mod memo;
@@ -661,9 +662,9 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let mapped = batch::form_maps(package, top)?;
-        let (package, top) = match &mapped {
-            Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
+        let prepared = function_inlining::prepare_functions(package, top)?;
+        let (package, top) = match &prepared {
+            Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
             None => (package, top),
         };
         Self::compile_body(package, Body::Function(top), schedule)
@@ -1283,12 +1284,20 @@ pub fn lower_package_to_clif(package: &ir::Package) -> Result<PackageClif, Compi
 
 /// Uses the JIT's declarations, scratch plan and lowering for every body.
 fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageClif, CompilerError> {
-    let schedule = NodeSchedule::PressureAware;
-    let mapped = batch::form_maps(package, top)?;
-    let (package, top) = match &mapped {
-        Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
+    let prepared = function_inlining::prepare_functions(package, top)?;
+    let (package, top) = match &prepared {
+        Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
         None => (package, top),
     };
+    capture_prepared_clif(package, top)
+}
+
+/// Capture exactly the supplied call graph, including any retained callees.
+fn capture_prepared_clif(
+    package: Option<&ir::Package>,
+    top: &ir::Fn,
+) -> Result<PackageClif, CompilerError> {
+    let schedule = NodeSchedule::PressureAware;
     let top = Body::Function(top);
     let planned = plan_reachable_functions(package, top, schedule)?;
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top, schedule)?;

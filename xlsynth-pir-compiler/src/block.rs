@@ -160,6 +160,14 @@ impl BlockCompilation {
                 *r = mapping[r.index];
             }
         }
+        for child in &mut self.retained {
+            simplify_graph_wiring(&mut child.graph, &mut child.results);
+        }
+        crate::function_inlining::inline_calls(
+            &mut self.package,
+            &mut self.retained,
+            Some(&mut graph),
+        )?;
         let mut ids = (1..=usize::MAX).filter({
             let used: HashSet<_> = std::iter::once(&graph)
                 .chain(&self.retained)
@@ -180,8 +188,7 @@ impl BlockCompilation {
         };
         let mut children = HashMap::new();
         let mut states = HashMap::new();
-        for mut child in self.retained.drain(..) {
-            simplify_graph_wiring(&mut child.graph, &mut child.results);
+        for child in self.retained.drain(..) {
             let name = child.name.clone();
             let updates = self
                 .plan
