@@ -2,13 +2,23 @@
 
 use flow_fork_select_multihot_pending_ctrl::{Output, transfer};
 
+// Expose the acceptance history for induction: idle outputs alone cannot
+// distinguish an empty history from a partially accepted transaction.
+pub block flow_fork_select_multihot_pending_core<N: u32>
+    (clk, push_valid: bool, push_select_multihot: bits[N], pop_ready: bits[N])
+    -> (bits[N], bool, bits[N]) {
+    reg accepted: bits[N] = 0;
+    let (output, next_accepted) = transfer(accepted, push_valid, push_select_multihot, pop_ready);
+    accepted := next_accepted;
+    (accepted, output.push_ready, output.pop_valid)
+}
+
 // Hold valid, selection and the externally routed payload stable until
 // push_valid && push_ready. Each selected consumer may accept independently.
 // Synchronous reset forgets prior accepts without masking the live outputs.
 pub block flow_fork_select_multihot_pending<N: u32>
     (clk, push_valid: bool, push_select_multihot: bits[N], pop_ready: bits[N]) -> Output<N> {
-    reg accepted: bits[N] = 0;
-    let (output, next) = transfer(accepted, push_valid, push_select_multihot, pop_ready);
-    accepted := next;
-    output
+    let (_, push_ready, pop_valid) = flow_fork_select_multihot_pending_core<N>(
+        push_valid, push_select_multihot, pop_ready);
+    Output<N> { push_ready, pop_valid }
 }
