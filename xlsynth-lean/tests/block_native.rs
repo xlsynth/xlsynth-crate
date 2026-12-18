@@ -611,7 +611,10 @@ example (q : XlsBlock.State) (x : XlsBlock.Input) :
 // Verifies: A BX block and DSLX helper can be called in one Lean namespace.
 // Catches: Rejecting distinct declarations because their modules share a name.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn selected_bx_block_and_dslx_function_share_a_module() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -717,7 +720,10 @@ fn bx_library_record_conflicts_with_a_dslx_declaration_of_the_same_name() -> Res
 // Verifies: Lean resolves functions, the block, and their named children.
 // Catches: hidden source declarations or needless relocation for `hcongr_one`.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn callable_children_keep_their_source_names() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pkg = dir.path().join("pkg");
@@ -806,7 +812,10 @@ example : (XlsBlock.observe {} {x := 7}).out_0 = 10 := rfl
 // Verifies: Lean evaluates a helper and the block named `hcongr_1` beneath it.
 // Catches: the helper's congruence theorem reserving the block's name.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn selected_block_can_use_a_helpers_congruence_theorem_name() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("a.x"), "pub fn f(x: u8) -> u8 { x + u8:1 }")?;
@@ -1442,7 +1451,10 @@ example (q : XlsBlock.State) (x : XlsBlock.Input) :
 // Verifies: Both reset polarities reset the next count and output old count.
 // Catches: Inverting reset or exposing the reset value one clock too early.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_counter_reset_polarities() {
     let source = r#"
 block counter(clk) -> u8 {
@@ -1621,7 +1633,10 @@ top block flags(en: bits[1], BitVec: bits[1], other: bits[1]) {
 // Verifies: Nested prelinked helpers compute the next register from old state.
 // Catches: Dropping a transitive helper or feeding next state into the call.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn prelinked_helpers_drive_a_bx_register() {
     let source = r#"
 fn sum_fields(left: u8, right: u8) -> u8 { left + right }
@@ -1689,7 +1704,10 @@ fn checked_helper_bundle(bx: &str, source: &str, paths: &[&Path]) -> Result<Lean
 // Verifies: Both models return 74 with counted-loop calls in separate leaves.
 // Catches: A cut that drops a helper call or passes the wrong argument.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn segmented_block_calls_a_counted_loop_helper() -> Result<()> {
     let helper = "fn fold(x: u8) -> u8 { for (_, acc) in u32:0..u32:3 { acc + u8:1 }(x) }";
     let mut bx = String::from(
@@ -2090,7 +2108,10 @@ fn xls_machine(source: &str) -> Result<xlsynth::IrFunction> {
 // Verifies: Both Lean models match the XLS fold after either reset polarity.
 // Catches: Using the wrong index, carry, or reset branch for a register write.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn counted_loop_matches_xls() {
     let source = r#"
 fn fold(seed: u8, mask: u8, offset: u8) -> u8 {
@@ -2371,7 +2392,10 @@ example (p : XLS.machine.«Packet<3,6,8>») : XLS.machine.other p = p.data := rf
 // Verifies: Lean matches XLS for five-bit negation shifted by 0, 1, 5 or 2^60.
 // Catches: Wrong modular negation or truncating the shift count.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn neg_and_left_shift_match_xls() {
     let source = r#"
 fn shift_value(min: u64, value: u5) -> u5 { (-value) << min }
@@ -2598,7 +2622,10 @@ fn large_constructed_bool_array_elaborates() {
 // Verifies: Lean and XLS agree on slice reads and writes at four indices.
 // Catches: Wrapping wide indices or mishandling slices past the high bit.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn dynamic_slices_match_xls_at_and_beyond_the_boundary() {
     let source = r#"
 fn replace(data: u8, index: u64) -> u8 { bit_slice_update(data, index, u3:2) }
@@ -2643,7 +2670,10 @@ private def clock (index : BitVec 64) :=
 // Verifies: Lean and XLS encode zero, one, and multiple changed bits alike.
 // Catches: Priority encoding or losing the source parameter named List.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn encode_changed_bits_matches_xls_for_multihot_masks() {
     let source = "fn encode_mask(List: u8) -> u3 { encode(List) }
     fn machine(mask: u8, current_previous: u8) -> (u3, u8) {
@@ -2687,7 +2717,10 @@ block changed(clk, mask: u8) -> u3 {
 // Verifies: Lean and XLS agree on outputs and next state in three u5 cases.
 // Catches: Signed comparison, faulty wraparound, or wrong division by zero.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn unsigned_arithmetic_matches_xls_at_width_boundaries() {
     let source = "fn machine(a: u5, b: u5, current_value: u5) -> (bool, u5, u5, u5) {
         (a < b, a - b, a / b, current_value * a)
@@ -2742,7 +2775,10 @@ fn checked_nonzero_range() -> xlsynth::dslx::TypecheckedModule {
 // Verifies: A nonzero-range loop still calls its rebased body after BX linking.
 // Catches: Calling the function that occupied the original body symbol.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn bx_imported_loop_executes_the_renamed_body() -> Result<()> {
     let root = tempfile::tempdir()?;
     fs::write(

@@ -23,7 +23,10 @@ fn sample(flags: u8, values: [u16; 5]) -> parametric_cases::Case {
 // Verifies: Six nibble permutations differ and the repeated call agrees.
 // Catches: Swapped nibbles or a stale helper specialization in the Lean caller.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn concat_permutations_have_distinct_results() {
     let case = sample(16, [2, 5, 7, 11, 13]);
     let parametric_check::CheckedCase {
@@ -43,7 +46,10 @@ fn concat_permutations_have_distinct_results() {
 
 // Negative test: Swapped specialization arguments must fail the Lean guard.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn wrong_specialization_in_caller_fails_the_oracle() {
     for flags in [16, 9] {
         let case = sample(flags, [2, 5, 7, 11, 13]);
@@ -69,7 +75,10 @@ fn wrong_specialization_in_caller_fails_the_oracle() {
 // Verifies: Formal order and names select the value to square or pass inward.
 // Catches: Binding arithmetic by position after formal names are swapped.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn square_parameter_order_and_body_order() {
     for (flags, expected) in [
         (9, (2, 65534)),
@@ -91,7 +100,10 @@ fn square_parameter_order_and_body_order() {
 // Verifies: Lean matches DSLX across template arities and binding orders.
 // Catches: Miswiring runtime arguments or forwarding the wrong nested value.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn generated_callers_cover_arities_and_binding_orders() {
     for arity in 0..3 {
         for variant in 0..8 {
