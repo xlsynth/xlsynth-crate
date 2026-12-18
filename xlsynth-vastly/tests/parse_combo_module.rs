@@ -56,6 +56,31 @@ fn vbits(width: u32, signedness: Signedness, msb: &str) -> Value4 {
 }
 
 #[test]
+fn function_if_else_uses_four_state_procedural_truth() {
+    let dut = r#"module m(input logic [1:0] cond, output logic out);
+  function automatic logic pick(input logic [1:0] c);
+    begin
+      if (c) pick = 1'b1;
+      else pick = 1'b0;
+    end
+  endfunction
+  assign out = pick(cond);
+endmodule
+"#;
+    let module = compile_combo_module(dut).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    for (cond, expected) in [("00", 0), ("10", 1), ("0x", 0), ("0z", 0), ("1x", 1)] {
+        let inputs = BTreeMap::from([("cond".into(), vbits(2, Signedness::Unsigned, cond))]);
+        let outputs = eval_combo(&module, &plan, &inputs).unwrap();
+        assert_eq!(
+            outputs["out"].to_u64_if_known(),
+            Some(expected),
+            "cond={cond}"
+        );
+    }
+}
+
+#[test]
 fn parses_combo_ports_wires_assigns_and_casez_function() {
     let dut = r#"
 module m(
