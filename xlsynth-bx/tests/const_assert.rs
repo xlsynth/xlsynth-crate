@@ -233,6 +233,8 @@ fn assertion_replay_checks_erased_type_dimensions_and_range_endpoints() -> Resul
         "(uN[k]:0 as u8) == u8:0",
         "zero!<uN[k]>() == u3:0",
         "S<k> { a: u3:7 }.a == u3:7",
+        "{ let S<k> { a } = S<3> { a: u3:7 }; a == u3:7 }",
+        "{ let S<k> { .. } = S { a: 7 }; true }",
         "{ let t: uN[k] = 0; t == u3:0 }",
         "unroll_for! (i,a) in u32:0..k { true }(false)",
         "for (i,a) in u32:0..k { true }(false)",

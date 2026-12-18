@@ -28,6 +28,7 @@ fn run(source: &str) -> Result<BxTestReport, String> {
 #[test]
 fn one_edge_advances_all_children_and_procedural_lets_take_snapshots() -> Result<(), String> {
     let source = r#"
+struct Sample { data: u8, valid: bool }
 block delay<T>(clk, x: T) -> T {
     reg q: T = zero!<T>();
     q := x;
@@ -41,8 +42,11 @@ block delay<T>(clk, x: T) -> T {
     for i in u8:1..=u8:4 {
         x := i;
         let before = first;
+        let Sample { data: saved, valid } = Sample { data: first, valid: true };
         assert_eq(before, i - u8:1);
         tick!();
+        assert_eq(valid, true);
+        assert_eq(saved, before);
         assert_eq(second, before);
         assert_eq(first, i);
     }

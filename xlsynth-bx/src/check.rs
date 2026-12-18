@@ -4918,14 +4918,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         binding: &LetBinding,
         structural: bool,
     ) -> Result<scope::BindingInitializer, String> {
-        self.validate_source_pattern(&binding.pattern)?;
-        self.block_initializer(
-            None,
-            binding.ty.as_ref(),
-            &binding.value,
-            structural,
-            binding.instance_name.as_deref(),
-        )
+        self.with_let_initializer(&binding.value, structural, |checker, expr, structural| {
+            checker.let_binding_initializer(
+                binding,
+                expr,
+                structural,
+                None,
+                |checker, expr, ty, structural| {
+                    checker.let_value(None, expr, ty, structural, binding.instance_name.as_deref())
+                },
+            )
+        })
     }
 
     /// Check a block or unrolled let before entering its source names.
@@ -8473,6 +8476,40 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
                 format!("fn 'probe': result: {error}")
             );
         }
+    }
+
+    #[test]
+    fn programmatic_loop_binders_reject_struct_patterns() -> Result<(), String> {
+        for count in [0, 2] {
+            let array = format!("u8[{count}]");
+            for (result, body) in [
+                ("u8", "for (_, acc) in xs { acc }(u8:0)"),
+                ("u8", "unroll_for! (_, acc) in xs { acc }(u8:0)"),
+                (array.as_str(), "unroll_map! _ in xs { u8:0 }"),
+            ] {
+                let mut module = parse_module(&format!(
+                    "struct S {{ x: u8 }} fn probe(xs: S[{count}]) -> {result} {{ {body} }}"
+                ))?;
+                check_module(&module)?;
+                let element = match &mut module.functions[0].body {
+                    Expr::For(fold) => &mut fold.element,
+                    Expr::UnrollFor(fold) => &mut fold.element,
+                    Expr::UnrollMap(map) => &mut map.element,
+                    _ => panic!("expected a loop"),
+                };
+                *element = BindingPattern::Struct {
+                    ty: Type::Named("S".into()),
+                    fields: vec![("x".into(), "x".into())],
+                    rest: false,
+                };
+                assert_eq!(
+                    check_module(&module).unwrap_err(),
+                    "fn 'probe': result: struct pattern requires a top-level let binding",
+                    "{count} elements: {body}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

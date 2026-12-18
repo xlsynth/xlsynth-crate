@@ -779,11 +779,43 @@ fn invalidate<T>(previous: FlowOut<T>) -> FlowOut<T> {
 }
 ```
 
+### Struct let patterns
+
+In a function or block, destructure the source by name when wiring fields
+into a different struct. The update still takes its defaults from an `Out`:
+
+```text
+struct Decoded { opcode: u8, valid: bool }
+struct Out { alu_valid: bool, opcode: u8, saved: u8 }
+
+fn wire_up(decoded: Decoded, base: Out) -> Out {
+    let Decoded { opcode, valid: alu_valid } = decoded;
+    Out { opcode, alu_valid, ..base }
+}
+```
+
+`opcode` binds the field under its own name; `valid: alu_valid` renames it.
+Field order doesn't matter. Adding `tag` to `Decoded` makes this pattern
+incomplete: bind it, explicitly ignore it with `tag: _`, or end the pattern
+with `..` to allow any unlisted fields. Unlike `..base`, this `..` takes no
+value.
+
+The initializer is evaluated once, before any new names enter scope.
+As in DSLX, a struct pattern must be the entire left-hand side of a `let`.
+Each field binds a name or `_`. To unpack a tuple or struct field, use a
+second `let`: `let Packet { header, .. } = p; let (id, _) = header;`
+The struct must be the same nominal type, including any explicit arguments;
+omitted arguments come from the initializer. For example, both
+`let lib::Pair { lo, .. } = p;` and `let lib::Pair<8> { lo, .. } = p;`
+can read a `lib::Pair<8>`. Explicit arguments also constrain the initializer:
+if `Word<N: u32>` has a `data: uN[N]` field, then
+`let Word<8> { data } = Word { data: 1 };` binds `data` as `u8`.
+
 ## Defining functions
 
 Write `fn name(parameters) -> ResultType { ... }` or `pub fn` at module scope. Function signatures can include bits, structs, tuples, and arrays. In function type annotations, both `(u8)` and `(u8,)` mean a one-element tuple. In a value expression, write `(x,)` to construct that tuple.
 
-Inside a function, `let` can bind a name or destructure a tuple, as in `let (data, valid) = packet;`. Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
+Inside a function, `let` can bind a name, destructure a tuple as in `let (data, valid) = packet;`, or use a [struct pattern](#struct-let-patterns). Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
 
 In functions and blocks, uses of a local integer literal can determine the
 type of its unannotated `let` binding. In this example, `take8(x)` fixes
@@ -2114,9 +2146,9 @@ its arguments, and literals in a selected `const match` arm follow the
 same inference rules as in a value arm. Each specialization emits only the
 selected wiring.
 
-An ordinary block `let` or a tuple pattern can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
+A block `let` can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
 
-Block lets accept DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
+Block lets accept [struct patterns](#struct-let-patterns) and DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested tuple pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
 
 A pattern can also bind a child's tuple result directly, as in `let (valid_out, data_out) = pipe_reg(valid, payload);`. This instantiates the child once, and both bindings read that instance's outputs. Patterns also work in guarded register updates, value-producing `if` arms, and `unroll_for!` bodies.
 

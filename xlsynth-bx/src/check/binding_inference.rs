@@ -20,6 +20,15 @@ mod expressions;
 mod minima;
 mod rewrite;
 
+/// Patterns leave omitted arguments open even when the declaration has
+/// defaults: the initializer may already have a different specialization.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructUse {
+    Annotation,
+    Constructor,
+    Pattern,
+}
+
 /// The source annotations needed to materialize this body's inferred types.
 #[derive(Default)]
 struct Refinements {
@@ -472,7 +481,7 @@ impl BindingInference<'_, '_> {
     fn annotation(&mut self, ty: &Type, lexical: bool) -> Term {
         if lexical
             && let Some((name, args)) = ty.struct_application()
-            && let Some(term) = self.lexical_struct(name, args, /* is_annotation= */ true)
+            && let Some(term) = self.lexical_struct(name, args, StructUse::Annotation)
         {
             return term;
         }

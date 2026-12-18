@@ -162,6 +162,9 @@ fn inspect_pattern(pattern: &BindingPattern, excessive_depth: &mut bool) -> bool
             BindingPattern::Tuple(fields) => {
                 pending.extend(fields.iter().map(|field| (field, depth + 1)))
             }
+            BindingPattern::Struct { fields, .. } => {
+                named |= fields.iter().any(|(_, name)| name != "_");
+            }
             BindingPattern::Name(name) => named |= name != "_",
             BindingPattern::Rest => { /* Rest patterns introduce no binding. */ }
         }
@@ -233,6 +236,13 @@ macro_rules! annotation_walk {
         }
 
         impl<'a> $node<'a> {
+            fn push_let(pending: &mut Vec<Self>, binding: &'a $($mut)? LetBinding) {
+                if let BindingPattern::Struct { ty, .. } = &$($mut)? binding.pattern {
+                    pending.push(Self::Annotation(ty));
+                }
+                Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty);
+            }
+
             fn push_binding(pending: &mut Vec<Self>, value: &'a $($mut)? Expr, ty: &'a $($mut)? Option<Type>) {
                 if ty.is_none() {
                     pending.push(Self::Binding(std::ptr::from_ref(value), ty));
@@ -262,7 +272,7 @@ macro_rules! annotation_walk {
                             Stmt::Let { value, ty, .. } => Self::push_binding(pending, value, ty),
                             Stmt::Write { value, .. }
                             | Stmt::DriveWire { value, .. } => pending.push(Self::Value(value)),
-                            Stmt::LetPattern(binding) => Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty),
+                            Stmt::LetPattern(binding) => Self::push_let(pending, binding),
                             Stmt::Reg { ty, reset, .. } => {
                                 pending.push(Self::Annotation(ty));
                                 pending.extend(reset.$iter().map(Self::Value));
@@ -360,7 +370,7 @@ macro_rules! annotation_walk {
                                     pending.push(Self::Value(result));
                                     for statement in statements.$iter() {
                                         match statement {
-                                            ScopeStatement::Let(binding) => Self::push_binding(pending, &$($mut)? binding.value, &$($mut)? binding.ty),
+                                            ScopeStatement::Let(binding) => Self::push_let(pending, binding),
                                             ScopeStatement::Expression(value) => pending.push(Self::Value(value)),
                                             ScopeStatement::Const(definition) => {
                                                 pending.push(Self::Value(&$($mut)? definition.value));

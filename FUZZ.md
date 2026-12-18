@@ -581,6 +581,12 @@ Compares mixed type and value parameters on native BX structs with the same gene
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_mixed_struct_parametrics -- -max_len=14 -len_control=0`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_let_patterns.rs
+
+Compares BX struct `let` patterns in blocks and functions with the same patterns in DSLX, using both DSLX IR and constant evaluation. Independent named projections and distinct inputs expose equal-width field swaps across reordered declarations, renames, shadowing, discards and rest patterns. Inference cases bind a constructor directly so only the pattern fixes its unsized field's width. Others vary annotations and struct updates on a destructured `const if` selector; the DSLX reference explicitly types the earlier integer whose width BX must infer from the selected arm. Both frontends must reject nested, malformed or non-exhaustive patterns. Each rejection has a valid control.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_let_patterns -- -max_len=14 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs
 
 Generates native BX and DSLX struct templates with scalar and array fields. Cases vary explicit and inferred arguments, derived defaults, nested symbolic applications, widths inferred from unsized fields, and `xN[S][N]` signedness with signed or unsigned width parameters. Signed arguments vary decimal, hexadecimal, and binary spellings at the sign bit and beyond the declared width. Phantom parameters distinguish instances with identical fields using enum members or bit patterns that can differ only above bit 63. Nested records forward values between signed, unsigned, and boolean formals and check whether each value fits the destination. Some BX cases use turbofish for the same applications spelled with plain angle brackets in DSLX. Rejected programs exercise incompatible specializations, wrong nominal values, conflicting field types, and extra arguments. The target compares source acceptance and checks projected data and inferred bindings against both compiled DSLX IR and concrete DSLX calls.

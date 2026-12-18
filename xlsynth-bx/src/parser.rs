@@ -2679,6 +2679,50 @@ impl<'s> Parser<'s> {
         Ok(BindingPattern::Name(name))
     }
 
+    /// Field labels are independent of the names introduced by the pattern.
+    fn struct_pattern(
+        &mut self,
+        ty: Type,
+        names: &mut BTreeSet<String>,
+    ) -> Result<BindingPattern, String> {
+        let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut rest = false;
+        while !self.eat("}") {
+            if self.eat("..") {
+                if !self.eat("}") {
+                    return Err(self.error("rest marker must be last in struct pattern"));
+                }
+                rest = true;
+                break;
+            }
+            // A renamed field is only a label; shorthand also introduces
+            // a lexical binding and must be a legal local name.
+            let field = self.take_identifier(if self.peek(1) == ":" {
+                is_dslx_member_name
+            } else {
+                is_function_identifier
+            })?;
+            if !seen.insert(field.clone()) {
+                return Err(self.error(&format!("duplicate field '{field}' in struct pattern")));
+            }
+            let name = if self.eat(":") {
+                self.take_identifier(is_function_identifier)?
+            } else {
+                field.clone()
+            };
+            if name != "_" && !names.insert(name.clone()) {
+                return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
+            }
+            fields.push((field, name));
+            if self.eat("}") {
+                break;
+            }
+            self.expect(",")?;
+        }
+        Ok(BindingPattern::Struct { ty, fields, rest })
+    }
+
     /// Parse the common port list and result of a defined or external block.
     /// Externs pass the ordinary typed-port parser. A defined block's
     /// `data_param` also records an optional stage, as in `r: u8 @1`.
@@ -3693,8 +3737,21 @@ impl<'s> Parser<'s> {
     fn let_head(&mut self, dslx_tuple_patterns: bool) -> Result<LetHead, String> {
         let mut names = BTreeSet::new();
         let tuple_pattern = self.peek(0) == "(";
-        let valid_name = self.pattern_identifier_predicate(dslx_tuple_patterns);
-        let pattern = self.binding_pattern(&mut names, valid_name, PatternSite::Binding)?;
+        // DSLX accepts a struct pattern only as the whole left-hand side.
+        let pattern = if self.dialect == Dialect::Bx
+            && !tuple_pattern
+            && matches!(self.peek(1), "{" | "<" | "::")
+        {
+            let ty = self.type_atom(self.dslx_value_grammar())?.value;
+            self.expect("{")?;
+            self.struct_pattern(ty, &mut names)?
+        } else {
+            self.binding_pattern(
+                &mut names,
+                self.pattern_identifier_predicate(dslx_tuple_patterns),
+                PatternSite::Binding,
+            )?
+        };
         let ty = if self.eat(":") {
             // DSLX treats `(T)` as a singleton tuple at every nesting level.
             // Ordinary BX annotations retain their parenthesized type grammar.

@@ -374,15 +374,29 @@ pub enum ScopeStatement {
     Expression(Expr),
 }
 
-/// A DSLX let pattern. A rest marker consumes any remaining tuple members.
+/// An irrefutable binding. Struct fields are selected by name, not position.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BindingPattern {
     Name(String),
     Tuple(Vec<BindingPattern>),
+    /// Struct patterns may only appear at the top level of a let.
+    Struct {
+        ty: Type,
+        /// Source field and local name (`_` discards the value).
+        fields: Vec<(String, String)>,
+        /// A final `..` opts out of accounting for every field.
+        rest: bool,
+    },
+    /// Skip zero or more members of the immediately enclosing tuple.
     Rest,
 }
 
 impl BindingPattern {
+    /// Whether the initializer is projected into zero or more subpatterns.
+    pub(crate) fn is_destructuring(&self) -> bool {
+        matches!(self, Self::Tuple(_) | Self::Struct { .. })
+    }
+
     /// Visit the names introduced in source order and return the number of
     /// pattern nodes traversed, including wildcards and rest markers.
     pub(crate) fn visit_names<'a>(&'a self, visit: &mut impl FnMut(&'a str)) -> usize {
@@ -394,6 +408,14 @@ impl BindingPattern {
             match pattern {
                 Self::Name(name) if name != "_" => visit(name),
                 Self::Tuple(fields) => pending.extend(fields.iter().rev()),
+                Self::Struct { fields, rest, .. } => {
+                    nodes += fields.len() + usize::from(*rest);
+                    for (_, name) in fields {
+                        if name != "_" {
+                            visit(name);
+                        }
+                    }
+                }
                 Self::Name(_) | Self::Rest => { /* Wildcards and rest markers bind no value. */ }
             }
             next = pending.pop();
