@@ -963,6 +963,7 @@ fn main() {
         .subcommand(bx::verify_ir_command())
         .subcommand(bx::bx2gv_command())
         .subcommand(bx::bx_test_command())
+        .subcommand(bx::bx_prove_all_command())
         .subcommand(bx::bx_prove_quickcheck_command())
         .subcommand(bx::bx_prove_validity_command())
         .subcommand(bx::bx_prove_invariant_command())
@@ -4270,27 +4271,15 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
                 report_cli_error_and_exit(&format!("{error:#}"), Some("bx-test"), vec![]);
             }
         }
-        Some(("bx-prove-invariant", subm)) => {
-            if let Err(error) = bx::bx_prove_invariant(subm, &config) {
-                report_cli_error_and_exit(
-                    &format!("{error:#}"),
-                    Some("bx-prove-invariant"),
-                    vec![],
-                );
-            }
-        }
-        Some(("bx-prove-validity", subm)) => {
-            if let Err(error) = bx::bx_prove_validity(subm, &config) {
-                report_cli_error_and_exit(&format!("{error:#}"), Some("bx-prove-validity"), vec![]);
-            }
-        }
-        Some(("bx-prove-quickcheck", subm)) => {
-            if let Err(error) = bx::bx_prove_quickcheck(subm, &config) {
-                report_cli_error_and_exit(
-                    &format!("{error:#}"),
-                    Some("bx-prove-quickcheck"),
-                    vec![],
-                );
+        Some((
+            name @ ("bx-prove-all"
+            | "bx-prove-invariant"
+            | "bx-prove-validity"
+            | "bx-prove-quickcheck"),
+            subm,
+        )) => {
+            if let Err(error) = bx::bx_prove(name, subm, &config) {
+                report_cli_error_and_exit(&format!("{error:#}"), Some(name), vec![]);
             }
         }
         Some(("dslx-specialize", subm)) => {

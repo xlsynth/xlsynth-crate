@@ -1164,6 +1164,7 @@ fn empty_proof_suites_succeed_only_without_a_selector() -> Result<()> {
         "bx-prove-invariant",
         "bx-prove-quickcheck",
         "bx-prove-validity",
+        "bx-prove-all",
     ] {
         let (report, _) = run(dir.path(), source, command, &[], true)?;
         assert_eq!(report, "No BX proof obligations found\n");
@@ -1196,5 +1197,61 @@ pub block parent(clk) -> bool { let safe = child(true); safe }"#;
         check(&["--test-filter=parent"], true)?,
         check(&["--top=parent"], true)?
     );
+    Ok(())
+}
+
+#[test]
+fn prove_all_filters_across_groups_and_continues_after_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block capture(clk, v: bool, x: bool) -> bool {
+    reg q: bool = false;
+    let next = v && x;
+    assert!(!next || v);
+    q := next;
+    q
+}
+prove_validity!(capture, { x when v });
+#[invariant] block other(clk) -> bool { false }
+#[quickcheck] block fixed() -> bool { tick!(); true }"#;
+    let output = |command, flags: &[&str], ok| {
+        run(dir.path(), source, command, flags, ok).map(|(report, _)| report)
+    };
+    let bounded = ["--mode=bmc", "--max-depth=2"];
+    let invariants = output("bx-prove-invariant", &bounded, false)?;
+    let validity = output("bx-prove-validity", &bounded, true)?;
+    let quickcheck = output("bx-prove-quickcheck", &[], true)?;
+    assert_eq!(
+        output("bx-prove-all", &bounded, false)?,
+        format!("{invariants}{validity}{quickcheck}")
+    );
+    assert_eq!(
+        output("bx-prove-all", &["--test-filter=fixed"], true)?,
+        quickcheck
+    );
+    let filtered = ["--mode=bmc", "--max-depth=2", "--test-filter=capture|fixed"];
+    let assertions = output("bx-prove-invariant", &filtered, true)?;
+    assert_eq!(
+        output("bx-prove-all", &filtered, true)?,
+        format!("{assertions}{validity}{quickcheck}")
+    );
+    Ok(())
+}
+
+#[test]
+fn prove_all_skips_missing_groups_but_checks_the_source() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    assert_eq!(
+        run(root, PARITY, "bx-prove-all", &[], true)?,
+        run(root, PARITY, "bx-prove-invariant", &[], true)?
+    );
+    let (_, error) = run(
+        root,
+        PARITY,
+        "bx-prove-all",
+        &["--test-filter=missing"],
+        false,
+    )?;
+    assert!(error.contains("no proof targets matched"), "{error}");
     Ok(())
 }
