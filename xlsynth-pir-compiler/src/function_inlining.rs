@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use xlsynth_pir::block_eval::{BlockEvalGraph, simplify_graph_wiring};
 use xlsynth_pir::block_invoke_inline::append_callee_body;
 use xlsynth_pir::ir::{
-    Fn, MemberType, Node, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember,
+    Fn, MemberType, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember,
 };
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
@@ -20,8 +20,6 @@ use crate::{CompilerError, batch};
 // because its out-of-line definition usually becomes unreachable.
 const SHARED_LIMIT: usize = 64;
 const SINGLE_USE_LIMIT: usize = 128;
-const CALLER_BUDGET: usize = 4096;
-const PROGRAM_BUDGET: usize = 16 * 1024;
 
 /// The JIT and CLIF capture must see the same private, callee-first package.
 /// AOT continues to compile the original functions.
@@ -64,18 +62,16 @@ struct Uses {
     iteration_body: bool,
 }
 
-/// A verified callee after its own inline decisions, including the cost of
-/// descendants that would be duplicated at each call site.
-struct Candidate<'a> {
-    function: &'a Fn,
-    cost: usize,
+/// Count all stored operations, including previously expanded descendants
+/// and dead nodes. Parameters and the nil sentinel are never copied.
+fn body_size(f: &Fn) -> usize {
+    f.nodes.len().saturating_sub(f.params.len() + 1)
 }
 
 /// Only ordinary functions enter this index. A retained block invoke must
 /// keep its packed state operands and independent next-state writes.
 struct Inliner<'a> {
-    candidates: HashMap<&'a str, Candidate<'a>>,
-    remaining: usize,
+    candidates: HashMap<&'a str, &'a Fn>,
     last_id: usize,
 }
 
@@ -87,53 +83,39 @@ impl Inliner<'_> {
         params: &mut [NodeRef],
         results: &mut [NodeRef],
     ) -> Result<(), CompilerError> {
-        let available = CALLER_BUDGET.min(self.remaining);
-        let mut budget = available;
-        // Defer allocating a replacement graph until we actually have work.
-        let mut selected = graph
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| {
-                let P::Invoke { to_apply, .. } = &n.payload else {
-                    return None;
-                };
-                let candidate = self.candidates.get(to_apply.as_str())?;
-                budget = budget.checked_sub(candidate.cost)?;
-                Some((i, candidate.function))
-            })
-            .peekable();
-        if selected.peek().is_none() {
+        // Leave graphs with no eligible calls untouched.
+        if !graph.nodes.iter().any(|node| {
+            matches!(&node.payload,
+                P::Invoke { to_apply, .. } if self.candidates.contains_key(to_apply.as_str())
+            )
+        }) {
             return Ok(());
         }
+
         // Splice in dependency order to preserve independent eager events.
+        // Each callee has already been processed, so visit only original sites.
         let mut nodes = Vec::with_capacity(graph.nodes.len());
         let mut aliases: Vec<NodeRef> = Vec::with_capacity(graph.nodes.len());
-        for (index, node) in graph.nodes.iter().enumerate() {
-            let payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
-            let result = if let Some((_, callee)) = selected.next_if(|(i, _)| *i == index) {
-                let P::Invoke { operands, .. } = &payload else {
-                    unreachable!("selected ordinary invoke");
-                };
+        for mut node in std::mem::take(&mut graph.nodes) {
+            node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
+            let result = if let P::Invoke { to_apply, operands } = &node.payload
+                && let Some(callee) = self.candidates.get(to_apply.as_str())
+                // A sparse input ID can exhaust the ID space. Keep the call
+                // when we cannot assign fresh IDs to the whole body.
+                && self.last_id.checked_add(body_size(callee)).is_some()
+            {
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
                 })
                 .map_err(CompilerError::InvalidFunction)?
             } else {
                 let result = NodeRef { index: nodes.len() };
-                nodes.push(Node {
-                    text_id: node.text_id,
-                    ty: node.ty.clone(),
-                    name: node.name.clone(),
-                    pos: node.pos.clone(),
-                    payload,
-                });
+                nodes.push(node);
                 result
             };
             aliases.push(result);
         }
         graph.nodes = nodes;
-        self.remaining -= available - budget;
         for r in params.iter_mut().chain(results.iter_mut()) {
             *r = aliases[r.index];
         }
@@ -174,7 +156,6 @@ pub(super) fn inline_calls(
     }
     let mut inliner = Inliner {
         candidates: HashMap::new(),
-        remaining: PROGRAM_BUDGET.min(usize::MAX - last_id),
         last_id,
     };
     let mut pure = HashSet::new();
@@ -205,11 +186,9 @@ pub(super) fn inline_calls(
         } else {
             SHARED_LIMIT
         };
-        // Charge all stored operations, even dead ones, and bound operand
-        // lists separately so a single enormous array is not a cheap copy.
-        let cost = f.nodes.len().saturating_sub(f.params.len() + 1);
+        // Also bound operand lists so one enormous array is not a cheap copy.
         if usage.iteration_body
-            || cost > limit
+            || body_size(f) > limit
             || f.nodes.len() >= crate::memo::MIN_LEAF_NODES
             || f.nodes
                 .iter()
@@ -219,13 +198,7 @@ pub(super) fn inline_calls(
         {
             continue;
         }
-        inliner.candidates.insert(
-            &f.name,
-            Candidate {
-                function: f,
-                cost: cost.max(1),
-            },
-        );
+        inliner.candidates.insert(&f.name, f);
     }
     for block in retained.iter_mut().chain(top) {
         inliner.rewrite(&mut block.graph, &mut block.params, &mut block.results)?;
@@ -241,7 +214,60 @@ mod tests {
     use xlsynth_pir::ir_verify::verify_package;
 
     #[test]
-    fn an_exhausted_budget_keeps_later_calls_and_rewires_their_arguments()
+    fn repeated_calls_are_independent_of_prior_expansions() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // The dependent calls cannot be batched into a map. Together they
+        // copy over 16K operations while each individual body is small.
+        const CALLS: usize = 257;
+        let mut ir = String::from("package calls\n");
+        let mut id = 1;
+        for (name, count) in [("helper", SHARED_LIMIT), ("chain", CALLS)] {
+            writeln!(ir, "fn {name}(x: bits[8] id={id}) -> bits[8] {{")?;
+            id += 1;
+            let mut arg = "x".to_owned();
+            for i in 1..=count {
+                let ret = if i == count { "ret " } else { "" };
+                let op = if name == "helper" {
+                    format!("not({arg}, id={id})")
+                } else {
+                    format!("invoke({arg}, to_apply=helper, id={id})")
+                };
+                writeln!(ir, "  {ret}v{id}: bits[8] = {op}")?;
+                arg = format!("v{id}");
+                id += 1;
+            }
+            writeln!(ir, "}}")?;
+        }
+        writeln!(
+            ir,
+            r#"top fn entry(x: bits[8] id={id}) -> bits[8] {{
+  ret result: bits[8] = invoke(x, to_apply=chain, id={})
+}}"#,
+            id + 1
+        )?;
+        let p = Parser::new(&ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let prepared = prepare_functions(Some(&p), p.get_top_fn().unwrap())?.unwrap();
+        verify_package(&prepared)?;
+        let chain = prepared.get_fn("chain").unwrap();
+        assert_eq!(body_size(chain), CALLS * SHARED_LIMIT);
+        assert!(
+            chain
+                .nodes
+                .iter()
+                .all(|n| !matches!(n.payload, P::Invoke { .. }))
+        );
+        let entry = prepared.get_top_fn().unwrap();
+        assert!(
+            matches!(&entry.get_node(entry.ret_node_ref.unwrap()).payload,
+            P::Invoke { to_apply, .. } if to_apply == "chain")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exhausting_node_ids_keeps_the_call_and_rewires_its_arguments()
     -> Result<(), Box<dyn std::error::Error>> {
         let mut p = Parser::new(
             r#"package calls
@@ -256,25 +282,15 @@ top fn f(x: bits[8] id=4) -> bits[8] {
         )
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
-        let twice = p.get_fn("twice").unwrap().clone();
-        let mut inliner = Inliner {
-            candidates: HashMap::from([(
-                "twice",
-                Candidate {
-                    function: &twice,
-                    cost: 2,
-                },
-            )]),
-            remaining: 2,
-            last_id: 6,
-        };
         let f = p.get_fn_mut("f").unwrap();
-        inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
-        assert_eq!(inliner.remaining, 0);
+        let ret = f.ret_node_ref.unwrap();
+        f.get_node_mut(ret).text_id = usize::MAX - 2;
+        inline_calls(&mut p, &mut [], None)?;
+        let f = p.get_top_fn().unwrap();
         let P::Invoke { operands, .. } = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("second invoke should remain");
         };
-        assert_eq!(f.get_node(operands[0]).text_id, 8);
+        assert_eq!(f.get_node(operands[0]).text_id, usize::MAX);
         verify_package(&p)?;
         Ok(())
     }

@@ -21,8 +21,8 @@ package, including the BX test runner, uses one block graph.
 The JIT makes a separate decision for ordinary function invokes. After
 forming maps it visits callees before callers, counting previously expanded
 descendants in the cost. It can inline up to 64 operations at a shared
-callee or 128 at a single site. A caller can copy up to 4,096 operations,
-with a total limit of 16,384 per compilation. Large operand lists have a
+callee or 128 at a single site. The number of operations copied at other
+call sites does not affect this decision. Large operand lists have a
 separate limit. Calls that exceed a limit keep their normal calling
 convention. Foreign functions, eventful callees, map and loop bodies, and
 large leaves eligible for result caching stay out of line. CLIF capture
