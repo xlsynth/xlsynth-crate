@@ -96,7 +96,8 @@ shift guard and narrowing a shift count before the bounds check.
 
 - [ISLE to SMT](src/validate/isle_to_smt.rs) parses the embedded specs and
   translates result expressions, including shift masks, to solver terms.
-  It checks requirements statically and implements ISLE's `popcnt` primitive.
+  It checks requirements statically and implements ISLE's `popcnt`, `clz`
+  and `rev` primitives. The `ctz` specification composes `clz` with `rev`.
 - [CLIF to SMT](src/validate/clif_to_smt.rs) connects SSA operands and results,
   binds immediates and dispatches memory operations. Four local scalar
   adapters handle `iconst`, `ireduce`, `select` and `bitrev`.
@@ -143,7 +144,7 @@ of its sole array parameter. Lengths range from 64 to 128 elements.
 Width profiles start at 1 bit and cap at 16, 128, 256 or 512 bits.
 Input and result widths can differ. The [generator](src/map.rs) samples
 all 32 operation kinds in the bit-sliced emitter. It draws another body
-if too few operations count toward the batching threshold. Selects use
+if the body falls outside the JIT’s batching budget. Selects use
 one selector bit and two cases. Multiply operands are at most 8 bits to
 keep the proofs tractable. The 16-bit profile also samples unequal
 operand widths and truncated or widened products up to 16 bits.
@@ -184,7 +185,7 @@ the caller and callee.
 
 Fuzzing and replay require a batched caller on x86-64 and AArch64 when
 the compiler exposes the batch runner. Otherwise they accept scalar maps.
-The compiler in this tree emits scalar maps. Add `--require-batched` to
+Add `--require-batched` to
 `--maps` to fail on scalar fallback regardless of compiler or host support.
 
 ```sh
@@ -284,10 +285,51 @@ Main additional failure modes surfaced:
 - Incorrect little-endian `u64` limb storage or high-limb masking.
 - Incorrect direct limb lowering for wide bitwise, comparison, slice, concat,
   selection, or add-family operations.
-- Incorrect runtime-helper semantics for wide multiply, divide, shifts,
-  dynamic bit updates, encoding operations, or extension operations.
+- Incorrect cross-limb shifts, sign fill, or overshift handling when the
+  value or shift amount is wider than 64 bits.
+- Incorrect direct lowering of dynamic bit updates, encoding, or extensions.
+- Incorrect runtime-helper semantics for wide multiply, partial products,
+  division, or remainder.
 - Incorrect recursive layout or copying of aggregates containing wide leaves.
 - Divergent assertion, trace, or cover callback behavior involving wide data.
+
+## `fuzz_pir_batch_eval_equiv`
+
+Run from `xlsynth-pir-compiler`.
+
+```sh
+cargo +nightly fuzz run --sanitizer none fuzz_pir_batch_eval_equiv -- -max_len=8
+```
+
+The input block contains two calls per lane, with 64 to 128 lanes. The first
+call takes the lane input and saved state. Its result drives the output and
+feeds the second call, whose result becomes the next state. The JIT must
+find two groups of independent calls. On supported hosts the test checks
+that both groups use bit-sliced kernels.
+
+The first two bytes select the lane count and width (2 to 65 bits). The
+next six seed the arithmetic, initial state and eight clocks of inputs.
+The interpreter executes the original calls. Both compiled `step` and
+persistent `tick` must match its outputs and committed registers every
+clock. This exercises the native packing and unpacking that the
+[direct map proof](#direct-maps) trusts. A 67-lane block, for example,
+must put the last three results back in the correct lanes.
+
+## `fuzz_pir_memo_eval_equiv`
+
+From `xlsynth-pir-compiler`, run
+
+```bash
+cargo +nightly fuzz run --sanitizer none fuzz_pir_memo_eval_equiv -- -max_len=8
+```
+
+Generate a pure function large enough to memoize and call it both directly
+and in a map of 64 to 129 lanes. Every operation is invertible so a stale
+result is visible at the output. Check the compiled block against the PIR
+interpreter on changes to one scalar or lane. Hold each input vector for
+three clocks. Registering the scalar result exercises repeated calls while
+the pipeline advances, then whole-block reuse when it stops changing. On
+supported hosts, require both sites to use memoization.
 
 ## `fuzz_pir_block_compiler_eval_equiv`
 
@@ -304,7 +346,7 @@ The first eight input bytes seed the initial register values and 32 cycles of
 bytes select the topology and generate the package.
 
 Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
-a persistent `PreparedBlockInstance::tick` advance independently. The target
+a persistent `BlockContinuation::tick` advance independently. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
 cycle. It also checks that settling between edges produces the expected
 outputs without changing registers. Failed assertions must produce the same

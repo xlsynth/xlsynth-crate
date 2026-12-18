@@ -68,6 +68,9 @@ fn channel_errors_leave_the_runtime_usable() -> Result<(), XlsynthError> {
         assert!(runtime.try_read("output\0ignored").is_err());
 
         runtime.write("input", &input)?;
+        // Wrong-direction operations must leave both queues untouched.
+        assert!(runtime.try_read("input").is_err());
+        assert!(runtime.write("output", &input).is_err());
         runtime.tick()?;
         assert_eq!(
             runtime.try_read("output")?,

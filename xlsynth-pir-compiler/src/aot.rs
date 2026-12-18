@@ -1839,9 +1839,7 @@ use xlsynth_pir_compiler_runtime::{{
     ExecutionContext, RawExecutionContext, TraceTupleFieldLayout, TraceValueLayout,
     xlsynth_pir_record_assert, xlsynth_pir_record_assumption_failure,
     xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-    xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-    xlsynth_pir_runtime_wide_unary_op,
+    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 }};
 
 unsafe extern "C" {{
@@ -1866,9 +1864,6 @@ static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
         xlsynth_pir_record_cover_predicate as *const () as usize,
         xlsynth_pir_record_trace as *const () as usize,
         xlsynth_pir_runtime_wide_binop as *const () as usize,
-        xlsynth_pir_runtime_wide_dynamic_bit_slice as *const () as usize,
-        xlsynth_pir_runtime_wide_bit_slice_update as *const () as usize,
-        xlsynth_pir_runtime_wide_unary_op as *const () as usize,
         xlsynth_pir_runtime_wide_mulp as *const () as usize,
     ]);
 }}

@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_demux_block::{Timing, br_csr_demux};
+use csr_mem_interface_block::br_csr_mem_interface;
+
+// Wire a zero-stage downstream directly to a CSR memory bridge. Its
+// response feeds back without creating a path to its own request.
+block memory_map(clk, valid: bool, addr: u8, abort: bool, returning: bool)
+    -> (bool, u3, bool, u32, bool) {
+    let resp_valid: bool;
+    let rdata: u32;
+    let decerr: bool;
+    let slverr: bool;
+    let p = br_csr_demux<8, 32, 1, {zero!<Timing<1>>()}, false, 1>(
+        valid, false, addr, 0, 0, false, false, abort, [0x40], [32],
+        resp_valid, [rdata], decerr, slverr);
+    let leaf = br_csr_mem_interface<8, 32, 8, 32>(
+        p.downstream_req_valid, p.downstream_req_write, p.downstream_req_addr[0],
+        p.downstream_req_wdata[0], p.downstream_req_wstrb[0], p.downstream_req_privileged,
+        p.downstream_req_secure, p.downstream_req_abort, true, returning, 0xcafe, false);
+    resp_valid = leaf.resp_valid;
+    rdata = leaf.resp_rdata;
+    decerr = leaf.resp_decerr;
+    slverr = leaf.resp_slverr;
+    (leaf.mem_access_valid, leaf.mem_access_addr, p.upstream_resp_valid,
+     p.upstream_resp_rdata, p.upstream_resp_decerr)
+}
+
+#[test]
+block memory_leaf_and_miss() {
+    reg valid: bool;
+    reg addr: u8;
+    reg abort: bool;
+    reg returning: bool;
+    let (access, row, response, data, error) = memory_map(valid, addr, abort, returning);
+    tick!(rst: true);
+
+    valid := true;
+    addr := 0x4c;
+    abort := false;
+    returning := false;
+    assert_eq((access, row, response), (true, 3, false));
+    tick!();
+    valid := false;
+    returning := true;
+    assert_eq((response, data, error), (true, 0xcafe, false));
+    tick!();
+
+    // The first byte outside the range misses. Abort doesn't cancel DECERR.
+    returning := false;
+    valid := true;
+    addr := 0x60;
+    assert_eq((access, response), (false, false));
+    tick!();
+    valid := false;
+    abort := true;
+    assert_eq((response, data, error), (true, 0, true));
+    tick!();
+    assert_eq(response, false);
+}
+
+#[test]
+block live_base_and_abort() {
+    reg valid: bool;
+    reg base: u5;
+    reg abort: bool;
+    let p = br_csr_demux<5, 32, 3, {Timing<3> { stages: [0, 2, 1] }}, true, 2, 29>(
+        valid, false, 11, 0, 0, false, false, abort, [0, base], [4, 4], 0, [0, 0, 0], 0, 0);
+    let events = (p.downstream_req_valid, p.downstream_req_abort);
+    tick!(rst: true);
+
+    // The masked address 9 selects lane 1; the original address 11 travels.
+    base := 8;
+    valid := true;
+    abort := false;
+    assert_eq(events, (0, 0));
+    tick!();
+    valid := false;
+    abort := true;
+    assert_eq(events, (0, 1));
+    tick!();
+
+    // Deliberately violate the stable-base assumption. The lane stays
+    // selected but its address is now (11 - 24) mod 32, not 11 - 8.
+    base := 24;
+    abort := false;
+    assert_eq(events, (2, 4));
+    assert_eq(p.downstream_req_addr[1], 19);
+    tick!();
+    assert_eq(events, (0, 2));
+    tick!(rst: true);
+
+    // With the new map the same address goes to the one-stage default.
+    valid := true;
+    tick!();
+    valid := false;
+    assert_eq(events, (4, 0));
+    assert_eq(p.downstream_req_addr[2], 11);
+    assert_eq(p.upstream_resp_valid, false);
+    tick!(rst: true);
+
+    // Reset interrupts the two-stage path before delivery.
+    base := 8;
+    valid := true;
+    tick!();
+    valid := false;
+    tick!(rst: true);
+    assert_eq(events, (0, 0));
+}

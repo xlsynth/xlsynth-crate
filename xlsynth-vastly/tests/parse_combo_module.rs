@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Exercises combinational SystemVerilog compilation and evaluation in Vastly.
+
 use std::collections::BTreeMap;
 use xlsynth_vastly::CoverageCounters;
 use xlsynth_vastly::LogicBit;
@@ -1247,6 +1249,58 @@ endmodule
     )
     .unwrap();
     assert_eq!(out["y"].to_bit_string_msb_first(), "x");
+}
+
+#[test]
+fn packed_ranges_copy_whole_elements_and_preserve_disjoint_drivers() {
+    let rtl = r#"module update(input wire [1:0][3:0][3:0] a, output wire [1:0][3:0][3:0] y);
+  assign y[1][3:3] = a[1][3:3];
+  assign y[1][2] = 4'hf;
+  assign y[1][1:0] = a[1][1:0];
+  assign y[0:0] = a[0:0];
+endmodule"#;
+    let module = compile_combo_module(rtl).unwrap();
+    let plan = plan_combo_eval(&module).unwrap();
+    let input = Value4::from_u64(32, Signedness::Unsigned, 0x8765_4321);
+    let mut seed = xlsynth_vastly::Env::new();
+    seed.insert("a", input.clone());
+    let plain = eval_combo(&module, &plan, &BTreeMap::from([("a".into(), input)])).unwrap();
+    let covered = eval_combo_seeded_with_coverage(
+        &module,
+        &plan,
+        &seed,
+        &SourceText::new(rtl.into()),
+        &mut CoverageCounters::default(),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    for result in [plain, covered] {
+        assert_eq!(result["y"].to_u64_if_known(), Some(0x8f65_4321));
+    }
+
+    let overlapping = compile_combo_module(&rtl.replace("[3:3]", "[3:2]")).unwrap();
+    assert!(matches!(plan_combo_eval(&overlapping),
+        Err(xlsynth_vastly::Error::Parse(msg)) if msg.contains("overlapping assigns")));
+    // A column number outside row zero must not alias a bit in row one.
+    assert!(compile_combo_module(&rtl.replace("y[1][3:3]", "y[0][4:4]")).is_err());
+}
+
+#[test]
+fn packed_range_offsets_cannot_wrap_into_element_zero() {
+    for assignment in [
+        "assign y = a[32'h40000000:32'h40000000];",
+        "assign y[32'h40000000:32'h40000000] = a[0];",
+    ] {
+        let rtl = format!(
+            "module ranges(input wire [1:0][3:0] a, output wire [1:0][3:0] y); {assignment} endmodule"
+        );
+        let module = compile_combo_module(&rtl).unwrap();
+        let plan = plan_combo_eval(&module).unwrap();
+        let inputs =
+            BTreeMap::from([("a".into(), Value4::from_u64(8, Signedness::Unsigned, 0x5a))]);
+        assert!(matches!(eval_combo(&module, &plan, &inputs),
+            Err(xlsynth_vastly::Error::Parse(msg)) if msg.contains("slice bound")));
+    }
 }
 
 #[test]

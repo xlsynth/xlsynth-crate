@@ -86,20 +86,22 @@ fn prove_map_using_all_64_limbs() {
 
 fn body(x: bits[4032] id=1) -> bits[64] {
   wide: bits[4096] = sign_ext(x, new_bit_count=4096, id=2)
-  v0: bits[64] = bit_slice(wide, start=4000, width=64, id=3)
+  word: bits[64] = bit_slice(wide, start=4000, width=64, id=3)
+  v0: bits[8] = bit_slice(word, start=0, width=8, id=4)
+  hi: bits[56] = bit_slice(word, start=8, width=56, id=5)
 "#,
     );
     // The 63 input limbs and one output limb require 192 operations.
-    // Sign extension and 191 reversals meet the cutoff using only wiring.
-    for i in 1..=190 {
-        writeln!(ir, "  v{i}: bits[64] = reverse(v{}, id={})", i - 1, i + 3).unwrap();
+    // Reverse a narrow field so the 4096-bit extension fits the cost budget.
+    for i in 1..=191 {
+        writeln!(ir, "  v{i}: bits[8] = reverse(v{}, id={})", i - 1, i + 5).unwrap();
     }
     ir.push_str(
-        r#"  ret result: bits[64] = reverse(v190, id=194)
+        r#"  ret result: bits[64] = concat(hi, v191, id=197)
 }
 
-top fn main(xs: bits[4032][65] id=195) -> bits[64][65] {
-  ret ys: bits[64][65] = map(xs, to_apply=body, id=196)
+top fn main(xs: bits[4032][65] id=198) -> bits[64][65] {
+  ret ys: bits[64][65] = map(xs, to_apply=body, id=199)
 }
 "#,
     );

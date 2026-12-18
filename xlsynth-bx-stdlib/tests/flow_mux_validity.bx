@@ -1,0 +1,92 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use arb_lru::pair_count;
+use flow_mux_core_stable;
+use flow_mux_fixed;
+use flow_mux_fixed_block::br_flow_mux_fixed;
+use flow_mux_fixed_stable_block::flow_mux_fixed_stable_core;
+use flow_mux_lru_stable;
+use flow_mux_lru_stable_block::flow_mux_lru_stable_core;
+use flow_mux_rr_stable;
+use flow_mux_rr_stable::cursor_width;
+use flow_mux_rr_stable_block::flow_mux_rr_stable_core;
+
+// Each idle lane may change independently, even when another lane is valid.
+struct Lane { valid: bool, data: u8 }
+
+// Expose arbitration state and occupied skid slots as induction witnesses.
+// Their agreement is proved from reset, not assumed for arbitrary states.
+struct Observations<N: u32> {
+    live: flow_mux_fixed::Output<N, 8>,
+    fixed_fwd: flow_mux_core_stable::Output<N, 8>,
+    fixed_both: flow_mux_core_stable::Output<N, 8>,
+    fixed_skid: Lane,
+    rr_fwd: flow_mux_rr_stable::Output<N, 8>,
+    rr_both: flow_mux_rr_stable::Output<N, 8>,
+    rr_skid: Lane,
+    last_grants: (bits[cursor_width(N)], bits[cursor_width(N)]),
+    lru_fwd: flow_mux_lru_stable::Output<N, 8>,
+    lru_both: flow_mux_lru_stable::Output<N, 8>,
+    lru_skid: Lane,
+    priorities: (bits[pair_count(N)], bits[pair_count(N)]),
+}
+
+block observe<N: u32>(clk, valid: bits[N], data: u8[N], ready: bool) -> Observations<N> {
+    let live = br_flow_mux_fixed<N, 8>(valid, data, ready);
+    let (_, fixed_fwd) = flow_mux_fixed_stable_core<N, 8, false>(valid, data, ready);
+    let (fixed, fixed_both) = flow_mux_fixed_stable_core<N, 8, true>(valid, data, ready);
+    let (rf, rr_fwd) = flow_mux_rr_stable_core<N, 8, false>(valid, data, ready);
+    let (rb, rr_both) = flow_mux_rr_stable_core<N, 8, true>(valid, data, ready);
+    let (lf, lru_fwd) = flow_mux_lru_stable_core<N, 8, false>(valid, data, ready);
+    let (lb, lru_both) = flow_mux_lru_stable_core<N, 8, true>(valid, data, ready);
+    Observations<N> {
+        live, fixed_fwd, fixed_both,
+        fixed_skid: Lane { valid: !fixed.buffer_ready, data: fixed.skid_data },
+        rr_fwd, rr_both,
+        rr_skid: Lane { valid: !rb.buffer_ready, data: rb.skid_data },
+        last_grants: (rf.last_grant, rb.last_grant),
+        lru_fwd, lru_both,
+        lru_skid: Lane { valid: !lb.buffer_ready, data: lb.skid_data },
+        priorities: (lf.priority, lb.priority),
+    }
+}
+
+pub block single_lane(clk, a: Lane, ready: bool) -> Observations<1> {
+    let outputs = observe<1>(a.valid, [a.data], ready);
+    outputs
+}
+
+prove_validity!(single_lane, {
+    a.data when a.valid,
+    out.live.pop_data_unstable when out.live.pop_valid_unstable,
+    out.fixed_fwd.pop_data when out.fixed_fwd.pop_valid,
+    out.fixed_both.pop_data when out.fixed_both.pop_valid,
+    out.fixed_skid.data when out.fixed_skid.valid,
+    out.rr_fwd.pop_data when out.rr_fwd.pop_valid,
+    out.rr_both.pop_data when out.rr_both.pop_valid,
+    out.rr_skid.data when out.rr_skid.valid,
+    out.lru_fwd.pop_data when out.lru_fwd.pop_valid,
+    out.lru_both.pop_data when out.lru_both.pop_valid,
+    out.lru_skid.data when out.lru_skid.valid,
+});
+
+pub block three_lanes(clk, a: Lane, b: Lane, c: Lane, ready: bool) -> Observations<3> {
+    let outputs = observe<3>(c.valid ++ b.valid ++ a.valid, [a.data, b.data, c.data], ready);
+    outputs
+}
+
+prove_validity!(three_lanes, {
+    a.data when a.valid,
+    b.data when b.valid,
+    c.data when c.valid,
+    out.live.pop_data_unstable when out.live.pop_valid_unstable,
+    out.fixed_fwd.pop_data when out.fixed_fwd.pop_valid,
+    out.fixed_both.pop_data when out.fixed_both.pop_valid,
+    out.fixed_skid.data when out.fixed_skid.valid,
+    out.rr_fwd.pop_data when out.rr_fwd.pop_valid,
+    out.rr_both.pop_data when out.rr_both.pop_valid,
+    out.rr_skid.data when out.rr_skid.valid,
+    out.lru_fwd.pop_data when out.lru_fwd.pop_valid,
+    out.lru_both.pop_data when out.lru_both.pop_valid,
+    out.lru_skid.data when out.lru_skid.valid,
+});

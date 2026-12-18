@@ -85,11 +85,16 @@ library_sources! {
     "credit_receiver_block.bx" => CREDIT_RECEIVER_BLOCK_BX, credit_receiver_block_path;
     "credit_sender.x" => CREDIT_SENDER_DSLX, credit_sender_path;
     "credit_sender_block.bx" => CREDIT_SENDER_BLOCK_BX, credit_sender_block_path;
+    "csr_demux.x" => CSR_DEMUX_DSLX, csr_demux_path;
+    "csr_demux_block.bx" => CSR_DEMUX_BLOCK_BX, csr_demux_block_path;
+    "csr_mem_interface.x" => CSR_MEM_INTERFACE_DSLX, csr_mem_interface_path;
+    "csr_mem_interface_block.bx" => CSR_MEM_INTERFACE_BLOCK_BX, csr_mem_interface_block_path;
     "delay.x" => DELAY_DSLX, delay_path;
     "delay_block.bx" => DELAY_BLOCK_BX, delay_block_path;
     "delay_valid.x" => DELAY_VALID_DSLX, delay_valid_path;
     "delay_valid_block.bx" => DELAY_VALID_BLOCK_BX, delay_valid_block_path;
     "delay_valid_nr_block.bx" => DELAY_VALID_NR_BLOCK_BX, delay_valid_nr_block_path;
+    "demux_addr_decode.x" => DEMUX_ADDR_DECODE_DSLX, demux_addr_decode_path;
     "demux_bin.x" => DEMUX_BIN_DSLX, demux_bin_path;
     "demux_onehot.x" => DEMUX_ONEHOT_DSLX, demux_onehot_path;
     "ecc_secded_decoder.x" => ECC_SECDED_DECODER_DSLX, ecc_secded_decoder_path;
@@ -115,10 +120,18 @@ library_sources! {
     "fifo_staging_buffer.x" => FIFO_STAGING_BUFFER_DSLX, fifo_staging_buffer_path;
     "fifo_staging_buffer_block.bx" => FIFO_STAGING_BUFFER_BLOCK_BX, fifo_staging_buffer_block_path;
     "flow_buffer_block.bx" => FLOW_BUFFER_BLOCK_BX, flow_buffer_block_path;
+    "flow_deserializer.x" => FLOW_DESERIALIZER_DSLX, flow_deserializer_path;
+    "flow_deserializer_block.bx" => FLOW_DESERIALIZER_BLOCK_BX, flow_deserializer_block_path;
     "flow_fork.x" => FLOW_FORK_DSLX, flow_fork_path;
     "flow_fork_select_multihot.x" => FLOW_FORK_SELECT_MULTIHOT_DSLX, flow_fork_select_multihot_path;
     "flow_join.x" => FLOW_JOIN_DSLX, flow_join_path;
     "flow_join_select_multihot.x" => FLOW_JOIN_SELECT_MULTIHOT_DSLX, flow_join_select_multihot_path;
+    "flow_mux_core_stable.x" => FLOW_MUX_CORE_STABLE_DSLX, flow_mux_core_stable_path;
+    "flow_mux_fixed.x" => FLOW_MUX_FIXED_DSLX, flow_mux_fixed_path;
+    "flow_mux_fixed_block.bx" => FLOW_MUX_FIXED_BLOCK_BX, flow_mux_fixed_block_path;
+    "flow_mux_fixed_stable.x" => FLOW_MUX_FIXED_STABLE_DSLX, flow_mux_fixed_stable_path;
+    "flow_mux_fixed_stable_block.bx" =>
+        FLOW_MUX_FIXED_STABLE_BLOCK_BX, flow_mux_fixed_stable_block_path;
     "flow_mux_lru.x" => FLOW_MUX_LRU_DSLX, flow_mux_lru_path;
     "flow_mux_lru_block.bx" => FLOW_MUX_LRU_BLOCK_BX, flow_mux_lru_block_path;
     "flow_mux_lru_stable.x" => FLOW_MUX_LRU_STABLE_DSLX, flow_mux_lru_stable_path;
@@ -142,6 +155,8 @@ library_sources! {
     "flow_reg_none_block.bx" => FLOW_REG_NONE_BLOCK_BX, flow_reg_none_block_path;
     "flow_reg_rev.x" => FLOW_REG_REV_DSLX, flow_reg_rev_path;
     "flow_reg_rev_block.bx" => FLOW_REG_REV_BLOCK_BX, flow_reg_rev_block_path;
+    "flow_serializer.x" => FLOW_SERIALIZER_DSLX, flow_serializer_path;
+    "flow_serializer_block.bx" => FLOW_SERIALIZER_BLOCK_BX, flow_serializer_block_path;
     "flow_valve.x" => FLOW_VALVE_DSLX, flow_valve_path;
     "mul_seq_variants.x" => MUL_SEQ_VARIANTS_DSLX, mul_seq_variants_path;
     "mul_variants.x" => MUL_VARIANTS_DSLX, mul_variants_path;

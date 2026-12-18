@@ -5,6 +5,24 @@
 use std::path::Path;
 
 #[test]
+fn demux_addr_decode_matches_intervals_and_rebases_addresses() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/demux_addr_decode_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
+fn csr_demux_routes_requests_and_merges_replies() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/csr_demux_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
+fn csr_mem_interface_decodes_accesses_and_times_responses() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/csr_mem_interface_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
 fn counter_decr_modes_prove() {
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         xlsynth_bx_stdlib::counter_decr_path(),
@@ -198,6 +216,21 @@ fn lru_flow_mux_readiness_preemption_and_progress_prove() {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     xlsynth_test_helpers::assert_dslx_quickchecks_prove(
         &tests.join("flow_mux_lru_contract.x"),
+        &[&tests, xlsynth_bx_stdlib::modules_dir()],
+    );
+}
+
+#[test]
+fn flow_serdes_slice_transitions_prove() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/flow_serdes_contract.x");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(&path, &[xlsynth_bx_stdlib::modules_dir()]);
+}
+
+#[test]
+fn fixed_flow_mux_priority_and_buffering_prove() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    xlsynth_test_helpers::assert_dslx_quickchecks_prove(
+        &tests.join("flow_mux_fixed_contract.x"),
         &[&tests, xlsynth_bx_stdlib::modules_dir()],
     );
 }

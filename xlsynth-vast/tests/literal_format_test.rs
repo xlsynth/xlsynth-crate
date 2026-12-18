@@ -15,7 +15,7 @@ fn assert_literal(file: &mut VastFile, source: &str, format: LiteralFormat, expe
 #[test]
 fn all_seven_formats_preserve_sized_and_unsized_spellings_at_common_widths() {
     let mut file = VastFile::new(VastFileType::SystemVerilog);
-    let module = file.add_module("literal_formats");
+    let module = file.add_module("literal_formats").unwrap();
     let formats = [
         ("Binary", LiteralFormat::Binary),
         ("Hex", LiteralFormat::Hex),
@@ -143,7 +143,7 @@ fn unsized_formats_accept_small_nonzero_values_from_huge_source_widths() {
 #[test]
 fn dedicated_unsized_decimal_constructor_preserves_the_full_signed_i32_range() {
     let mut file = VastFile::new(VastFileType::Verilog);
-    let module = file.add_module("signed_unsized_decimals");
+    let module = file.add_module("signed_unsized_decimals").unwrap();
 
     for (name, value) in [
         ("Minimum", i32::MIN),

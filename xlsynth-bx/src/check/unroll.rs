@@ -8,7 +8,7 @@ use super::struct_parametrics::StructWitness;
 use super::*;
 use crate::ast::{
     BindingPattern, CallParametricKind, CallParametricRef, ForIterable, ForSyntax, MapExpr,
-    ScopeStatement, StructArgumentRef, StructLiteral, StructParametricRef, UnrollFor, UnrollMap,
+    ScopeStatement, StructArgumentRef, StructParametricRef, UnrollFor, UnrollMap,
     align_call_parametrics,
 };
 use crate::infer_literal::BindingWidths;
@@ -780,7 +780,7 @@ impl BodyChecker<'_, '_> {
         expected: Option<&Type>,
         structural: bool,
     ) -> Result<TypedExpr, String> {
-        self.validate_source_pattern(&map.element)?;
+        self.validate_loop_pattern(&map.element)?;
         self.check_loop_wires(
             &[&map.element],
             &map.body,
@@ -893,7 +893,7 @@ impl BodyChecker<'_, '_> {
         {
             return Ok(false);
         }
-        self.validate_source_pattern(&map.element)?;
+        self.validate_loop_pattern(&map.element)?;
         let mut input = self.prepare_unroll(
             &map.iterable,
             &map.element,
@@ -1672,7 +1672,7 @@ impl BodyChecker<'_, '_> {
                 continue;
             }
             if let Stmt::LetPattern(binding) = stmt {
-                self.validate_source_pattern(&binding.pattern)?;
+                self.check_let_pattern_names(&binding.pattern, locals)?;
                 if let Some(ty) = &binding.ty {
                     self.check_type_names(ty, locals)?;
                 }
@@ -2134,7 +2134,7 @@ impl BodyChecker<'_, '_> {
                 for statement in statements {
                     match statement {
                         ScopeStatement::Let(binding) => {
-                            self.validate_source_pattern(&binding.pattern)?;
+                            self.check_let_pattern_names(&binding.pattern, &names)?;
                             if let Some(ty) = &binding.ty {
                                 self.check_type_names(ty, &names)?;
                             }
@@ -2326,7 +2326,12 @@ impl BodyChecker<'_, '_> {
                 self.check_nominal_name(literal.name, usage, locals)?;
                 self.check_struct_argument_names(literal.args, locals, NominalUse::Annotation)?;
                 if locals.in_const_arm {
-                    self.check_constructor_field_names(&literal, locals)?;
+                    self.check_record_field_names(
+                        literal.name,
+                        literal.fields,
+                        literal.base.is_some(),
+                        locals,
+                    )?;
                 }
                 for (_, value) in literal.fields {
                     self.check_expr_names(value, locals)?;
@@ -2463,7 +2468,7 @@ impl BodyChecker<'_, '_> {
             }
             Expr::UnrollMap(map) => {
                 self.check_iterable_names(&map.iterable, locals)?;
-                self.validate_source_pattern(&map.element)?;
+                self.validate_loop_pattern(&map.element)?;
                 self.check_body_names(
                     "unroll_map!",
                     &[&map.element],
@@ -2557,15 +2562,52 @@ impl BodyChecker<'_, '_> {
         self.source_constructor(name)
     }
 
-    /// DSLX checks the declared field names of a known record even when its
-    /// constructor is in an inactive branch. Field types can still depend on
-    /// the specialized branch.
-    fn check_constructor_field_names(
+    /// Check field coverage even before a generic body is specialized, when
+    /// its record declaration is known but its member types may not be.
+    fn check_let_pattern_names(
         &self,
-        literal: &StructLiteral<'_>,
+        pattern: &BindingPattern,
         locals: &LexicalScope<'_>,
     ) -> Result<(), String> {
-        let Some(name) = self.lexical_constructor(literal.name, locals) else {
+        self.validate_source_pattern(pattern)?;
+        if let BindingPattern::Struct { ty, fields, rest } = pattern {
+            let name = if let Some((name, args)) = ty.struct_application() {
+                self.check_type_names(ty, locals)?;
+                // The initializer can supply omitted arguments, but cannot
+                // make an overlong prefix valid in any specialization.
+                if let Some(template) = self.structs.template(name) {
+                    struct_parametrics::check_arity(template, args.len())?;
+                } else if let Some((module, member)) = self.resolver.lookup(name)?
+                    && let Some(arity) = self.resolver.struct_template_arity(&module, &member)
+                    && args.len() > arity
+                {
+                    return Err(format!(
+                        "struct '{module}::{member}' takes at most {arity} arguments, got {}",
+                        args.len()
+                    ));
+                }
+                name
+            } else if let Type::Named(name) = ty {
+                self.check_annotation_names(ty, locals, NominalUse::Constructor)?;
+                name
+            } else {
+                return Err(format!("expected a struct name, got {ty}"));
+            };
+            self.check_record_field_names(name, fields, *rest, locals)?;
+        }
+        Ok(())
+    }
+
+    /// Look up a record for a pattern or an inactive constructor without
+    /// instantiating its type.
+    fn check_record_field_names<T>(
+        &self,
+        head: &str,
+        fields: &[(String, T)],
+        allow_missing: bool,
+        locals: &LexicalScope<'_>,
+    ) -> Result<(), String> {
+        let Some(name) = self.lexical_constructor(head, locals) else {
             // A type formal's record declaration is unknown at the source use.
             return Ok(());
         };
@@ -2577,12 +2619,25 @@ impl BodyChecker<'_, '_> {
             .or_else(|| self.structs.template(name))
             .or_else(|| self.structs.definition(name).ok())
         {
-            return check_supplied_fields(literal, def.fields.iter().map(|p| p.name.as_str()));
+            struct_parametrics::align_struct_fields(
+                StructApplication::Named(head),
+                fields,
+                allow_missing,
+                def.fields.iter().map(|p| p.name.as_str()),
+                |_, _| {},
+            )?;
+            return Ok(());
         }
         if let Some((module, member)) = self.resolver.lookup(name)?
-            && let Some(fields) = self.resolver.struct_field_names(&module, &member)
+            && let Some(declared) = self.resolver.struct_field_names(&module, &member)
         {
-            return check_supplied_fields(literal, fields);
+            struct_parametrics::align_struct_fields(
+                StructApplication::Named(head),
+                fields,
+                allow_missing,
+                declared,
+                |_, _| {},
+            )?;
         }
         Ok(())
     }
@@ -2685,25 +2740,6 @@ impl BodyChecker<'_, '_> {
             ForIterable::Array(array) => self.check_expr_names(array, locals),
         }
     }
-}
-
-/// Compare constructor field names without instantiating the record or
-/// checking the values supplied for its fields.
-fn check_supplied_fields<'a>(
-    literal: &StructLiteral<'_>,
-    declared: impl Iterator<Item = &'a str>,
-) -> Result<(), String> {
-    let source = StructApplication::Named(literal.name);
-    let mut supplied = struct_parametrics::struct_field_map(source, literal.fields)?;
-    for name in declared {
-        if supplied.remove(name).is_none() && literal.base.is_none() {
-            return Err(format!("missing field '{source}.{name}'"));
-        }
-    }
-    if let Some(field) = supplied.keys().next() {
-        return Err(format!("unknown field '{source}.{field}'"));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

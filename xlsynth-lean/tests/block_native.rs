@@ -32,7 +32,10 @@ fn bx_bundle(source: &str) -> LeanBlockBundle {
 // Verifies: Imported public records expose their private nested field type.
 // Catches: dropping private types that a public helper needs.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn imported_packet_keeps_private_field_type() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -74,7 +77,10 @@ end XLS
 // Verifies: A BX type named succ coexists with Lean's Nat.succ in module Nat.
 // Catches: A declaration or an XLS port capturing a qualified reference.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_module_and_struct_names_can_coincide_with_a_lean_declaration() -> Result<()> {
     for module in ["Circuit", "Nat", "hw.Nat"] {
         let mut bundle = compile_bx(
@@ -99,7 +105,10 @@ fn bx_module_and_struct_names_can_coincide_with_a_lean_declaration() -> Result<(
 // Verifies: Each port retains its record or alias name in either order.
 // Catches: reusing the first type spelling for every port with the same layout.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_preserves_each_imported_struct_spelling_in_either_port_order() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::create_dir(dir.path().join("left"))?;
@@ -166,7 +175,10 @@ example (q : State) (x : Input) :
 // Verifies: A shared BX wrapper exposes both DSLX aliases in either port order.
 // Catches: the first port deciding which alias is declared and used by Wrap.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn shared_wrapper_retains_both_imported_aliases() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -218,7 +230,10 @@ example (x : Input) : XLS.ops.Second := x.b.item
 }
 
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn linked_specializations_distinguish_same_named_enums() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -298,7 +313,10 @@ open XLS.ops
 // Verifies: BX state and ports retain both 4-bit and 8-bit Packet types.
 // Catches: assigning a nested field or register the wrong specialization.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn imported_parametric_structs_preserve_bx_interface_types() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -369,10 +387,116 @@ example (q : State) (x : Input) : observe q x = (x.large.item, x.small.item) := 
     Ok(())
 }
 
+// Verifies: An imported array element has the same Lean type as a direct port.
+// Catches: Generating a second record when BX expands the array alias.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_array_elements_share_the_direct_struct() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        r#"
+pub struct Word<N: u32> { data: uN[N] }
+pub type Row = Word<u32:8>[2];
+struct Private { data: u8 }
+pub type Public = Private;
+pub type Entries = Private[2];
+"#,
+    )?;
+    // Compile separately so neither spelling can supply the other's link.
+    let private_pins = "w: words::Public, r: words::Entries";
+    for pins in [
+        "w: words::Word<{u32:8}>, r: words::Row",
+        "r: words::Row, w: words::Word<8>",
+        private_pins,
+    ] {
+        let mut bundle = compile_bx(
+            "design",
+            &format!("use words; block demo(clk, {pins}) -> u8 {{ w.data + r[u32:0].data }}"),
+            xlsynth_bx::empty_package("demo"),
+            Default::default(),
+            &xlsynth_bx::ImportOptions {
+                additional_search_paths: vec![dir.path()],
+                ..Default::default()
+            },
+        )?
+        .emit_readable(None)?;
+        // Lean treats Public and Private as equal. Only the direct port
+        // names Public, even when BX uses that name for the checked struct.
+        if pins == private_pins {
+            pretty_assertions::assert_eq!(
+                bundle_file(&bundle, "ReadableGenerated.lean"),
+                include_str!("goldens/imported_array_aliases.txt")
+            );
+        }
+        bundle.files.push((
+            "Client.lean".into(),
+            r#"import ReadableGenerated
+def replaceWord (i : XlsReadable.Input) : XlsReadable.Input :=
+  { i with w := i.r[0] }
+"#
+            .into(),
+        ));
+        check_bundle(bundle, pins);
+    }
+    Ok(())
+}
+
+// Verifies: Tuple members keep their DSLX types in state and split outputs.
+// Catches: Losing the owner or unused arguments when BX names only the tuple.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_tuple_members_keep_their_struct_instances() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        "pub struct Word<N: u32> { data: u8 }",
+    )?;
+    fs::write(
+        dir.path().join("bus.x"),
+        "import words; pub type Pair = (words::Word<u32:8>, words::Word<u32:4>[2]);",
+    )?;
+    let mut bundle = compile_bx(
+        "design",
+        r#"
+use bus;
+block demo(clk, x: bus::Pair) -> bus::Pair {
+    reg stored: bus::Pair;
+    stored := x;
+    stored
+}
+"#,
+        xlsynth_bx::empty_package("demo"),
+        Default::default(),
+        &xlsynth_bx::ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        },
+    )?
+    .emit_readable(None)?;
+    bundle.files.push((
+        "Client.lean".into(),
+        r#"import ReadableCorrespondence
+open XlsReadable
+example (i : Input) : XLS.words.«Word<8>» := i.x.1
+example (s : State) : XLS.words.«Word<4>» := s.stored.2[0]
+example (s : State) (i : Input) : (step s i).stored = i.x := rfl
+example (s : State) (i : Input) : observe s i = s.stored := rfl
+#check_failure fun (i : Input) => (show XLS.words.«Word<8>» from i.x.2[0])
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "tuple with two distinct imported struct instances");
+    Ok(())
+}
+
 // Verifies: Imported aliases connect a nested BX field to state and output.
 // Catches: Erasing the field's alias or misconnecting the helper result.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn imported_struct_alias_survives_bx_register_and_nested_ports() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -427,7 +551,10 @@ example (q : State) (x : Input) : observe q x = (q.stored, x.src.item.zebra) := 
 // Verifies: BX and imported field names select the declared positions.
 // Catches: A Packet field hiding its type in later accessors.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_and_imported_dslx_fields_keep_their_source_names() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(
@@ -518,7 +645,10 @@ example (q : XlsReadable.State) (x : XlsReadable.Input) :
 // Verifies: the root and imported BX library each expose their own Packet type.
 // Catches: qualifying a library record with the importing module's name.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_library_record_keeps_its_declaring_module() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("lib.bx"), "pub struct Packet { value: u8 }")?;
@@ -893,7 +1023,10 @@ fn module_owner_cannot_come_from_independent_dslx_inputs() -> Result<()> {
 // Verifies: Same-named DSLX modules under left and right have distinct helpers.
 // Catches: Losing a module prefix or rejecting repeated uses of one owner.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn module_owner_uses_the_full_dotted_subject() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for package in ["left", "right"] {
@@ -943,7 +1076,10 @@ fn module_owner_uses_the_full_dotted_subject() -> Result<()> {
 // Verifies: Renamed IR callees keep their checked parameters and projections.
 // Catches: Using the occupied IR name or reopening an import after compilation.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_imports_keep_source_fields_through_linker_renames() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("picker.x");
@@ -1108,7 +1244,10 @@ run_cmd do
 // Verifies: Lean accepts the checked name of a mixed BX struct application.
 // Catches: Losing the space between the concrete type and value arguments.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn mixed_struct_arguments_elaborate() {
     let bundle = bx_bundle(
         "struct Tagged<T, N: u32> { items: T[N] }
@@ -1220,7 +1359,10 @@ example (q : XlsBlock.State) (x : XlsBlock.Input) :
 // Verifies: An inlined DSLX projection reads the intended BX-built field.
 // Catches: Swapping equal-width fields in construction or projection.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_field_order_across_linked_dslx() {
     let ir = xlsynth::convert_dslx_to_ir_text(
         include_str!("fixtures/bx_field_order/picker.x"),
@@ -1263,7 +1405,10 @@ fn bx_field_order_across_linked_dslx() {
 // Verifies: Renaming a BX local preserves named fields and tuple positions.
 // Catches: Swapped fields when constructor and declaration order differ.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_fields_keep_declaration_order_after_local_rename() {
     const BX: &str = r#"
 struct Pair { zebra: bool, apple: bool }
@@ -1344,7 +1489,10 @@ open XlsReadable
 // Verifies: Outputs follow port order and both registers swap old values.
 // Catches: Reordered outputs or sequential evaluation of register writes.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_positional_outputs_and_simultaneous_registers() {
     let source = r#"
 struct InputPacket { sample: (bool, u8) }
@@ -1374,10 +1522,43 @@ example (q : State) (x : Input) : (reset q x).next = ⟨0, 3⟩ := by rfl
     check_bundle(bundle, "swap registers");
 }
 
+// Verifies: Equal tuple rows reset alike and can be updated independently.
+// Catches: Sharing state or changing the readable model's tuple encoding.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn bx_reset_rows_remain_independent_after_a_write() {
+    let mut bundle = bx_bundle(
+        r#"
+block ram(clk, i: u1, byte: u8) -> u8 {
+    reg row: (u8, bool)[2] = [(u8:7, false), (u8:7, false)];
+    row := update(row, i, (byte, true));
+    row[i].0
+}
+"#,
+    );
+    bundle.files.push((
+        "ReadAfterWrite.lean".into(),
+        r#"
+import ReadableCorrespondence
+open XlsReadable
+example (q : State) (x : Input) :
+    let cleared := (reset q x).next
+    let written := step cleared { x with rst := false, i := false, byte := 19 }
+    (observe written { x with i := false }, observe written { x with i := true }) = (19, 7) := by
+  rfl'
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "write after uniform tuple reset");
+}
+
 // Verifies: Empty output is unit and a singleton register stays a tuple.
 // Catches: Flattening the singleton or emitting an invalid empty interface.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_unit_output_and_singleton_tuple_register() {
     let mut bundle = bx_bundle(
         r#"
@@ -1406,7 +1587,10 @@ example (q : State) (x : Input) : (step q { x with rst := false }).one.1 = x.x.1
 // Verifies: Fields named mk and _root_ coexist with constructors and Repr.
 // Catches: A generated constructor or instance taking a declaration's name.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn bx_fields_keep_lean_names() {
     let mut bundle = bx_bundle(
         r#"
@@ -1438,7 +1622,10 @@ example (q : State) (x : Input) : (step q x).mk.«_root_» = x.packet.«_root_»
 // Verifies: Later fields compile after raw fields named Bool and BitVec.
 // Catches: A preceding field capturing the type of another output or assertion.
 #[test]
-#[ignore = "requires XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests and XLSYNTH_LEAN"
+)]
 fn raw_assertion_field_named_bool_compiles() {
     let block = r#"
 package flags
@@ -1560,7 +1747,10 @@ fn segmented_block_calls_a_counted_loop_helper() -> Result<()> {
 // Verifies: A checked DSLX helper reads the intended equal-width BX field.
 // Catches: reversing the source fields across the unoptimized helper call.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn linked_field_order_uses_the_checked_helper() {
     let mut imports = xlsynth::dslx::ImportData::new(None, &[]);
     let module = xlsynth::dslx::parse_and_typecheck(
@@ -1605,7 +1795,10 @@ example (q : State) (x : Input) :
 // Catches: An independent raw copy, or a compiler-generated callback that
 // bypasses the checked DSLX helper.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn nested_helper_calls() {
     let modules = tempfile::tempdir().unwrap();
     fs::write(
@@ -1795,7 +1988,10 @@ example : XLS.machine.inspect .ofNat (.«xls:unnamed» 5 trivial) .casesOn = (0,
 // Verifies: Lean checks dispatch on a selected enum and its original sender.
 // Catches: Missing constructor patterns or matching on the wrong value.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn computed_enum_dispatch_in_checked_helper() {
     for (control, choose, subject) in [
         (
@@ -1865,7 +2061,10 @@ private def x : Input := {{ rst := false, {control_name} := {use_incoming}, inco
 // Verifies: Lean proves correspondence for ten enum inputs passed in a tuple.
 // Catches: generating case splits over all combinations of independent inputs.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn independent_enum_inputs_pass_through_symbolically() {
     let source = r#"
 enum Tag : u2 { A = 0, B = 1, C = 2 }
@@ -2006,7 +2205,10 @@ private def rawClock (seed mask offset : BitVec 8) (rst : BitVec 1) :=
 // Verifies: Lean checks enum dispatch after a loop, inline and in a callee.
 // Catches: A failing proof when a match arm uses a counted-loop result.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn counted_loop_proves_computed_enum_dispatch_in_linked_helpers() {
     let choose = r#"
         let chosen = if fresh { incoming } else { current };
@@ -2051,7 +2253,10 @@ block router(clk, fresh: bool, incoming: u2, a: bool, b: bool, c: bool) -> bool 
 // Verifies: Each imported helper computes at its concrete specialization.
 // Catches: Merging different value arguments or erasing nominal types.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn imported_parametric_helpers_preserve_instances() {
     let modules = tempfile::tempdir().unwrap();
     let packets = r#"
@@ -2116,7 +2321,10 @@ private def fallback : XLS.packets.«Fallback<5>» := {value := 17, enabled := t
 // Verifies: Lean accepts Tagged<2> and rejects same-shaped Tagged<1>.
 // Catches: choosing a nominal specialization solely by its field layout.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn helpers_distinguish_equal_layout_struct_instances() {
     let source = r#"
 const TWO = u32:2;
@@ -2152,7 +2360,10 @@ example : XLS.machine.take_two two = two.value := rfl
 // Verifies: Explicit and omitted dependent defaults use the same record type.
 // Catches: Separating equal bindings or merging a distinct final argument.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn compose_helpers_across_dependent_struct_defaults() {
     let source = r#"
 struct Packet<N: u32, M: u32 = {N * u32:2}, K: u32 = {M + u32:1}> { data: bits[M] }
@@ -2234,7 +2445,10 @@ block shift(clk, amount: u64) -> u5 {
 // Verifies: Indexing returns either input Vector or the Vector field of L.
 // Catches: A library alias capturing a source binding or field projection.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn library_names_coexist_with_source_bindings_and_record_fields() {
     let bx = r#"
 struct Packet { Vector: u8 }
@@ -2262,7 +2476,10 @@ private def pickAt (index : BitVec 8) :=
 // Verifies: L remains a named argument when its Vector.append field is live.
 // Catches: A large vector literal or concat applying the field as a function.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn checked_helper_parameter_does_not_shadow_vector_append() -> Result<()> {
     let source = r#"
 struct Inner { append: u8 }
@@ -2294,7 +2511,10 @@ private def joined := XLS.machine.append_tail (L := ⟨⟨7⟩⟩) #v[19]
 // Verifies: Nested fields survive, reads clamp, and writes respect bounds.
 // Catches: A helper update changing the last slot for an out-of-range index.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn arrays_keep_record_elements_and_xls_index_bounds() {
     let source = r#"
 struct Write { data: u8 }
@@ -2334,7 +2554,10 @@ private def clock (index : BitVec 8) :=
 // Verifies: The checked call agrees with its physical body for every frame.
 // Catches: A record codec round trip stranded inside a selected, indexed array.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn checked_call_proves_correspondence_for_an_indexed_record_update() -> Result<()> {
     let source = r#"
 pub struct Entry { word: u8, valid: bool }
@@ -2368,7 +2591,10 @@ block demo(clk, frame: Frame, index: u1) -> Frame {
 // Verifies: Lean proves correspondence for indexing a selected record array.
 // Catches: Field projections that fail to agree across the two representations.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn constructed_and_selected_record_arrays_prove_correspondence() {
     let bx = r#"
 struct Write { data: u8 }
@@ -2626,7 +2852,10 @@ open XlsReadable
 // Verifies: A nonzero-range loop computes both mode results without bindings.
 // Catches: Making ordinary loop emission depend on optional binding records.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn nonzero_range_without_loop_records() {
     let mut bundle = xlsynth_lean::block::compile_bx_with_dslx(
         "counter",
@@ -2648,7 +2877,10 @@ fn nonzero_range_without_loop_records() {
 // Verifies: The block and its loop body index arrays in opposite orders.
 // Catches: Reading the wrong nested field or failing to clamp the loop index.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn counted_loop_proves_indexed_record_fields_in_block_and_body() {
     let source = r#"
 struct Write { data: u8 }

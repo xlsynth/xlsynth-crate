@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use csr_demux::{Lane, Output, Reply, Request, forward, merge, route};
+use delay_block::br_delay;
+use delay_valid_block::br_delay_valid;
+use demux_addr_decode::{select_routes, translate};
+
+// Constant per-lane configuration. Index i denotes downstream i.
+pub struct Timing<N: u32> { stages: u32[N] }
+pub struct AddressMasks<A: u32, N: u32> { masks: bits[A][N] }
+
+// Select one lane or none. A miss responds with DECERR one cycle later.
+// Reset clears the miss, pipeline valid bits and abort history. The
+// valid-qualified payload flops are unreset; zero-stage lanes are wires.
+pub block br_csr_demux_select_onehot
+    <A: u32 = {1}, C: u32 = {32}, N: u32 = {1}, RETIME: Timing<N> = {zero!<Timing<N>>()}>
+    (clk, select_onehot: bits[N], upstream_req_valid: bool, upstream_req_write: bool,
+     upstream_req_addr: bits[A], upstream_req_wdata: bits[C], upstream_req_wstrb: bits[C / 8],
+     upstream_req_privileged: bool, upstream_req_secure: bool, upstream_req_abort: bool,
+     downstream_resp_valid: bits[N], downstream_resp_rdata: bits[C][N],
+     downstream_resp_decerr: bits[N], downstream_resp_slverr: bits[N]) -> Output<A, C, N> {
+    reg decerr: bool = false;
+    let request = Request<A, C> {
+        write: upstream_req_write, addr: upstream_req_addr, wdata: upstream_req_wdata,
+        wstrb: upstream_req_wstrb, privileged: upstream_req_privileged, secure: upstream_req_secure,
+    };
+    let payload = request.to_bits();
+    let (valid, miss) = route(select_onehot, upstream_req_valid);
+    decerr := miss;
+    // Each lane elaborates a different number of stages in both directions.
+    // Abort is broadcast even when no request is valid; it never flushes a pipe.
+    let lanes = unroll_map! i in 0..N {
+        let req = br_delay_valid<{RETIME.stages[i]}>(valid[i+:u1], payload);
+        let abort = br_delay<{RETIME.stages[i]}>(upstream_req_abort);
+        Lane<A, C> {
+            req_valid: req.out_valid, request: Request<A, C>::from_bits(req.out), abort: abort.out,
+        }
+    };
+    // Separate the two directions so a downstream block can feed its
+    // response back without a spurious combinational dependency.
+    let requests = forward<A, C, N>(lanes);
+    let replies = unroll_map! i in 0..N {
+        let response = downstream_resp_rdata[i] ++ downstream_resp_decerr[i+:u1] ++
+                       downstream_resp_slverr[i+:u1];
+        let resp = br_delay_valid<{RETIME.stages[i]}>(
+            downstream_resp_valid[i+:u1], response);
+        Reply<C> { valid: resp.out_valid, payload: resp.out }
+    };
+    let reply = merge<C, N>(replies, decerr);
+    Output<A, C, N> {
+        upstream_resp_valid: reply.valid,
+        upstream_resp_rdata: reply.payload[2+:bits[C]],
+        upstream_resp_decerr: reply.payload[1+:u1],
+        upstream_resp_slverr: reply.payload[0+:u1],
+        ..requests
+    }
+}
+
+// Decode at issue, but translate the original address at delivery. Keep
+// the selected base stable through delivery on a normalized, delayed lane.
+// An optional last downstream catches misses and has no range of its own.
+pub block br_csr_demux
+    <A: u32 = {1}, C: u32 = {32}, N: u32 = {1}, RETIME: Timing<N> = {zero!<Timing<N>>()},
+     HAS_DEFAULT: bool = {false}, NORMALIZE: bits[N - (HAS_DEFAULT as u32)] = {0},
+     UPSTREAM_MASK: bits[A] = {all_ones!<bits[A]>()},
+     DOWNSTREAM_MASKS: AddressMasks<A, N> = {all_ones!<AddressMasks<A, N>>()}>
+    (clk, upstream_req_valid: bool, upstream_req_write: bool, upstream_req_addr: bits[A],
+     upstream_req_wdata: bits[C], upstream_req_wstrb: bits[C / 8], upstream_req_privileged: bool,
+     upstream_req_secure: bool, upstream_req_abort: bool,
+     downstream_addr_base: bits[A][N - (HAS_DEFAULT as u32)],
+     downstream_addr_size: bits[A][N - (HAS_DEFAULT as u32)],
+     downstream_resp_valid: bits[N], downstream_resp_rdata: bits[C][N],
+     downstream_resp_decerr: bits[N], downstream_resp_slverr: bits[N]) -> Output<A, C, N> {
+    let selected = select_routes<A, N, HAS_DEFAULT>(
+        upstream_req_addr, downstream_addr_base, downstream_addr_size, UPSTREAM_MASK);
+    let ports = br_csr_demux_select_onehot<A, C, N, RETIME>(
+        selected, upstream_req_valid, upstream_req_write, upstream_req_addr, upstream_req_wdata,
+        upstream_req_wstrb, upstream_req_privileged, upstream_req_secure, upstream_req_abort,
+        downstream_resp_valid, downstream_resp_rdata, downstream_resp_decerr, downstream_resp_slverr);
+    let translated = translate<A, N, HAS_DEFAULT>(
+        ports.downstream_req_addr, downstream_addr_base, NORMALIZE, DOWNSTREAM_MASKS.masks);
+    Output<A, C, N> { downstream_req_addr: translated, ..ports }
+}

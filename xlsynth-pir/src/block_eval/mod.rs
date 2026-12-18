@@ -31,15 +31,17 @@
 //! # }
 //! ```
 
+mod block_call_lowering;
+mod block_eval_graph_builder;
 mod observe;
 mod plan;
-mod prepare;
 mod wiring;
-pub use wiring::simplify_wiring;
+pub use wiring::{simplify_graph_wiring, simplify_wiring};
 #[doc(hidden)]
 pub mod test_fixtures;
 
-pub use plan::{BlockCycleEvents, BlockRegisterSource, PreparedBlock};
+pub use block_eval_graph_builder::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
+pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockRegisterSource};
 use std::fmt;
 use std::sync::Arc;
 
@@ -236,13 +238,13 @@ impl std::error::Error for BlockEvalError {}
 /// An interpreter for one prepared block and its package functions.
 pub struct BlockEvaluator<'p> {
     package: &'p Package,
-    plan: PreparedBlock,
+    plan: BlockEvalPlan,
 }
 
 impl<'p> BlockEvaluator<'p> {
     /// Validate and prepare the selected block and its reachable instances.
     pub fn prepare(package: &'p Package, top: &str) -> Result<Self, BlockEvalError> {
-        let plan = PreparedBlock::prepare(package, top)?;
+        let plan = BlockEvalPlan::prepare(package, top)?;
         Ok(Self { package, plan })
     }
 
@@ -348,6 +350,6 @@ impl<'p> BlockEvaluator<'p> {
                 )?,
             ),
         };
-        self.plan.finish_cycle(state, samples, events)
+        self.plan.resolve_cycle_result(state, samples, events)
     }
 }

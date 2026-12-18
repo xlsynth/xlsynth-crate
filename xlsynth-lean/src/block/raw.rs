@@ -70,7 +70,11 @@ pub struct LeanBlockBundle {
 /// without a reset value still depend on the supplied old state.
 pub fn emit(package: &ir::Package, block: &ir::Block) -> Result<String> {
     let block = BlockContext::new(package, block)?;
-    let mut module = emit_with_calls(&block, "XlsBlock", None)?;
+    emit_raw(&block)
+}
+
+pub(super) fn emit_raw(block: &BlockContext<'_>) -> Result<String> {
+    let mut module = emit_with_calls(block, "XlsBlock", None)?;
     super::library_notation::add_to_module(&mut module);
     Ok(module)
 }
@@ -1250,7 +1254,7 @@ fn register_update(
             "(if {} == (L.BitVec.ofNat 1 {}) then {} else {enabled})",
             operand(*signal)?,
             u8::from(!behavior.active_low),
-            LocalRenderer::Block.literal(value)
+            LocalRenderer::block_reset_literal(value)
         ))
     } else {
         Ok(enabled)

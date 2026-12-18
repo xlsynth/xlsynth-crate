@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_fixed_block::br_flow_mux_fixed;
+use flow_mux_fixed_stable_block::br_flow_mux_fixed_stable;
+
+#[test]
+block fixed_priority_and_stalled_head() {
+    reg valid: u3;
+    reg ready: bool;
+    let data: u8[3] = [0xa0, 0xb1, 0xc2];
+    let live = br_flow_mux_fixed<3, 8>(valid, data, ready);
+    let fwd = br_flow_mux_fixed_stable<3, 8>(valid, data, ready);
+    let both = br_flow_mux_fixed_stable<3, 8, true>(valid, data, ready);
+    let masks = (live.push_ready, fwd.push_ready, both.push_ready);
+    let offered = (live.pop_valid_unstable, fwd.pop_valid, both.pop_valid);
+    let words = (live.pop_data_unstable, fwd.pop_data, both.pop_data);
+    tick!(rst: true);
+    valid := 0b100;
+    ready := false;
+    assert_eq(masks, (0b000, 0b111, 0b111));
+    assert_eq(offered, (true, false, false));
+    assert_eq(live.pop_data_unstable, 0xc2);
+    tick!();
+
+    // Earlier lanes preempt the live offer, but both buffers hold lane two.
+    // Only the skid slot can accept lane one behind it.
+    valid := 0b110;
+    assert_eq(masks, (0b000, 0b000, 0b011));
+    assert_eq(offered, (true, true, true));
+    assert_eq(words, (0xb1, 0xc2, 0xc2));
+    tick!();
+    valid := 0b111;
+    assert_eq(masks, (0b000, 0b000, 0b000));
+    assert_eq(words, (0xa0, 0xc2, 0xc2));
+    tick!();
+
+    // The forward stage replaces its head immediately. The full skid
+    // stage must first promote lane one, then reopen on the next cycle.
+    ready := true;
+    assert_eq(masks, (0b001, 0b001, 0b000));
+    assert_eq(offered, (true, true, true));
+    assert_eq(words, (0xa0, 0xc2, 0xc2));
+    tick!();
+    assert_eq(masks, (0b001, 0b001, 0b001));
+    assert_eq(words, (0xa0, 0xa0, 0xb1));
+    tick!();
+    // Repeated transfers never rotate priority away from lane zero.
+    assert_eq(masks, (0b001, 0b001, 0b001));
+    assert_eq(words, (0xa0, 0xa0, 0xa0));
+    tick!();
+    valid := 0b110;
+    assert_eq(masks, (0b011, 0b011, 0b011));
+    assert_eq(live.pop_data_unstable, 0xb1);
+}
+
+#[test]
+block singleton_passthrough_and_capture() {
+    reg valid: bool;
+    reg data: bool;
+    let live = br_flow_mux_fixed(valid, [data], true);
+    let fwd = br_flow_mux_fixed_stable(valid, [data], true);
+    let both = br_flow_mux_fixed_stable<1, 1, true>(valid, [data], true);
+    tick!(rst: true);
+    valid := true;
+    data := true;
+    assert_eq((live.pop_valid_unstable, live.pop_data_unstable), (true, true));
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+    tick!();
+    valid := false;
+    data := false;
+    assert_eq((live.push_ready, live.pop_valid_unstable), (true, false));
+    assert_eq((fwd.pop_valid, fwd.pop_data), (true, true));
+    assert_eq((both.pop_valid, both.pop_data), (true, true));
+    tick!();
+    assert_eq((fwd.pop_valid, both.pop_valid), (false, false));
+}

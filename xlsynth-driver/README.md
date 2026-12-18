@@ -538,6 +538,15 @@ xlsynth-driver block2sv mul_inc.ir > mul_inc.sv
 - `--source-map-out <PATH>` writes a JSON array of BX source ranges and adds
   their start positions to the IR nodes. Keep the catalog with the matching
   IR for `block2sv`.
+- `--validity-out <PATH>` writes a JSON map of
+  [payload guards](../xlsynth-bx/README.md#block-validity) keyed by emitted
+  IR block name. Only explicit rules are exported, using physical input,
+  output or register names and any remaining tuple indices. The map omits
+  unannotated blocks and does not record proof results. Keep it with
+  the matching IR. By default no map is written. This option works with
+  either IR format and does not change the emitted IR. Both JSON output
+  paths must be distinct from each other, the BX source, linked IR, and
+  imported BX or DSLX files.
 - `--top <BLOCK>` selects a block in the emitted package. A BX file with one
   block selects it automatically. A file with multiple blocks selects its
   unique `pub block`, or requires `--top` if that choice is ambiguous.
@@ -637,6 +646,42 @@ See the [BX unit test examples](../xlsynth-bx/README.md#unit-tests) for
 combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
+
+### `bx-prove-validity` checks a block's validity contract
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --max-depth 8
+```
+
+Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Write port rules as `x when valid_in` or `out.data when out.valid`.
+Only register lemmas use a prefix, as in `state data_q when valid_q`.
+Two copies may differ on invalid inputs but must always agree on observable
+outputs, including the valid bits. They start with independent arbitrary
+register values. If the block has reset, both take an asserted reset edge
+before the first sample. Otherwise checking starts at power-up.
+
+The BX invariant runner checks the port contract directly. If induction
+stays open, raise `--max-depth` or add a `state` rule. Each such rule is a
+lemma that the runner must prove, not an assumption. A counterexample
+replays the initialized trace with inputs and registers for both copies.
+An open induction step is inconclusive. Missing rules, counterexamples,
+inconclusive results and errors return a nonzero exit status.
+
+- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
+  unique `pub block`. If neither is unique, specify `--top` explicitly.
+- `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
+  `bmc` checks a bounded prefix only.
+- `--max-depth <K>` sets the maximum induction depth or number of sampled
+  cycles for BMC. The default is 16. The initial reset edge does not count.
+- `--solver <SOLVER>` defaults to in-process Bitwuzla. Run with `--help`
+  for the choices in your build.
+- `--time-limit-ms <MS>` sets a positive time limit per Bitwuzla check.
+  The default is unlimited.
+- `--reset-active-low[=true|false]` selects synchronous reset polarity.
+  The default is active-high. Traces print `rst=true` for an asserted reset
+  with either polarity.
 
 ### `bx-prove-quickcheck` proves bounded clocked properties
 
@@ -809,10 +854,12 @@ contain just the extern declaration. You can write the specification before
 choosing an implementation or its registers.
 
 ```shell
-xlsynth-driver bx-extern-to-lean caller.bx --extern delay > Interface.lean
+xlsynth-driver bx-extern-to-lean caller.bx --module-name tx --extern delay > Interface.lean
 ```
 
 - `--extern <BLOCK>` selects the required clocked extern declaration.
+- `--module-name <NAME>` gives the full dotted BX module name. Use the
+  same logical name when the file moves or is generated in a build directory.
 - `--clock-reset sync_high_v1` is the only supported convention and the
   default. Assert synchronous active-high reset for one edge, ignore that
   cycle's outputs, then hold reset low. The next cycle is time zero.
@@ -827,9 +874,62 @@ gives the input fields `x` and `y` and output field `out`, all of type
 BX calls still bind arguments by position. In `delay(b, a)`, `b` drives
 `x`.
 
+For a local enum `GrantKind`, the generated input uses `XLS.tx.GrantKind`.
+Imported types keep their defining module. The generated conversions and
+derived instances live under `XlsCodec`. For an existing property over
+physical pins, use `Interface.Raw.Input` and `Interface.Raw.Output`, then
+pass `Interface.onRaw run` to that property. This preserves every bit pattern,
+including values without an enum member.
+
 To run the interface tests, set `XLSYNTH_LEAN` to the Lean executable
 specified by [lean-toolchain](../xlsynth-lean/lean/lean-toolchain) and run
 `cargo test -p xlsynth-driver --features lean-tests --test bx_contract`.
+
+### `bx-verify-ir` checks a child independently of its callers
+
+From [the delay example](../xlsynth-lean/examples/block_contract), prove
+the child once, then check each caller as you link it.
+
+```shell
+xlsynth-driver bx-verify-ir contract.bx --module-name tx --extern delay \
+    --link-ir delay.ir --spec-dir spec --proof-dir proof \
+    --lean "$(command -v lean)" --work-dir work > delay.contract
+xlsynth-driver bx2ir caller.bx --top caller --module-name tx \
+    --link-ir delay.ir --verified-contract delay.contract > linked.ir
+```
+
+The first command checks `Proof.satisfies` against the selected implementation
+and its helpers. It reads the clock and reset roles from the child IR and
+requires synchronous active-high reset. The proof observes cycle zero after
+one reset edge and holds reset low from then on.
+
+Use a fresh work directory and trusted Lean sources. On
+success the command writes the checked interface as JSON. The proof covers
+the child. In this example the caller supplies `y` to the child's `x` pin,
+so the caller sees the previous `y`. Proving the child alone says nothing
+about whether the caller intended this wiring.
+
+Use the **same child IR package** for both commands. The JSON describes the
+pins and their source types. It cannot identify the implementation by itself.
+Keep the proof result and the package together in the build graph. Recheck
+the proof if the package, specification, proof or contract changes.
+
+With `--verified-contract`, `bx2ir` follows the selected top's instances
+through BX blocks and requires a use of the verified child. Every retained
+declaration of that child must agree with the checked interface. For
+example, swapping two enum encodings in one imported wrapper fails the
+link even if another wrapper still matches. This mode requires synchronous
+active-high reset and cannot be combined with `--source-positions`,
+`--source-map-out` or `--validity-out`.
+
+To export validity rules as well, run `bx2ir` twice with the same inputs,
+`--top`, `--link-ir` and lowering options. Keep the IR from the verified
+link. On the second run, replace `--verified-contract` and `--module-name`
+with `--validity-out rules.json`. Choose a fresh JSON path and redirect
+stdout to a different file. Ordinary `bx2ir` works without Lean or a proof.
+
+See [the Lean proof contract](../xlsynth-lean/README.md#check-a-bx-extern-block-against-a-lean-specification)
+for the theorem and the limits of the model.
 
 ### `ir-block-to-lean`: Block IR to Lean
 

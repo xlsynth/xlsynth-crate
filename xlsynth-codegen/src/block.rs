@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+//! Emits block interfaces, state and combinational logic in flat or pipeline
+//! order.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use xlsynth::vast_helpers::{RegisterDefinition, RegisterScope, Reset};
 use xlsynth_pir::block_inline::{
@@ -15,7 +18,9 @@ use xlsynth_pir::ir::{
 };
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::{direct_function_references, get_topological, operands};
+use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::known_bits::analyze_scalar_cones;
 use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
 use xlsynth_vast::{
@@ -135,6 +140,7 @@ pub(crate) struct BlockEmitter<'a, 'file> {
     pub(crate) inout_nets: BTreeMap<&'a str, Value>,
     pub(crate) register_refs: BTreeMap<String, LogicRef>,
     pub(crate) users: Vec<Vec<NodeRef>>,
+    pub(crate) constant_update_indices: HashMap<NodeRef, usize>,
     pub(crate) names: BTreeSet<String>,
     pub(crate) genvar_names: BTreeMap<usize, String>,
     pub(crate) priority_helpers: BTreeMap<crate::priority::PriorityHelper, String>,
@@ -205,7 +211,7 @@ pub(crate) fn emit_package(
             &block.name
         };
         validate_external_identifier(module_name, "module")?;
-        let module = file.add_module(module_name);
+        let module = file.add_module(module_name)?;
         let mut emitter = BlockEmitter::new(package, &blocks, options, block, &mut file, module);
         if source_map.is_some() {
             emitter.sources = Some(SourceEmission {
@@ -622,7 +628,11 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         module: VastModule,
     ) -> Self {
         let mut users = vec![Vec::new(); block.nodes.len()];
+        let mut update_indices = Vec::new();
         for (index, node) in block.nodes.iter().enumerate() {
+            if let NodePayload::ArrayUpdate { indices, .. } = &node.payload {
+                update_indices.extend_from_slice(indices);
+            }
             for operand in operands(&node.payload) {
                 users[operand.index].push(NodeRef { index });
             }
@@ -640,6 +650,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             inout_nets: BTreeMap::new(),
             register_refs: BTreeMap::new(),
             users,
+            constant_update_indices: constant_update_indices(block, &update_indices),
             names: BTreeSet::new(),
             genvar_names: BTreeMap::new(),
             priority_helpers: BTreeMap::new(),
@@ -886,28 +897,26 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if self.options.emit_sv_types
             && let Some(sv_type) = sv_type
         {
-            Ok(self.external_data_type(sv_type))
+            self.external_data_type(sv_type)
         } else {
             self.value_type(ty)
         }
     }
 
     /// Represents an SV type named or declared by a port annotation.
-    fn external_data_type(&mut self, name: &str) -> VastDataType {
-        let Some(parts) = named_type_parts(name) else {
-            return self.file.make_extern_type(skip_sv_type_trivia(name));
-        };
+    fn external_data_type(&mut self, name: &str) -> Result<VastDataType, BlockCodegenError> {
+        let text = skip_sv_type_trivia(name);
+        if is_inline_type(text) {
+            return Ok(self.file.make_inline_type(text));
+        }
+        let parts = named_type_parts(text).ok_or_else(|| {
+            BlockCodegenError::InvalidBlock(format!("invalid SystemVerilog type `{name}`"))
+        })?;
         let (ty, scope) = parts.split_last().expect("named type has an identifier");
-        let ty = sv_type_identifier_spelling(ty);
         if scope.is_empty() {
-            self.file.make_extern_type(&ty)
+            Ok(self.file.make_extern_type(ty)?)
         } else {
-            let package = scope
-                .iter()
-                .map(|part| sv_type_identifier_spelling(part))
-                .collect::<Vec<_>>()
-                .join("::");
-            self.file.make_extern_package_type(&package, &ty)
+            Ok(self.file.make_extern_package_type(&scope.join("::"), ty)?)
         }
     }
 
@@ -924,7 +933,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
         if named_type_root(name).is_none() {
             return Ok(value);
         }
-        let ty = self.external_data_type(name);
+        let ty = self.external_data_type(name)?;
         Ok(self.file.make_type_cast(&ty, &value)?)
     }
 
@@ -1373,7 +1382,7 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                     for component in sv_type.split("::") {
                         validate_external_identifier(component, "input cast type")?;
                     }
-                    let data_type = self.external_data_type(sv_type);
+                    let data_type = self.external_data_type(sv_type)?;
                     *expr = self.file.make_type_cast(&data_type, expr)?;
                 }
             }
@@ -1682,6 +1691,13 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
                 .any(|user| self.operand_must_be_named_reference(*user, node_ref))
     }
 
+    /// A fixed update path needs no genvar comparisons or sized index wires.
+    pub(crate) fn update_indices_are_constant(&self, indices: &[NodeRef]) -> bool {
+        indices
+            .iter()
+            .all(|i| self.constant_update_indices.contains_key(i))
+    }
+
     /// Identifies operand roles whose lowering requires a declared signal.
     fn operand_must_be_named_reference(&self, user: NodeRef, operand: NodeRef) -> bool {
         match &self.block.get_node(user).payload {
@@ -1716,11 +1732,47 @@ impl<'a, 'file> BlockEmitter<'a, 'file> {
             } => *width > 1 && (*array == operand || *start == operand),
             NodePayload::ArrayUpdate { indices, .. } => {
                 // Genvar comparisons must not widen an inline index expression.
-                indices.contains(&operand)
+                indices.contains(&operand) && !self.update_indices_are_constant(indices)
             }
             _ => false,
         }
     }
+}
+
+/// Analyze all computed indices together, without propagating facts through
+/// the (potentially quadratic in total size) chain of updated arrays.
+fn constant_update_indices(block: &Block, indices: &[NodeRef]) -> HashMap<NodeRef, usize> {
+    let mut constants = HashMap::new();
+    let mut computed = Vec::new();
+    for &index in indices {
+        let node = block.get_node(index);
+        match &node.payload {
+            _ if node.ty == Type::Bits(0) => {
+                constants.insert(index, 0);
+            }
+            NodePayload::Literal(IrValue::Bits(bits)) => {
+                // An unrepresentable unsigned index is beyond every array.
+                constants.insert(index, ir_bits_to_usize(bits).unwrap_or(usize::MAX));
+            }
+            NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. }
+            | NodePayload::InstantiationOutput { .. }
+            | NodePayload::ExtInoutRead { .. } => {
+                // Nonempty external values are dynamic.
+            }
+            _ => computed.push(index),
+        }
+    }
+    if !computed.is_empty()
+        && let Ok(facts) = analyze_scalar_cones(block, &computed)
+    {
+        for index in computed {
+            if let Some(bits) = facts.bits(index).filter(|bits| bits.is_fully_known()) {
+                constants.insert(index, ir_bits_to_usize(bits.value()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    constants
 }
 
 /// Substitutes named FFI expressions while unescaping doubled literal braces.
@@ -1799,41 +1851,51 @@ fn substitute_external_template(
 
 /// Returns the first identifier of a simple or scope-qualified SV type name.
 fn named_type_root(name: &str) -> Option<&str> {
-    let parts = named_type_parts(name)?;
-    let root = parts[0];
-    Some(root.strip_prefix('\\').unwrap_or(root))
+    if is_inline_type(skip_sv_type_trivia(name)) {
+        return None;
+    }
+    named_type_parts(name)?.first().copied()
+}
+
+/// Only explicit built-in type syntax can bypass named type validation.
+fn is_inline_type(text: &str) -> bool {
+    let (head, rest) = split_type_token(text);
+    let rest = skip_sv_type_trivia(rest);
+    match head {
+        "enum" | "struct" | "union" => rest.contains('{') && rest.contains('}'),
+        "logic" | "reg" | "bit" | "byte" | "shortint" | "int" | "longint" | "integer" | "time"
+        | "real" | "shortreal" | "realtime" | "string" | "chandle" | "event" => {
+            let rest = match split_type_token(rest) {
+                ("signed" | "unsigned", tail) => skip_sv_type_trivia(tail),
+                _ => rest,
+            };
+            rest.is_empty() || rest.starts_with('[')
+        }
+        _ => false,
+    }
+}
+
+fn split_type_token(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+        .unwrap_or(text.len());
+    text.split_at(end)
 }
 
 /// Parses a scope-qualified SV type reference, allowing trivia between tokens.
 fn named_type_parts(mut text: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     loop {
-        text = skip_sv_type_trivia(text);
-        let end = if text.starts_with('\\') {
-            text.find(char::is_whitespace).unwrap_or(text.len())
-        } else {
-            text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
-                .unwrap_or(text.len())
-        };
-        let identifier = &text[..end];
-        if !is_type_identifier(identifier) {
+        let (identifier, rest) = split_type_token(skip_sv_type_trivia(text));
+        if identifier.is_empty() {
             return None;
         }
         parts.push(identifier);
-        text = skip_sv_type_trivia(&text[end..]);
+        text = skip_sv_type_trivia(rest);
         if text.is_empty() {
             return Some(parts);
         }
         text = text.strip_prefix("::")?;
-    }
-}
-
-/// Restores the required whitespace terminator for escaped SV identifiers.
-fn sv_type_identifier_spelling(identifier: &str) -> String {
-    if identifier.starts_with('\\') {
-        format!("{identifier} ")
-    } else {
-        identifier.to_owned()
     }
 }
 
@@ -1864,14 +1926,6 @@ fn skip_sv_type_trivia(mut text: &str) -> &str {
             }
         }
         return text;
-    }
-}
-
-/// Recognizes ordinary and escaped identifiers in an SV type name.
-fn is_type_identifier(name: &str) -> bool {
-    match name.strip_prefix('\\') {
-        Some(escaped) => !escaped.is_empty() && !escaped.chars().any(char::is_whitespace),
-        None => sanitize_identifier(name) == name,
     }
 }
 

@@ -5,6 +5,11 @@
 //! and the storage layout used to pass values to generated code.
 
 pub mod aot;
+mod batch;
+mod memo;
+/// The map proof generator samples bodies within the JIT's cost budget.
+#[doc(hidden)]
+pub use batch::eligible as is_batch_candidate;
 pub mod block;
 pub mod expr;
 
@@ -35,13 +40,25 @@ pub use xlsynth_pir_compiler_runtime::{
     TraceValueLayout, WideBinaryOp, WideUnaryOp,
 };
 use xlsynth_pir_compiler_runtime::{
-    xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate, xlsynth_pir_record_trace,
-    xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_bit_slice_update,
-    xlsynth_pir_runtime_wide_dynamic_bit_slice, xlsynth_pir_runtime_wide_mulp,
-    xlsynth_pir_runtime_wide_unary_op,
+    native_ranges_overlap, xlsynth_pir_record_assert, xlsynth_pir_record_cover_predicate,
+    xlsynth_pir_record_trace, xlsynth_pir_runtime_wide_binop, xlsynth_pir_runtime_wide_mulp,
 };
 
-type NativeEntrypoint = CompiledEntrypoint;
+/// Internal cycle functions receive an additional writable state pointer.
+/// The ordinary function ABI, including exported AOT code, stays unchanged.
+type CycleEntrypoint = unsafe extern "C" fn(
+    *const *const u8,
+    *mut u8,
+    *mut u8,
+    *mut RawExecutionContext,
+    *mut u8,
+) -> i32;
+
+/// Finalized entrypoint with its corresponding calling convention.
+enum NativeEntrypoint {
+    Function(CompiledEntrypoint),
+    Cycle(CycleEntrypoint),
+}
 
 /// Selects the order in which native code evaluates PIR nodes in the entry
 /// function and its callees.
@@ -132,6 +149,11 @@ pub struct WideBitsLayout {
     /// Number of least-significant-first native `u64` limbs in storage.
     pub limb_count: usize,
 }
+
+// WideBitsLayout stores PIR bits in native u64 limbs, least significant
+// first. Shifting a bit index right by LIMB_SHIFT gives its limb index.
+const LIMB_BITS: usize = u64::BITS as usize;
+const LIMB_SHIFT: u32 = LIMB_BITS.ilog2();
 
 impl WideBitsLayout {
     fn new(bit_count: usize) -> Self {
@@ -231,17 +253,17 @@ impl NativeValueLayout {
                 let mut alignment = 1usize;
                 for field_ty in field_types {
                     let layout = Self::from_type(field_ty)?;
-                    byte_count = align_up(byte_count, layout.alignment())?;
-                    fields.push(NativeTupleFieldLayout {
-                        layout: Box::new(layout.clone()),
-                        offset: byte_count,
-                    });
-                    byte_count = byte_count.checked_add(layout.byte_count()).ok_or_else(|| {
+                    let offset = align_up(byte_count, layout.alignment())?;
+                    byte_count = offset.checked_add(layout.byte_count()).ok_or_else(|| {
                         CompilerError::UnsupportedType(format!(
                             "native tuple layout size overflow for {ty}"
                         ))
                     })?;
                     alignment = alignment.max(layout.alignment());
+                    fields.push(NativeTupleFieldLayout {
+                        layout: Box::new(layout),
+                        offset,
+                    });
                 }
                 byte_count = align_up(byte_count, alignment)?;
                 Ok(Self::Tuple {
@@ -345,6 +367,8 @@ impl CompilerError {
 /// Arrays of supported values use native contiguous array storage; tuples use
 /// `#[repr(C)]`-compatible struct storage.
 pub struct PirFunctionCompiler {
+    batched_sites: usize,
+    memoized_sites: usize,
     _code: JitCode,
     entrypoint: NativeEntrypoint,
     param_layouts: Vec<NativeValueLayout>,
@@ -361,9 +385,91 @@ pub struct IrExecutionResult {
     pub events: ExecutionResult,
 }
 
+/// A native compilation unit. A function has one return value. A block has
+/// independent stores that can run as soon as their operands are available.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Function(&'a ir::Fn),
+    Block(&'a block::LoweredBlock),
+}
+
+impl std::ops::Deref for Body<'_> {
+    type Target = ir::NodeGraph;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Function(f) => &f.graph,
+            Self::Block(c) => &c.graph.graph,
+        }
+    }
+}
+
+impl<'a> Body<'a> {
+    fn as_function(self) -> Option<&'a ir::Fn> {
+        match self {
+            Self::Function(f) => Some(f),
+            Self::Block(_) => None,
+        }
+    }
+
+    fn has_state(self) -> bool {
+        matches!(self, Self::Block(c) if c.stateful)
+    }
+
+    fn return_node(self) -> Option<NodeRef> {
+        self.as_function().and_then(|f| f.ret_node_ref)
+    }
+
+    /// Keep the declared result order even when a producer feeds several ports.
+    fn roots(self) -> impl Iterator<Item = NodeRef> + 'a {
+        let fields: &[NodeRef] = match self {
+            Self::Function(_) => &[],
+            Self::Block(c) => &c.graph.results,
+        };
+        let next: &[NodeRef] = match self {
+            Self::Block(c) => &c.next,
+            Self::Function(_) => &[],
+        };
+        self.return_node()
+            .into_iter()
+            .chain(fields.iter().chain(next).copied())
+    }
+
+    fn has_destination(self, n: NodeRef) -> bool {
+        match self {
+            Self::Function(f) => f.ret_node_ref == Some(n),
+            Self::Block(c) => c.stores.contains_key(&n),
+        }
+    }
+
+    fn params(self) -> &'a [NodeRef] {
+        match self {
+            Self::Function(f) => &f.params,
+            Self::Block(c) => &c.graph.params,
+        }
+    }
+
+    fn param_layouts(self) -> Result<Vec<NativeValueLayout>, CompilerError> {
+        if let Self::Block(c) = self {
+            return Ok(c.param_layouts.clone());
+        }
+        self.params()
+            .iter()
+            .map(|&n| NativeValueLayout::from_type(self.get_node_ty(n)))
+            .collect()
+    }
+
+    fn result_layout(self) -> Result<NativeValueLayout, CompilerError> {
+        match self {
+            Self::Function(f) => NativeValueLayout::from_type(&f.ret_ty),
+            Self::Block(c) => Ok(c.result_layout.clone()),
+        }
+    }
+}
+
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
-    function: &'a ir::Fn,
+    function: Body<'a>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     order: Vec<NodeRef>,
@@ -491,7 +597,7 @@ impl PirFunctionCompiler {
     /// Declares runtime symbols and reachable functions for host JIT lowering.
     fn jit_module(
         planned: &PlannedFunctions<'_>,
-        top: &ir::Fn,
+        top: Body<'_>,
         schedule: NodeSchedule,
     ) -> Result<(JITModule, BTreeMap<String, FuncId>), CompilerError> {
         let flags = match schedule {
@@ -516,24 +622,14 @@ impl PirFunctionCompiler {
             xlsynth_pir_runtime_wide_binop as *const u8,
         );
         builder.symbol(
-            "xlsynth_pir_runtime_wide_dynamic_bit_slice",
-            xlsynth_pir_runtime_wide_dynamic_bit_slice as *const u8,
-        );
-        builder.symbol(
-            "xlsynth_pir_runtime_wide_bit_slice_update",
-            xlsynth_pir_runtime_wide_bit_slice_update as *const u8,
-        );
-        builder.symbol(
-            "xlsynth_pir_runtime_wide_unary_op",
-            xlsynth_pir_runtime_wide_unary_op as *const u8,
-        );
-        builder.symbol(
             "xlsynth_pir_runtime_wide_mulp",
             xlsynth_pir_runtime_wide_mulp as *const u8,
         );
         let mut module = JITModule::new(builder);
         let pointer_type = module.target_config().pointer_type();
         let signature = compiled_function_signature(&mut module, pointer_type);
+        let mut cycle_signature = signature.clone();
+        cycle_signature.params.push(AbiParam::new(pointer_type));
         let mut function_ids = BTreeMap::new();
         for (index, function_name) in planned.function_names.iter().enumerate() {
             let is_top = function_name == &top.name;
@@ -550,7 +646,11 @@ impl PirFunctionCompiler {
                     } else {
                         Linkage::Local
                     },
-                    &signature,
+                    if planned.plans[function_name].function.has_state() {
+                        &cycle_signature
+                    } else {
+                        &signature
+                    },
                 )
                 .map_err(|error| CompilerError::Backend(error.to_string()))?;
             function_ids.insert(function_name.clone(), function_id);
@@ -563,25 +663,55 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let planned = plan_reachable_functions(package, top, schedule)?;
-        let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
-            CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
-        })?;
+        let mapped = batch::form_maps(package, top)?;
+        let (package, top) = match &mapped {
+            Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
+            None => (package, top),
+        };
+        Self::compile_body(package, Body::Function(top), schedule)
+    }
 
+    /// Share machine-code generation across PIR functions and direct block
+    /// graphs.
+    fn compile_body(
+        package: Option<&ir::Package>,
+        top: Body<'_>,
+        schedule: NodeSchedule,
+    ) -> Result<Self, CompilerError> {
+        let mut planned = plan_reachable_functions(package, top, schedule)?;
         let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
         let mut code = JitCode(Some(module));
         let module = code.0.as_mut().unwrap();
-        define_planned_functions(module, &planned, &function_ids)?;
+        let batches = batch::Kernels::new(module, &planned, None)?;
+        // A block continuation owns zeroed storage across ticks. Public
+        // function entrypoints accept arbitrary caller-supplied scratch.
+        let memoized_sites = if batch::SUPPORTED && matches!(schedule, NodeSchedule::Interpreter) {
+            memo::plan(&mut planned, &top.name, &batches)
+        } else {
+            0
+        };
+        let top_plan = &planned.plans[&top.name];
+        define_planned_functions(module, &planned, &function_ids, &batches)?;
         module
             .finalize_definitions()
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
 
         let function_id = function_ids[&top.name];
         let entrypoint_ptr = module.get_finalized_function(function_id);
-        // SAFETY: `entrypoint_ptr` denotes the finalized function just defined
-        // with the exact `NativeEntrypoint` signature above.
-        let entrypoint: NativeEntrypoint = unsafe { std::mem::transmute(entrypoint_ptr) };
+        // SAFETY: jit_module uses the same condition to select the exact
+        // four- or five-pointer C signature for this finalized symbol.
+        let entrypoint = if top.has_state() {
+            NativeEntrypoint::Cycle(unsafe {
+                std::mem::transmute::<*const u8, CycleEntrypoint>(entrypoint_ptr)
+            })
+        } else {
+            NativeEntrypoint::Function(unsafe {
+                std::mem::transmute::<*const u8, CompiledEntrypoint>(entrypoint_ptr)
+            })
+        };
         Ok(Self {
+            batched_sites: batches.sites,
+            memoized_sites,
             _code: code,
             entrypoint,
             param_layouts: top_plan.param_layouts.clone(),
@@ -628,12 +758,16 @@ impl PirFunctionCompiler {
     ///
     /// # Safety
     ///
-    /// Each input pointer must be non-null, properly aligned, and readable for
-    /// the native storage described by the corresponding [`NativeValueLayout`].
-    /// `output` must be non-null, properly aligned, and writable for the result
-    /// layout. Input and output values must obey their bits-width invariants.
-    /// When an aggregate result is copied from an input aggregate, input and
-    /// output storage must not partially overlap.
+    /// Nonempty inputs must be non-null, aligned and readable for their
+    /// [`NativeValueLayout`]. A nonempty `output` must be non-null, aligned
+    /// and writable for the result layout. Values must obey their bits-width
+    /// invariants.
+    ///
+    /// Generated code requires the full limb range of a wide bits result
+    /// to be disjoint from every input. The `run_native` methods check this
+    /// and return [`CompilerError::InvalidArgument`] on overlap before calling
+    /// the generated code. An aggregate identity copy permits identical
+    /// input and output storage, but not partial overlap.
     pub unsafe fn run_native(
         &self,
         inputs: &[*const u8],
@@ -690,8 +824,8 @@ impl PirFunctionCompiler {
     /// The input and output requirements are the same as for
     /// [`Self::run_native`]. When scratch storage is required, `scratch` must
     /// be non-null, properly aligned, writable for `scratch_byte_count` bytes,
-    /// and remain alive for this call. The scratch and output storage must not
-    /// overlap any storage read during execution.
+    /// and remain alive for this call. Scratch must be disjoint from the
+    /// inputs and output.
     pub unsafe fn run_native_with_scratch(
         &self,
         inputs: &[*const u8],
@@ -727,6 +861,21 @@ impl PirFunctionCompiler {
         scratch_byte_count: usize,
         context: &mut ExecutionContext<'_>,
     ) -> Result<(), CompilerError> {
+        // SAFETY: this public entrypoint only accepts ordinary functions.
+        unsafe { self.run_native_entry(inputs, output, scratch, scratch_byte_count, context, None) }
+    }
+
+    /// The caller additionally supplies a disjoint, writable next buffer of
+    /// the last parameter's layout for a stateful cycle.
+    unsafe fn run_native_entry(
+        &self,
+        inputs: &[*const u8],
+        output: *mut u8,
+        scratch: *mut u8,
+        scratch_byte_count: usize,
+        context: &mut ExecutionContext<'_>,
+        next: Option<*mut u8>,
+    ) -> Result<(), CompilerError> {
         if inputs.len() != self.param_layouts.len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "expected {} input pointers, got {}",
@@ -743,6 +892,18 @@ impl PirFunctionCompiler {
             return Err(CompilerError::InvalidArgument(
                 "nonempty native input/output pointers must be non-null".to_string(),
             ));
+        }
+        // A wide result can overwrite an input limb before a later output
+        // limb reads it. For example, an update at bit 64 consumes update[0]
+        // only after writing output[0].
+        if let NativeValueLayout::WideBits(wide) = &self.result_layout {
+            for (i, (&input, layout)) in inputs.iter().zip(&self.param_layouts).enumerate() {
+                if native_ranges_overlap(output, wide.byte_count(), input, layout.byte_count()) {
+                    return Err(CompilerError::InvalidArgument(format!(
+                        "wide result overlaps input {i}"
+                    )));
+                }
+            }
         }
         if scratch_byte_count < self.scratch_byte_count {
             return Err(CompilerError::InvalidArgument(format!(
@@ -761,8 +922,19 @@ impl PirFunctionCompiler {
         // SAFETY: the caller upholds the pointer and layout contract stated
         // above; the function was finalized with this exact ABI.
         let mut raw_context = context.raw_context();
-        let status =
-            unsafe { (self.entrypoint)(inputs.as_ptr(), output, scratch, &mut raw_context) };
+        let status = match (&self.entrypoint, next) {
+            (NativeEntrypoint::Function(entry), None) => unsafe {
+                entry(inputs.as_ptr(), output, scratch, &mut raw_context)
+            },
+            (NativeEntrypoint::Cycle(entry), Some(next)) => unsafe {
+                entry(inputs.as_ptr(), output, scratch, &mut raw_context, next)
+            },
+            _ => {
+                return Err(CompilerError::InvalidArgument(
+                    "wrong cycle destination".into(),
+                ));
+            }
+        };
         if status == 0 {
             Ok(())
         } else {
@@ -890,14 +1062,20 @@ fn declare_function_targets<M: PirModule>(
 
 fn resolve_function<'a>(
     package: Option<&'a ir::Package>,
-    top: &'a ir::Fn,
+    top: Body<'a>,
     function_name: &str,
-) -> Result<&'a ir::Fn, CompilerError> {
+) -> Result<Body<'a>, CompilerError> {
     if function_name == top.name {
         return Ok(top);
     }
+    if let Body::Block(block) = top
+        && let Some(child) = block.children.get(function_name)
+    {
+        return Ok(Body::Block(child));
+    }
     package
         .and_then(|package| package.get_fn(function_name))
+        .map(Body::Function)
         .ok_or_else(|| {
             CompilerError::InvalidFunction(format!(
                 "function '{}' references unknown function '{function_name}'",
@@ -909,11 +1087,11 @@ fn resolve_function<'a>(
 /// Returns callees before callers for the top-reachable function graph.
 fn referenced_function_postorder(
     package: Option<&ir::Package>,
-    top: &ir::Fn,
+    top: Body<'_>,
 ) -> Result<Vec<String>, CompilerError> {
     fn visit(
         package: Option<&ir::Package>,
-        top: &ir::Fn,
+        top: Body<'_>,
         function_name: &str,
         active: &mut HashSet<String>,
         visited: &mut HashSet<String>,
@@ -960,7 +1138,7 @@ fn referenced_function_postorder(
 
 fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
-    top: &'a ir::Fn,
+    top: Body<'a>,
     schedule: NodeSchedule,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let function_names = referenced_function_postorder(package, top)?;
@@ -968,10 +1146,7 @@ fn plan_reachable_functions<'a>(
         .iter()
         .map(|function_name| {
             let function = resolve_function(package, top, function_name)?;
-            let param_layouts = function
-                .param_nodes()
-                .map(|param| NativeValueLayout::from_type(&param.ty))
-                .collect::<Result<Vec<_>, _>>()?;
+            let param_layouts = function.param_layouts()?;
             Ok((function_name.clone(), param_layouts))
         })
         .collect::<Result<HashMap<_, _>, CompilerError>>()?;
@@ -982,7 +1157,7 @@ fn plan_reachable_functions<'a>(
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function_param_layouts[function_name].clone();
-        let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
+        let result_layout = function.result_layout()?;
         let order = reachable_scheduled_order(function, schedule)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
@@ -998,7 +1173,7 @@ fn plan_reachable_functions<'a>(
             })?;
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
-        let event_sites = append_event_metadata(function, &order, &mut metadata)?;
+        let event_sites = append_event_metadata(&function, &order, &mut metadata)?;
         plans.insert(
             function_name.clone(),
             PlannedFunction {
@@ -1062,18 +1237,25 @@ pub fn lower_package_to_clif(package: &ir::Package) -> Result<PackageClif, Compi
 /// Uses the JIT's declarations, scratch plan and lowering for every body.
 fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageClif, CompilerError> {
     let schedule = NodeSchedule::PressureAware;
+    let mapped = batch::form_maps(package, top)?;
+    let (package, top) = match &mapped {
+        Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
+        None => (package, top),
+    };
+    let top = Body::Function(top);
     let planned = plan_reachable_functions(package, top, schedule)?;
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top, schedule)?;
     let mut functions = BTreeMap::new();
+    let batches = batch::Kernels::new(&mut module, &planned, Some(&mut functions))?;
     for name in &planned.function_names {
-        let context = lower_planned_function(&mut module, &planned, name, &ids)?;
+        let context = lower_planned_function(&mut module, &planned, name, &ids, &batches)?;
         functions.insert(ids[name].as_u32(), context.func);
     }
     Ok(PackageClif {
         entry: ids[&top.name].as_u32(),
         functions,
         scratch_bytes: planned.scratch_byte_count,
-        batch_run: None,
+        batch_run: batch::SUPPORTED.then_some(batch::run as *const () as u64),
     })
 }
 
@@ -1153,7 +1335,7 @@ pub fn compile_aot_package(
             entrypoint_symbol: entrypoint.entrypoint_symbol.to_string(),
             planned: plan_reachable_functions(
                 Some(entrypoint.package),
-                function,
+                Body::Function(function),
                 NodeSchedule::PressureAware,
             )?,
         });
@@ -1193,7 +1375,12 @@ pub fn compile_aot_package(
     }
 
     for (planned_entrypoint, function_ids) in planned_entrypoints.iter().zip(&all_function_ids) {
-        define_planned_functions(&mut module, &planned_entrypoint.planned, function_ids)?;
+        define_planned_functions(
+            &mut module,
+            &planned_entrypoint.planned,
+            function_ids,
+            &batch::Kernels::default(),
+        )?;
     }
 
     let object_code = module
@@ -1241,6 +1428,7 @@ fn lower_planned_function<M: PirModule>(
     planned: &PlannedFunctions<'_>,
     function_name: &str,
     function_ids: &BTreeMap<String, FuncId>,
+    batches: &batch::Kernels,
 ) -> Result<cranelift_codegen::Context, CompilerError> {
     let plan = &planned.plans[function_name];
     let mut context = module.make_context();
@@ -1251,6 +1439,7 @@ fn lower_planned_function<M: PirModule>(
     context.func.signature = declaration.signature.clone();
     let runtime_callbacks = declare_runtime_callbacks(module, &mut context.func, pointer_type)?;
     let function_targets = declare_function_targets(module, &mut context.func, function_ids);
+    let maps = batches.declare(module, &mut context.func, plan, &planned.plans);
     let mut function_builder_context = FunctionBuilderContext::new();
     {
         let mut function_builder =
@@ -1258,13 +1447,13 @@ fn lower_planned_function<M: PirModule>(
         lower_function(
             plan.function,
             &plan.order,
-            &plan.param_layouts,
             &plan.scratch_plan,
             &plan.event_sites,
-            &planned.function_param_layouts,
+            planned,
             &function_targets,
+            &maps,
             runtime_callbacks,
-            pointer_type,
+            module.target_config(),
             &mut function_builder,
         )?;
         function_builder.finalize();
@@ -1277,9 +1466,10 @@ fn define_planned_functions<M: PirModule>(
     module: &mut M,
     planned: &PlannedFunctions<'_>,
     function_ids: &BTreeMap<String, FuncId>,
+    batches: &batch::Kernels,
 ) -> Result<(), CompilerError> {
     for name in &planned.function_names {
-        let mut context = lower_planned_function(module, planned, name, function_ids)?;
+        let mut context = lower_planned_function(module, planned, name, function_ids, batches)?;
         module
             .define_function(function_ids[name], &mut context)
             .map_err(|error| CompilerError::Backend(error.to_string()))?;
@@ -1298,7 +1488,8 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware)?;
+    let planned =
+        plan_reachable_functions(package, Body::Function(top), NodeSchedule::PressureAware)?;
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
@@ -1328,7 +1519,12 @@ fn compile_reachable_aot(
         function_ids.insert(function_name.clone(), function_id);
     }
 
-    define_planned_functions(&mut module, &planned, &function_ids)?;
+    define_planned_functions(
+        &mut module,
+        &planned,
+        &function_ids,
+        &batch::Kernels::default(),
+    )?;
     let object_code = module
         .finish()
         .emit()
@@ -1699,6 +1895,7 @@ struct ScratchPlan {
 /// Scratch for the argument pointers and result storage of an invoke or map.
 #[derive(Debug)]
 struct CallScratchPlan {
+    memo_offset: Option<usize>,
     pointer_array_offset: Option<usize>,
     scalar_operand_offsets: Vec<Option<usize>>,
     output_offset: Option<usize>,
@@ -1742,12 +1939,13 @@ enum BackingStorageOrigin {
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
-        function: &ir::Fn,
+        body: Body<'_>,
         order: &[NodeRef],
         function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
     ) -> Result<Self, CompilerError> {
+        let function = &*body;
         let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
-            assign_materialized_scratch_offsets(function, order)?;
+            assign_materialized_scratch_offsets(body, order)?;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
@@ -1874,6 +2072,7 @@ impl ScratchPlan {
             call_sites.insert(
                 *node_ref,
                 CallScratchPlan {
+                    memo_offset: None,
                     pointer_array_offset,
                     scalar_operand_offsets,
                     output_offset,
@@ -2065,12 +2264,11 @@ fn reserve_scratch_region(
 /// Assigns overlapping scratch offsets to materialized values with disjoint
 /// lifetimes.
 fn assign_materialized_scratch_offsets(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
 ) -> Result<(HashMap<NodeRef, usize>, HashSet<NodeRef>, usize, usize), CompilerError> {
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
+    let function = &*body;
+    let return_node = body.return_node();
     let positions = order
         .iter()
         .enumerate()
@@ -2078,7 +2276,7 @@ fn assign_materialized_scratch_offsets(
         .collect::<HashMap<_, _>>();
     let direct_last_uses = direct_last_uses(function, order, return_node);
     let (materialized, in_place_array_updates, owners) =
-        plan_scratch_storage_owners(function, order, return_node, &direct_last_uses)?;
+        plan_scratch_storage_owners(body, order, &direct_last_uses)?;
     let mut last_uses = materialized
         .iter()
         .map(|node_ref| (*node_ref, positions[node_ref]))
@@ -2099,10 +2297,14 @@ fn assign_materialized_scratch_offsets(
             }
         }
     }
-    for owner in owners.get(&return_node).into_iter().flatten() {
-        last_uses
-            .entry(*owner)
-            .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+    // Only a function return is read after the last scheduled node. Block
+    // outputs and writes are stored as soon as their producers run.
+    if let Some(ret) = return_node {
+        for owner in owners.get(&ret).into_iter().flatten() {
+            last_uses
+                .entry(*owner)
+                .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+        }
     }
 
     let mut offsets = HashMap::new();
@@ -2162,7 +2364,7 @@ fn assign_materialized_scratch_offsets(
 /// Returns whether lowering reads a scalar operand before writing aggregate
 /// destination storage, allowing its backing scratch slot to be reused.
 fn aggregate_construction_preloads_scalar_operand(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     operand: NodeRef,
 ) -> bool {
@@ -2177,9 +2379,9 @@ fn aggregate_construction_preloads_scalar_operand(
 
 /// Returns the final use position for each node value.
 fn direct_last_uses(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
 ) -> HashMap<NodeRef, usize> {
     let mut last_uses = order
         .iter()
@@ -2193,18 +2395,17 @@ fn direct_last_uses(
                 .and_modify(|last_use| *last_use = (*last_use).max(position));
         }
     }
-    last_uses
-        .entry(return_node)
-        .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+    if let Some(ret) = return_node {
+        last_uses.insert(ret, order.len());
+    }
     last_uses
 }
 
 /// Resolves scratch allocations and storage aliases, including array updates
 /// that can consume a dead scratch-owned input in place.
 fn plan_scratch_storage_owners(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
-    return_node: NodeRef,
     direct_last_uses: &HashMap<NodeRef, usize>,
 ) -> Result<
     (
@@ -2219,11 +2420,17 @@ fn plan_scratch_storage_owners(
     let mut owners = HashMap::<NodeRef, Vec<NodeRef>>::new();
     let mut storage_origins = HashMap::<NodeRef, Vec<BackingStorageOrigin>>::new();
     for (position, node_ref) in order.iter().enumerate() {
-        let node = function.get_node(*node_ref);
+        let node = body.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
+        let destination = body.has_destination(*node_ref);
+        // Block producers with a dedicated destination write straight to it.
+        // The destination must stay live even after the final graph use.
+        // Function returns still support forwarding a dead scratch array.
         let can_update_in_place = match &node.payload {
             NodePayload::ArrayUpdate { array, indices, .. }
-                if !indices.is_empty() && layout.byte_count() != 0 =>
+                if !indices.is_empty()
+                    && layout.byte_count() != 0
+                    && !(destination && matches!(body, Body::Block(_))) =>
             {
                 if let Some([BackingStorageOrigin::MaterializedScratch(owner)]) =
                     storage_origins.get(array).map(Vec::as_slice)
@@ -2242,7 +2449,7 @@ fn plan_scratch_storage_owners(
         };
         if can_update_in_place {
             in_place_array_updates.insert(*node_ref);
-        } else if *node_ref != return_node && needs_materialized_destination(node, &layout) {
+        } else if !destination && needs_materialized_destination(node, &layout) {
             materialized.insert(*node_ref);
         }
         let mut node_owners = if materialized.contains(node_ref) {
@@ -2328,7 +2535,9 @@ fn scalar_storage_view_payload(payload: &NodePayload) -> bool {
 /// Returns operands whose backing storage is preserved by a memory-backed view.
 fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
     match payload {
-        NodePayload::Param => Vec::new(),
+        NodePayload::Param | NodePayload::InputPort { .. } | NodePayload::RegisterRead { .. } => {
+            Vec::new()
+        }
         NodePayload::Unop(Unop::Identity, arg) => vec![*arg],
         NodePayload::ArrayIndex { array, indices, .. } => {
             // Deferred scalar indexing retains the index recipes as well as
@@ -2366,7 +2575,7 @@ fn aliased_backing_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
 
 /// Reserves one shared zero buffer used by memory-backed gate views.
 fn reserve_gate_zero_storage(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
     byte_count: &mut usize,
     alignment: &mut usize,
@@ -2409,6 +2618,8 @@ fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -
     match layout {
         NativeValueLayout::WideBits(_) => match &node.payload {
             NodePayload::Param
+            | NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. }
             | NodePayload::Unop(Unop::Identity, _)
             | NodePayload::ArrayIndex { .. }
             | NodePayload::TupleIndex { .. }
@@ -2480,8 +2691,6 @@ struct RuntimeCallbacks {
     record_cover: FuncRef,
     record_trace: FuncRef,
     wide_binop: FuncRef,
-    wide_bit_slice_update: FuncRef,
-    wide_unary_op: FuncRef,
     wide_mulp: FuncRef,
 }
 
@@ -2538,7 +2747,7 @@ fn literal_bits_as_usize(value: &IrValue) -> Option<usize> {
 /// Returns whether an index node is provably below an array dimension from its
 /// literal value or its bits type.
 fn bits_node_is_statically_less_than(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     upper_bound: usize,
 ) -> bool {
@@ -2556,7 +2765,7 @@ fn bits_node_is_statically_less_than(
 }
 
 fn append_event_metadata(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
     metadata: &mut CompiledFunctionMetadata,
 ) -> Result<HashMap<NodeRef, u32>, CompilerError> {
@@ -2614,15 +2823,20 @@ fn append_event_metadata(
     Ok(site_ids)
 }
 
-/// Keep the same result and event dependencies under either lowering order.
+/// Follow function returns or block stores, plus effects in either body.
 fn reachable_scheduled_order(
-    function: &ir::Fn,
+    body: Body<'_>,
     schedule: NodeSchedule,
 ) -> Result<Vec<NodeRef>, CompilerError> {
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
-    let mut stack = vec![return_node];
+    let function = &*body;
+    let return_node = body.return_node();
+    if matches!(body, Body::Function(_)) && return_node.is_none() {
+        return Err(CompilerError::InvalidFunction(format!(
+            "function '{}' has no return node",
+            function.name
+        )));
+    }
+    let mut stack: Vec<_> = body.roots().collect();
     stack.extend(
         function
             .nodes
@@ -2692,7 +2906,7 @@ fn reachable_scheduled_order(
             .count();
         let scalar_result_allocated = usize::from(
             is_scalar[node_ref.index]
-                && (remaining_user_count[node_ref.index] != 0 || node_ref == return_node),
+                && (remaining_user_count[node_ref.index] != 0 || Some(node_ref) == return_node),
         );
         (
             scheduling_gain(scalars_freed, scalar_result_allocated),
@@ -2755,7 +2969,7 @@ fn scheduling_gain(scalars_freed: usize, scalar_results_allocated: usize) -> i12
 }
 
 /// Returns the distinct operands of `node_ref` in stable operand order.
-fn unique_operands(function: &ir::Fn, node_ref: NodeRef) -> Vec<NodeRef> {
+fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> {
     let mut seen = HashSet::new();
     operands(&function.get_node(node_ref).payload)
         .into_iter()
@@ -2822,35 +3036,6 @@ fn declare_runtime_callbacks<M: Module>(
         )
         .map_err(|error| CompilerError::Backend(error.to_string()))?;
 
-    let mut bit_slice_update_signature = module.make_signature();
-    for _ in 0..8 {
-        bit_slice_update_signature
-            .params
-            .push(AbiParam::new(pointer_type));
-    }
-    let wide_bit_slice_update_id = module
-        .declare_function(
-            "xlsynth_pir_runtime_wide_bit_slice_update",
-            Linkage::Import,
-            &bit_slice_update_signature,
-        )
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
-    let mut unary_op_signature = module.make_signature();
-    unary_op_signature.params.extend([
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(pointer_type),
-        AbiParam::new(types::I32),
-        AbiParam::new(pointer_type),
-    ]);
-    let wide_unary_op_id = module
-        .declare_function(
-            "xlsynth_pir_runtime_wide_unary_op",
-            Linkage::Import,
-            &unary_op_signature,
-        )
-        .map_err(|error| CompilerError::Backend(error.to_string()))?;
     let mut mulp_signature = module.make_signature();
     mulp_signature.params.extend([
         AbiParam::new(pointer_type),
@@ -2874,24 +3059,25 @@ fn declare_runtime_callbacks<M: Module>(
         record_cover: module.declare_func_in_func(cover_id, function),
         record_trace: module.declare_func_in_func(trace_id, function),
         wide_binop: module.declare_func_in_func(wide_binop_id, function),
-        wide_bit_slice_update: module.declare_func_in_func(wide_bit_slice_update_id, function),
-        wide_unary_op: module.declare_func_in_func(wide_unary_op_id, function),
         wide_mulp: module.declare_func_in_func(wide_mulp_id, function),
     })
 }
 
 fn lower_function(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
-    param_layouts: &[NativeValueLayout],
     scratch_plan: &ScratchPlan,
     event_sites: &HashMap<NodeRef, u32>,
-    function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+    planned: &PlannedFunctions<'_>,
     function_targets: &HashMap<String, FuncRef>,
+    maps: &HashMap<NodeRef, batch::Kernel>,
     runtime_callbacks: RuntimeCallbacks,
-    pointer_type: ClifType,
+    config: isa::TargetFrontendConfig,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
+    let function = &*body;
+    let function_param_layouts = &planned.function_param_layouts;
+    let pointer_type = config.pointer_type();
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
@@ -2908,12 +3094,9 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
-
-    let parameter_indices = function
-        .params
+    let next_state = body.has_state().then(|| builder.block_params(entry)[4]);
+    let parameter_indices = body
+        .params()
         .iter()
         .copied()
         .enumerate()
@@ -2924,21 +3107,61 @@ fn lower_function(
     for node_ref in order {
         let node = function.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
+        // Give materializing operations their first destination directly.
+        // A block may have several stores for this node. A function's only
+        // destination is its ordinary return value.
+        let stores = match body {
+            Body::Block(c) => c
+                .stores
+                .get(node_ref)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            Body::Function(_) => &[],
+        };
+        let result_base = output_pointer;
+        let destination = |builder: &mut FunctionBuilder<'_>, store: block::Store| {
+            let (base, offset) = match store {
+                block::Store::Result(offset) => (result_base, offset),
+                block::Store::Register(offset) => (next_state.expect("stateful cycle"), offset),
+            };
+            pointer_at_offset(builder, base, offset)
+        };
+        let output_pointer = stores
+            .first()
+            .map_or(result_base, |&store| destination(builder, store));
+        let return_node = body.has_destination(*node_ref).then_some(*node_ref);
+        let node_destination = |builder: &mut FunctionBuilder<'_>| {
+            materialized_destination(
+                builder,
+                *node_ref,
+                return_node,
+                output_pointer,
+                scratch_pointer,
+                scratch_plan,
+            )
+        };
         let value = match &node.payload {
-            NodePayload::Param => {
+            NodePayload::Param
+            | NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. } => {
                 let param_index = parameter_indices.get(node_ref).copied().ok_or_else(|| {
                     CompilerError::InvalidFunction(format!(
                         "parameter node {} is absent from the signature",
                         node.text_id
                     ))
                 })?;
+                let (param_index, offset) = match body {
+                    Body::Function(_) => (param_index, 0),
+                    Body::Block(c) => c.sources[param_index],
+                };
                 let param_pointer = builder.ins().load(
                     pointer_type,
                     MemFlags::new(),
                     inputs_pointer,
                     (param_index * std::mem::size_of::<*const u8>()) as i32,
                 );
-                load_value_from_storage(builder, param_pointer, &param_layouts[param_index])
+                let pointer = pointer_at_offset(builder, param_pointer, offset);
+                load_value_from_storage(builder, pointer, &layout)
             }
             NodePayload::Literal(literal) => match &layout {
                 NativeValueLayout::Scalar(scalar) => {
@@ -3026,19 +3249,53 @@ fn lower_function(
                 );
                 ComputedValue::ZeroSized
             }
-            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => lower_call(
-                builder,
-                function,
-                *node_ref,
-                to_apply,
-                &values,
-                &layout,
-                scratch_pointer,
-                execution_context,
-                scratch_plan,
-                function_targets,
-                pointer_type,
-            )?,
+            NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
+                let callee = &planned.plans[to_apply];
+                let child_next = if callee.function.has_state() {
+                    let Body::Block(caller) = body else {
+                        return Err(CompilerError::InvalidFunction(
+                            "only blocks can call stateful blocks".into(),
+                        ));
+                    };
+                    let NodePayload::Invoke { operands, .. } = &node.payload else {
+                        return Err(CompilerError::InvalidFunction(
+                            "cannot map a stateful block".into(),
+                        ));
+                    };
+                    // The last operand is a direct view into the current
+                    // buffer. Both buffers have exactly the same hierarchy
+                    // layout.
+                    let src = operands
+                        .last()
+                        .and_then(|r| parameter_indices.get(r))
+                        .ok_or_else(|| {
+                            CompilerError::InvalidFunction("missing child state".into())
+                        })?;
+                    let (_, offset) = caller.sources[*src];
+                    Some(pointer_at_offset(
+                        builder,
+                        next_state.expect("stateful caller"),
+                        offset,
+                    ))
+                } else {
+                    None
+                };
+                lower_call(
+                    builder,
+                    function,
+                    *node_ref,
+                    to_apply,
+                    maps.get(node_ref),
+                    &values,
+                    &layout,
+                    child_next,
+                    scratch_pointer,
+                    execution_context,
+                    scratch_plan,
+                    function_targets,
+                    config,
+                )?
+            }
             NodePayload::CountedFor {
                 init,
                 trip_count,
@@ -3184,7 +3441,7 @@ fn lower_function(
                         args,
                         &mut values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3312,16 +3569,36 @@ fn lower_function(
                 )?;
                 ComputedValue::Address(destination)
             }
+            NodePayload::Binop(op @ (Binop::Shll | Binop::Shrl | Binop::Shra), lhs, rhs)
+                if is_wide_bits(&layout)
+                    || is_wide_bits(&NativeValueLayout::from_type(
+                        &function.get_node(*rhs).ty,
+                    )?) =>
+            {
+                let count_layout = NativeValueLayout::from_type(&function.get_node(*rhs).ty)?;
+                let offset = lower_dynamic_bit_offset(
+                    builder,
+                    computed_value_for(&values, *rhs)?,
+                    &count_layout,
+                    bits_bit_count(&layout)?,
+                )?;
+                lower_limb_shift(
+                    builder,
+                    computed_value_for(&values, *lhs)?,
+                    &layout,
+                    &layout,
+                    offset,
+                    *op,
+                    node_destination,
+                )?
+            }
             NodePayload::Binop(
                 op @ (Binop::Umul
                 | Binop::Smul
                 | Binop::Udiv
                 | Binop::Sdiv
                 | Binop::Umod
-                | Binop::Smod
-                | Binop::Shll
-                | Binop::Shrl
-                | Binop::Shra),
+                | Binop::Smod),
                 lhs,
                 rhs,
             ) if is_wide_bits(&layout)
@@ -3335,9 +3612,6 @@ fn lower_function(
                     Binop::Sdiv => WideBinaryOp::Sdiv,
                     Binop::Umod => WideBinaryOp::Umod,
                     Binop::Smod => WideBinaryOp::Smod,
-                    Binop::Shll => WideBinaryOp::Shll,
-                    Binop::Shrl => WideBinaryOp::Shrl,
-                    Binop::Shra => WideBinaryOp::Shra,
                     _ => unreachable!("wide runtime binop branch"),
                 };
                 lower_runtime_wide_binop(
@@ -3489,16 +3763,12 @@ fn lower_function(
                 {
                     lower_direct_dynamic_bit_slice(
                         builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
                         computed_value_for(&values, *arg)?,
                         &arg_layout,
                         computed_value_for(&values, *start)?,
                         &start_layout,
                         &layout,
+                        node_destination,
                     )?
                 } else {
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
@@ -3518,44 +3788,47 @@ fn lower_function(
                 start,
                 update_value,
             } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
                 let start_layout = NativeValueLayout::from_type(&function.get_node(*start).ty)?;
                 let update_layout =
                     NativeValueLayout::from_type(&function.get_node(*update_value).ty)?;
-                if is_wide_bits(&layout)
-                    || is_wide_bits(&arg_layout)
-                    || is_wide_bits(&start_layout)
-                    || is_wide_bits(&update_layout)
-                {
-                    lower_runtime_wide_bit_slice_update(
+                let offset = lower_dynamic_bit_offset(
+                    builder,
+                    computed_value_for(&values, *start)?,
+                    &start_layout,
+                    bits_bit_count(&layout)?,
+                )?;
+                let update = computed_value_for(&values, *update_value)?;
+                if let NativeValueLayout::WideBits(wide) = &layout {
+                    let destination = materialized_destination(
                         builder,
-                        function,
                         *node_ref,
                         return_node,
                         output_pointer,
                         scratch_pointer,
                         scratch_plan,
-                        runtime_callbacks.wide_bit_slice_update,
-                        pointer_type,
-                        *arg,
-                        *start,
-                        *update_value,
-                        &values,
-                        &layout,
-                    )?
+                    )?;
+                    lower_wide_bit_slice_update(
+                        builder,
+                        destination,
+                        expect_address(computed_value_for(&values, *arg)?)?,
+                        *wide,
+                        offset,
+                        update,
+                        &update_layout,
+                    )?;
+                    ComputedValue::Address(destination)
                 } else {
+                    let scalar = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
-                    let start = scalar_value_for(builder, &mut values, *start)?;
-                    let update_value = scalar_value_for(builder, &mut values, *update_value)?;
+                    // A scalar result can only use the low word of the update.
+                    let low = load_raw_bits_limb(builder, update, &update_layout, 0)?;
                     ComputedValue::Scalar(lower_bit_slice_update(
                         builder,
                         arg,
-                        require_scalar_layout(&arg_layout)?,
-                        start,
-                        require_scalar_layout(&start_layout)?,
-                        update_value,
-                        require_scalar_layout(&update_layout)?,
-                        require_scalar_layout(&layout)?,
+                        scalar,
+                        offset,
+                        low,
+                        bits_bit_count(&update_layout)?,
                     ))
                 }
             }
@@ -3588,127 +3861,55 @@ fn lower_function(
                 }
             }
             NodePayload::ExtPrioEncode { arg, lsb_prio } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
-                    lower_runtime_wide_unary_op(
-                        builder,
-                        function,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        &values,
-                        &layout,
-                        WideUnaryOp::ExtPrioEncode,
-                        usize::from(*lsb_prio),
-                    )?
+                let scan = if *lsb_prio {
+                    BitScan::LowestSet
                 } else {
-                    let result_layout = require_scalar_layout(&layout)?;
-                    let arg = scalar_value_for(builder, &mut values, *arg)?;
-                    ComputedValue::Scalar(lower_ext_prio_encode(
-                        builder,
-                        arg,
-                        require_scalar_layout(&arg_layout)?,
-                        result_layout,
-                        *lsb_prio,
-                    ))
-                }
+                    BitScan::HighestSet
+                };
+                let index = lower_bit_scan(
+                    builder,
+                    computed_value_for(&values, *arg)?,
+                    &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    scan,
+                )?;
+                lower_count_result(builder, index, 0, &layout, node_destination)?
             }
             NodePayload::ExtClz { arg, offset, .. } => {
-                let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
-                    lower_runtime_wide_unary_op(
-                        builder,
-                        function,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        &values,
-                        &layout,
-                        WideUnaryOp::ExtClz,
-                        *offset,
-                    )?
-                } else {
-                    let result_layout = require_scalar_layout(&layout)?;
-                    let arg = scalar_value_for(builder, &mut values, *arg)?;
-                    ComputedValue::Scalar(lower_ext_clz(
-                        builder,
-                        arg,
-                        require_scalar_layout(&arg_layout)?,
-                        result_layout,
-                        *offset,
-                    ))
-                }
+                let count = lower_bit_scan(
+                    builder,
+                    computed_value_for(&values, *arg)?,
+                    &NativeValueLayout::from_type(&function.get_node(*arg).ty)?,
+                    BitScan::LeadingZeros,
+                )?;
+                lower_count_result(builder, count, *offset, &layout, node_destination)?
             }
             NodePayload::ExtNormalizeLeft {
-                arg,
-                shift_offset,
-                normalized_bit_count: _,
-                clz_bit_count: _,
+                arg, shift_offset, ..
             } => {
                 let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&arg_layout) || layout_contains_wide_bits(&layout) {
-                    lower_runtime_wide_ext_normalize_left(
-                        builder,
-                        function,
-                        node,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        *shift_offset,
-                        &values,
-                        &layout,
-                    )?
+                let input = if arg_layout.as_scalar().is_some() {
+                    ComputedValue::Scalar(scalar_value_for(builder, &mut values, *arg)?)
                 } else {
-                    let arg_value = scalar_value_for(builder, &mut values, *arg)?;
-                    lower_ext_normalize_left(
-                        builder,
-                        function,
-                        node,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        *arg,
-                        *shift_offset,
-                        arg_value,
-                        &layout,
-                    )?
-                }
+                    computed_value_for(&values, *arg)?
+                };
+                lower_ext_normalize_left(
+                    builder,
+                    input,
+                    &arg_layout,
+                    *shift_offset,
+                    &layout,
+                    node_destination,
+                )?
             }
             NodePayload::ExtMaskLow { count } => {
                 let count_layout = NativeValueLayout::from_type(&function.get_node(*count).ty)?;
                 if is_wide_bits(&layout) || is_wide_bits(&count_layout) {
-                    lower_runtime_wide_unary_op(
+                    lower_wide_ext_mask_low(
                         builder,
-                        function,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *count,
-                        &values,
+                        computed_value_for(&values, *count)?,
+                        &count_layout,
                         &layout,
-                        WideUnaryOp::ExtMaskLow,
-                        0,
+                        node_destination,
                     )?
                 } else {
                     let result_layout = require_scalar_layout(&layout)?;
@@ -3775,7 +3976,7 @@ fn lower_function(
                         args,
                         &values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3798,13 +3999,28 @@ fn lower_function(
                         args,
                         &values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
             }
             NodePayload::TupleIndex { tuple, index } => {
-                lower_tuple_index(builder, *tuple, *index, &values, &layout, function, node)?
+                // Reuse a callee's result layout across all of its output
+                // projections.
+                let source = function.get_node(*tuple);
+                let tuple_layout = match &source.payload {
+                    NodePayload::Invoke { to_apply, .. } => &planned.plans[to_apply].result_layout,
+                    _ => &NativeValueLayout::from_type(&source.ty)?,
+                };
+                lower_tuple_index(
+                    builder,
+                    *tuple,
+                    *index,
+                    &values,
+                    &layout,
+                    tuple_layout,
+                    node,
+                )?
             }
             // Concrete execution always clamps reads and ignores out-of-range
             // updates, regardless of the assumed_in_bounds annotation.
@@ -3843,7 +4059,7 @@ fn lower_function(
                         &values,
                         &layout,
                         pointer_type,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3916,23 +4132,17 @@ fn lower_function(
             )?,
             NodePayload::OneHot { arg, lsb_prio } => {
                 let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
-                    lower_runtime_wide_unary_op(
+                if let NativeValueLayout::WideBits(wide) = &layout {
+                    let destination = node_destination(builder)?;
+                    lower_wide_one_hot(
                         builder,
-                        function,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        &values,
-                        &layout,
-                        WideUnaryOp::OneHot,
-                        usize::from(*lsb_prio),
-                    )?
+                        destination,
+                        computed_value_for(&values, *arg)?,
+                        &arg_layout,
+                        *wide,
+                        *lsb_prio,
+                    )?;
+                    ComputedValue::Address(destination)
                 } else {
                     let result_layout = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
@@ -3947,25 +4157,11 @@ fn lower_function(
             }
             NodePayload::Encode { arg } => {
                 let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
-                if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
-                    lower_runtime_wide_unary_op(
-                        builder,
-                        function,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
-                        runtime_callbacks.wide_unary_op,
-                        pointer_type,
-                        *arg,
-                        &values,
-                        &layout,
-                        WideUnaryOp::Encode,
-                        0,
-                    )?
+                let result_layout = require_scalar_layout(&layout)?;
+                if let NativeValueLayout::WideBits(wide) = &arg_layout {
+                    let input = expect_address(computed_value_for(&values, *arg)?)?;
+                    ComputedValue::Scalar(lower_wide_encode(builder, input, *wide, result_layout))
                 } else {
-                    let result_layout = require_scalar_layout(&layout)?;
                     let arg = scalar_value_for(builder, &mut values, *arg)?;
                     ComputedValue::Scalar(lower_encode(
                         builder,
@@ -3980,14 +4176,10 @@ fn lower_function(
                 if is_wide_bits(&layout) || is_wide_bits(&arg_layout) {
                     lower_direct_decode(
                         builder,
-                        *node_ref,
-                        return_node,
-                        output_pointer,
-                        scratch_pointer,
-                        scratch_plan,
                         computed_value_for(&values, *arg)?,
                         &arg_layout,
                         &layout,
+                        node_destination,
                     )?
                 } else {
                     let result_layout = require_scalar_layout(&layout)?;
@@ -4002,13 +4194,27 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
+        // Store before releasing the producer or its backing storage. For
+        // direct aggregate producers the first field is already populated.
+        for (i, &store) in stores.iter().enumerate() {
+            let dest = if i == 0 {
+                output_pointer
+            } else {
+                destination(builder, store)
+            };
+            if !matches!(value, ComputedValue::Address(src) if src == dest) {
+                store_nonoverlapping_value_to_storage(builder, dest, value.clone(), &layout)?;
+            }
+        }
         values[node_ref.index] = Some(value);
     }
 
-    let result = computed_value_for(&values, return_node)?;
-    let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
-    if result_layout.byte_count() != 0 {
-        store_value_to_storage(builder, output_pointer, result, &result_layout)?;
+    if let Some(ret) = body.return_node() {
+        let result = computed_value_for(&values, ret)?;
+        let result_layout = NativeValueLayout::from_type(function.get_node_ty(ret))?;
+        if result_layout.byte_count() != 0 {
+            store_value_to_storage(builder, output_pointer, result, &result_layout)?;
+        }
     }
     let success = builder.ins().iconst(types::I32, 0);
     builder.ins().return_(&[success]);
@@ -4019,16 +4225,18 @@ fn lower_function(
 #[allow(clippy::too_many_arguments)]
 fn lower_call(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     to_apply: &str,
+    kernel: Option<&batch::Kernel>,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
+    next_state: Option<Value>,
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
     function_targets: &HashMap<String, FuncRef>,
-    pointer_type: ClifType,
+    config: isa::TargetFrontendConfig,
 ) -> Result<ComputedValue, CompilerError> {
     let plan = scratch_plan.call_sites.get(&node_ref).ok_or_else(|| {
         CompilerError::InvalidFunction(format!(
@@ -4036,6 +4244,10 @@ fn lower_call(
             function.get_node(node_ref).text_id
         ))
     })?;
+    let pointer_type = config.pointer_type();
+    let memo = plan
+        .memo_offset
+        .map(|offset| memo::Entry { offset, config });
     let inputs_pointer = plan
         .pointer_array_offset
         .map(|offset| pointer_at_offset(builder, scratch_pointer, offset))
@@ -4049,6 +4261,7 @@ fn lower_call(
     })?;
     match &function.get_node(node_ref).payload {
         NodePayload::Invoke { operands, .. } => {
+            let mut args = Vec::new();
             for (index, operand) in operands.iter().enumerate() {
                 let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
                 let pointer = invoke_operand_pointer(
@@ -4059,6 +4272,9 @@ fn lower_call(
                     scratch_pointer,
                     pointer_type,
                 )?;
+                if memo.is_some() {
+                    args.push((pointer, layout.byte_count()));
+                }
                 builder.ins().store(
                     MemFlags::new(),
                     pointer,
@@ -4066,14 +4282,29 @@ fn lower_call(
                     (index * std::mem::size_of::<*const u8>()) as i32,
                 );
             }
-            emit_checked_compiled_function_call(
-                builder,
-                target,
-                inputs_pointer,
-                output_pointer,
-                scratch_pointer,
-                execution_context,
-            );
+            let invoke = |b: &mut FunctionBuilder<'_>| {
+                emit_checked_compiled_function_call(
+                    b,
+                    target,
+                    inputs_pointer,
+                    output_pointer,
+                    scratch_pointer,
+                    execution_context,
+                    next_state,
+                )
+            };
+            if let Some(mut entry) = memo {
+                entry.emit(
+                    builder,
+                    scratch_pointer,
+                    &args,
+                    output_pointer,
+                    result_layout.byte_count(),
+                    invoke,
+                )?;
+            } else {
+                invoke(builder);
+            }
         }
         NodePayload::Map { array, .. } => {
             let input_layout = NativeValueLayout::from_type(&function.get_node(*array).ty)?;
@@ -4100,6 +4331,18 @@ fn lower_call(
                 scratch_pointer,
                 pointer_type,
             )?;
+            if let Some(kernel) = kernel {
+                // The kernel writes the same contiguous array as the loop
+                // below. Consumers still use the ordinary map result layout.
+                kernel.emit(
+                    builder,
+                    array_pointer,
+                    output_pointer,
+                    scratch_pointer,
+                    memo,
+                )?;
+                return Ok(ComputedValue::Address(output_pointer));
+            }
             // Keep a single native call site regardless of array length. The
             // callee still runs for every zero-sized element to preserve
             // events.
@@ -4139,6 +4382,7 @@ fn lower_call(
                 output_element,
                 scratch_pointer,
                 execution_context,
+                None,
             );
             let next = builder.ins().iadd_imm(index, 1);
             builder.ins().jump(header, &[next.into()]);
@@ -4158,7 +4402,7 @@ fn lower_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_counted_for(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     init: NodeRef,
     trip_count: usize,
@@ -4273,6 +4517,7 @@ fn lower_counted_for(
         output_pointer,
         scratch_pointer,
         execution_context,
+        None,
     );
     let next_carry = load_value_from_storage(builder, output_pointer, result_layout);
     store_nonoverlapping_value_to_storage(builder, carry_pointer, next_carry, result_layout)?;
@@ -4296,16 +4541,30 @@ fn emit_checked_compiled_function_call(
     output_pointer: Value,
     scratch_pointer: Value,
     execution_context: Value,
+    next_state: Option<Value>,
 ) {
-    let call = builder.ins().call(
-        target,
-        &[
-            inputs_pointer,
-            output_pointer,
-            scratch_pointer,
-            execution_context,
-        ],
-    );
+    let call = if let Some(next) = next_state {
+        builder.ins().call(
+            target,
+            &[
+                inputs_pointer,
+                output_pointer,
+                scratch_pointer,
+                execution_context,
+                next,
+            ],
+        )
+    } else {
+        builder.ins().call(
+            target,
+            &[
+                inputs_pointer,
+                output_pointer,
+                scratch_pointer,
+                execution_context,
+            ],
+        )
+    };
     let status = builder.inst_results(call)[0];
     let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
     let return_status = builder.create_block();
@@ -4411,7 +4670,7 @@ fn emit_conditional_trace_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_trace_operand_pointers(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     trace_node: NodeRef,
     operands: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -4503,7 +4762,7 @@ fn layout_contains_wide_bits(layout: &NativeValueLayout) -> bool {
 
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
 ) -> Result<bool, CompilerError> {
     for node_ref in order {
@@ -4518,19 +4777,10 @@ fn function_uses_runtime_bits_callback(
                     | Binop::Umod
                     | Binop::Smod
                     | Binop::Umulp
-                    | Binop::Smulp
-                    | Binop::Shll
-                    | Binop::Shrl
-                    | Binop::Shra,
+                    | Binop::Smulp,
                 _,
                 _
-            ) | NodePayload::BitSliceUpdate { .. }
-                | NodePayload::ExtPrioEncode { .. }
-                | NodePayload::ExtClz { .. }
-                | NodePayload::ExtNormalizeLeft { .. }
-                | NodePayload::ExtMaskLow { .. }
-                | NodePayload::OneHot { .. }
-                | NodePayload::Encode { .. }
+            )
         );
         if !may_call_runtime {
             continue;
@@ -4621,7 +4871,7 @@ fn runtime_bits_operand_pointer(
 fn runtime_bits_result_pointer(
     builder: &mut FunctionBuilder<'_>,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -4670,9 +4920,9 @@ fn load_runtime_bits_result(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -4731,190 +4981,9 @@ fn lower_runtime_wide_binop(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn lower_runtime_wide_unary_op(
-    builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
-    callback: FuncRef,
-    pointer_type: ClifType,
-    arg: NodeRef,
-    values: &[Option<ComputedValue>],
-    layout: &NativeValueLayout,
-    operation: WideUnaryOp,
-    attribute: usize,
-) -> Result<ComputedValue, CompilerError> {
-    let arg_layout = NativeValueLayout::from_type(&function.get_node(arg).ty)?;
-    let destination = runtime_bits_result_pointer(
-        builder,
-        node_ref,
-        return_node,
-        output_pointer,
-        scratch_pointer,
-        scratch_plan,
-        layout,
-    )?;
-    let arg_pointer = runtime_bits_operand_pointer(
-        builder,
-        arg,
-        computed_value_for(values, arg)?,
-        &arg_layout,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    emit_runtime_wide_unary_op(
-        builder,
-        callback,
-        pointer_type,
-        destination,
-        layout,
-        arg_pointer,
-        &arg_layout,
-        operation,
-        attribute,
-    )?;
-    load_runtime_bits_result(builder, destination, layout)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_runtime_wide_unary_op(
-    builder: &mut FunctionBuilder<'_>,
-    callback: FuncRef,
-    pointer_type: ClifType,
-    destination: Value,
-    layout: &NativeValueLayout,
-    arg_pointer: Value,
-    arg_layout: &NativeValueLayout,
-    operation: WideUnaryOp,
-    attribute: usize,
-) -> Result<(), CompilerError> {
-    let result_width = runtime_width_constant(builder, pointer_type, bits_bit_count(layout)?)?;
-    let arg_width = runtime_width_constant(builder, pointer_type, bits_bit_count(arg_layout)?)?;
-    let operation = builder.ins().iconst(types::I32, operation as u32 as i64);
-    let attribute = runtime_width_constant(builder, pointer_type, attribute)?;
-    builder.ins().call(
-        callback,
-        &[
-            destination,
-            result_width,
-            arg_pointer,
-            arg_width,
-            operation,
-            attribute,
-        ],
-    );
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_runtime_wide_ext_normalize_left(
-    builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
-    node: &ir::Node,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
-    callback: FuncRef,
-    pointer_type: ClifType,
-    arg: NodeRef,
-    shift_offset: usize,
-    values: &[Option<ComputedValue>],
-    result_layout: &NativeValueLayout,
-) -> Result<ComputedValue, CompilerError> {
-    let arg_layout = NativeValueLayout::from_type(&function.get_node(arg).ty)?;
-    let arg_pointer = runtime_bits_operand_pointer(
-        builder,
-        arg,
-        computed_value_for(values, arg)?,
-        &arg_layout,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    match result_layout {
-        NativeValueLayout::Scalar(_) | NativeValueLayout::WideBits(_) => {
-            let destination = runtime_bits_result_pointer(
-                builder,
-                node_ref,
-                return_node,
-                output_pointer,
-                scratch_pointer,
-                scratch_plan,
-                result_layout,
-            )?;
-            emit_runtime_wide_unary_op(
-                builder,
-                callback,
-                pointer_type,
-                destination,
-                result_layout,
-                arg_pointer,
-                &arg_layout,
-                WideUnaryOp::ExtNormalizeLeft,
-                shift_offset,
-            )?;
-            load_runtime_bits_result(builder, destination, result_layout)
-        }
-        NativeValueLayout::Tuple { fields, .. } if fields.len() == 2 => {
-            let destination = materialized_destination(
-                builder,
-                node_ref,
-                return_node,
-                output_pointer,
-                scratch_pointer,
-                scratch_plan,
-            )?;
-            for (index, (field, operation, attribute)) in [
-                (
-                    fields[0].layout.as_ref(),
-                    WideUnaryOp::ExtNormalizeLeft,
-                    shift_offset,
-                ),
-                (fields[1].layout.as_ref(), WideUnaryOp::ExtClz, 0),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let field_destination =
-                    pointer_at_offset(builder, destination, fields[index].offset);
-                let call_destination = if matches!(field, NativeValueLayout::Scalar(_)) {
-                    runtime_temporary_pointer(builder, scratch_pointer, scratch_plan, index)?
-                } else {
-                    field_destination
-                };
-                emit_runtime_wide_unary_op(
-                    builder,
-                    callback,
-                    pointer_type,
-                    call_destination,
-                    field,
-                    arg_pointer,
-                    &arg_layout,
-                    operation,
-                    attribute,
-                )?;
-                if matches!(field, NativeValueLayout::Scalar(_)) {
-                    let value = load_runtime_bits_result(builder, call_destination, field)?;
-                    store_value_to_storage(builder, field_destination, value, field)?;
-                }
-            }
-            Ok(ComputedValue::Address(destination))
-        }
-        _ => Err(CompilerError::InvalidFunction(format!(
-            "ext_normalize_left has unexpected result layout at {}",
-            node.text_id
-        ))),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -4994,81 +5063,6 @@ fn lower_runtime_wide_mulp(
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn lower_runtime_wide_bit_slice_update(
-    builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
-    callback: FuncRef,
-    pointer_type: ClifType,
-    arg: NodeRef,
-    start: NodeRef,
-    update_value: NodeRef,
-    values: &[Option<ComputedValue>],
-    layout: &NativeValueLayout,
-) -> Result<ComputedValue, CompilerError> {
-    let arg_layout = NativeValueLayout::from_type(&function.get_node(arg).ty)?;
-    let start_layout = NativeValueLayout::from_type(&function.get_node(start).ty)?;
-    let update_layout = NativeValueLayout::from_type(&function.get_node(update_value).ty)?;
-    let destination = runtime_bits_result_pointer(
-        builder,
-        node_ref,
-        return_node,
-        output_pointer,
-        scratch_pointer,
-        scratch_plan,
-        layout,
-    )?;
-    let arg_pointer = runtime_bits_operand_pointer(
-        builder,
-        arg,
-        computed_value_for(values, arg)?,
-        &arg_layout,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    let start_pointer = runtime_bits_operand_pointer(
-        builder,
-        start,
-        computed_value_for(values, start)?,
-        &start_layout,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    let update_pointer = runtime_bits_operand_pointer(
-        builder,
-        update_value,
-        computed_value_for(values, update_value)?,
-        &update_layout,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    let result_width = runtime_width_constant(builder, pointer_type, bits_bit_count(layout)?)?;
-    let arg_width = runtime_width_constant(builder, pointer_type, bits_bit_count(&arg_layout)?)?;
-    let start_width =
-        runtime_width_constant(builder, pointer_type, bits_bit_count(&start_layout)?)?;
-    let update_width =
-        runtime_width_constant(builder, pointer_type, bits_bit_count(&update_layout)?)?;
-    builder.ins().call(
-        callback,
-        &[
-            destination,
-            result_width,
-            arg_pointer,
-            arg_width,
-            start_pointer,
-            start_width,
-            update_pointer,
-            update_width,
-        ],
-    );
-    load_runtime_bits_result(builder, destination, layout)
 }
 
 fn load_raw_bits_limb(
@@ -5270,6 +5264,19 @@ fn load_dynamic_zero_limb(
     limb: Value,
     offset_in_bounds: Value,
 ) -> Result<Value, CompilerError> {
+    load_dynamic_limb(builder, input, input_layout, limb, offset_in_bounds, None)
+}
+
+/// Load only from valid addresses, extending the top partial limb as well
+/// as out-of-range limbs when an arithmetic shift supplies a sign fill.
+fn load_dynamic_limb(
+    builder: &mut FunctionBuilder<'_>,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    limb: Value,
+    offset_in_bounds: Value,
+    sign_fill: Option<Value>,
+) -> Result<Value, CompilerError> {
     let limb_count = bits_limb_count(input_layout)?;
     let limb_is_in_bounds =
         builder
@@ -5293,12 +5300,89 @@ fn load_dynamic_zero_limb(
         }
         _ => {
             return Err(CompilerError::InvalidFunction(
-                "dynamic bit slice input is not bits-typed".into(),
+                "dynamic limb input is not bits-typed".into(),
             ));
         }
     };
+    let fill = sign_fill.unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
+    let raw = if let (Some(sign), NativeValueLayout::WideBits(wide)) = (sign_fill, input_layout)
+        && !wide.bit_count.is_multiple_of(LIMB_BITS)
+    {
+        let last = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, limb, (limb_count - 1) as i64);
+        let padding = builder.ins().band_imm(sign, !wide.high_mask() as i64);
+        let extended = builder.ins().bor(raw, padding);
+        builder.ins().select(last, extended, raw)
+    } else {
+        raw
+    };
+    Ok(builder.ins().select(valid, raw, fill))
+}
+
+/// Shift the update and its write mask together. Each destination word gets
+/// the low part of one update word and the spill from the preceding word.
+fn lower_wide_bit_slice_update(
+    builder: &mut FunctionBuilder<'_>,
+    destination: Value,
+    input: Value,
+    layout: WideBitsLayout,
+    offset: DynamicBitOffset,
+    update: ComputedValue,
+    update_layout: &NativeValueLayout,
+) -> Result<(), CompilerError> {
+    let width = bits_bit_count(update_layout)?;
+    let full_words = (width / LIMB_BITS) as i64;
+    let first = builder
+        .ins()
+        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
+    let shift = builder
+        .ins()
+        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let aligned = builder.ins().icmp_imm(IntCC::Equal, shift, 0);
+    let spill_shift = builder.ins().irsub_imm(shift, LIMB_BITS as i64);
     let zero = builder.ins().iconst(types::I64, 0);
-    Ok(builder.ins().select(valid, raw, zero))
+    let ones = builder.ins().iconst(types::I64, -1);
+    let tail = builder
+        .ins()
+        .iconst(types::I64, ((1u64 << (width % LIMB_BITS)) - 1) as i64);
+    let mut spill = zero;
+    let mut spill_mask = zero;
+    for i in 0..layout.limb_count {
+        // Indices before the first word wrap to a large unsigned value.
+        let index = builder.ins().irsub_imm(first, i as i64);
+        let word = load_dynamic_zero_limb(
+            builder,
+            update.clone(),
+            update_layout,
+            index,
+            offset.in_bounds,
+        )?;
+        // The update covers full words and at most one partial word.
+        let full = builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedLessThan, index, full_words);
+        let last = builder.ins().icmp_imm(IntCC::Equal, index, full_words);
+        let mask = builder.ins().select(last, tail, zero);
+        let mask = builder.ins().select(full, ones, mask);
+        let mask = builder.ins().select(offset.in_bounds, mask, zero);
+
+        let data = builder.ins().ishl(word, shift);
+        let write = builder.ins().ishl(mask, shift);
+        let data = builder.ins().bor(data, spill);
+        let write = builder.ins().bor(write, spill_mask);
+        let old = load_wide_limb(builder, input, i);
+        let merged = builder.ins().bitselect(write, data, old);
+        store_wide_limb(builder, destination, layout, i, merged);
+
+        // A shift by LIMB_BITS wraps to zero in Cranelift. An aligned
+        // update must leave no spill for the next word.
+        let high = builder.ins().ushr(word, spill_shift);
+        let high_mask = builder.ins().ushr(mask, spill_shift);
+        spill = builder.ins().select(aligned, zero, high);
+        spill_mask = builder.ins().select(aligned, zero, high_mask);
+    }
+    Ok(())
 }
 
 /// Emits one dynamic zero-filled 64-bit window from a bits value.
@@ -5334,107 +5418,138 @@ fn lower_dynamic_zero_window(
     Ok(builder.ins().bor(low, high))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lower_direct_dynamic_bit_slice(
-    builder: &mut FunctionBuilder<'_>,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
+/// Emit words from least to most significant, returning scalars in registers
+/// and writing wide results straight to their final storage. Only wide results
+/// need an address.
+fn lower_bits_from_limbs<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+    mut word: impl FnMut(&mut FunctionBuilder<'a>, usize) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    match layout {
+        NativeValueLayout::Scalar(scalar) => {
+            let raw = word(builder, 0)?;
+            let value = if scalar.clif_type() == types::I64 {
+                raw
+            } else {
+                builder.ins().ireduce(scalar.clif_type(), raw)
+            };
+            Ok(ComputedValue::Scalar(mask_value(builder, value, *scalar)))
+        }
+        NativeValueLayout::WideBits(wide) => {
+            let destination = destination(builder)?;
+            for limb in 0..wide.limb_count {
+                let value = word(builder, limb)?;
+                store_wide_limb(builder, destination, *wide, limb, value);
+            }
+            Ok(ComputedValue::Address(destination))
+        }
+        _ => Err(CompilerError::InvalidFunction(
+            "expected a bits result".into(),
+        )),
+    }
+}
+
+/// Read a zero-padded window starting at the dynamic bit offset.
+fn lower_direct_dynamic_bit_slice<'a>(
+    builder: &mut FunctionBuilder<'a>,
     input: ComputedValue,
     input_layout: &NativeValueLayout,
     start: ComputedValue,
     start_layout: &NativeValueLayout,
     result_layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
 ) -> Result<ComputedValue, CompilerError> {
     let offset =
         lower_dynamic_bit_offset(builder, start, start_layout, bits_bit_count(input_layout)?)?;
-    match result_layout {
-        NativeValueLayout::WideBits(wide) => {
-            let destination = materialized_destination(
-                builder,
-                node_ref,
-                return_node,
-                output_pointer,
-                scratch_pointer,
-                scratch_plan,
-            )?;
-            for limb in 0..wide.limb_count {
-                let value =
-                    lower_dynamic_zero_window(builder, input.clone(), input_layout, offset, limb)?;
-                store_wide_limb(builder, destination, *wide, limb, value);
-            }
-            Ok(ComputedValue::Address(destination))
-        }
-        NativeValueLayout::Scalar(scalar) => {
-            let value = lower_dynamic_zero_window(builder, input, input_layout, offset, 0)?;
-            let value = if scalar.clif_type() == types::I64 {
-                value
-            } else {
-                builder.ins().ireduce(scalar.clif_type(), value)
-            };
-            Ok(ComputedValue::Scalar(mask_value(builder, value, *scalar)))
-        }
-        _ => Err(CompilerError::InvalidFunction(
-            "dynamic bit slice result is not bits-typed".into(),
-        )),
-    }
+    lower_bits_from_limbs(builder, result_layout, destination, |builder, limb| {
+        lower_dynamic_zero_window(builder, input.clone(), input_layout, offset, limb)
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn lower_direct_decode(
-    builder: &mut FunctionBuilder<'_>,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
+/// Set the selected bit in its destination word when the index is in range.
+fn lower_direct_decode<'a>(
+    builder: &mut FunctionBuilder<'a>,
     input: ComputedValue,
     input_layout: &NativeValueLayout,
     result_layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
 ) -> Result<ComputedValue, CompilerError> {
     let offset =
         lower_dynamic_bit_offset(builder, input, input_layout, bits_bit_count(result_layout)?)?;
     let shift = builder.ins().band_imm(offset.low_bits, 63);
     let one = builder.ins().iconst(types::I64, 1);
     let shifted_one = builder.ins().ishl(one, shift);
-    match result_layout {
-        NativeValueLayout::WideBits(wide) => {
-            let destination = materialized_destination(
-                builder,
-                node_ref,
-                return_node,
-                output_pointer,
-                scratch_pointer,
-                scratch_plan,
-            )?;
-            let target_limb = builder.ins().ushr_imm(offset.low_bits, 6);
-            let zero = builder.ins().iconst(types::I64, 0);
-            for limb in 0..wide.limb_count {
-                let matches_limb = builder
-                    .ins()
-                    .icmp_imm(IntCC::Equal, target_limb, limb as i64);
-                let selected = builder.ins().band(offset.in_bounds, matches_limb);
-                let value = builder.ins().select(selected, shifted_one, zero);
-                store_wide_limb(builder, destination, *wide, limb, value);
-            }
-            Ok(ComputedValue::Address(destination))
+    let target_limb = builder.ins().ushr_imm(offset.low_bits, 6);
+    let zero = builder.ins().iconst(types::I64, 0);
+    lower_bits_from_limbs(builder, result_layout, destination, |builder, limb| {
+        let selected = if is_wide_bits(result_layout) {
+            let matches_limb = builder
+                .ins()
+                .icmp_imm(IntCC::Equal, target_limb, limb as i64);
+            builder.ins().band(offset.in_bounds, matches_limb)
+        } else {
+            offset.in_bounds
+        };
+        Ok(builder.ins().select(selected, shifted_one, zero))
+    })
+}
+
+/// Isolate the lowest or highest set bit of a 64-bit word.
+fn isolate_priority_bit(builder: &mut FunctionBuilder<'_>, word: Value, lsb_prio: bool) -> Value {
+    let mask = if lsb_prio {
+        // x & -x isolates the lowest set bit.
+        builder.ins().ineg(word)
+    } else {
+        // Move the top bit down to the first one. For zero, the final
+        // AND clears the mask regardless of CLIF shift-count masking.
+        let top = builder.ins().iconst(types::I64, i64::MIN);
+        let leading = builder.ins().clz(word);
+        builder.ins().ushr(top, leading)
+    };
+    builder.ins().band(word, mask)
+}
+
+/// Isolate one bit per limb, allowing only the first nonzero limb in priority
+/// order to contribute. The extra output bit reports an all-zero input.
+fn lower_wide_one_hot(
+    builder: &mut FunctionBuilder<'_>,
+    destination: Value,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    result_layout: WideBitsLayout,
+    lsb_prio: bool,
+) -> Result<(), CompilerError> {
+    let input_bits = bits_bit_count(input_layout)?;
+    let limbs = input_bits.div_ceil(64);
+    let last_limb = result_layout.limb_count - 1;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut seen = zero;
+    let mut high = zero;
+    for i in 0..limbs {
+        let limb = if lsb_prio { i } else { limbs - 1 - i };
+        let word = load_raw_bits_limb(builder, input.clone(), input_layout, limb)?;
+        let isolated = isolate_priority_bit(builder, word, lsb_prio);
+        let first = builder.ins().icmp_imm(IntCC::Equal, seen, 0);
+        let selected = builder.ins().select(first, isolated, zero);
+        seen = builder.ins().bor(seen, word);
+        if limb == last_limb {
+            high = selected;
+        } else {
+            store_wide_limb(builder, destination, result_layout, limb, selected);
         }
-        NativeValueLayout::Scalar(scalar) => {
-            let zero = builder.ins().iconst(types::I64, 0);
-            let value = builder.ins().select(offset.in_bounds, shifted_one, zero);
-            let value = if scalar.clif_type() == types::I64 {
-                value
-            } else {
-                builder.ins().ireduce(scalar.clif_type(), value)
-            };
-            Ok(ComputedValue::Scalar(mask_value(builder, value, *scalar)))
-        }
-        _ => Err(CompilerError::InvalidFunction(
-            "decode result is not bits-typed".into(),
-        )),
     }
+
+    // The sentinel shares the high result limb with data unless the input
+    // fills a whole number of limbs, in which case high is still zero.
+    let empty = builder.ins().icmp_imm(IntCC::Equal, seen, 0);
+    let sentinel = builder
+        .ins()
+        .iconst(types::I64, (1u64 << (input_bits % 64)) as i64);
+    let last = builder.ins().select(empty, sentinel, high);
+    store_wide_limb(builder, destination, result_layout, last_limb, last);
+    Ok(())
 }
 
 fn lower_wide_bitwise_unop(
@@ -5735,7 +5850,7 @@ fn lower_wide_comparison(
 
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -5796,7 +5911,7 @@ fn lower_wide_concat(
 
 fn lower_wide_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     terms: &[ir::ExtNaryAddTerm],
     values: &[Option<ComputedValue>],
@@ -5856,7 +5971,7 @@ fn lower_wide_ext_nary_add(
 
 fn lower_mixed_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -5901,7 +6016,7 @@ fn lower_mixed_ext_nary_add(
 
 fn lower_nary(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     op: NaryOp,
     args: &[NodeRef],
@@ -5931,9 +6046,26 @@ fn lower_nary(
     Ok(mask_value(builder, result, layout))
 }
 
+/// Share comparison semantics between the scalar and bit-sliced emitters.
+fn comparison(op: Binop) -> Option<IntCC> {
+    Some(match op {
+        Binop::Eq => IntCC::Equal,
+        Binop::Ne => IntCC::NotEqual,
+        Binop::Slt => IntCC::SignedLessThan,
+        Binop::Sle => IntCC::SignedLessThanOrEqual,
+        Binop::Sgt => IntCC::SignedGreaterThan,
+        Binop::Sge => IntCC::SignedGreaterThanOrEqual,
+        Binop::Ult => IntCC::UnsignedLessThan,
+        Binop::Ule => IntCC::UnsignedLessThanOrEqual,
+        Binop::Ugt => IntCC::UnsignedGreaterThan,
+        Binop::Uge => IntCC::UnsignedGreaterThanOrEqual,
+        _ => return None,
+    })
+}
+
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     op: Binop,
     lhs: NodeRef,
@@ -5960,32 +6092,6 @@ fn lower_binop(
             let rhs_value = resize_signed(builder, rhs_value, rhs_layout, layout);
             builder.ins().imul(lhs_value, rhs_value)
         }
-        Binop::Eq => builder.ins().icmp(IntCC::Equal, lhs_value, rhs_value),
-        Binop::Ne => builder.ins().icmp(IntCC::NotEqual, lhs_value, rhs_value),
-        Binop::Ugt => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThan, lhs_value, rhs_value),
-        Binop::Uge => builder
-            .ins()
-            .icmp(IntCC::UnsignedGreaterThanOrEqual, lhs_value, rhs_value),
-        Binop::Ult => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThan, lhs_value, rhs_value),
-        Binop::Ule => builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, lhs_value, rhs_value),
-        Binop::Sgt | Binop::Sge | Binop::Slt | Binop::Sle => {
-            let lhs_signed = signed_value(builder, lhs_value, lhs_layout);
-            let rhs_signed = signed_value(builder, rhs_value, rhs_layout);
-            let condition = match op {
-                Binop::Sgt => IntCC::SignedGreaterThan,
-                Binop::Sge => IntCC::SignedGreaterThanOrEqual,
-                Binop::Slt => IntCC::SignedLessThan,
-                Binop::Sle => IntCC::SignedLessThanOrEqual,
-                _ => unreachable!("signed comparison branch selected above"),
-            };
-            builder.ins().icmp(condition, lhs_signed, rhs_signed)
-        }
         Binop::Shll => lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op),
         Binop::Shrl | Binop::Shra => {
             lower_shift(builder, lhs_value, rhs_value, lhs_layout, rhs_layout, op)
@@ -5993,7 +6099,19 @@ fn lower_binop(
         Binop::Udiv | Binop::Umod | Binop::Sdiv | Binop::Smod => {
             lower_divmod(builder, lhs_value, rhs_value, lhs_layout, op)
         }
-        _ => return Err(unsupported_node(node)),
+        _ => {
+            let cc = comparison(op).ok_or_else(|| unsupported_node(node))?;
+            // Equality and unsigned comparisons can use the stored bits.
+            // Signed comparisons need the PIR sign bit extended through
+            // the native carrier, e.g. from bit 12 to bit 15 for bits[13].
+            if cc == cc.unsigned() {
+                builder.ins().icmp(cc, lhs_value, rhs_value)
+            } else {
+                let lhs = signed_value(builder, lhs_value, lhs_layout);
+                let rhs = signed_value(builder, rhs_value, rhs_layout);
+                builder.ins().icmp(cc, lhs, rhs)
+            }
+        }
     };
     Ok(mask_value(builder, raw, layout))
 }
@@ -6114,7 +6232,7 @@ fn lower_divmod(
 /// Lowers a scalar concatenation into extension, shifting, and or-ing.
 fn lower_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     args: &[NodeRef],
     values: &mut [Option<ComputedValue>],
@@ -6171,42 +6289,32 @@ fn lower_dynamic_bit_slice(
     mask_value(builder, selected, result_layout)
 }
 
-/// Lowers insertion of a dynamic low-to-high bit slice into a bits value.
-#[allow(clippy::too_many_arguments)]
+/// Insert the low bits of the update, clipping the write at the result width.
 fn lower_bit_slice_update(
     builder: &mut FunctionBuilder<'_>,
     arg: Value,
-    arg_layout: ScalarLayout,
-    start: Value,
-    start_layout: ScalarLayout,
+    layout: ScalarLayout,
+    offset: DynamicBitOffset,
     update: Value,
-    update_layout: ScalarLayout,
-    result_layout: ScalarLayout,
+    update_width: usize,
 ) -> Value {
-    let out_of_bounds = builder.ins().icmp_imm(
-        IntCC::UnsignedGreaterThanOrEqual,
-        start,
-        arg_layout.bit_count as i64,
-    );
-    let zero_start = builder.ins().iconst(start_layout.clif_type(), 0);
-    let safe_start = builder.ins().select(out_of_bounds, zero_start, start);
-    let shift = resize_unsigned(builder, safe_start, start_layout, arg_layout);
-    let resized_update = resize_unsigned(builder, update, update_layout, arg_layout);
-    let update_mask = if update_layout.bit_count >= arg_layout.bit_count {
-        arg_layout.mask()
+    let mask = if update_width >= layout.bit_count {
+        layout.mask()
     } else {
-        update_layout.mask()
+        (1u64 << update_width) - 1
     };
-    let update_mask = builder
-        .ins()
-        .iconst(arg_layout.clif_type(), update_mask as i64);
-    let shifted_mask = builder.ins().ishl(update_mask, shift);
-    let keep_mask = builder.ins().bnot(shifted_mask);
-    let retained = builder.ins().band(arg, keep_mask);
-    let inserted = builder.ins().ishl(resized_update, shift);
-    let updated = builder.ins().bor(retained, inserted);
-    let selected = builder.ins().select(out_of_bounds, arg, updated);
-    mask_value(builder, selected, result_layout)
+    let mask = builder.ins().iconst(types::I64, mask as i64);
+    let mask = builder.ins().ishl(mask, offset.low_bits);
+    let data = builder.ins().ishl(update, offset.low_bits);
+    let old = resize_integer_type_unsigned(builder, arg, layout, types::I64);
+    let merged = builder.ins().bitselect(mask, data, old);
+    let value = builder.ins().select(offset.in_bounds, merged, old);
+    let value = if layout.clif_type() == types::I64 {
+        value
+    } else {
+        builder.ins().ireduce(layout.clif_type(), value)
+    };
+    mask_value(builder, value, layout)
 }
 
 /// Lowers the extended carry-out operation for native scalar widths.
@@ -6241,150 +6349,248 @@ fn lower_ext_carry_out(
     mask_value(builder, carry, result_layout)
 }
 
-/// Lowers priority encode while preserving its all-zero sentinel index.
-fn lower_ext_prio_encode(
-    builder: &mut FunctionBuilder<'_>,
-    arg: Value,
-    arg_layout: ScalarLayout,
-    result_layout: ScalarLayout,
-    lsb_prio: bool,
-) -> Value {
-    let mut result = builder
-        .ins()
-        .iconst(result_layout.clif_type(), arg_layout.bit_count as i64);
-    let indices: Box<dyn Iterator<Item = usize>> = if lsb_prio {
-        Box::new((0..arg_layout.bit_count).rev())
-    } else {
-        Box::new(0..arg_layout.bit_count)
-    };
-    for index in indices {
-        let selected = bit_is_set(builder, arg, arg_layout, index);
-        let encoded = builder
-            .ins()
-            .iconst(result_layout.clif_type(), index as i64);
-        result = builder.ins().select(selected, encoded, result);
-    }
-    mask_value(builder, result, result_layout)
+/// A scan returns the logical input width when no bit is set.
+#[derive(Clone, Copy)]
+enum BitScan {
+    LowestSet,
+    HighestSet,
+    LeadingZeros,
 }
 
-/// Computes the leading-zero count for the logical PIR width, excluding
-/// padding in its native carrier.
-fn lower_logical_clz(
+/// Visit words from lowest to highest priority so each nonzero word can
+/// replace the previous candidate. A partial high word has zero padding.
+fn lower_bit_scan(
     builder: &mut FunctionBuilder<'_>,
-    arg: Value,
-    arg_layout: ScalarLayout,
-) -> Value {
-    if arg_layout.bit_count == 0 {
-        return builder.ins().iconst(arg_layout.clif_type(), 0);
-    }
-    let clz = builder.ins().clz(arg);
-    let padding = arg_layout.storage_bit_count() - arg_layout.bit_count;
-    if padding == 0 {
-        clz
-    } else {
-        builder.ins().iadd_imm(clz, -(padding as i64))
-    }
-}
-
-/// Lowers leading-zero count plus a static offset modulo the result width.
-fn lower_ext_clz(
-    builder: &mut FunctionBuilder<'_>,
-    arg: Value,
-    arg_layout: ScalarLayout,
-    result_layout: ScalarLayout,
-    offset: usize,
-) -> Value {
-    let clz = lower_logical_clz(builder, arg, arg_layout);
-    let resized = resize_unsigned(builder, clz, arg_layout, result_layout);
-    let adjusted = builder
-        .ins()
-        .iadd_imm(resized, (offset as u64 & result_layout.mask()) as i64);
-    mask_value(builder, adjusted, result_layout)
-}
-
-/// Lowers normalize-left, materializing the optional `(normalized, clz)`
-/// tuple result in native tuple storage.
-#[allow(clippy::too_many_arguments)]
-fn lower_ext_normalize_left(
-    builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
-    node: &ir::Node,
-    node_ref: NodeRef,
-    return_node: NodeRef,
-    output_pointer: Value,
-    scratch_pointer: Value,
-    scratch_plan: &ScratchPlan,
-    arg: NodeRef,
-    shift_offset: usize,
-    arg_value: Value,
-    result_layout: &NativeValueLayout,
-) -> Result<ComputedValue, CompilerError> {
-    let arg_layout = ScalarLayout::from_type(&function.get_node(arg).ty)?;
-    let (normalized_layout, clz_layout) = match result_layout {
-        NativeValueLayout::Scalar(layout) => (*layout, None),
-        NativeValueLayout::Tuple { fields, .. } if fields.len() == 2 => (
-            require_scalar_layout(fields[0].layout.as_ref())?,
-            Some(require_scalar_layout(fields[1].layout.as_ref())?),
-        ),
-        _ => {
-            return Err(CompilerError::InvalidFunction(format!(
-                "ext_normalize_left has unexpected result layout at {}",
-                node.text_id
-            )));
+    input: ComputedValue,
+    layout: &NativeValueLayout,
+    scan: BitScan,
+) -> Result<Value, CompilerError> {
+    let width = bits_bit_count(layout)?;
+    let limbs = width.div_ceil(64);
+    let mut result = builder.ins().iconst(types::I64, width as i64);
+    for i in 0..limbs {
+        let limb = if matches!(scan, BitScan::LowestSet) {
+            limbs - 1 - i
+        } else {
+            i
+        };
+        let word = load_raw_bits_limb(builder, input.clone(), layout, limb)?;
+        let base = (limb * 64) as i64;
+        let candidate = match scan {
+            BitScan::LowestSet => {
+                let trailing = builder.ins().ctz(word);
+                builder.ins().iadd_imm(trailing, base)
+            }
+            BitScan::HighestSet => {
+                let leading = builder.ins().clz(word);
+                builder.ins().irsub_imm(leading, base + 63)
+            }
+            BitScan::LeadingZeros => {
+                let leading = builder.ins().clz(word);
+                builder.ins().iadd_imm(leading, width as i64 - base - 64)
+            }
+        };
+        // CLZ of a zero low word already gives the full logical width.
+        if limb == 0 && matches!(scan, BitScan::LeadingZeros) {
+            result = candidate;
+        } else {
+            let set = builder.ins().icmp_imm(IntCC::NotEqual, word, 0);
+            result = builder.ins().select(set, candidate, result);
         }
-    };
-    let logical_clz = lower_logical_clz(builder, arg_value, arg_layout);
-    let normalized_zero = builder.ins().iconst(normalized_layout.clif_type(), 0);
-    let normalized = if shift_offset >= normalized_layout.bit_count {
-        normalized_zero
+    }
+    Ok(result)
+}
+
+/// Add the static CLZ offset in the result width, retaining a possible
+/// carry into the second limb for offsets near usize::MAX.
+fn lower_count_result<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    count: Value,
+    offset: usize,
+    layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let sum = builder.ins().iadd_imm(count, offset as i64);
+    lower_bits_from_limbs(builder, layout, destination, |builder, limb| {
+        Ok(match limb {
+            0 => sum,
+            1 if offset != 0 => {
+                let carry = builder.ins().icmp(IntCC::UnsignedLessThan, sum, count);
+                builder.ins().uextend(types::I64, carry)
+            }
+            _ => builder.ins().iconst(types::I64, 0),
+        })
+    })
+}
+
+/// Shift an arbitrary-width value by whole limbs and then by the remaining
+/// bits. Normalization can also widen or narrow the result of a left shift.
+fn lower_limb_shift<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    result_layout: &NativeValueLayout,
+    offset: DynamicBitOffset,
+    op: Binop,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let zero = builder.ins().iconst(types::I64, 0);
+    let signed = op == Binop::Shra;
+    let fill = if signed {
+        let negative = bit_sign_condition(builder, input.clone(), input_layout)?;
+        let ones = builder.ins().iconst(types::I64, -1);
+        builder.ins().select(negative, ones, zero)
     } else {
-        let resized_arg = resize_unsigned(builder, arg_value, arg_layout, normalized_layout);
-        let shift = builder.ins().iadd_imm(logical_clz, shift_offset as i64);
-        let out_of_bounds = builder.ins().icmp_imm(
-            IntCC::UnsignedGreaterThanOrEqual,
-            shift,
-            normalized_layout.bit_count as i64,
-        );
-        let zero_shift = builder.ins().iconst(arg_layout.clif_type(), 0);
-        let safe_shift = builder.ins().select(out_of_bounds, zero_shift, shift);
-        let safe_shift = resize_unsigned(builder, safe_shift, arg_layout, normalized_layout);
-        let shifted = builder.ins().ishl(resized_arg, safe_shift);
-        builder
-            .ins()
-            .select(out_of_bounds, normalized_zero, shifted)
+        zero
     };
-    let normalized = mask_value(builder, normalized, normalized_layout);
-    let Some(clz_layout) = clz_layout else {
-        return Ok(ComputedValue::Scalar(normalized));
-    };
-    let NativeValueLayout::Tuple { fields, .. } = result_layout else {
-        unreachable!("clz layout is present only for a tuple result");
-    };
-    let destination = materialized_destination(
-        builder,
-        node_ref,
-        return_node,
-        output_pointer,
-        scratch_pointer,
-        scratch_plan,
-    )?;
-    let normalized_pointer = pointer_at_offset(builder, destination, fields[0].offset);
-    store_value_to_storage(
-        builder,
-        normalized_pointer,
-        ComputedValue::Scalar(normalized),
-        fields[0].layout.as_ref(),
-    )?;
-    let clz = resize_unsigned(builder, logical_clz, arg_layout, clz_layout);
-    let clz = mask_value(builder, clz, clz_layout);
-    let clz_pointer = pointer_at_offset(builder, destination, fields[1].offset);
-    store_value_to_storage(
-        builder,
-        clz_pointer,
-        ComputedValue::Scalar(clz),
-        fields[1].layout.as_ref(),
-    )?;
+
+    if result_layout.as_scalar().is_some() {
+        // A scalar shifted by a wide count still needs the full range check.
+        return lower_bits_from_limbs(builder, result_layout, destination, |builder, _| {
+            let word = load_extended_bits_limb(builder, input.clone(), input_layout, 0, signed)?;
+            let shifted = match op {
+                Binop::Shll => builder.ins().ishl(word, offset.low_bits),
+                Binop::Shrl => builder.ins().ushr(word, offset.low_bits),
+                Binop::Shra => builder.ins().sshr(word, offset.low_bits),
+                _ => unreachable!("expected a shift"),
+            };
+            Ok(builder.ins().select(offset.in_bounds, shifted, fill))
+        });
+    }
+
+    let wide = expect_wide_layout(result_layout)?;
+    let destination = destination(builder)?;
+    let whole = builder
+        .ins()
+        .ushr_imm(offset.low_bits, i64::from(LIMB_SHIFT));
+    let part = builder
+        .ins()
+        .band_imm(offset.low_bits, (LIMB_BITS - 1) as i64);
+    let aligned = builder.ins().icmp_imm(IntCC::Equal, part, 0);
+    let reverse = builder.ins().irsub_imm(part, LIMB_BITS as i64);
+    let left = op == Binop::Shll;
+    // Walk in the shift direction so each adjacent word is loaded only once.
+    let mut previous = fill;
+    for step in 0..wide.limb_count {
+        let limb = if left {
+            step
+        } else {
+            wide.limb_count - 1 - step
+        };
+        let index = if left {
+            // Unsigned underflow denotes a word below the input.
+            builder.ins().irsub_imm(whole, limb as i64)
+        } else {
+            builder.ins().iadd_imm(whole, limb as i64)
+        };
+        let word = load_dynamic_limb(
+            builder,
+            input.clone(),
+            input_layout,
+            index,
+            offset.in_bounds,
+            signed.then_some(fill),
+        )?;
+        let (main, spill) = if left {
+            (
+                builder.ins().ishl(word, part),
+                builder.ins().ushr(previous, reverse),
+            )
+        } else {
+            (
+                builder.ins().ushr(word, part),
+                builder.ins().ishl(previous, reverse),
+            )
+        };
+        // CLIF masks the shift count, so a shift by 64 would keep the spill.
+        let spill = builder.ins().select(aligned, zero, spill);
+        let value = builder.ins().bor(main, spill);
+        store_wide_limb(builder, destination, wide, limb, value);
+        previous = word;
+    }
     Ok(ComputedValue::Address(destination))
+}
+
+/// Shift by the leading-zero count plus the static offset. The optional
+/// second field receives the original count, without the offset.
+fn lower_ext_normalize_left<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    input: ComputedValue,
+    input_layout: &NativeValueLayout,
+    shift_offset: usize,
+    layout: &NativeValueLayout,
+    destination: impl Fn(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let clz = lower_bit_scan(builder, input.clone(), input_layout, BitScan::LeadingZeros)?;
+    let (normalized_layout, tuple) = match layout {
+        NativeValueLayout::Tuple { fields, .. } if fields.len() == 2 => {
+            let base = destination(builder)?;
+            let count_ptr = pointer_at_offset(builder, base, fields[1].offset);
+            store_unsigned_i64_to_bits_storage(builder, count_ptr, clz, &fields[1].layout)?;
+            let normalized_ptr = pointer_at_offset(builder, base, fields[0].offset);
+            (fields[0].layout.as_ref(), Some((base, normalized_ptr)))
+        }
+        _ => (layout, None),
+    };
+    let width = bits_bit_count(normalized_layout)?;
+    let low_bits = builder.ins().iadd_imm(clz, shift_offset.min(width) as i64);
+    let in_bounds = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThan, low_bits, width as i64);
+    let value = lower_limb_shift(
+        builder,
+        input,
+        input_layout,
+        normalized_layout,
+        DynamicBitOffset {
+            low_bits,
+            in_bounds,
+        },
+        Binop::Shll,
+        |builder| match tuple {
+            Some((_, pointer)) => Ok(pointer),
+            None => destination(builder),
+        },
+    )?;
+    if let Some((base, pointer)) = tuple {
+        if normalized_layout.as_scalar().is_some() {
+            store_value_to_storage(builder, pointer, value, normalized_layout)?;
+        }
+        Ok(ComputedValue::Address(base))
+    } else {
+        Ok(value)
+    }
+}
+
+/// Saturate the count before splitting it into full words and a partial mask.
+fn lower_wide_ext_mask_low<'a>(
+    builder: &mut FunctionBuilder<'a>,
+    count: ComputedValue,
+    count_layout: &NativeValueLayout,
+    layout: &NativeValueLayout,
+    destination: impl FnOnce(&mut FunctionBuilder<'a>) -> Result<Value, CompilerError>,
+) -> Result<ComputedValue, CompilerError> {
+    let width = bits_bit_count(layout)?;
+    let offset = lower_dynamic_bit_offset(builder, count, count_layout, width)?;
+    let limit = builder.ins().iconst(types::I64, width as i64);
+    let count = builder
+        .ins()
+        .select(offset.in_bounds, offset.low_bits, limit);
+    let whole = builder.ins().ushr_imm(count, 6);
+    let one = builder.ins().iconst(types::I64, 1);
+    // CLIF uses the low six bits of the shift amount for an i64.
+    let power = builder.ins().ishl(one, count);
+    let partial = builder.ins().iadd_imm(power, -1);
+    let ones = builder.ins().iconst(types::I64, -1);
+    let zero = builder.ins().iconst(types::I64, 0);
+    lower_bits_from_limbs(builder, layout, destination, |builder, limb| {
+        let full = builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThan, whole, limb as i64);
+        let tail = builder.ins().icmp_imm(IntCC::Equal, whole, limb as i64);
+        let bits = builder.ins().select(tail, partial, zero);
+        Ok(builder.ins().select(full, ones, bits))
+    })
 }
 
 /// Lowers generation of a low-bit mask with saturating large counts.
@@ -6415,7 +6621,7 @@ fn lower_ext_mask_low(
 /// Lowers signed/unsigned and optionally negated terms into a modular sum.
 fn lower_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -6445,7 +6651,7 @@ fn lower_ext_nary_add(
 #[allow(clippy::too_many_arguments)]
 fn lower_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -6528,7 +6734,7 @@ fn mulp_offset_for_llvm_jit(result_width: usize) -> u64 {
 /// an address into a nested array value.
 fn lower_array_index(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6608,7 +6814,7 @@ fn lower_array_index(
 /// Builds a scalar array-index recipe whose address calculation is emitted
 /// only when the selected scalar is consumed.
 fn deferred_scalar_array_index(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6870,10 +7076,9 @@ fn lower_tuple_index(
     index: usize,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
-    function: &ir::Fn,
+    tuple_layout: &NativeValueLayout,
     node: &ir::Node,
 ) -> Result<ComputedValue, CompilerError> {
-    let tuple_layout = NativeValueLayout::from_type(&function.get_node(tuple).ty)?;
     let NativeValueLayout::Tuple { fields, .. } = tuple_layout else {
         return Err(CompilerError::InvalidFunction(format!(
             "tuple_index operand is not a tuple at {}",
@@ -6907,7 +7112,7 @@ fn lower_tuple_index(
 
 fn lower_array_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -7049,7 +7254,7 @@ fn copy_array_elements(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_slice(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     array: NodeRef,
     start: NodeRef,
@@ -7118,10 +7323,10 @@ fn lower_array_slice(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7149,7 +7354,7 @@ fn lower_array_update(
             scratch_plan,
         )?;
         let array = computed_value_for(values, array)?;
-        if node_ref != return_node {
+        if Some(node_ref) != return_node {
             store_nonoverlapping_value_to_storage(builder, destination, array, layout)?;
         } else {
             store_value_to_storage(builder, destination, array, layout)?;
@@ -7241,7 +7446,7 @@ fn lower_gate(
 #[allow(clippy::too_many_arguments)]
 fn lower_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
     selector: NodeRef,
@@ -7293,7 +7498,7 @@ fn lower_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_priority_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7333,10 +7538,10 @@ fn lower_priority_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_one_hot_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7394,6 +7599,7 @@ fn lower_one_hot_sel(
     }
 }
 
+/// Widen before selecting the extra bit for an all-zero input.
 fn lower_one_hot(
     builder: &mut FunctionBuilder<'_>,
     arg: Value,
@@ -7401,23 +7607,56 @@ fn lower_one_hot(
     result_layout: ScalarLayout,
     lsb_prio: bool,
 ) -> Value {
-    let mut result = builder.ins().iconst(
-        result_layout.clif_type(),
-        (1u64 << arg_layout.bit_count) as i64,
-    );
-    let indices: Box<dyn Iterator<Item = usize>> = if lsb_prio {
-        Box::new((0..arg_layout.bit_count).rev())
+    let word = resize_integer_type_unsigned(builder, arg, arg_layout, types::I64);
+    let selected = isolate_priority_bit(builder, word, lsb_prio);
+    let empty = builder.ins().icmp_imm(IntCC::Equal, word, 0);
+    let sentinel = builder
+        .ins()
+        .iconst(types::I64, (1u64 << arg_layout.bit_count) as i64);
+    let result = builder.ins().select(empty, sentinel, selected);
+    if result_layout.clif_type() == types::I64 {
+        result
     } else {
-        Box::new(0..arg_layout.bit_count)
-    };
-    for index in indices {
-        let selected = bit_is_set(builder, arg, arg_layout, index);
-        let one_hot = builder
-            .ins()
-            .iconst(result_layout.clif_type(), (1u64 << index) as i64);
-        result = builder.ins().select(selected, one_hot, result);
+        builder.ins().ireduce(result_layout.clif_type(), result)
     }
-    mask_value(builder, result, result_layout)
+}
+
+/// Encode ORs every set bit's index. A nonempty limb contributes its base
+/// index. The low index bits depend only on the position within a limb.
+fn lower_wide_encode(
+    builder: &mut FunctionBuilder<'_>,
+    input: Value,
+    layout: WideBitsLayout,
+    result: ScalarLayout,
+) -> Value {
+    let ty = result.clif_type();
+    let zero = builder.ins().iconst(ty, 0);
+    let mut encoded = zero;
+    let mut folded = builder.ins().iconst(types::I64, 0);
+    for i in 0..layout.limb_count {
+        let mut word = load_wide_limb(builder, input, i);
+        if i + 1 == layout.limb_count {
+            word = builder.ins().band_imm(word, layout.high_mask() as i64);
+        }
+        folded = builder.ins().bor(folded, word);
+        let any = builder.ins().icmp_imm(IntCC::NotEqual, word, 0);
+        let base = builder.ins().iconst(ty, (i * LIMB_BITS) as i64);
+        let contribution = builder.ins().select(any, base, zero);
+        encoded = builder.ins().bor(encoded, contribution);
+    }
+    // Build one constant mask per low index bit at compile time. For
+    // example, bit 0 is set if any odd position is set (0xaaaa...).
+    for bit in 0..LIMB_SHIFT {
+        let mask = (0..LIMB_BITS)
+            .filter(|i| i & (1 << bit) != 0)
+            .fold(0u64, |mask, i| mask | (1u64 << i));
+        let selected = builder.ins().band_imm(folded, mask as i64);
+        let any = builder.ins().icmp_imm(IntCC::NotEqual, selected, 0);
+        let flag = builder.ins().iconst(ty, 1 << bit);
+        let contribution = builder.ins().select(any, flag, zero);
+        encoded = builder.ins().bor(encoded, contribution);
+    }
+    encoded
 }
 
 fn lower_encode(
@@ -7870,12 +8109,12 @@ fn resize_integer_type_unsigned(
 fn materialized_destination(
     builder: &mut FunctionBuilder<'_>,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
 ) -> Result<Value, CompilerError> {
-    if node_ref == return_node {
+    if Some(node_ref) == return_node {
         return Ok(output_pointer);
     }
     let offset = scratch_plan
@@ -8197,7 +8436,7 @@ fn store_unsigned_i64_to_bits_storage(
         | NativeValueLayout::Tuple { .. }
         | NativeValueLayout::Token => {
             return Err(CompilerError::InvalidFunction(
-                "counted_for induction value is not bits-typed".into(),
+                "unsigned integer destination is not bits-typed".into(),
             ));
         }
     }
@@ -8620,11 +8859,14 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled = reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap();
+        let scheduled =
+            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+                .unwrap();
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
-            reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap()
+            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+                .unwrap()
         );
         assert!(
             peak_live_scalar_count(&function, &scheduled)

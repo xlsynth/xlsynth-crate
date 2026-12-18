@@ -294,6 +294,9 @@ pub const XLS_DSLX_ATTRIBUTE_KIND_SV_TYPE: DslxAttributeKind = 3;
 pub const XLS_DSLX_ATTRIBUTE_KIND_TEST: DslxAttributeKind = 4;
 pub const XLS_DSLX_ATTRIBUTE_KIND_TEST_PROC: DslxAttributeKind = 5;
 pub const XLS_DSLX_ATTRIBUTE_KIND_QUICKCHECK: DslxAttributeKind = 6;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TRIVIAL_NEXT: DslxAttributeKind = 7;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TABULATE: DslxAttributeKind = 8;
+pub const XLS_DSLX_ATTRIBUTE_KIND_TABULATE_ROW_MD_FN: DslxAttributeKind = 9;
 
 pub type DslxAttributeArgumentKind = i32;
 

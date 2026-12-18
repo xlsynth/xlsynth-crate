@@ -7,10 +7,49 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 
 use xlsynth_bx::invariant_prover::{
-    InvariantMode, InvariantResult, check_invariant_suite, prove_invariant_file,
+    InvariantMode, InvariantReport, InvariantResult, check_invariant_suite, prove_invariant_file,
 };
-use xlsynth_bx::{ImportOptions, ResetBehavior, empty_package, prepare_block_assertion_proof};
+use xlsynth_bx::{
+    ImportOptions, ResetBehavior, empty_package, prepare_block_assertion_proof,
+    prepare_validity_proof,
+};
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice};
+
+#[test]
+fn csr_demux_conserves_transactions_across_retimed_paths() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "csr_demux_invariant",
+        &["onehot", "decode_miss", "decode_default"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
+fn csr_demux_ignores_invalid_payloads_and_unstrobed_bytes() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "csr_demux_validity",
+        &["paths"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
+fn csr_mem_interface_holds_requests_and_accounts_for_aborts() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "csr_mem_interface_invariant",
+        &["all_modes"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
+
+#[test]
+fn csr_mem_interface_ignores_invalid_and_unstrobed_bytes() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "csr_mem_interface_validity",
+        &["byte_lanes"],
+        NonZeroUsize::new(2).unwrap(),
+    )
+}
 
 #[test]
 fn counter_decr_tracks_qualified_decrements_and_loads() -> Result<(), Box<dyn Error>> {
@@ -442,6 +481,51 @@ fn lru_flow_mux_tracks_offers_and_bounds_competing_pops() -> Result<(), Box<dyn 
 }
 
 #[test]
+fn idle_lanes_cannot_affect_observable_flow_mux_outputs() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "flow_mux_validity",
+        &["single_lane", "three_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn flow_serdes_idle_payloads_cannot_affect_transfers() -> Result<(), Box<dyn Error>> {
+    prove_validity(
+        "flow_serdes_validity",
+        &["serializer", "serializer_ready", "deserializer"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn flow_serdes_preserve_slice_order_and_stalled_offers() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_serdes_invariant",
+        &["pass_through", "three_slices", "four_bytes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn flow_serdes_round_trip_preserves_meaningful_slices() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_serdes_roundtrip",
+        &["pass_through", "three_slices", "four_bytes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
+fn fixed_flow_mux_preserves_priority_and_order() -> Result<(), Box<dyn Error>> {
+    prove_invariants(
+        "flow_mux_fixed_invariant",
+        &["single_lane", "three_lanes", "five_lanes"],
+        NonZeroUsize::MIN,
+    )
+}
+
+#[test]
 fn stable_lru_flow_mux_orders_words_and_bounds_competing_pushes() -> Result<(), Box<dyn Error>> {
     prove_invariants(
         "flow_mux_lru_stable_invariant",
@@ -696,6 +780,39 @@ fn tracker_sequence_preserves_ordered_ownership_and_counts() -> Result<(), Box<d
         ],
         NonZeroUsize::MIN,
     )
+}
+
+/// Proves each named two-copy contract with independent idle payloads.
+fn prove_validity(
+    module: &str,
+    expected: &[&str],
+    max_depth: NonZeroUsize,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/{module}.bx"));
+    let source = std::fs::read_to_string(&path)?;
+    let imports = ImportOptions {
+        additional_search_paths: vec![xlsynth_bx_stdlib::modules_dir()],
+        ..Default::default()
+    };
+    let prover = prover_for_choice(SolverChoice::Bitwuzla, None);
+    for &top in expected {
+        let suite = prepare_validity_proof(
+            &source,
+            &path,
+            empty_package(module),
+            ResetBehavior::default(),
+            &imports,
+            true,
+            Some(top),
+        )?;
+        let results =
+            check_invariant_suite(suite, prover.as_ref(), InvariantMode::Induction, max_depth)?;
+        InvariantReport {
+            properties: results.collect(),
+        }
+        .require_all_proved(&[top])?;
+    }
+    Ok(())
 }
 
 /// Proves every named clocked contract in a BX fixture by induction.

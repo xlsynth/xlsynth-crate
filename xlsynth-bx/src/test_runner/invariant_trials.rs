@@ -9,17 +9,15 @@ use std::path::Path;
 use rand::{Rng, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_transition::lower_block_transition;
 use xlsynth_pir::ir::{Package, Type};
 use xlsynth_pir::random_inputs::generate_uniform_value_with_rng;
 
 use super::InvariantProgram;
 use super::backends::{Concrete, ConcreteCircuit};
 use super::interpreted::PirCircuit;
-use super::invariant::{BxInvariantProof, InvariantHarness};
-use super::proof::{check_block_expansion, describe_choices};
+use super::invariant::{BxInvariantProof, InputDomain, InvariantHarness, prepare_block_transition};
+use super::proof::describe_choices;
 use super::simulation::Observed;
-use super::trial_hierarchy::flatten_for_trials;
 use super::{
     BxTestOptions, BxTestResult, ClockedHarness, ExecutionError, FourValuedReport, QuickCheckReport,
 };
@@ -110,6 +108,7 @@ impl BxInvariantProof {
         }
         let (inputs, extra) = model.split_at(input_count);
         let trace = Trace::from_model(harness, depth, inputs)?;
+        self.validate_input_pairs(trace.drives())?;
         if let Some((bounds_only, choices)) = extra.split_last() {
             if bounds_only.type_() != Type::Bits(1) {
                 return Err("invalid bounds_only counterexample tag".into());
@@ -181,11 +180,7 @@ impl<'a> Trace<'a> {
             cycles,
             frame_width: data + usize::from(reset_inputs.is_some()),
         };
-        for frame in trace
-            .reset_inputs
-            .into_iter()
-            .chain((0..cycles).map(|i| trace.frame(i)))
-        {
+        for frame in trace.drives() {
             for (j, (value, domain)) in frame.iter().zip(&harness.domains).enumerate() {
                 if value.type_() != harness.transition.inputs[harness.input_indices[j]].ty
                     || !domain.admits(value)
@@ -203,6 +198,13 @@ impl<'a> Trace<'a> {
             }
         }
         Ok(trace)
+    }
+
+    /// Include the reset drive, which precedes the numbered samples.
+    fn drives(&self) -> impl Iterator<Item = &[IrValue]> {
+        self.reset_inputs
+            .into_iter()
+            .chain((0..self.cycles).map(|i| self.frame(i)))
     }
 
     fn frame(&self, cycle: usize) -> &[IrValue] {
@@ -382,10 +384,14 @@ pub(super) fn run(
         four_valued: qc.cross_check_vastly.then(FourValuedReport::default),
     };
     let result = (|| -> Result<(), String> {
-        check_block_expansion(hardware, &program.harness)?;
-        let flat = flatten_for_trials(hardware, &program.harness)?;
-        let transition = lower_block_transition(&flat, &program.harness)?;
-        let harness = InvariantHarness::from_transition(program, checked, transition, path)?;
+        let (flat, transition) = prepare_block_transition(hardware, &program.harness)?;
+        let harness = InvariantHarness::from_transition(
+            program,
+            checked,
+            transition,
+            path,
+            InputDomain::Declared,
+        )?;
         let compiled = options.compile(&flat, &program.harness)?;
         let mut circuit = Concrete::new(&flat, compiled.as_ref(), options)?;
         let mut rng = Pcg64Mcg::seed_from_u64(qc.seed);

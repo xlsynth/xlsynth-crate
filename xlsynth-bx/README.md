@@ -51,6 +51,140 @@ Use `as` to unpack a bit value into a one-dimensional array of bits or to pack t
 
 BX uses the declared signedness in both hardware and constant expressions. For example, `([u4:8, u4:3] as s8) as s16` sign-extends to `-125`. Compiled DSLX hardware agrees. The pinned DSLX bytecode evaluator can lose the signed tag on an array cast and evaluate the same constant as `131`. BX preserves empty-array types in its IR. The pinned XLS IR interpreter and constant-folding pass can fail when they need to materialize an empty array value.
 
+### Block validity
+
+Use `prove_validity!` to specify which input differences a block must
+tolerate and which outputs a consumer may observe. For `transform_pipe`
+above:
+
+```text
+prove_validity!(transform_pipe, {
+    x when valid_in,
+    out.data when out.valid,
+});
+```
+
+Write each port rule as `payload when guard`, without an `input` or
+`output` prefix. The payload determines the direction: `out` names the
+result, and block parameters name inputs.
+
+- `x when valid_in`: on any cycle with `valid_in` low, two copies
+  may receive completely different values of `x`. When high, they receive
+  the same value. All other inputs, including `valid_in`, must agree.
+- `out.data when out.valid`: the copies must produce the same
+  `out.valid` every cycle and the same `out.data` whenever `out.valid` is
+  high. A consumer must ignore `out.data` otherwise.
+
+Omitting an input rule forces the two copies to receive the same value,
+so the proof cannot detect leaks caused by varying that input. Omitting
+an output rule requires that output to agree on every cycle. Internal
+registers may differ as long as the differences never reach an observable
+output, even much later. This does **not** prove that the block produces
+a valid result on schedule or computes the right value.
+
+As in `bx-prove-invariant`, observable enum inputs range over their
+declared members. When a payload's guard is low, either copy may instead
+receive any bit pattern in that payload, including undeclared enum
+encodings. This applies to enums inside aggregates without relaxing the
+domain of unguarded fields.
+
+Write one declaration per block in its defining file, with at least one
+port rule. Paths can select struct fields or tuple indices. An input
+guard must be an input. An output guard can be an input or part of the
+result. Guards must have type `bool` or `u1`. Payloads cannot overlap or
+contain a guard. A block input or register named `out` makes references
+to the result ambiguous.
+
+#### What the solver checks
+
+```shell
+xlsynth-driver bx-prove-validity transform.bx --top transform_pipe
+```
+
+`prepare_validity_proof` builds a two-copy transition for the ordinary
+BX invariant runner. Each copy starts with **independent arbitrary**
+register values. If the block has synchronous reset, both copies take
+one asserted reset edge before cycle 0. Registers without a reset value
+still execute their normal load or hold on that edge. Without reset,
+cycle 0 observes the independent power-up states directly. Input rules
+apply on every edge, including initialization. Later resets are shared
+and may occur at any time.
+
+The runner checks output agreement at every sample, starting at cycle 0.
+For example, writing invalid data into a register is fine if it is
+overwritten before use. Forwarding that data later with a high valid bit
+fails the proof. With no reset, even a pipeline that always forwards data
+correctly after its first load fails if its uninitialized valid bits can
+disagree at cycle 0.
+
+By default the runner proves the port contract directly by k-induction.
+It checks the first k samples from initialization, then proves that
+agreement for k consecutive samples implies agreement at the next one.
+It does not infer register guards or require internal registers to agree.
+For a resetless block, a successful first sample already covers every
+possible state pair.
+
+In the induction step, BX rules out loops among the preceding
+paired states. A shortest counterexample cannot repeat a state pair:
+remove the loop and replay the same remaining inputs to fail sooner.
+This restriction never applies to initialized traces. Use `--max-depth K`
+to change the induction limit (default 16), or `--mode bmc --max-depth K`
+to check only the first K samples.
+
+Only a failure from initialization is reported as a counterexample.
+An open induction step is inconclusive, not a trace of a reachable bug.
+Replay shows both copies with `left_` and `right_` prefixes. Hardware
+assertions are checked on both copies, except on reset edges.
+
+#### Optional state lemmas
+
+A long pipeline or stall can hide a mismatch during the induction step.
+If the step stays open, increase `--max-depth` or add a `state` rule at
+an intermediate stage:
+
+```text
+prove_validity!(transform_pipe, {
+    x when valid_in,
+    out.data when out.valid,
+    state data_q when valid_q,
+});
+```
+
+Register rules require the `state` prefix. This example asks BX to
+**prove**, not assume, that the two `valid_q` bits agree and that `data_q`
+agrees whenever `valid_q` is high. Both paths must name registers or
+register fields. A false explicit lemma is reported at the `state` rule
+even if the output would mask the difference. Unlisted registers do not
+gain an equality requirement.
+
+#### Scope and IR metadata
+
+The proof covers one selected BX block. Only its own port rules and
+explicit state lemmas contribute proof obligations. Flattening does not
+assume or prove a child's contract or check that a downstream consumer
+respects this block's output masks.
+
+`CheckedBlock::validity` contains the explicit rules in source order.
+Each PIR block carries only the lowered declarations in `block.validity`.
+These are not proof results. A pass must justify any reliance on them.
+`xlsynth_pir::validity::resolve(block, &block.validity)` finds the
+corresponding input nodes, register reads and output values. Lowering
+splits the outermost result fields into individual output ports. The
+generated hardware is unchanged.
+
+Neither PIR text nor XLS-compatible IR stores these rules. To pass them
+between tools, save the matching JSON file with the IR.
+
+```shell
+xlsynth-driver bx2ir transform.bx --validity-out transform.validity.json > transform.ir
+```
+
+Deserialize the file as `xlsynth_pir::validity::ValidityMap` and call
+`xlsynth_pir::validity::attach(&mut package, map)` to restore the rules.
+A pass that renames or removes signals must update or discard the affected
+rules. When PIR flattens a child instance, it renames register-to-register
+rules and drops rules that reference the eliminated child ports.
+
 ### Pure DSLX builtins
 
 Functions and blocks can call these builtins directly.
@@ -166,7 +300,7 @@ Arms joined with `|` can use wildcards and constant patterns. A visible
 constant in a tuple pattern continues to match its value.
 In BX, a field bound from a compile-time tuple
 can also be used in an arm's `const_assert!` or `const if`, just like a
-destructured `let`. Pinned DSLX v0.65.2 rejects that direct use.
+destructured `let`. The pinned DSLX frontend rejects that direct use.
 
 ## Module constants
 
@@ -220,9 +354,9 @@ the rules exercised by the pinned DSLX implementation.
 For example, `const if true { u8:7 } else { u8:1 + u16:1 }` produces
 `u8:7` even though the skipped addition has incompatible widths. Replacing
 the addition with an undeclared name is an error. The pinned DSLX sources show
-how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/frontend/parser.cc#L1479-L1511),
-[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L471-L489),
-and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.65.2/xls/dslx/ir_convert/function_converter.cc#L5674-L5687).
+how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/frontend/parser.cc#L1554-L1597),
+[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L472-L490),
+and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/ir_convert/function_converter.cc#L6000-L6014).
 
 ```text
 block stage<T, BYPASS: bool>(clk, data: T) -> T {
@@ -645,11 +779,43 @@ fn invalidate<T>(previous: FlowOut<T>) -> FlowOut<T> {
 }
 ```
 
+### Struct let patterns
+
+In a function or block, destructure the source by name when wiring fields
+into a different struct. The update still takes its defaults from an `Out`:
+
+```text
+struct Decoded { opcode: u8, valid: bool }
+struct Out { alu_valid: bool, opcode: u8, saved: u8 }
+
+fn wire_up(decoded: Decoded, base: Out) -> Out {
+    let Decoded { opcode, valid: alu_valid } = decoded;
+    Out { opcode, alu_valid, ..base }
+}
+```
+
+`opcode` binds the field under its own name; `valid: alu_valid` renames it.
+Field order doesn't matter. Adding `tag` to `Decoded` makes this pattern
+incomplete: bind it, explicitly ignore it with `tag: _`, or end the pattern
+with `..` to allow any unlisted fields. Unlike `..base`, this `..` takes no
+value.
+
+The initializer is evaluated once, before any new names enter scope.
+As in DSLX, a struct pattern must be the entire left-hand side of a `let`.
+Each field binds a name or `_`. To unpack a tuple or struct field, use a
+second `let`: `let Packet { header, .. } = p; let (id, _) = header;`
+The struct must be the same nominal type, including any explicit arguments;
+omitted arguments come from the initializer. For example, both
+`let lib::Pair { lo, .. } = p;` and `let lib::Pair<8> { lo, .. } = p;`
+can read a `lib::Pair<8>`. Explicit arguments also constrain the initializer:
+if `Word<N: u32>` has a `data: uN[N]` field, then
+`let Word<8> { data } = Word { data: 1 };` binds `data` as `u8`.
+
 ## Defining functions
 
 Write `fn name(parameters) -> ResultType { ... }` or `pub fn` at module scope. Function signatures can include bits, structs, tuples, and arrays. In function type annotations, both `(u8)` and `(u8,)` mean a one-element tuple. In a value expression, write `(x,)` to construct that tuple.
 
-Inside a function, `let` can bind a name or destructure a tuple, as in `let (data, valid) = packet;`. Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
+Inside a function, `let` can bind a name, destructure a tuple as in `let (data, valid) = packet;`, or use a [struct pattern](#struct-let-patterns). Braced expressions and `if` arms can introduce their own local bindings. The final expression supplies the result. A function that returns `()` may omit the result annotation and end with a semicolon or an empty body.
 
 In functions and blocks, uses of a local integer literal can determine the
 type of its unannotated `let` binding. In this example, `take8(x)` fixes
@@ -1980,9 +2146,9 @@ its arguments, and literals in a selected `const match` arm follow the
 same inference rules as in a value arm. Each specialization emits only the
 selected wiring.
 
-An ordinary block `let` or a tuple pattern can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
+A block `let` can shadow a data input or an earlier `let`. The initializer reads the bindings visible before the statement. For example, `let previous = x; let x = x + u8:1;` keeps the original input in `previous` and makes the sum available as `x`. A binding inside a guarded update is visible only in that guard's body. Clock, reset, register, and deferred wire names remain reserved.
 
-Block lets accept DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
+Block lets accept [struct patterns](#struct-let-patterns) and DSLX tuple patterns. For example, `let (valid, (first, .., last)) = packet;` binds the valid bit and the first and last members of the nested tuple. Use `_` to discard one member and `..` to skip zero or more members at that tuple level. An optional annotation after the pattern gives the type of the entire initializer. Each nested tuple pattern must match a tuple of the corresponding shape. In `let (x, previous) = (x + u8:1, x);`, both uses on the right read the previous `x`.
 
 A pattern can also bind a child's tuple result directly, as in `let (valid_out, data_out) = pipe_reg(valid, payload);`. This instantiates the child once, and both bindings read that instance's outputs. Patterns also work in guarded register updates, value-producing `if` arms, and `unroll_for!` bodies.
 

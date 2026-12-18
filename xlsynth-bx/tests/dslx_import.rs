@@ -1731,6 +1731,33 @@ fn retained_struct_annotations_use_evaluated_arguments() -> Result<(), Box<dyn E
     Ok(())
 }
 
+// Verifies: A written reference matches only its own BX annotation.
+// Catches: Treating a checked name as an application with the same display.
+#[test]
+fn retained_annotation_requires_the_written_type() -> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "words.x",
+        "pub struct Word<N: u32> { data: uN[N] }",
+    )?;
+    let compiled = xlsynth_bx::compile_with_source(
+        "use words; block demo(clk, w: words::Word<{u32:8}>) -> u8 { w.data }",
+        empty_package("demo"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    let written = &compiled.source.blocks[0].params[0].ty;
+    let checked = &compiled.checked.blocks()[0].params[0].ty;
+    // The application and the checked record name can both print as
+    // words::Word<u32:8>. Only the application was written in BX.
+    assert_ne!(written, checked);
+    let types = &compiled.imported_structs;
+    assert_eq!(word_bindings(types.get(written, checked).unwrap())?["N"], 8);
+    assert!(types.get(checked, checked).is_none());
+    Ok(())
+}
+
 #[test]
 fn retained_struct_annotations_distinguish_specializations_of_one_field()
 -> Result<(), Box<dyn Error>> {

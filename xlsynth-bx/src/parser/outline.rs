@@ -217,8 +217,8 @@ fn supported_type(ty: &Type) -> bool {
         Type::Bits { .. } | Type::Bool => true,
         Type::Array { element, .. } => supported_type(element),
         Type::Tuple(fields) => fields.iter().all(supported_type),
-        // An unqualified IO type name is feature-gated in DSLX. A qualified
-        // name such as wire::Source looks up the member of the named module.
+        // Modules with feature attributes already require native checking.
+        // In ordinary modules, names such as Source resolve lexically.
         Type::Named(name) => !is_dslx_builtin_type(name) && name.split("::").all(is_use_identifier),
         _ => false,
     }

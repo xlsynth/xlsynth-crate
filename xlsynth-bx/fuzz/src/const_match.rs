@@ -235,7 +235,7 @@ pub fn check_const_match(data: &[u8]) -> Result<(), String> {
     };
     let bx = format!("{bx_decls}\n{}", bx_source(&params, &result, &body));
     if family == 3 {
-        // v0.65.2 accepts these tuple binders, but its bytecode emitter and
+        // DSLX accepts these tuple binders, but its bytecode emitter and
         // IR converter cannot read them as arm values in a const match.
         // Ordinary match selects the same arm on the same concrete subject.
         let reference = format!("{functions}\n{}", dslx_source(&params, &result, &body));

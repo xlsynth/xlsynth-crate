@@ -142,6 +142,11 @@ pub(super) fn check_direct(
                     Base if mode == InvariantMode::Bmc => {
                         return Ok(InvariantResult::Bounded { cycles: depth });
                     }
+                    // A universal transition check already covers every
+                    // possible successor. No further induction query is needed.
+                    Base if property.base_covers_all_states() => {
+                        return Ok(InvariantResult::Proved { depth });
+                    }
                     Base => {
                         // The initialized prefix establishes the base for both
                         // steps.

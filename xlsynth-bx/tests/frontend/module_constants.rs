@@ -214,7 +214,8 @@ fn invalid_constants_are_rejected_even_when_unused() -> Result<(), String> {
         "fn A()->u8 { u8:1 } const A = u8:1;",
         "const A = u8:1; struct A { value: u8 }",
         "const bit_count = u8:1;",
-        "const IOResult = u8:1;",
+        "const emit_fmt! = u8:1;",
+        "const emit_cells! = u8:1;",
         "extern fn linked(x:u8)->u8; const A = linked(u8:1);",
         "const A = 1 + 2;",
         "const A: u8[2] = [u8:0];",
@@ -351,6 +352,7 @@ fn overwritten_literal_dimensions_resolve_names_in_their_source_scope() -> Resul
         "struct S { x: u8 } fn sample() -> u8 { u8:(uN[S]:1) }",
         "enum E: u8 { A = 0 } fn sample() -> u8 { u8:(uN[E]:1) }",
         "fn sample() -> u8 { u8:(uN[Source]:1) }",
+        "fn sample() -> u8 { u8:(uN[Source::Member]:1) }",
         "fn sample() -> u8 { u8:(uN[IOResult]:1) }",
         "const C = u8:(uN[LATER]:1); const LATER = u32:4; fn sample() -> u8 { C }",
         "fn sample() -> u8 { let a = { let gone = u8:3; gone }; u8:(uN[gone]:1) }",
@@ -359,14 +361,14 @@ fn overwritten_literal_dimensions_resolve_names_in_their_source_scope() -> Resul
         assert!(compile_dslx_module(source, &[]).is_err(), "{source}");
     }
     let declarations = r#"
-const W = s8:-1;
+const IOResult = s8:-1;
 enum Code: u8 { A = 0 }
-struct Input { x: u8 }
+struct Source { x: u8 }
 fn qualified() -> u8 { u8:(uN[Source::Member]:1) }
-fn shadow_builtin(Source: u8) -> u8 { u8:(uN[Source]:1) }
-fn pick(Input: u8) -> u8 {
-    let local = Input;
-    u8:(uN[W]:(uN[local]:(uN[Input]:(uN[Code::A::NoSuchMember]:129))))
+fn shadow_builtin(rev: u8) -> u8 { u8:(uN[rev]:1) }
+fn pick(Source: u8) -> u8 {
+    let local = Source;
+    u8:(uN[IOResult]:(uN[local]:(uN[Source]:(uN[Code::A::NoSuchMember]:129))))
 }
 "#;
     let bx = format!("{declarations} {}", bx_source("x:u8", "u8", "pick(x)"));

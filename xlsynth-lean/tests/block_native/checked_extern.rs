@@ -9,7 +9,10 @@ use xlsynth_lean::block::compile_bx_with_dslx;
 // Verifies: A BX extern uses its selected module's alias and field order.
 // Catches: Resolving equal signatures by layout across different modules.
 #[test]
-#[ignore = "requires a matching native XLS library and Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn same_layout_extern_uses_the_selected_modules_declarations() {
     let directory = tempfile::tempdir().unwrap();
     for (module, fields) in [

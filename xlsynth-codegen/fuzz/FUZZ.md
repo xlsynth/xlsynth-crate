@@ -161,7 +161,7 @@ fresh-random case seed accompany these files. They are overwritten on subsequent
 cases, so crashes/timeouts leave the reproducer in place without saving every
 passing case. A random worker also saves its seed before graph generation.
 
-The semantic targets require `iverilog` and `vvp`, resolved through
+The Icarus-backed targets require `iverilog` and `vvp`, resolved through
 `XLSYNTH_IVERILOG_PATH` / `XLSYNTH_VVP_PATH` or `PATH`. Selecting such a target
 always requires both executables; missing tools fail instead of skipping the
 semantic check. No extra iverilog feature is needed in this standalone fuzz crate.
@@ -383,6 +383,31 @@ Generates register-free blocks with tuples, arrays, nested aggregates, and
 aggregate operations. It compares every flattened output against the PIR
 evaluator. Failures expose aggregate packing order, indexing, updates, slices,
 selection, or out-of-bounds semantic differences.
+
+## `fuzz_codegen_counted_for_array_updates`
+
+Builds a register-free block that carries an array through zero to nine
+`counted_for` iterations. PIR evaluates the original loop on 16 input vectors.
+Only the RTL path expands the loop. Vastly checks every output bit, including
+untouched elements, without requiring an external simulator. Fully constant
+update paths must also avoid array-wide generate loops.
+
+The first 17 bytes select the index expression, shape, loop bounds, stride,
+coordinates and emission options. Missing bytes default to zero; an empty input
+fills eight bytes in order. The remaining bytes seed the stimulus. Cases vary
+one to three array dimensions, scalar and tuple elements, whole-subarray writes,
+runtime coordinates and computed indices up to 257 bits. Failures can reveal
+wrong induction values, truncated out-of-bounds indices, reversed packed ranges
+or incorrect handling of a partially dynamic path.
+
+```sh
+cd xlsynth-codegen
+cargo +nightly fuzz run --sanitizer none fuzz_codegen_counted_for_array_updates -- \
+  -max_len=32 -len_control=0 -max_total_time=180
+```
+
+The fuzz library test `unrolled_updates_match_original_loop_in_both_simulators`
+also replays deterministic cases through Icarus against the same PIR traces.
 
 ## `fuzz_codegen_port_type_semantics`
 

@@ -468,35 +468,8 @@ top block encode_patterns(data: bits[{width}], out: bits[{result_width}]) {{
 
 #[test]
 fn selectors_priority_one_hot_encoding_and_gate_follow_xls_semantics() {
-    let ir = r#"package public_selectors
-
-top block selector_modes(mask: bits[3], predicate: bits[1], a: bits[8], b: bits[8], c: bits[8], fallback: bits[8], chosen: bits[8], prioritized: bits[8], combined: bits[8], hotlow: bits[4], hothigh: bits[4], encoded: bits[2], decoded: bits[5], gated: bits[8]) {
-  mask: bits[3] = input_port(name=mask, id=1)
-  predicate: bits[1] = input_port(name=predicate, id=2)
-  a: bits[8] = input_port(name=a, id=3)
-  b: bits[8] = input_port(name=b, id=4)
-  c: bits[8] = input_port(name=c, id=5)
-  fallback: bits[8] = input_port(name=fallback, id=6)
-  exact: bits[8] = sel(mask, cases=[a, b, c], default=fallback, id=7)
-  priority_value: bits[8] = priority_sel(mask, cases=[a, b, c], default=fallback, id=8)
-  combined_value: bits[8] = one_hot_sel(mask, cases=[a, b, c], id=9)
-  low_hot: bits[4] = one_hot(mask, lsb_prio=true, id=10)
-  high_hot: bits[4] = one_hot(mask, lsb_prio=false, id=11)
-  index: bits[2] = encode(mask, id=12)
-  one_position: bits[5] = decode(mask, width=5, id=13)
-  gated_value: bits[8] = gate(predicate, a, id=14)
-  chosen: () = output_port(exact, name=chosen, id=15)
-  prioritized: () = output_port(priority_value, name=prioritized, id=16)
-  combined: () = output_port(combined_value, name=combined, id=17)
-  hotlow: () = output_port(low_hot, name=hotlow, id=18)
-  hothigh: () = output_port(high_hot, name=hothigh, id=19)
-  encoded: () = output_port(index, name=encoded, id=20)
-  decoded: () = output_port(one_position, name=decoded, id=21)
-  gated: () = output_port(gated_value, name=gated, id=22)
-}
-"#;
-    assert_stock_xls_accepts(ir);
-    let generated = emit(ir, &BlockCodegenOptions::default());
+    assert_stock_xls_accepts(SELECTOR_MODES);
+    let generated = emit(SELECTOR_MODES, &BlockCodegenOptions::default());
     let cases = [
         (0, 0x11, 0xee, 0x00, 8, 8, 0, 1),
         (1, 0x22, 0x11, 0x11, 1, 1, 0, 2),

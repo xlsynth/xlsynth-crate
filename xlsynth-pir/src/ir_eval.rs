@@ -247,7 +247,7 @@ enum EvalOrderPolicy {
     AssumeNodeIndexTopological,
 }
 
-fn is_node_index_topological(f: &ir::Fn) -> bool {
+fn is_node_index_topological(f: &ir::NodeGraph) -> bool {
     let node_count = f.nodes.len();
     for (index, node) in f.nodes.iter().enumerate() {
         for dep in operands(&node.payload) {
@@ -259,7 +259,7 @@ fn is_node_index_topological(f: &ir::Fn) -> bool {
     true
 }
 
-fn eval_order(f: &ir::Fn, order_policy: EvalOrderPolicy) -> EvalOrder {
+fn eval_order(f: &ir::NodeGraph, order_policy: EvalOrderPolicy) -> EvalOrder {
     match order_policy {
         EvalOrderPolicy::AssumeNodeIndexTopological => EvalOrder::NodeIndex(0..f.nodes.len()),
         EvalOrderPolicy::Checked => {
@@ -272,9 +272,9 @@ fn eval_order(f: &ir::Fn, order_policy: EvalOrderPolicy) -> EvalOrder {
     }
 }
 
-/// Returns the order in which the interpreter evaluates a verified function,
+/// Returns the evaluation order of a verified operation graph,
 /// including unused calls that can emit events.
-pub fn evaluation_order(f: &ir::Fn) -> impl Iterator<Item = ir::NodeRef> {
+pub fn evaluation_order(f: &ir::NodeGraph) -> impl Iterator<Item = ir::NodeRef> {
     eval_order(f, EvalOrderPolicy::Checked)
 }
 

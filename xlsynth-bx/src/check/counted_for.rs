@@ -58,7 +58,7 @@ impl BodyChecker<'_, '_> {
         let seed = match context {
             CarryContext::Prepared(seed) => seed,
             CarryContext::StructPrefix { name, args } if annotation.is_none() => {
-                self.splat_base_with_prefix(seed, name, args)?
+                self.struct_value_with_prefix(seed, name, args, /* structural= */ false)?
             }
             _ => check(self, annotation.or(expected))?,
         };
@@ -219,6 +219,14 @@ impl BodyChecker<'_, '_> {
         }
     }
 
+    /// Only a let may unpack a struct; loop binders accept names and tuples.
+    pub(super) fn validate_loop_pattern(&self, pattern: &BindingPattern) -> Result<(), String> {
+        if matches!(pattern, BindingPattern::Struct { .. }) {
+            return Err("struct pattern requires a top-level let binding".into());
+        }
+        self.validate_source_pattern(pattern)
+    }
+
     /// Validate both patterns, including names repeated across the two binders.
     pub(super) fn validate_loop_binders(
         &self,
@@ -228,7 +236,7 @@ impl BodyChecker<'_, '_> {
         let mut names = BTreeSet::new();
         let mut duplicate = None;
         for pattern in [element, accumulator] {
-            self.validate_source_pattern(pattern)?;
+            self.validate_loop_pattern(pattern)?;
             pattern.visit_names(&mut |name| {
                 if !names.insert(name.to_owned()) {
                     duplicate = Some(name.to_owned());

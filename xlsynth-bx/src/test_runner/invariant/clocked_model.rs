@@ -13,10 +13,7 @@ use xlsynth_prover::clocked_tactics::{
     ProofEnvironment,
 };
 
-use super::{
-    BxInvariantProof, MAX_PROOF_WORK, conjunction, expanded_node_visits, invoke_pair,
-    legal_stimulus,
-};
+use super::{BxInvariantProof, MAX_PROOF_WORK, conjunction, expanded_node_visits, invoke_pair};
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::lower::LoweredModule;
 
@@ -55,6 +52,10 @@ impl ClockedModel for BxInvariantProof {
 
     fn has_lemmas(&self) -> bool {
         BxInvariantProof::has_lemmas(self)
+    }
+
+    fn base_covers_all_states(&self) -> bool {
+        self.validity.is_some() && self.harness.reset_index.is_none()
     }
 
     fn query(&self, kind: InductionObligation, depth: usize) -> Result<Package, String> {
@@ -110,13 +111,7 @@ impl ClockedModel for BxInvariantProof {
         {
             return Err("sample does not match the invariant interface".into());
         }
-        let legal = legal_stimulus(
-            builder,
-            &h.program.params,
-            data,
-            &h.domains,
-            &mut budget.remaining,
-        )?;
+        let legal = self.legal_inputs(builder, data, &mut budget.remaining)?;
         let mut args = vec![None; h.transition.inputs.len()];
         let mut bindings = Bindings::new();
         for ((param, &slot), &value) in h.program.params.iter().zip(&h.input_indices).zip(data) {

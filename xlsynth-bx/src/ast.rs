@@ -374,15 +374,29 @@ pub enum ScopeStatement {
     Expression(Expr),
 }
 
-/// A DSLX let pattern. A rest marker consumes any remaining tuple members.
+/// An irrefutable binding. Struct fields are selected by name, not position.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum BindingPattern {
     Name(String),
     Tuple(Vec<BindingPattern>),
+    /// Struct patterns may only appear at the top level of a let.
+    Struct {
+        ty: Type,
+        /// Source field and local name (`_` discards the value).
+        fields: Vec<(String, String)>,
+        /// A final `..` opts out of accounting for every field.
+        rest: bool,
+    },
+    /// Skip zero or more members of the immediately enclosing tuple.
     Rest,
 }
 
 impl BindingPattern {
+    /// Whether the initializer is projected into zero or more subpatterns.
+    pub(crate) fn is_destructuring(&self) -> bool {
+        matches!(self, Self::Tuple(_) | Self::Struct { .. })
+    }
+
     /// Visit the names introduced in source order and return the number of
     /// pattern nodes traversed, including wildcards and rest markers.
     pub(crate) fn visit_names<'a>(&'a self, visit: &mut impl FnMut(&'a str)) -> usize {
@@ -394,6 +408,14 @@ impl BindingPattern {
             match pattern {
                 Self::Name(name) if name != "_" => visit(name),
                 Self::Tuple(fields) => pending.extend(fields.iter().rev()),
+                Self::Struct { fields, rest, .. } => {
+                    nodes += fields.len() + usize::from(*rest);
+                    for (_, name) in fields {
+                        if name != "_" {
+                            visit(name);
+                        }
+                    }
+                }
                 Self::Name(_) | Self::Rest => { /* Wildcards and rest markers bind no value. */ }
             }
             next = pending.pop();
@@ -1420,6 +1442,33 @@ pub(crate) struct BlockStages<T> {
     pub output: Option<OutputCycles<T>>,
 }
 
+/// A port or register with optional field projections.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityPath {
+    pub root: String,
+    pub fields: Vec<String>,
+    pub span: SourceSpan,
+}
+
+impl fmt::Display for ValidityPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.root)?;
+        for field in &self.fields {
+            write!(f, ".{field}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A port contract or an explicit `state` lemma before type checking.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ValidityRule {
+    pub kind: xlsynth_pir::validity::SignalKind,
+    pub position: SourcePosition,
+    pub data: ValidityPath,
+    pub guard: ValidityPath,
+}
+
 /// A block definition, including its ports, hardware declarations, and output.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Block {
@@ -1450,6 +1499,8 @@ pub struct Block {
     pub result: Type,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles<StageAnnotation>>,
+    /// Rules from this block's module-level `prove_validity!` declaration.
+    pub validity: Vec<ValidityRule>,
     pub statements: Vec<Stmt>,
     pub output: Expr,
 }

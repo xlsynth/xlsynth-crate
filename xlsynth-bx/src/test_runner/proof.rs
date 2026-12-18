@@ -91,6 +91,14 @@ pub(super) fn tag_counterexample(
     builder.or(holds, wrong_tag)
 }
 
+/// Keep generated proof functions distinct from the block and its callees.
+pub(super) fn proof_function_name(package: &Package, mut name: String) -> String {
+    while package.members.iter().any(|m| m.graph().name == name) {
+        name.push('_');
+    }
+    name
+}
+
 /// Build a property over stimulus, initial registers and fresh choices.
 pub(super) fn lower_property(
     program: &TestProgram,
@@ -101,14 +109,7 @@ pub(super) fn lower_property(
 ) -> Result<Fn, String> {
     let mut work_left = MAX_PROOF_WORK;
     check_schedule(&program.steps, 1, false, &mut work_left).map_err(|e| e.to_string())?;
-    let mut name = format!("bx_prove_{}", program.harness);
-    while transition_package
-        .members
-        .iter()
-        .any(|m| m.graph().name == name)
-    {
-        name.push('_');
-    }
+    let name = proof_function_name(transition_package, format!("bx_prove_{}", program.harness));
     let mut builder = FnBuilder::new(&name);
     let params = program
         .quickcheck_params

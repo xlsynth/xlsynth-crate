@@ -10,6 +10,23 @@ use xlsynth_bx::{
 };
 
 #[test]
+fn csr_demux_routes_to_memory_and_translates_at_delivery() -> Result<(), Box<dyn std::error::Error>>
+{
+    run_clocked_tests(
+        "csr_demux_test",
+        &["memory_leaf_and_miss", "live_base_and_abort"],
+    )
+}
+
+#[test]
+fn csr_mem_interface_abort_and_reset_edges() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "csr_mem_interface_test",
+        &["abort_stalled_or_accepted", "late_read_and_reset"],
+    )
+}
+
+#[test]
 fn weighted_lru_reaches_its_service_bound() -> Result<(), Box<dyn std::error::Error>> {
     run_clocked_tests(
         "arb_weighted_lru_test",
@@ -240,6 +257,22 @@ fn lru_flow_mux_idle_readiness_and_stalls() -> Result<(), Box<dyn std::error::Er
         &[
             "singleton_passes_ready_while_idle",
             "idle_readiness_and_stalled_preemption",
+        ],
+    )
+}
+
+#[test]
+fn flow_serdes_partial_word_stalls_and_reset() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests("flow_serdes_test", &["partial_word_stall_and_reset"])
+}
+
+#[test]
+fn fixed_flow_mux_stalls_and_preemption() -> Result<(), Box<dyn std::error::Error>> {
+    run_clocked_tests(
+        "flow_mux_fixed_test",
+        &[
+            "fixed_priority_and_stalled_head",
+            "singleton_passthrough_and_capture",
         ],
     )
 }

@@ -321,6 +321,94 @@ When migrating a proof that referred to a checked helper through
 `XLS.<module>` with the source argument types. Scripts that build individual
 files must now compile `ReadableTypes.lean` before `Generated.lean`.
 
+## Generate a Lean interface for a BX extern
+
+The `bx-extern-to-lean` driver command generates `Interface.lean` from a
+checked BX declaration. It needs no implementation. Give it the logical
+module name, for example `--module-name tx` for a local `GrantKind` enum.
+Use `XLS.tx.GrantKind` in a specification and `XlsCodec.GrantKind.encode`
+to see the bits on the pin. Imported BX and DSLX types keep their defining
+module. For example, if `lib` declares `type VlId = u9` and
+`struct Payload { id: VlId }`, Lean emits `XLS.lib.VlId` as an abbreviation
+for `BitVec 9` and uses it for `Payload.id`. When comparing fields, the
+linker treats `VlId` and `u9` as the same type. A returned struct supplies
+the output fields in declaration order. The clock and reset are separate
+from the public data pins.
+
+When several modules declare the same extern, their checked interfaces must
+agree. Lean retains the aliases used by every declaration. The alphabetically
+first fully qualified declaration determines pin order and type spelling.
+For example, with `left::delay` and `right::delay`, a pin can use
+`XLS.left.Tag` while a specification uses `XLS.right.Tag`, regardless of
+import order.
+
+In the typed extern interface, a checked BX `bool` is a Lean `Bool`.
+Use `true` and `false` in place of `1` and `0` for those fields.
+Numeric `u1` and `s1` fields remain `BitVec 1`, as do imported DSLX
+fields whose checked type records only a one-bit width. All of these
+fields use `BitVec 1` on the raw pins.
+
+`Interface.Input` and `Interface.Output` use the source types. A property
+on the underlying pins can use `Interface.Raw.Input` and
+`Interface.Raw.Output` instead. For example, given a property
+`RawSpec.Holds` on raw traces, define the typed property as follows.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  RawSpec.Holds (Interface.onRaw run)
+```
+
+`onRaw` decodes each raw input and encodes the corresponding result.
+`Interface.decode_encodeInput`, `Interface.encode_decodeInput` and the
+matching output lemmas prove both directions of the conversion.
+
+## Check a BX extern block against a Lean specification
+
+In the [delay example](examples/block_contract), the contract declares
+`extern block delay(clk, rst, x: u8, y: u8) -> u8;`. The owner supplies
+[Spec.lean](examples/block_contract/spec/Spec.lean) before choosing the
+registers or the caller.
+
+```lean
+def Spec.Holds (run : (Nat → Interface.Input) → Nat → Interface.Output) : Prop :=
+  ∀ xs, (run xs 0).out = 0 ∧ ∀ t, (run xs (t + 1)).out = (xs t).x
+```
+
+The first output after reset is zero. Each later output is the previous
+`x`, for every input stream. The [implementation](examples/block_contract/delay.ir)
+lists the `y` port first, calls a helper to select `x`, and stores one byte.
+The [alternative](examples/block_contract/pair.bx) stores a pair of bytes.
+Both can use the same specification.
+
+The [driver commands](../xlsynth-driver/README.md#bx-verify-ir-checks-a-child-independently-of-its-callers)
+compile the owner's specification with the public interface before adding
+the hardware model. `HW.lean` models the selected block and reachable
+helpers. `Binding.lean` connects data by pin name. Starting with arbitrary
+registers and data, it applies one rising edge with synchronous active-high
+reset, ignores that edge's outputs, then holds reset low. Time zero is the
+first observation after that edge.
+
+```lean
+def Target.Satisfies : Prop :=
+  ∀ (q : XlsBlock.State) (resetData : Interface.Input),
+    Spec.Holds (Binding.run q resetData)
+```
+
+The implementation author supplies [Proof.lean](examples/block_contract/proof/Proof.lean)
+with `theorem Proof.satisfies : Target.Satisfies`. The checker replays the
+proof against this generated target and rejects unapproved axioms. Review
+the specification itself, since the theorem establishes only what it asks.
+Run trusted Lean sources, as elaboration and native evaluation can execute
+code. The model currently requires a leaf block and rejects assertions
+and array operations marked `assumed_in_bounds`.
+
+The proof can be reused when a parent changes. In
+[`caller.bx`](examples/block_contract/caller.bx), `delay(y, x)` puts the
+parent's `y` on the child's `x` pin. The optional link check establishes
+that the selected caller uses the child with the verified interface.
+A property about which parent input should be delayed needs a separate
+proof about the parent.
+
 ## GateFn interface and graph contract
 
 Inputs and outputs are flattened in port-list order, then least-significant bit

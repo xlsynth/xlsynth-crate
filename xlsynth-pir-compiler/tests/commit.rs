@@ -11,8 +11,8 @@ fn settle_commit_matches_tick_with_reset_hold_and_simultaneous_writes() {
         .parse_and_validate_package()
         .unwrap();
     let block = CompiledBlock::compile(&package, "pair").unwrap();
-    let mut split = block.prepare_instance(RegisterInit::AllZeros).unwrap();
-    let mut direct = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut split = block.new_continuation(RegisterInit::AllZeros).unwrap();
+    let mut direct = block.new_continuation(RegisterInit::AllZeros).unwrap();
     assert!(split.commit().is_err());
     for control in [0, 5, 7, 1, 4, 3, 2, 6, 7] {
         let inputs = [1, 2, 4].map(|bit| IrValue::bool(control & bit != 0));
@@ -77,7 +77,7 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
 }"#;
     let package = Parser::new(ir).parse_and_validate_package().unwrap();
     let block = CompiledBlock::compile(&package, "dut").unwrap();
-    let mut dut = block.prepare_instance(RegisterInit::AllZeros).unwrap();
+    let mut dut = block.new_continuation(RegisterInit::AllZeros).unwrap();
     let low = [IrValue::bool(false), IrValue::bool(false)];
     let high = [IrValue::bool(true), IrValue::bool(false)];
     let conflict = [IrValue::bool(true), IrValue::bool(true)];
@@ -107,4 +107,39 @@ top block dut(clk: clock, d: bits[1], en: bits[1], out: bits[1]) {
     ));
     assert!(dut.commit().is_err());
     assert_eq!(dut.snapshot().unwrap().values(), &high[..1]);
+}
+
+#[test]
+fn commit_applies_only_the_last_ram_write_and_invalidates_idle_outputs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package example
+top block dut(clk: clock, addr: bits[1], data: bits[1], out: bits[1]) {
+  reg mem(bits[1][2])
+  addr: bits[1] = input_port(name=addr, id=1)
+  data: bits[1] = input_port(name=data, id=2)
+  old: bits[1][2] = register_read(register=mem, id=3)
+  row: bits[1] = array_index(old, indices=[addr], id=4)
+  out: () = output_port(row, name=out, id=5)
+  next: bits[1][2] = array_update(old, data, indices=[addr], id=6)
+  write: () = register_write(next, register=mem, id=7)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let block = CompiledBlock::compile(&package, "dut")?;
+    let mut dut = block.new_continuation(RegisterInit::AllZeros)?;
+    let idle = [IrValue::bool(false), IrValue::bool(false)];
+    dut.tick(&idle)?;
+    dut.tick(&idle)?;
+    dut.settle(&[IrValue::bool(true), IrValue::bool(true)])?;
+    dut.settle(&[IrValue::bool(false), IrValue::bool(true)])?;
+    dut.commit()?;
+    assert_eq!(dut.output(0)?, IrValue::bool(false));
+    assert_eq!(
+        dut.snapshot()?.values(),
+        &[IrValue::parse_typed("[bits[1]:1, bits[1]:0]")?]
+    );
+    dut.tick(&idle)?;
+    assert_eq!(dut.output(0)?, IrValue::bool(true));
+    Ok(())
 }

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use xlsynth_pir::IrValue;
+use cranelift_codegen::ir::Opcode;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_pir_compiler::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
-    PirFunctionCompiler, ScalarLayout, WideBitsLayout,
+    PirFunctionCompiler, ScalarLayout, WideBitsLayout, lower_to_clif,
 };
 
 fn compile(ir: &str) -> PirFunctionCompiler {
@@ -697,6 +698,41 @@ fn f(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
             .expect("native execution should succeed");
     }
     assert_eq!(output, 16);
+}
+
+#[test]
+fn native_wide_slice_update_rejects_overlap_before_writing() {
+    let compiler = compile(
+        r#"package test
+
+fn f(x: bits[128] id=1, start: bits[128] id=2, update: bits[128] id=3, empty: bits[0] id=4) -> bits[128] {
+  ret result: bits[128] = bit_slice_update(x, start, update, id=5)
+}
+"#,
+    );
+    // Leave a word before each input so the result can overlap either
+    // end of that input without touching another.
+    let mut words = [0u64, 11, 22, 0, 64, 0, 0, 33, 44, 0, 0];
+    let before = words;
+    let base = words.as_mut_ptr();
+    let at = |i| base.wrapping_add(i).cast::<u8>();
+    let inputs: [*const u8; 4] = [at(1), at(4), at(7), at(9)];
+
+    for i in 0..9 {
+        // SAFETY: all pointers address aligned storage of the required
+        // size. The native boundary rejects overlap before entering the JIT.
+        let result = unsafe { compiler.run_native(&inputs, at(i)) };
+        assert!(
+            matches!(result, Err(CompilerError::InvalidArgument(_))),
+            "word {i}: {result:?}"
+        );
+        assert_eq!(words, before);
+    }
+
+    // SAFETY: the output starts just past the replacement. The empty
+    // input at the same address occupies no bytes.
+    unsafe { compiler.run_native(&inputs, at(9)).unwrap() };
+    assert_eq!(words[9..], [11, 33]);
 }
 
 #[test]
@@ -2422,6 +2458,155 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, shift: bits[8] id=3, replacement: bit
     );
 }
 
+/// Check the emitted instructions as well as the runtime scratch plan.
+fn assert_direct_lowering(ir: &str) {
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+    let function = clif.entry_function();
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            assert!(
+                !function.dfg.insts[inst].opcode().is_call(),
+                "unexpected call in {}",
+                function.display()
+            );
+        }
+    }
+    assert_eq!(clif.scratch_bytes, 0);
+}
+
+/// A scalar one_hot needs at most one select for the all-zero sentinel.
+#[test]
+fn scalar_one_hot_avoids_a_select_per_bit() {
+    for lsb_prio in [false, true] {
+        let ir = format!(
+            r#"package test
+
+fn f(x: bits[63] id=1) -> bits[64] {{
+  ret hot: bits[64] = one_hot(x, lsb_prio={lsb_prio}, id=2)
+}}
+"#
+        );
+        let package = Parser::new(&ir).parse_and_validate_package().unwrap();
+        let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+        let function = clif.entry_function();
+        let selects = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .filter(|&inst| function.dfg.insts[inst].opcode() == Opcode::Select)
+            .count();
+        assert!(
+            selects <= 1,
+            "emitted {selects} selects for lsb_prio={lsb_prio}"
+        );
+    }
+}
+
+#[test]
+fn direct_one_hot_matches_both_priorities_across_carrier_boundaries() {
+    for width in [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257,
+    ] {
+        let inputs = if width <= 9 {
+            (0..1u64 << width)
+                .map(|x| vec![bits(width, x)])
+                .collect::<Vec<_>>()
+        } else {
+            let sparse = IrBits::from_lsb_fn(width, |i| matches!(i, 3 | 9 | 63 | 64 | 127 | 184));
+            let mut inputs = vec![
+                vec![bits(width, 0)],
+                vec![IrValue::all_ones_bits(width)],
+                vec![IrValue::Bits(sparse)],
+            ];
+            for bit in 0..width {
+                let single = IrBits::from_lsb_fn(width, |i| i == bit);
+                inputs.push(vec![IrValue::Bits(single)]);
+            }
+            inputs
+        };
+        for lsb_prio in [false, true] {
+            let result_width = width + 1;
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1) -> bits[{result_width}] {{
+  ret hot: bits[{result_width}] = one_hot(x, lsb_prio={lsb_prio}, id=2)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
+/// Check cross-word carries, sign extension, and counts whose low word
+/// alone would incorrectly select an in-range shift.
+#[test]
+fn direct_shifts_match_evaluator_across_limb_boundaries() {
+    for (width, count_width) in [
+        (0usize, 129),
+        (7, 129),
+        (64, 65),
+        (65, 0),
+        (65, 8),
+        (127, 64),
+        (128, 8),
+        (129, 129),
+        (257, 16),
+        (4096, 129),
+    ] {
+        let mut counts = vec![bits(count_width, 0)];
+        if count_width != 0 {
+            for count in [
+                1,
+                63,
+                64,
+                65,
+                127,
+                128,
+                width.saturating_sub(1),
+                width,
+                width + 1,
+            ] {
+                counts.push(bits(count_width, count as u64));
+            }
+            counts.push(IrValue::all_ones_bits(count_width));
+        }
+        if count_width > 64 {
+            counts.push(IrValue::Bits(IrBits::from_lsb_fn(count_width, |i| {
+                i == 0 || i + 1 == count_width
+            })));
+        }
+        let mut inputs = Vec::new();
+        for negative in [false, true] {
+            let x = IrValue::Bits(IrBits::from_lsb_fn(width, |i| {
+                if i + 1 == width {
+                    negative
+                } else {
+                    i % 5 == 0 || i % 64 == 63
+                }
+            }));
+            for count in &counts {
+                inputs.push(vec![x.clone(), count.clone()]);
+            }
+        }
+        for op in ["shll", "shrl", "shra"] {
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1, n: bits[{count_width}] id=2) -> bits[{width}] {{
+  ret shifted: bits[{width}] = {op}(x, n, id=3)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
 #[test]
 fn direct_wide_dynamic_bit_slice_does_not_require_runtime_scratch() {
     let ir = r#"package test
@@ -2430,8 +2615,7 @@ fn f(x: bits[257] id=1, shift: bits[129] id=2) -> bits[96] {
   ret sliced: bits[96] = dynamic_bit_slice(x, shift, width=96, id=3)
 }
 "#;
-    let compiler = compile(ir);
-    assert_eq!(compiler.scratch_byte_count(), 0);
+    assert_direct_lowering(ir);
     assert_matches_evaluator(
         ir,
         &[
@@ -2452,6 +2636,66 @@ fn f(x: bits[257] id=1, shift: bits[129] id=2) -> bits[96] {
 }
 
 #[test]
+fn direct_wide_encode_ors_positions_across_words() {
+    let ir = r#"package test
+
+fn f(x: bits[129] id=1) -> bits[8] {
+  ret encoded: bits[8] = encode(x, id=2)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    assert_matches_evaluator(
+        ir,
+        &[
+            vec![wide_bits("bits[129]:0x0")],
+            // Bits 3, 66 and 128 contribute to the same result.
+            vec![wide_bits(
+                "bits[129]:0x1_0000_0000_0000_0004_0000_0000_0000_0008",
+            )],
+        ],
+    );
+}
+
+#[test]
+fn direct_wide_slice_update_clips_and_preserves_neighbors() {
+    let ir = r#"package test
+
+fn f(x: bits[129] id=1, start: bits[65] id=2, update: bits[8] id=3) -> bits[129] {
+  ret updated: bits[129] = bit_slice_update(x, start, update, id=4)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    let x = wide_bits("bits[129]:0x1_ffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff");
+    let args = ["0x3c", "0x40", "0x7f", "0x1_0000_0000_0000_0000"].map(|start| {
+        vec![
+            x.clone(),
+            wide_bits(&format!("bits[65]:{start}")),
+            bits(8, 0x5a),
+        ]
+    });
+    assert_matches_evaluator(ir, &args);
+}
+
+#[test]
+fn scalar_slice_update_checks_the_full_start_before_truncating() {
+    let ir = r#"package test
+
+fn f(x: bits[8] id=1, start: bits[65] id=2, update: bits[96] id=3) -> bits[8] {
+  ret updated: bits[8] = bit_slice_update(x, start, update, id=4)
+}
+"#;
+    assert_eq!(compile(ir).scratch_byte_count(), 0);
+    let args = ["0x2", "0x1_0000_0000_0000_0002"].map(|start| {
+        vec![
+            bits(8, 0xff),
+            wide_bits(&format!("bits[65]:{start}")),
+            wide_bits("bits[96]:0x1234_5678_90ab_cdef_1234_5678"),
+        ]
+    });
+    assert_matches_evaluator(ir, &args);
+}
+
+#[test]
 fn direct_wide_decode_does_not_require_runtime_scratch() {
     let ir = r#"package test
 
@@ -2459,8 +2703,7 @@ fn f(index: bits[129] id=1) -> bits[257] {
   ret decoded: bits[257] = decode(index, width=257, id=2)
 }
 "#;
-    let compiler = compile(ir);
-    assert_eq!(compiler.scratch_byte_count(), 0);
+    assert_direct_lowering(ir);
     assert_matches_evaluator(
         ir,
         &[
@@ -2543,6 +2786,107 @@ fn f(x: bits[129] id=1, y: bits[73] id=2, index: bits[129] id=3) -> ((bits[130],
                 wide_bits("bits[129]:0x100"),
             ],
         ],
+    );
+}
+
+/// Exercise the direct lowering at every word boundary, including the
+/// all-zero sentinel and the first and last set bits of a partial word.
+#[test]
+fn direct_extension_bit_scans_match_evaluator() {
+    for width in [0usize, 7, 64, 65, 128, 129] {
+        let mut inputs = vec![vec![bits(width, 0)], vec![IrValue::all_ones_bits(width)]];
+        for bit in 0..width {
+            let single = IrBits::from_lsb_fn(width, |i| i == bit);
+            inputs.push(vec![IrValue::Bits(single)]);
+        }
+        inputs.push(vec![IrValue::Bits(IrBits::from_lsb_fn(width, |bit| {
+            matches!(bit, 0 | 28 | 63 | 64 | 119)
+        }))]);
+        let index_type = format!("bits[{}]", usize::BITS - width.leading_zeros());
+        let large_offset = format!("ext_clz(x, offset={}, new_bit_count=130, id=2)", usize::MAX);
+        for (ty, expression) in [
+            (
+                index_type.as_str(),
+                "ext_prio_encode(x, lsb_prio=true, id=2)",
+            ),
+            (
+                index_type.as_str(),
+                "ext_prio_encode(x, lsb_prio=false, id=2)",
+            ),
+            ("bits[5]", "ext_clz(x, offset=7, new_bit_count=5, id=2)"),
+            ("bits[130]", large_offset.as_str()),
+            (
+                "bits[193]",
+                "ext_normalize_left(x, shift_offset=64, normalized_bit_count=193, id=2)",
+            ),
+            (
+                "(bits[160], bits[9])",
+                "ext_normalize_left(x, shift_offset=3, normalized_bit_count=160, clz_bit_count=9, id=2)",
+            ),
+            (
+                "(bits[63], bits[130])",
+                "ext_normalize_left(x, shift_offset=0, normalized_bit_count=63, clz_bit_count=130, id=2)",
+            ),
+            (
+                "bits[65]",
+                "ext_normalize_left(x, shift_offset=65, normalized_bit_count=65, id=2)",
+            ),
+        ] {
+            let ir = format!(
+                r#"package test
+
+fn f(x: bits[{width}] id=1) -> {ty} {{
+  ret y: {ty} = {expression}
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
+#[test]
+fn direct_mask_low_saturates_across_word_boundaries() {
+    for count_width in [8, 129] {
+        let mut inputs = [0, 1, 63, 64, 65, 127, 128, 129, 130, 255]
+            .map(|count| vec![bits(count_width, count)])
+            .to_vec();
+        if count_width > 64 {
+            inputs.push(vec![wide_bits("bits[129]:0x1_0000_0000_0000_0000")]);
+        }
+        for width in [0, 13, 64, 65, 128, 129] {
+            let ir = format!(
+                r#"package test
+
+fn f(count: bits[{count_width}] id=1) -> bits[{width}] {{
+  ret y: bits[{width}] = ext_mask_low(count, id=2)
+}}
+"#
+            );
+            assert_direct_lowering(&ir);
+            assert_matches_evaluator(&ir, &inputs);
+        }
+    }
+}
+
+#[test]
+fn wide_arithmetic_extensions_are_direct() {
+    assert_direct_lowering(
+        r#"package test
+
+fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> bits[1] {
+  ret carry: bits[1] = ext_carry_out(x, y, c, id=4)
+}
+"#,
+    );
+    assert_direct_lowering(
+        r#"package test
+
+fn f(x: bits[129] id=1, y: bits[129] id=2) -> bits[130] {
+  ret sum: bits[130] = ext_nary_add(x, y, signed=[true, false], negated=[false, true], id=3)
+}
+"#,
     );
 }
 

@@ -498,7 +498,7 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 
 Compares expression-form `const match` in BX functions and combinational blocks with pinned DSLX. Repeated specializations select among runtime scalars, arrays, and tuples. Cases vary signed ranges, named alternatives, enum members, constants differing above bit 63, and nested tuple bindings used as values or type widths. Selected arms also exercise signed literals and inferred bit patterns. Negative cases cover missing arms, invalid patterns, runtime inputs read by a destructured or discarded subject-local let, and name, assertion, and type errors in skipped arms.
 
-The target compares lowered BX outputs with DSLX IR and concrete DSLX calls. For tuple binders read as arm values, both frontends check the original source and the DSLX value reference uses an ordinary `match` on the same constant tuple. The pinned v0.65.2 bytecode emitter and IR converter cannot read these binders in a `const match` arm.
+The target compares lowered BX outputs with DSLX IR and concrete DSLX calls. For tuple binders read as arm values, both frontends check the original source and the DSLX value reference uses an ordinary `match` on the same constant tuple. The pinned DSLX bytecode emitter and IR converter cannot read these binders in a `const match` arm.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_const_match -- -max_len=12 -len_control=0`.
 
@@ -580,6 +580,12 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 Compares mixed type and value parameters on native BX structs with the same generic structs in pinned DSLX using `#![feature(generics)]`. It varies declaration order, positional constructor prefixes, type and length inference from array fields, and a phantom value with a dependent default. The phantom can have the bound payload type `T`, with signed and unsigned widths from 1 through 129, an explicit bit pattern or the default `zero!<T>()`. Repeated calls and struct updates return both payload data and inferred parameters, exposing lost bindings when specialized layouts coincide. Rejection cases cover swapped argument kinds, excess arguments, conflicting field types and assignments between incompatible specializations. Accepted programs run on the same inputs through BX Block IR, native DSLX IR and DSLX constant evaluation.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_mixed_struct_parametrics -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_let_patterns.rs
+
+Compares BX struct `let` patterns in blocks and functions with the same patterns in DSLX, using both DSLX IR and constant evaluation. Independent named projections and distinct inputs expose equal-width field swaps across reordered declarations, renames, shadowing, discards and rest patterns. Inference cases bind a constructor directly so only the pattern fixes its unsized field's width. Others vary annotations and struct updates on a destructured `const if` selector; the DSLX reference explicitly types the earlier integer whose width BX must infer from the selected arm. Both frontends must reject nested, malformed or non-exhaustive patterns. Each rejection has a valid control.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_let_patterns -- -max_len=14 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs
 
@@ -1082,6 +1088,22 @@ Primarily tests:
 - Generated IR text remains parseable and executable across the C++ and PIR interpreters
 - Arbitrary generated ops and value shapes behave identically in both interpreters across mixed random and autocov-selected inputs
 
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_batch_eval_equiv.rs
+
+Compiles two waves of independent calls and runs the generated code against
+the original PIR block interpreter. This checks automatic map formation,
+argument packing and result order, including partial batches. On hosts that
+support bit-slicing, falling back to scalar calls fails the test.
+[Run the batch target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_batch_eval_equiv).
+
+### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_memo_eval_equiv.rs
+
+Compare memoized scalar calls and bit-sliced maps against the PIR interpreter
+across ticks and settles. Exercise a cold zero key, repeated inputs and changes
+in individual lanes, including the final partial group.
+
+[Run the memoization target](xlsynth-pir-compiler/fuzz/FUZZ.md#fuzz_pir_memo_eval_equiv).
+
 ### xlsynth-pir-compiler/fuzz/fuzz_targets/fuzz_pir_block_compiler_eval_equiv.rs
 
 Runs random PIR blocks through Cranelift and the PIR block interpreter with
@@ -1099,6 +1121,14 @@ emitted output before each edge and every emitted register after it. This
 catches differences in feedback, load enables, reset behavior, and output
 timing, including updates to registers that never reach an output.
 [Run the Vastly differential target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_vastly_sequential_equiv).
+
+### xlsynth-codegen/fuzz/fuzz_targets/fuzz_codegen_counted_for_array_updates.rs
+
+Compares a bounded `counted_for` that updates an array in PIR with the unrolled
+SystemVerilog simulated by Vastly. Checking the entire array exposes incorrect
+induction values, out-of-bounds writes and miscopied packed ranges. A fully
+constant update path must not generate a loop over the array.
+[Run the loop target](xlsynth-codegen/fuzz/FUZZ.md#fuzz_codegen_counted_for_array_updates).
 
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_ext_nary_add_gatify_equiv.rs
 

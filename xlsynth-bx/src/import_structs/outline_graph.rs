@@ -289,6 +289,9 @@ pub(super) struct OutlineGraph {
 pub(crate) struct DslxSourceLoader<'a> {
     locator: SourceLocator<'a>,
     graph: OutlineGraph,
+    /// Optional physical dependencies of a file compilation, including
+    /// modules captured lazily during type checking.
+    pub(crate) dependencies: Option<&'a mut BTreeSet<PathBuf>>,
 }
 
 impl<'a> DslxSourceLoader<'a> {
@@ -300,6 +303,7 @@ impl<'a> DslxSourceLoader<'a> {
                 uses: BTreeMap::new(),
             },
             graph: OutlineGraph::default(),
+            dependencies: None,
         }
     }
 
@@ -387,6 +391,17 @@ impl<'a> DslxSourceLoader<'a> {
                 .map_err(|error| (index, error))?;
         }
         self.graph.roots = roots;
+        if let Some(paths) = self.dependencies {
+            // Logical paths in the outline can differ from the actual files
+            // read through Bazel runfiles.
+            paths.extend(
+                self.locator
+                    .locations
+                    .into_values()
+                    .flatten()
+                    .map(|p| p.physical),
+            );
+        }
         self.graph.member_use_names = self
             .locator
             .uses

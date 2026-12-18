@@ -110,10 +110,10 @@ Inputs, register reads, and instance outputs retain their cycle dependencies.
 
 Expression materialization separates mandatory lowering constraints from
 readability heuristics. Arithmetic width boundaries, packed arrays, and operand
-roles requiring a named reference are mandatory. In particular, each nonzero-width
-array-update index uses an explicitly sized `logic` signal, so comparison against
-a `genvar` cannot widen the index's computation. Ports and register reads already
-provide such signals; zero-width indices use their unique constant-zero value.
+roles requiring a named reference are mandatory. In particular, nonzero-width
+array-update indices compared against a `genvar` use explicitly sized `logic`
+signals so the comparison cannot widen the index's computation. Ports and
+register reads already provide such signals; zero-width indices are always zero.
 Explicit node names, multiple uses, and `max_inline_depth` provide additional
 readability boundaries. `separate_lines` forces assignments throughout; increasing
 the inline-depth limit never disables mandatory materialization.
@@ -183,9 +183,14 @@ access. Guards are also omitted when the index bit width cannot represent an
 out-of-bounds value, independently for each indexed dimension. Set
 `array_index_bounds_checking` to `false` to request stock-XLS-compatible
 unchecked indexing. Array slices retain their defined clamping semantics in
-either configuration. Indexed array updates, including multidimensional arrays,
-packed subarrays, and tuple elements, use compact SystemVerilog generate
-loops. Multi-element array slices use the same generated-element structure.
+either configuration.
+
+For constant indices, an array update assigns the replacement directly and
+copies the unchanged ranges on either side. This also applies to constants
+exposed by unrolling `counted_for`. Each indexed dimension adds at most two
+range assignments, even for packed subarrays and tuple elements. An out-of-bounds
+update leaves the entire array unchanged. Dynamic updates and multi-element
+array slices use SystemVerilog generate loops.
 Loop variables use short names such as `__i0` and `__i1`, reused across sibling
 loops; labels use `gen__<signal>_<dimension>`. Collision suffixes prevent
 shadowing module signals.

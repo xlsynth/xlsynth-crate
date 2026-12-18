@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use flow_mux_fixed_block::br_flow_mux_fixed;
+use flow_mux_fixed_contract::{eligible, offered_word};
+use flow_mux_fixed_stable_block::flow_mux_fixed_stable_core;
+use flow_mux_stable_model::check_queue;
+
+// A stalled head is protected even if a higher-priority lane arrives.
+// The lowest valid lane wins the next admission, not necessarily the next pop.
+block buffered<N: u32, REGISTER_POP_READY: bool>
+    (clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
+    let (state, ports) = flow_mux_fixed_stable_core<N, 8, REGISTER_POP_READY>(valid, data, ready);
+    let (space, queue) = check_queue<N, REGISTER_POP_READY>(
+        valid, data, ready, ports.push_ready, ports.pop_valid, ports.pop_data,
+        state.buffer_ready, state.skid_data);
+    queue && ports.push_ready == (if space { eligible<N>(valid) } else { bits[N]:0 })
+}
+
+block check<N: u32>(clk, valid: bits[N], data: u8[N], ready: bool) -> bool {
+    let live = br_flow_mux_fixed<N, 8>(valid, data, ready);
+    let fwd = buffered<N, false>(valid, data, ready);
+    let both = buffered<N, true>(valid, data, ready);
+    let mask = if ready { eligible<N>(valid) } else { bits[N]:0 };
+    fwd && both && live.push_ready == mask && live.pop_valid_unstable == (valid != 0) &&
+    live.pop_data_unstable == offered_word<N, 8>(valid, data)
+}
+
+#[invariant]
+block single_lane(clk, rst, valid: bool, data: u8, ready: bool) -> bool {
+    let ok = check<1>(valid, [data], ready);
+    ok
+}
+
+#[invariant]
+block three_lanes(clk, rst, valid: u3, data: u8[3], ready: bool) -> bool {
+    let ok = check<3>(valid, data, ready);
+    ok
+}
+
+#[invariant]
+block five_lanes(clk, rst, valid: u5, data: u8[5], ready: bool) -> bool {
+    let ok = check<5>(valid, data, ready);
+    ok
+}

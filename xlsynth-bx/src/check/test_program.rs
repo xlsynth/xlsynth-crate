@@ -181,6 +181,7 @@ impl<'m> BodyChecker<'_, 'm> {
                 output_ports: super::output_ports(&result, &self.structs.definitions)?,
                 result,
                 output_cycles: None,
+                validity: Vec::new(),
                 timing_error: None,
                 statements,
                 output,
@@ -265,7 +266,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     body,
                 } => {
                     ports.check_pattern(pattern).map_err(at_stmt)?;
-                    self.validate_source_pattern(pattern).map_err(at_stmt)?;
+                    self.validate_loop_pattern(pattern).map_err(at_stmt)?;
                     let iteration = self.counted_iteration(iterable, None).map_err(at_stmt)?;
                     let iterable = match iteration.iterable {
                         TypedIterable::Range { start } => TestIterable::Range(start),
@@ -379,9 +380,9 @@ impl<'m> BodyChecker<'_, 'm> {
                 if kind == TestKind::Function
                     || init.value.has_constant_inputs(&self.constexpr_names)
                 {
-                    // Destructuring a tuple constructor preserves the constexpr
+                    // Destructuring a constructor preserves the constexpr
                     // status of each field, even when another field varies.
-                    let value = if matches!(&binding.pattern, BindingPattern::Tuple(_))
+                    let value = if binding.pattern.is_destructuring()
                         && matches!(&init.value.kind, K::Tuple(_))
                     {
                         init.value
@@ -393,7 +394,7 @@ impl<'m> BodyChecker<'_, 'm> {
                     return Ok(Some(TestAction::Evaluate(output)));
                 }
                 let (port, input) = ports.input(init.value.ty.clone());
-                let value = if matches!(&binding.pattern, BindingPattern::Tuple(_)) {
+                let value = if binding.pattern.is_destructuring() {
                     self.snapshot_pattern_value(&mut init.value, input)
                 } else {
                     input

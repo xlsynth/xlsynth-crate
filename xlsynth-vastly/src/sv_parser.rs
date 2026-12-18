@@ -1631,11 +1631,10 @@ impl<'a> Parser<'a> {
             self.expect(TokKind::LBracket)?;
             let first = self.parse_expr_until(&[TokKind::Colon, TokKind::RBracket])?;
             if *self.cur() == TokKind::Colon {
-                if !indices.is_empty() {
-                    return Err(Error::Parse(
-                        "mixed packed index and slice lhs not supported".to_string(),
-                    ));
-                }
+                let indices = indices
+                    .iter()
+                    .map(|index| self.eval_const_u32(index))
+                    .collect::<Result<Vec<_>>>()?;
                 self.bump();
                 let lsb = self.parse_expr_until(&[TokKind::RBracket])?;
                 self.expect(TokKind::RBracket)?;
@@ -1646,6 +1645,7 @@ impl<'a> Parser<'a> {
                 }
                 return Ok(Lhs::Slice {
                     base,
+                    indices,
                     msb: first,
                     lsb,
                 });

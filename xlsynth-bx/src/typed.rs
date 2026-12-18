@@ -7,6 +7,7 @@ use xlsynth_pir::{
     IrBits, IrValue,
     ir::Type as IrType,
     ir_value_utils::{ir_bits_to_usize, ir_bits_to_usize_in_range},
+    validity::ValidityRule,
 };
 
 use crate::ast::{
@@ -302,6 +303,23 @@ impl CheckedBinding {
     }
 }
 
+/// The source binding of a validity path, before physical port projection.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum ValidityRoot {
+    Input(String),
+    Register(String),
+    Output,
+}
+
+/// A path resolved against a concrete block. Struct fields and tuple elements
+/// use zero-based indices in declaration order.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CheckedValidityPath {
+    pub root: ValidityRoot,
+    pub indices: Vec<usize>,
+    pub ty: Type,
+}
+
 /// Ports, static hardware declarations, and connections of a type-checked
 /// block.
 #[derive(Clone, Debug)]
@@ -326,6 +344,9 @@ pub struct CheckedBlock {
     pub output_ports: Vec<Param>,
     /// Declared output timing, if the block opts into checking it.
     pub output_cycles: Option<OutputCycles>,
+    /// Type-checked observability declarations, in source order. These do not
+    /// establish that invalid data is unobservable.
+    pub validity: Vec<ValidityRule<CheckedValidityPath>>,
     /// Timing error to report after verifying a block with deferred wires.
     pub timing_error: Option<String>,
     pub statements: Vec<CheckedStmt>,

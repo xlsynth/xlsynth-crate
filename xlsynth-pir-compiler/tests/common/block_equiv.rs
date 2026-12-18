@@ -10,7 +10,7 @@ use xlsynth_pir::ir_random::{
     generate_block_package,
 };
 use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
-use xlsynth_pir_compiler::block::{CompiledBlock, CompiledBlockError, PreparedBlockInstance};
+use xlsynth_pir_compiler::block::{BlockContinuation, CompiledBlock, CompiledBlockError};
 
 /// Compare structured errors, including all observations made on a failed edge.
 pub fn check_error(
@@ -27,7 +27,7 @@ pub fn check_error(
 /// Check the last published outputs, or their absence before the first
 /// successful tick or settle.
 fn check_outputs(
-    instance: &PreparedBlockInstance<'_>,
+    instance: &BlockContinuation<'_>,
     ports: &[BlockEvalField],
     expected: Option<&[IrValue]>,
     context: impl std::fmt::Display,
@@ -54,7 +54,7 @@ pub fn compare_block(
     init: RegisterInit,
     clocks: &[Vec<IrValue>],
     expected_error: impl Fn(&BlockEvalError) -> bool,
-) {
+) -> CompiledBlock {
     let interpreter = BlockEvaluator::prepare(package, top)
         .unwrap_or_else(|e| panic!("interpreter preparation failed: {e}\n{package}"));
     let compiled = CompiledBlock::compile(package, top)
@@ -64,7 +64,7 @@ pub fn compare_block(
     assert_eq!(compiled.registers(), interpreter.registers(), "{package}");
     let mut oracle_state = interpreter.initial_state(init.clone()).unwrap();
     let mut compiled_state = compiled.initial_state(init.clone()).unwrap();
-    let mut instance = compiled.prepare_instance(init.clone()).unwrap();
+    let mut instance = compiled.new_continuation(init.clone()).unwrap();
     let mut last_outputs = None;
     assert_eq!(compiled_state.values(), oracle_state.values(), "{package}");
     assert_eq!(
@@ -134,6 +134,7 @@ pub fn compare_block(
             "tick: {context}"
         );
     }
+    compiled
 }
 
 /// Decode a synchronous block and a reproducible sequence of register and input

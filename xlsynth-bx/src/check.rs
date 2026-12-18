@@ -19,7 +19,7 @@ use crate::ast::{
     StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
 use crate::dslx_import::ImportResolver;
-use crate::import_structs::ImportBackend;
+use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
     CommonTypeHint, ContextOperands, InferredBindings, WidthLookup, binding_widths,
     check_argument_widths, check_match_operand_width, check_result_width, common_type_hint,
@@ -54,6 +54,7 @@ mod test_program;
 mod timing;
 mod tuple_match;
 mod unroll;
+mod validity;
 mod value_parametrics;
 
 pub use crate::builtin::BuiltinOp;
@@ -65,8 +66,8 @@ use crate::typed::{
 };
 pub use crate::typed::{
     CheckedBinding, CheckedBlock, CheckedConstant, CheckedEnum, CheckedFunction, CheckedModule,
-    CheckedStmt, CheckedStmtKind, TypedExpr, TypedExprKind, TypedFor, TypedIterable, TypedMap,
-    TypedMatchArm, TypedMatchPattern,
+    CheckedStmt, CheckedStmtKind, CheckedValidityPath, TypedExpr, TypedExprKind, TypedFor,
+    TypedIterable, TypedMap, TypedMatchArm, TypedMatchPattern, ValidityRoot,
 };
 use callables::{BlockCallbackBinding, BlockCallbackFormal, BoundCallback};
 use counted_for::CarryContext;
@@ -1073,7 +1074,7 @@ fn lookup_use(
 /// we go.
 ///
 /// Bound the walk before cloning recursive types from AST callers. When
-/// capture is enabled, save imported struct annotations under their written
+/// capture is enabled, save imported type annotations under their written
 /// names before returning the resolved BX type.
 fn resolve_type<'m>(
     ty: &Type,
@@ -1611,15 +1612,16 @@ fn record_wire_driver(wires: &mut BTreeMap<String, bool>, name: &str) -> Result<
 }
 
 /// DSLX installs these builtin bindings before parsing any module constants.
-/// Keep the spellings in sync with GetParametricBuiltins and
-/// GetIoObjectBuiltins in the pinned frontend. Sized type keywords are already
-/// excluded by the lexer.
+/// Keep the spellings in sync with GetParametricBuiltins in the pinned
+/// frontend. Sized type keywords are already excluded by the lexer.
 pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
     is_call_builtin(name)
         || crate::import_structs::is_token_builtin(name)
         || matches!(
             name,
             "all_ones!"
+                | "emit_fmt!"
+                | "emit_cells!"
                 | "map"
                 | "decode"
                 | "bit_count"
@@ -1639,12 +1641,11 @@ pub(crate) fn is_dslx_builtin_value(name: &str) -> bool {
         )
 }
 
-/// DSLX builtin types can qualify a member in an overwritten annotation.
+/// Only unconditional builtin types can qualify an otherwise unbound name.
+/// BX does not enable DSLX's `io_objects` feature, so names like `Source`
+/// require a declaration.
 pub(crate) fn is_dslx_builtin_type(name: &str) -> bool {
-    matches!(
-        name,
-        "token" | "Source" | "Sink" | "IOResult" | "ChannelConfig"
-    )
+    name == "token"
 }
 
 /// Collect unresolved local names that can refer to type parameters.
@@ -2072,6 +2073,30 @@ impl StructTable<'_> {
             .get(name)
             .map(|(i, _)| &self.definitions[*i])
             .ok_or_else(|| unknown_declaration("struct", name))
+    }
+
+    /// Resolve a source selector to its physical tuple index and member type.
+    fn field<'a>(&'a self, ty: &'a Type, name: &str) -> Result<(usize, &'a Type), String> {
+        match ty {
+            Type::Tuple(items) => {
+                let index: usize = name
+                    .parse()
+                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
+                let ty = items
+                    .get(index)
+                    .ok_or_else(|| format!("tuple field {index} out of bounds"))?;
+                Ok((index, ty))
+            }
+            Type::Named(s) => self
+                .definition(s)?
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.name == name)
+                .map(|(index, field)| (index, &field.ty))
+                .ok_or_else(|| format!("unknown field '{s}.{name}'")),
+            other => Err(format!("cannot project field '{name}' from {other}")),
+        }
     }
 
     fn validate_type(&self, ty: &Type) -> Result<(), String> {
@@ -2510,14 +2535,14 @@ pub(crate) fn check_sources_for_editor(
 ///
 /// The import callback receives one checked DSLX module per retained batch, in
 /// the order stored on the checked module. Supplying `captured_sources` also
-/// retains written struct annotations, even for imports used only as types.
+/// retains the requested annotations, even for imports used only as types.
 pub(crate) fn check_sources_with_tests(
     root: &Module,
     imports: crate::bx_import::SourceImports<'_>,
     options: &ImportOptions<'_>,
     tests: Option<&mut crate::test_runner::TestSuite>,
     on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
-    captured_sources: Option<&mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &mut CapturedSources)>,
 ) -> Result<CheckedModule, String> {
     check_sources_impl(
         root,
@@ -2526,7 +2551,7 @@ pub(crate) fn check_sources_with_tests(
         tests,
         None,
         ImportCheck {
-            // LinkedStruct annotations are owned by native DSLX modules.
+            // Written annotations are owned by native DSLX modules.
             backend: if captured_sources.is_some() {
                 ImportBackend::Native
             } else {
@@ -2565,7 +2590,7 @@ pub(crate) fn check_sources_with_rust_imports(
 struct ImportCheck<'a, F> {
     backend: ImportBackend,
     on_import: F,
-    captured_sources: Option<&'a mut crate::import_structs::CapturedSources>,
+    captured_sources: Option<(TypeCapture, &'a mut CapturedSources)>,
 }
 
 fn check_sources_impl(
@@ -2636,7 +2661,9 @@ fn check_sources_impl(
     for order in imports.declaration_orders {
         order.verify(&resolver)?;
     }
-    resolver.capture_written_types(import_check.captured_sources.is_some());
+    if let Some((capture, _)) = &import_check.captured_sources {
+        resolver.capture_written_types(*capture);
+    }
     let mut structs = StructTable::default();
     for alias in &module.type_aliases {
         let name =
@@ -3159,7 +3186,7 @@ fn check_sources_impl(
     } else {
         None
     };
-    if let Some(sources) = import_check.captured_sources {
+    if let Some((_, sources)) = import_check.captured_sources {
         *sources = resolver.take_sources();
         sources.types.specializations = structs
             .instances
@@ -4285,6 +4312,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             result: interface.result.clone(),
             output_ports: interface.outputs.clone(),
             output_cycles: stages.output,
+            validity: validity::check(block, interface, &c.regs, c.structs)?,
             timing_error: None,
             statements: c.statements,
             output,
@@ -4892,14 +4920,17 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         binding: &LetBinding,
         structural: bool,
     ) -> Result<scope::BindingInitializer, String> {
-        self.validate_source_pattern(&binding.pattern)?;
-        self.block_initializer(
-            None,
-            binding.ty.as_ref(),
-            &binding.value,
-            structural,
-            binding.instance_name.as_deref(),
-        )
+        self.with_let_initializer(&binding.value, structural, |checker, expr, structural| {
+            checker.let_binding_initializer(
+                binding,
+                expr,
+                structural,
+                None,
+                |checker, expr, ty, structural| {
+                    checker.let_value(None, expr, ty, structural, binding.instance_name.as_deref())
+                },
+            )
+        })
     }
 
     /// Check a block or unrolled let before entering its source names.
@@ -5722,32 +5753,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     /// Project a tuple element or named struct field from a value.
     fn project_field(&mut self, value: &Expr, name: &str) -> Result<(Type, K), String> {
         let v = self.expr(value, None)?;
-        let (index, ty) = match &v.ty {
-            Type::Tuple(items) => {
-                let index: usize = name
-                    .parse()
-                    .map_err(|_| format!("invalid tuple field '{name}'"))?;
-                (
-                    index,
-                    items
-                        .get(index)
-                        .ok_or_else(|| format!("tuple field {index} out of bounds"))?
-                        .clone(),
-                )
-            }
-            Type::Named(s) => {
-                let fields = &self.structs.definition(s)?.fields;
-                let (i, p) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, p)| p.name == name)
-                    .ok_or_else(|| format!("unknown field '{s}.{name}'"))?;
-                (i, p.ty.clone())
-            }
-            other => return Err(format!("cannot project field '{name}' from {other}")),
-        };
+        let (index, ty) = self.structs.field(&v.ty, name)?;
         Ok((
-            ty,
+            ty.clone(),
             K::TupleIndex {
                 value: Box::new(v),
                 index,
@@ -8470,6 +8478,40 @@ block top(clk, x: u8) -> u8 @1 { let y = child(x); y }
                 format!("fn 'probe': result: {error}")
             );
         }
+    }
+
+    #[test]
+    fn programmatic_loop_binders_reject_struct_patterns() -> Result<(), String> {
+        for count in [0, 2] {
+            let array = format!("u8[{count}]");
+            for (result, body) in [
+                ("u8", "for (_, acc) in xs { acc }(u8:0)"),
+                ("u8", "unroll_for! (_, acc) in xs { acc }(u8:0)"),
+                (array.as_str(), "unroll_map! _ in xs { u8:0 }"),
+            ] {
+                let mut module = parse_module(&format!(
+                    "struct S {{ x: u8 }} fn probe(xs: S[{count}]) -> {result} {{ {body} }}"
+                ))?;
+                check_module(&module)?;
+                let element = match &mut module.functions[0].body {
+                    Expr::For(fold) => &mut fold.element,
+                    Expr::UnrollFor(fold) => &mut fold.element,
+                    Expr::UnrollMap(map) => &mut map.element,
+                    _ => panic!("expected a loop"),
+                };
+                *element = BindingPattern::Struct {
+                    ty: Type::Named("S".into()),
+                    fields: vec![("x".into(), "x".into())],
+                    rest: false,
+                };
+                assert_eq!(
+                    check_module(&module).unwrap_err(),
+                    "fn 'probe': result: struct pattern requires a top-level let binding",
+                    "{count} elements: {body}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

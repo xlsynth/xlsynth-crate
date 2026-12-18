@@ -9,6 +9,14 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use xlsynth_pir::{IrBits, ir};
 
+/// A readable model treats unsigned one-bit values as booleans. A typed
+/// extern contract keeps checked booleans distinct from numeric bit vectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypeUse {
+    Readable,
+    Contract,
+}
+
 /// Split a DSLX declaration at its module boundary. A local BX specialization
 /// such as `Wrap<ops::Packet>` only mentions a module inside its arguments.
 pub(super) fn split_dslx_name(name: &str) -> Option<(&str, &str)> {
@@ -66,13 +74,12 @@ pub(super) struct StructField {
 /// A primitive type or nominal reference retained in the source catalogue.
 ///
 /// Nominal references remain distinct even when their hardware widths coincide.
-/// DSLX's unsigned one-bit type, including `bool`, uses the Boolean variant.
+/// A BX contract distinguishes a checked Boolean from a numeric one-bit value.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum SourceType {
     /// An unsigned one-bit value rendered as Lean `Bool`.
     Bool,
-    /// Unsigned physical bits; collection uses this for widths greater than
-    /// one.
+    /// A numeric value rendered as a Lean bit vector of the given width.
     Bits { width: usize },
     /// Positional source tuple; its members retain their written types.
     Tuple { members: Vec<SourceType> },

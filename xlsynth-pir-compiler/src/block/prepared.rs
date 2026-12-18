@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::borrow::Cow;
 use std::{mem, ptr};
 
 use xlsynth_pir::IrValue;
@@ -20,7 +19,8 @@ pub struct BlockInputBinding<'block> {
     indices: Vec<usize>,
 }
 
-/// Identifies a single output on one compiled block, shared by its instances.
+/// Identifies a single output on one compiled block, shared by its
+/// continuations.
 pub struct BlockOutputPort<'block> {
     block: &'block CompiledBlock,
     index: usize,
@@ -29,14 +29,16 @@ pub struct BlockOutputPort<'block> {
 /// The immutable cycle result shared by write selection and commit.
 pub(super) struct Samples<'a> {
     storage: &'a NativeValueStorage,
-    fields: &'a [NativeTupleFieldLayout],
+    fields: &'a [Option<NativeTupleFieldLayout>],
 }
 
 impl Samples<'_> {
     /// Read a control bit or array index. Native scalar alignment keeps the
     /// entire field in a single storage word.
     pub(super) fn scalar(&self, index: usize) -> u64 {
-        let field = &self.fields[index];
+        let field = self.fields[index]
+            .as_ref()
+            .expect("scheduled write operand");
         let layout = field.layout.as_scalar().expect("verified scalar sample");
         let word = self.storage.words[field.offset / 8];
         let byte = field.offset % 8;
@@ -48,121 +50,156 @@ impl Samples<'_> {
         (word >> (8 * shift)) & layout.mask()
     }
 
-    /// Copy a whole register (element zero) or one addressed array element.
-    pub(super) fn copy_to(&self, index: usize, dest: &mut NativeValueStorage, element: usize) {
-        let field = &self.fields[index];
-        let bytes = field.layout.byte_count();
-        debug_assert!(field.offset + bytes <= mem::size_of_val(self.storage.words.as_slice()));
-        debug_assert!(element * bytes + bytes <= mem::size_of_val(dest.words.as_slice()));
-        // SAFETY: the field is part of the result tuple. Its layout matches
-        // one destination element, the index was bounds checked, and the two
-        // allocations are disjoint.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.storage.as_ptr().add(field.offset),
-                dest.as_mut_ptr().add(element * bytes),
-                bytes,
-            );
-        }
+    /// A sample can start partway through a storage word.
+    pub(super) fn bytes(&self, index: usize) -> &[u8] {
+        let field = self.fields[index]
+            .as_ref()
+            .expect("scheduled write operand");
+        let bytes: &[u8] = bytemuck::cast_slice(&self.storage.words);
+        &bytes[field.offset..field.offset + field.layout.byte_count()]
     }
 }
 
-/// Native storage for independently clocking one instance of a compiled block.
+/// Mutable state and reusable buffers for one simulation of a compiled block.
 ///
 /// Supply every input, including reset, when ticking or settling. A tick
 /// samples the pre-edge state and advances the registers. Settling samples
 /// the current state without an edge. Either operation preserves registers
 /// and previously sampled outputs on failure. Output accessors produce owned
 /// values that remain valid across later operations.
-pub struct PreparedBlockInstance<'block> {
+pub struct BlockContinuation<'block> {
     block: &'block CompiledBlock,
     inputs: Vec<NativeValueStorage>,
-    registers: Vec<NativeValueStorage>,
-    // Unconditional writes borrow the compiled plan. Only blocks with
-    // dynamic controls need per-instance storage for their selected sources.
-    sources: Cow<'block, [BlockRegisterSource<'block>]>,
+    // Ordinary registers swap as a unit. Indexed RAMs have one copy and
+    // are updated only after the edge has passed every conflict check.
+    registers: Registers,
+    next: NativeValueStorage,
+    sources: Vec<BlockRegisterSource<'block>>,
     resets: Vec<Option<NativeValueStorage>>,
     samples: NativeValueStorage,
     last_samples: NativeValueStorage,
     fields: &'block [NativeTupleFieldLayout],
+    // The JIT keeps memoized arguments and results past the temporary region.
+    // Zeroed validity bytes make the first access miss, even for all-zero
+    // inputs.
     scratch: Vec<u64>,
     pointers: Vec<*const u8>,
     context: ExecutionContext<'block>,
     has_outputs: bool,
     settled: bool,
+    // The caller lends us inputs for one tick. After an idle tick, keep a
+    // copy so we can reuse the outputs while those inputs repeat. A state
+    // change, settle or restore invalidates the copy.
+    idle_inputs: Option<Vec<IrValue>>,
+}
+
+/// Committed state in the two storage classes of the root cycle.
+struct Registers {
+    current: NativeValueStorage,
+    ram: NativeValueStorage,
+}
+
+impl Registers {
+    /// Encode a validated snapshot using the compiled block's register layout.
+    fn from_block_state(state: &BlockState, block: &CompiledBlock) -> Result<Self, CompilerError> {
+        let mut layouts = block.compiler.param_layouts()[block.inputs().len()..].iter();
+        let mut allocate = || {
+            layouts
+                .next()
+                .map(NativeValueStorage::zeroed)
+                .unwrap_or_else(|| NativeValueStorage { words: Vec::new() })
+        };
+        let mut ram = if block.storage.has_ram {
+            allocate()
+        } else {
+            NativeValueStorage { words: Vec::new() }
+        };
+        let mut current = allocate();
+        for (i, (field, value)) in block.storage.fields.iter().zip(state.values()).enumerate() {
+            let storage = if block.storage.ram[i] {
+                &mut ram
+            } else {
+                &mut current
+            };
+            let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut storage.words);
+            let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
+            // SAFETY: each field's absolute offset respects its alignment
+            // within the native tuple. The state was validated by the plan.
+            unsafe { write_ir_value_to_native(dest.as_mut_ptr(), &field.layout, value)? };
+        }
+        Ok(Self { current, ram })
+    }
 }
 
 impl CompiledBlock {
-    /// Creates a reusable native instance collecting all traces and coverage.
-    pub fn prepare_instance(
+    /// Creates a continuation that collects all traces and coverage.
+    pub fn new_continuation(
         &self,
         init: RegisterInit,
-    ) -> Result<PreparedBlockInstance<'_>, CompiledBlockError> {
-        self.prepare_instance_with_options(init, ExecutionOptions::collect_all())
+    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
+        self.new_continuation_with_options(init, ExecutionOptions::collect_all())
     }
 
-    /// Creates a reusable native instance with explicit observation options.
-    pub fn prepare_instance_with_options(
+    /// Creates a continuation with explicit observation options.
+    pub fn new_continuation_with_options(
         &self,
         init: RegisterInit,
         options: ExecutionOptions,
-    ) -> Result<PreparedBlockInstance<'_>, CompiledBlockError> {
+    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
         let state = self.plan.initial_state(init)?;
-        self.instance_from_state(&state, options)
+        self.continuation_from_state(&state, options)
     }
 
     /// Convert a validated state to native storage without cloning its values.
-    pub(super) fn instance_from_state(
+    pub(super) fn continuation_from_state(
         &self,
         state: &BlockState,
         options: ExecutionOptions,
-    ) -> Result<PreparedBlockInstance<'_>, CompiledBlockError> {
+    ) -> Result<BlockContinuation<'_>, CompiledBlockError> {
         let compiler = &self.compiler;
-        let (inputs, regs) = compiler.param_layouts().split_at(self.plan.inputs().len());
-        let resets = regs
+        let inputs = &compiler.param_layouts()[..self.inputs().len()];
+        let updates = self.plan.register_updates();
+        let resets = self
+            .storage
+            .checked
             .iter()
-            .zip(self.plan.reset_values())
-            .map(|(layout, value)| {
-                value
-                    .map(|v| NativeValueStorage::from_ir_value(layout, v))
-                    .transpose()
+            .map(|&reg| {
+                if self.storage.ram[reg]
+                    && let Some((_, _, value)) = &updates[reg].reset
+                {
+                    NativeValueStorage::from_ir_value(&self.storage.fields[reg].layout, value)
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<_, CompilerError>>()?;
+        let registers = Registers::from_block_state(state, self)?;
+        let next = NativeValueStorage {
+            words: vec![0; registers.current.words.len()],
+        };
         let NativeValueLayout::Tuple { fields, .. } = compiler.result_layout() else {
             return Err(
-                CompilerError::InvalidFunction("block cycle must return a tuple".into()).into(),
+                CompilerError::InvalidFunction("invalid native output layout".into()).into(),
             );
         };
-        Ok(PreparedBlockInstance {
+        Ok(BlockContinuation {
             block: self,
             inputs: inputs.iter().map(NativeValueStorage::zeroed).collect(),
-            registers: self.native_registers(state)?,
-            sources: match &self.fixed_writes {
-                Some(fixed) => Cow::Borrowed(fixed),
-                None => Cow::Owned(vec![BlockRegisterSource::Hold; regs.len()]),
-            },
+            registers,
+            next,
+            sources: vec![BlockRegisterSource::Hold; self.storage.checked.len()],
             resets,
             samples: NativeValueStorage::zeroed(compiler.result_layout()),
             last_samples: NativeValueStorage::zeroed(compiler.result_layout()),
             fields,
             scratch: vec![0; compiler.scratch_byte_count().div_ceil(size_of::<u64>())],
-            pointers: Vec::with_capacity(compiler.param_layouts().len()),
+            pointers: vec![ptr::null(); compiler.param_layouts().len()],
             context: ExecutionContext::new_in_execution_order(compiler.metadata(), options),
             has_outputs: false,
             settled: false,
+            idle_inputs: None,
         })
-    }
-
-    /// Convert every register before publishing a new state.
-    fn native_registers(
-        &self,
-        state: &BlockState,
-    ) -> Result<Vec<NativeValueStorage>, CompilerError> {
-        self.compiler.param_layouts()[self.inputs().len()..]
-            .iter()
-            .zip(state.values())
-            .map(|(layout, value)| NativeValueStorage::from_ir_value(layout, value))
-            .collect()
     }
 
     /// Binds one name per data input. Subsequent ticks take values in this
@@ -199,7 +236,7 @@ impl CompiledBlock {
         })
     }
 
-    /// Binds a named output once for use with any instance of this compiled
+    /// Binds a named output once for use with any continuation of this compiled
     /// block.
     pub fn bind_output(&self, name: &str) -> Result<BlockOutputPort<'_>, CompiledBlockError> {
         let index = self
@@ -214,12 +251,13 @@ impl CompiledBlock {
     }
 }
 
-impl PreparedBlockInstance<'_> {
+impl BlockContinuation<'_> {
     /// Makes combinational outputs available for the supplied inputs and
     /// current registers without advancing the clock. Inputs follow declaration
     /// order. Register writes, assertions, traces and covers are only
     /// observed at clock edges.
     pub fn settle(&mut self, inputs: &[IrValue]) -> Result<(), CompiledBlockError> {
+        self.idle_inputs = None;
         self.evaluate(inputs, 0..self.inputs.len())?;
         self.publish_outputs();
         self.settled = true;
@@ -236,7 +274,7 @@ impl PreparedBlockInstance<'_> {
             )
             .into());
         }
-        self.apply_edge(true)
+        self.apply_edge(true).map(|(events, _)| events)
     }
 
     /// Advances one edge with inputs in the block's declared order.
@@ -298,26 +336,31 @@ impl PreparedBlockInstance<'_> {
                     value,
                 )?;
             }
+            self.pointers[index] = self.inputs[index].as_ptr();
         }
-        self.pointers.clear();
-        self.pointers.extend(
-            self.inputs
-                .iter()
-                .chain(&self.registers)
-                .map(NativeValueStorage::as_ptr),
-        );
+        // A successful tick swaps current and next. Restore can replace
+        // both input allocations, so always refresh their base addresses.
+        let mut state_args = self.pointers[self.inputs.len()..].iter_mut();
+        if self.block.storage.has_ram {
+            *state_args.next().expect("RAM parameter") = self.registers.ram.as_ptr();
+        }
+        let next = state_args.next().map(|current| {
+            *current = self.registers.current.as_ptr();
+            self.next.as_mut_ptr()
+        });
         self.context.clear();
         // SAFETY: argument storage matches the input/register layouts, sample
-        // storage matches the result layout, and the u64 scratch slab is
-        // aligned for all supported native types. Their allocations are
-        // disjoint and live for the entire call.
+        // storage matches output and control layouts, and next has the same
+        // size and alignment as current. All four allocations and the u64
+        // scratch slab are disjoint and live for the entire call.
         unsafe {
-            compiler.run_native_with_scratch_and_context(
+            compiler.run_native_entry(
                 &self.pointers,
                 self.samples.as_mut_ptr(),
                 self.scratch.as_mut_ptr().cast(),
                 self.scratch.len() * size_of::<u64>(),
                 &mut self.context,
+                next,
             )?;
         }
         Ok(())
@@ -327,62 +370,104 @@ impl PreparedBlockInstance<'_> {
     fn tick_in_order(
         &mut self,
         inputs: &[IrValue],
-        order: impl Iterator<Item = usize>,
+        order: impl Iterator<Item = usize> + Clone,
         check_assertions: bool,
     ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.evaluate(inputs, order)?;
-        let events = self.apply_edge(check_assertions)?;
+        // Bindings can change between ticks, so compare by port. A match
+        // skips evaluate(), including its input validation. Iterator equality
+        // checks the count and IrValue equality includes the type.
+        if let Some(saved) = &self.idle_inputs
+            && order.clone().map(|i| &saved[i]).eq(inputs)
+        {
+            return Ok(BlockCycleEvents::default());
+        }
+        self.evaluate(inputs, order.clone())?;
+        let (events, unchanged) = self.apply_edge(check_assertions)?;
+        if unchanged {
+            let saved = self
+                .idle_inputs
+                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
+            for (value, i) in inputs.iter().zip(order) {
+                saved[i].clone_from(value);
+            }
+        } else {
+            self.idle_inputs = None;
+        }
         self.publish_outputs();
         Ok(events)
     }
 
+    /// Apply pending register and RAM writes and report whether a tick
+    /// can reuse its outputs on identical inputs.
     fn apply_edge(
         &mut self,
         check_assertions: bool,
-    ) -> Result<BlockCycleEvents, CompiledBlockError> {
-        // Settle already published its samples. A tick keeps them private
-        // until the edge succeeds so a failed tick preserves the last output.
+    ) -> Result<(BlockCycleEvents, bool), CompiledBlockError> {
+        // A settle publishes its samples before the edge. A tick keeps them
+        // private until the edge succeeds, preserving outputs on failure.
         let published = mem::take(&mut self.settled);
         let mut result = self.context.result();
         if !check_assertions {
             result.assertion_failures.clear();
         }
         let events = self.block.decode_events(result)?;
+        let storage = &self.block.storage;
         let samples = Samples {
             storage: if published {
                 &self.last_samples
             } else {
                 &self.samples
             },
-            fields: self.fields,
+            fields: &storage.write_fields,
         };
-        if let Cow::Owned(sources) = &mut self.sources {
-            self.block.plan.resolve_writes(
-                |index| samples.scalar(index) != 0,
-                |reg, source| sources[reg] = source,
-            )?;
+        // Preserve declaration order for diagnostics. No RAM is modified if
+        // a later register has multiple enabled writers.
+        for (&reg, source) in storage.checked.iter().zip(&mut self.sources) {
+            *source = self
+                .block
+                .plan
+                .resolve_write(reg, |index| samples.scalar(index) != 0)?;
         }
 
-        // All old-state reads and conflict checks are complete. A disabled
-        // write leaves even a large array in place.
-        for (reg, &source) in self.sources.iter().enumerate() {
-            let dest = &mut self.registers[reg];
-            match source {
+        // Both allocations start zeroed, including padding. A difference in
+        // padding can at most prevent an idle cache hit. RAM is excluded so
+        // testing for idle never scans the contents of a projected memory.
+        let mut unchanged = !published
+            && self.block.compiler.metadata().event_sites.is_empty()
+            && self.registers.current.words == self.next.words;
+        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.registers.ram.words);
+        for (i, &reg) in storage.checked.iter().enumerate() {
+            if !storage.ram[reg] {
+                continue;
+            }
+            let field = &storage.fields[reg];
+            let dest = &mut bytes[field.offset..field.offset + field.layout.byte_count()];
+            match self.sources[i] {
                 BlockRegisterSource::Hold => continue,
                 BlockRegisterSource::Reset(_) => {
-                    let reset = self.resets[reg].as_ref().expect("prepared reset value");
-                    dest.words.copy_from_slice(&reset.words);
+                    unchanged = false;
+                    let reset = self.resets[i].as_ref().expect("prepared reset value");
+                    dest.copy_from_slice(&bytemuck::cast_slice(&reset.words)[..dest.len()]);
                 }
                 BlockRegisterSource::Sample(index) => {
-                    if let Some(write) = self.block.rows.get(index).and_then(Option::as_deref) {
-                        write.commit(dest, &samples);
+                    if let Some(write) = self
+                        .block
+                        .deferred_ram_writes
+                        .get(index)
+                        .and_then(Option::as_deref)
+                    {
+                        unchanged &= write.commit(dest, &samples);
                     } else {
-                        samples.copy_to(index, dest, 0);
+                        // Another port on the same RAM writes a full image.
+                        dest.copy_from_slice(samples.bytes(index));
+                        unchanged = false;
                     }
                 }
             }
         }
-        Ok(events)
+        mem::swap(&mut self.registers.current, &mut self.next);
+
+        Ok((events, unchanged))
     }
 
     /// Exposes the completed samples and recycles the previous output buffer.
@@ -407,7 +492,7 @@ impl PreparedBlockInstance<'_> {
         }
         let field = &self.fields[index];
         // SAFETY: output fields prefix the native result tuple, whose storage
-        // remains intact until outputs are published or the instance is
+        // remains intact until outputs are published or the continuation is
         // restored.
         Ok(unsafe {
             read_ir_value_from_native(self.last_samples.as_ptr().add(field.offset), &field.layout)?
@@ -427,13 +512,19 @@ impl PreparedBlockInstance<'_> {
 
     /// Takes an independent typed snapshot of the committed registers.
     pub fn snapshot(&self) -> Result<BlockState, CompiledBlockError> {
-        let layouts = &self.block.compiler.param_layouts()[self.inputs.len()..];
-        let values = self
-            .registers
-            .iter()
-            .zip(layouts)
-            .map(|(storage, layout)| storage.to_ir_value(layout))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut values = Vec::with_capacity(self.block.storage.fields.len());
+        for (i, field) in self.block.storage.fields.iter().enumerate() {
+            let storage = if self.block.storage.ram[i] {
+                &self.registers.ram
+            } else {
+                &self.registers.current
+            };
+            let bytes: &[u8] = bytemuck::cast_slice(&storage.words);
+            let source = &bytes[field.offset..field.offset + field.layout.byte_count()];
+            // SAFETY: the native tuple layout provides an aligned, initialized
+            // field within the live register allocation.
+            values.push(unsafe { read_ir_value_from_native(source.as_ptr(), &field.layout)? });
+        }
         Ok(self
             .block
             .plan
@@ -444,7 +535,8 @@ impl PreparedBlockInstance<'_> {
     pub fn restore(&mut self, state: &BlockState) -> Result<(), CompiledBlockError> {
         self.settled = false;
         self.block.plan.validate_state(state)?;
-        self.registers = self.block.native_registers(state)?;
+        self.registers = Registers::from_block_state(state, self.block)?;
+        self.idle_inputs = None;
         self.has_outputs = false;
         Ok(())
     }

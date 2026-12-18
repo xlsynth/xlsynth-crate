@@ -79,18 +79,32 @@ impl ImportNames {
 /// Source identities retained after checking BX against its DSLX imports.
 #[derive(Default)]
 pub(crate) struct CapturedSources {
-    pub(crate) types: LinkedStructs,
+    pub(crate) types: LinkedTypes,
     pub(crate) names: Option<ImportNames>,
     pub(crate) modules: BTreeSet<String>,
 }
 
-/// Source identities for concrete structs in a linked, checked BX module.
+/// Which imported annotations to retain when checking BX source.
+#[derive(Clone, Copy)]
+pub(crate) enum TypeCapture {
+    Structs,
+    All,
+}
+
+/// Source information for one concrete BX type in a frozen DSLX import graph.
+#[derive(Default)]
+struct LinkedInstance {
+    written: HashMap<Type, crate::LinkedType>,
+    record: Option<(dslx::Type, ImportNames)>,
+}
+
+/// Imported DSLX types indexed by their concrete BX instances.
 ///
 /// One spelling (such as `words::Word<N>`) can have several concrete instances.
-/// Conversely, distinct aliases can name the same concrete struct.
+/// Conversely, distinct aliases can name the same concrete type.
 #[derive(Default)]
-pub struct LinkedStructs {
-    by_instance: BTreeMap<String, BTreeMap<String, crate::LinkedStruct>>,
+pub struct LinkedTypes {
+    by_instance: HashMap<Type, LinkedInstance>,
     pub(crate) specializations: BTreeMap<String, BxSpecialization>,
     /// A DSLX record or enum can be exposed under an alias from another
     /// module. Keep the declaring name when the checked key differs.
@@ -103,7 +117,7 @@ pub(crate) struct BxSpecialization {
     pub(crate) arguments: Vec<BoundParametricArgument>,
 }
 
-impl LinkedStructs {
+impl LinkedTypes {
     fn record_declaration(&mut self, key: &str, subject: &str, identifier: &str) {
         let declaration = format!("{subject}::{identifier}");
         if key != declaration {
@@ -111,22 +125,24 @@ impl LinkedStructs {
         }
     }
 
-    /// Look up a written BX annotation alongside the type it resolved to.
-    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedStruct> {
-        let Type::Named(name) = checked else {
-            return None;
-        };
-        self.by_instance.get(name)?.get(&written.to_string())
+    /// Look up a written reference to a DSLX type and its checked BX instance.
+    ///
+    /// Both keys use structural equality, even when two types print alike.
+    pub fn get(&self, written: &Type, checked: &Type) -> Option<&crate::LinkedType> {
+        self.by_instance.get(checked)?.written.get(written)
     }
 
-    /// Obtain a checked witness for a concrete DSLX struct when a generic
-    /// parameter has no written import spelling. Use its resolved native
-    /// type, since the annotation itself may be one of several aliases.
-    pub fn instance_witness(&self, checked: &Type) -> Option<&crate::LinkedStruct> {
-        let Type::Named(name) = checked else {
+    /// Recover an imported struct and its source module names by checked BX
+    /// type.
+    ///
+    /// The struct carries its evaluated arguments even when BX named only an
+    /// enclosing array or tuple. This lookup does not select a written alias.
+    pub fn checked_struct(&self, checked: &Type) -> Option<(&dslx::Type, &ImportNames)> {
+        if !matches!(checked, Type::Named(_)) {
             return None;
-        };
-        self.by_instance.get(name)?.values().next()
+        }
+        let (ty, names) = self.by_instance.get(checked)?.record.as_ref()?;
+        Some((ty, names))
     }
 }
 
@@ -153,7 +169,8 @@ pub(crate) struct ImportedStructs {
     /// The canonical BX type, including declaration identities, selects the
     /// spelling.
     aggregate_candidates: HashMap<String, Vec<DeclId>>,
-    pub(crate) written_types: Option<LinkedStructs>,
+    pub(crate) capture: Option<TypeCapture>,
+    linked_types: LinkedTypes,
     named_layouts: BTreeMap<String, usize>,
     /// Concrete receivers whose trait lists require native validation on first
     /// use.
@@ -263,7 +280,8 @@ impl ImportedStructs {
             struct_formal_types: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
-            written_types: None,
+            capture: None,
+            linked_types: LinkedTypes::default(),
             reflected_aliases: BTreeMap::new(),
             aggregate_spellings: HashMap::new(),
             value_spellings: HashMap::new(),
@@ -796,7 +814,7 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     /// of all imports.
     pub(crate) fn take_sources(&mut self) -> CapturedSources {
         CapturedSources {
-            types: self.written_types.take().unwrap_or_default(),
+            types: std::mem::take(&mut self.linked_types),
             names: self.files.clone().map(ImportNames),
             modules: self.graph.sources().map(|s| s.subject.clone()).collect(),
         }
@@ -807,19 +825,13 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
     pub(crate) fn record_written_type(
         &mut self,
         written: &Type,
-        instance: &str,
+        instance: &Type,
         subject: &str,
         member: &str,
         values: Option<&[BoundParametricValue]>,
         data: &mut ImportData,
     ) -> Result<(), String> {
-        let key = written.to_string();
-        if self
-            .written_types
-            .as_ref()
-            .and_then(|types| types.by_instance.get(instance))
-            .is_some_and(|types| types.contains_key(&key))
-        {
+        if self.linked_types.get(written, instance).is_some() {
             return Ok(());
         }
         let spelling = match values {
@@ -833,15 +845,14 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
         self.probe_index += 1;
         let module = self.check_probe(&source, &name, data)?;
         let annotation = probe_function(&module)?.get_param(0).get_type_annotation();
-        self.written_types
-            .as_mut()
-            .expect("capture enabled")
+        self.linked_types
             .by_instance
-            .entry(instance.to_owned())
+            .entry(instance.clone())
             .or_default()
+            .written
             .insert(
-                key,
-                crate::LinkedStruct {
+                written.clone(),
+                crate::LinkedType {
                     module,
                     annotation,
                     module_names: ImportNames(
@@ -1310,10 +1321,9 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
                 subject.unwrap_or(&owner)
             )
         });
-        if template.is_none()
-            && let Some(types) = &mut self.written_types
-        {
-            types.record_declaration(&name, subject.unwrap_or(&owner), &identifier);
+        if template.is_none() && self.capture.is_some() {
+            self.linked_types
+                .record_declaration(&name, subject.unwrap_or(&owner), &identifier);
         }
         let actuals: Rc<[BoundParametricValue]> = actuals.into();
         if let Some(template) = template {
@@ -1331,6 +1341,14 @@ fn probe(_bx_array_index: u32, {}) -> uN[{width}] {{ ({}).to_bits() }}"#,
             .layouts
             .insert(actuals, index);
         self.named_layouts.insert(name.clone(), index);
+        if self.capture.is_some() {
+            let names = ImportNames(self.files.as_ref().expect("DSLX source snapshot").clone());
+            self.linked_types
+                .by_instance
+                .entry(Type::Named(name.clone()))
+                .or_default()
+                .record = Some((ty.clone(), names));
+        }
         if def.is_parametric()
             || fields
                 .iter()
@@ -1671,6 +1689,9 @@ pub type Nominal = (fmt::u84, u8);"#,
         };
         let bx = "use io_types; block sample(clk, x: io_types::Native) -> u8 { x }";
         let file = root.path().join("io_types.x");
+        fs::write(&file, "type Source = u8; pub type Native = Source;")?;
+        assert!(crate::check_source_with_rust_imports(bx, &options)?.is_some());
+
         fs::write(root.path().join("wire.x"), "pub type Source = u8;")?;
         for binding in ["type Source = u8;", "use wire::Source;"] {
             let features = "#![feature(io_objects)]\n#![feature(use_syntax)]\n";
