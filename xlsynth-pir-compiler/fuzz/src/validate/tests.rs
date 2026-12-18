@@ -4,6 +4,8 @@
 //! reference fixed. The controls distinguish a genuine counterexample from
 //! an instruction or memory access the checker must reject.
 
+use std::ops::Range;
+
 use cranelift_codegen::cursor::{Cursor, FuncCursor};
 use cranelift_codegen::ir::{
     Function, Inst, InstBuilder, InstructionData, MemFlags, Opcode, types,
@@ -14,7 +16,12 @@ use xlsynth_pir::ir;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir_compiler::{lower_package_to_clif, lower_to_clif};
 
-use super::{Finding, abi, check};
+use super::{Finding, abi};
+
+/// Check an instruction mutant with no module data references.
+fn check(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Finding> {
+    super::check(f, clif, scratch, &Default::default())
+}
 
 /// Exercises both free operands and a fixed count with x in {0, 1}. For
 /// the fixed count, the only possible counterexample has x = 1.
@@ -312,6 +319,38 @@ fn pick(s: bits[1] id=1, x: bits[65] id=2, y: bits[65] id=3) -> bits[65] {
         .unwrap();
     clif.dfg.inst_args_mut(select).swap(1, 2);
     expect_counterexample(f, &clif);
+}
+
+#[test]
+fn wide_literal_proof_reads_the_emitted_data() {
+    let package = Parser::new(
+        r#"package wide
+fn pick(x: bits[65] id=1) -> bits[65] {
+  s: bits[1] = bit_slice(x, start=0, width=1, id=2)
+  k: bits[65] = literal(value=0x1_0123_4567_89ab_cdef, id=3)
+  ret v: bits[65] = sel(s, cases=[x, k], id=4)
+}
+top fn f(xs: bits[65][3] id=5) -> bits[65][3] {
+  ret ys: bits[65][3] = map(xs, to_apply=pick, id=6)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("pick").unwrap();
+    super::prove(f).unwrap();
+    assert_eq!(
+        super::prove_map(&package).unwrap(),
+        super::MapLowering::Scalar
+    );
+
+    // Corrupt the high limb. The original PIR remains the oracle.
+    let mut code = lower_to_clif(f).unwrap();
+    code.literal_data.values_mut().next().unwrap()[8] ^= 1;
+    assert!(matches!(
+        super::check(f, code.entry_function(), 0..code.scratch_bytes, &code.literal_data),
+        Err(Finding::Failure(msg)) if msg.starts_with("counterexample")
+    ));
 }
 
 #[test]

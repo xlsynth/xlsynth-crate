@@ -23,14 +23,14 @@ pub(super) enum Value {
     Bits(Bv),
     Table,
     Columns,
-    Input(Bv, i64),
+    ReadOnly(Bv, i64),
     Scratch(i64),
     Output(i64),
     Selected(usize, i64),
     Inaccessible,
 }
 
-use Value::{Bits, Columns, Inaccessible, Input, Output, Scratch, Selected, Table};
+use Value::{Bits, Columns, Inaccessible, Output, ReadOnly, Scratch, Selected, Table};
 
 /// A choice of buffer addresses. Indices preserve sharing between nested
 /// selects, and the bytes they refer to are read only at the load.
@@ -98,7 +98,7 @@ impl Value {
     /// Preserves the buffer identity under constant byte displacements.
     pub fn displaced(&self, delta: i64) -> Result<Self, Finding> {
         match self {
-            Input(v, base) => Ok(Input(
+            ReadOnly(v, base) => Ok(ReadOnly(
                 v.clone(),
                 base.checked_add(delta).ok_or_else(bounds)?,
             )),
@@ -127,6 +127,7 @@ fn read(s: &mut Smt, bytes: &[Bv]) -> Bv {
 /// signature.
 pub(super) struct Memory {
     inputs: Vec<Bv>,
+    literals: BTreeMap<u32, Bv>,
     output: Vec<Bv>,
     scratch_region: Range<usize>,
     scratch: BTreeMap<usize, Bv>,
@@ -196,6 +197,7 @@ impl Memory {
         let output = (0..n).map(|i| s.slice(&initial, i * 8, 8)).collect();
         Ok(Self {
             inputs,
+            literals: BTreeMap::new(),
             output,
             scratch_region: 0..0,
             scratch: BTreeMap::new(),
@@ -203,6 +205,24 @@ impl Memory {
             fields,
             initial,
         })
+    }
+
+    /// Model the emitted bytes independently of the expected PIR values.
+    pub fn with_literals(mut self, s: &mut Smt, literals: &BTreeMap<u32, Box<[u8]>>) -> Self {
+        for (&id, bytes) in literals {
+            let bytes: Vec<_> = bytes.iter().map(|&b| s.numerical(8, b.into())).collect();
+            self.literals.insert(id, read(s, &bytes));
+        }
+        self
+    }
+
+    /// Read-only data symbols have the same access rules as input buffers.
+    pub fn literal_address(&self, id: u32, offset: i64) -> Result<Value, Finding> {
+        let contents = self
+            .literals
+            .get(&id)
+            .ok_or_else(|| Failure(format!("missing literal data for symbol {id}")))?;
+        Ok(ReadOnly(contents.clone(), offset))
     }
 
     /// Allows scratch accesses only to this callee's private byte interval,
@@ -256,7 +276,7 @@ impl Memory {
                 .cloned()
                 .map(|v| {
                     if matches!(addr, Table) {
-                        Input(v, 0)
+                        ReadOnly(v, 0)
                     } else {
                         Bits(v)
                     }
@@ -293,7 +313,7 @@ impl Memory {
                 reads.insert(key, v.clone());
                 Ok(v)
             }
-            Input(v, base) => {
+            ReadOnly(v, base) => {
                 let bytes = range(*base, off, width)?;
                 if bytes.end > v.get_width() / 8 {
                     return Err(bounds());
@@ -407,6 +427,21 @@ mod tests {
         let expected = s.ite(&c, &before, &byte);
         let differs = s.ne(&expected, &actual);
         assert!(!mismatch(&mut s, &differs).unwrap());
+    }
+
+    #[test]
+    fn literal_access_requires_a_defined_symbol_and_in_bounds_read() {
+        let mut s = solver().unwrap();
+        let literals = BTreeMap::from([(3, Box::<[u8]>::from([0; 16]))]);
+        let mut mem = Memory::new(&mut s, &[], &Type::Bits(8))
+            .unwrap()
+            .with_literals(&mut s, &literals);
+        assert!(mem.literal_address(4, 0).is_err());
+        let addr = mem.literal_address(3, 8).unwrap();
+        assert!(mem.load(&mut s, &addr, 0, 64).is_ok());
+        assert!(mem.load(&mut s, &addr, 1, 64).is_err());
+        let word = s.numerical(64, 42);
+        assert!(mem.store(&mut s, &addr, 0, &word).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! The PIR prover and the CLIF executor share symbolic inputs. A mismatch in
 //! any returned field or a nonzero native status is a counterexample.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::ops::Range;
 
@@ -56,12 +56,22 @@ pub fn prove(f: &ir::Fn) -> Result<(), Finding> {
             Failure(message)
         }
     })?;
-    check(f, clif.entry_function(), 0..clif.scratch_bytes)
+    check(
+        f,
+        clif.entry_function(),
+        0..clif.scratch_bytes,
+        &clif.literal_data,
+    )
 }
 
 /// Also accepts typed CLIF mutants so tests exercise the same proof path.
-fn check(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Finding> {
-    compare(f, clif, scratch).map_err(|mut finding| {
+fn check(
+    f: &ir::Fn,
+    clif: &Function,
+    scratch: Range<usize>,
+    literals: &BTreeMap<u32, Box<[u8]>>,
+) -> Result<(), Finding> {
+    compare(f, clif, scratch, literals).map_err(|mut finding| {
         let (Unsupported(msg) | Unknown(msg) | Failure(msg)) = &mut finding;
         msg.push_str(&format!("\nPIR:\n{f}\nCLIF:\n{}", clif.display()));
         finding
@@ -142,7 +152,7 @@ pub(crate) fn prove_map_with_requirement(
                     "expected a batched map, found a scalar caller".into(),
                 ));
             }
-            check(f, &code.functions[&id], scratch)?;
+            check(f, &code.functions[&id], scratch, &code.literal_data)?;
             Ok(MapLowering::Scalar)
         }
         map_caller::Target::Batch(id) => {
@@ -202,10 +212,17 @@ fn encode(s: &mut Smt, f: &ir::Fn) -> Result<(Vec<Bv>, Bv), Finding> {
 }
 
 /// Compares the final status and every scalar carrier, including its high bits.
-fn compare(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Finding> {
+fn compare(
+    f: &ir::Fn,
+    clif: &Function,
+    scratch: Range<usize>,
+    literals: &BTreeMap<u32, Box<[u8]>>,
+) -> Result<(), Finding> {
     let mut s = solver()?;
     let (args, result) = encode(&mut s, f)?;
-    let mut memory = abi::Memory::new(&mut s, &args, &f.ret_ty)?.with_scratch(scratch)?;
+    let mut memory = abi::Memory::new(&mut s, &args, &f.ret_ty)?
+        .with_scratch(scratch)?
+        .with_literals(&mut s, literals);
     let status = clif_to_smt::execute(&mut s, clif, &mut memory)?;
     let observations = memory.observations(&mut s, &result);
     let success = s.zero(32);

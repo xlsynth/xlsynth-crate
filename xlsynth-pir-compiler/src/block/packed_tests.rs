@@ -41,6 +41,37 @@ top block dut(clk: clock, out: bits[1]) {
     Ok(())
 }
 
+/// A whole-register write selects the reset image directly, even when
+/// the array is too wide for an immediate and is not an indexed RAM.
+#[test]
+fn packed_array_reset_needs_no_scratch() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package packed
+top block dut(clk: clock, rst: bits[1], d: bits[32][3], out: bits[32][3]) {
+  #![reset(port="rst", asynchronous=false, active_low=false)]
+  reg r(bits[32][3], reset_value=[3, 7, 11])
+  rst: bits[1] = input_port(name=rst, id=1)
+  d: bits[32][3] = input_port(name=d, id=2)
+  q: bits[32][3] = register_read(register=r, id=3)
+  w: () = register_write(d, register=r, reset=rst, id=4)
+  out: () = output_port(q, name=out, id=5)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    assert_eq!(code.storage.ram, [false]);
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let data = IrValue::parse_typed("[bits[32]:1, bits[32]:2, bits[32]:4]")?;
+    let reset = IrValue::parse_typed("[bits[32]:3, bits[32]:7, bits[32]:11]")?;
+    for rst in [false, true, false, true] {
+        sim.tick(&[IrValue::bool(rst), data.clone()])?;
+        assert_eq!(
+            &sim.snapshot()?.values()[0],
+            if rst { &reset } else { &data }
+        );
+    }
+    Ok(())
+}
+
 /// A RAM occupies its own allocation. Reset and indexed writes leave both
 /// scalar fields intact, including a field held by a disabled write.
 #[test]

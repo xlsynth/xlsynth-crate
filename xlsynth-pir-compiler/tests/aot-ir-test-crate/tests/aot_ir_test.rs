@@ -161,6 +161,13 @@ fn generated_runner_accepts_native_aggregates_and_wide_bits()
         8
     );
     assert_eq!(std::mem::size_of::<native_aot_tests::CompoundInput>(), 40);
+
+    // A zero increment selects the nested literal in the linked object.
+    // The wrapper golden checks that the runner still needs no scratch space.
+    runner.run(&input, &native_aot_tests_aot::U42::all_zeros(), &mut output)?;
+    assert_eq!(output.sum.to_u64(), 0x0001_2345_6789);
+    assert_unsigned_wide_limbs(&output.limbs[0], [0xaabb_ccdd_eeff_0011, 1]);
+    assert_unsigned_wide_limbs(&output.limbs[1], [0x1122_3344_5566_7788, 0]);
     Ok(())
 }
 

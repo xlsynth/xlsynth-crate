@@ -6,7 +6,9 @@
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::{Function, InstructionData, MemFlags, Opcode, types};
+use cranelift_codegen::ir::{
+    ExternalName, Function, GlobalValueData, InstructionData, MemFlags, Opcode, types,
+};
 use cranelift_codegen::{settings, verify_function};
 use xlsynth_prover::solver::Solver;
 
@@ -117,6 +119,27 @@ fn execute_body(
         }
         let width = ty.bits() as usize;
         let value = match (op, args.as_slice()) {
+            (Opcode::GlobalValue | Opcode::SymbolValue, []) if ty == types::I64 => {
+                let InstructionData::UnaryGlobalValue { global_value, .. } = data else {
+                    return Err(unsupported());
+                };
+                let Some(GlobalValueData::Symbol {
+                    name: ExternalName::User(name),
+                    offset,
+                    tls: false,
+                    ..
+                }) = f.global_values.get(*global_value)
+                else {
+                    return Err(unsupported());
+                };
+                let name = f
+                    .params
+                    .user_named_funcs()
+                    .get(*name)
+                    .filter(|name| name.namespace == 1)
+                    .ok_or_else(|| Failure("expected a module data symbol".into()))?;
+                memory.literal_address(name.index, i64::from(*offset))?
+            }
             // Large result copies use a libcall. Read the entire source
             // before writing anything, including for overlapping regions.
             (Opcode::Call, [dst, src, _]) => {

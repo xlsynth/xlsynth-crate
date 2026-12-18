@@ -76,10 +76,13 @@ shift guard and narrowing a shift count before the bounds check.
   struct alignment gaps and tail padding have no XLS value and are not
   observed. The ABI model derives offsets and access bounds from the PIR
   signature independently of the lowering. It permits whole scalar or
-  wide limb loads and bounded output accesses at static offsets. Scratch
-  accesses must fit the allocation reported by the compiler. Every scratch
-  byte read must have been written by the same function. For loads through
-  a selected address, the model checks both alternatives at load time.
+  wide limb loads and bounded output accesses at static offsets. Reads
+  from read-only data symbols use the bytes captured from the compiler.
+  The model checks accesses against each symbol's size and rejects stores
+  to these addresses. Scratch accesses must fit the allocation reported
+  by the compiler. Every scratch byte read must have been written by the
+  same function. For loads through a selected address, the model checks
+  both alternatives at load time.
   Stores through selected addresses are unsupported. The straight-line
   executor models constant-size `memmove` by reading the full source before
   any write. It rejects other calls, context accesses, branches and
