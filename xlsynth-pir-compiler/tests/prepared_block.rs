@@ -235,6 +235,46 @@ top block dut(clk: clock, d: bits[1], out: bits[1]) {
 }
 
 #[test]
+fn wide_registers_swap_only_on_successful_edges() {
+    let source = r#"package design
+top block dut(clk: clock, ok: bits[1], out: bits[65]) {
+  reg a(bits[65])
+  reg b(bits[65])
+  ok: bits[1] = input_port(name=ok, id=1)
+  a: bits[65] = register_read(register=a, id=2)
+  b: bits[65] = register_read(register=b, id=3)
+  out: () = output_port(a, name=out, id=4)
+  wa: () = register_write(b, register=a, id=5)
+  wb: () = register_write(a, register=b, id=6)
+  t: token = after_all(id=7)
+  check: token = assert(t, ok, message="bad edge", id=8)
+}"#;
+    let package = Parser::new(source).parse_and_validate_package().unwrap();
+    let code = CompiledBlock::compile(&package, "dut").unwrap();
+    let a = IrValue::parse_typed("bits[65]:0x10000000000000001").unwrap();
+    let b = IrValue::make_ubits(65, 2).unwrap();
+    let initial = RegisterInit::Supplied(vec![a.clone(), b.clone()]);
+    let mut instance = code.prepare_instance(initial).unwrap();
+    let saved = instance.snapshot().unwrap();
+    let ok = [IrValue::bool(true)];
+
+    instance.tick(&ok).unwrap();
+    assert_eq!(instance.output(0).unwrap(), a);
+    instance.settle(&ok).unwrap();
+    assert_eq!(instance.output(0).unwrap(), b);
+    assert!(instance.tick(&[IrValue::bool(false)]).is_err());
+    assert_eq!(
+        instance.snapshot().unwrap().values(),
+        [b.clone(), a.clone()]
+    );
+
+    instance.restore(&saved).unwrap();
+    instance.tick(&ok).unwrap();
+    assert_eq!(instance.output(0).unwrap(), a);
+    assert_eq!(instance.snapshot().unwrap().values(), [b, a]);
+}
+
+#[test]
 fn marked_child_read_clamps_during_settle_and_tick() {
     let package = Parser::new(test_fixtures::CHILD_BOUNDS)
         .parse_and_validate_package()
