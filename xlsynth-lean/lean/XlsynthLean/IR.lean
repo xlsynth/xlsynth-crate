@@ -27,6 +27,17 @@ theorem run_project (step : σ → ι → σ) (childStep : τ → κ → τ)
     exact (edge (run step initial xs t) (xs t)).trans
       (congrArg (fun q => childStep q (input (run step initial xs t) (xs t))) ih)
 
+/-- A group of local computations in one exported function. The input and
+output carry exactly the wires needed by later groups. Projecting the function
+inside a composition exposes its body to simplification under the input binder. -/
+structure Segment (α β : Type) where
+  run : α → β
+
+/-- Compose adjacent groups. Each child has its own input binder, so rewriting
+can simplify both bodies without substituting intermediate wire values. -/
+def joinAt {α β γ : Type} (x : α) (parts : (α → β) × (β → γ)) : γ :=
+  parts.2 (parts.1 x)
+
 /-- The LSB-first bit layout used at the evaluator boundary and by aggregate one-hot select. -/
 class Packed (α : Type) where
   width : Nat
@@ -56,9 +67,22 @@ instance [a : Packed α] [b : Packed β] : Packed (α × β) where
   pack := packProd a b
   unpack := unpackProd a b
 
+/-- Halve the array `depth` times so only the top few shifts approach
+    the full result width. This performs `2 ^ depth` leaf folds, even
+    on an empty array. Use `Packed.pack` on vectors to choose the depth
+    from the element count. Lower indices occupy the low bits. -/
+def packArray (width : Nat) (pack : α → Nat) : (depth : Nat) → Array α → Nat
+  | 0, xs => xs.foldr (fun x acc => (acc <<< width) ||| pack x) 0
+  | depth + 1, xs =>
+    let lo := xs.extract 0 (xs.size / 2)
+    let hi := xs.extract (xs.size / 2) xs.size
+    (packArray width pack depth hi <<< (lo.size * width)) ||| packArray width pack depth lo
+
 instance [a : Packed α] : Packed (Vector α n) where
   width := n * a.width
-  pack xs := xs.foldr (fun x acc => (acc <<< a.width) ||| a.pack x) 0
+  -- Splitting short vectors costs more than it saves. Start at 256
+  -- elements and halve larger ranges into leaves of 128 to 256 elements.
+  pack xs := packArray a.width a.pack (n / 128).log2 xs.toArray
   unpack x := Vector.ofFn fun i => a.unpack (x >>> (i.val * a.width))
 
 /-- Signed XLS division saturates according to the dividend when dividing by zero. -/

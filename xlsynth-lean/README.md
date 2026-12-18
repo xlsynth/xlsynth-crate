@@ -681,11 +681,70 @@ positional XLS arguments and equates the complete return values. Both parameter
 and result types must match, including array lengths, tuple nesting and bit widths.
 Parameter names may differ. For nullary functions the target is equality of the results.
 
-Proof preparation calls `export_ir_function` for each side. The generated
-function body binds each intermediate with a local `let`, so evaluation and
-proof use the same model. Proofs that unfolded a generated declaration such
-as `Generated.Lhs.ir_stage.n12` need to unfold the enclosing function or
-use `xls_cut` to reason about a helper call.
+Proof preparation calls `export_ir_function` for each side. Execution and
+proof use the same executable Lean model. For large XLS functions, the
+exporter splits the calculation into smaller typed definitions. Each
+definition accepts the inputs it needs and returns values used later.
+Groups that match exactly can reuse a definition. Each application retains
+its own arguments. For short functions that would pass many intermediate
+values between definitions, the exporter keeps those values local. It can
+group the local bindings into several Lean elaboration steps within the
+same definition.
+
+A pure function might compute thousands of words before using any of
+them. The exporter can interleave those calculations with their consumers
+if doing so keeps the number of live intermediate values within a single
+group's usual width. For example, a running sum can consume each word
+as soon as it is computed. This avoids passing a large product of saved
+words between definitions. Calls and other observable operations keep
+their existing order.
+
+A checked proof establishes a property of the generated Lean function.
+Applying that result to the original XLS implementation relies on the
+Rust exporter connecting the groups correctly. For example, swapping two
+wires of the same width could produce a function that typechecks but
+computes the wrong answer.
+
+When updating the exporter, regenerate prepared targets and rebuild their
+imports together. Existing proofs may need changes, particularly if they
+depend on generated names or the order of local `let` bindings. Compatibility
+with previously generated targets is not guaranteed.
+
+To inspect one fully applied, named XLS function, import
+`XlsynthLean.IRDecompose` and select the application with Lean's `conv`
+tactic. If the right side of an equality is `Generated.Rhs.eval x y`, write
+
+```lean
+  conv =>
+    rhs
+    xls_open
+```
+
+`xls_open` exposes the function's groups as local `let` bindings, following
+each application with its actual arguments. Calls to other XLS functions
+remain folded. Lean checks that the exposed expression is definitionally
+equal to the selected application. The command may close the goal on its own.
+
+If the next step would substitute all the local values, do that while
+opening the function.
+
+```lean
+  conv => lhs; xls_open zeta
+```
+
+For example, a body `let t := helper x; t + t` becomes
+`helper x + helper x`. The call to `helper` stays folded. This also
+substitutes explicit lets inside the arguments. Local definitions in
+the surrounding proof stay folded.
+
+The order matters for large functions. Running `zeta` after `xls_open`
+leaves an intermediate step through the full chain of lets. Lean can
+exceed its recursion limit checking that step. `xls_open zeta` lets
+Lean check the change directly. Use plain `xls_open` when the names
+or the shared intermediate values help with the proof.
+
+Use `xls_cut` when a proof can proceed from a helper's contract without
+opening its implementation.
 
 See [Writing Lean proofs](#writing-lean-proofs) for guidance on choosing tactics.
 
@@ -710,6 +769,11 @@ selected theorem by its qualified name. The final verifier uses the original
 compiled target to check the theorem, its defining module, and the wrapper's
 reference to it. See the [equivalence proof audit](#equivalence-proof-audit)
 for allowed assumptions and the IR option to reject native checks.
+
+Vector packing combines ranges of elements, with index zero in the low
+bits as before. Proofs that relied on reducing `Packed.pack` directly to
+a fold may need to import `XlsynthLean.IRProof` and use
+`rw [XlsynthLean.IR.pack_vector_eq_foldr]`.
 
 Import `XlsynthLean.IRProof` for selector and shift lemmas and the
 `ir_bv_normalize` tactic, which introduces hypotheses and rewrites common
@@ -770,8 +834,9 @@ directory automatically.
 Try `xls_kernel_rfl` when `rfl` is slow on two large circuit expressions that
 compute the same term by unfolding definitions. It asks the kernel to compare
 the two sides directly, then supplies a reflexivity proof. It requires an
-equality with no unresolved metavariables. A mismatch fails immediately, so
-another tactic can use a hypothesis or rewrite the goal.
+equality with no unresolved metavariables. If the kernel finds a mismatch,
+the tactic reports it so `first` can try another tactic. The comparison
+itself can be expensive.
 
 ```lean
 import XlsynthTactics.KernelRfl
@@ -782,6 +847,17 @@ example (a b : BitVec 8) (h : a = b) : a = b := by
 
 The [examples](tests/fixtures/KernelRflExamples.lean) include the passthrough
 proof and cases where the tactic leaves the goal for another tactic.
+
+After regenerating a model,
+`theorem model_eq : New.eval = Old.eval := rfl` can hit the recursion
+limit. Lean can check the equality and still exceed the limit while
+registering the theorem for `dsimp`. Try `:= by rfl` first. If the
+comparison itself hits the recursion limit, try
+`:= by xls_kernel_rfl`.
+
+Both tactic forms skip the registration. If `dsimp only [model_eq]`
+stops rewriting a goal like `P New.eval` in a client proof, use
+`rw [model_eq]` to get `P Old.eval`.
 
 ### Following a single bit through a packed word
 
@@ -829,8 +905,9 @@ order and states a proposition about its result, which can be a bit vector,
 tuple, or array. The optional `expect` checks the number of reachable direct
 calls. Without `as`, result names start with `cut`. To compose multiple levels
 of the call graph, prove a stage contract
-and use it in its caller. `xls_unfold helper` expands the helper's own
-reachable SSA nodes while preserving calls to other functions.
+and use it in its caller. `xls_unfold helper` simplifies using the named
+definition. To inspect the helper's groups, select its fully applied call
+with `conv` and run `xls_open`.
 
 Lean metaprograms that used `exportedNodes` or the declaration names in
 `CallSlice.downstream` can inspect local expressions inside a callback. For example,

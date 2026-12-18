@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "lean-tests")]
+use std::fmt::Write as _;
 use std::fs;
 #[cfg(feature = "lean-tests")]
 use std::path::PathBuf;
@@ -501,26 +503,215 @@ fn factors_repeated_helper_calls_with_pointwise_contracts() {
 #[cfg(feature = "lean-tests")]
 #[test]
 fn preserves_distinct_calls_with_identical_operands_and_shared_uses() {
-    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
-    let pkg = Parser::new(include_str!("fixtures/decomposition/duplicates.ir"))
-        .parse_and_validate_package()
+    check_duplicate_calls(include_str!("fixtures/decomposition/duplicates.ir"));
+}
+
+// Verifies: The same proof works across separate definitions and against a
+// short function. Only the two reachable calls should appear in the cut.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_identical_calls_across_a_group_boundary() {
+    check_call_boundary(
+        include_str!("fixtures/decomposition/duplicates.ir"),
+        check_duplicate_calls,
+    );
+}
+
+// Reusing the first call's arguments or exchanging the two cut results
+// changes the ordered pair. Check each result for all inputs and run it too.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_reversed_arguments_across_a_group_boundary() {
+    let ir = r#"package differences
+fn negate(x: bits[8] id=1) -> bits[8] { ret v: bits[8] = neg(x, id=2) }
+fn helper(a: bits[8] id=3, b: bits[8] id=4) -> bits[8] {
+  ret v: bits[8] = sub(a, b, id=5)
+}
+top fn both(x: bits[8] id=6, y: bits[8] id=7) -> (bits[8], bits[8]) {
+  first: bits[8] = invoke(x, y, to_apply=helper, id=8)
+  second: bits[8] = invoke(y, x, to_apply=helper, id=9)
+  ret pair: (bits[8], bits[8]) = tuple(first, second, id=10)
+}
+"#;
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+private theorem difference (a b : BitVec 8) : Generated.Lhs.ir_helper a b = a - b := rfl
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_cut (Generated.Lhs.eval x y) at Generated.Lhs.ir_helper using difference as r expect 2
+  change (r0, r1, ()) = (x - y, y - x, ())
+  rw [r0_spec, r1_spec]
+
+#guard Generated.Lhs.eval 9 4 == (5, 251, ())
+"#;
+    check_call_boundary(ir, |lhs| {
+        check_model_equivalence(lhs, ir, proof, "equivalent")
+    });
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_call_boundary(ir: &str, prove: impl FnOnce(&str) -> String) {
+    // Put the live calls at bindings 192 and 193. Pad with a different
+    // callee so only those two bindings can satisfy the boundary check.
+    let mut padding = String::new();
+    for id in 100..291 {
+        writeln!(
+            padding,
+            "  unused{id}: bits[8] = invoke(x, to_apply=negate, id={id})"
+        )
         .unwrap();
+    }
+    let lhs = ir.replace("  first:", &format!("{padding}  first:"));
+    let model = prove(&lhs);
+    let groups_with_helper = model
+        .split("def xls_segment_")
+        .skip(1)
+        .filter(|body| body.contains("ir_helper"))
+        .count();
+    assert_eq!(
+        groups_with_helper, 2,
+        "expected the calls in separate definitions"
+    );
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_duplicate_calls(lhs: &str) -> String {
+    check_model_equivalence(
+        lhs,
+        include_str!("fixtures/decomposition/duplicates.ir"),
+        include_str!("fixtures/decomposition/DuplicateProof.lean"),
+        "DuplicateProof.equivalent",
+    )
+}
+
+// A cut can leave the additions folded. Inspection must expose every use
+// of the helper result, including the additions inside the recurrence.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn inspects_each_operation_after_a_helper_call() {
+    let mut ir = String::from(
+        "package p\n\
+         fn helper(x: bits[8] id=1) -> bits[8] { ret v: bits[8] = not(x, id=2) }\n\
+         top fn stage(x: bits[8] id=3) -> bits[8] {\n\
+           a4: bits[8] = invoke(x, to_apply=helper, id=4)\n",
+    );
+    for id in 5..=69 {
+        let ret = if id == 69 { "ret " } else { "" };
+        writeln!(ir, "  {ret}a{id}: bits[8] = add(a{}, x, id={id})", id - 1).unwrap();
+    }
+    ir.push_str("}\n");
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+open Lean Meta Elab Tactic
+
+theorem inspected : Target.Equivalent := by
+  intro x
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``Generated.Lhs.ir_helper fun s => do
+      unless s.calls.size == 1 && s.downstream.size == 65 do
+        throwError "expected one helper call and 65 downstream additions"
+  rfl
+"#;
+    let model = check_model_equivalence(&ir, &ir, proof, "inspected");
+    assert!(model.contains("ir_stage.chain_1"));
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_model_equivalence(lhs: &str, rhs: &str, proof: &str, theorem: &str) -> String {
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    let lhs = Parser::new(lhs).parse_and_validate_package().unwrap();
+    let rhs = Parser::new(rhs).parse_and_validate_package().unwrap();
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("target");
-    prepare_ir_function_equivalence_target(&pkg, None, &pkg, None)
+    prepare_ir_function_equivalence_target(&lhs, None, &rhs, None)
         .unwrap()
         .write_to(&target)
         .unwrap();
     let sources = LeanIrProofSources {
         root: root.path().into(),
-        module: root.path().join("DuplicateProof.lean"),
-        theorem: LeanTheoremName::new("DuplicateProof.equivalent").unwrap(),
+        module: root.path().join("Inspection.lean"),
+        theorem: LeanTheoremName::new(theorem).unwrap(),
         modules: vec![],
     };
+    fs::write(&sources.module, proof).unwrap();
+    run_ir_function_equivalence_proof(&lean, &target, &sources, &root.path().join("work")).unwrap();
+    fs::read_to_string(target.join("Generated/Lhs.lean")).unwrap()
+}
+
+// Verifies: Opening a partitioned selection exposes the same calculation
+// as a short function sharing its literals. The period of three differs from
+// the 32-entry chunk size, so swapping adjacent pieces changes the result.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn opens_a_selection_built_across_groups() {
+    let lookup = |shared: bool| {
+        let mut ir = String::from("package p\ntop fn lookup(i: bits[8] id=1) -> bits[8] {\n");
+        let literals = if shared { 3 } else { 65 };
+        for i in 0..literals {
+            writeln!(
+                ir,
+                "  v{i}: bits[8] = literal(value={}, id={})",
+                i % 3,
+                i + 2
+            )
+            .unwrap();
+        }
+        let cases = (0..65)
+            .map(|i| format!("v{}", i % literals))
+            .collect::<Vec<_>>()
+            .join(", ");
+        writeln!(
+            ir,
+            "  ret out: bits[8] = sel(i, cases=[{cases}], default=v2, id=80)\n}}"
+        )
+        .unwrap();
+        Parser::new(&ir).parse_and_validate_package().unwrap()
+    };
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    prepare_ir_function_equivalence_target(&lookup(false), None, &lookup(true), None)
+        .unwrap()
+        .write_to(&target)
+        .unwrap();
+    let model = fs::read_to_string(target.join("Generated/Lhs.lean")).unwrap();
+    assert!(model.contains("IR.joinAt"));
+    let module = root.path().join("Selection.lean");
     fs::write(
-        &sources.module,
-        include_str!("fixtures/decomposition/DuplicateProof.lean"),
+        &module,
+        r#"import Target
+import XlsynthLean.IRDecompose
+
+#guard (List.range 256).all fun i =>
+  Generated.Lhs.eval (BitVec.ofNat 8 i) == BitVec.ofNat 8 (if i < 65 then i % 3 else 2)
+
+private def twice (i : BitVec 8) :=
+  let v := Generated.Lhs.eval i
+  v + v
+
+example (i j : BitVec 8) (h : Generated.Lhs.eval i = Generated.Lhs.eval j) :
+    twice (let k := i; k) = twice j := by
+  conv => lhs; xls_open zeta
+  conv => rhs; xls_open
+  guard_target =ₛ Generated.Lhs.eval i + Generated.Lhs.eval i =
+    (let v := Generated.Lhs.eval j; v + v)
+  rw [h]
+
+theorem selections_agree : Target.Equivalent := by
+  intro i
+  conv => lhs; xls_open
+  rfl
+"#,
     )
     .unwrap();
-    run_ir_function_equivalence_proof(&lean, &target, &sources, &root.path().join("work")).unwrap();
+    let proof = LeanIrProofSources {
+        root: root.path().into(),
+        module,
+        theorem: LeanTheoremName::new("selections_agree").unwrap(),
+        modules: vec![],
+    };
+    let lean = PathBuf::from(std::env::var_os("XLSYNTH_LEAN").expect("set XLSYNTH_LEAN"));
+    run_ir_function_equivalence_proof(&lean, &target, &proof, &root.path().join("work")).unwrap();
 }

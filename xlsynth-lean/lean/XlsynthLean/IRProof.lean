@@ -9,6 +9,46 @@ import Lean.Meta.Native
 
 namespace XlsynthLean.IR
 
+section
+
+variable {α : Type}
+private def packFold (w : Nat) (pack : α → Nat) (xs : Array α) : Nat :=
+  xs.foldr (fun x acc => (acc <<< w) ||| pack x) 0
+
+-- The extra accumulator can overlap the encoded elements. Use OR throughout.
+private theorem foldWithHigh (w : Nat) (pack : α → Nat) (high : Nat) (xs : List α) :
+    xs.foldr (fun x acc => (acc <<< w) ||| pack x) high =
+      (high <<< (xs.length * w)) ||| xs.foldr (fun x acc => (acc <<< w) ||| pack x) 0 := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.foldr_cons, ih, List.length_cons, Nat.add_mul, Nat.one_mul,
+      Nat.shiftLeft_add, Nat.shiftLeft_or_distrib, Nat.or_assoc]
+
+private theorem packAppend (w : Nat) (pack : α → Nat) (lo hi : Array α) :
+    packFold w pack (lo ++ hi) = (packFold w pack hi <<< (lo.size * w)) ||| packFold w pack lo := by
+  unfold packFold
+  rw [Array.foldr_append]
+  simpa only [Array.foldr_toList, Array.length_toList] using
+    foldWithHigh w pack (hi.foldr (fun x acc => (acc <<< w) ||| pack x) 0) lo.toList
+
+private theorem packArray_eq_fold (w : Nat) (pack : α → Nat) (depth : Nat) (xs : Array α) :
+    packArray w pack depth xs = packFold w pack xs := by
+  induction depth generalizing xs with
+  | zero => rfl
+  | succ k ih =>
+    rw [packArray]
+    rw [ih, ih, ← packAppend, Array.extract_append_extract, Nat.zero_min,
+      Nat.max_eq_right (Nat.div_le_self xs.size 2), Array.extract_size]
+
+/-- Rewrite vector packing as the element-by-element fold, even for encodings
+    with bits beyond the declared width. -/
+theorem pack_vector_eq_foldr [a : Packed α] {n : Nat} (xs : Vector α n) :
+    Packed.pack xs = xs.foldr (fun x acc => (acc <<< a.width) ||| a.pack x) 0 :=
+  packArray_eq_fold a.width a.pack _ xs.toArray
+
+end
+
 open Lean in
 /-- Follow bare constant abbreviations, including the exported `eval` and user aliases.
     Return the first name that cannot be followed and the aliases visited, outermost first.

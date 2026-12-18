@@ -7,7 +7,7 @@ use std::{fmt::Write as _, path::PathBuf, sync::OnceLock};
 use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
 use xlsynth_lean::{LeanError, LeanModuleName, export_ir_function};
 #[cfg(feature = "lean-tests")]
-use xlsynth_lean::{LeanEvaluator, LeanFunctionInputs};
+use xlsynth_lean::{LeanEvaluator, LeanFunction, LeanFunctionInputs};
 use xlsynth_pir::ir_parser::Parser;
 #[cfg(feature = "lean-tests")]
 use xlsynth_pir::{
@@ -102,6 +102,11 @@ fn evaluator() -> &'static LeanEvaluator {
 /// Runs the real Lean module against the original, unmodified PIR function.
 #[cfg(feature = "lean-tests")]
 fn check_differential(ir: &str) {
+    check_differential_with_inputs(ir, &[]);
+}
+
+#[cfg(feature = "lean-tests")]
+fn check_differential_with_inputs(ir: &str, extra: &[Vec<IrValue>]) -> LeanFunction {
     let pkg = Parser::new(ir).parse_and_validate_package().unwrap();
     let top = pkg.get_top_fn().unwrap();
     let f = export_ir_function(
@@ -113,6 +118,7 @@ fn check_differential(ir: &str) {
     let mut inputs = generate_argument_sets_from_seed(top, 0x51cafe, 64);
     inputs.push(generate_pattern_arguments(top, BitValuePattern::Zero));
     inputs.push(generate_pattern_arguments(top, BitValuePattern::AllOnes));
+    inputs.extend_from_slice(extra);
     let results = evaluator()
         .eval_ir_function_batch(&f, &inputs)
         .unwrap_or_else(|e| panic!("{e}\n{}", f.lean_source()));
@@ -123,6 +129,7 @@ fn check_differential(ir: &str) {
         };
         assert_eq!(actual, expected.value, "{ir}\n{args:?}");
     }
+    f
 }
 
 #[cfg(feature = "lean-tests")]
@@ -219,14 +226,108 @@ top fn divide(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
 
 #[cfg(feature = "lean-tests")]
 #[test]
-fn evaluates_a_thousand_shared_additions() {
-    let mut ir = String::from("package depth\ntop fn main(n1: bits[8] id=1) -> bits[8] {\n");
-    for i in 2..=1025 {
-        let prefix = if i == 1025 { "ret " } else { "" };
-        writeln!(ir, "  {prefix}n{i}: bits[8] = add(n{}, n1, id={i})", i - 1).unwrap();
+fn evaluates_a_long_chain_of_shared_additions() {
+    // A long chain must compile under Lean's defaults. At 16 bits,
+    // dropping any whole subtree changes the answer for an odd input.
+    const LAST_ID: usize = 1 + 5120;
+    let mut ir = String::from("package depth\ntop fn main(n1: bits[16] id=1) -> bits[16] {\n");
+    for i in 2..=LAST_ID {
+        let prefix = if i == LAST_ID { "ret " } else { "" };
+        writeln!(ir, "  {prefix}n{i}: bits[16] = add(n{}, n1, id={i})", i - 1).unwrap();
     }
     ir.push_str("}\n");
     check_differential(&ir);
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn evaluates_a_short_function_with_thousands_of_selector_cases() {
+    // Each group needs a value from the preceding group. The selector uses
+    // all four groups and a flat case literal exceeds Lean's recursion limit.
+    const WORDS: usize = 193;
+    let mut ir = String::from(
+        "package arms\ntop fn main(x: bits[13] id=1, y: bits[13] id=2) -> bits[13] {\n",
+    );
+    let mut previous = String::from("x");
+    for i in 0..WORDS {
+        writeln!(ir, "  w{i}: bits[13] = add({previous}, y, id={})", i + 3).unwrap();
+        previous = format!("w{i}");
+    }
+    let cases = (0..8191)
+        .map(|i| format!("w{}", (i * 71 + 3) % WORDS))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(
+        ir,
+        "  ret result: bits[13] = sel(x, cases=[{cases}], default=y, id={})\n}}",
+        WORDS + 3
+    )
+    .unwrap();
+    // These first four indices select w3, w81, w152 and w192.
+    let inputs = [0, 31, 32, 38, 8190, 8191].map(|index| {
+        vec![
+            IrValue::make_ubits(13, index).unwrap(),
+            IrValue::make_ubits(13, 1).unwrap(),
+        ]
+    });
+    check_differential_with_inputs(&ir, &inputs);
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn evaluates_exhaustive_selector_and_masked_selectors_across_pieces() {
+    // With 64 distinct values the selectors are in the next group. The
+    // exhaustive lookup still needs its last value as a separate fallback.
+    // With two alternating values the same 64-entry tables are local.
+    for distinct in [64, 2] {
+        let mut ir = String::from(
+            "package arms\ntop fn pick(i: bits[6] id=1, s: bits[64] id=2) -> (bits[8], bits[8], bits[8]) {\n",
+        );
+        for i in 0..distinct {
+            let value = if distinct == 64 { (i + 34) % 64 } else { i + 1 };
+            writeln!(ir, "  w{i}: bits[8] = literal(value={value}, id={})", i + 3).unwrap();
+        }
+        let mut wires = (0..64)
+            .map(|i| format!("w{}", i % distinct))
+            .collect::<Vec<_>>();
+        let cases = wires.join(", ");
+        wires.swap(31, 32);
+        let priority = wires.join(", ");
+        writeln!(
+            ir,
+            "  indexed: bits[8] = sel(i, cases=[{cases}], id=67)\n\
+               first: bits[8] = priority_sel(s, cases=[{priority}], default=w0, id=68)\n\
+               merged: bits[8] = one_hot_sel(s, cases=[{cases}], id=69)\n\
+               ret out: (bits[8], bits[8], bits[8]) = tuple(indexed, first, merged, id=70)\n}}"
+        )
+        .unwrap();
+        // Bits 31 and 32 distinguish the two orders across the piece
+        // boundary. With both set, priority returns 2 in the segmented
+        // model and one-hot combines 1 and 2 into 3.
+        let inputs = [
+            (0, 0),
+            (31, 1 << 31),
+            (32, 1 << 32),
+            (31, 3 << 31),
+            (63, 1 << 63),
+        ]
+        .map(|(i, mask)| {
+            vec![
+                IrValue::make_ubits(6, i).unwrap(),
+                IrValue::make_ubits(64, mask).unwrap(),
+            ]
+        });
+        let model = check_differential_with_inputs(&ir, &inputs);
+        let table = if distinct == 64 {
+            // Two pieces per ordered list. Indexed and one-hot share a
+            // producer, but all three selectors consume their own table.
+            assert_eq!(model.lean_source().matches(":: tail").count(), 4);
+            "List.toArray"
+        } else {
+            "Array.append"
+        };
+        assert_eq!(model.lean_source().matches(table).count(), 3);
+    }
 }
 
 #[cfg(feature = "lean-tests")]
@@ -265,6 +366,37 @@ fn evaluates_wide_nary_operations_and_arrays() {
     check_differential(&format!(
         "package wide_literal\ntop fn entry() -> bits[8][1025] {{\n  ret result: bits[8][1025] = literal(value=[{values}], id=1)\n}}"
     ));
+}
+
+#[cfg(feature = "lean-tests")]
+#[test]
+fn evaluates_nested_array_pieces_in_element_order() {
+    // The last part of each array is ready first. The original row is
+    // still needed after the update, including for out-of-bounds indices.
+    let mut ir = String::from(
+        "package nested\ntop fn f(x: bits[8] id=1, i: bits[7] id=2, j: bits[7] id=3) -> (bits[8][65], bits[8][65]) {\n",
+    );
+    let mut words = vec!["x".to_owned()];
+    for n in 1..65 {
+        let prev = &words[n - 1];
+        writeln!(ir, "w{n}: bits[8] = add({prev}, x, id={})", n + 3).unwrap();
+        words.push(format!("w{n}"));
+    }
+    words.reverse();
+    let words = words.join(", ");
+    let first = ["changed"; 32].join(", ");
+    let last = ["row"; 33].join(", ");
+    writeln!(
+        ir,
+        "row: bits[8][65] = array({words}, id=68)
+  changed: bits[8][65] = array_update(row, x, indices=[i], id=69)
+  rows: bits[8][65][65] = array({first}, {last}, id=70)
+  selected: bits[8][65] = array_index(rows, indices=[j], id=71)
+  ret result: (bits[8][65], bits[8][65]) = tuple(row, selected, id=72)
+}}"
+    )
+    .unwrap();
+    check_differential(&ir);
 }
 
 #[cfg(feature = "lean-tests")]

@@ -1719,7 +1719,10 @@ fn checked_helper_bundle(bx: &str, source: &str, paths: &[&Path]) -> Result<Lean
 // Verifies: Both models return 74 with counted-loop calls in separate leaves.
 // Catches: A cut that drops a helper call or passes the wrong argument.
 #[test]
-#[ignore = "requires matching XLS DSO and XLSYNTH_LEAN pointing to Lean 4.34.1"]
+#[cfg_attr(
+    not(feature = "lean-tests"),
+    ignore = "requires lean-tests, XLSYNTH_LEAN and a matching XLS library"
+)]
 fn segmented_block_calls_a_counted_loop_helper() -> Result<()> {
     let helper = "fn fold(x: u8) -> u8 { for (_, acc) in u32:0..u32:3 { acc + u8:1 }(x) }";
     let mut bx = String::from(
