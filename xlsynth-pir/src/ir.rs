@@ -1051,9 +1051,9 @@ pub struct Node {
 
 impl Node {
     /// Replaces an operator, preserving its ID, source positions and any
-    /// user-assigned name. Explicit operator.<id> names follow the new
+    /// user-assigned name. Explicit `operator.<id>` names follow the new
     /// operator.
-    pub(crate) fn replace_payload(&mut self, replacement: NodePayload) {
+    pub fn replace_payload(&mut self, replacement: NodePayload) {
         if self
             .name
             .as_deref()
