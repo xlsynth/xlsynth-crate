@@ -15,20 +15,22 @@ mod prepared;
 mod rows;
 pub use prepared::{BlockInputBinding, BlockOutputPort, PreparedBlockInstance};
 
+use std::collections::HashMap;
 use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
-    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockRegisterSource,
-    BlockState, PreparedBlock, RegisterInit, simplify_wiring,
+    BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
+    BlockEvalPlan, BlockRegisterSource, BlockState, RegisterInit, simplify_graph_wiring,
+    simplify_wiring,
 };
-use xlsynth_pir::ir::Package;
+use xlsynth_pir::ir::{self, NodeRef, Package, Type};
 use xlsynth_pir::ir_eval;
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
-use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
+use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::{
-    AssumptionFailureKind, CompilerError, ExecutionOptions, ExecutionResult, NodeSchedule,
-    PirFunctionCompiler,
+    AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
+    NativeValueLayout, NodeSchedule, PirFunctionCompiler,
 };
 
 /// An error preparing or evaluating a block, or compiling or calling native
@@ -41,36 +43,97 @@ pub enum CompiledBlockError {
     Compiler(#[from] CompilerError),
 }
 
+/// Native output locations keyed by their producing nodes. A single value
+/// can feed multiple ports and register writes, including overlapping uses.
+pub(super) struct Cycle {
+    pub(super) graph: BlockEvalGraph,
+    pub(super) result_layout: NativeValueLayout,
+    pub(super) stores: HashMap<NodeRef, Vec<usize>>,
+}
+
+impl Cycle {
+    /// Assign disjoint result slots in interface order. No tuple is created
+    /// in the graph and none of the producers must be kept alive until exit.
+    fn new(graph: BlockEvalGraph) -> Result<Self, CompilerError> {
+        let types = graph
+            .results
+            .iter()
+            .map(|&r| Box::new(graph.get_node_ty(r).clone()))
+            .collect();
+        let result_layout = NativeValueLayout::from_type(&Type::Tuple(types))?;
+        let NativeValueLayout::Tuple { fields, .. } = &result_layout else {
+            unreachable!("constructed tuple layout")
+        };
+        let mut stores = HashMap::<_, Vec<_>>::new();
+        for (&source, field) in graph.results.iter().zip(fields) {
+            stores.entry(source).or_default().push(field.offset);
+        }
+        Ok(Self {
+            graph,
+            result_layout,
+            stores,
+        })
+    }
+}
+
+/// Retain the ordinary PIR functions needed by this graph in dependency order.
+fn callees(package: &Package, graph: &ir::NodeGraph) -> Result<Package, CompilerError> {
+    let names = direct_function_references(graph)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let functions = reachable_functions_in_dependency_order(package, &names)
+        .map_err(CompilerError::InvalidFunction)?;
+    Ok(Package {
+        name: package.name.clone(),
+        file_table: package.file_table.clone(),
+        members: functions
+            .into_iter()
+            .map(|f| ir::PackageMember::Function(f.clone()))
+            .collect(),
+        top: None,
+    })
+}
+
 /// A validated cycle plan and its reachable functions, ready for JIT
 /// compilation.
 pub struct BlockCompilation {
-    plan: PreparedBlock,
+    plan: BlockEvalPlan<BlockEvalGraph>,
     package: Package,
 }
 
 impl BlockCompilation {
-    /// Projects the named block and packages the functions called during a
-    /// clock.
+    /// Resolve hierarchy wiring while preserving independent block sinks.
     pub fn prepare(package: &Package, top: &str) -> Result<Self, CompiledBlockError> {
-        let plan = PreparedBlock::prepare(package, top)?;
-        let package = package_with_reachable_callees(package, plan.function())
-            .map_err(CompilerError::InvalidFunction)?;
-        verify_package(&package).map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+        let plan = BlockEvalPlan::<BlockEvalGraph>::prepare_graph(package, top)?;
+        let package = callees(package, &plan.graph().graph)?;
         Ok(Self { plan, package })
     }
 
     /// Generates executable code for the previously prepared block and its
     /// callees.
     pub fn compile(mut self) -> Result<CompiledBlock, CompiledBlockError> {
-        let cycle = self
-            .package
-            .get_top_fn_mut()
-            .expect("prepared cycle function");
-        let rows = rows::project(&self.plan, cycle);
+        let mut graph = self.plan.graph().clone();
+        let rows = rows::project(&self.plan, &mut graph);
         self.package.for_each_fn_mut(simplify_wiring);
-        let compiler = PirFunctionCompiler::compile_functions(
+        simplify_graph_wiring(&mut graph.graph, &mut graph.results);
+        if crate::batch::SUPPORTED
+            && let Some(mapping) = xlsynth_pir::ir_form_maps::form_maps_in_graph(
+                &mut self.package,
+                &mut graph.graph,
+                std::iter::empty(),
+                crate::batch::LANES,
+                crate::batch::eligible,
+            )
+            .map_err(CompilerError::InvalidFunction)?
+        {
+            for r in graph.params.iter_mut().chain(&mut graph.results) {
+                *r = mapping[r.index];
+            }
+        }
+        let cycle = Cycle::new(graph)?;
+        let compiler = PirFunctionCompiler::compile_body(
             Some(&self.package),
-            self.package.get_top_fn().expect("prepared cycle function"),
+            Body::Block(&cycle),
             NodeSchedule::Interpreter,
         )?;
         Ok(CompiledBlock {
@@ -84,7 +147,7 @@ impl BlockCompilation {
 
 /// Native code and interface shared by independent simulations of one block.
 pub struct CompiledBlock {
-    plan: PreparedBlock,
+    plan: BlockEvalPlan<BlockEvalGraph>,
     compiler: PirFunctionCompiler,
     rows: Vec<Option<Box<rows::Write>>>,
     fixed_writes: Option<Vec<BlockRegisterSource<'static>>>,

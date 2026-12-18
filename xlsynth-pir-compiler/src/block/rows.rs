@@ -2,8 +2,8 @@
 
 //! Sample array write operands and commit them after the edge succeeds.
 
-use xlsynth_pir::block_eval::PreparedBlock;
-use xlsynth_pir::ir::{Fn, NodePayload as P, NodeRef, Type, Unop};
+use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEvalPlan};
+use xlsynth_pir::ir::{NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 
 use super::prepared::Samples;
 use crate::{NativeValueLayout, NativeValueStorage};
@@ -31,12 +31,12 @@ pub(super) struct Index {
 
 /// Each write owns one result field. Reuse it for the first row's data and
 /// append the remaining operands, keeping output and control indices stable.
-pub(super) fn project(plan: &PreparedBlock, cycle: &mut Fn) -> Vec<Option<Box<Write>>> {
-    let f = plan.function();
-    let ret = f.ret_node_ref.expect("prepared cycle has a return value");
-    let P::Tuple(fields) = &mut cycle.get_node_mut(ret).payload else {
-        unreachable!("prepared cycle returns a tuple");
-    };
+pub(super) fn project(
+    plan: &BlockEvalPlan<BlockEvalGraph>,
+    cycle: &mut BlockEvalGraph,
+) -> Vec<Option<Box<Write>>> {
+    let f = &cycle.graph;
+    let fields = &mut cycle.results;
     let mut writes = Vec::new();
     for (old, slot) in plan.register_write_samples() {
         if !matches!(f.get_node(old).ty, Type::Array(_)) {
@@ -66,21 +66,12 @@ pub(super) fn project(plan: &PreparedBlock, cycle: &mut Fn) -> Vec<Option<Box<Wr
             fields.truncate(start);
         }
     }
-    if !writes.is_empty() {
-        cycle.ret_ty = Type::Tuple(
-            fields
-                .iter()
-                .map(|&n| Box::new(f.get_node_ty(n).clone()))
-                .collect(),
-        );
-        cycle.get_node_mut(ret).ty = cycle.ret_ty.clone();
-    }
     writes
 }
 
 /// Project one write, borrowing the unmodified graph for all operand lookups.
 struct Projection<'a> {
-    f: &'a Fn,
+    f: &'a NodeGraph,
     old: NodeRef,
     fields: &'a mut Vec<NodeRef>,
     data_slot: Option<usize>,

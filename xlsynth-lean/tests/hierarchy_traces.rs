@@ -12,7 +12,7 @@ use xlsynth::{IrFunctionJit, IrPackage};
 use xlsynth_lean::{BlockCycleResult, LeanEvaluator, block};
 use xlsynth_pir::{
     IrValue,
-    block_eval::{PreparedBlock, RegisterInit},
+    block_eval::{BlockEvalPlan, RegisterInit},
     ir::{Block, Package},
     ir_parser::Parser,
     libxls_bridge::{value_from_libxls, value_to_libxls},
@@ -33,7 +33,7 @@ fn compare_trace(
     inputs: &[Vec<IrValue>],
     check: impl Fn(usize, &BlockCycleResult, &[String]),
 ) -> Result<()> {
-    let plan = PreparedBlock::prepare(package, &graph.name)?;
+    let plan = BlockEvalPlan::prepare(package, &graph.name)?;
     let mut state = plan.initial_state(RegisterInit::Supplied(initial.to_vec()))?;
     let xls = IrPackage::parse_ir(&format!("package projected\n\n{}", plan.function()), None)?;
     let jit = IrFunctionJit::new(&xls.get_function(&plan.function().name)?)?;
@@ -47,7 +47,7 @@ fn compare_trace(
             .collect::<Result<Vec<_>, _>>()?;
         let mut run = jit.run(&args)?;
         let samples = value_from_libxls(&run.value, &plan.function().ret_ty)?;
-        let cycle = plan.finish_cycle(&state, samples, Default::default())?;
+        let cycle = plan.resolve_cycle_result(&state, samples, Default::default())?;
         for (layout, actual, expected) in [
             (
                 plan.outputs(),

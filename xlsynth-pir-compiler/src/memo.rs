@@ -51,7 +51,7 @@ pub(super) fn plan(
                 .fold(p.result_layout.byte_count(), |sum, layout| {
                     sum.saturating_add(layout.byte_count())
                 });
-            (p.function.name.as_str(), (p.order.len(), bytes))
+            (p.function.name.clone(), (p.order.len(), bytes))
         })
         .collect();
     let cycle = planned.plans.get_mut(top).expect("compiled cycle function");
@@ -105,7 +105,9 @@ pub(super) fn plan(
 /// Event roots include nested calls and loops. Restrict keys and results to
 /// plain bits, so comparisons never read uninitialized aggregate padding.
 fn pure_leaf(p: &PlannedFunction<'_>) -> bool {
-    let f = p.function;
+    let Some(f) = p.function.as_function() else {
+        return false;
+    };
     p.order.len() >= MIN_MAP_NODES
         && !f.params.is_empty()
         && f.ffi_proto().is_none()

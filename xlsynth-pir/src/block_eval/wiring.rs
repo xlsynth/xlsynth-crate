@@ -3,13 +3,13 @@
 //! Specialize combinational wiring in projected block functions.
 
 use crate::IrValue;
-use crate::ir::{Fn, NaryOp, NodePayload as P, NodeRef, Type, Unop};
+use crate::ir::{Fn, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use crate::ir_eval::eval_pure_if_supported;
 use crate::ir_utils::{operands, remap_payload_with};
 use crate::ir_value_utils::ir_bits_to_usize;
 
 /// Evaluate constant expressions such as zero_ext(add(base, stride)).
-fn constant(f: &Fn, n: NodeRef) -> Option<P> {
+fn constant(f: &NodeGraph, n: NodeRef) -> Option<P> {
     let node = f.get_node(n);
     if !matches!(node.ty, Type::Bits(_))
         || !matches!(
@@ -46,7 +46,12 @@ const MAX_CONCAT_PARTS: usize = 512;
 
 /// Find the input that contains the entire slice. Concat operands are MSB
 /// first.
-fn slice_source(f: &Fn, arg: NodeRef, mut start: usize, width: usize) -> Option<(NodeRef, usize)> {
+fn slice_source(
+    f: &NodeGraph,
+    arg: NodeRef,
+    mut start: usize,
+    width: usize,
+) -> Option<(NodeRef, usize)> {
     match &f.get_node(arg).payload {
         P::BitSlice { arg, start: lo, .. } => Some((*arg, start + lo)),
         P::ZeroExt { arg, .. } | P::SignExt { arg, .. } => {
@@ -67,7 +72,7 @@ fn slice_source(f: &Fn, arg: NodeRef, mut start: usize, width: usize) -> Option<
 }
 
 /// A slice covering its entire operand needs no native instruction.
-fn slice(f: &Fn, arg: NodeRef, start: usize, width: usize) -> P {
+fn slice(f: &NodeGraph, arg: NodeRef, start: usize, width: usize) -> P {
     let (arg, start) = slice_source(f, arg, start, width).unwrap_or((arg, start));
     if start == 0 && f.get_node(arg).ty == Type::Bits(width) {
         P::Unop(Unop::Identity, arg)
@@ -79,9 +84,18 @@ fn slice(f: &Fn, arg: NodeRef, start: usize, width: usize) -> P {
 /// Simplify a verified cycle or callee in place, preserving node and event
 /// order.
 pub fn simplify_wiring(f: &mut Fn) {
-    let Some(ret) = f.ret_node_ref else { return };
+    if let Some(ret) = &mut f.ret_node_ref {
+        simplify_graph_wiring(&mut f.graph, std::slice::from_mut(ret));
+    }
+}
+
+/// Specialize wiring and redirect every external use of an eliminated alias.
+/// References in `roots` are updated without changing their order.
+pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
     let mut uses = vec![0usize; f.nodes.len()];
-    uses[ret.index] += 1;
+    for root in roots.iter() {
+        uses[root.index] += 1;
+    }
     for (index, node) in f.nodes.iter().enumerate() {
         for arg in operands(&node.payload) {
             // A new topological sort could reorder independent events.
@@ -145,7 +159,9 @@ pub fn simplify_wiring(f: &mut Fn) {
             f.nodes[n.index].replace_payload(literal);
         }
     }
-    f.ret_node_ref = Some(alias[ret.index]);
+    for root in roots {
+        *root = alias[root.index];
+    }
 }
 
 #[cfg(test)]

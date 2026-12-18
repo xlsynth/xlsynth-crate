@@ -143,7 +143,7 @@ impl Kernels {
         }
         for (body, count) in calls {
             let callee = &planned.plans[body];
-            if !eligible(callee.function) {
+            if !callee.function.as_function().is_some_and(eligible) {
                 continue;
             }
             let (id, mut context) = kernel(module, callee)?;

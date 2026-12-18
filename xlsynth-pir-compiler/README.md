@@ -1,8 +1,12 @@
 # Compiled PIR blocks
 
 `block::CompiledBlock::compile(&package, top)` accepts a parsed or built PIR
-package. It projects the block hierarchy and compiles the cycle function and
-its callees once. Each simulation can then advance independently.
+package. The compiler wires the hierarchy into a single operation graph
+and schedules output ports, register write operands and observable effects
+as independent roots. Input ports and register reads are native sources.
+Each result is written when its producer runs. Multiple ports can share a
+producer, and aggregate results can be built directly in their first
+destination. The PIR interpreter continues to use a cycle function.
 
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to

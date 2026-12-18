@@ -371,9 +371,78 @@ pub struct IrExecutionResult {
     pub events: ExecutionResult,
 }
 
+/// A native compilation unit. A function has one return value. A block has
+/// independent stores that can run as soon as their operands are available.
+#[derive(Clone, Copy)]
+enum Body<'a> {
+    Function(&'a ir::Fn),
+    Block(&'a block::Cycle),
+}
+
+impl std::ops::Deref for Body<'_> {
+    type Target = ir::NodeGraph;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Function(f) => &f.graph,
+            Self::Block(c) => &c.graph.graph,
+        }
+    }
+}
+
+impl<'a> Body<'a> {
+    fn as_function(self) -> Option<&'a ir::Fn> {
+        match self {
+            Self::Function(f) => Some(f),
+            Self::Block(_) => None,
+        }
+    }
+
+    fn return_node(self) -> Option<NodeRef> {
+        self.as_function().and_then(|f| f.ret_node_ref)
+    }
+
+    /// Keep the declared result order even when a producer feeds several ports.
+    fn roots(self) -> impl Iterator<Item = NodeRef> + 'a {
+        let fields: &[NodeRef] = match self {
+            Self::Function(_) => &[],
+            Self::Block(c) => &c.graph.results,
+        };
+        self.return_node().into_iter().chain(fields.iter().copied())
+    }
+
+    fn has_destination(self, n: NodeRef) -> bool {
+        match self {
+            Self::Function(f) => f.ret_node_ref == Some(n),
+            Self::Block(c) => c.stores.contains_key(&n),
+        }
+    }
+
+    fn params(self) -> &'a [NodeRef] {
+        match self {
+            Self::Function(f) => &f.params,
+            Self::Block(c) => &c.graph.params,
+        }
+    }
+
+    fn param_layouts(self) -> Result<Vec<NativeValueLayout>, CompilerError> {
+        self.params()
+            .iter()
+            .map(|&n| NativeValueLayout::from_type(self.get_node_ty(n)))
+            .collect()
+    }
+
+    fn result_layout(self) -> Result<NativeValueLayout, CompilerError> {
+        match self {
+            Self::Function(f) => NativeValueLayout::from_type(&f.ret_ty),
+            Self::Block(c) => Ok(c.result_layout.clone()),
+        }
+    }
+}
+
 /// Per-function lowering work prepared before native code emission.
 struct PlannedFunction<'a> {
-    function: &'a ir::Fn,
+    function: Body<'a>,
     param_layouts: Vec<NativeValueLayout>,
     result_layout: NativeValueLayout,
     order: Vec<NodeRef>,
@@ -501,7 +570,7 @@ impl PirFunctionCompiler {
     /// Declares runtime symbols and reachable functions for host JIT lowering.
     fn jit_module(
         planned: &PlannedFunctions<'_>,
-        top: &ir::Fn,
+        top: Body<'_>,
         schedule: NodeSchedule,
     ) -> Result<(JITModule, BTreeMap<String, FuncId>), CompilerError> {
         let flags = match schedule {
@@ -566,6 +635,16 @@ impl PirFunctionCompiler {
             Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
             None => (package, top),
         };
+        Self::compile_body(package, Body::Function(top), schedule)
+    }
+
+    /// Share machine-code generation across PIR functions and direct block
+    /// graphs.
+    fn compile_body(
+        package: Option<&ir::Package>,
+        top: Body<'_>,
+        schedule: NodeSchedule,
+    ) -> Result<Self, CompilerError> {
         let mut planned = plan_reachable_functions(package, top, schedule)?;
         let (module, function_ids) = Self::jit_module(&planned, top, schedule)?;
         let mut code = JitCode(Some(module));
@@ -916,14 +995,15 @@ fn declare_function_targets<M: PirModule>(
 
 fn resolve_function<'a>(
     package: Option<&'a ir::Package>,
-    top: &'a ir::Fn,
+    top: Body<'a>,
     function_name: &str,
-) -> Result<&'a ir::Fn, CompilerError> {
+) -> Result<Body<'a>, CompilerError> {
     if function_name == top.name {
         return Ok(top);
     }
     package
         .and_then(|package| package.get_fn(function_name))
+        .map(Body::Function)
         .ok_or_else(|| {
             CompilerError::InvalidFunction(format!(
                 "function '{}' references unknown function '{function_name}'",
@@ -935,11 +1015,11 @@ fn resolve_function<'a>(
 /// Returns callees before callers for the top-reachable function graph.
 fn referenced_function_postorder(
     package: Option<&ir::Package>,
-    top: &ir::Fn,
+    top: Body<'_>,
 ) -> Result<Vec<String>, CompilerError> {
     fn visit(
         package: Option<&ir::Package>,
-        top: &ir::Fn,
+        top: Body<'_>,
         function_name: &str,
         active: &mut HashSet<String>,
         visited: &mut HashSet<String>,
@@ -986,7 +1066,7 @@ fn referenced_function_postorder(
 
 fn plan_reachable_functions<'a>(
     package: Option<&'a ir::Package>,
-    top: &'a ir::Fn,
+    top: Body<'a>,
     schedule: NodeSchedule,
 ) -> Result<PlannedFunctions<'a>, CompilerError> {
     let function_names = referenced_function_postorder(package, top)?;
@@ -994,10 +1074,7 @@ fn plan_reachable_functions<'a>(
         .iter()
         .map(|function_name| {
             let function = resolve_function(package, top, function_name)?;
-            let param_layouts = function
-                .param_nodes()
-                .map(|param| NativeValueLayout::from_type(&param.ty))
-                .collect::<Result<Vec<_>, _>>()?;
+            let param_layouts = function.param_layouts()?;
             Ok((function_name.clone(), param_layouts))
         })
         .collect::<Result<HashMap<_, _>, CompilerError>>()?;
@@ -1008,7 +1085,7 @@ fn plan_reachable_functions<'a>(
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function_param_layouts[function_name].clone();
-        let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
+        let result_layout = function.result_layout()?;
         let order = reachable_scheduled_order(function, schedule)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
@@ -1024,7 +1101,7 @@ fn plan_reachable_functions<'a>(
             })?;
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
-        let event_sites = append_event_metadata(function, &order, &mut metadata)?;
+        let event_sites = append_event_metadata(&function, &order, &mut metadata)?;
         plans.insert(
             function_name.clone(),
             PlannedFunction {
@@ -1093,6 +1170,7 @@ fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageCl
         Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("mapped entry")),
         None => (package, top),
     };
+    let top = Body::Function(top);
     let planned = plan_reachable_functions(package, top, schedule)?;
     let (mut module, ids) = PirFunctionCompiler::jit_module(&planned, top, schedule)?;
     let mut functions = BTreeMap::new();
@@ -1185,7 +1263,7 @@ pub fn compile_aot_package(
             entrypoint_symbol: entrypoint.entrypoint_symbol.to_string(),
             planned: plan_reachable_functions(
                 Some(entrypoint.package),
-                function,
+                Body::Function(function),
                 NodeSchedule::PressureAware,
             )?,
         });
@@ -1339,7 +1417,8 @@ fn compile_reachable_aot(
             "AOT entrypoint symbol must not be empty".into(),
         ));
     }
-    let planned = plan_reachable_functions(package, top, NodeSchedule::PressureAware)?;
+    let planned =
+        plan_reachable_functions(package, Body::Function(top), NodeSchedule::PressureAware)?;
     let top_plan = planned.plans.get(&top.name).ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing compilation plan for '{}'", top.name))
     })?;
@@ -1789,12 +1868,13 @@ enum BackingStorageOrigin {
 impl ScratchPlan {
     /// Assigns reusable native scratch slots for materialized intermediates.
     fn for_function(
-        function: &ir::Fn,
+        body: Body<'_>,
         order: &[NodeRef],
         function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
     ) -> Result<Self, CompilerError> {
+        let function = &*body;
         let (offsets, in_place_array_updates, mut byte_count, mut alignment) =
-            assign_materialized_scratch_offsets(function, order)?;
+            assign_materialized_scratch_offsets(body, order)?;
         let (gate_zero_offset, gate_zero_byte_count) =
             reserve_gate_zero_storage(function, order, &mut byte_count, &mut alignment)?;
         let mut call_sites = HashMap::new();
@@ -2113,12 +2193,11 @@ fn reserve_scratch_region(
 /// Assigns overlapping scratch offsets to materialized values with disjoint
 /// lifetimes.
 fn assign_materialized_scratch_offsets(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
 ) -> Result<(HashMap<NodeRef, usize>, HashSet<NodeRef>, usize, usize), CompilerError> {
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
+    let function = &*body;
+    let return_node = body.return_node();
     let positions = order
         .iter()
         .enumerate()
@@ -2126,7 +2205,7 @@ fn assign_materialized_scratch_offsets(
         .collect::<HashMap<_, _>>();
     let direct_last_uses = direct_last_uses(function, order, return_node);
     let (materialized, in_place_array_updates, owners) =
-        plan_scratch_storage_owners(function, order, return_node, &direct_last_uses)?;
+        plan_scratch_storage_owners(body, order, &direct_last_uses)?;
     let mut last_uses = materialized
         .iter()
         .map(|node_ref| (*node_ref, positions[node_ref]))
@@ -2147,10 +2226,14 @@ fn assign_materialized_scratch_offsets(
             }
         }
     }
-    for owner in owners.get(&return_node).into_iter().flatten() {
-        last_uses
-            .entry(*owner)
-            .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+    // Only a function return is read after the last scheduled node. Block
+    // outputs and writes are stored as soon as their producers run.
+    if let Some(ret) = return_node {
+        for owner in owners.get(&ret).into_iter().flatten() {
+            last_uses
+                .entry(*owner)
+                .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+        }
     }
 
     let mut offsets = HashMap::new();
@@ -2210,7 +2293,7 @@ fn assign_materialized_scratch_offsets(
 /// Returns whether lowering reads a scalar operand before writing aggregate
 /// destination storage, allowing its backing scratch slot to be reused.
 fn aggregate_construction_preloads_scalar_operand(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     operand: NodeRef,
 ) -> bool {
@@ -2225,9 +2308,9 @@ fn aggregate_construction_preloads_scalar_operand(
 
 /// Returns the final use position for each node value.
 fn direct_last_uses(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
 ) -> HashMap<NodeRef, usize> {
     let mut last_uses = order
         .iter()
@@ -2241,18 +2324,17 @@ fn direct_last_uses(
                 .and_modify(|last_use| *last_use = (*last_use).max(position));
         }
     }
-    last_uses
-        .entry(return_node)
-        .and_modify(|last_use| *last_use = (*last_use).max(order.len()));
+    if let Some(ret) = return_node {
+        last_uses.insert(ret, order.len());
+    }
     last_uses
 }
 
 /// Resolves scratch allocations and storage aliases, including array updates
 /// that can consume a dead scratch-owned input in place.
 fn plan_scratch_storage_owners(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
-    return_node: NodeRef,
     direct_last_uses: &HashMap<NodeRef, usize>,
 ) -> Result<
     (
@@ -2267,11 +2349,17 @@ fn plan_scratch_storage_owners(
     let mut owners = HashMap::<NodeRef, Vec<NodeRef>>::new();
     let mut storage_origins = HashMap::<NodeRef, Vec<BackingStorageOrigin>>::new();
     for (position, node_ref) in order.iter().enumerate() {
-        let node = function.get_node(*node_ref);
+        let node = body.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
+        let destination = body.has_destination(*node_ref);
+        // Block producers with a dedicated destination write straight to it.
+        // The destination must stay live even after the final graph use.
+        // Function returns still support forwarding a dead scratch array.
         let can_update_in_place = match &node.payload {
             NodePayload::ArrayUpdate { array, indices, .. }
-                if !indices.is_empty() && layout.byte_count() != 0 =>
+                if !indices.is_empty()
+                    && layout.byte_count() != 0
+                    && !(destination && matches!(body, Body::Block(_))) =>
             {
                 if let Some([BackingStorageOrigin::MaterializedScratch(owner)]) =
                     storage_origins.get(array).map(Vec::as_slice)
@@ -2290,7 +2378,7 @@ fn plan_scratch_storage_owners(
         };
         if can_update_in_place {
             in_place_array_updates.insert(*node_ref);
-        } else if *node_ref != return_node && needs_materialized_destination(node, &layout) {
+        } else if !destination && needs_materialized_destination(node, &layout) {
             materialized.insert(*node_ref);
         }
         let mut node_owners = if materialized.contains(node_ref) {
@@ -2376,7 +2464,9 @@ fn scalar_storage_view_payload(payload: &NodePayload) -> bool {
 /// Returns operands whose backing storage is preserved by a memory-backed view.
 fn aliased_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
     match payload {
-        NodePayload::Param => Vec::new(),
+        NodePayload::Param | NodePayload::InputPort { .. } | NodePayload::RegisterRead { .. } => {
+            Vec::new()
+        }
         NodePayload::Unop(Unop::Identity, arg) => vec![*arg],
         NodePayload::ArrayIndex { array, indices, .. } => {
             // Deferred scalar indexing retains the index recipes as well as
@@ -2414,7 +2504,7 @@ fn aliased_backing_storage_operands(payload: &NodePayload) -> Vec<NodeRef> {
 
 /// Reserves one shared zero buffer used by memory-backed gate views.
 fn reserve_gate_zero_storage(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
     byte_count: &mut usize,
     alignment: &mut usize,
@@ -2457,6 +2547,8 @@ fn needs_materialized_destination(node: &ir::Node, layout: &NativeValueLayout) -
     match layout {
         NativeValueLayout::WideBits(_) => match &node.payload {
             NodePayload::Param
+            | NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. }
             | NodePayload::Unop(Unop::Identity, _)
             | NodePayload::ArrayIndex { .. }
             | NodePayload::TupleIndex { .. }
@@ -2584,7 +2676,7 @@ fn literal_bits_as_usize(value: &IrValue) -> Option<usize> {
 /// Returns whether an index node is provably below an array dimension from its
 /// literal value or its bits type.
 fn bits_node_is_statically_less_than(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     upper_bound: usize,
 ) -> bool {
@@ -2602,7 +2694,7 @@ fn bits_node_is_statically_less_than(
 }
 
 fn append_event_metadata(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
     metadata: &mut CompiledFunctionMetadata,
 ) -> Result<HashMap<NodeRef, u32>, CompilerError> {
@@ -2660,15 +2752,20 @@ fn append_event_metadata(
     Ok(site_ids)
 }
 
-/// Keep the same result and event dependencies under either lowering order.
+/// Follow function returns or block stores, plus effects in either body.
 fn reachable_scheduled_order(
-    function: &ir::Fn,
+    body: Body<'_>,
     schedule: NodeSchedule,
 ) -> Result<Vec<NodeRef>, CompilerError> {
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
-    let mut stack = vec![return_node];
+    let function = &*body;
+    let return_node = body.return_node();
+    if matches!(body, Body::Function(_)) && return_node.is_none() {
+        return Err(CompilerError::InvalidFunction(format!(
+            "function '{}' has no return node",
+            function.name
+        )));
+    }
+    let mut stack: Vec<_> = body.roots().collect();
     stack.extend(
         function
             .nodes
@@ -2738,7 +2835,7 @@ fn reachable_scheduled_order(
             .count();
         let scalar_result_allocated = usize::from(
             is_scalar[node_ref.index]
-                && (remaining_user_count[node_ref.index] != 0 || node_ref == return_node),
+                && (remaining_user_count[node_ref.index] != 0 || Some(node_ref) == return_node),
         );
         (
             scheduling_gain(scalars_freed, scalar_result_allocated),
@@ -2801,7 +2898,7 @@ fn scheduling_gain(scalars_freed: usize, scalar_results_allocated: usize) -> i12
 }
 
 /// Returns the distinct operands of `node_ref` in stable operand order.
-fn unique_operands(function: &ir::Fn, node_ref: NodeRef) -> Vec<NodeRef> {
+fn unique_operands(function: &ir::NodeGraph, node_ref: NodeRef) -> Vec<NodeRef> {
     let mut seen = HashSet::new();
     operands(&function.get_node(node_ref).payload)
         .into_iter()
@@ -2896,7 +2993,7 @@ fn declare_runtime_callbacks<M: Module>(
 }
 
 fn lower_function(
-    function: &ir::Fn,
+    body: Body<'_>,
     order: &[NodeRef],
     param_layouts: &[NativeValueLayout],
     scratch_plan: &ScratchPlan,
@@ -2908,6 +3005,7 @@ fn lower_function(
     config: isa::TargetFrontendConfig,
     builder: &mut FunctionBuilder<'_>,
 ) -> Result<(), CompilerError> {
+    let function = &*body;
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
     builder.append_block_params_for_function_params(entry);
@@ -2925,12 +3023,8 @@ fn lower_function(
             scratch_plan.gate_zero_byte_count,
         )?;
     }
-    let return_node = function.ret_node_ref.ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("function '{}' has no return node", function.name))
-    })?;
-
-    let parameter_indices = function
-        .params
+    let parameter_indices = body
+        .params()
         .iter()
         .copied()
         .enumerate()
@@ -2941,6 +3035,23 @@ fn lower_function(
     for node_ref in order {
         let node = function.get_node(*node_ref);
         let layout = NativeValueLayout::from_type(&node.ty)?;
+        // Give materializing operations their first destination directly.
+        // A block may have several stores for this node. A function's only
+        // destination is its ordinary return value.
+        let stores = match body {
+            Body::Block(c) => c
+                .stores
+                .get(node_ref)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            Body::Function(_) => &[],
+        };
+        let result_base = output_pointer;
+        let output_pointer = match stores.first() {
+            Some(&offset) => pointer_at_offset(builder, result_base, offset),
+            None => result_base,
+        };
+        let return_node = body.has_destination(*node_ref).then_some(*node_ref);
         let node_destination = |builder: &mut FunctionBuilder<'_>| {
             materialized_destination(
                 builder,
@@ -2952,7 +3063,9 @@ fn lower_function(
             )
         };
         let value = match &node.payload {
-            NodePayload::Param => {
+            NodePayload::Param
+            | NodePayload::InputPort { .. }
+            | NodePayload::RegisterRead { .. } => {
                 let param_index = parameter_indices.get(node_ref).copied().ok_or_else(|| {
                     CompilerError::InvalidFunction(format!(
                         "parameter node {} is absent from the signature",
@@ -3212,7 +3325,7 @@ fn lower_function(
                         args,
                         &mut values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3747,7 +3860,7 @@ fn lower_function(
                         args,
                         &values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3770,7 +3883,7 @@ fn lower_function(
                         args,
                         &values,
                         &layout,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3815,7 +3928,7 @@ fn lower_function(
                         &values,
                         &layout,
                         pointer_type,
-                        *node_ref != return_node,
+                        Some(*node_ref) != return_node,
                     )?;
                     ComputedValue::Address(destination)
                 }
@@ -3950,13 +4063,27 @@ fn lower_function(
             }
             _ => return Err(unsupported_node(node)),
         };
+        // Store before releasing the producer or its backing storage. For
+        // direct aggregate producers the first field is already populated.
+        for (i, &offset) in stores.iter().enumerate() {
+            let dest = if i == 0 {
+                output_pointer
+            } else {
+                pointer_at_offset(builder, result_base, offset)
+            };
+            if !matches!(value, ComputedValue::Address(src) if src == dest) {
+                store_nonoverlapping_value_to_storage(builder, dest, value.clone(), &layout)?;
+            }
+        }
         values[node_ref.index] = Some(value);
     }
 
-    let result = computed_value_for(&values, return_node)?;
-    let result_layout = NativeValueLayout::from_type(&function.ret_ty)?;
-    if result_layout.byte_count() != 0 {
-        store_value_to_storage(builder, output_pointer, result, &result_layout)?;
+    if let Some(ret) = body.return_node() {
+        let result = computed_value_for(&values, ret)?;
+        let result_layout = NativeValueLayout::from_type(function.get_node_ty(ret))?;
+        if result_layout.byte_count() != 0 {
+            store_value_to_storage(builder, output_pointer, result, &result_layout)?;
+        }
     }
     let success = builder.ins().iconst(types::I32, 0);
     builder.ins().return_(&[success]);
@@ -3967,7 +4094,7 @@ fn lower_function(
 #[allow(clippy::too_many_arguments)]
 fn lower_call(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     to_apply: &str,
     kernel: Option<&batch::Kernel>,
@@ -4141,7 +4268,7 @@ fn lower_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_counted_for(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
     init: NodeRef,
     trip_count: usize,
@@ -4394,7 +4521,7 @@ fn emit_conditional_trace_call(
 #[allow(clippy::too_many_arguments)]
 fn lower_trace_operand_pointers(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     trace_node: NodeRef,
     operands: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -4486,7 +4613,7 @@ fn layout_contains_wide_bits(layout: &NativeValueLayout) -> bool {
 
 /// Returns whether lowering needs scratch storage for a runtime bits callback.
 fn function_uses_runtime_bits_callback(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     order: &[NodeRef],
 ) -> Result<bool, CompilerError> {
     for node_ref in order {
@@ -4595,7 +4722,7 @@ fn runtime_bits_operand_pointer(
 fn runtime_bits_result_pointer(
     builder: &mut FunctionBuilder<'_>,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -4644,9 +4771,9 @@ fn load_runtime_bits_result(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -4707,7 +4834,7 @@ fn lower_runtime_wide_binop(
 #[allow(clippy::too_many_arguments)]
 fn lower_runtime_wide_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -5574,7 +5701,7 @@ fn lower_wide_comparison(
 
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -5635,7 +5762,7 @@ fn lower_wide_concat(
 
 fn lower_wide_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     terms: &[ir::ExtNaryAddTerm],
     values: &[Option<ComputedValue>],
@@ -5695,7 +5822,7 @@ fn lower_wide_ext_nary_add(
 
 fn lower_mixed_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -5740,7 +5867,7 @@ fn lower_mixed_ext_nary_add(
 
 fn lower_nary(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     op: NaryOp,
     args: &[NodeRef],
@@ -5789,7 +5916,7 @@ fn comparison(op: Binop) -> Option<IntCC> {
 
 fn lower_binop(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     op: Binop,
     lhs: NodeRef,
@@ -5956,7 +6083,7 @@ fn lower_divmod(
 /// Lowers a scalar concatenation into extension, shifting, and or-ing.
 fn lower_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     args: &[NodeRef],
     values: &mut [Option<ComputedValue>],
@@ -6345,7 +6472,7 @@ fn lower_ext_mask_low(
 /// Lowers signed/unsigned and optionally negated terms into a modular sum.
 fn lower_ext_nary_add(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     terms: &[ir::ExtNaryAddTerm],
     values: &mut [Option<ComputedValue>],
     result_layout: ScalarLayout,
@@ -6375,7 +6502,7 @@ fn lower_ext_nary_add(
 #[allow(clippy::too_many_arguments)]
 fn lower_mulp(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     op: Binop,
     lhs: NodeRef,
@@ -6458,7 +6585,7 @@ fn mulp_offset_for_llvm_jit(result_width: usize) -> u64 {
 /// an address into a nested array value.
 fn lower_array_index(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6538,7 +6665,7 @@ fn lower_array_index(
 /// Builds a scalar array-index recipe whose address calculation is emitted
 /// only when the selected scalar is consumed.
 fn deferred_scalar_array_index(
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     array: NodeRef,
     indices: &[NodeRef],
@@ -6800,7 +6927,7 @@ fn lower_tuple_index(
     index: usize,
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
 ) -> Result<ComputedValue, CompilerError> {
     let tuple_layout = NativeValueLayout::from_type(&function.get_node(tuple).ty)?;
@@ -6837,7 +6964,7 @@ fn lower_tuple_index(
 
 fn lower_array_concat(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     args: &[NodeRef],
     values: &[Option<ComputedValue>],
@@ -6979,7 +7106,7 @@ fn copy_array_elements(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_slice(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     destination: Value,
     array: NodeRef,
     start: NodeRef,
@@ -7048,10 +7175,10 @@ fn lower_array_slice(
 #[allow(clippy::too_many_arguments)]
 fn lower_array_update(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7079,7 +7206,7 @@ fn lower_array_update(
             scratch_plan,
         )?;
         let array = computed_value_for(values, array)?;
-        if node_ref != return_node {
+        if Some(node_ref) != return_node {
             store_nonoverlapping_value_to_storage(builder, destination, array, layout)?;
         } else {
             store_value_to_storage(builder, destination, array, layout)?;
@@ -7171,7 +7298,7 @@ fn lower_gate(
 #[allow(clippy::too_many_arguments)]
 fn lower_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
     selector: NodeRef,
@@ -7223,7 +7350,7 @@ fn lower_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_priority_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7263,10 +7390,10 @@ fn lower_priority_sel(
 #[allow(clippy::too_many_arguments)]
 fn lower_one_hot_sel(
     builder: &mut FunctionBuilder<'_>,
-    function: &ir::Fn,
+    function: &ir::NodeGraph,
     node: &ir::Node,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
@@ -7834,12 +7961,12 @@ fn resize_integer_type_unsigned(
 fn materialized_destination(
     builder: &mut FunctionBuilder<'_>,
     node_ref: NodeRef,
-    return_node: NodeRef,
+    return_node: Option<NodeRef>,
     output_pointer: Value,
     scratch_pointer: Value,
     scratch_plan: &ScratchPlan,
 ) -> Result<Value, CompilerError> {
-    if node_ref == return_node {
+    if Some(node_ref) == return_node {
         return Ok(output_pointer);
     }
     let offset = scratch_plan
@@ -8584,11 +8711,14 @@ fn f(a: bits[32] id=1, b: bits[32] id=2, c: bits[32] id=3, d: bits[32] id=4, e: 
             .into_iter()
             .filter(|node_ref| node_ref.index != 0)
             .collect::<Vec<_>>();
-        let scheduled = reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap();
+        let scheduled =
+            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+                .unwrap();
         assert_is_topological(&function, &scheduled);
         assert_eq!(
             scheduled,
-            reachable_scheduled_order(&function, NodeSchedule::PressureAware).unwrap()
+            reachable_scheduled_order(Body::Function(&function), NodeSchedule::PressureAware)
+                .unwrap()
         );
         assert!(
             peak_live_scalar_count(&function, &scheduled)
