@@ -11,21 +11,23 @@ pub use verify::{BlockProof, VerifiedImplementation};
 
 use anyhow::{Context, Result, ensure};
 use xlsynth_bx::{
-    CheckedModule,
+    CheckedModule, CheckedSource, LinkedTypes,
     ast::{ExternBlock, Module},
     check::output_ports,
 };
 
-use super::{library_notation, raw};
+use super::{library_notation, raw, source_type_emission::names::declaring_name};
 
 /// Observe the first cycle after a synchronous active-high reset edge.
 pub const SYNC_HIGH_V1: &str = "sync_high_v1";
 
-/// A checked declaration with its written annotations and explicit logical
+/// A checked extern with its agreeing written declarations and explicit logical
 /// module. A file stem cannot identify the owner of a nested module.
 pub struct ExternContract<'a> {
     module: &'a CheckedModule,
     source: &'a Module,
+    imported_types: Option<&'a LinkedTypes>,
+    written: Vec<&'a ExternBlock>,
     root: &'a str,
     decl: &'a ExternBlock,
 }
@@ -42,12 +44,47 @@ impl<'a> ExternContract<'a> {
         root: &'a str,
         name: &str,
     ) -> Result<Self> {
-        let mut matches = module.extern_blocks().iter().filter(|b| b.name == name);
-        let decl = matches
-            .next()
+        Self::select(module, source, None, root, name)
+    }
+
+    /// Use the checked import graph to retain the aliases written in BX and
+    /// DSLX libraries, even when no implementation is available.
+    pub fn from_source(source: &'a CheckedSource, root: &'a str, name: &str) -> Result<Self> {
+        Self::select(&source.checked, &source.source, Some(source), root, name)
+    }
+
+    fn select(
+        module: &'a CheckedModule,
+        source: &'a Module,
+        snapshot: Option<&'a CheckedSource>,
+        root: &'a str,
+        name: &str,
+    ) -> Result<Self> {
+        let mut matches = module
+            .extern_blocks()
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name == name)
+            .map(|(index, checked)| {
+                let written = match snapshot {
+                    Some(snapshot) => {
+                        Some(snapshot.written_extern_block(index).with_context(|| {
+                            format!("missing written declaration of extern block '{name}'")
+                        })?)
+                    }
+                    None => source.extern_blocks.iter().find(|b| b.name == name),
+                };
+                Ok((checked, written))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Pin order and spelling come from the same declaration. Compare
+        // logical names, including the root module for local declarations.
+        matches.sort_by_key(|(_, written)| written.map(|b| declaring_name(root, &b.name)));
+        let (&(decl, _), others) = matches
+            .split_first()
             .with_context(|| format!("no extern block '{name}'"))?;
         let canonical = ResolvedContract::new(module, root, decl)?;
-        for other in matches {
+        for (other, _) in others {
             ensure!(
                 ResolvedContract::new(module, root, other)? == canonical,
                 "conflicting declarations of extern block '{name}'"
@@ -56,6 +93,11 @@ impl<'a> ExternContract<'a> {
         Ok(Self {
             module,
             source,
+            imported_types: snapshot.map(|s| &s.imported_types),
+            written: matches
+                .into_iter()
+                .filter_map(|(_, written)| written)
+                .collect(),
             root,
             decl,
         })

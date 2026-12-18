@@ -2716,6 +2716,16 @@ impl std::fmt::Display for Type {
 }
 
 impl Type {
+    /// Returns the checked module that owns this handle.
+    ///
+    /// For an imported struct, this can differ from the module that declared
+    /// it. Use [`StructDef::get_owner_module`] to find that declaration.
+    pub fn get_typechecked_module(&self) -> TypecheckedModule {
+        TypecheckedModule {
+            ptr: Rc::clone(&self.parent),
+        }
+    }
+
     /// Returns the checked element types in declaration order for a tuple.
     ///
     /// Returns `Some` with an empty vector for `()` and `None` for other

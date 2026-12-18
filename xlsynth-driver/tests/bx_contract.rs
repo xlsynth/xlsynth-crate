@@ -156,10 +156,11 @@ pub enum Empty : u2 {}
 enum Status : u2 { WAIT = 0, DONE = 2 }
 enum State : u2 { rec = 0, FINISHED = 2, casesOn = 2 }
 type Flag = bool;
+type Request = protocol::Message;
 struct Work { phase: Status, mark: Flag }
 type Batch = (Work, Work[2]);
 struct Snapshot { packet: protocol::Packet, batch: Batch }
-extern block delay(clk, rst, job: Work, remote: protocol::Message,
+extern block delay(clk, rst, job: Work, remote: Request,
                    wide: protocol::Wide, empty: protocol::Empty, state: State, delta: s1) -> Snapshot;
 "#,
     )?;
@@ -170,6 +171,156 @@ extern block delay(clk, rst, job: Work, remote: protocol::Message,
         format!("{interface}\n{checks}"),
     )?;
     check_interface(root)
+}
+
+// Verifies: Pins and struct fields retain their written aliases in Lean.
+// Catches: Dropping an alias or its codec when two names mean the same type.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_field_aliases_keep_their_written_spelling() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("protocol.x"),
+        r#"pub type LaneId = u9;
+pub type Tag = u9;
+pub struct Packet { lane: LaneId, tag: Tag, raw: u9, valid: bool, offset: s9 }
+pub type Message = Packet;
+"#,
+    )?;
+    fs::write(root.join("ids.bx"), "pub type Tag = u9;")?;
+    fs::write(
+        root.join("bus.bx"),
+        r#"use protocol;
+pub type LaneId = u9;
+pub type Tag = u9;
+pub struct Envelope<T> {
+    lane: LaneId, tag: T, raw: u9, packet: protocol::Packet, remote: protocol::Tag
+}
+"#,
+    )?;
+    fs::write(
+        root.join("api.bx"),
+        r#"use bus;
+use ids;
+use protocol;
+type Request = protocol::Message;
+struct Grant { tag: ids::Tag }
+extern block delay(clk, rst, id: bus::LaneId, message: Request, grant: Grant)
+    -> bus::Envelope<bus::Tag>;
+"#,
+    )?;
+    let interface = stdout(&mut driver(root, INTERFACE))?;
+    // Lean accepts interchangeable aliases. Check the names on the pins,
+    // fields and codec calls together, then compile a client using them.
+    compare_golden_text(&interface, "tests/bx_imported_field_aliases.golden.txt");
+    fs::write(
+        root.join("Interface.lean"),
+        format!(
+            r#"{interface}
+example (o : Interface.Output) : XLS.bus.Tag := o.tag
+example (o : Interface.Output) : XLS.protocol.Tag := o.packet.tag
+example (i : Interface.Raw.Input) : BitVec 9 := i.id
+example (i : Interface.Input) : XLS.tx.Request := i.message
+example (i : Interface.Input) : XLS.ids.Tag := i.grant.tag
+"#
+        ),
+    )?;
+    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    Ok(())
+}
+
+// Verifies: A retained extern uses its library's written alias.
+// Catches: Looking up the restored short name in the root module.
+#[test]
+fn retained_library_extern_uses_its_own_annotation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(
+        root.join("bus.bx"),
+        r#"type Tag = u9;
+extern block delay(clk, rst, id: Tag) -> u9;
+pub block pass(clk, x: u9) -> u9 {
+    let y = delay(x);
+    y
+}
+"#,
+    )?;
+    fs::write(
+        root.join("api.bx"),
+        "use bus; pub block top(clk, x: u9) -> u9 { let y = bus::pass(x); y }",
+    )?;
+    let interface = stdout(&mut driver(root, INTERFACE))?;
+    compare_golden_text(&interface, "tests/bx_retained_extern_interface.golden.txt");
+    Ok(())
+}
+
+// Verifies: Both libraries' names remain usable in one Lean specification.
+// Catches: Import order changing pin order or spelling, including a field
+// of a shared result struct, and silently accepting a conflicting pin.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn shared_extern_aliases_are_independent_of_import_order() -> Result<()> {
+    let lean = std::env::var_os("XLSYNTH_LEAN").context("set XLSYNTH_LEAN")?;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("bus.bx"), "pub struct Response<T> { value: T }")?;
+    let library = |name: &str, pins: &str| {
+        fs::write(
+            root.join(format!("{name}.bx")),
+            format!(
+                r#"use bus;
+type Tag = u9;
+type Reply = u9;
+extern block delay(clk, rst, {pins}) -> bus::Response<Reply>;
+pub block pass(clk, x: u9) -> u9 {{
+    let y = delay(x, x);
+    y.value
+}}
+"#
+            ),
+        )
+    };
+    library("left", "id: Tag, mask: u9")?;
+    library("right", "mask: u9, id: Tag")?;
+    // Calling both wrappers keeps both declarations in the checked module.
+    let generate = |imports: &str| -> Result<String> {
+        fs::write(
+            root.join("api.bx"),
+            format!(
+                r#"{imports}
+pub block top(clk, x: u9) -> (u9, u9) {{
+    let a = left::pass(x);
+    let b = right::pass(x);
+    (a, b)
+}}
+"#
+            ),
+        )?;
+        stdout(&mut driver(root, INTERFACE))
+    };
+    let interface = generate("use left; use right;")?;
+    assert_eq!(interface, generate("use right; use left;")?);
+    compare_golden_text(&interface, "tests/bx_shared_extern_interface.golden.txt");
+    fs::write(
+        root.join("Interface.lean"),
+        format!(
+            r#"{interface}
+example (i : Interface.Input) : XLS.left.Tag := i.id
+example (i : Interface.Input) : XLS.right.Tag := i.id
+example (o : Interface.Output) : XLS.left.Reply := o.value
+example (o : Interface.Output) : XLS.right.Reply := o.value
+"#
+        ),
+    )?;
+    stdout(Command::new(lean).current_dir(root).arg("Interface.lean"))?;
+    library("right", "other: u9, id: Tag")?;
+    rejected(
+        driver(root, INTERFACE).output()?,
+        "conflicting declarations of extern block 'delay'",
+    );
+    Ok(())
 }
 
 // Verifies: Aliases and projections survive BX output flattening.
@@ -360,16 +511,21 @@ fn grant_proof_tracks_the_declared_encodings_and_rejects_a_stale_child() -> Resu
         root.join("proof/Proof.lean"),
         include_str!("fixtures/bx_contract/GrantProof.lean"),
     )?;
+    fs::write(
+        root.join("ids.bx"),
+        "pub type Tag = u9; pub type Sequence = u9;",
+    )?;
 
     // The child reverses two equal-shaped input ports. The binding must
     // match them by name for both choices of the enum codes.
-    for (work, codes, free, dequeue) in [
-        ("original", "FREE = 2, DEQUEUE = 3", 2, 3),
-        ("swapped", "FREE = 3, DEQUEUE = 2", 3, 2),
+    for (work, codes, free, dequeue, caller_tag) in [
+        ("original", "FREE = 2, DEQUEUE = 3", 2, 3, "ids::Sequence"),
+        ("swapped", "FREE = 3, DEQUEUE = 2", 3, 2, "u9"),
     ] {
         let types = format!(
-            r#"enum GrantKind : u2 {{ IDLE = 0, REWIND = 1, {codes} }}
-struct Grant {{ kind: GrantKind, tag: u2 }}
+            r#"use ids;
+enum GrantKind : u2 {{ IDLE = 0, REWIND = 1, {codes} }}
+struct Grant {{ kind: GrantKind, tag: ids::Tag }}
 struct Request {{ grant: Grant, valid: bool }}
 struct Response {{ chosen: Grant, freed: bool }}
 "#
@@ -418,6 +574,7 @@ pub block delay(clk, fallback: Request, request: Request) -> Response {{
             generated.join("Pins.lean"),
             format!(
                 r#"import Target
+example (g : XLS.tx.Grant) : XLS.ids.Tag := g.tag
 example : (Binding.input 0 (Spec.sample .FREE)).request = (({free}, 1, ()), 1, ()) := rfl
 example : (Binding.input 0 (Spec.sample .DEQUEUE)).request = (({dequeue}, 1, ()), 1, ()) := rfl
 "#
@@ -430,10 +587,13 @@ example : (Binding.input 0 (Spec.sample .DEQUEUE)).request = (({dequeue}, 1, ())
                 .arg("Pins.lean"),
         )?;
 
+        // Link by the resolved tag type even when the caller writes another
+        // alias or the underlying u9.
+        let caller_contract = contract.replace("ids::Tag", caller_tag);
         fs::write(
             root.join("caller.bx"),
             format!(
-                r#"{contract}
+                r#"{caller_contract}
 pub block caller(clk, x: Request, y: Request) -> Response {{
     let result = delay(x, y);
     result

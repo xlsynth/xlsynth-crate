@@ -387,6 +387,109 @@ example (q : State) (x : Input) : observe q x = (x.large.item, x.small.item) := 
     Ok(())
 }
 
+// Verifies: An imported array element has the same Lean type as a direct port.
+// Catches: Generating a second record when BX expands the array alias.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_array_elements_share_the_direct_struct() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        r#"
+pub struct Word<N: u32> { data: uN[N] }
+pub type Row = Word<u32:8>[2];
+struct Private { data: u8 }
+pub type Public = Private;
+pub type Entries = Private[2];
+"#,
+    )?;
+    // Compile separately so neither spelling can supply the other's link.
+    let private_pins = "w: words::Public, r: words::Entries";
+    for pins in [
+        "w: words::Word<{u32:8}>, r: words::Row",
+        "r: words::Row, w: words::Word<8>",
+        private_pins,
+    ] {
+        let mut bundle = compile_bx(
+            "design",
+            &format!("use words; block demo(clk, {pins}) -> u8 {{ w.data + r[u32:0].data }}"),
+            xlsynth_bx::empty_package("demo"),
+            Default::default(),
+            &xlsynth_bx::ImportOptions {
+                additional_search_paths: vec![dir.path()],
+                ..Default::default()
+            },
+        )?
+        .emit_readable(None)?;
+        // Lean treats Public and Private as equal. Only the direct port
+        // names Public, even when BX uses that name for the checked struct.
+        if pins == private_pins {
+            pretty_assertions::assert_eq!(
+                bundle_file(&bundle, "ReadableGenerated.lean"),
+                include_str!("goldens/imported_array_aliases.txt")
+            );
+        }
+        bundle.files.push((
+            "Client.lean".into(),
+            r#"import ReadableGenerated
+def replaceWord (i : XlsReadable.Input) : XlsReadable.Input :=
+  { i with w := i.r[0] }
+"#
+            .into(),
+        ));
+        check_bundle(bundle, pins);
+    }
+    Ok(())
+}
+
+// Verifies: Tuple members keep their DSLX types in state and split outputs.
+// Catches: Losing the owner or unused arguments when BX names only the tuple.
+#[test]
+#[cfg_attr(not(feature = "lean-tests"), ignore = "requires XLSYNTH_LEAN")]
+fn imported_tuple_members_keep_their_struct_instances() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    fs::write(
+        dir.path().join("words.x"),
+        "pub struct Word<N: u32> { data: u8 }",
+    )?;
+    fs::write(
+        dir.path().join("bus.x"),
+        "import words; pub type Pair = (words::Word<u32:8>, words::Word<u32:4>[2]);",
+    )?;
+    let mut bundle = compile_bx(
+        "design",
+        r#"
+use bus;
+block demo(clk, x: bus::Pair) -> bus::Pair {
+    reg stored: bus::Pair;
+    stored := x;
+    stored
+}
+"#,
+        xlsynth_bx::empty_package("demo"),
+        Default::default(),
+        &xlsynth_bx::ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        },
+    )?
+    .emit_readable(None)?;
+    bundle.files.push((
+        "Client.lean".into(),
+        r#"import ReadableCorrespondence
+open XlsReadable
+example (i : Input) : XLS.words.«Word<8>» := i.x.1
+example (s : State) : XLS.words.«Word<4>» := s.stored.2[0]
+example (s : State) (i : Input) : (step s i).stored = i.x := rfl
+example (s : State) (i : Input) : observe s i = s.stored := rfl
+#check_failure fun (i : Input) => (show XLS.words.«Word<8>» from i.x.2[0])
+"#
+        .into(),
+    ));
+    check_bundle(bundle, "tuple with two distinct imported struct instances");
+    Ok(())
+}
+
 // Verifies: Imported aliases connect a nested BX field to state and output.
 // Catches: Erasing the field's alias or misconnecting the helper result.
 #[test]

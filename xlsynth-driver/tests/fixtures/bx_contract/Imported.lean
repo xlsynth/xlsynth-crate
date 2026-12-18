@@ -4,6 +4,7 @@ open Interface
 
 -- The DSLX packet and the BX work item have identical layouts and member names.
 example (i : Input) : XLS.tx.Work := i.job
+example (i : Input) : XLS.tx.Request := i.remote
 example (i : Input) : XLS.protocol.Packet := i.remote
 example (o : Output) : XLS.tx.Batch := o.batch
 -- BX retains the Boolean annotation. The imported DSLX field has only a bit width.

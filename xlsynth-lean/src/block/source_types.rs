@@ -9,6 +9,14 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use xlsynth_pir::{IrBits, ir};
 
+/// A readable model treats unsigned one-bit values as booleans. A typed
+/// extern contract keeps checked booleans distinct from numeric bit vectors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypeUse {
+    Readable,
+    Contract,
+}
+
 /// Split a DSLX declaration at its module boundary. A local BX specialization
 /// such as `Wrap<ops::Packet>` only mentions a module inside its arguments.
 pub(super) fn split_dslx_name(name: &str) -> Option<(&str, &str)> {
