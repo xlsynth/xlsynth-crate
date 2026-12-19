@@ -15,8 +15,10 @@ use xlsynth_g8r::aig::{
 use xlsynth_g8r::aig_serdes::emit_aiger::emit_aiger;
 use xlsynth_g8r::aig_serdes::emit_aiger_binary::emit_aiger_binary;
 use xlsynth_g8r::aig_serdes::g8r::{emit_g8r, encode_g8r_binary, parse_g8r};
+use xlsynth_g8r::aig_sim::gate_sim::PreparedGateSim;
 use xlsynth_g8r::gate_builder::{GateBuilder, GateBuilderOptions};
 use xlsynth_g8r::test_utils::interesting_ir_roundtrip_cases;
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser;
 use xlsynth_pir::{IrBits, IrValue};
 use xlsynth_vastly::PipelineCycle;
@@ -4978,6 +4980,68 @@ fn test_ir2g8r_emits_all_outputs() {
     // Check .ugv file exists and is non-empty
     let ugv_data = std::fs::read(&ugv_path).expect(".ugv file not found");
     assert!(!ugv_data.is_empty(), ".ugv file is empty");
+}
+
+#[test_case("invoke(flipped, d, to_apply=pair, id=7)"; "through_invoke")]
+#[test_case("tuple(flipped, d, id=7)"; "through_tuple")]
+fn block2fn_and_ir2g8r_resolve_feedback_before_flattening(pair_expr: &str) {
+    // Feed raw hierarchical PIR to each consumer, bypassing bx2ir's repair.
+    // The parent feeds q back to d. Only the second tuple field depends on d.
+    let source = |index: usize| {
+        format!(
+            r#"package feedback
+fn pair(a: bits[1] id=1, b: bits[1] id=2) -> (bits[1], bits[1]) {{
+  ret result: (bits[1], bits[1]) = tuple(a, b, id=3)
+}}
+block child(x: bits[1], d: bits[1], q: bits[1]) {{
+  x: bits[1] = input_port(name=x, id=4)
+  d: bits[1] = input_port(name=d, id=5)
+  flipped: bits[1] = not(x, id=6)
+  p: (bits[1], bits[1]) = {pair_expr}
+  selected: bits[1] = tuple_index(p, index={index}, id=8)
+  q: () = output_port(selected, name=q, id=9)
+}}
+top block parent(x: bits[1], out: bits[1]) {{
+  instantiation c(block=child, kind=block)
+  x: bits[1] = input_port(name=x, id=10)
+  value: bits[1] = instantiation_output(instantiation=c, port_name=q, id=11)
+  data: () = instantiation_input(x, instantiation=c, port_name=x, id=12)
+  loopback: () = instantiation_input(value, instantiation=c, port_name=d, id=13)
+  out: () = output_port(value, name=out, id=14)
+}}
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let ir_path = dir.path().join("feedback.ir");
+    let path = ir_path.to_str().unwrap();
+    let project = ["block2fn", "--block_ir", path];
+    let lower = ["ir2g8r", path];
+
+    std::fs::write(&ir_path, source(0)).unwrap();
+    let ir = String::from_utf8(run_driver_success(&project)).unwrap();
+    let package = ir_parser::Parser::new(&ir)
+        .parse_and_verify_package()
+        .unwrap();
+    let function = package.get_top_fn().unwrap();
+    let gates = parse_g8r(&String::from_utf8(run_driver_success(&lower)).unwrap()).unwrap();
+    let mut sim = PreparedGateSim::new(&gates.transition);
+    for x in [false, true] {
+        let result = eval_fn_in_package_value(&package, function, &[IrValue::bool(x)]);
+        assert_eq!(result, IrValue::bool(!x));
+        assert_eq!(sim.eval_outputs(&[IrBits::bool(x)]), [IrBits::bool(!x)]);
+    }
+
+    std::fs::write(&ir_path, source(1)).unwrap();
+    for args in [&project[..], &lower[..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_xlsynth-driver"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("combinational cycle"), "{args:?}: {error}");
+    }
 }
 
 #[test]
