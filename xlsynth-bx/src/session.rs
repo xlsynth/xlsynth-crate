@@ -6,6 +6,17 @@ use crate::import_structs::{NativeSession, SourceCache};
 use crate::{CheckedModule, ImportOptions, ResetBehavior, bx_import, check, compile_checked};
 use xlsynth_pir::ir::Package;
 
+/// Native DSLX work performed while checking one BX module.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportStats {
+    /// Fresh libxls import contexts, including isolated annotation checks.
+    pub native_contexts: usize,
+    /// Native typechecks of the generated nominal export declarations.
+    pub declaration_checks: usize,
+    /// Private binding-inference resolvers created for a native graph.
+    pub inference_probes: usize,
+}
+
 /// A batch of BX compilations against one immutable DSLX source tree.
 ///
 /// Lookup results (including misses) and DSLX modules are captured lazily.
@@ -38,12 +49,19 @@ impl<'a> CompilationSession<'a> {
         self.check_with_imports(source, |_| {})
     }
 
+    /// Import work for the most recent check or compilation, including failed
+    /// attempts. All counts are zero before the first check.
+    pub fn last_import_stats(&self) -> ImportStats {
+        self.native.stats.get()
+    }
+
     /// Observe the imported call batches while their native graph is live.
     fn check_with_imports(
         &mut self,
         source: &str,
         on_import: impl FnMut(xlsynth::dslx::TypecheckedModule),
     ) -> Result<CheckedModule, String> {
+        self.native.stats.set(ImportStats::default());
         let (module, imports) =
             bx_import::read_in_session(source, &self.options, &mut self.sources, &mut self.native)?;
         check::check_sources_with_tests(&module, imports, &self.options, None, on_import, None)
