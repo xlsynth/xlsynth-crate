@@ -3,6 +3,9 @@
 //! Native arguments for internal invokes of PIR functions and retained blocks.
 //! Entry points and calls that can report events use the checked pointer ABI.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value};

@@ -22,7 +22,7 @@ use crate::{
 // call amortizes its guard over up to 64 elements.
 const MAX_BYTES: usize = 1 << 20;
 const MAX_GROUPS: usize = 16;
-const MIN_LEAF_NODES: usize = 256;
+pub(super) const MIN_LEAF_NODES: usize = 256;
 const MIN_MAP_NODES: usize = 128;
 
 /// Offset into the zero-initialized storage owned by one block instance.

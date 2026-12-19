@@ -265,3 +265,85 @@ top block dut(x: bits[8], y: bits[8], orig: bits[8][2], after: bits[8]) {
     assert_eq!(sim.output(1)?, IrValue::make_ubits(8, 42)?);
     Ok(())
 }
+
+/// The first tuple field drives both a port and next state. Its producer
+/// changes twice as the inner and outer calls are inlined.
+#[test]
+fn nested_tuple_calls_share_register_and_output_roots() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package nested
+fn pair(q: bits[8] id=1, x: bits[8] id=2) -> (bits[8], bits[8]) {
+  sum: bits[8] = add(q, x, id=3)
+  ret fields: (bits[8], bits[8]) = tuple(sum, q, id=4)
+}
+fn advance(q: bits[8] id=5, x: bits[8] id=6) -> (bits[8], bits[8]) {
+  ret result: (bits[8], bits[8]) = invoke(q, x, to_apply=pair, id=7)
+}
+top block dut(clk: clock, x: bits[8], next: bits[8], prev: bits[8]) {
+  reg r(bits[8])
+  x: bits[8] = input_port(name=x, id=8)
+  q: bits[8] = register_read(register=r, id=9)
+  both: (bits[8], bits[8]) = invoke(q, x, to_apply=advance, id=10)
+  d: bits[8] = tuple_index(both, index=0, id=11)
+  old: bits[8] = tuple_index(both, index=1, id=12)
+  w: () = register_write(d, register=r, id=13)
+  next: () = output_port(d, name=next, id=14)
+  prev: () = output_port(old, name=prev, id=15)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    // Either uninlined tuple return would require a result buffer.
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let mut state = oracle.initial_state(RegisterInit::AllZeros)?;
+    for x in [254, 3, 7] {
+        let inputs = [IrValue::make_ubits(8, x)?];
+        let expected = oracle.step(&state, &inputs)?;
+        sim.tick(&inputs)?;
+        assert_eq!(
+            [sim.output(0)?, sim.output(1)?],
+            expected.outputs.as_slice()
+        );
+        state = expected.next_state;
+        assert_eq!(sim.snapshot()?.values(), state.values());
+    }
+    Ok(())
+}
+
+#[test]
+fn inlining_preserves_events_in_ignored_arguments() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package eager
+fn observe(x: bits[1] id=1) -> bits[1] {
+  hit: () = cover(x, label="seen", id=2)
+  ret other: bits[1] = not(x, id=3)
+}
+fn first(x: bits[1] id=4, unused: bits[1] id=5) -> bits[1] {
+  ret keep: bits[1] = identity(x, id=6)
+}
+top block dut(clk: clock, x: bits[1], out: bits[1]) {
+  x: bits[1] = input_port(name=x, id=7)
+  arg: bits[1] = invoke(x, to_apply=observe, id=8)
+  result: bits[1] = invoke(x, arg, to_apply=first, id=9)
+  out: () = output_port(result, name=out, id=10)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let code = CompiledBlock::compile(&package, "dut")?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let state = oracle.initial_state(RegisterInit::AllZeros)?;
+    for x in [false, true, true] {
+        let inputs = [IrValue::bool(x)];
+        let expected = oracle.step(&state, &inputs)?;
+        let events = sim.tick(&inputs)?;
+        assert_eq!(sim.output(0)?, expected.outputs[0]);
+        assert_eq!(events.cover_counts, expected.cover_counts);
+        if x {
+            assert!(matches!(&events.cover_counts[..], [hit] if hit.count == 1));
+        }
+    }
+    Ok(())
+}
