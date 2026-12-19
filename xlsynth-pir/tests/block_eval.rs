@@ -338,7 +338,7 @@ top block connected(control: bits[2], result: bits[2]) {
             assert!(
                 flatten_block_hierarchy(&package, "connected")
                     .unwrap_err()
-                    .contains("cycle detected")
+                    .contains("combinational cycle in block 'connected'")
             );
         }
     }

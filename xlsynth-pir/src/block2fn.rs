@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::block_inline::inline_all_blocks_in_package;
+use crate::block_inline::flatten_block_hierarchy;
 use crate::block_invoke_inline::BlockInvokeInliner;
 use crate::dce::remove_dead_nodes;
 use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
@@ -33,12 +33,12 @@ pub fn block_package_to_fn(
     pkg: &ir::Package,
     options: &Block2FnOptions,
 ) -> Result<Block2FnResult, String> {
-    let mut pkg = pkg.clone();
-    inline_all_blocks_in_package(&mut pkg).map_err(|error| format!("block2fn: {error}"))?;
-    let package_name = pkg.name.clone();
     let top_block = pkg
         .get_top_block()
         .ok_or_else(|| "block2fn: package has no block members".to_string())?;
+    let pkg = flatten_block_hierarchy(pkg, &top_block.name)
+        .map_err(|error| format!("block2fn: {error}"))?;
+    let package_name = pkg.name.clone();
     // An unused argument or tuple field can appear to feed a register back
     // into itself. Expose the actual dependencies before collapsing registers.
     let mut block = BlockInvokeInliner::new(&pkg)?
