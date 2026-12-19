@@ -231,10 +231,12 @@ impl Kernel {
             entry.emit(
                 b,
                 scratch,
-                &[(x, live * self.input)],
-                y,
-                live * self.output,
-                |b| self.emit_run(b, x, y, live),
+                &[crate::memo::Input::Buffer(x, live * self.input)],
+                crate::memo::Output::Buffer(y, live * self.output),
+                |b| {
+                    self.emit_run(b, x, y, live);
+                    None
+                },
             )?;
         }
         Ok(())

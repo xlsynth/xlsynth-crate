@@ -106,6 +106,72 @@ fn inline_only_the_instance_on_the_register_feedback_path() -> Result {
     check_pair("a", 1)
 }
 
+/// The first narrow result feeds the second call and stays live across it.
+/// The wide input sits between two scalar inputs of different widths.
+#[test]
+fn retained_scalar_result_survives_a_second_call_with_mixed_inputs() -> Result {
+    let ir = r#"package mixed
+block mix(seed: bits[5], data: bits[65], key: bits[64], out: bits[5]) {
+  seed: bits[5] = input_port(name=seed, id=1)
+  data: bits[65] = input_port(name=data, id=2)
+  key: bits[64] = input_port(name=key, id=3)
+  lo: bits[5] = bit_slice(data, start=0, width=5, id=4)
+  mid: bits[5] = bit_slice(data, start=30, width=5, id=5)
+  hi: bits[5] = bit_slice(data, start=60, width=5, id=6)
+  salt: bits[5] = bit_slice(key, start=59, width=5, id=7)
+  a: bits[5] = add(seed, lo, id=8)
+  b: bits[5] = xor(a, mid, id=9)
+  c: bits[5] = add(b, hi, id=10)
+  d: bits[5] = xor(c, salt, id=11)
+  e: bits[5] = add(d, lo, id=12)
+  out: () = output_port(e, name=out, id=13)
+}
+top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10]) {
+  instantiation first(block=mix, kind=block)
+  instantiation second(block=mix, kind=block)
+  seed: bits[5] = input_port(name=seed, id=14)
+  data: bits[65] = input_port(name=data, id=15)
+  key: bits[64] = input_port(name=key, id=16)
+  s1: () = instantiation_input(seed, instantiation=first, port_name=seed, id=17)
+  d1: () = instantiation_input(data, instantiation=first, port_name=data, id=18)
+  k1: () = instantiation_input(key, instantiation=first, port_name=key, id=19)
+  x: bits[5] = instantiation_output(instantiation=first, port_name=out, id=20)
+  s2: () = instantiation_input(x, instantiation=second, port_name=seed, id=21)
+  d2: () = instantiation_input(data, instantiation=second, port_name=data, id=22)
+  k2: () = instantiation_input(key, instantiation=second, port_name=key, id=23)
+  y: bits[5] = instantiation_output(instantiation=second, port_name=out, id=24)
+  pair: bits[10] = concat(x, y, id=25)
+  result: () = output_port(pair, name=result, id=26)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    let compilation = BlockCompilation::prepare(&package, "dut")?;
+    assert_eq!(compilation.retained.len(), 1);
+    let code = compilation.compile()?;
+    assert_eq!(code.compiler.scratch_byte_count(), 0);
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    let oracle = BlockEvaluator::prepare(&package, "dut")?;
+    let state = oracle.initial_state(RegisterInit::AllZeros)?;
+    for (seed, data, key) in [
+        (
+            31,
+            "bits[65]:0x1_2345_6789_abcd_ef01",
+            0x9800_0000_0000_0000,
+        ),
+        (7, "bits[65]:0xfedc_ba98_7654_3210", 0),
+        (0, "bits[65]:0", u64::MAX),
+    ] {
+        let inputs = [
+            IrValue::make_ubits(5, seed)?,
+            IrValue::parse_typed(data)?,
+            IrValue::make_ubits(64, key)?,
+        ];
+        let expected = oracle.step(&state, &inputs)?;
+        sim.tick(&inputs)?;
+        assert_eq!(sim.output(0)?, expected.outputs[0]);
+    }
+    Ok(())
+}
+
 /// Neither level has data outputs. The last child's write conflict must
 /// invalidate the entire edge, including work done by the first group.
 #[test]

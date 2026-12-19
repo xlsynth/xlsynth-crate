@@ -54,12 +54,26 @@ the selected RAM updates and swaps the ordinary state buffers. A failed
 tick or a call to `settle` does neither. Snapshots combine the two kinds
 of storage in register preorder.
 
-One scratch buffer per continuation contains an aligned region for
-each compiled function. Repeated calls share the callee's temporaries.
-The caller reserves separate argument pointers, scalar argument storage,
-and a typed result for each call site. Aggregate arguments pass by address.
-These regions are sized during compilation and reused across ticks. The
-convenience method `step` creates a new continuation for each call.
+Internal PIR functions and retained blocks with no events or checked callees
+take scalar inputs through 64 bits by value and wider or aggregate inputs by
+address. An internal function returns a nonempty scalar through 64 bits
+directly. A retained block returns up to two nonempty scalars directly,
+including any controls needed to detect conflicting writes. A block without
+results needs no result buffer. Other result shapes use a per-call buffer.
+These private calls omit the execution context and status check. They pass
+the scratch pointer only when the callee or a descendant needs it.
+
+Public entry points keep the checked calling convention with an argument
+pointer table. Map and counted-loop bodies, foreign functions, and callees
+with more than 64 inputs (including packed state) also keep this convention.
+A function used by both a map and an ordinary invoke has one checked
+signature for both calls.
+
+Each continuation shares one scratch buffer across calls.
+It contains distinct regions for each compiled body's temporaries and each
+call site's argument and result storage, where needed. Repeated calls share
+the callee's temporaries. The convenience method `step` creates a new
+continuation for each call.
 
 If a tick leaves every register unchanged and the block and its callees
 have no event sites, the continuation saves the inputs. An identical drive on

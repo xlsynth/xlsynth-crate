@@ -96,8 +96,8 @@ pub mod bar {
                 ) -> i32;
             }
 
-            const SCRATCH_BYTE_COUNT: usize = 41;
-            const SCRATCH_ALIGNMENT: usize = 8;
+            const SCRATCH_BYTE_COUNT: usize = 2;
+            const SCRATCH_ALIGNMENT: usize = 1;
             static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
                 LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -422,8 +422,8 @@ pub mod foo {
                 ) -> i32;
             }
 
-            const SCRATCH_BYTE_COUNT: usize = 33;
-            const SCRATCH_ALIGNMENT: usize = 8;
+            const SCRATCH_BYTE_COUNT: usize = 1;
+            const SCRATCH_ALIGNMENT: usize = 1;
             static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
                 LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -610,8 +610,8 @@ pub mod frobber {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 41;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 2;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -893,8 +893,8 @@ pub mod gizmo_types {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 53;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 10;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1055,8 +1055,8 @@ pub mod invokes_and_loop {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 41;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 1;
+        const SCRATCH_ALIGNMENT: usize = 1;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1422,7 +1422,7 @@ pub mod parametric_forms {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 208;
+        const SCRATCH_BYTE_COUNT: usize = 112;
         const SCRATCH_ALIGNMENT: usize = 8;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
@@ -1607,8 +1607,8 @@ pub mod parametric_imports {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 76;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 24;
+        const SCRATCH_ALIGNMENT: usize = 4;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
@@ -1834,8 +1834,8 @@ pub mod tuple_shapes {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 52;
-        const SCRATCH_ALIGNMENT: usize = 8;
+        const SCRATCH_BYTE_COUNT: usize = 8;
+        const SCRATCH_ALIGNMENT: usize = 2;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![] });
 
