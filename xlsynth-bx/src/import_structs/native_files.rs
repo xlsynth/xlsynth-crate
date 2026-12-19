@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use xlsynth::dslx::ImportData;
 
-use super::OutlineGraph;
 use super::XlsRunfiles;
+use super::{OutlineGraph, SourceModule};
 use crate::parser::source_bytes::{RelocatedSource, SourceColumns, relocate_dslx_imports};
 
 /// Source identity and positions before injecting private import components.
@@ -32,6 +32,9 @@ pub(crate) struct NativeSourceFiles {
     mangled_directory: String,
     sources: BTreeMap<PathBuf, SourceMap>,
     subjects: BTreeSet<String>,
+    collisions: BTreeMap<String, usize>,
+    value_aliases: BTreeMap<String, BTreeMap<String, String>>,
+    generation: usize,
     short_components: BTreeMap<String, String>,
     renamed_modules: Vec<(String, String)>,
     /// Escaped module identifiers used in native type specialization frames.
@@ -66,14 +69,7 @@ impl NativeSourceFiles {
             let namespace = format!("bxpkg_{name}");
             if !Path::new(&namespace).exists()
                 && !runfiles.contains_prefix(&namespace)
-                && graph.sources().all(|s| {
-                    !s.subject.contains(&namespace)
-                        && !s.source_path.to_string_lossy().contains(&namespace)
-                        && !s
-                            .source
-                            .windows(namespace.len())
-                            .any(|w| w == namespace.as_bytes())
-                })
+                && graph.sources().all(|s| namespace_available(s, &namespace))
             {
                 break (directory, namespace);
             }
@@ -90,37 +86,115 @@ impl NativeSourceFiles {
             &graph.member_use_names,
             base_text.len() + 2 * namespace.len() + 22,
         )?;
-        let mut renamed_modules = Vec::new();
-        let mut typed_modules = BTreeMap::new();
-        let mut roots = Vec::new();
-        let mut sources = BTreeMap::new();
+        let mut files = Self {
+            directory,
+            roots: Vec::new(),
+            mangled_prefix: format!("{namespace}_{namespace}_"),
+            namespace,
+            mangled_directory,
+            sources: BTreeMap::new(),
+            subjects: BTreeSet::new(),
+            collisions: BTreeMap::new(),
+            value_aliases: BTreeMap::new(),
+            generation: 0,
+            short_components,
+            renamed_modules: Vec::new(),
+            typed_modules: BTreeMap::new(),
+        };
+        files.install(graph, &base, &overrides)?;
+        Ok(files)
+    }
+
+    /// Extend a live context only if every installed module keeps its original
+    /// location and meaning. Otherwise the caller creates a fresh snapshot.
+    pub(in crate::import_structs) fn extend(
+        &mut self,
+        graph: &OutlineGraph,
+    ) -> Result<bool, String> {
+        let mut additions = BTreeSet::new();
+        for source in graph.sources() {
+            if self.subjects.contains(&source.subject) {
+                // Private type witnesses depend on the exports and reserved
+                // spellings of this particular graph.
+                if self.value_aliases.get(&source.subject)
+                    != graph.value_aliases.get(&source.subject)
+                {
+                    return Ok(false);
+                }
+            } else {
+                if !namespace_available(source, &self.namespace) {
+                    return Ok(false);
+                }
+                additions.insert(source.subject.clone());
+            }
+        }
+        // Short component names are allocated against a whole graph. A new
+        // graph may need one of those names as a module or use leaf.
+        if !self.short_components.is_empty() {
+            return Ok(false);
+        }
+        if !additions.is_empty() {
+            let base = std::path::absolute(self.directory.path())
+                .map_err(|e| format!("locating DSLX source snapshot: {e}"))?;
+            let overhead = base.to_string_lossy().len() + 2 * self.namespace.len() + 22;
+            if !compact_components(&additions, &graph.member_use_names, overhead)?.is_empty() {
+                return Ok(false);
+            }
+            let roots = self.roots.len();
+            self.install(graph, &base, &BTreeMap::new())?;
+            // ImportData's search path is fixed at creation. A new mangled
+            // filename collision may require another physical search root.
+            if self.roots.len() != roots {
+                return Ok(false);
+            }
+        }
+        self.generation += 1;
+        Ok(true)
+    }
+
+    /// Install in dependency order, leaving previously typechecked files
+    /// intact.
+    fn install(
+        &mut self,
+        graph: &OutlineGraph,
+        base: &Path,
+        overrides: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), String> {
+        let namespace = &self.namespace;
         // XLS uses sanitized filenames in generated identifiers. Put paths
         // such as a/b.x and a_b.x in different roots so their sanitized
         // snapshot names also distinguish the two originals.
-        let mut collisions = BTreeMap::<String, usize>::new();
         for source in graph.sources() {
-            let encoded = encode_subject(&source.subject, &short_components);
-            typed_modules.insert(
+            if !self.subjects.insert(source.subject.clone()) {
+                continue;
+            }
+            let encoded = encode_subject(&source.subject, &self.short_components);
+            self.typed_modules.insert(
                 escape_identifier(&format!("{namespace}.{namespace}.{encoded}")),
                 escape_identifier(&source.subject),
             );
             let relative = format!("{}.x", encoded.replace('.', "/"));
             if encoded != source.subject {
-                renamed_modules.push((encoded, source.subject.clone()));
+                self.renamed_modules.push((encoded, source.subject.clone()));
             }
-            let index = collisions.entry(mangle_scope_path(&relative)).or_default();
-            if *index == roots.len() {
-                roots.push(base.join(format!("root{index}")));
+            let index = self
+                .collisions
+                .entry(mangle_scope_path(&relative))
+                .or_default();
+            if *index == self.roots.len() {
+                self.roots.push(base.join(format!("root{index}")));
             }
-            let physical = roots[*index]
-                .join(&namespace)
-                .join(&namespace)
+            let physical = self.roots[*index]
+                .join(namespace)
+                .join(namespace)
                 .join(relative);
             *index += 1;
             let bytes = overrides.get(&source.subject).unwrap_or(&source.source);
             let mut relocated =
-                relocate_dslx_imports(bytes, &namespace, &short_components, &subjects);
+                relocate_dslx_imports(bytes, namespace, &self.short_components, &self.subjects);
             if let Some(aliases) = graph.value_aliases.get(&source.subject) {
+                self.value_aliases
+                    .insert(source.subject.clone(), aliases.clone());
                 for (original, alias) in aliases {
                     relocated.bytes.extend_from_slice(
                         format!("\npub type {alias} = {original};\n").as_bytes(),
@@ -132,7 +206,7 @@ impl NativeSourceFiles {
                 .map_err(|e| format!("writing frozen DSLX module '{}': {e}", source.subject))?;
             let logical = source.source_path.clone();
             let rendered_path = physical.to_string_lossy();
-            sources.insert(
+            self.sources.insert(
                 PathBuf::from(rendered_path.as_ref()),
                 SourceMap {
                     mangled_physical: mangle_scope_path(&rendered_path),
@@ -142,20 +216,19 @@ impl NativeSourceFiles {
                 },
             );
         }
-        let mangled_prefix = format!("{namespace}_{namespace}_");
-        renamed_modules.sort_by_key(|(encoded, _)| Reverse(encoded.len()));
-        Ok(Self {
-            directory,
-            roots,
-            namespace,
-            mangled_prefix,
-            mangled_directory,
-            sources,
-            subjects,
-            short_components,
-            renamed_modules,
-            typed_modules,
-        })
+        self.renamed_modules
+            .sort_by_key(|(encoded, _)| Reverse(encoded.len()));
+        Ok(())
+    }
+
+    /// Native module names must be unique across checks. The random
+    /// namespace is absent from all source text and is removed on export.
+    pub(in crate::import_structs) fn probe_name(&self, name: &str) -> String {
+        if self.generation == 0 {
+            name.to_owned()
+        } else {
+            format!("0{}_{}_{name}", self.namespace, self.generation)
+        }
     }
 
     pub(crate) fn import_data(&self) -> ImportData {
@@ -224,6 +297,9 @@ impl NativeSourceFiles {
     /// stay available for source and column mapping after parsing.
     pub(crate) fn restore_ir_names(&self, text: &str) -> String {
         let mut text = self.restore_typed_names(text);
+        if self.generation != 0 {
+            text = text.replace(&self.probe_name(""), "");
+        }
         if !text.contains(&self.namespace) {
             return text;
         }
@@ -412,6 +488,16 @@ impl NativeSourceFiles {
             .replace(&format!("{0}.{0}.", self.namespace), "")
             .replace(&format!("{0}::{0}::", self.namespace), "")
     }
+}
+
+/// Keep private relocation names distinct from original source spellings.
+fn namespace_available(source: &SourceModule, namespace: &str) -> bool {
+    !source.subject.contains(namespace)
+        && !source.source_path.to_string_lossy().contains(namespace)
+        && !source
+            .source
+            .windows(namespace.len())
+            .any(|w| w == namespace.as_bytes())
 }
 
 /// Read a length-prefixed payload without crossing the end of an IR identifier.

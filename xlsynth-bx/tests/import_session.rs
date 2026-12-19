@@ -1,0 +1,217 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! A warm DSLX graph must not change what an independent BX caller sees.
+
+mod support;
+
+use std::{error::Error, fs, path::Path};
+use support::search_paths;
+use tempfile::tempdir;
+use xlsynth_bx::{
+    CompilationSession, ImportOptions, ResetBehavior, check_source_with_options,
+    compile_with_options, empty_package, lower_module,
+};
+use xlsynth_pir::ir::Type;
+
+#[test]
+fn imported_word_matches_a_local_type_across_distinct_blocks() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("shared.x"),
+        "pub type Word = bits[32]; pub fn id(x: Word) -> Word { x }",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    let mut expected = empty_package("design");
+    let mut actual = empty_package("design");
+    for name in ["First", "Second"] {
+        let block = format!(
+            "pub block {name}(clk, x: Word) -> Word {{ reg q: Word = zero!(); q := x; q }}"
+        );
+        expected = compile_with_options(
+            &format!("type Word = bits[32]; {block}"),
+            expected,
+            reset,
+            &options,
+        )?;
+        actual = session.compile(&format!("use shared::Word; {block}"), actual, reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn overlapping_imports_keep_bindings_and_source_positions_local() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let shared = dir.path().join("shared.x");
+    fs::write(&shared, "pub fn bump(x: u8) -> u8 {\n    x + 1\n}")?;
+    for (root, width) in [("left", 8), ("right", 16)] {
+        fs::write(
+            dir.path().join(format!("{root}.x")),
+            format!(
+                r#"import shared;
+pub type Word = u{width};
+pub fn step(x: Word) -> Word {{ shared::bump(x as u8) as Word }}"#
+            ),
+        )?;
+    }
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    for (root, name) in [("left", "First"), ("right", "Second"), ("left", "Third")] {
+        let source = format!(
+            r#"use {root}::{{Word, step}};
+pub block {name}(clk, x: Word) -> Word {{
+    reg q: Word = zero!();
+    q := step(x);
+    q
+}}"#
+        );
+        let expected = compile_with_options(&source, empty_package("design"), reset, &options)?;
+        let actual = session.compile(&source, empty_package("design"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+        let bump = actual.get_fn("__shared__bump").ok_or("missing bump")?;
+        let add = bump.get_node(bump.ret_node_ref.ok_or("missing bump result")?);
+        let [pos] = add.pos.as_deref().ok_or("missing position")? else {
+            panic!("expected one position for the shared addition");
+        };
+        assert_eq!(
+            Path::new(&actual.file_table.id_to_path[&pos.fileno]),
+            shared
+        );
+        assert_eq!((pos.lineno, pos.colno), (1, 4));
+    }
+    Ok(())
+}
+
+#[test]
+fn warnings_and_failed_native_checks_do_not_poison_later_checks() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("ops.x"),
+        "pub fn inc(x: u8) -> u8 { x + 1 }",
+    )?;
+    fs::write(
+        dir.path().join("broken.x"),
+        "import ops; pub fn wrong(x: u8) -> u16 { ops::inc(x) }",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    let warn = "use ops; pub block b(x: u8) -> u8 { ops::inc(x) }";
+    let checked = session.check_source(warn)?;
+    assert_eq!(checked.warnings().len(), 1);
+    assert_eq!(
+        checked.warnings(),
+        check_source_with_options(warn, &options)?.warnings()
+    );
+    assert_eq!(
+        session
+            .compile(warn, empty_package("design"), reset)
+            .unwrap_err(),
+        compile_with_options(warn, empty_package("design"), reset, &options).unwrap_err()
+    );
+    let good = "use ops; pub block b(clk, x: u8) -> u8 { reg q: u8; q := ops::inc(x); q }";
+    let saved = session.check_source(good)?;
+    for bad in [
+        "use broken;",
+        "use ops::missing;",
+        "use ops; fn bad(x: u16) -> u8 { ops::inc(x) }",
+    ] {
+        assert_eq!(
+            session.check_source(bad).unwrap_err(),
+            check_source_with_options(bad, &options).unwrap_err()
+        );
+        assert!(session.check_source(good)?.warnings().is_empty());
+    }
+    drop(session);
+    let expected = compile_with_options(good, empty_package("design"), reset, &options)?;
+    dir.close()?;
+    let lowered = lower_module(&saved, empty_package("design"), reset)?;
+    assert_eq!(lowered.to_string(), expected.to_string());
+    Ok(())
+}
+
+#[test]
+fn native_specializations_stay_local_to_each_caller() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("ops.x"),
+        "pub fn flip<K: u8, N: u32>(x: uN[N]) -> uN[N] { x ^ (K as uN[N]) }",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    for (width, key) in [(8, 1), (13, 2), (8, 2), (8, 1)] {
+        let source = format!(
+            "use ops; pub block b(clk, x: u{width}) -> u{width} {{
+                reg q: u{width}; q := ops::flip<{key}>(x); q
+            }}"
+        );
+        let expected = compile_with_options(&source, empty_package("design"), reset, &options)?;
+        let actual = session.compile(&source, empty_package("design"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_root_cannot_see_a_previous_graphs_private_type_witness() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("records.x"),
+        "struct Hidden { x: u8 } pub type Pair = (Hidden, u8); pub fn id(x: Pair) -> Pair { x }",
+    )?;
+    // The first graph adds a private witness named BXConstexprType0 to its
+    // copy of records.x. The second graph reserves that spelling itself.
+    fs::write(
+        dir.path().join("other.x"),
+        "import records; pub type Bad = records::BXConstexprType0;",
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    session.check_source("use records::Pair; fn pass(x: Pair) -> Pair { x }")?;
+    assert_eq!(
+        session.check_source("use other;").unwrap_err(),
+        check_source_with_options("use other;", &options).unwrap_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn fresh_sessions_observe_edits_search_order_and_stdlib() -> Result<(), Box<dyn Error>> {
+    let a = tempdir()?;
+    let b = tempdir()?;
+    let (a, b) = (a.path(), b.path());
+    let wire = "pub type Word = u8; pub fn id(x: Word) -> Word { x }";
+    fs::write(a.join("wire.x"), wire)?;
+    fs::write(b.join("wire.x"), wire.replace("u8", "u16"))?;
+    fs::write(a.join("std.x"), "pub type Word = u32;")?;
+    fs::write(b.join("std.x"), "pub type Word = u64;")?;
+    let mut options = ImportOptions {
+        additional_search_paths: vec![a, b],
+        dslx_stdlib_path: Some(a),
+    };
+    let check = |options: &ImportOptions<'_>, wire, stdlib| -> Result<(), String> {
+        let source =
+            "use wire; use std; fn f(x: wire::Word, y: std::Word) -> wire::Word { wire::id(x) }";
+        let checked = CompilationSession::new(options).check_source(source)?;
+        assert_eq!(
+            checked.port_types(&checked.functions()[0].params)?,
+            [
+                ("x".into(), Type::Bits(wire)),
+                ("y".into(), Type::Bits(stdlib))
+            ]
+        );
+        Ok(())
+    };
+    check(&options, 8, 32)?;
+    fs::write(a.join("wire.x"), wire.replace("u8", "u4"))?;
+    check(&options, 4, 32)?;
+    options.additional_search_paths.reverse();
+    check(&options, 16, 32)?;
+    options.dslx_stdlib_path = Some(b);
+    check(&options, 16, 64)?;
+    Ok(())
+}

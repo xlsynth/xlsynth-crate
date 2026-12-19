@@ -23,7 +23,7 @@ use crate::ast::{StructDef, Type, UsePath};
 use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
 use crate::import_structs::{
     DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportBackend, ImportedStructs,
-    TypeCapture, UseBinding,
+    NativeSession, TypeCapture, UseBinding,
 };
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
@@ -153,6 +153,7 @@ impl ImportResolver {
             None,
             native,
             ImportBackend::Automatic,
+            None,
         )
         .map(|resolver| resolver.expect("native fallback allowed"))
         .map_err(|failure| failure.message)
@@ -166,6 +167,7 @@ impl ImportResolver {
         aliases: Option<&[String]>,
         native: DslxSourceLoader<'_>,
         backend: ImportBackend,
+        session: Option<&mut NativeSession>,
     ) -> Result<Option<Self>, CheckFailure> {
         let stdlib_path = options
             .dslx_stdlib_path
@@ -194,7 +196,7 @@ impl ImportResolver {
             }
         }
         let Some(checked) =
-            ImportedStructs::from_sources(declarations, native, backend, use_failure)?
+            ImportedStructs::from_sources(declarations, native, backend, session, use_failure)?
         else {
             return Ok(None);
         };
@@ -909,7 +911,7 @@ fn probe_{id}({}) {{ capture({}) }}
     /// until BX links their generated IR symbols into the destination.
     #[cfg(test)]
     pub(crate) fn finish(self) -> Result<ResolvedImports, String> {
-        self.finish_with_calls(None, |_| {})
+        self.finish_with_calls(None, |_| {}, None)
     }
 
     /// Compile the selected calls and pass each batch's checked module to the
@@ -922,6 +924,7 @@ fn probe_{id}({}) {{ capture({}) }}
         self,
         used: Option<&BTreeSet<usize>>,
         mut on_import: impl FnMut(TypecheckedModule),
+        session: Option<&mut NativeSession>,
     ) -> Result<ResolvedImports, String> {
         let mut batches = Vec::new();
         if let Some(mut data) = self.imports? {
@@ -962,6 +965,12 @@ fn probe_{id}({}) {{ capture({}) }}
                 })?;
                 batches.push(batch);
                 on_import(checked);
+            }
+            // Only publish a context after every probe and conversion
+            // succeeded. A failed native typecheck can leave dangling inference
+            // state.
+            if let Some(session) = session {
+                session.save(&self.structs, data);
             }
         }
         Ok(ResolvedImports {
