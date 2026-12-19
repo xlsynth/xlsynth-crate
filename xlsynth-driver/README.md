@@ -507,10 +507,14 @@ under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
 
 Compiles a `.bx` file to a block IR package on stdout. A BX pipeline
 declares the registers between stages and can use blocks and functions from BX
-libraries or call imported DSLX functions for the combinational work. The emitted
-blocks inline function calls recursively and preserve block instances and registers.
-This `mul_inc.bx` captures
-a product on one clock edge and the incremented product on the next.
+libraries or call imported DSLX functions for the combinational work. `bx2ir`
+preserves block instances, registers and ordinary function calls. When treating
+a call or tuple as a single node creates an apparent combinational cycle across
+instances, `bx2ir` inlines calls and simplifies tuple accesses on the affected
+paths to expose the actual dependencies.
+
+This `mul_inc.bx` captures a product on one clock edge and the incremented
+product on the next.
 
 ```text
 use std;

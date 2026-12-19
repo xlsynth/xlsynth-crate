@@ -3,6 +3,7 @@
 //! Exercise BX source, linked IR, RTL, and mapped netlists at the driver
 //! boundary.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -16,6 +17,7 @@ use xlsynth_pir::block_eval::BlockEvaluator;
 use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_utils::direct_function_references;
 use xlsynth_pir::validity::{self, SignalKind, ValidityMap};
 use xlsynth_test_helpers::compare_golden_text;
 #[cfg(feature = "iverilog-tests")]
@@ -1015,6 +1017,9 @@ fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
+    // Upstream XLS must see that the output depends on q and alt even
+    // though step also returns d for the next register value.
+    xlsynth::IrPackage::parse_ir(&ir, None)?;
     fs::write(root.join("feedback.ir"), ir)?;
     fs::write(
         root.join("inputs.irvals"),
@@ -1545,24 +1550,22 @@ block registered_sum(clk, x: u8) -> u8 {
         Some(("registered_sum".into(), MemberType::Block))
     );
     let block = package.get_top_block().context("missing registered_sum")?;
-    assert!(
-        block
-            .nodes
-            .iter()
-            .all(|node| !matches!(node.payload, NodePayload::Invoke { .. }))
+    let helper = package.get_fn("reduce").context("missing BX helper")?;
+    let fold = package
+        .get_fn("__arithmetic__fold")
+        .context("missing DSLX helper")?;
+    assert_eq!(
+        direct_function_references(block),
+        BTreeSet::from([helper.name.as_str()])
+    );
+    assert_eq!(
+        direct_function_references(helper),
+        BTreeSet::from([fold.name.as_str()])
     );
     assert!(
-        block
-            .nodes
+        fold.nodes
             .iter()
             .any(|node| matches!(node.payload, NodePayload::CountedFor { trip_count: 3, .. }))
-    );
-    let helper = package.get_fn("reduce").context("missing BX helper")?;
-    assert!(
-        helper
-            .nodes
-            .iter()
-            .any(|node| matches!(node.payload, NodePayload::Invoke { .. }))
     );
 
     fs::write(root.join("design.ir"), ir)?;
