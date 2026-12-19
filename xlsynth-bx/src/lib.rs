@@ -23,6 +23,7 @@ mod ir_timing_tests;
 mod layout;
 pub mod lower;
 pub mod parser;
+mod session;
 mod test_runner;
 mod typed;
 mod warnings;
@@ -39,6 +40,7 @@ pub use parser::outline::{
     parse_dslx_outline,
 };
 pub use parser::parse_module;
+pub use session::CompilationSession;
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
@@ -204,6 +206,16 @@ pub fn compile_with_options(
     options: &ImportOptions<'_>,
 ) -> Result<Package, String> {
     let checked = check_source_with_options(source, options)?;
+    compile_checked(checked, package, reset)
+}
+
+/// Apply the same linking, verification and warning policy to both entry
+/// points.
+fn compile_checked(
+    checked: CheckedModule,
+    package: Package,
+    reset: ResetBehavior,
+) -> Result<Package, String> {
     // Keep link errors actionable even when the source also has warnings.
     let package = lower_module(&checked, package, reset)?;
     if !checked.warnings().is_empty() {

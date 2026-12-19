@@ -28,7 +28,7 @@ pub(crate) use binding_types::{
 };
 pub(crate) use effect_source::{EffectFunctionSource, EffectSources, is_token_builtin};
 use outline_graph::{DeclId, ImportFeatures, NativeSourceFiles, OutlineGraph, ResolvedShape};
-pub(crate) use outline_graph::{DslxSourceLoader, UseBinding};
+pub(crate) use outline_graph::{DslxSourceLoader, SourceCache, UseBinding};
 
 /// The Rust declaration and BX layout associated with a checked native type.
 #[derive(Default)]
@@ -202,6 +202,45 @@ pub(crate) struct CheckedImports {
     pub(crate) native: Option<ImportData>,
 }
 
+/// The native frontend and the private search roots it was created with.
+struct NativeContext {
+    files: Rc<NativeSourceFiles>,
+    data: ImportData,
+}
+
+/// Move the context into each native check. Errors drop it automatically,
+/// leaving the immutable source snapshot available for a clean retry.
+#[derive(Default)]
+pub(crate) struct NativeSession {
+    ready: Option<NativeContext>,
+}
+
+impl NativeSession {
+    pub(crate) fn save(&mut self, structs: &ImportedStructs, data: ImportData) {
+        let files = structs.files.as_ref().expect("native import snapshot");
+        self.ready = Some(NativeContext {
+            files: Rc::clone(files),
+            data,
+        });
+    }
+}
+
+impl NativeContext {
+    /// Install only new dependencies when the previous relocation is
+    /// compatible.
+    fn prepare(graph: &OutlineGraph, session: Option<&mut NativeSession>) -> Result<Self, String> {
+        if let Some(mut context) = session.and_then(|s| s.ready.take())
+            && let Some(files) = Rc::get_mut(&mut context.files)
+            && files.extend(graph)?
+        {
+            return Ok(context);
+        }
+        let files = Rc::new(graph.native_source_files()?);
+        let data = files.import_data();
+        Ok(Self { files, data })
+    }
+}
+
 impl ImportedStructs {
     /// Capture the reachable sources and validate the requested BX uses with
     /// native dependency-import semantics.
@@ -215,6 +254,7 @@ impl ImportedStructs {
             uses,
             DslxSourceLoader::new(stdlib, paths),
             ImportBackend::Automatic,
+            None,
             |_, error| error,
         )?
         .expect("native fallback allowed");
@@ -227,6 +267,7 @@ impl ImportedStructs {
         uses: &[UsePath],
         loader: DslxSourceLoader<'_>,
         backend: ImportBackend,
+        session: Option<&mut NativeSession>,
         use_failure: impl Fn(usize, String) -> E,
     ) -> Result<Option<CheckedImports>, E> {
         let mut graph = loader
@@ -246,9 +287,8 @@ impl ImportedStructs {
             return Ok(None);
         }
         graph.index_aggregate_aliases();
-        let files = graph.native_source_files()?;
-        let mut data = files.import_data();
-        let registry = Self::for_snapshot(Rc::new(graph), Some(Rc::new(files)));
+        let NativeContext { files, mut data } = NativeContext::prepare(&graph, session)?;
+        let registry = Self::for_snapshot(Rc::new(graph), Some(files));
         for (index, binding) in registry.root_bindings().iter().enumerate() {
             let source = match binding {
                 UseBinding::Module(subject) => format!("import {subject} as bx_module;"),
@@ -504,8 +544,12 @@ impl ImportedStructs {
         name: &str,
         data: &mut ImportData,
     ) -> Result<dslx::TypecheckedModule, String> {
-        let source = self.source_files().native_source(source);
-        dslx::parse_and_typecheck(&source, &format!("{name}.x"), name, data)
+        let files = self.source_files();
+        let source = files.native_source(source);
+        // ImportData keys modules by name. Keep the diagnostic filename stable
+        // since libxls also encodes its length in binary status payloads.
+        let module = files.probe_name(name);
+        dslx::parse_and_typecheck(&source, &format!("{name}.x"), &module, data)
             .map_err(|e| self.remap_diagnostic(e.to_string()))
     }
 
@@ -1472,9 +1516,14 @@ mod tests {
     fn load(uses: &str, paths: &[&Path]) -> Result<(ImportedStructs, ImportData), String> {
         let module = crate::parse_module(uses)?;
         let loader = DslxSourceLoader::new(xlsynth::default_dslx_stdlib_path(), paths);
-        let checked =
-            ImportedStructs::from_sources(&module.uses, loader, ImportBackend::Native, |_, e| e)?
-                .expect("native backend selected");
+        let checked = ImportedStructs::from_sources(
+            &module.uses,
+            loader,
+            ImportBackend::Native,
+            None,
+            |_, e| e,
+        )?
+        .expect("native backend selected");
         Ok((
             checked.structs,
             checked.native.ok_or("expected imported modules")?,
