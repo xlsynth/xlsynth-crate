@@ -5,7 +5,9 @@
 use xlsynth_pir::ir::{ArrayTypeData, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_vast::{Expr, GenerateLoop, IndexableExpr, LiteralFormat, LogicRef, VastError};
+use xlsynth_vast::{
+    Expr, GenerateLoop, IndexableExpr, LiteralFormat, LogicRef, VastError, VastStatementBlock,
+};
 
 use crate::BlockCodegenError;
 use crate::block::{BlockEmitter, Value, unsupported_invoke, validate_external_identifier};
@@ -567,49 +569,28 @@ impl BlockEmitter<'_, '_> {
         Ok(expression)
     }
 
-    /// Preserves XLS division-by-zero semantics for signed and unsigned values.
+    /// Emits a division or remainder helper with XLS overflow and zero-divisor
+    /// semantics.
     pub(crate) fn emit_division(
         &mut self,
+        body: VastStatementBlock,
+        result: Expr,
         op: Binop,
         lhs: Value,
         rhs: Value,
-        lhs_width: usize,
-        rhs_width: usize,
-        result_width: usize,
-    ) -> Result<Expr, BlockCodegenError> {
-        let rhs_zero = self.zero(rhs_width)?;
-        let is_zero = self.file.make_eq(&rhs.expr, &rhs_zero);
-        let left = if matches!(op, Binop::Sdiv | Binop::Smod) {
-            let resized = self.resize_signed(lhs, lhs_width, result_width)?;
-            self.signed(resized)?
-        } else {
-            self.resize_unsigned(lhs, lhs_width, result_width)?
-        };
-        let right = if matches!(op, Binop::Sdiv | Binop::Smod) {
-            let resized = self.resize_signed(rhs, rhs_width, result_width)?;
-            self.signed(resized)?
-        } else {
-            self.resize_unsigned(rhs, rhs_width, result_width)?
-        };
-        let mut arithmetic = if matches!(op, Binop::Umod | Binop::Smod) {
-            self.file.make_mod(&left, &right)
-        } else {
-            self.file.make_div(&left, &right)
-        };
-        if matches!(op, Binop::Sdiv | Binop::Smod) {
-            arithmetic = self.file.make_function_call("$unsigned", &[&arithmetic])?;
-        }
-        if op == Binop::Sdiv {
+        width: usize,
+    ) -> Result<(), BlockCodegenError> {
+        let zero = self.zero(width)?;
+        let is_zero = self.file.make_eq(&rhs.expr, &zero);
+        let signed = matches!(op, Binop::Sdiv | Binop::Smod);
+        let (body, on_zero) = if signed {
             let minimum = self
-                .literal(
-                    &IrValue::signed_min_bits(result_width),
-                    &Type::Bits(result_width),
-                )?
+                .literal(&IrValue::signed_min_bits(width), &Type::Bits(width))?
                 .expect("signed division has nonzero result width");
             let negative_one = self
                 .literal(
-                    &IrValue::from_bits(&IrBits::all_ones(result_width)),
-                    &Type::Bits(result_width),
+                    &IrValue::from_bits(&IrBits::all_ones(width)),
+                    &Type::Bits(width),
                 )?
                 .expect("signed division has nonzero result width");
             let numerator_is_minimum = self.file.make_eq(&lhs.expr, &minimum);
@@ -617,30 +598,46 @@ impl BlockEmitter<'_, '_> {
             let overflow = self
                 .file
                 .make_logical_and(&numerator_is_minimum, &denominator_is_negative_one);
-            arithmetic = self.file.make_ternary(&overflow, &minimum, &arithmetic);
-        }
-        let on_zero = match op {
-            Binop::Udiv => self.file.make_unsized_one_literal(),
-            Binop::Umod | Binop::Smod => self.zero(result_width)?,
-            Binop::Sdiv => {
-                let sign = self.static_slice(lhs, lhs_width - 1, 1);
-                let min = self
-                    .literal(
-                        &IrValue::signed_min_bits(result_width),
-                        &Type::Bits(result_width),
-                    )?
-                    .expect("signed minimum has nonzero width");
+            // Some simulators evaluate both arms of a ternary and trap
+            // on MIN / -1 or MIN % -1. Keep the operator in the else block.
+            let guard = self.file.block_add_cond(body, &overflow);
+            let exceptional = self.file.conditional_then_block(guard);
+            let wrapped = if op == Binop::Sdiv { minimum } else { zero };
+            self.file
+                .block_add_blocking_assignment(exceptional, &result, &wrapped);
+            let on_zero = if op == Binop::Sdiv {
+                let sign = self.static_slice(lhs, width - 1, 1);
                 let max = self
-                    .literal(
-                        &IrValue::signed_max_bits(result_width),
-                        &Type::Bits(result_width),
-                    )?
+                    .literal(&IrValue::signed_max_bits(width), &Type::Bits(width))?
                     .expect("signed maximum has nonzero width");
-                self.file.make_ternary(&sign, &min, &max)
-            }
-            _ => unreachable!("division helper receives only division or modulo"),
+                self.file.make_ternary(&sign, &minimum, &max)
+            } else {
+                zero
+            };
+            (self.file.conditional_add_else(guard), on_zero)
+        } else if op == Binop::Udiv {
+            (body, self.file.make_unsized_one_literal())
+        } else {
+            (body, zero)
         };
-        Ok(self.file.make_ternary(&is_zero, &on_zero, &arithmetic))
+
+        let (left, right) = if signed {
+            (self.signed(lhs.expr)?, self.signed(rhs.expr)?)
+        } else {
+            (lhs.expr, rhs.expr)
+        };
+        let mut arithmetic = if matches!(op, Binop::Umod | Binop::Smod) {
+            self.file.make_mod(&left, &right)
+        } else {
+            self.file.make_div(&left, &right)
+        };
+        if signed {
+            arithmetic = self.file.make_function_call("$unsigned", &[&arithmetic])?;
+        }
+        let value = self.file.make_ternary(&is_zero, &on_zero, &arithmetic);
+        self.file
+            .block_add_blocking_assignment(body, &result, &value);
+        Ok(())
     }
 
     /// Constructs the public XLS simulation offset at the partial-product

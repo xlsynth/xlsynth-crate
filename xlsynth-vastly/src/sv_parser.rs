@@ -5,6 +5,7 @@ use crate::Result;
 use crate::Signedness;
 use crate::Value4;
 use crate::ast::Expr as VExpr;
+use crate::ast::UnaryOp;
 use crate::eval::eval_ast_with_calls;
 use crate::parser::parse_expr;
 use crate::parser_spanned::parse_expr_spanned;
@@ -1186,10 +1187,11 @@ impl<'a> Parser<'a> {
         };
         let body = match self.cur().clone() {
             TokKind::KwUnique | TokKind::KwCasez => self.parse_unique_casez_body(&name)?,
+            TokKind::KwIf => self.parse_function_if_else(&name)?,
             _ => {
                 if begin_span.is_none() {
                     return Err(Error::Parse(
-                        "expected begin or casez in function body".to_owned(),
+                        "expected begin, if, or casez in function body".to_owned(),
                     ));
                 }
                 let assigns = self.parse_procedural_function_body()?;
@@ -1331,6 +1333,83 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Parses a single assignment to the function result, optionally wrapped in
+    /// begin/end.
+    fn parse_function_result_arm(
+        &mut self,
+        fn_name: &str,
+        pat: Option<CasezPattern>,
+        pat_span: Option<Span>,
+    ) -> Result<CasezArm> {
+        let start = pat_span.map_or(self.toks[self.idx].start, |span| span.start);
+        let wrapped = *self.cur() == TokKind::KwBegin;
+        if wrapped {
+            self.bump();
+        }
+
+        let lhs = self.parse_function_lhs()?;
+        if lhs != fn_name {
+            return Err(Error::Parse(format!(
+                "expected function result assignment to `{fn_name}`, got `{lhs}`"
+            )));
+        }
+        self.expect(TokKind::Eq)?;
+        let (value, value_span) = self.parse_expr_with_span_until_semi()?;
+        self.expect(TokKind::Semi)?;
+        if wrapped {
+            self.expect(TokKind::KwEnd)?;
+        }
+        Ok(CasezArm {
+            pat,
+            pat_span,
+            arm_span: Span {
+                start,
+                end: self.toks[self.idx - 1].end,
+            },
+            value,
+            value_span,
+        })
+    }
+
+    /// Lowers a function-level if/else with one result assignment per branch.
+    fn parse_function_if_else(&mut self, fn_name: &str) -> Result<FunctionBody> {
+        let start = self.toks[self.idx].start;
+        self.expect(TokKind::KwIf)?;
+        self.expect(TokKind::LParen)?;
+        let (condition, selector_span) = self.parse_expr_with_span_until(&[TokKind::RParen])?;
+        self.expect(TokKind::RParen)?;
+        let if_span = Span {
+            start,
+            end: self.toks[self.idx - 1].end,
+        };
+
+        // Reuse the case evaluator so only the selected arm is evaluated.
+        // Reduction OR maps any set bit to 1 and indeterminate conditions
+        // (including Z) to X, which takes the default arm as an SV if does.
+        let is_true = CasezPattern {
+            width: 1,
+            bits_msb: "1".to_owned(),
+            span: selector_span,
+        };
+        let then_arm = self.parse_function_result_arm(fn_name, Some(is_true), None)?;
+        let else_span = Span {
+            start: self.toks[self.idx].start,
+            end: self.toks[self.idx].end,
+        };
+        self.expect(TokKind::KwElse)?;
+        let else_arm = self.parse_function_result_arm(fn_name, None, None)?;
+        Ok(FunctionBody::UniqueCasez {
+            casez_span: if_span,
+            selector: VExpr::Unary {
+                op: UnaryOp::ReduceOr,
+                expr: Box::new(condition),
+            },
+            selector_span,
+            endcase_span: else_span,
+            arms: vec![then_arm, else_arm],
+        })
+    }
+
     fn parse_unique_casez_body(&mut self, fn_name: &str) -> Result<FunctionBody> {
         let casez_start = self.toks[self.idx].start;
         if *self.cur() == TokKind::KwUnique {
@@ -1402,41 +1481,7 @@ impl<'a> Parser<'a> {
                 }
             };
             self.expect(TokKind::Colon)?;
-            let arm_start = pat
-                .1
-                .map(|s| s.start)
-                .unwrap_or(self.toks[self.idx - 1].start);
-            let wrapped = *self.cur() == TokKind::KwBegin;
-            if wrapped {
-                self.bump();
-            }
-
-            // Each arm assigns the function result, optionally inside
-            // begin/end.
-            let lhs = self.parse_function_lhs()?;
-            if lhs != fn_name {
-                return Err(Error::Parse(format!(
-                    "expected function result assignment to `{fn_name}`, got `{lhs}`"
-                )));
-            }
-            self.expect(TokKind::Eq)?;
-            let (value, value_span) = self.parse_expr_with_span_until_semi()?;
-            self.expect(TokKind::Semi)?;
-            if wrapped {
-                self.expect(TokKind::KwEnd)?;
-            }
-            let arm_end = self.toks[self.idx - 1].end;
-
-            arms.push(CasezArm {
-                pat: pat.0,
-                pat_span: pat.1,
-                arm_span: Span {
-                    start: arm_start,
-                    end: arm_end,
-                },
-                value,
-                value_span,
-            });
+            arms.push(self.parse_function_result_arm(fn_name, pat.0, pat.1)?);
         };
         Ok(FunctionBody::UniqueCasez {
             casez_span,
