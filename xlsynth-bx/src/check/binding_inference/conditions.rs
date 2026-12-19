@@ -36,6 +36,12 @@ pub(super) struct TypeProbe<'m> {
     nominals: BTreeMap<String, Type>,
 }
 
+impl Drop for TypeProbe<'_> {
+    fn drop(&mut self) {
+        self.resolver.recycle_inference();
+    }
+}
+
 impl<'m> TypeProbe<'m> {
     /// Keep BX records materialized since this probe's creation available to
     /// mixed operands.

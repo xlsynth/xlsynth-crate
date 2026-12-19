@@ -1776,6 +1776,57 @@ let package = compile_with_options(&source, empty_package("design"), ResetBehavi
 
 The importer consults the additional directories in the supplied order. `dslx_stdlib_path` can override the bundled library location. The Rust frontend records imports, type declarations, aliases, and field order from one source snapshot. Its `parse_dslx_outline` API exposes the written types and enum values.
 
+For a batch of independent BX modules that import overlapping DSLX libraries,
+use a `CompilationSession`. If two roots both import `shared.x`, the second
+check can reuse its native DSLX declarations even when the BX sources and
+their direct imports differ.
+
+```rust,no_run
+use std::path::Path;
+use xlsynth_bx::{CompilationSession, ImportOptions, ResetBehavior, empty_package};
+
+let options = ImportOptions {
+    additional_search_paths: vec![Path::new("dslx")],
+    ..ImportOptions::default()
+};
+let mut session = CompilationSession::new(&options);
+let mut package = empty_package("design");
+for path in ["producer.bx", "consumer.bx"] {
+    let source = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    package = session.compile(&source, package, ResetBehavior::default())?;
+}
+# Ok::<(), String>(())
+```
+
+`session.compile` verifies the destination package and treats warnings as
+errors on every call. Use `session.check_source(&source)` to inspect warnings
+or lower the returned module later with `lower_module`. Each BX check has
+its own bindings, specializations and diagnostics.
+
+The session captures DSLX paths, misses and outlined sources on first use.
+Keep the files and lookup environment fixed for the batch. Start a fresh
+session after edits, changes to search path order, runfiles or working
+directory, or a change of standard library. A failed native check discards
+the native context so the next check can rebuild it from the frozen sources.
+BX also rebuilds when a new graph needs incompatible private aliases or
+relocated paths. Drop the session to release its cached sources and native
+probes. The one-shot APIs continue to take a fresh snapshot per call.
+
+Binding inference can try types and calls that ordinary checking never sees.
+BX keeps one idle native context for these speculative checks, separate from
+the one used to compile the program. Independent passes reuse checked DSLX
+dependencies and the last matching declaration probe. Each pass builds its
+own layouts, bindings, diagnostics and call IDs. Nested passes can need an
+additional context, and a failed native resolution discards the affected
+context. Probes that rewrite DSLX sources still use isolated snapshots.
+
+`session.last_import_stats()` reports the number of fresh native contexts,
+native declaration checks and inference probes for the most recent call.
+Run `cargo bench -p xlsynth-bx --bench import_session` to compare one and
+four independent inference passes over imported records. The benchmark also
+measures cold, warm and partially overlapping imports separately from
+lowering and verification.
+
 BX can check a complete DSLX import graph in Rust when its modules contain ordinary `import` declarations, concrete non-parametric structs with distinct field names, and type aliases. Fields and aliases can use bits, tuples, arrays with literal dimensions, and earlier visible types.
 
 ```text

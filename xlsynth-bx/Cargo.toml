@@ -27,3 +27,7 @@ xlsynth-pir-compiler = { path = "../xlsynth-pir-compiler", version = "0.95.0" }
 xlsynth-prover = { path = "../xlsynth-prover", version = "0.95.0" }
 xlsynth-vast = { path = "../xlsynth-vast", version = "0.95.0" }
 xlsynth-vastly = { path = "../xlsynth-vastly", version = "0.95.0" }
+
+[[bench]]
+name = "import_session"
+harness = false

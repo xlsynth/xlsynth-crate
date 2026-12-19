@@ -19,7 +19,7 @@ use crate::ast::{
 };
 use crate::check::MAX_ELABORATION_DEPTH;
 use crate::editor::EditorFiles;
-use crate::import_structs::DslxSourceLoader;
+use crate::import_structs::{DslxSourceLoader, NativeSession, SourceCache};
 use crate::parser;
 use declaration_order::DeclarationOrder;
 use lookup::{BxUse, UseLookup};
@@ -425,6 +425,7 @@ pub(crate) struct SourceImports<'a> {
     pub(crate) declaration_orders: Vec<DeclarationOrder>,
     pub libraries: Option<LinkedSources>,
     pub native: DslxSourceLoader<'a>,
+    pub native_session: Option<&'a mut NativeSession>,
 }
 
 /// An imported file awaiting resolution of its uses before its body is parsed.
@@ -929,6 +930,7 @@ impl<'a> Graph<'a> {
         Ok(SourceImports {
             libraries: linked.then_some(self.linked),
             native: self.lookup.native,
+            native_session: None,
             declaration_orders: self.declaration_orders,
         })
     }
@@ -1003,6 +1005,21 @@ pub(crate) fn read<'a>(
     let mut graph = Graph::new(options, None);
     graph.retain_sources = retain_sources;
     read_root(source, graph, false)
+}
+
+/// Attach the snapshot before resolving BX vs DSLX uses or parsing any
+/// imported template arguments.
+pub(crate) fn read_in_session<'a>(
+    source: &str,
+    options: &'a ImportOptions<'a>,
+    sources: &'a mut SourceCache,
+    native: &'a mut NativeSession,
+) -> Result<(Module, SourceImports<'a>), String> {
+    let mut graph = Graph::new(options, None);
+    graph.lookup.native.set_source_cache(sources);
+    let (module, mut imports) = read_root(source, graph, false)?;
+    imports.native_session = Some(native);
+    Ok((module, imports))
 }
 
 /// Read an editor snapshot while retaining diagnostic locations and probed
