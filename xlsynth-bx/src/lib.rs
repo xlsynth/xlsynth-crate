@@ -40,7 +40,7 @@ pub use parser::outline::{
     parse_dslx_outline,
 };
 pub use parser::parse_module;
-pub use session::CompilationSession;
+pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,

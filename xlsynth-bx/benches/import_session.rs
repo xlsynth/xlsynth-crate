@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compare native DSLX import checks across distinct registered BX blocks.
+//! Measure native DSLX reuse across BX blocks and across independent
+//! binding-inference passes within each block's module.
 //! Run with `cargo bench -p xlsynth-bx --bench import_session`.
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::fmt::Write;
+use std::fmt::{self, Write};
 use std::fs;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use xlsynth_bx::{
-    CompilationSession, ImportOptions, ResetBehavior, check_source_with_options,
-    check_source_with_rust_imports, empty_package, lower_module,
+    CheckedModule, CompilationSession, ImportOptions, ImportStats, ResetBehavior,
+    check_source_with_options, check_source_with_rust_imports, empty_package, lower_module,
 };
 
 /// Per-phase samples, excluding fixture construction and result destruction.
 #[derive(Default)]
-struct Timings(BTreeMap<&'static str, Vec<Duration>>);
+struct Timings {
+    samples: BTreeMap<&'static str, Vec<Duration>>,
+    counts: BTreeMap<&'static str, ImportStats>,
+}
 
 impl Timings {
     /// Time just one check or lowering and keep its result for the next phase.
@@ -29,8 +33,23 @@ impl Timings {
         let start = Instant::now();
         let result = black_box(run()?);
         let elapsed = start.elapsed();
-        self.0.entry(phase).or_default().push(elapsed);
+        self.samples.entry(phase).or_default().push(elapsed);
         Ok(result)
+    }
+
+    /// Report per-check work only when it is identical across all trials.
+    fn check(
+        &mut self,
+        phase: &'static str,
+        session: &mut CompilationSession<'_>,
+        source: &str,
+    ) -> Result<CheckedModule, String> {
+        let checked = self.measure(phase, || session.check_source(source))?;
+        let counts = session.last_import_stats();
+        if let Some(previous) = self.counts.insert(phase, counts) {
+            assert_eq!(previous, counts, "inconsistent work for {phase}");
+        }
+        Ok(checked)
     }
 }
 
@@ -44,6 +63,35 @@ pub block {name}_{trial}(clk, x: Word) -> Word {{
     q
 }}"#
     )
+}
+
+/// Each helper infers the width of a bare literal from a different imported
+/// record. Repeating a constructor in one body would reuse its private
+/// resolver.
+fn inference_block(passes: usize, id: usize) -> Result<String, fmt::Error> {
+    let mut source = String::from("use packets;\n");
+    let mut input = String::from("x");
+    for i in 0..passes {
+        writeln!(
+            source,
+            r#"fn stage_{i}(x: u32) -> u32 {{
+    let n = {};
+    let p = packets::Packet_{i} {{ data: n }};
+    x + p.data
+}}"#,
+            id + i + 1
+        )?;
+        input = format!("stage_{i}({input})");
+    }
+    writeln!(
+        source,
+        r#"pub block Pipe_{id}(clk, x: u32) -> u32 {{
+    reg q: u32 = 0;
+    q := {input};
+    q
+}}"#
+    )?;
+    Ok(source)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -61,6 +109,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             "import shared; pub type Word = shared::Word;",
         )?;
     }
+    // Both pass counts see the same graph and the same four exports.
+    let mut packets = String::from("import shared;\n");
+    for i in 0..4 {
+        writeln!(packets, "pub struct Packet_{i} {{ data: shared::Word }}")?;
+    }
+    fs::write(dir.path().join("packets.x"), packets)?;
     let options = ImportOptions {
         additional_search_paths: vec![dir.path()],
         ..Default::default()
@@ -81,18 +135,44 @@ fn main() -> Result<(), Box<dyn Error>> {
             check_source_with_options(&first, &options)
         })?;
         let mut session = CompilationSession::new(&options);
-        timings.measure("check: cold session", || session.check_source(&first))?;
-        timings.measure("check: warm session", || session.check_source(&second))?;
-        let checked = timings.measure("check: partial overlap", || session.check_source(&other))?;
+        timings.check("check: cold session", &mut session, &first)?;
+        timings.check("check: warm session", &mut session, &second)?;
+        let checked = timings.check("check: partial overlap", &mut session, &other)?;
         // Each lowering verifies a fresh, fixed-size package.
         let package = empty_package("bench");
         timings.measure("lower + verify", || {
             lower_module(&checked, package, ResetBehavior::default())
         })?;
+        for (passes, cold, warm) in [
+            (1, "infer: 1 pass, cold", "infer: 1 pass, warm"),
+            (4, "infer: 4 passes, cold", "infer: 4 passes, warm"),
+        ] {
+            let mut session = CompilationSession::new(&options);
+            let first = inference_block(passes, 2 * i)?;
+            let second = inference_block(passes, 2 * i + 1)?;
+            if i == 0 {
+                assert!(check_source_with_rust_imports(&first, &options)?.is_none());
+            }
+            for (phase, source) in [(cold, first), (warm, second)] {
+                timings.check(phase, &mut session, &source)?;
+                assert_eq!(
+                    session.last_import_stats().inference_probes,
+                    passes,
+                    "{phase}"
+                );
+            }
+        }
     }
-    for (phase, mut samples) in timings.0 {
+    for (phase, mut samples) in timings.samples {
         samples.sort_unstable();
-        println!("{phase:24} median {:>10.3?}", samples[samples.len() / 2]);
+        print!("{phase:24} median {:>10.3?}", samples[samples.len() / 2]);
+        if let Some(counts) = timings.counts.get(phase) {
+            print!(
+                "  inference probes: {}  fresh contexts: {}  declaration checks: {}",
+                counts.inference_probes, counts.native_contexts, counts.declaration_checks
+            );
+        }
+        println!();
     }
     Ok(())
 }

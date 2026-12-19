@@ -2,7 +2,7 @@
 
 //! Resolve DSLX declarations in the source snapshot captured for a BX check.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,6 +288,8 @@ impl SourceLocator<'_> {
 /// one immutable import graph.
 #[derive(Default)]
 pub(super) struct OutlineGraph {
+    /// Shared by the main snapshot and any private annotation snapshots.
+    pub(super) stats: Rc<Cell<crate::ImportStats>>,
     /// BX use leaves in the same order as the declarations in the linked BX
     /// module.
     pub(super) roots: Vec<UseBinding>,

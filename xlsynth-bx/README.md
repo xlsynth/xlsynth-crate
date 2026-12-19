@@ -1816,8 +1816,20 @@ BX also rebuilds when a new graph needs incompatible private aliases or
 relocated paths. Drop the session to release its cached sources and native
 probes. The one-shot APIs continue to take a fresh snapshot per call.
 
-Run `cargo bench -p xlsynth-bx --bench import_session` to measure cold, warm
-and partially overlapping checks separately from lowering and verification.
+Binding inference can try types and calls that ordinary checking never sees.
+BX keeps one idle native context for these speculative checks, separate from
+the one used to compile the program. Independent passes reuse checked DSLX
+dependencies and the last matching declaration probe. Each pass builds its
+own layouts, bindings, diagnostics and call IDs. Nested passes can need an
+additional context, and a failed native resolution discards the affected
+context. Probes that rewrite DSLX sources still use isolated snapshots.
+
+`session.last_import_stats()` reports the number of fresh native contexts,
+native declaration checks and inference probes for the most recent call.
+Run `cargo bench -p xlsynth-bx --bench import_session` to compare one and
+four independent inference passes over imported records. The benchmark also
+measures cold, warm and partially overlapping imports separately from
+lowering and verification.
 
 BX can check a complete DSLX import graph in Rust when its modules contain ordinary `import` declarations, concrete non-parametric structs with distinct field names, and type aliases. Fields and aliases can use bits, tuples, arrays with literal dimensions, and earlier visible types.
 

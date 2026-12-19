@@ -3,10 +3,12 @@
 //! Relocate frozen DSLX modules for native imports and restore source-level
 //! identifiers and positions when they cross back into BX.
 
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use tempfile::TempDir;
 use xlsynth::dslx::ImportData;
@@ -25,6 +27,7 @@ struct SourceMap {
 
 /// Private native import roots and the mapping back to the Rust snapshot.
 pub(crate) struct NativeSourceFiles {
+    stats: Rc<Cell<crate::ImportStats>>,
     directory: TempDir,
     roots: Vec<PathBuf>,
     namespace: String,
@@ -87,6 +90,7 @@ impl NativeSourceFiles {
             base_text.len() + 2 * namespace.len() + 22,
         )?;
         let mut files = Self {
+            stats: Rc::clone(&graph.stats),
             directory,
             roots: Vec::new(),
             mangled_prefix: format!("{namespace}_{namespace}_"),
@@ -232,6 +236,9 @@ impl NativeSourceFiles {
     }
 
     pub(crate) fn import_data(&self) -> ImportData {
+        let mut stats = self.stats.get();
+        stats.native_contexts += 1;
+        self.stats.set(stats);
         let paths: Vec<_> = self.roots.iter().map(PathBuf::as_path).collect();
         // Standard-library subjects are relocated like every other module.
         ImportData::new(Some(self.directory.path()), &paths)

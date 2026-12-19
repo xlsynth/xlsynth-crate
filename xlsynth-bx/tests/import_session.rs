@@ -8,10 +8,70 @@ use std::{error::Error, fs, path::Path};
 use support::search_paths;
 use tempfile::tempdir;
 use xlsynth_bx::{
-    CompilationSession, ImportOptions, ResetBehavior, check_source_with_options,
+    CompilationSession, ImportOptions, ImportStats, ResetBehavior, check_source_with_options,
     compile_with_options, empty_package, lower_module,
 };
 use xlsynth_pir::ir::Type;
+
+#[test]
+fn independent_inference_passes_reuse_only_matching_declarations() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("shared.x"),
+        "pub fn id(x: u32) -> u32 { x }",
+    )?;
+    for (root, width) in [("left", 8), ("right", 16)] {
+        fs::write(
+            dir.path().join(format!("{root}.x")),
+            format!(
+                "import shared;
+                 pub struct A {{ data: u{width} }}
+                 pub struct B {{ data: u{width} }}"
+            ),
+        )?;
+    }
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    assert_eq!(session.last_import_stats(), ImportStats::default());
+    // Each body infers its literal's width from a different nominal type.
+    // Changing roots preserves the spellings and arity but changes both types.
+    for (i, (root, checks)) in [
+        ("left", 2),
+        ("left", 0),
+        ("right", 2),
+        ("right", 0),
+        ("left", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let source = format!(
+            r#"use {root}::{{A, B}};
+fn first() -> u32 {{ let n = 1; let a = A {{ data: n }}; (!a.data) as u32 }}
+fn second() -> u32 {{ let n = 2; let b = B {{ data: n }}; (!b.data) as u32 }}
+pub block Pipe_{i}(clk) -> u32 {{
+    reg q: u32 = 0;
+    q := first() + second();
+    q
+}}"#
+        );
+        let reset = ResetBehavior::default();
+        let expected = compile_with_options(&source, empty_package("p"), reset, &options)?;
+        let actual = session.compile(&source, empty_package("p"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(
+            session.last_import_stats(),
+            ImportStats {
+                inference_probes: 2,
+                native_contexts: if i == 0 { 2 } else { 0 },
+                declaration_checks: checks,
+            }
+        );
+    }
+    assert!(session.check_source("invalid BX").is_err());
+    assert_eq!(session.last_import_stats(), ImportStats::default());
+    Ok(())
+}
 
 #[test]
 fn imported_word_matches_a_local_type_across_distinct_blocks() -> Result<(), Box<dyn Error>> {

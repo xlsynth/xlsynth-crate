@@ -233,14 +233,13 @@ impl ImportResolver {
     /// helpers, while putting new native typechecks and calls in a private
     /// context.
     pub(crate) fn for_inference_probe(&self) -> Self {
-        let structs = self.structs.isolated_native_types();
-        let imports = structs.files.as_ref().map(|files| files.import_data());
+        let checked = self.structs.for_inference_probe();
         Self {
             bindings: self.bindings.clone(),
             subjects: self.subjects.clone(),
             stdlib_path: self.stdlib_path.clone(),
-            imports: Ok(imports),
-            structs,
+            imports: Ok(checked.native),
+            structs: checked.structs,
             ids: HashMap::new(),
             binding_types: BTreeMap::new(),
             context_types: HashMap::new(),
@@ -251,6 +250,15 @@ impl ImportResolver {
             constant_work: 0,
             explicit_count: 0,
             explicit_work: 0,
+        }
+    }
+
+    /// A failed native resolution has already discarded its import data.
+    pub(crate) fn recycle_inference(&mut self) {
+        if let Ok(data) = &mut self.imports
+            && let Some(data) = data.take()
+        {
+            self.structs.recycle_inference(data);
         }
     }
 
@@ -921,7 +929,7 @@ fn probe_{id}({}) {{ capture({}) }}
     /// returned batch order so lowering can pair declarations with linked
     /// symbols.
     pub(crate) fn finish_with_calls(
-        self,
+        mut self,
         used: Option<&BTreeSet<usize>>,
         mut on_import: impl FnMut(TypecheckedModule),
         session: Option<&mut NativeSession>,
@@ -970,7 +978,7 @@ fn probe_{id}({}) {{ capture({}) }}
             // succeeded. A failed native typecheck can leave dangling inference
             // state.
             if let Some(session) = session {
-                session.save(&self.structs, data);
+                session.save(&mut self.structs, data);
             }
         }
         Ok(ResolvedImports {
@@ -1359,6 +1367,59 @@ mod tests {
                 value: IrValue::u32(n),
             })
             .collect()
+    }
+
+    #[test]
+    fn inference_reuses_declarations_but_keeps_layouts_calls_and_errors_private()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"pub struct Byte { x: u8 }
+pub struct Word { x: u16 }
+pub fn byte(x: u8) -> Byte { Byte { x } }
+pub fn word(x: u16) -> Word { Word { x } }
+pub fn identity(x: u8) -> u8 { x }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut live = ImportResolver::new(&uses, &options)?;
+        let byte = Type::unsigned(8);
+        let word = Type::unsigned(16);
+        assert_eq!(live.resolve("wire", "identity", vec![byte.clone()])?.0, 0);
+
+        // Both probes inherit the live call at ID 0 and assign ID 1 privately.
+        for (function, record, ty, witnesses) in [
+            ("byte", "Byte", byte.clone(), 1),
+            ("word", "Word", word.clone(), 0),
+        ] {
+            let mut probe = live.for_inference_probe();
+            assert_eq!(
+                probe.resolve("wire", function, vec![ty.clone()])?,
+                (1, Type::Named(format!("wire::{record}")))
+            );
+            assert_eq!(probe.structs.type_witnesses(), witnesses);
+            assert_eq!(probe.struct_defs().len(), 1);
+            assert_eq!(probe.struct_defs()[0].fields[0].ty, ty);
+            probe.recycle_inference();
+        }
+
+        let mut failed = live.for_inference_probe();
+        let error = failed
+            .resolve("wire", "word", vec![byte.clone()])
+            .unwrap_err();
+        assert_eq!(failed.resolve_named("wire", "Byte").unwrap_err(), error);
+        failed.recycle_inference();
+        let mut recovered = live.for_inference_probe();
+        recovered.resolve_named("wire", "Byte")?;
+        assert_eq!(recovered.structs.type_witnesses(), 1);
+        assert!(live.struct_defs().is_empty());
+        assert_eq!(live.resolve("wire", "word", vec![word])?.0, 1);
+        assert_eq!(live.finish()?.batches[0].call_ids, [0, 1]);
+        Ok(())
     }
 
     #[test]
