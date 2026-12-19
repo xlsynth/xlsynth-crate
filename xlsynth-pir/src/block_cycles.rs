@@ -1,15 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Hierarchical combinational dependencies without cloning or expanding blocks.
+//! Analyze combinational dependencies across block instances and eliminate
+//! false cycles without flattening the hierarchy.
+//!
+//! Verification tracks dependencies of individual tuple fields. Consumers
+//! that schedule entire nodes can use [`eliminate_false_block_cycles`] to
+//! make those dependencies explicit in the IR.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod false_cycle_analysis;
+mod false_cycle_elimination;
 pub mod field_dependencies;
-use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
-use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
-pub(crate) use false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
+
+pub use false_cycle_elimination::eliminate_false_block_cycles;
 use field_dependencies::{FunctionDependencies, Projection};
+
+use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
+use crate::ir_builder::BuilderError;
+
+/// An implicit dependency from an instance output to a connected input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCycleConnection {
+    pub instance: String,
+    pub input_port: String,
+    pub output_port: String,
+    pub input_node_id: usize,
+}
+
+/// A node in a cycle, identified by its block-local IR text ID before rebasing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCycleStep {
+    pub node_id: usize,
+    /// The connection to the next node when this step is an instance output.
+    pub connection: Option<BlockCycleConnection>,
+}
 
 /// Maps each ordinary output port to the ordinary inputs it uses in this cycle.
 pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;

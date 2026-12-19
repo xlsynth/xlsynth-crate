@@ -10,8 +10,8 @@ use std::path::{Component, Path};
 
 use anyhow::{Context, Result, ensure};
 use tempfile::NamedTempFile;
+use xlsynth_pir::block_cycles::block_output_dependencies;
 use xlsynth_pir::ir::{self, PackageMember};
-use xlsynth_pir::ir_builder::block_output_dependencies;
 
 use super::{LeanBlockBundle, raw};
 use crate::support::IR_SUPPORT;

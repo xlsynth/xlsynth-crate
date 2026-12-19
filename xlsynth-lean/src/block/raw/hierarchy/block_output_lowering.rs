@@ -10,9 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail};
+use xlsynth_pir::block_cycles::OutputDependencies;
+use xlsynth_pir::block_cycles::field_dependencies::{FunctionDependencies, Projection};
 use xlsynth_pir::ir::{Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_builder::OutputDependencies;
-use xlsynth_pir::ir_builder::field_dependencies::{FunctionDependencies, Projection};
 use xlsynth_pir::ir_utils::{compute_users, get_sccs, operands, remap_payload_with};
 
 /// Bound copied source locations separately from the number of generated nodes.
@@ -451,8 +451,8 @@ impl<'p> Lowering<'_, 'p> {
 #[cfg(test)]
 mod tests {
     use super::BlockOutputLowering;
+    use xlsynth_pir::block_cycles::block_output_dependencies;
     use xlsynth_pir::ir::NodePayload;
-    use xlsynth_pir::ir_builder::block_output_dependencies;
     use xlsynth_pir::ir_parser::Parser;
 
     // Verifies: Two scalar calls share a definition that takes one tuple field.

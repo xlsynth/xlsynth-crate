@@ -8,6 +8,7 @@
 mod analysis_utils;
 pub mod array_alias_rewrite;
 pub mod block2fn;
+pub mod block_cycles;
 pub mod block_eval;
 mod block_field_projections;
 pub mod block_hoist;
@@ -68,10 +69,10 @@ pub mod validity;
 
 pub use xlsynth_ir_value::{ir_values, value};
 
+pub use block_cycles::{BlockCycleConnection, BlockCycleStep};
 pub use ir_builder::{
-    BInoutNet, BInstantiation, BRegister, BValue, BlockBuilder, BlockCycleConnection,
-    BlockCycleStep, BuilderError, FnBuilder, NaryAddOptions, NaryAddTerm, NormalizeLeftOptions,
-    RegisterWriteOptions, ResetBehavior,
+    BInoutNet, BInstantiation, BRegister, BValue, BlockBuilder, BuilderError, FnBuilder,
+    NaryAddOptions, NaryAddTerm, NormalizeLeftOptions, RegisterWriteOptions, ResetBehavior,
 };
 pub use ir_inline::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text};
 pub use ir_values::{

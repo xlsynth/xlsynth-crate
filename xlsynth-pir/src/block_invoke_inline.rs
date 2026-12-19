@@ -2,9 +2,6 @@
 
 //! Inline IR function bodies at `invoke` nodes inside a block.
 
-mod false_cycle_elimination;
-pub use false_cycle_elimination::eliminate_false_block_cycles;
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -449,7 +446,7 @@ fn merge_positions(
 
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
-fn copy_callee(
+pub(crate) fn copy_callee(
     function: &Fn,
     operands: &[NodeRef],
     call: &Node,

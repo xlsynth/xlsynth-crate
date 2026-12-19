@@ -7,9 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result, ensure};
+use xlsynth_pir::block_cycles::OutputDependencies;
 use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::ir::{self, Block, NodePayload, NodeRef, Type};
-use xlsynth_pir::ir_builder::OutputDependencies;
 
 mod block_output_lowering;
 mod signals;

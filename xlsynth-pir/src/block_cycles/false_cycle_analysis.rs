@@ -13,20 +13,20 @@ use crate::ir::{Block, NodePayload, Package, PackageMember, Type};
 use crate::ir_utils::{operands, sccs_from_dependencies};
 
 /// Package member index to node indices, in deterministic allocation order.
-pub(crate) type BlockNodeSites = BTreeMap<usize, BTreeSet<usize>>;
+pub(super) type BlockNodeSites = BTreeMap<usize, BTreeSet<usize>>;
 
 /// Candidate rewrites on feedback paths. Prefer exposing tuple fields before
 /// copying a callee, then try calls that ignore some part of a cyclic argument.
 #[derive(Default)]
-pub(crate) struct CycleSites {
-    pub(crate) projections: BlockNodeSites,
-    pub(crate) partial_arguments: BlockNodeSites,
-    pub(crate) tuple_results: BlockNodeSites,
+pub(super) struct CycleSites {
+    pub(super) projections: BlockNodeSites,
+    pub(super) partial_arguments: BlockNodeSites,
+    pub(super) tuple_results: BlockNodeSites,
 }
 
 /// Find whole-node cycles bottom up. Only cyclic packages need a second,
 /// top-down pass to trace spurious dependencies into their children.
-pub(crate) fn find_false_cycle_sites(
+pub(super) fn find_false_cycle_sites(
     package: &Package,
 ) -> Result<Option<CycleSites>, BuilderError> {
     let blocks = package
