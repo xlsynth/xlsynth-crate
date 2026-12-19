@@ -7,8 +7,25 @@
 //! the behavior of the new implementation. It does not compute edit sequences;
 //! instead it leverages structural reuse during a rebase operation.
 
-use crate::ir::Fn as IrFn;
+use std::borrow::Cow;
+
+use crate::block_invoke_inline::BlockInvokeInliner;
+use crate::ir::{Block, Fn as IrFn, Package};
 use crate::simple_rebase::rebase_onto;
+
+// Bound the growth of each standalone graph, including nested loop unrolling.
+const MAX_ADDED_NODES: usize = 1 << 24;
+
+/// Exposes the implementations of all helpers before structural comparison.
+/// Two packages can bind the same callee name to different logic.
+pub fn prepare_block<'a>(package: &'a Package, name: &str) -> Result<Cow<'a, Block>, String> {
+    BlockInvokeInliner::new(package)?.inline_block_with_unrolling(name, MAX_ADDED_NODES)
+}
+
+/// Expands calls, maps and loops so the selected function can stand alone.
+pub fn prepare_function<'a>(package: &'a Package, name: &str) -> Result<Cow<'a, IrFn>, String> {
+    BlockInvokeInliner::new(package)?.inline_function(name, Some(MAX_ADDED_NODES))
+}
 
 /// Builds a patched version of `old` that behaves like `new`, reusing all
 /// structurally equivalent nodes from `old` and only allocating new node ids
