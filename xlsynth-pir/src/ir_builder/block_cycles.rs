@@ -4,12 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod false_cycle_analysis;
 pub mod field_dependencies;
-mod whole_nodes;
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
+pub(crate) use false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use field_dependencies::{FunctionDependencies, Projection};
-pub(crate) use whole_nodes::{BlockNodeSites, whole_node_cycle_sites};
 
 /// Maps each ordinary output port to the ordinary inputs it uses in this cycle.
 pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;

@@ -26,7 +26,7 @@ pub(crate) struct CycleSites {
 
 /// Find whole-node cycles bottom up. Only cyclic packages need a second,
 /// top-down pass to trace spurious dependencies into their children.
-pub(crate) fn whole_node_cycle_sites(
+pub(crate) fn find_false_cycle_sites(
     package: &Package,
 ) -> Result<Option<CycleSites>, BuilderError> {
     let blocks = package

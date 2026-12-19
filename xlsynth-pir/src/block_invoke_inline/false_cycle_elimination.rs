@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use super::copy_callee;
 use crate::block_field_projections::materialize_selected_tuple_fields;
 use crate::ir::{NodePayload, Package, PackageMember, Unop};
-use crate::ir_builder::block_cycles::{BlockNodeSites, whole_node_cycle_sites};
+use crate::ir_builder::block_cycles::{BlockNodeSites, find_false_cycle_sites};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
@@ -27,7 +27,7 @@ pub fn eliminate_false_block_cycles(mut package: Package) -> Result<Package, Str
     // Original indices remain valid until the final sort. Recompute the
     // hierarchy after each batch: an exposed field can break feedback that
     // would otherwise cause further (possibly nested) inlining.
-    while let Some(sites) = whole_node_cycle_sites(&package).map_err(|e| e.to_string())? {
+    while let Some(sites) = find_false_cycle_sites(&package).map_err(|e| e.to_string())? {
         if try_fields {
             let mut projected = false;
             for (index, reads) in sites.projections {
