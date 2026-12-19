@@ -1566,6 +1566,8 @@ block registered_sum(clk, x: u8) -> u8 {
     );
 
     fs::write(root.join("design.ir"), ir)?;
+    // Direct gate lowering also needs the retained callees and loop body.
+    stdout(root, &["ir2g8r", "design.ir"])?;
     let rtl = stdout(root, &["block2sv", "design.ir"])?;
     let module = compile_pipeline_module(&rtl).unwrap();
     let mut runner = FixtureRunner::new(&module).unwrap();

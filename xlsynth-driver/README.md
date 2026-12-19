@@ -1027,7 +1027,8 @@ xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
 
 ### `block2fn`: Block IR to PIR function package
 
-Inlines blocks and converts the resulting Block IR into a PIR package that contains a single top function. The following steps are performed:
+Inlines blocks and converts the resulting block IR into a PIR package with
+a top function and its transitive callees.
 
 - Optionally removes inputs ports and ties their uses to a constant. Specified via `--tie-input-ports`.
 - Optionally removes output ports (`--drop-output-ports`).
@@ -2151,6 +2152,9 @@ Converts the selected XLS IR member to a native `SequentialGateFn`. If the
 selected member is a function, the result has no clock or registers. If it is
 a block, register boundaries and its clock are preserved and the block's
 combinational transition logic is lowered into the stored transition function.
+Block lowering resolves retained calls, including maps and counted loops,
+before building the transition function. Expansion is limited to 16,777,216 added
+nodes in the flattened block.
 `--top` may name either kind of member.
 
 - By default a text `.g8r` design beginning with `g8r_v4` is sent to **stdout**.
