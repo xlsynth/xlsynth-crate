@@ -464,7 +464,6 @@ fn invalid(reason: impl Into<String>) -> BuilderError {
 mod tests {
     use super::*;
     use crate::BlockBuilder;
-    use crate::block_invoke_inline::BlockInvokeInliner;
     use crate::ir::Type;
     use crate::ir_parser::Parser;
     use crate::ir_utils::operands;
@@ -527,7 +526,7 @@ fn choose(s: bits[1] id=1, a: bits[8] id=2, b: bits[8] id=3, sibling: bits[8] id
 fn pick(pair: (bits[8], bits[8]) id=15, unused: bits[8] id=16) -> bits[8] {
   ret first: bits[8] = tuple_index(pair, index=0, id=17)
 }
-top block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[8]) {
+block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[8]) {
   s: bits[1] = input_port(name=s, id=8)
   a: bits[8] = input_port(name=a, id=9)
   b: bits[8] = input_port(name=b, id=10)
@@ -538,24 +537,27 @@ top block stage(s: bits[1], a: bits[8], b: bits[8], sibling: bits[8], out: bits[
   start: token = after_all(id=18)
   check: token = assert(start, s, message="disconnected", id=19)
 }
+top block parent(s: bits[1], a: bits[8], b: bits[8], out: bits[8]) {
+  instantiation child(block=stage, kind=block)
+  s: bits[1] = input_port(name=s, id=20)
+  a: bits[8] = input_port(name=a, id=21)
+  b: bits[8] = input_port(name=b, id=22)
+  drive_s: () = instantiation_input(s, instantiation=child, port_name=s, id=23)
+  drive_a: () = instantiation_input(a, instantiation=child, port_name=a, id=24)
+  drive_b: () = instantiation_input(b, instantiation=child, port_name=b, id=25)
+  result: bits[8] = instantiation_output(instantiation=child, port_name=out, id=26)
+  feedback: () = instantiation_input(result, instantiation=child, port_name=sibling, id=27)
+  out: () = output_port(result, name=out, id=28)
+}
 "#;
         let package = Parser::new(source).parse_and_verify_package().unwrap();
         let dependencies = block_output_dependencies(&package, "stage").unwrap();
         let expected = BTreeSet::from(["a".into(), "b".into(), "s".into()]);
         assert_eq!(dependencies["stage"]["out"], expected);
 
-        let original = package.get_top_block().unwrap();
-        let inliner = BlockInvokeInliner::new(&package).unwrap();
-        assert!(
-            inliner
-                .expose_block_dependencies("stage", 0)
-                .unwrap_err()
-                .contains("budget")
-        );
-        let exposed = inliner.expose_block_dependencies("stage", 64).unwrap();
-        for (index, node) in original.nodes.iter().enumerate() {
-            assert_eq!(exposed.nodes[index].text_id, node.text_id);
-        }
+        // The parent feeds the result back to the unused sibling input.
+        let after = eliminate_false_block_cycles(package).unwrap();
+        let exposed = after.get_block("stage").unwrap();
         assert!(exposed.nodes.iter().any(|node| matches!(
             &node.payload,
             NodePayload::Assert { message, .. } if message == "disconnected"

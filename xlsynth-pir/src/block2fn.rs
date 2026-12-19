@@ -21,24 +21,14 @@ pub struct Block2FnOptions {
     pub drop_output_ports: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone)]
-pub struct Block2FnResult {
-    pub package_name: String,
-    pub function: ir::Fn,
-}
-
 /// Converts the top block into a function, optionally tying inputs and dropping
 /// outputs.
-pub fn block_package_to_fn(
-    pkg: &ir::Package,
-    options: &Block2FnOptions,
-) -> Result<Block2FnResult, String> {
+pub fn block_package_to_fn(pkg: &ir::Package, options: &Block2FnOptions) -> Result<ir::Fn, String> {
     let top_block = pkg
         .get_top_block()
         .ok_or_else(|| "block2fn: package has no block members".to_string())?;
     let pkg = flatten_block_hierarchy(pkg, &top_block.name)
         .map_err(|error| format!("block2fn: {error}"))?;
-    let package_name = pkg.name.clone();
     // An unused argument or tuple field can appear to feed a register back
     // into itself. Expose the actual dependencies before collapsing registers.
     let mut block = BlockInvokeInliner::new(&pkg)?
@@ -66,10 +56,7 @@ pub fn block_package_to_fn(
     let mut f = remove_dead_nodes(&f);
     compact_and_toposort_in_place(&mut f).map_err(|e| format!("block2fn: compact failed: {e}"))?;
 
-    Ok(Block2FnResult {
-        package_name,
-        function: f,
-    })
+    Ok(f)
 }
 
 /// Converts the selected block and retains just the functions its result calls.
@@ -77,8 +64,8 @@ pub fn block_package_to_fn_package(
     pkg: &ir::Package,
     options: &Block2FnOptions,
 ) -> Result<ir::Package, String> {
-    let result = block_package_to_fn(pkg, options)?;
-    let mut package = package_with_block_entry(pkg, result.function)?;
+    let entry = block_package_to_fn(pkg, options)?;
+    let mut package = package_with_block_entry(pkg, entry)?;
     if package.members.len() == 1 {
         return Ok(package);
     }
@@ -140,10 +127,7 @@ fn parse_block_ir(block_ir_text: &str) -> Result<ir::Package, String> {
         .map_err(|e| format!("parse block IR: {e}"))
 }
 
-pub fn block_ir_to_fn(
-    block_ir_text: &str,
-    options: &Block2FnOptions,
-) -> Result<Block2FnResult, String> {
+pub fn block_ir_to_fn(block_ir_text: &str, options: &Block2FnOptions) -> Result<ir::Fn, String> {
     block_package_to_fn(&parse_block_ir(block_ir_text)?, options)
 }
 
@@ -1128,8 +1112,7 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
             tie_input_ports: tie_map,
             drop_output_ports: drop_set,
         };
-        let result = block_ir_to_fn(block_ir, &opts).expect("block2fn should succeed");
-        result.function
+        block_ir_to_fn(block_ir, &opts).expect("block2fn should succeed")
     }
 
     fn parse_top_block(block_ir: &str) -> Block {

@@ -7,7 +7,6 @@ use std::collections::{HashMap, HashSet};
 use std::ops::DerefMut;
 
 use crate::IrValue;
-use crate::block_field_projections::materialize_tuple_fields;
 use crate::ir::{
     Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
@@ -166,14 +165,10 @@ impl<'a> BlockInvokeInliner<'a> {
             .ok_or_else(|| format!("function '{name}' not found"))?
             .ok_or_else(|| format!("cannot expand foreign function '{name}'"))?;
         let mut last_id = self.last_id;
-        let mut expanded = self.append_calls(
-            function,
-            unrolling_budget,
-            unrolling_budget.is_some(),
-            &mut last_id,
-            "function",
-            |f| f.occupied_node_names(),
-        )?;
+        let mut expanded =
+            self.append_calls(function, unrolling_budget, &mut last_id, "function", |f| {
+                f.occupied_node_names()
+            })?;
         if let Cow::Owned(f) = &mut expanded {
             compact_and_toposort_in_place(f)?;
             forward_tuple_projections(&mut f.nodes);
@@ -197,49 +192,6 @@ impl<'a> BlockInvokeInliner<'a> {
         )
     }
 
-    /// Makes the dependencies of ordinary invokes and selected tuple fields
-    /// explicit for a scheduler that works on whole nodes. Instances remain
-    /// intact. All original node indices and disconnected effects survive.
-    ///
-    /// The returned graph can contain forward references. New text IDs are
-    /// local to this block so the graph is independent of its parents and
-    /// the order in which blocks are processed.
-    /// The budget bounds new nodes. Maps and counted loops remain intact.
-    pub fn expose_block_dependencies(
-        &self,
-        name: &str,
-        max_added_nodes: usize,
-    ) -> Result<Block, String> {
-        let block = self.block(name)?;
-        let mut last_id = block
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0);
-        let mut expanded = self
-            .append_calls(
-                block,
-                Some(max_added_nodes),
-                false,
-                &mut last_id,
-                "block",
-                Block::occupied_names,
-            )?
-            .into_owned();
-        let mut remaining = max_added_nodes - (expanded.nodes.len() - block.nodes.len());
-        materialize_tuple_fields(&mut expanded, || {
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or("tuple field projection exceeds the additional IR node budget")?;
-            last_id = last_id
-                .checked_add(1)
-                .ok_or("node IDs overflow while projecting tuple fields")?;
-            Ok(last_id)
-        })?;
-        Ok(expanded)
-    }
-
     fn block(&self, name: &str) -> Result<&'a Block, String> {
         self.blocks
             .get(name)
@@ -247,12 +199,15 @@ impl<'a> BlockInvokeInliner<'a> {
             .ok_or_else(|| format!("block '{name}' not found"))
     }
 
-    fn expand_calls(&mut self, name: &str, limit: Option<usize>) -> Result<Cow<'a, Block>, String> {
+    fn expand_calls(
+        &mut self,
+        name: &str,
+        unrolling_budget: Option<usize>,
+    ) -> Result<Cow<'a, Block>, String> {
         let mut last_id = self.last_id;
         let mut expanded = self.append_calls(
             self.block(name)?,
-            limit,
-            limit.is_some(),
+            unrolling_budget,
             &mut last_id,
             "block",
             Block::occupied_names,
@@ -265,23 +220,26 @@ impl<'a> BlockInvokeInliner<'a> {
         Ok(expanded)
     }
 
-    /// Appends callee bodies without moving original nodes. The caller chooses
-    /// whether to restore storage order or keep indices for its own schedule.
+    /// Appends callee bodies before the caller restores topological order.
+    /// A budget also enables expansion of maps and counted loops.
     fn append_calls<G: Clone + DerefMut<Target = NodeGraph>>(
         &self,
         original: &'a G,
-        limit: Option<usize>,
-        unroll: bool,
+        unrolling_budget: Option<usize>,
         last_id: &mut usize,
         kind: &str,
         occupied_names: fn(&G) -> HashSet<String>,
     ) -> Result<Cow<'a, G>, String> {
         let name = &original.name;
-        let Some(mut index) = original
-            .nodes
-            .iter()
-            .position(|node| is_expandable(&node.payload, unroll))
-        else {
+        let is_expandable = |node: &Node| {
+            matches!(node.payload, NodePayload::Invoke { .. })
+                || unrolling_budget.is_some()
+                    && matches!(
+                        node.payload,
+                        NodePayload::Map { .. } | NodePayload::CountedFor { .. }
+                    )
+        };
+        let Some(mut index) = original.nodes.iter().position(is_expandable) else {
             return Ok(Cow::Borrowed(original));
         };
         let mut expanded = original.clone();
@@ -289,7 +247,7 @@ impl<'a> BlockInvokeInliner<'a> {
         let mut source_positions = 0;
         // Appended callees may contain further calls. Visit each node once.
         while index < expanded.nodes.len() {
-            if !is_expandable(&expanded.nodes[index].payload, unroll) {
+            if !is_expandable(&expanded.nodes[index]) {
                 index += 1;
                 continue;
             }
@@ -327,7 +285,7 @@ impl<'a> BlockInvokeInliner<'a> {
             // same traversal. An invoke copies neither parameters nor nil.
             let addition =
                 iteration_nodes.unwrap_or(function.nodes.len() - function.params.len() - 1);
-            if let Some(limit) = limit
+            if let Some(limit) = unrolling_budget
                 && addition > limit.saturating_sub(expanded.nodes.len() - original.nodes.len())
             {
                 return Err(format!(
@@ -381,15 +339,6 @@ fn forward_tuple_projections(nodes: &mut [Node]) {
         };
         sources.push(source);
     }
-}
-
-fn is_expandable(payload: &NodePayload, unroll: bool) -> bool {
-    matches!(payload, NodePayload::Invoke { .. })
-        || unroll
-            && matches!(
-                payload,
-                NodePayload::Map { .. } | NodePayload::CountedFor { .. }
-            )
 }
 
 /// Builds the constant induction variable or array index of an unrolled call.
