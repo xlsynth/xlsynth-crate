@@ -4,10 +4,10 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use super::copy_callee;
+use super::false_cycle_analysis::{BlockNodeSites, find_false_cycle_sites};
 use crate::block_field_projections::materialize_selected_tuple_fields;
+use crate::block_invoke_inline::copy_callee;
 use crate::ir::{NodePayload, Package, PackageMember, Unop};
-use crate::ir_builder::block_cycles::{BlockNodeSites, find_false_cycle_sites};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,

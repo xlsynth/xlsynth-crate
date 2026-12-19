@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::IrValue;
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{self, Binop, NaryOp, Node, NodePayload, NodeRef, Type, Unop};
 use crate::ir_deduce::deduce_graph_result_type;
 use crate::ir_rebase_ids::{package_max_emitted_node_id, rebase_fn_ids_in_place};
@@ -16,18 +17,19 @@ use crate::ir_verify::{
 };
 
 mod block;
-pub(crate) mod block_cycles;
 mod ops;
 
 pub use block::{
     BInoutNet, BInstantiation, BRegister, BlockBuilder, BlockState, RegisterWriteOptions,
     ResetBehavior,
 };
-pub use block_cycles::{
-    OutputDependencies, block_output_dependencies, field_dependencies,
+pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
+
+// Preserve the cycle APIs previously exported by ir_builder.
+pub use crate::block_cycles::{
+    BlockCycleConnection, BlockCycleStep, OutputDependencies, block_output_dependencies,
     verify_block_combinational_cycles,
 };
-pub use ops::{NaryAddOptions, NaryAddTerm, NormalizeLeftOptions};
 
 static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -38,23 +40,6 @@ static NEXT_BUILDER_ID: AtomicUsize = AtomicUsize::new(1);
 pub struct BValue {
     builder_id: usize,
     node: NodeRef,
-}
-
-/// An implicit dependency from an instance output to a connected input.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockCycleConnection {
-    pub instance: String,
-    pub input_port: String,
-    pub output_port: String,
-    pub input_node_id: usize,
-}
-
-/// A node in a cycle, identified by its block-local IR text ID before rebasing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BlockCycleStep {
-    pub node_id: usize,
-    /// The connection to the next node when this step is an instance output.
-    pub connection: Option<BlockCycleConnection>,
 }
 
 /// An invalid construction or finalization request.
@@ -1183,7 +1168,7 @@ pub struct FunctionBatch<'p> {
     package: &'p mut ir::Package,
     functions: HashMap<String, usize>,
     blocks: HashMap<String, usize>,
-    hierarchy: block_cycles::BlockHierarchy,
+    hierarchy: BlockHierarchy,
     extern_models: crate::ir_verify::ExternModelBindings,
     max_node_id: usize,
 }

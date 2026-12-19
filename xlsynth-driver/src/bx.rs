@@ -22,7 +22,7 @@ use xlsynth_bx::{
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_lean::block;
-use xlsynth_pir::block_invoke_inline::eliminate_false_block_cycles;
+use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;

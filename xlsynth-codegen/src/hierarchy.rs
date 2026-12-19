@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use xlsynth_pir::BuilderError;
+use xlsynth_pir::block_cycles::verify_block_combinational_cycles;
 use xlsynth_pir::ir::{Block, Package};
-use xlsynth_pir::ir_builder::{BuilderError, verify_block_combinational_cycles};
 
 use crate::BlockCodegenError;
 
