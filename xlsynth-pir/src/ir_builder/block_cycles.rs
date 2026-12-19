@@ -6,10 +6,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod field_dependencies;
 mod specialize;
+mod whole_nodes;
 use super::{BlockCycleConnection, BlockCycleStep, BuilderError};
 use crate::ir::{self, Block, BlockPort, InstantiationKind, NodePayload, NodeRef, Package};
 use field_dependencies::{FunctionDependencies, Projection};
 pub use specialize::BlockOutputLowering;
+pub(crate) use whole_nodes::{BlockNodeSites, whole_node_cycle_sites};
 
 /// Maps each ordinary output port to the ordinary inputs it uses in this cycle.
 pub type OutputDependencies = BTreeMap<String, BTreeSet<String>>;
@@ -161,6 +163,24 @@ impl BlockHierarchy {
                 self.summarize_with(child, get_block, functions, active)?;
             }
         }
+        let graph = self.dependency_graph(block, |index, fields, payload| {
+            functions.dependencies(index, fields, payload)
+        })?;
+        verify_graph_acyclic(block, &graph)?;
+        active.remove(&block.name);
+        Ok(graph)
+    }
+
+    /// Combine a node dependency policy with the child port summaries.
+    fn dependency_graph(
+        &self,
+        block: &Block,
+        mut dependencies: impl FnMut(
+            usize,
+            &[usize],
+            &NodePayload,
+        ) -> Result<Vec<Projection>, BuilderError>,
+    ) -> Result<DependencyGraph, BuilderError> {
         let mut input_connections: BTreeMap<&str, BTreeMap<&str, NodeRef>> = BTreeMap::new();
         for (index, node) in block.nodes.iter().enumerate() {
             if let NodePayload::InstantiationInput {
@@ -185,7 +205,7 @@ impl BlockHierarchy {
         while index < graph.len() {
             let (node_index, fields) = graph.value(index);
             let node = &block.nodes[node_index];
-            let mut edges = functions.dependencies(node_index, fields, &node.payload)?;
+            let mut edges = dependencies(node_index, fields, &node.payload)?;
             if let NodePayload::InstantiationOutput {
                 instantiation,
                 port_name,
@@ -236,8 +256,6 @@ impl BlockHierarchy {
             graph.dependencies.push(edges);
             index += 1;
         }
-        verify_graph_acyclic(block, &graph)?;
-        active.remove(&block.name);
         Ok(graph)
     }
 }
