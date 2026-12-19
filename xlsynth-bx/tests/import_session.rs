@@ -4,7 +4,7 @@
 
 mod support;
 
-use std::{error::Error, fs, path::Path};
+use std::{error::Error, fmt::Write, fs, path::Path, thread};
 use support::search_paths;
 use tempfile::tempdir;
 use xlsynth_bx::{
@@ -12,6 +12,50 @@ use xlsynth_bx::{
     compile_with_options, empty_package, lower_module,
 };
 use xlsynth_pir::ir::Type;
+
+#[test]
+fn warm_parametric_root_fits_on_a_worker_stack() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("shared.x"),
+        "pub fn pass<N: u32>(x: uN[N]) -> uN[N] { x }",
+    )?;
+    fs::write(
+        dir.path().join("first.x"),
+        "import shared; pub fn run(x: u32) -> u32 { shared::pass(x) }",
+    )?;
+    // Flat declarations keep parsing shallow. The new root specializes the
+    // chain down to the same shared::pass<32> as the first root. With libxls
+    // 0.66.0 this requires more than 2 MiB during native import checking.
+    let mut root =
+        String::from("import shared;\nfn step_0<N: u32>(x: uN[N]) -> uN[N] { shared::pass(x) }\n");
+    const DEPTH: usize = 960;
+    for i in 1..=DEPTH {
+        writeln!(
+            root,
+            "fn step_{i}<N: u32>(x: uN[N]) -> uN[N] {{ step_{}(x) }}",
+            i - 1
+        )?;
+    }
+    writeln!(root, "pub fn run(x: u32) -> u32 {{ step_{DEPTH}(x) }}")?;
+    fs::write(dir.path().join("second.x"), root)?;
+
+    thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || -> Result<(), String> {
+            let options = search_paths(&[dir.path()]);
+            let mut session = CompilationSession::new(&options);
+            session.check_source("use first;")?;
+            assert_eq!(session.last_import_stats().native_contexts, 1);
+            let checked = session.check_source("use second;")?;
+            assert_eq!(session.last_import_stats().native_contexts, 0);
+            assert!(checked.warnings().is_empty());
+            Ok(())
+        })?
+        .join()
+        .expect("BX worker panicked")?;
+    Ok(())
+}
 
 #[test]
 fn independent_inference_passes_reuse_only_matching_declarations() -> Result<(), Box<dyn Error>> {
