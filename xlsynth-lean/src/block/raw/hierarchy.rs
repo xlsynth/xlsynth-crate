@@ -11,12 +11,12 @@ use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
 use xlsynth_pir::ir::{self, Block, NodePayload, NodeRef, Type};
 use xlsynth_pir::ir_builder::OutputDependencies;
 
+mod block_output_lowering;
 mod signals;
-mod specialize;
 
 use super::{CallTargets, Segments, identifier, lean_type, source_record_value};
 use crate::block::{BlockContext, library_notation, raw_module, runs};
-use specialize::BlockOutputLowering;
+use block_output_lowering::BlockOutputLowering;
 
 /// Anonymous assertion IDs are package-global. Use stable block-local indices.
 pub(crate) fn assertion_field(graph: &Block, r: NodeRef) -> Result<String> {
