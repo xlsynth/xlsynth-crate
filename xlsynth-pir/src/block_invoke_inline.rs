@@ -2,8 +2,8 @@
 
 //! Inline IR function bodies at `invoke` nodes inside a block.
 
-mod acyclic;
-pub use acyclic::inline_block_invokes_for_acyclicity;
+mod false_cycle_elimination;
+pub use false_cycle_elimination::eliminate_false_block_cycles;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};

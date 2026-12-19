@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::inline_block_invokes_for_acyclicity;
+use super::eliminate_false_block_cycles;
 use crate::IrValue;
 use crate::block_eval::{BlockEvaluator, RegisterInit};
 use crate::ir::NodePayload;
@@ -37,7 +37,7 @@ fn leaves_acyclic_calls_and_tuple_reads_unchanged() {
     let source = CALL_FEEDBACK.replace("invoke(x, feedback,", "invoke(x, x,");
     let package = Parser::new(&source).parse_and_verify_package().unwrap();
     let before = package.to_string();
-    let after = inline_block_invokes_for_acyclicity(package).unwrap();
+    let after = eliminate_false_block_cycles(package).unwrap();
     assert_eq!(after.to_string(), before);
 }
 
@@ -46,7 +46,7 @@ fn preserves_sibling_call_and_nested_call_outside_feedback() {
     let package = Parser::new(CALL_FEEDBACK)
         .parse_and_verify_package()
         .unwrap();
-    let after = inline_block_invokes_for_acyclicity(package).unwrap();
+    let after = eliminate_false_block_cycles(package).unwrap();
     // Only the first pair call is on the cycle. Its nested invert uses x alone.
     let mut calls: Vec<_> = callees_in_node_order(after.get_top_block().unwrap()).collect();
     calls.sort_unstable();
@@ -81,7 +81,7 @@ fn projects_field_in_child_when_feedback_is_in_parent() {
     let package = Parser::new(TUPLE_FEEDBACK)
         .parse_and_verify_package()
         .unwrap();
-    let after = inline_block_invokes_for_acyclicity(package).unwrap();
+    let after = eliminate_false_block_cycles(package).unwrap();
     let child = after.get_block("child").unwrap();
     assert!(
         !child
@@ -95,7 +95,7 @@ fn projects_field_in_child_when_feedback_is_in_parent() {
 fn rejects_feedback_through_the_selected_field() {
     let source = TUPLE_FEEDBACK.replace("index=0", "index=1");
     let package = Parser::new(&source).parse_package().unwrap();
-    let error = inline_block_invokes_for_acyclicity(package).unwrap_err();
+    let error = eliminate_false_block_cycles(package).unwrap_err();
     assert!(error.contains("cycle"), "{error}");
 }
 
@@ -121,7 +121,7 @@ block wire("#,
   connect: () = instantiation_input(pass,"#,
         );
     let package = Parser::new(&source).parse_and_verify_package().unwrap();
-    let after = inline_block_invokes_for_acyclicity(package).unwrap();
+    let after = eliminate_false_block_cycles(package).unwrap();
     let calls: Vec<_> = callees_in_node_order(after.get_top_block().unwrap()).collect();
     assert_eq!(calls, ["pair", "pair"]);
 }
