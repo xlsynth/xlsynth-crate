@@ -3,6 +3,7 @@
 //! Exercise BX source, linked IR, RTL, and mapped netlists at the driver
 //! boundary.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -11,11 +12,14 @@ use anyhow::{Context, Result};
 use prost::Message;
 use tempfile::TempDir;
 use xlsynth_g8r::netlist::proto::pb;
+use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::BlockEvaluator;
 #[cfg(feature = "iverilog-tests")]
 use xlsynth_pir::ir::Block;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package};
+use xlsynth_pir::ir_eval::eval_fn_in_package_value;
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir::ir_utils::direct_function_references;
 use xlsynth_pir::validity::{self, SignalKind, ValidityMap};
 use xlsynth_test_helpers::compare_golden_text;
 #[cfg(feature = "iverilog-tests")]
@@ -980,6 +984,48 @@ fn check_forward_register_handshakes(rtl: &str, pipeline: &Block) -> Result<()> 
 }
 
 #[test]
+fn block2fn_distinguishes_tuple_fields_when_collapsing_a_register() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let source = r#"fn pair(a: u8, b: u8) -> (u8, u8) { (a, b) }
+block delay(clk, x: u8) -> u8 {
+    reg q: u8;
+    q := pair(x, q).0;
+    q
+}"#;
+    let emit = |bx: &str| -> Result<()> {
+        fs::write(root.join("delay.bx"), bx)?;
+        let ir = stdout(root, &["bx2ir", "delay.bx"])?;
+        let package = Parser::new(&ir).parse_and_verify_package()?;
+        let block = package.get_top_block().context("missing delay block")?;
+        assert_eq!(direct_function_references(block), BTreeSet::from(["pair"]));
+        fs::write(root.join("delay.ir"), ir)?;
+        Ok(())
+    };
+    let args = ["block2fn", "--block_ir", "delay.ir"];
+
+    // Only the first field drives the register, so collapsing it yields x.
+    emit(source)?;
+    let ir = stdout(root, &args)?;
+    let package = Parser::new(&ir).parse_and_verify_package()?;
+    let function = package.get_top_fn().context("missing delay function")?;
+    assert!(direct_function_references(function).is_empty());
+    for x in 0..=255 {
+        let input = IrValue::make_ubits(8, x)?;
+        let result = eval_fn_in_package_value(&package, function, std::slice::from_ref(&input));
+        assert_eq!(result, input);
+    }
+
+    // Selecting the second field really does feed q back into itself.
+    emit(&source.replace("pair(x, q).0", "pair(x, q).1"))?;
+    let output = driver(root, &args)?;
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8(output.stderr)?;
+    assert!(error.contains("cycle detected"), "{error}");
+    Ok(())
+}
+
+#[test]
 fn ir_block_eval_schedules_feedback_through_a_selected_helper_result() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
@@ -1015,6 +1061,9 @@ fn step(alt: bits[1], d: bits[8], q: bits[8]) -> (bits[8], (bits[8])) {
 }"#,
     )?;
     let ir = stdout(root, &["bx2ir", "feedback.bx", "--link-ir=helpers.ir"])?;
+    // Upstream XLS must see that the output depends on q and alt even
+    // though step also returns d for the next register value.
+    xlsynth::IrPackage::parse_ir(&ir, None)?;
     fs::write(root.join("feedback.ir"), ir)?;
     fs::write(
         root.join("inputs.irvals"),
@@ -1545,27 +1594,27 @@ block registered_sum(clk, x: u8) -> u8 {
         Some(("registered_sum".into(), MemberType::Block))
     );
     let block = package.get_top_block().context("missing registered_sum")?;
-    assert!(
-        block
-            .nodes
-            .iter()
-            .all(|node| !matches!(node.payload, NodePayload::Invoke { .. }))
+    let helper = package.get_fn("reduce").context("missing BX helper")?;
+    let fold = package
+        .get_fn("__arithmetic__fold")
+        .context("missing DSLX helper")?;
+    assert_eq!(
+        direct_function_references(block),
+        BTreeSet::from([helper.name.as_str()])
+    );
+    assert_eq!(
+        direct_function_references(helper),
+        BTreeSet::from([fold.name.as_str()])
     );
     assert!(
-        block
-            .nodes
+        fold.nodes
             .iter()
             .any(|node| matches!(node.payload, NodePayload::CountedFor { trip_count: 3, .. }))
     );
-    let helper = package.get_fn("reduce").context("missing BX helper")?;
-    assert!(
-        helper
-            .nodes
-            .iter()
-            .any(|node| matches!(node.payload, NodePayload::Invoke { .. }))
-    );
 
     fs::write(root.join("design.ir"), ir)?;
+    // Direct gate lowering also needs the retained callees and loop body.
+    stdout(root, &["ir2g8r", "design.ir"])?;
     let rtl = stdout(root, &["block2sv", "design.ir"])?;
     let module = compile_pipeline_module(&rtl).unwrap();
     let mut runner = FixtureRunner::new(&module).unwrap();

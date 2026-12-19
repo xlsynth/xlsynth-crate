@@ -2,12 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::block_inline::inline_all_blocks_in_package;
+use crate::block_inline::flatten_block_hierarchy;
+use crate::block_invoke_inline::BlockInvokeInliner;
 use crate::dce::remove_dead_nodes;
-use crate::ir::{self, Block, BlockPort, MemberType, NodePayload, NodeRef, PackageMember, Type};
+use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
 use crate::ir_eval::eval_pure_if_supported;
+use crate::ir_inline::package_with_reachable_callees;
 use crate::ir_parser::Parser;
-use crate::ir_utils::{compact_and_toposort_in_place, compute_users, operands, verify_no_cycle};
+use crate::ir_rebase_ids::package_max_emitted_node_id;
+use crate::ir_utils::{
+    callees_in_node_order, compact_and_toposort_in_place, compute_users, operands, verify_no_cycle,
+};
 use crate::{IrBits, IrValue};
 
 #[derive(Debug, Clone, Default)]
@@ -22,19 +27,23 @@ pub struct Block2FnResult {
     pub function: ir::Fn,
 }
 
-// Converts the top block of the package into a function. Optionally ties off
-// inputs and drops outputs.
+/// Converts the top block into a function, optionally tying inputs and dropping
+/// outputs.
 pub fn block_package_to_fn(
     pkg: &ir::Package,
     options: &Block2FnOptions,
 ) -> Result<Block2FnResult, String> {
-    let mut pkg = pkg.clone();
-    inline_all_blocks_in_package(&mut pkg).map_err(|error| format!("block2fn: {error}"))?;
-    let package_name = pkg.name.clone();
     let top_block = pkg
         .get_top_block()
         .ok_or_else(|| "block2fn: package has no block members".to_string())?;
-    let mut block = top_block.clone();
+    let pkg = flatten_block_hierarchy(pkg, &top_block.name)
+        .map_err(|error| format!("block2fn: {error}"))?;
+    let package_name = pkg.name.clone();
+    // An unused argument or tuple field can appear to feed a register back
+    // into itself. Expose the actual dependencies before collapsing registers.
+    let mut block = BlockInvokeInliner::new(&pkg)?
+        .inline_block(&top_block.name)?
+        .into_owned();
     if !block.instantiations.is_empty() {
         return Err(
             "block2fn: block contains instantiations; run block_inlining first".to_string(),
@@ -48,7 +57,7 @@ pub fn block_package_to_fn(
             "block2fn: expected exactly one output port after dropping outputs; got {output_count}"
         ));
     }
-    let mut f = project_block_interface(&block)?;
+    let mut f = project_block_interface(&block, None)?;
     simplify_and_const_prop(&mut f)?;
 
     collapse_registers(&mut f)?;
@@ -63,28 +72,86 @@ pub fn block_package_to_fn(
     })
 }
 
+/// Converts the selected block and retains just the functions its result calls.
+pub fn block_package_to_fn_package(
+    pkg: &ir::Package,
+    options: &Block2FnOptions,
+) -> Result<ir::Package, String> {
+    let result = block_package_to_fn(pkg, options)?;
+    let mut package = package_with_block_entry(pkg, result.function)?;
+    if package.members.len() == 1 {
+        return Ok(package);
+    }
+
+    // Maps and counted loops stay compact. Inline ordinary calls inside
+    // their bodies too, following only references that survive expansion.
+    let entry = package.get_top_or_sole_fn()?;
+    let entry_name = entry.name.clone();
+    let mut pending: Vec<_> = callees_in_node_order(entry).map(str::to_owned).collect();
+    let mut inliner = BlockInvokeInliner::new(&package)?;
+    let mut bodies = BTreeMap::new();
+    while let Some(name) = pending.pop() {
+        if bodies.contains_key(&name) {
+            continue;
+        }
+        let body = inliner.inline_function(&name, None)?;
+        pending.extend(callees_in_node_order(&body).map(str::to_owned));
+        bodies.insert(name, body.into_owned());
+    }
+    // Keep the original definition order and drop helpers used only by invokes.
+    package.members.retain_mut(|member| {
+        if member.graph().name == entry_name {
+            return true;
+        }
+        let Some(body) = bodies.remove(&member.graph().name) else {
+            return false;
+        };
+        *member = ir::PackageMember::Function(body);
+        true
+    });
+    Ok(package)
+}
+
+/// PIR has separate function and block namespaces. Preserve a same-named
+/// helper when the projected block becomes a function in its package.
+fn package_with_block_entry(pkg: &ir::Package, mut entry: ir::Fn) -> Result<ir::Package, String> {
+    if pkg.get_fn(&entry.name).is_some() && callees_in_node_order(&entry).next().is_some() {
+        let names: BTreeSet<_> = pkg
+            .members
+            .iter()
+            .map(|member| member.graph().name.as_str())
+            .collect();
+        let mut suffix = 0usize;
+        loop {
+            let candidate = format!("{}_block_{suffix}", entry.name);
+            if !names.contains(candidate.as_str()) {
+                entry.name = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    package_with_reachable_callees(pkg, &entry)
+}
+
+fn parse_block_ir(block_ir_text: &str) -> Result<ir::Package, String> {
+    Parser::new(block_ir_text)
+        .parse_and_validate_package()
+        .map_err(|e| format!("parse block IR: {e}"))
+}
+
 pub fn block_ir_to_fn(
     block_ir_text: &str,
     options: &Block2FnOptions,
 ) -> Result<Block2FnResult, String> {
-    let mut parser = Parser::new(block_ir_text);
-    let pkg = parser
-        .parse_and_validate_package()
-        .map_err(|e| format!("parse block IR: {e}"))?;
-    block_package_to_fn(&pkg, options)
+    block_package_to_fn(&parse_block_ir(block_ir_text)?, options)
 }
 
 pub fn block_ir_to_fn_package(
     block_ir_text: &str,
     options: &Block2FnOptions,
 ) -> Result<ir::Package, String> {
-    let result = block_ir_to_fn(block_ir_text, options)?;
-    Ok(ir::Package {
-        name: result.package_name,
-        file_table: ir::FileTable::new(),
-        members: vec![PackageMember::Function(result.function.clone())],
-        top: Some((result.function.name.clone(), MemberType::Function)),
-    })
+    block_package_to_fn_package(&parse_block_ir(block_ir_text)?, options)
 }
 
 /// Projects a combinational block's ordered interface into a function
@@ -94,7 +161,17 @@ pub fn block_ir_to_fn_package(
 /// return a tuple in port order. Stateful blocks require a separate lowering.
 pub fn combinational_block_to_fn(block: &Block) -> Result<ir::Fn, String> {
     require_combinational_block(block)?;
-    project_block_interface(block)
+    project_block_interface(block, None)
+}
+
+/// Projects the selected block without inlining its calls. Keep each callee
+/// in the package that supplied it, including transitive dependencies.
+pub fn combinational_block_to_fn_package(
+    pkg: &ir::Package,
+    block: &Block,
+) -> Result<ir::Package, String> {
+    require_combinational_block(block)?;
+    package_with_block_entry(pkg, project_block_interface(block, Some(pkg))?)
 }
 
 /// Rejects stateful interfaces before using the explicit combinational adapter.
@@ -315,7 +392,7 @@ fn rename_logic_conflicting_with_ports(
 
 /// Converts only the interface; the historical register-collapse flow follows
 /// this with explicit state elimination before returning a function.
-fn project_block_interface(block: &Block) -> Result<ir::Fn, String> {
+fn project_block_interface(block: &Block, package: Option<&ir::Package>) -> Result<ir::Fn, String> {
     let outputs = block
         .output_ports()
         .map(|port| block.output_value(port))
@@ -344,12 +421,17 @@ fn project_block_interface(block: &Block) -> Result<ir::Fn, String> {
     let result = if outputs.len() == 1 {
         outputs[0]
     } else {
-        let text_id = graph
-            .nodes
-            .iter()
-            .map(|node| node.text_id)
-            .max()
-            .unwrap_or(0)
+        // A synthetic output tuple must not reuse an ID from a retained helper.
+        let max_id = match package {
+            Some(pkg) => package_max_emitted_node_id(pkg),
+            None => graph
+                .nodes
+                .iter()
+                .map(|node| node.text_id)
+                .max()
+                .unwrap_or(0),
+        };
+        let text_id = max_id
             .checked_add(1)
             .ok_or("block2fn: node IDs overflow usize")?;
         let ty = Type::Tuple(
@@ -650,8 +732,81 @@ fn ir_value_ones(bit_count: usize) -> Result<IrValue, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{MemberType, PackageMember};
     use crate::ir_parser::Parser;
     use crate::ir_query::{find_matching_nodes, matches_node, parse_query};
+
+    #[test]
+    fn combinational_projection_preserves_calls_and_unique_ids() -> Result<(), String> {
+        // The block and helper share a name. The next ID after the output ports
+        // already belongs to the helper, so it cannot name the result tuple.
+        let source = r#"package design
+fn pipe(x: bits[8] id=5) -> bits[8] {
+  ret flipped: bits[8] = not(x, id=6)
+}
+top block pipe(x: bits[8], a: bits[8], b: bits[8]) {
+  x: bits[8] = input_port(name=x, id=1)
+  y: bits[8] = invoke(x, to_apply=pipe, id=2)
+  a: () = output_port(x, name=a, id=3)
+  b: () = output_port(y, name=b, id=4)
+}
+"#;
+        let pkg = Parser::new(source)
+            .parse_and_verify_package()
+            .map_err(|e| e.to_string())?;
+        let projected = combinational_block_to_fn_package(&pkg, pkg.get_top_block().unwrap())?;
+        crate::ir_verify::verify_package(&projected).map_err(|e| e.to_string())?;
+        let top = projected.get_top_fn().unwrap();
+        assert_ne!(top.name, "pipe");
+        assert_eq!(
+            crate::ir_utils::direct_function_references(top),
+            BTreeSet::from(["pipe"])
+        );
+        assert_eq!(projected.members.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn projected_package_inlines_invokes_and_keeps_the_map_body() -> Result<(), String> {
+        let ir = r#"package design
+fn invert(x: bits[8] id=1) -> bits[8] {
+  ret flipped: bits[8] = not(x, id=2)
+}
+fn helper(x: bits[8] id=3) -> bits[8] {
+  ret y: bits[8] = invoke(x, to_apply=invert, id=4)
+}
+fn unused(x: bits[8] id=5) -> bits[8] {
+  ret y: bits[8] = identity(x, id=6)
+}
+top block design_top(x: bits[8], out: bits[8][1]) {
+  x: bits[8] = input_port(name=x, id=7)
+  y: bits[8] = invoke(x, to_apply=helper, id=8)
+  elements: bits[8][1] = array(y, id=9)
+  mapped: bits[8][1] = map(elements, to_apply=helper, id=10)
+  out: () = output_port(mapped, name=out, id=11)
+}
+"#;
+        let package = block_ir_to_fn_package(ir, &Block2FnOptions::default())?;
+        crate::ir_verify::verify_package(&package).map_err(|e| e.to_string())?;
+        assert_eq!(package.name, "design");
+        assert_eq!(
+            package.top,
+            Some(("design_top".into(), MemberType::Function))
+        );
+        for member in &package.members {
+            assert!(
+                !member
+                    .graph()
+                    .nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
+            );
+        }
+        assert!(package.get_fn("helper").is_some());
+        assert!(package.get_fn("invert").is_none());
+        assert!(package.get_fn("unused").is_none());
+        Ok(())
+    }
 
     #[test]
     fn no_op_eco_roundtrip_preserves_ordinary_blocks_exactly() {

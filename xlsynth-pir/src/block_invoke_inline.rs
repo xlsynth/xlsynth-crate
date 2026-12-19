@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Inline IR function bodies at `invoke` nodes inside a block.
+//! Expand function calls in blocks and standalone functions.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::ops::DerefMut;
 
 use crate::IrValue;
 use crate::block_field_projections::materialize_tuple_fields;
-use crate::ir::{Block, Fn, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop};
+use crate::ir::{
+    Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
+};
 use crate::ir_rebase_ids::package_max_emitted_node_id;
-use crate::ir_utils::{callees_in_node_order, remap_payload_with};
+use crate::ir_utils::{callees_in_node_order, compact_and_toposort_in_place, remap_payload_with};
 use crate::ir_verify::{
     verify_cycles_in_hierarchies_with_inouts, verify_package, verify_package_structure,
 };
@@ -94,7 +97,7 @@ fn inline_calls_in_blocks<'a>(
 }
 
 /// Resolves calls against one verified package and allocates fresh IDs across
-/// its expanded blocks.
+/// its expanded functions and blocks.
 pub struct BlockInvokeInliner<'a> {
     /// Foreign functions have no inlineable implementation.
     functions: HashMap<&'a str, Option<&'a Fn>>,
@@ -150,6 +153,35 @@ impl<'a> BlockInvokeInliner<'a> {
         self.expand_calls(name, Some(max_added_nodes))
     }
 
+    /// Expands ordinary invokes in a function. Supplying an unrolling budget
+    /// also expands maps and counted loops, as for blocks.
+    pub(crate) fn inline_function(
+        &mut self,
+        name: &str,
+        unrolling_budget: Option<usize>,
+    ) -> Result<Cow<'a, Fn>, String> {
+        let function = self
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("function '{name}' not found"))?
+            .ok_or_else(|| format!("cannot expand foreign function '{name}'"))?;
+        let mut last_id = self.last_id;
+        let mut expanded = self.append_calls(
+            function,
+            unrolling_budget,
+            unrolling_budget.is_some(),
+            &mut last_id,
+            "function",
+            |f| f.occupied_node_names(),
+        )?;
+        if let Cow::Owned(f) = &mut expanded {
+            compact_and_toposort_in_place(f)?;
+            forward_tuple_projections(&mut f.nodes);
+        }
+        self.last_id = last_id;
+        Ok(expanded)
+    }
+
     /// Find concrete callees in dependency order, visiting siblings in
     /// first-use order. A linker can rename a symbol without changing this
     /// order. Reject foreign implementations even through nested calls.
@@ -186,7 +218,14 @@ impl<'a> BlockInvokeInliner<'a> {
             .max()
             .unwrap_or(0);
         let mut expanded = self
-            .append_calls(block, Some(max_added_nodes), false, &mut last_id)?
+            .append_calls(
+                block,
+                Some(max_added_nodes),
+                false,
+                &mut last_id,
+                "block",
+                Block::occupied_names,
+            )?
             .into_owned();
         let mut remaining = max_added_nodes - (expanded.nodes.len() - block.nodes.len());
         materialize_tuple_fields(&mut expanded, || {
@@ -210,8 +249,14 @@ impl<'a> BlockInvokeInliner<'a> {
 
     fn expand_calls(&mut self, name: &str, limit: Option<usize>) -> Result<Cow<'a, Block>, String> {
         let mut last_id = self.last_id;
-        let mut expanded =
-            self.append_calls(self.block(name)?, limit, limit.is_some(), &mut last_id)?;
+        let mut expanded = self.append_calls(
+            self.block(name)?,
+            limit,
+            limit.is_some(),
+            &mut last_id,
+            "block",
+            Block::occupied_names,
+        )?;
         if let Cow::Owned(block) = &mut expanded {
             block.compact_and_toposort()?;
             forward_tuple_projections(&mut block.nodes);
@@ -222,23 +267,25 @@ impl<'a> BlockInvokeInliner<'a> {
 
     /// Appends callee bodies without moving original nodes. The caller chooses
     /// whether to restore storage order or keep indices for its own schedule.
-    fn append_calls(
+    fn append_calls<G: Clone + DerefMut<Target = NodeGraph>>(
         &self,
-        block: &'a Block,
+        original: &'a G,
         limit: Option<usize>,
         unroll: bool,
         last_id: &mut usize,
-    ) -> Result<Cow<'a, Block>, String> {
-        let name = &block.name;
-        let Some(mut index) = block
+        kind: &str,
+        occupied_names: fn(&G) -> HashSet<String>,
+    ) -> Result<Cow<'a, G>, String> {
+        let name = &original.name;
+        let Some(mut index) = original
             .nodes
             .iter()
             .position(|node| is_expandable(&node.payload, unroll))
         else {
-            return Ok(Cow::Borrowed(block));
+            return Ok(Cow::Borrowed(original));
         };
-        let mut expanded = block.clone();
-        let mut names = block.occupied_names();
+        let mut expanded = original.clone();
+        let mut names = occupied_names(original);
         let mut source_positions = 0;
         // Appended callees may contain further calls. Visit each node once.
         while index < expanded.nodes.len() {
@@ -273,7 +320,7 @@ impl<'a> BlockInvokeInliner<'a> {
             };
             let Some(function) = self.functions[target.as_str()] else {
                 return Err(format!(
-                    "block '{name}' invokes foreign function '{target}'; use an extern instantiation to preserve its implementation"
+                    "{kind} '{name}' invokes foreign function '{target}'; use an extern instantiation to preserve its implementation"
                 ));
             };
             // Newly added invokes and their nested bodies are visited by this
@@ -281,10 +328,10 @@ impl<'a> BlockInvokeInliner<'a> {
             let addition =
                 iteration_nodes.unwrap_or(function.nodes.len() - function.params.len() - 1);
             if let Some(limit) = limit
-                && addition > limit.saturating_sub(expanded.nodes.len() - block.nodes.len())
+                && addition > limit.saturating_sub(expanded.nodes.len() - original.nodes.len())
             {
                 return Err(format!(
-                    "expanding calls in block '{name}' exceeds the budget of {limit} additional IR nodes"
+                    "expanding calls in {kind} '{name}' exceeds the budget of {limit} additional IR nodes"
                 ));
             }
             let replacement = if let NodePayload::Invoke { operands, .. } = &call.payload {
@@ -446,7 +493,7 @@ fn merge_positions(
 
 /// Copies the complete body, including effects whose tokens are outside the
 /// return cone.
-fn copy_callee(
+pub(crate) fn copy_callee(
     function: &Fn,
     operands: &[NodeRef],
     call: &Node,

@@ -92,7 +92,7 @@ Key flags:
 
 ### `ir-equiv-blocks`
 
-Proves two IR blocks to be equivalent by selecting block members from package-form IR inputs (both operands must be packages) and checking function-level equivalence on the lifted blocks (as in `ir-equiv`).
+Proves two IR blocks to be equivalent by selecting block members from package-form IR inputs (both operands must be packages) and checking function-level equivalence on the lifted blocks (as in `ir-equiv`). Each side retains its calls and the reachable helper definitions from its own package.
 
 Key flags:
 
@@ -507,10 +507,14 @@ under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
 
 Compiles a `.bx` file to a block IR package on stdout. A BX pipeline
 declares the registers between stages and can use blocks and functions from BX
-libraries or call imported DSLX functions for the combinational work. The emitted
-blocks inline function calls recursively and preserve block instances and registers.
-This `mul_inc.bx` captures
-a product on one clock edge and the incremented product on the next.
+libraries or call imported DSLX functions for the combinational work. `bx2ir`
+preserves block instances, registers and ordinary function calls. When treating
+a call or tuple as a single node creates an apparent combinational cycle across
+instances, `bx2ir` inlines calls and simplifies tuple accesses on the affected
+paths to expose the actual dependencies.
+
+This `mul_inc.bx` captures a product on one clock edge and the incremented
+product on the next.
 
 ```text
 use std;
@@ -1027,7 +1031,10 @@ xlsynth-driver g8r2gv mul_inc.g8r --liberty-proto cells.proto -o mul_inc.gv
 
 ### `block2fn`: Block IR to PIR function package
 
-Inlines blocks and converts the resulting Block IR into a PIR package that contains a single top function. The following steps are performed:
+Inlines block instances and recursively expands ordinary `invoke` calls before
+collapsing registers. This exposes cases where a selected tuple field is
+independent of the register being collapsed. The output package contains the
+top function and any definitions still needed by `map` or `counted_for`.
 
 - Optionally removes inputs ports and ties their uses to a constant. Specified via `--tie-input-ports`.
 - Optionally removes output ports (`--drop-output-ports`).
@@ -2151,6 +2158,9 @@ Converts the selected XLS IR member to a native `SequentialGateFn`. If the
 selected member is a function, the result has no clock or registers. If it is
 a block, register boundaries and its clock are preserved and the block's
 combinational transition logic is lowered into the stored transition function.
+Block lowering resolves retained calls, including maps and counted loops,
+before building the transition function. Expansion is limited to 16,777,216 added
+nodes in the flattened block.
 `--top` may name either kind of member.
 
 - By default a text `.g8r` design beginning with `g8r_v4` is sent to **stdout**.
@@ -3801,7 +3811,12 @@ Notes:
 
 ### `ir-localized-eco`
 
-Computes a localized ECO diff (old → new) between two IR functions and emits a JSON edit list plus a brief summary. Optionally writes outputs to a directory and runs quick interpreter sanity checks.
+Computes a localized ECO between two combinational blocks or two IR functions.
+The command expands `invoke`, `map` and `counted_for` on each side before
+comparing graphs, so edits inside same-named helpers affect the patch. The
+patched block stands alone. For function inputs, the patched package contains
+only the selected entry function. Expansion is limited to 16,777,216 additional
+IR nodes per side.
 
 - Positional arguments: `<old.ir> <new.ir>`
 - Entry-point selection (optional): `--old_ir_top <NAME>` and `--new_ir_top <NAME>`; if omitted, the package `top` or first function is used on each side.

@@ -3,7 +3,6 @@
 use anyhow::Context;
 use clap::ArgMatches;
 use xlsynth_pir::ir;
-use xlsynth_pir::ir_verify;
 use xlsynth_pir::localized_eco2;
 
 use crate::ir_equiv::{IrEquivRequest, IrModule, dispatch_ir_equiv};
@@ -125,10 +124,15 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         select_block_from_package(&old_pkg, old_ir_top.as_deref().map(|x| x.as_str())),
         select_block_from_package(&new_pkg, new_ir_top.as_deref().map(|x| x.as_str())),
     ) {
-        return handle_ir_localized_eco_blocks_in_packages(
-            matches, old_path, new_path, &old_text, &new_text, old_block, new_block, solver,
-            tool_path,
-        );
+        let old_block =
+            localized_eco2::prepare_block(&old_pkg, &old_block.name).unwrap_or_else(|error| {
+                report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
+            });
+        let new_block =
+            localized_eco2::prepare_block(&new_pkg, &new_block.name).unwrap_or_else(|error| {
+                report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
+            });
+        return handle_ir_localized_eco_blocks(matches, &old_block, &new_block, solver, tool_path);
     }
 
     let old_fn = match old_ir_top {
@@ -172,10 +176,16 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         },
     };
 
-    // Build patched function via structural rebase; compute simple node-add
-    // count.
-    let applied = localized_eco2::compute_localized_eco(old_fn, new_fn);
-    let added_count: usize = applied.nodes.len().saturating_sub(old_fn.nodes.len());
+    let old_expanded =
+        localized_eco2::prepare_function(&old_pkg, &old_fn.name).unwrap_or_else(|error| {
+            report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
+        });
+    let new_expanded =
+        localized_eco2::prepare_function(&new_pkg, &new_fn.name).unwrap_or_else(|error| {
+            report_cli_error_and_exit(&error, Some("ir-localized-eco"), vec![])
+        });
+    let applied = localized_eco2::compute_localized_eco(&old_expanded, &new_expanded);
+    let added_count: usize = applied.nodes.len().saturating_sub(old_expanded.nodes.len());
     let added_ops: Vec<AddedOpsSummaryItem> = Vec::new();
 
     let report = LocalizedEcoReport {
@@ -217,14 +227,13 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
     // where subgraphs are structurally equal; allocate fresh IDs for new
     // nodes.
     let patched_ir_path = out_dir.join("patched_old.ir");
-    let mut patched_pkg = old_pkg.clone();
-    *patched_pkg.get_fn_mut(&old_fn.name).unwrap() = applied;
-    // The rebased function takes the new name. Keep its top marker in sync.
-    if let Some((name, ir::MemberType::Function)) = &mut patched_pkg.top
-        && name == &old_fn.name
-    {
-        name.clone_from(&new_fn.name);
-    }
+    let standalone = |function: ir::Fn| ir::Package {
+        name: old_pkg.name.clone(),
+        file_table: old_pkg.file_table.clone(),
+        top: Some((function.name.clone(), ir::MemberType::Function)),
+        members: vec![ir::PackageMember::Function(function)],
+    };
+    let patched_pkg = standalone(applied);
     let format = crate::common::parse_ir_format(matches);
     let patched_ir_text_emitted = patched_pkg
         .emit_ir(format)
@@ -241,15 +250,6 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
     println!("  Old IR copied to: {}", old_copy_path.display());
     println!("  New IR copied to: {}", new_copy_path.display());
 
-    // Run local validations on the 'new' function (mirrors patched IR) to catch
-    // common issues like duplicate IDs before invoking the external toolchain.
-    if let Err(e) = ir_verify::verify_graph_unique_node_ids(new_fn) {
-        println!("  WARNING: verification failed (duplicate IDs): {}", e);
-    }
-    if let Err(e) = ir_verify::verify_graph_operand_indices_in_bounds(new_fn) {
-        println!("  WARNING: verification failed (operand indices): {}", e);
-    }
-
     // Human-readable output
     println!("Localized ECO (rebase-based) summary");
     println!("  New nodes added: {}", report.added_node_count);
@@ -262,8 +262,10 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
         .map(|s| s == "true")
         .unwrap_or(false);
     let (text_diff_chars, rtl_diff_chars) = if compute_text_diff {
+        // Compare the same expanded view used to compute the patch.
+        let baseline = standalone(old_expanded.into_owned());
         compute_package_text_diffs(
-            &old_pkg,
+            &baseline,
             &patched_pkg,
             &patched_ir_text_emitted,
             format,
@@ -318,8 +320,7 @@ pub fn handle_ir_localized_eco(matches: &ArgMatches, config: &Option<ToolchainCo
     // Prove: patched_old.ir ≡ new.ir using the selected solver.
     let patched_ir_text = std::fs::read_to_string(&patched_ir_path).unwrap();
     let new_ir_text = std::fs::read_to_string(new_path).unwrap();
-    // Use the new function's name as the top on both sides (patched equals new
-    // package text).
+    // Check the standalone patch against the original new package.
     let lhs_top = Some(new_fn.name.as_str());
     let rhs_top = Some(new_fn.name.as_str());
     println!(
@@ -397,12 +398,8 @@ fn select_block_from_package<'a>(
     pkg.get_top_block()
 }
 
-fn handle_ir_localized_eco_blocks_in_packages(
+fn handle_ir_localized_eco_blocks(
     matches: &ArgMatches,
-    _old_path: &std::path::Path,
-    _new_path: &std::path::Path,
-    _old_text: &str,
-    _new_text: &str,
     old_block: &Block,
     new_block: &Block,
     solver: SolverChoice,
@@ -452,7 +449,7 @@ fn handle_ir_localized_eco_blocks_in_packages(
     std::fs::write(&patched_ir_path, patched_block_text.as_bytes()).unwrap();
     println!("  Patched IR written to: {}", patched_ir_path.display());
 
-    // Copy old/new for convenience: write ONLY the selected blocks.
+    // Write standalone copies of the two expanded blocks.
     let old_copy_path = out_dir.join("old.ir");
     let new_copy_path = out_dir.join("new.ir");
     let old_block_text = emit_block(old_block, false);
@@ -472,8 +469,7 @@ fn handle_ir_localized_eco_blocks_in_packages(
         .map(|s| s == "true")
         .unwrap_or(false);
     let text_diff_chars: usize = if compute_text_diff {
-        // Keep the input copies unlowered, but compare both sides in the
-        // same output format, including the same topological normalization.
+        // Compare the expanded blocks in the same output format and order.
         let baseline = old_block
             .emit_ir(format, false)
             .unwrap_or_else(|e| crate::common::ir_output_error(e));

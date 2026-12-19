@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::block_cycles::eliminate_false_block_cycles;
 use crate::block_field_projections::schedule_with_tuple_fields;
 use crate::ir::{
     self, Block, InstantiationKind, MemberType, NodePayload, NodeRef, PackageMember, Register,
@@ -85,12 +86,16 @@ pub fn reject_reachable_opaque_extern_blocks(
     Ok(())
 }
 
-/// Flattens one block hierarchy, retaining its transitively called functions.
+/// Flattens one block hierarchy, expanding only the calls needed to resolve
+/// false cycles and retaining the remaining function dependencies.
 /// Registers from a child instance acquire an instance-prefixed name, as do
 /// assertion and coverage labels that collide in the parent. External block
 /// instances use their behavioral model.
 pub fn flatten_block_hierarchy(package: &ir::Package, top: &str) -> Result<ir::Package, String> {
-    let mut hierarchy = extract_modeled_block_hierarchy(package, top)?;
+    let hierarchy = collect_block_hierarchy(package, top)?;
+    // Instance substitution sorts whole nodes. Expose independent fields
+    // before a feedback edge can turn into a cycle in the flattened graph.
+    let mut hierarchy = eliminate_false_block_cycles(hierarchy)?;
     inline_all_blocks_in_package(&mut hierarchy)?;
     Ok(hierarchy)
 }

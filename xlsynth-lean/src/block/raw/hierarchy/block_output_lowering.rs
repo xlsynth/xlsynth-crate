@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Construct computations for the result projections used by the verifier.
+//! Compute each Lean output group from only the inputs in its signature.
 //!
 //! A cycle or an extra input can appear when a scheduler follows a tuple
 //! producer's whole operands. Keep the original whole value, but compute a
@@ -9,11 +9,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::field_dependencies::{FunctionDependencies, Projection};
-use super::{BuilderError, OutputDependencies, invalid};
-use crate::block_invoke_inline::MAX_INLINE_SOURCE_POSITIONS;
-use crate::ir::{Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
-use crate::ir_utils::{compute_users, get_sccs, operands, remap_payload_with};
+use anyhow::{Context, Result, bail};
+use xlsynth_pir::block_cycles::OutputDependencies;
+use xlsynth_pir::block_cycles::field_dependencies::{FunctionDependencies, Projection};
+use xlsynth_pir::ir::{Block, Fn, Node, NodeGraph, NodePayload, NodeRef, Type, Unop};
+use xlsynth_pir::ir_utils::{compute_users, get_sccs, operands, remap_payload_with};
+
+/// Bound copied source locations separately from the number of generated nodes.
+const MAX_COPIED_SOURCE_POSITIONS: usize = 1_000_000;
 
 /// Wires on paths from unavailable inputs to outputs, or on a cycle through
 /// connected instance ports. Only demand values from the affected sinks.
@@ -26,10 +29,10 @@ struct Restricted {
 impl Restricted {
     /// Trace explicit edges after connecting child output groups to the
     /// parent wires that drive their required inputs.
-    fn new(block: &Block, outputs: &OutputDependencies) -> Result<Self, BuilderError> {
+    fn new(block: &Block, outputs: &OutputDependencies) -> Result<Self> {
         let mut restricted = Self::default();
         if !block.instantiations.is_empty() {
-            for component in get_sccs(block, |_| []).map_err(|e| invalid(e.to_string()))? {
+            for component in get_sccs(block, |_| [])? {
                 if component.cyclic {
                     restricted.wires.extend(component.nodes);
                 }
@@ -97,7 +100,7 @@ impl Restricted {
 /// The two steps share a budget. Either step leaves the graph and budget
 /// unchanged on error. Original block indices and effects are retained.
 /// The resulting graph is for scheduling, not package serialization.
-pub struct BlockOutputLowering<'a> {
+pub(super) struct BlockOutputLowering<'a> {
     outputs: &'a OutputDependencies,
     remaining: usize,
     positions: usize,
@@ -106,17 +109,17 @@ pub struct BlockOutputLowering<'a> {
 impl<'a> BlockOutputLowering<'a> {
     /// Supply the result of `block_output_dependencies` for this block.
     /// The node allowance covers both the block and all new definitions.
-    pub fn new(outputs: &'a OutputDependencies, max_added_nodes: usize) -> Self {
+    pub(super) fn new(outputs: &'a OutputDependencies, max_added_nodes: usize) -> Self {
         Self {
             outputs,
             remaining: max_added_nodes,
-            positions: MAX_INLINE_SOURCE_POSITIONS,
+            positions: MAX_COPIED_SOURCE_POSITIONS,
         }
     }
 
     /// Project explicit fields up to the first call on each path.
     /// Instance calls must have explicit operands so feedback is visible.
-    pub fn project_fields(&mut self, block: &mut Block) -> Result<(), BuilderError> {
+    pub(super) fn project_fields(&mut self, block: &mut Block) -> Result<()> {
         self.lower(block, None).map(|_| ())
     }
 
@@ -125,19 +128,15 @@ impl<'a> BlockOutputLowering<'a> {
     /// result gets one reusable definition taking just the needed inputs or
     /// fields. Definitions follow their callees and use symbols outside the
     /// IR identifier alphabet.
-    pub fn specialize_calls(
+    pub(super) fn specialize_calls(
         &mut self,
         block: &mut Block,
         functions: &[&Fn],
-    ) -> Result<Vec<Fn>, BuilderError> {
+    ) -> Result<Vec<Fn>> {
         self.lower(block, Some(functions))
     }
 
-    fn lower(
-        &mut self,
-        block: &mut Block,
-        functions: Option<&[&Fn]>,
-    ) -> Result<Vec<Fn>, BuilderError> {
+    fn lower(&mut self, block: &mut Block, functions: Option<&[&Fn]>) -> Result<Vec<Fn>> {
         let restricted = Restricted::new(block, self.outputs)?;
         let project_only = functions.is_none();
         let functions = functions.unwrap_or_default();
@@ -213,12 +212,7 @@ enum Step {
 
 impl<'p> Lowering<'_, 'p> {
     /// Bind precisely the formal fields in the ordered return summary.
-    fn variant(
-        &mut self,
-        function: &'p Fn,
-        path: &[usize],
-        name: String,
-    ) -> Result<Fn, BuilderError> {
+    fn variant(&mut self, function: &'p Fn, path: &[usize], name: String) -> Result<Fn> {
         let mut values = Values::default();
         let mut params = Vec::new();
         let parameters = self.dependencies.parameters(function, path)?.to_vec();
@@ -275,7 +269,7 @@ impl<'p> Lowering<'_, 'p> {
         value: &Projection,
         restrict: bool,
         whole: &HashSet<NodeRef>,
-    ) -> Result<(Operation, Vec<Projection>), BuilderError> {
+    ) -> Result<(Operation, Vec<Projection>)> {
         let path = &value.fields;
         let payload = &graph.nodes[value.index].payload;
         let op = match payload {
@@ -344,7 +338,7 @@ impl<'p> Lowering<'_, 'p> {
         restricted: Option<HashSet<NodeRef>>,
         roots: Vec<Projection>,
         values: &mut Values,
-    ) -> Result<(), BuilderError> {
+    ) -> Result<()> {
         let base = if restricted.is_some() {
             graph.nodes.len()
         } else {
@@ -416,19 +410,20 @@ impl<'p> Lowering<'_, 'p> {
         graph: &NodeGraph,
         value: &Projection,
         payload: NodePayload,
-    ) -> Result<Node, BuilderError> {
-        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
-            invalid("specializing block outputs exceeds the additional IR node budget")
-        })?;
+    ) -> Result<Node> {
+        self.remaining = self
+            .remaining
+            .checked_sub(1)
+            .context("specializing block outputs exceeds the additional IR node budget")?;
         self.last_id = self
             .last_id
             .checked_add(1)
-            .ok_or_else(|| invalid("node IDs overflow while specializing block outputs"))?;
+            .context("node IDs overflow while specializing block outputs")?;
         let source = &graph.nodes[value.index];
         let mut ty = &source.ty;
         for &field in value.fields.iter().rev() {
             let Type::Tuple(members) = ty else {
-                return Err(invalid("projected a field of a non-tuple"));
+                bail!("projected a field of a non-tuple");
             };
             ty = &members[field];
         }
@@ -440,7 +435,7 @@ impl<'p> Lowering<'_, 'p> {
             self.positions = self
                 .positions
                 .checked_sub(source.pos.as_ref().map_or(0, Vec::len))
-                .ok_or_else(|| invalid("specializing calls exceeds the source-position budget"))?;
+                .context("specializing calls exceeds the source-position budget")?;
             source.pos.clone()
         };
         Ok(Node {
@@ -456,8 +451,93 @@ impl<'p> Lowering<'_, 'p> {
 #[cfg(test)]
 mod tests {
     use super::BlockOutputLowering;
-    use crate::ir_builder::block_output_dependencies;
-    use crate::ir_parser::Parser;
+    use xlsynth_pir::block_cycles::block_output_dependencies;
+    use xlsynth_pir::ir::NodePayload;
+    use xlsynth_pir::ir_parser::Parser;
+
+    // Verifies: Two scalar calls share a definition that takes one tuple field.
+    // Catches: Charging the budget for an unrelated select or duplicate body.
+    #[test]
+    fn restricted_calls_share_one_parameter_field_and_leave_siblings_intact() {
+        let source = r#"package shared_field
+fn pick(pair: (bits[1], bits[1]) id=1, unused: bits[1] id=2) -> bits[1] {
+  ret first: bits[1] = tuple_index(pair, index=0, id=3)
+}
+top block stage(a: bits[1], b: bits[1], y: bits[1], z: bits[1]) {
+  a: bits[1] = input_port(name=a, id=4)
+  b: bits[1] = input_port(name=b, id=5)
+  left: (bits[1], bits[1]) = tuple(a, b, id=6)
+  right: (bits[1], bits[1]) = tuple(b, a, id=7)
+  both: (bits[1], bits[1]) = sel(b, cases=[left, right], id=8)
+  sibling: bits[1] = tuple_index(both, index=0, id=9)
+  first: bits[1] = invoke(left, sibling, to_apply=pick, id=10)
+  second: bits[1] = invoke(left, a, to_apply=pick, id=11)
+  combined: bits[1] = or(first, second, id=12)
+  y: () = output_port(combined, name=y, id=13)
+  z: () = output_port(sibling, name=z, id=14)
+}"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let dependencies = block_output_dependencies(&package, "stage").unwrap();
+        let deps = &dependencies["stage"];
+        let mut block = package.get_top_block().unwrap().clone();
+        let functions = [package.get_fn("pick").unwrap()];
+        let original = block.nodes.len();
+        // y ignores the select and z can already use it whole.
+        let mut lowering = BlockOutputLowering::new(deps, 1);
+        lowering.project_fields(&mut block).unwrap();
+        let variants = lowering.specialize_calls(&mut block, &functions).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(block.nodes.len(), original);
+        let f = &variants[0];
+        assert_eq!(f.params.as_slice(), &[f.ret_node_ref.unwrap()]);
+        let a = block.input_ports().next().unwrap();
+        let calls = block.nodes.iter().filter(|node| {
+            matches!(&node.payload, NodePayload::Invoke { to_apply, operands }
+                if to_apply == &f.name && operands == &[a])
+        });
+        assert_eq!(calls.count(), 2);
+    }
+
+    // Verifies: A nested call takes a shared subtuple.
+    // Catches: Copying inner results or passing a redundant field.
+    #[test]
+    fn restricted_outer_preserves_available_nested_call() {
+        let source = r#"package available
+fn taps(t: (bits[1], bits[1]) id=1, x: bits[1] id=2) -> ((bits[1], bits[1]), bits[1]) {
+  tap: bits[1] = not(x, id=3)
+  ret result: ((bits[1], bits[1]), bits[1]) = tuple(t, tap, id=4)
+}
+fn outer(p: (bits[1], (bits[1], bits[1])) id=5, x: bits[1] id=6) -> ((bits[1], bits[1]), bits[1]) {
+  t: (bits[1], bits[1]) = tuple_index(p, index=1, id=7)
+  n: bits[1] = not(x, id=8)
+  inner: ((bits[1], bits[1]), bits[1]) = invoke(t, n, to_apply=taps, id=9)
+  both: (bits[1], bits[1]) = tuple_index(inner, index=0, id=10)
+  tap: bits[1] = tuple_index(inner, index=1, id=11)
+  head: bits[1] = tuple_index(t, index=0, id=12)
+  combined: bits[1] = xor(tap, head, id=13)
+  ret result: ((bits[1], bits[1]), bits[1]) = tuple(both, combined, id=14)
+}
+top block Top(t: (bits[1], bits[1]), x: bits[1], u: bits[1], y: ((bits[1], bits[1]), bits[1])) {
+  t: (bits[1], bits[1]) = input_port(name=t, id=15)
+  x: bits[1] = input_port(name=x, id=16)
+  u: bits[1] = input_port(name=u, id=17)
+  p: (bits[1], (bits[1], bits[1])) = tuple(u, t, id=18)
+  result: ((bits[1], bits[1]), bits[1]) = invoke(p, x, to_apply=outer, id=19)
+  y: () = output_port(result, name=y, id=20)
+}"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let deps = block_output_dependencies(&package, "Top").unwrap();
+        let mut block = package.get_top_block().unwrap().clone();
+        let functions = ["taps", "outer"].map(|name| package.get_fn(name).unwrap());
+        let mut lowering = BlockOutputLowering::new(&deps["Top"], 9);
+        let variants = lowering.specialize_calls(&mut block, &functions).unwrap();
+        assert_eq!(variants.len(), 1);
+        assert_eq!(variants[0].params.len(), 2);
+        assert_eq!(
+            block.nodes.len(),
+            package.get_top_block().unwrap().nodes.len()
+        );
+    }
 
     // Verifies: One selector and two new helpers share both limits.
     // Catches: Resetting the node or position count between steps or helpers.
