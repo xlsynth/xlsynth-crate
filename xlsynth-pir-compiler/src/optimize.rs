@@ -140,6 +140,23 @@ pub(super) fn optimize_block_graphs_for_jit(
 
 const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
 
+/// Revisit calls after folding their arguments. Each splice exposes only
+/// callees further down the acyclic call graph, including calls nested in
+/// newly unrolled iterations.
+fn optimize_and_inline(
+    graph: &mut NodeGraph,
+    params: &mut [NodeRef],
+    results: &mut [NodeRef],
+    inliner: &mut Inliner<'_>,
+) -> Result<(), CompilerError> {
+    loop {
+        optimize_graph(graph, params, results, &mut inliner.last_id);
+        if !inliner.inline_calls(graph, params, results)? {
+            return Ok(());
+        }
+    }
+}
+
 /// Collect pure functions in callee-first order. A call with an unused result
 /// can still produce an event, including in a map or loop body.
 fn optimize_program(
@@ -208,32 +225,37 @@ fn optimize_program(
             _ => None,
         });
     for (f, can_copy) in functions.zip(eligible) {
-        if inliner.is_batch_body(f) {
+        if !can_copy {
+            optimize_graph(
+                &mut f.graph,
+                &mut f.params,
+                f.ret_node_ref.as_mut_slice(),
+                &mut inliner.last_id,
+            );
             continue;
         }
-        // Reach a local fixed point before sizing this body for its callers.
-        if can_copy {
-            inliner.inline_calls(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
+        // Keep the original kernel for the map. Ordinary calls may still
+        // inline a copy without changing the kernel's eligibility.
+        if !inliner.is_batch_body(f) {
+            optimize_and_inline(
+                &mut f.graph,
+                &mut f.params,
+                f.ret_node_ref.as_mut_slice(),
+                &mut inliner,
+            )?;
         }
-        optimize_graph(
-            &mut f.graph,
-            &mut f.params,
-            f.ret_node_ref.as_mut_slice(),
-            &mut inliner.last_id,
-        );
-        if can_copy && f.ret_node_ref.is_some() {
+        if f.ret_node_ref.is_some() {
             inliner.consider_callee(f);
         }
     }
     // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
-        inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
-        optimize_graph(
+        optimize_and_inline(
             &mut block.graph,
             &mut block.params,
             &mut block.results,
-            &mut inliner.last_id,
-        );
+            &mut inliner,
+        )?;
     }
     Ok(())
 }
@@ -354,6 +376,92 @@ top fn f(x: bits[8] id=8) -> bits[8] {
                 .count(),
             3 * 39 + 1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ordinary_calls_independently_of_maps() -> Result<(), Box<dyn std::error::Error>> {
+        // A small scalar map and a full batch both retain the helper, while
+        // the ordinary invoke is free to inline its own copy.
+        for len in [16, 67] {
+            let mut ir = String::from("package shared\nfn mix(x: bits[8] id=1) -> bits[8] {\n");
+            let mut value = "x".to_owned();
+            for id in 2..=18 {
+                let ret = if id == 18 { "ret " } else { "" };
+                ir.push_str(&format!(
+                    "  {ret}v{id}: bits[8] = add({value}, x, id={id})\n"
+                ));
+                value = format!("v{id}");
+            }
+            ir.push_str(&format!(
+                r#"}}
+top fn f(x: bits[8] id=19, xs: bits[8][{len}] id=20) -> (bits[8], bits[8][{len}]) {{
+  single: bits[8] = invoke(x, to_apply=mix, id=21)
+  mapped: bits[8][{len}] = map(xs, to_apply=mix, id=22)
+  ret both: (bits[8], bits[8][{len}]) = tuple(single, mapped, id=23)
+}}"#
+            ));
+            let p = Parser::new(&ir)
+                .parse_and_validate_package()
+                .map_err(|e| e.to_string())?;
+            let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
+            verify_package(&prepared)?;
+            let f = prepared.get_top_fn().unwrap();
+            assert!(
+                f.nodes
+                    .iter()
+                    .any(|n| matches!(&n.payload, P::Map { to_apply, .. } if to_apply == "mix"))
+            );
+            assert!(
+                !f.nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, P::Invoke { .. }))
+            );
+            if len == 67 && batch::SUPPORTED {
+                assert!(batch::is_batch_eligible(prepared.get_fn("mix").unwrap()));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn inline_nested_calls_after_folding_unrolled_indices() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // The inner function exceeds the normal inlining limit. Its offset
+        // only becomes a literal after the outer iteration has been inlined.
+        let mut package = Parser::new(
+            r#"package loops
+fn step(i: bits[16] id=1, carry: bits[16] id=2) -> bits[16] {
+  ret sum: bits[16] = add(carry, i, id=3)
+}
+fn inner(x: bits[16] id=4, offset: bits[16] id=5) -> bits[16] {
+  seed: bits[16] = add(x, offset, id=6)
+  ret total: bits[16] = counted_for(seed, trip_count=80, stride=1, body=step, id=7)
+}
+fn outer(i: bits[16] id=8, carry: bits[16] id=9) -> bits[16] {
+  one: bits[16] = literal(value=1, id=10)
+  offset: bits[16] = add(i, one, id=11)
+  ret result: bits[16] = invoke(carry, offset, to_apply=inner, id=12)
+}
+top fn f(x: bits[16] id=13) -> bits[16] {
+  ret result: bits[16] = counted_for(x, trip_count=2, stride=1, body=outer, id=14)
+}"#,
+        )
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+        optimize_program(&mut package, &mut [], None)?;
+        verify_package(&package)?;
+        // The generic version still calls inner with a dynamic offset.
+        let outer = package.get_fn("outer").unwrap();
+        assert_eq!(
+            outer
+                .get_node(outer.ret_node_ref.unwrap())
+                .payload
+                .callee_name(),
+            Some("inner")
+        );
+        let f = package.get_top_fn().unwrap();
+        assert!(f.nodes.iter().all(|n| n.payload.callee_name().is_none()));
         Ok(())
     }
 

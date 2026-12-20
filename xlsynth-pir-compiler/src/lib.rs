@@ -4314,7 +4314,10 @@ fn lower_function(
         && plan.result_layout.byte_count() != 0
     {
         let result = computed_value_for(&values, ret)?;
-        store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+        // A wide concat can already have written every limb to the result.
+        if !matches!(result, ComputedValue::Address(src) if src == output_pointer) {
+            store_value_to_storage(builder, output_pointer, result, &plan.result_layout)?;
+        }
     }
     if plan.internal_abi.is_some() {
         let mut results = Vec::new();
@@ -5950,6 +5953,7 @@ fn lower_wide_comparison(
         .select(signs_differ, signed_if_different, unsigned))
 }
 
+/// Assemble each concat limb from low to high in SSA, storing it only once.
 fn lower_wide_concat(
     builder: &mut FunctionBuilder<'_>,
     function: &ir::NodeGraph,
@@ -5958,55 +5962,58 @@ fn lower_wide_concat(
     values: &[Option<ComputedValue>],
     result_layout: WideBitsLayout,
 ) -> Result<(), CompilerError> {
-    write_zero_value_to_storage(
-        builder,
-        destination,
-        &NativeValueLayout::WideBits(result_layout),
-    )?;
+    let zero = builder.ins().iconst(types::I64, 0);
+    let mut partial = zero;
     let mut offset = 0usize;
-    for arg in args.iter().rev() {
-        let arg_layout = NativeValueLayout::from_type(&function.get_node(*arg).ty)?;
+    for &arg in args.iter().rev() {
+        let node = function.get_node(arg);
+        let arg_layout = NativeValueLayout::from_type(&node.ty)?;
         let arg_width = bits_bit_count(&arg_layout)?;
-        let arg_value = computed_value_for(values, *arg)?;
-        for source_limb in 0..arg_width.div_ceil(64) {
-            let value = load_raw_bits_limb(builder, arg_value.clone(), &arg_layout, source_limb)?;
-            let destination_limb = (offset / 64) + source_limb;
-            let shift = offset % 64;
-            if destination_limb < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb);
-                let positioned = if shift == 0 {
-                    value
-                } else {
-                    builder.ins().ishl_imm(value, shift as i64)
-                };
-                let combined = builder.ins().bor(current, positioned);
-                store_wide_limb(
-                    builder,
-                    destination,
-                    result_layout,
-                    destination_limb,
-                    combined,
-                );
-            }
-            if shift != 0 && destination_limb + 1 < result_layout.limb_count {
-                let current = load_wide_limb(builder, destination, destination_limb + 1);
-                let positioned = builder.ins().ushr_imm(value, (64 - shift) as i64);
-                let combined = builder.ins().bor(current, positioned);
-                store_wide_limb(
-                    builder,
-                    destination,
-                    result_layout,
-                    destination_limb + 1,
-                    combined,
-                );
-            }
+        if arg_width == 0 {
+            continue;
         }
-        offset += arg_width;
+        if matches!(&node.payload, NodePayload::Literal(v) if v.bits_equals_u64_value(0)) {
+            // Padding can complete a partial limb and fill further limbs.
+            let end = offset + arg_width;
+            for limb in offset / LIMB_BITS..end / LIMB_BITS {
+                store_wide_limb(builder, destination, result_layout, limb, partial);
+                partial = zero;
+            }
+            offset = end;
+            continue;
+        }
+        let arg_value = computed_value_for(values, arg)?;
+        for source_limb in 0..arg_width.div_ceil(LIMB_BITS) {
+            let value = load_raw_bits_limb(builder, arg_value.clone(), &arg_layout, source_limb)?;
+            let shift = offset % LIMB_BITS;
+            let width = (arg_width - source_limb * LIMB_BITS).min(LIMB_BITS);
+            partial = if shift == 0 {
+                value
+            } else {
+                let low = builder.ins().ishl_imm(value, shift as i64);
+                builder.ins().bor(partial, low)
+            };
+            if shift + width >= LIMB_BITS {
+                let limb = offset / LIMB_BITS;
+                store_wide_limb(builder, destination, result_layout, limb, partial);
+                // Only a straddling source limb has a high part to carry.
+                partial = if shift + width > LIMB_BITS {
+                    builder.ins().ushr_imm(value, (LIMB_BITS - shift) as i64)
+                } else {
+                    zero
+                };
+            }
+            offset += width;
+        }
     }
     if offset != result_layout.bit_count {
         return Err(CompilerError::InvalidFunction(
             "concat operands do not fill wide result type".into(),
         ));
+    }
+    if !offset.is_multiple_of(LIMB_BITS) {
+        let limb = offset / LIMB_BITS;
+        store_wide_limb(builder, destination, result_layout, limb, partial);
     }
     Ok(())
 }

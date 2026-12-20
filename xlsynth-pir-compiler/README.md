@@ -30,17 +30,19 @@ Effectful loops keep their original execution and event sites. Bodies
 already eligible for bit-sliced map kernels retain their PIR so scalar
 rewrites cannot undo batch selection.
 
-Functions are optimized in callee-first order. After inlining selected calls,
-the JIT repeats constant folding, arithmetic and wiring simplification,
-common subexpression elimination, bitwise simplification and dead-code
-elimination until the graph stops changing. It then sizes the optimized
-body for inlining into its callers. Inlining itself runs once per body.
-Foreign functions and eventful callees stay out of line.
+Functions are optimized in callee-first order. The JIT runs constant
+folding, arithmetic and wiring simplification, common subexpression
+elimination, bitwise simplification and dead-code elimination to a fixed
+point before choosing calls to inline. After each round of inlining it
+repeats these passes so newly constant arguments can enable further
+inlining. Once no more calls inline, the JIT sizes the optimized body
+for its callers. Foreign functions and eventful callees stay out of line.
 
 The normal inlining limits are 64 operations for shared functions and 128
 for single-use functions, with a separate bound on operand lists. This
-policy preserves retained iteration bodies and large leaves eligible for
-result caching. A call with a literal argument, including a constant loop
+policy counts only ordinary calls. A map or loop can still use the same
+function out of line, including as a bit-sliced kernel. Large leaves eligible
+for result caching normally stay out of line. A call with a literal argument, including a constant loop
 index, can inline up to 512 operations. The inliner applies this limit
 independently at each call site.
 
