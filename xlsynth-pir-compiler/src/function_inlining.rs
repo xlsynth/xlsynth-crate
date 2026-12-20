@@ -7,52 +7,16 @@ use std::collections::{HashMap, HashSet};
 
 use xlsynth_pir::block_eval::{BlockEvalGraph, simplify_graph_wiring};
 use xlsynth_pir::block_invoke_inline::append_callee_body;
-use xlsynth_pir::ir::{
-    Fn, MemberType, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember,
-};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
+use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 
-use crate::{CompilerError, batch};
+use crate::CompilerError;
 
 // Allow common aggregate accessors to expose tuple fields and avoid a
 // round trip through a call result buffer. A single use can grow further
 // because its out-of-line definition usually becomes unreachable.
 const SHARED_LIMIT: usize = 64;
 const SINGLE_USE_LIMIT: usize = 128;
-
-/// The JIT and CLIF capture must see the same private, callee-first package.
-/// AOT continues to compile the original functions.
-pub(super) fn prepare_functions(
-    package: Option<&Package>,
-    top: &Fn,
-) -> Result<Option<Package>, CompilerError> {
-    let Some(pkg) = package else {
-        return Ok(None);
-    };
-    let mapped = batch::form_maps(package, top)?;
-    let pkg = mapped.as_ref().unwrap_or(pkg);
-    let functions = reachable_functions_in_dependency_order(pkg, &[&top.name])
-        .map_err(CompilerError::InvalidFunction)?;
-    if !functions.iter().any(|f| {
-        f.nodes
-            .iter()
-            .any(|n| matches!(n.payload, P::Invoke { .. }))
-    }) {
-        return Ok(mapped);
-    }
-    let mut prepared = Package {
-        name: pkg.name.clone(),
-        file_table: pkg.file_table.clone(),
-        members: functions
-            .into_iter()
-            .map(|f| PackageMember::Function(f.clone()))
-            .collect(),
-        top: Some((top.name.clone(), MemberType::Function)),
-    };
-    inline_calls(&mut prepared, &mut [], None)?;
-    Ok(Some(prepared))
-}
 
 /// Collect sharing counts before rewriting. A map or loop body retains its
 /// original entry points even when also targeted by an ordinary invoke.
@@ -209,6 +173,7 @@ pub(super) fn inline_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::optimize::optimize_package_for_jit;
     use std::fmt::Write;
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir::ir_verify::verify_package;
@@ -248,7 +213,7 @@ mod tests {
         let p = Parser::new(&ir)
             .parse_and_validate_package()
             .map_err(|e| e.to_string())?;
-        let prepared = prepare_functions(Some(&p), p.get_top_fn().unwrap())?.unwrap();
+        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?.unwrap();
         verify_package(&prepared)?;
         let chain = prepared.get_fn("chain").unwrap();
         assert_eq!(body_size(chain), CALLS * SHARED_LIMIT);
@@ -324,7 +289,7 @@ fn f0(x: bits[8] id=1) -> bits[8] {
         let p = Parser::new(&ir)
             .parse_and_validate_package()
             .map_err(|e| e.to_string())?;
-        let prepared = prepare_functions(Some(&p), p.get_top_fn().unwrap())?.unwrap();
+        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?.unwrap();
         verify_package(&prepared)?;
         assert!(
             prepared

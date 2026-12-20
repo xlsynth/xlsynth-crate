@@ -10,6 +10,7 @@ mod function_inlining;
 mod internal_abi;
 mod literals;
 mod memo;
+mod optimize;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::eligible as is_batch_candidate;
@@ -33,6 +34,7 @@ use cranelift_module::{DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use internal_abi::{EntryBuffers, InternalCallAbi};
 use literals::LiteralPool;
+use optimize::optimize_package_for_jit;
 use target_lexicon::{OperatingSystem, Triple, Vendor};
 use thiserror::Error;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
@@ -661,7 +663,7 @@ impl PirFunctionCompiler {
         top: &ir::Fn,
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
-        let prepared = function_inlining::prepare_functions(package, top)?;
+        let prepared = optimize_package_for_jit(package, top)?;
         let (package, top) = match &prepared {
             Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
             None => (package, top),
@@ -1273,7 +1275,7 @@ pub fn lower_package_to_clif(package: &ir::Package) -> Result<PackageClif, Compi
 
 /// Uses the JIT's declarations, scratch plan and lowering for every body.
 fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageClif, CompilerError> {
-    let prepared = function_inlining::prepare_functions(package, top)?;
+    let prepared = optimize_package_for_jit(package, top)?;
     let (package, top) = match &prepared {
         Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
         None => (package, top),
