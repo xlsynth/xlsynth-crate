@@ -413,6 +413,68 @@ top fn rhs(first: bits[4] id=1, second: bits[4] id=2) -> bits[4] {
 import Plain
 import XlsynthLean.IRProof
 
+private theorem flip_add :
+    @BitVec.add 4 = (fun x y => BitVec.add y x) := by
+  funext x y
+  exact BitVec.add_comm x y
+
+private def innerSum : XlsynthLean.IR.Segment (BitVec 4 × BitVec 4) (BitVec 4) :=
+  ⟨fun p => BitVec.add p.1 p.2⟩
+
+-- A custom Nat numeral can still call a segment. This example also
+-- rewrites the partially applied outer addition.
+private def partialSum (x y : BitVec 4) :=
+  BitVec.add (BitVec.ofNat 4 (@OfNat.ofNat Nat (nat_lit 0) ⟨(innerSum.run (x, y)).toNat⟩))
+private def flippedSum (x y : BitVec 4) :=
+  fun z => BitVec.add z (BitVec.ofNat 4 (@OfNat.ofNat Nat (nat_lit 0) ⟨(BitVec.add y x).toNat⟩))
+
+private theorem flipsNested (x y : BitVec 4) : partialSum x y = flippedSum x y := by
+  xls_congr flip_add
+
+example (x y : BitVec 4) : partialSum x y = partialSum x y := by
+  fail_if_success xls_congr flip_add
+  rfl
+
+-- The operator prefix contains a product alias. Match that exact name
+-- even when the other side gives the same pair a different name.
+@[reducible] private def L := Bool × Bool
+@[reducible] private def R := Bool × Bool
+private def chooseL : XlsynthLean.IR.Segment Bool L :=
+  ⟨fun c => @cond L c (true, false) (false, true)⟩
+private def chooseR : XlsynthLean.IR.Segment Bool R :=
+  ⟨fun c => @cond R (!c) (false, true) (true, false)⟩
+
+private theorem flipCond (α : Type) : @cond α = fun c x y => @cond α (!c) y x := by
+  funext c x y
+  cases c <;> rfl
+
+private def left (c : Bool) := chooseL.run c
+private def right (c : Bool) := chooseR.run c
+example (c : Bool) : left c = right c := by
+  fail_if_success xls_congr flipCond R
+  -- On a long graph, unfolding the wire types at each use can exhaust
+  -- the heartbeat limit. Require both names to expand before comparison.
+  run_tac
+    Lean.Meta.withCanUnfoldPred (fun config info =>
+      if info.name == ``L || info.name == ``R then pure false
+      else Lean.Meta.canUnfoldDefault config info) do
+        Lean.Elab.Tactic.evalTactic (← `(tactic| xls_congr flipCond L))
+
+private def closedL := chooseL.run true
+private def closedR := chooseR.run true
+example : closedL = closedR := by
+  fail_if_success xls_congr flipCond R
+  xls_congr flipCond L
+
+example (a b : BitVec 4) : Generated.Lhs.eval a b = Generated.Rhs.eval a b := by
+  -- The operator is inside sum, so the outer call alone cannot match.
+  fail_if_success xls_congr flip_add
+  change Generated.Lhs.ir_sum a b = Generated.Rhs.eval a b
+  fail_if_success xls_congr Eq.refl (@BitVec.add 4)
+  first
+  | xls_congr (show @BitVec.add 4 = (fun x y => BitVec.add y x) from ?_)
+  | xls_congr flip_add
+
 theorem add_commutes : Target.Equivalent := by
   intro a b
   calc
@@ -586,8 +648,8 @@ fn check_duplicate_calls(lhs: &str) -> String {
     )
 }
 
-// A cut can leave the additions folded. Inspection must expose every use
-// of the helper result, including the additions inside the recurrence.
+// A cut can leave arithmetic folded. Inspection must expose the helper's
+// result and operators nested inside other bindings that use it.
 #[cfg(feature = "lean-tests")]
 #[test]
 fn inspects_each_operation_after_a_helper_call() {
@@ -599,20 +661,58 @@ fn inspects_each_operation_after_a_helper_call() {
     );
     for id in 5..=69 {
         let ret = if id == 69 { "ret " } else { "" };
-        writeln!(ir, "  {ret}a{id}: bits[8] = add(a{}, x, id={id})", id - 1).unwrap();
+        let op = if id == 5 { "sub" } else { "add" };
+        writeln!(ir, "  {ret}a{id}: bits[8] = {op}(a{}, x, id={id})", id - 1).unwrap();
     }
     ir.push_str("}\n");
     let proof = r#"import Target
 import XlsynthLean.IRDecompose
 open Lean Meta Elab Tactic
 
+private def unused (x : BitVec 8) : BitVec 8 :=
+  let _dead := BitVec.sub x x
+  x
+
+private def usesSub (stage : Expr) : MetaM Bool :=
+  XlsynthLean.IR.sliceCalls stage ``BitVec.sub fun s => do
+    unless s.calls.isEmpty do throwError "unexpected direct subtraction"
+    let hasSub := fun (e : Lean.Expr) => (e.find? (·.isAppOfArity ``BitVec.sub 3)).isSome
+    if hasSub s.output then return true
+    for binding in s.reachable do
+      if hasSub (← binding.fvarId!.getDecl).value then return true
+    return false
+
 theorem inspected : Target.Equivalent := by
   intro x
   run_tac withMainContext do
     let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    unless ← usesSub app do throwError "missing nested subtraction"
+    if ← usesSub (mkApp (mkConst ``unused) app.appArg!) then
+      throwError "unused subtraction marked reachable"
     XlsynthLean.IR.sliceCalls app ``Generated.Lhs.ir_helper fun s => do
-      unless s.calls.size == 1 && s.downstream.size == 65 do
-        throwError "expected one helper call and 65 downstream additions"
+      let [site] := s.calls.toList | throwError "expected one helper call"
+      let mut last := site.result
+      let mut count := 0
+      for binding in s.downstream do
+        let mut rhs := (← binding.fvarId!.getDecl).value.consumeMData
+        while rhs.isAppOfArity ``BitVec.add 3 do
+          count := count + 1
+          rhs := (rhs.getArg! 1).consumeMData
+        if last == site.result then
+          unless rhs.isAppOfArity ``BitVec.sub 3 do throwError "expected initial subtraction"
+          rhs := (rhs.getArg! 1).consumeMData
+        unless rhs == last do throwError "broken addition chain"
+        last := binding
+      unless count == 64 && (s.output.find? (· == last)).isSome do
+        throwError "expected 64 additions after subtracting from the helper result"
+    XlsynthLean.IR.sliceCalls (expandChains := false) app ``Generated.Lhs.ir_helper fun s => do
+      let #[site] := s.calls | throwError "expected the same helper call"
+      let #[chain] := s.downstream | throwError "expected one folded chain"
+      let rhs := (← chain.fvarId!.getDecl).value
+      unless (rhs.find? (· == site.result)).isSome && s.output == chain do
+        throwError "expected the chain to carry the call result to the output"
+      unless ← isDefEq (← mkLetFVars s.bindings s.output) app do
+        throwError "the folded slice does not reconstruct the stage"
   rfl
 "#;
     let model = check_model_equivalence(&ir, &ir, proof, "inspected");
@@ -637,8 +737,447 @@ fn check_model_equivalence(lhs: &str, rhs: &str, proof: &str, theorem: &str) -> 
         modules: vec![],
     };
     fs::write(&sources.module, proof).unwrap();
-    run_ir_function_equivalence_proof(&lean, &target, &sources, &root.path().join("work")).unwrap();
+    run_ir_function_equivalence_proof_with_policy(
+        &lean,
+        &target,
+        &sources,
+        &root.path().join("work"),
+        LeanIrAxiomPolicy::RejectNativeChecks,
+    )
+    .unwrap();
     fs::read_to_string(target.join("Generated/Lhs.lean")).unwrap()
+}
+
+// Addition and subtraction agree on one bit. The tactic must find the
+// operator inside generated groups to prove this change to every step.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn proves_an_operator_rewrite_through_generated_groups() {
+    let chain = |op: &str| {
+        let mut ir = String::from(
+            "package p\ntop fn chain(k: bits[1] id=1, v2: bits[1] id=2) -> bits[1] {\n",
+        );
+        for id in 3..=131 {
+            let last = if id == 131 { "ret " } else { "" };
+            let previous = id - 1;
+            writeln!(ir, "  {last}v{id}: bits[1] = {op}(v{previous}, k, id={id})").unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+private theorem add_eq_sub : @BitVec.add 1 = @BitVec.sub 1 := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.sub_eq_self]
+
+theorem equivalent : Target.Equivalent := by
+  intro x y
+  xls_congr add_eq_sub
+"#;
+    let model = check_model_equivalence(&chain("add"), &chain("sub"), proof, "equivalent");
+    assert!(model.contains("IR.joinAt"));
+}
+
+// The negated parameter on the right briefly adds a live wire. Grouping
+// should still restart at the same reused sum on both sides.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_an_operator_at_an_isolated_fanout() {
+    let mut prefix =
+        String::from("package p\ntop fn f(v2: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n");
+    for id in 3..=258 {
+        let prev = id - 1;
+        writeln!(prefix, "  v{id}: bits[8] = xor(v{prev}, v2, k, id={id})").unwrap();
+    }
+    let left = format!(
+        "{prefix}  sum: bits[8] = add(v258, k, id=259)
+  ret out: bits[8] = add(sum, sum, id=260)
+}}"
+    );
+    let right = format!(
+        "{prefix}  nk: bits[8] = neg(k, id=259)
+  sum: bits[8] = sub(v258, nk, id=260)
+  ns: bits[8] = neg(sum, id=261)
+  ret out: bits[8] = sub(sum, ns, id=262)
+}}"
+    );
+    let proof = r#"import Target
+import XlsynthLean.IRProof
+
+#guard Generated.Lhs.eval 254 3 == (2 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (2 : BitVec 8)
+
+private theorem law : @BitVec.add 8 = (fun x y => BitVec.sub x (-y)) := by
+  funext x y
+  simp only [BitVec.add_eq, BitVec.sub_eq, BitVec.sub_eq_add_neg, BitVec.neg_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  xls_congr law
+"#;
+    let model = check_model_equivalence(&left, &right, proof, "equivalent");
+    // Four full groups, then a leaf for each addition.
+    assert!(model.contains("xls_segment_0_6"));
+}
+
+// Two joins reuse the same constants. Reversing the last call's operands
+// must still change its result, even if the widths and constants match.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn cuts_and_rewrites_groups_with_different_constants() {
+    let stage = |commute: bool| {
+        let operands = if commute { "e, d" } else { "d, e" };
+        let mut ir = format!(
+            r#"package p
+fn helper(a: bits[65] id=1, b: bits[8] id=2, c: bits[65] id=3) -> bits[65] {{
+  d: bits[65] = sub(a, c, id=4)
+  e: bits[65] = zero_ext(b, new_bit_count=65, id=5)
+  ret v: bits[65] = add({operands}, id=6)
+}}
+top fn f(v7: bits[65] id=7) -> bits[65] {{
+"#,
+        );
+        let high = 1u128 << 64;
+        for (i, (a, c)) in [(high, high), (high + 2, 7), (high, high), (high + 2, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            let first = 8 + 64 * i;
+            for (j, (width, value)) in [(65, a), (8, 9), (65, c)].into_iter().enumerate() {
+                let id = first + j;
+                writeln!(
+                    ir,
+                    "  v{id}: bits[{width}] = literal(value=0x{value:x}, id={id})"
+                )
+                .unwrap();
+            }
+            let call = first + 3;
+            let last = first + 2;
+            let (lhs, rhs) = if i == 3 { (last, first) } else { (first, last) };
+            writeln!(
+                ir,
+                "  v{call}: bits[65] = invoke(v{lhs}, v{}, v{rhs}, to_apply=helper, id={call})",
+                first + 1
+            )
+            .unwrap();
+            let sum = call + 1;
+            writeln!(
+                ir,
+                "  v{sum}: bits[65] = add(v{}, v{call}, id={sum})",
+                first - 1
+            )
+            .unwrap();
+            for id in sum + 1..first + 64 {
+                let ret = if i == 3 && id == first + 63 {
+                    "ret "
+                } else {
+                    ""
+                };
+                writeln!(
+                    ir,
+                    "  {ret}v{id}: bits[65] = xor(v{}, v{last}, id={id})",
+                    id - 1
+                )
+                .unwrap();
+            }
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+private theorem contract (a : BitVec 65) (b : BitVec 8) (c : BitVec 65) :
+    Generated.Lhs.ir_helper a b c = a - c + b.setWidth 65 := rfl
+
+example (x : BitVec 65) : Generated.Lhs.eval x = Generated.Lhs.eval x := by
+  xls_cut (Generated.Lhs.eval x) at Generated.Lhs.ir_helper using contract as h expect 4
+  have : h0 = 9 := h0_spec
+  have : h1 = 0x10000000000000004 := h1_spec
+  have : h2 = 9 := h2_spec
+  have : h3 = 0x1000000000000000e := h3_spec
+  rfl
+
+private theorem commute : Generated.Lhs.ir_helper = Generated.Rhs.ir_helper := by
+  funext a b c
+  exact BitVec.add_comm (a - c) (b.setWidth 65)
+
+theorem equivalent : Target.Equivalent := by
+  intro x
+  xls_congr commute
+"#;
+    let model = check_model_equivalence(&stage(false), &stage(true), proof, "equivalent");
+    assert!(model.contains("(c0 : Nat) (c2 : Nat)"));
+    assert!(!model.contains("(c1 : Nat)"));
+    assert!(model.contains("BitVec.ofNat 8 0x9"));
+    assert_eq!(model.matches("0x10000000000000000").count(), 2);
+}
+
+// Each group calls the same helper, computes (x+x) XOR state,
+// applies two unary operations and adds a 65-bit constant 61 times.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_fixed_and_varying_unary_operators_and_recovers_calls() {
+    let mut ir = String::from(
+        r#"package p
+fn plus(a: bits[65] id=1, b: bits[65] id=2) -> bits[65] {
+  ret sum: bits[65] = add(a, b, id=3)
+}
+"#,
+    );
+    let mut id = 3;
+    for (name, copies) in [("once", 1), ("thrice", 3)] {
+        id += 1;
+        let x = id;
+        writeln!(ir, "fn {name}(v{x}: bits[65] id={x}) -> bits[65] {{").unwrap();
+        // Keep the recurring pair fixed. Pass the other three pairs as
+        // arguments, even when two groups have the same constant.
+        let ops = [
+            ("neg", "reverse", 0),
+            ("neg", "reverse", 1),
+            ("neg", "neg", 2),
+            ("neg", "not", 2),
+            ("not", "reverse", 4),
+            ("neg", "reverse", 5),
+            ("neg", "reverse", 6),
+        ];
+        for (i, (first, second, offset)) in ops.into_iter().enumerate() {
+            let prev = id;
+            let value = (1u128 << 64) + offset;
+            let k = id + 1;
+            let call = id + 2;
+            id += 3;
+            writeln!(ir, "  v{k}: bits[65] = literal(value=0x{value:x}, id={k})").unwrap();
+            writeln!(
+                ir,
+                "  v{call}: bits[65] = invoke(v{x}, v{x}, to_apply=plus, id={call})"
+            )
+            .unwrap();
+            writeln!(ir, "  v{id}: bits[65] = xor(v{prev}, v{call}, id={id})").unwrap();
+            for unary in [first, second] {
+                let count = if unary == "neg" { copies } else { 1 };
+                for _ in 0..count {
+                    id += 1;
+                    writeln!(ir, "  v{id}: bits[65] = {unary}(v{}, id={id})", id - 1).unwrap();
+                }
+            }
+            for j in 1..=61 {
+                id += 1;
+                let ret = if i + 1 == ops.len() && j == 61 {
+                    "ret "
+                } else {
+                    ""
+                };
+                writeln!(
+                    ir,
+                    "  {ret}v{id}: bits[65] = add(v{}, v{k}, id={id})",
+                    id - 1
+                )
+                .unwrap();
+            }
+        }
+        ir.push_str("}\n");
+    }
+    ir.push_str(
+        r#"top fn both(x: bits[65] id=1000) -> bits[65] {
+  a: bits[65] = invoke(x, to_apply=once, id=1001)
+  b: bits[65] = invoke(x, to_apply=thrice, id=1002)
+  ret c: bits[65] = xor(a, b, id=1003)
+}
+"#,
+    );
+    let rhs = r#"package q
+top fn zero(x: bits[65] id=1) -> bits[65] {
+  ret c: bits[65] = literal(value=0, id=2)
+}
+"#;
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+open Lean Meta Elab Tactic
+
+-- Equal constants alone cannot identify a call. Reusing the double
+-- negation in the next group gives 0x19200000000000261 on input 1.
+#guard Generated.Lhs.ir_once 1 == (0x3200000000000261 : BitVec 65)
+#guard Generated.Lhs.ir_once 0 == (0xf20000000000025e : BitVec 65)
+
+private theorem plus_spec (a b : BitVec 65) : Generated.Lhs.ir_plus a b = a + b := rfl
+
+example (x : BitVec 65) : Generated.Lhs.ir_once x = Generated.Lhs.ir_once x := by
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``Neg.neg fun s => do
+      unless s.calls.size == 7 do throwError "missing a fixed or varying negation"
+  xls_cut (Generated.Lhs.ir_once x) at Generated.Lhs.ir_plus using plus_spec expect 7
+  rfl
+
+private theorem triple : (Neg.neg : BitVec 65 → BitVec 65) = (fun x => -(-(-x))) := by
+  funext x
+  rw [BitVec.neg_neg]
+
+private theorem same (x : BitVec 65) :
+    Generated.Lhs.ir_once x = Generated.Lhs.ir_thrice x := by
+  xls_congr triple
+
+theorem equivalent : Target.Equivalent := by
+  intro x
+  change Generated.Lhs.ir_once x ^^^ Generated.Lhs.ir_thrice x = 0#65
+  rw [same, BitVec.xor_self]
+"#;
+    let model = check_model_equivalence(&ir, rhs, proof, "equivalent");
+    assert!(model.contains(": BitVec 65 → BitVec 65)"));
+    assert!(model.contains("_root_.Neg.neg"));
+    assert!(model.contains("_root_.Complement.complement"));
+    // Only the distinct complement-reverse pair passes reversal as an argument.
+    let once = model
+        .split_once("namespace ir_once")
+        .unwrap()
+        .1
+        .split_once("end ir_once")
+        .unwrap()
+        .0;
+    assert_eq!(once.matches("_root_.BitVec.reverse").count(), 1);
+}
+
+// Only the left model subtracts. Inspect three uses of eight subtractions.
+// A second shared expression uses both possible operand orders.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn inspects_and_rewrites_each_use_of_a_shared_word_expression() {
+    let chain = |subtract: bool| {
+        let mut ir = String::from(
+            "package p\ntop fn step(v0: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n",
+        );
+        // Each leaf has 64 binary operations and seven single-use negations.
+        let size = 3 * 71;
+        for i in 0..size {
+            let id = 3 + 2 * i;
+            let offset = i % 71;
+            let rhs = if offset < 8 || offset == 16 {
+                // At offset 16, subtract and then negate seven times.
+                // The middle leaf reverses the subtraction.
+                let word = format!("v{i}");
+                let (x, y) = if i == 71 + 16 {
+                    ("k", word.as_str())
+                } else {
+                    (word.as_str(), "k")
+                };
+                if subtract {
+                    format!("sub({x}, {y}")
+                } else {
+                    writeln!(ir, "  n{i}: bits[8] = neg({y}, id={id})").unwrap();
+                    format!("add({x}, n{i}")
+                }
+            } else if (17..24).contains(&offset) {
+                format!("neg(v{i}")
+            } else if offset == 8 + i / 71 {
+                // Vary the second expression so the leaves themselves differ.
+                format!("xor(v{i}, k")
+            } else {
+                format!("add(v{i}, k")
+            };
+            let last = if i + 1 == size { "ret " } else { "" };
+            writeln!(ir, "  {last}v{}: bits[8] = {rhs}, id={})", i + 1, id + 1).unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+
+open Lean Meta Elab Tactic
+
+-- Using the same operand order in all three leaves would give 152 or 142.
+#guard Generated.Lhs.eval 254 3 == (114 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (114 : BitVec 8)
+
+private theorem sub_as_add : @BitVec.sub 8 = (fun x y => BitVec.add x (-y)) := by
+  funext x y
+  simp only [BitVec.sub_eq, BitVec.add_eq, BitVec.sub_eq_add_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``BitVec.sub fun s => do
+      let #[a, b, c] := s.calls | throwError "expected three subtraction chains"
+      unless a.application != b.application && b.application != c.application do
+        throwError "expected a different input to each chain"
+      for site in s.calls do
+        let mut sub := site.application
+        for _ in [:8] do
+          unless sub.isAppOfArity ``BitVec.sub 3 && sub.appArg! == app.appArg! do
+            throwError "expected the caller's key on the right"
+          sub := (sub.getArg! 1).consumeMData
+        if site.result == a.result && sub != app.getArg! 0 then
+          throwError "expected the initial word on the left"
+  xls_congr sub_as_add
+"#;
+    let model = check_model_equivalence(&chain(true), &chain(false), proof, "equivalent");
+    assert!(model.contains("IR.WordRun 8"));
+    // Eight subtractions in one shared definition, one in the other.
+    assert_eq!(model.matches("BitVec.sub ").count(), 9);
+}
+
+// Each eight-operation sequence occurs in only one leaf pattern. Its first
+// four operations recur across all three. Rewriting them changes the grouping
+// on the right, where each negation reads the key.
+#[cfg(feature = "lean-tests")]
+#[test]
+fn rewrites_a_repeated_prefix_of_distinct_word_expressions() {
+    let make = |rewrite: bool| {
+        let mut ir = String::from(
+            "package p\ntop fn step(v0: bits[8] id=1, k: bits[8] id=2) -> bits[8] {\n",
+        );
+        for i in 0..192 {
+            let id = 3 + 2 * i;
+            let (op, key) = if i % 8 < 4 && rewrite {
+                writeln!(ir, "  n{i}: bits[8] = neg(k, id={id})").unwrap();
+                ("add", format!("n{i}"))
+            } else {
+                let op = if i % 8 < 4 {
+                    "sub"
+                } else if i % 8 == 4 + i / 64 {
+                    "xor"
+                } else {
+                    "add"
+                };
+                (op, "k".to_owned())
+            };
+            let ret = if i == 191 { "ret " } else { "" };
+            writeln!(
+                ir,
+                "  {ret}v{}: bits[8] = {op}(v{i}, {key}, id={})",
+                i + 1,
+                id + 1
+            )
+            .unwrap();
+        }
+        ir.push_str("}\n");
+        ir
+    };
+    let proof = r#"import Target
+import XlsynthLean.IRDecompose
+open Lean Meta Elab Tactic
+
+#guard Generated.Lhs.eval 254 3 == (190 : BitVec 8)
+#guard Generated.Rhs.evalPacked 1022 == (190 : BitVec 8)
+
+private theorem sub_as_add : @BitVec.sub 8 = (fun x y => BitVec.add x (-y)) := by
+  funext x y
+  simp only [BitVec.sub_eq, BitVec.add_eq, BitVec.sub_eq_add_neg]
+
+theorem equivalent : Target.Equivalent := by
+  intro x k
+  run_tac withMainContext do
+    let some (_, app, _) := (← getMainTarget).eq? | throwError "expected an equality"
+    XlsynthLean.IR.sliceCalls app ``BitVec.sub fun s => do
+      unless s.calls.size == 24 do throwError "expected 24 uses of the shared prefix"
+  xls_congr sub_as_add
+"#;
+    let model = check_model_equivalence(&make(false), &make(true), proof, "equivalent");
+    assert_eq!(model.matches("BitVec.sub ").count(), 4);
 }
 
 // Verifies: Opening a partitioned selection exposes the same calculation

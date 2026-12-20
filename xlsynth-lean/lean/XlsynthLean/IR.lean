@@ -33,6 +33,10 @@ inside a composition exposes its body to simplification under the input binder. 
 structure Segment (α β : Type) where
   run : α → β
 
+/-- A short expression shared by several groups in a word calculation.
+    This type marks it for inspection without unfolding calls to XLS functions. -/
+abbrev WordRun (w : Nat) := BitVec w → BitVec w → BitVec w
+
 /-- Compose adjacent groups. Each child has its own input binder, so rewriting
 can simplify both bodies without substituting intermediate wire values. -/
 def joinAt {α β γ : Type} (x : α) (parts : (α → β) × (β → γ)) : γ :=

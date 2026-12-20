@@ -2,21 +2,27 @@
 
 //! Lean expressions for local values in a PIR function or block graph.
 //!
-//! Function models use ordinary Lean operators and field notation. Block
+//! Function models use Lean's bit-vector operations and field notation. Block
 //! models also have source-named binders, so the renderer spells library
 //! operations explicitly using aliases supplied by the enclosing block file.
 
 use std::fmt::Write as _;
 
 use xlsynth_pir::ir::{Binop, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
-use xlsynth_pir::{IrFormatPreference, IrValue};
+use xlsynth_pir::{IrBits, IrFormatPreference, IrValue};
 
 const VECTOR_LITERAL_LIMIT: usize = 64;
 
+/// Append the full unsigned Lean numeral, including words wider than u64.
+pub(crate) fn write_numeral(out: &mut String, bits: &IrBits) {
+    out.push_str("0x");
+    out.push_str(&bits.to_string_fmt(IrFormatPreference::PlainHex, false));
+}
+
 /// A Lean operand with the grouping needed for a projection or operator.
 ///
-/// Function nodes refer to local bindings by name. A block equation can inline
-/// a whole expression, which needs parentheses when used as an operand.
+/// An expression substituted for a local binding needs parentheses when
+/// used as an operand.
 pub(crate) enum LeanOperand {
     Atom(String),
     Expression(String),
@@ -36,6 +42,45 @@ pub(crate) enum RenderError<E> {
     Unsupported,
     Invalid(String),
     Operand(E),
+}
+
+/// Width-preserving unary functions that can also be passed to a shared
+/// group. Use the exact heads of the ordinary notation so operator proofs
+/// can find both fixed and varying occurrences.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub(crate) enum WordUnary {
+    Neg,
+    Not,
+    Reverse,
+}
+
+impl WordUnary {
+    /// Translate the operation even when the partitioner keeps it inline.
+    /// The partitioner decides separately whether to share its definition.
+    pub(crate) fn from_pir(op: Unop) -> Option<Self> {
+        match op {
+            Unop::Neg => Some(Self::Neg),
+            Unop::Not => Some(Self::Not),
+            Unop::Reverse => Some(Self::Reverse),
+            Unop::Identity | Unop::OrReduce | Unop::AndReduce | Unop::XorReduce => None,
+        }
+    }
+
+    pub(crate) fn function(self) -> &'static str {
+        match self {
+            Self::Neg => "_root_.Neg.neg",
+            Self::Not => "_root_.Complement.complement",
+            Self::Reverse => "_root_.BitVec.reverse",
+        }
+    }
+
+    pub(crate) fn apply(self, arg: &str) -> String {
+        match self {
+            Self::Neg => format!("-{arg}"),
+            Self::Not => format!("~~~{arg}"),
+            Self::Reverse => format!("{arg}.reverse"),
+        }
+    }
 }
 
 pub(crate) fn bit_width(ty: &Type) -> Result<usize, String> {
@@ -214,17 +259,22 @@ impl LocalRenderer {
         )
     }
 
+    /// Apply the checked width before a fixed numeral or a scalar parameter.
+    pub(crate) fn bit_literal_prefix(self, out: &mut String, bits: &IrBits) {
+        write!(out, "{}BitVec.ofNat {} ", self.root(), bits.get_bit_count()).unwrap();
+    }
+
     /// Render literal bits at their declared width and preserve aggregate
     /// nesting.
     pub(crate) fn literal(self, value: &IrValue) -> String {
         let fields = |xs: &[IrValue]| xs.iter().map(|x| self.literal(x)).collect::<Vec<_>>();
         match value {
-            IrValue::Bits(bits) => format!(
-                "{}BitVec.ofNat {} 0x{}",
-                self.root(),
-                bits.get_bit_count(),
-                bits.to_string_fmt(IrFormatPreference::PlainHex, false)
-            ),
+            IrValue::Bits(bits) => {
+                let mut out = String::new();
+                self.bit_literal_prefix(&mut out, bits);
+                write_numeral(&mut out, bits);
+                out
+            }
             IrValue::Tuple(xs) => tuple(&fields(xs)),
             IrValue::Array(xs) => self.vector_literal(&fields(xs.elements())),
             IrValue::Token => "()".into(),
@@ -283,7 +333,7 @@ impl LocalRenderer {
     /// Complement all bits, preserving the operand's width.
     fn complement(self, a: &str) -> String {
         match self {
-            Self::Function => format!("~~~{a}"),
+            Self::Function => WordUnary::Not.apply(a),
             Self::Block => format!("L.BitVec.not {a}"),
         }
     }
@@ -337,8 +387,9 @@ impl LocalRenderer {
     fn binary<E>(self, op: Binop, a: &str, b: &str, w: usize) -> Result<String, RenderError<E>> {
         let root = self.root();
         Ok(match op {
-            Binop::Add => self.infix("add", "+", a, b),
-            Binop::Sub => self.infix("sub", "-", a, b),
+            // Explicit word operations avoid repeated operator resolution.
+            Binop::Add => format!("{root}BitVec.add {a} {b}"),
+            Binop::Sub => format!("{root}BitVec.sub {a} {b}"),
             Binop::Umul | Binop::Smul => {
                 let resize = if op == Binop::Umul {
                     "setWidth"
@@ -460,17 +511,16 @@ impl LocalRenderer {
             P::Binop(op, a, b) => self.binary(*op, &name(*a)?, &name(*b)?, width(&n.ty)?)?,
             P::Unop(op, a) => {
                 let a = name(*a)?;
+                if let Self::Function = self
+                    && let Some(word_op) = WordUnary::from_pir(*op)
+                {
+                    return Ok(word_op.apply(&a));
+                }
                 match op {
                     Unop::Identity => a,
-                    Unop::Neg => match self {
-                        Self::Function => format!("-{a}"),
-                        Self::Block => format!("L.BitVec.neg {a}"),
-                    },
+                    Unop::Neg => format!("{root}BitVec.neg {a}"),
                     Unop::Not => self.complement(&a),
-                    Unop::Reverse => match self {
-                        Self::Function => format!("{a}.reverse"),
-                        Self::Block => format!("L.BitVec.reverse {a}"),
-                    },
+                    Unop::Reverse => format!("{root}BitVec.reverse {a}"),
                     Unop::OrReduce => format!("{root}BitVec.ofBool ({a} != 0)"),
                     Unop::AndReduce => {
                         format!("{root}BitVec.ofBool ({a} == {root}BitVec.allOnes _)")
@@ -483,15 +533,15 @@ impl LocalRenderer {
             }
             P::Nary(NaryOp::Concat, rs) if rs.is_empty() => "0".to_owned(),
             P::Nary(op, rs) => {
-                let (named, infix) = match op {
-                    NaryOp::And | NaryOp::Nand => ("L.BitVec.and ", " &&& "),
-                    NaryOp::Or | NaryOp::Nor => ("L.BitVec.or ", " ||| "),
-                    NaryOp::Xor => ("L.BitVec.xor ", " ^^^ "),
-                    NaryOp::Concat => ("L.BitVec.append ", " ++ "),
+                let named = match op {
+                    NaryOp::And | NaryOp::Nand => "and",
+                    NaryOp::Or | NaryOp::Nor => "or",
+                    NaryOp::Xor => "xor",
+                    NaryOp::Concat => "append",
                 };
-                let args = match self {
-                    Self::Function => balanced(&names(rs)?, "", infix),
-                    Self::Block => balanced(&names(rs)?, named, " "),
+                let args = match (self, op) {
+                    (Self::Function, NaryOp::Concat) => balanced(&names(rs)?, "", " ++ "),
+                    _ => balanced(&names(rs)?, &format!("{root}BitVec.{named} "), " "),
                 };
                 if matches!(op, NaryOp::Nand | NaryOp::Nor) {
                     self.complement(&format!("({args})"))
