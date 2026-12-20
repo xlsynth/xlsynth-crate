@@ -5,8 +5,9 @@
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
-use xlsynth_pir::ir_utils::{operands, remap_payload_with};
+use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
+use xlsynth_pir::live_graph::compute_live_use_counts;
 
 // Limit both the width of newly flattened concats and the cost of searching
 // a shared concat for each slice.
@@ -115,19 +116,9 @@ pub fn simplify_wiring(f: &mut Fn) {
 /// Specialize wiring and redirect every external use of an eliminated alias.
 /// References in `roots` are updated without changing their order.
 pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
-    let mut uses = vec![0usize; f.nodes.len()];
-    for root in roots.iter() {
-        uses[root.index] += 1;
-    }
-    for (index, node) in f.nodes.iter().enumerate() {
-        for arg in operands(&node.payload) {
-            // A new topological sort could reorder independent events.
-            if arg.index >= index {
-                return;
-            }
-            uses[arg.index] += 1;
-        }
-    }
+    let Some(uses) = compute_live_use_counts(f, roots) else {
+        return;
+    };
     redirect_aliases(f, roots, |f, n| {
         if let Some(simplified) = wiring_replacement(f, n, &uses) {
             if let P::Unop(Unop::Identity, src) = simplified {
@@ -163,7 +154,9 @@ fn wiring_replacement(f: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
         P::TupleIndex { tuple, index } if let P::Tuple(fields) = &f.get_node(*tuple).payload => {
             P::Unop(Unop::Identity, fields[*index])
         }
-        P::Nary(NaryOp::Concat, args) => {
+        // Dead users do not contribute to the counts. Avoid copying a
+        // single-use concat into those users as we walk the stored graph.
+        P::Nary(NaryOp::Concat, args) if uses[n.index] != 0 => {
             // Only duplicate small concats shared by multiple users.
             let mut flat = vec![];
             for &arg in args {
@@ -214,6 +207,31 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
         simplify_graph_wiring(&mut cycle.graph, &mut cycle.results);
         assert_eq!(cycle.results, [q, x]);
         Ok(())
+    }
+
+    #[test]
+    fn flatten_large_concat_only_into_its_single_live_user() {
+        let f = Parser::new(
+            r#"fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[10] {
+  wide: bits[9] = concat(a, b, a, b, a, b, a, b, a, id=3)
+  other: bits[10] = concat(wide, b, id=4)
+  ret out: bits[10] = concat(wide, a, id=5)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let other = NodeRef { index: 4 };
+        let out = f.ret_node_ref.unwrap();
+        // Nine fields exceed the threshold for duplicating a shared concat.
+        for (mut roots, expected_parts) in [(vec![out], 10), (vec![out, other], 2)] {
+            let mut graph = f.graph.clone();
+            simplify_graph_wiring(&mut graph, &mut roots);
+            let P::Nary(NaryOp::Concat, parts) = &graph.get_node(out).payload else {
+                panic!("expected a concat")
+            };
+            assert_eq!(parts.len(), expected_parts);
+            assert_eq!(graph.get_node(other).payload, f.get_node(other).payload);
+        }
     }
 
     #[test]

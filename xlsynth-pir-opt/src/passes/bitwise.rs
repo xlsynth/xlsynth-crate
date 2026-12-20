@@ -5,30 +5,14 @@
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{NaryOp as N, Node, NodeGraph, NodePayload as P, NodeRef, PosData};
-use xlsynth_pir::ir_utils::{is_observable_effect_root, operands, remap_payload_with};
+use xlsynth_pir::ir_utils::remap_payload_with;
+use xlsynth_pir::live_graph::compute_live_use_counts;
 
 fn reduction(p: &P) -> Option<(N, &[NodeRef])> {
     match p {
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => Some((*op, args)),
         _ => None,
     }
-}
-
-/// Count edges in the live graph only. Aliases and abandoned expressions
-/// from earlier passes must not prevent flattening a single-use chain.
-fn uses(g: &NodeGraph, roots: &[NodeRef]) -> Vec<usize> {
-    let mut uses = vec![0; g.nodes.len()];
-    for r in roots {
-        uses[r.index] += 1;
-    }
-    for (i, node) in g.nodes.iter().enumerate().rev() {
-        if uses[i] != 0 || is_observable_effect_root(&node.payload) {
-            for r in operands(&node.payload) {
-                uses[r.index] += 1;
-            }
-        }
-    }
-    uses
 }
 
 fn concat(g: &NodeGraph, arg: NodeRef) -> Option<&[NodeRef]> {
@@ -126,7 +110,9 @@ pub(super) fn simplify(
     if !g.nodes.iter().any(|n| reduction(&n.payload).is_some()) {
         return;
     }
-    let mut live = uses(g, roots);
+    let Some(mut use_counts) = compute_live_use_counts(g, roots) else {
+        return;
+    };
     let mut plans = vec![0; g.nodes.len()];
     // At most double the number of nodes, even for highly shared inputs.
     let mut space = g.nodes.len().min(usize::MAX - *last_id);
@@ -134,7 +120,7 @@ pub(super) fn simplify(
     // Walk from roots to leaves. A child consumed here is never expanded
     // twice, including diamond graphs and very long reduction chains.
     for i in (0..g.nodes.len()).rev() {
-        if live[i] == 0 {
+        if use_counts[i] == 0 {
             continue;
         }
         let Some((op, args)) = reduction(&g.nodes[i].payload) else {
@@ -143,11 +129,11 @@ pub(super) fn simplify(
         let mut stack: Vec<_> = args.iter().rev().copied().collect();
         let mut flat = Vec::with_capacity(args.len());
         while let Some(r) = stack.pop() {
-            if live[r.index] == 1
+            if use_counts[r.index] == 1
                 && let Some((child, inner)) = reduction(&g.get_node(r).payload)
                 && child == op
             {
-                live[r.index] = 0;
+                use_counts[r.index] = 0;
                 stack.extend(inner.iter().rev().copied());
             } else {
                 flat.push(r);
@@ -256,6 +242,19 @@ mod tests {
             f.get_node(f.ret_node_ref.unwrap()).payload,
             P::Nary(N::Xor, _)
         ));
+    }
+
+    #[test]
+    fn dead_user_does_not_prevent_flattening_a_reduction() {
+        let f = check(
+            r#"fn f(a: bits[6] id=1, b: bits[6] id=2, c: bits[6] id=3) -> bits[6] {
+  ab: bits[6] = or(a, b, id=4)
+  dead: bits[6] = not(ab, id=5)
+  ret out: bits[6] = or(ab, c, id=6)
+}"#,
+        );
+        let out = f.get_node(f.ret_node_ref.unwrap());
+        assert_eq!(reduction(&out.payload), Some((N::Or, f.params.as_slice())));
     }
 
     #[test]
