@@ -77,7 +77,6 @@ pub(super) fn optimize_block_graphs_for_jit(
 }
 
 // Keep static iteration expansion bounded across all bodies in a compilation.
-// The inliner separately bounds copies made at calls with literal arguments.
 const MAX_ITERATIONS: usize = 65_536;
 const MAX_ITERATION_WORDS: usize = 1 << 20;
 

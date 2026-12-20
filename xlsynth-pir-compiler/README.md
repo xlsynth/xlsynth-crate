@@ -35,9 +35,8 @@ The normal inlining limits are 64 operations for shared functions and 128
 for single-use functions, with a separate bound on operand lists. This
 policy preserves retained iteration bodies and large leaves eligible for
 result caching. A call with a literal argument, including a constant loop
-index, can inline up to 512 operations. All such calls share a budget of
-1,048,576 copied nodes and operands. Counting even small bodies bounds
-the total expansion of unrolled loops.
+index, can inline up to 512 operations. The inliner applies this limit
+independently at each call site.
 
 The same local passes run on standalone functions and block graphs. Block
 scheduling retains output, register-write and event roots. CLIF capture

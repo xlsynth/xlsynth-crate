@@ -19,10 +19,7 @@ const SHARED_LIMIT: usize = 64;
 const SINGLE_USE_LIMIT: usize = 128;
 
 // A literal operand can specialize indices, shifts and field projections.
-// Charge even small literal calls: an unrolled loop can copy one body
-// thousands of times. Include operand references for high-arity nodes.
 const CONSTANT_ARG_LIMIT: usize = 512;
-const SPECIALIZATION_BUDGET: usize = 1 << 20;
 
 /// Collect sharing counts and mark iteration bodies before rewriting.
 #[derive(Default)]
@@ -32,17 +29,16 @@ struct Uses {
     has_full_batch: bool,
 }
 
-/// Charge the remaining body after simplifying and pruning each callee.
+/// Count operations after simplifying and pruning the callee.
 /// Parameters and the nil sentinel are never copied.
 fn body_size(f: &Fn) -> usize {
     f.nodes.len().saturating_sub(f.params.len() + 1)
 }
 
-/// Eligibility and copy cost computed once per simplified callee.
+/// Inlining eligibility computed once per simplified callee.
 struct Candidate<'a> {
     function: &'a Fn,
-    ordinary: bool,
-    cost: usize,
+    requires_literal: bool,
 }
 
 /// Retained block invokes must keep their packed state operands and independent
@@ -50,7 +46,6 @@ struct Candidate<'a> {
 pub(super) struct Inliner<'a> {
     uses: HashMap<String, Uses>,
     candidates: HashMap<&'a str, Candidate<'a>>,
-    remaining: usize,
     pub(super) last_id: usize,
 }
 
@@ -77,7 +72,6 @@ impl<'a> Inliner<'a> {
         Self {
             uses,
             candidates: HashMap::new(),
-            remaining: SPECIALIZATION_BUDGET,
             last_id,
         }
     }
@@ -90,7 +84,7 @@ impl<'a> Inliner<'a> {
             && batch::eligible(f)
     }
 
-    /// Price the compact live body, including any expanded descendants.
+    /// Check the live body size, including any already inlined descendants.
     pub(super) fn consider(&mut self, f: &'a Fn) {
         let Some(usage) = self.uses.get(&f.name) else {
             return;
@@ -99,42 +93,36 @@ impl<'a> Inliner<'a> {
         if usage.calls == 0 || nodes > CONSTANT_ARG_LIMIT {
             return;
         }
-        let edges = f
-            .nodes
-            .iter()
-            .map(|n| operands(&n.payload).len())
-            .sum::<usize>();
         let limit = if usage.calls == 1 {
             SINGLE_USE_LIMIT
         } else {
             SHARED_LIMIT
         };
-        let ordinary = !usage.iteration_body
-            && nodes <= limit
-            && edges <= 4 * limit
-            && f.nodes.len() < crate::memo::MIN_LEAF_NODES;
+        let requires_literal = usage.iteration_body
+            || nodes > limit
+            || f.nodes.len() >= crate::memo::MIN_LEAF_NODES
+            || f.nodes
+                .iter()
+                .map(|n| operands(&n.payload).len())
+                .sum::<usize>()
+                > 4 * limit;
         self.candidates.insert(
             &f.name,
             Candidate {
                 function: f,
-                ordinary,
-                cost: nodes.saturating_add(edges),
+                requires_literal,
             },
         );
     }
 
-    /// Return the callee and the charge for this call site. The literal
-    /// argument rule covers explicit invokes and unrolled iterations alike.
-    fn candidate(&self, name: &str, args: &[NodeRef], nodes: &[Node]) -> Option<(&'a Fn, usize)> {
+    /// Apply the same rule to explicit invokes and unrolled iterations.
+    fn candidate(&self, name: &str, args: &[NodeRef], nodes: &[Node]) -> Option<&'a Fn> {
         let c = self.candidates.get(name)?;
-        if args
-            .iter()
-            .any(|r| matches!(nodes[r.index].payload, P::Literal(_)))
-        {
-            (c.cost <= self.remaining).then_some((c.function, c.cost))
-        } else {
-            c.ordinary.then_some((c.function, 0))
-        }
+        (!c.requires_literal
+            || args
+                .iter()
+                .any(|r| matches!(nodes[r.index].payload, P::Literal(_))))
+        .then_some(c.function)
     }
 
     /// Splice in program order and forward newly exposed tuple projections.
@@ -160,12 +148,11 @@ impl<'a> Inliner<'a> {
         for mut node in std::mem::take(&mut graph.nodes) {
             node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
             let result = if let P::Invoke { to_apply, operands } = &node.payload
-                && let Some((callee, cost)) = self.candidate(to_apply, operands, &nodes)
+                && let Some(callee) = self.candidate(to_apply, operands, &nodes)
                 // A sparse input ID can exhaust the ID space. Keep the call
                 // when we cannot assign fresh IDs to the whole body.
                 && self.last_id.checked_add(body_size(callee)).is_some()
             {
-                self.remaining -= cost;
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
                 })
@@ -224,37 +211,43 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
     }
 
     #[test]
-    fn literal_calls_share_a_budget_even_for_small_bodies() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let package = Parser::new(
-            r#"package calls
-fn step(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
-  ret sum: bits[8] = add(x, y, id=3)
-}
-top fn f(x: bits[8] id=4) -> bits[8] {
-  k: bits[8] = literal(value=1, id=5)
-  first: bits[8] = invoke(x, k, to_apply=step, id=6)
-  second: bits[8] = invoke(k, first, to_apply=step, id=7)
-  ret last: bits[8] = invoke(second, x, to_apply=step, id=8)
-}"#,
-        )
-        .parse_and_validate_package()
-        .map_err(|e| e.to_string())?;
-        let mut f = package.get_top_fn().unwrap().clone();
-        let mut inliner = Inliner::new(std::iter::once(&f.graph), 8);
-        inliner.consider(package.get_fn("step").unwrap());
-        // One add and its two operands exhaust the budget. The last call
-        // has no literal operands and can still use the ordinary rule.
-        inliner.remaining = 3;
-        inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
-        assert_eq!(inliner.remaining, 0);
-        let calls: Vec<_> = f
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.payload, P::Invoke { .. }))
-            .map(|n| n.text_id)
-            .collect();
-        assert_eq!(calls, [7]);
+    fn literal_argument_limit_is_inclusive() -> Result<(), Box<dyn std::error::Error>> {
+        for size in [CONSTANT_ARG_LIMIT, CONSTANT_ARG_LIMIT + 1] {
+            let mut ir = String::from(
+                "package calls\nfn step(x: bits[32] id=1, v0: bits[32] id=2) -> bits[32] {\n",
+            );
+            for i in 1..=size {
+                let ret = if i == size { "ret " } else { "" };
+                writeln!(
+                    ir,
+                    "  {ret}v{i}: bits[32] = add(v{}, x, id={})",
+                    i - 1,
+                    i + 2
+                )?;
+            }
+            writeln!(
+                ir,
+                r#"}}
+top fn f(x: bits[32] id={}) -> bits[32] {{
+  k: bits[32] = literal(value=1, id={})
+  ret result: bits[32] = invoke(x, k, to_apply=step, id={})
+}}"#,
+                size + 3,
+                size + 4,
+                size + 5
+            )?;
+            let p = Parser::new(&ir)
+                .parse_and_validate_package()
+                .map_err(|e| e.to_string())?;
+            let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
+            verify_package(&prepared)?;
+            let entry = prepared.get_top_fn().unwrap();
+            let result = entry.get_node(entry.ret_node_ref.unwrap());
+            assert_eq!(
+                result.payload.callee_name(),
+                (size > CONSTANT_ARG_LIMIT).then_some("step")
+            );
+        }
         Ok(())
     }
 
