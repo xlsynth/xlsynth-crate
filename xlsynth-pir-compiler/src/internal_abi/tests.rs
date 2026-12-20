@@ -2,12 +2,15 @@
 
 //! Exercise retained call boundaries directly, independently of JIT inlining.
 
+use cranelift_codegen::ir::{AbiParam, types};
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::Package;
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
 use xlsynth_pir::ir_parser::Parser;
 
-use crate::{Body, CompilerError, NodeSchedule, PirFunctionCompiler, capture_prepared_clif};
+use crate::{
+    Body, CompilerError, ExecutionOptions, NodeSchedule, PirFunctionCompiler, capture_prepared_clif,
+};
 
 /// Skip call-site optimizations while using the normal signature and scratch
 /// plans.
@@ -77,6 +80,55 @@ top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits
         unsafe { compiler.run_native(&inputs, std::ptr::from_mut(&mut result).cast())? };
         assert_eq!(IrValue::make_ubits(10, result.into())?, expected.value);
     }
+    Ok(())
+}
+
+#[test]
+fn event_context_follows_only_the_invokes_that_need_it() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package test
+
+fn leaf(x: bits[1] id=1) -> bits[1] {
+  seen: () = cover(x, label="seen", id=2)
+  ret y: bits[1] = identity(x, id=3)
+}
+
+fn forward(x: bits[1] id=4) -> bits[1] {
+  ret y: bits[1] = invoke(x, to_apply=leaf, id=5)
+}
+
+fn invert(x: bits[1] id=6) -> bits[1] {
+  ret y: bits[1] = not(x, id=7)
+}
+
+top fn f(x: bits[1] id=8) -> bits[1] {
+  y: bits[1] = invoke(x, to_apply=forward, id=9)
+  ret z: bits[1] = invoke(y, to_apply=invert, id=10)
+}"#;
+    let package = Parser::new(ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let clif = capture_prepared_clif(Some(&package), package.get_top_fn().unwrap())?;
+    let context = clif.entry_function().signature.params[3];
+    let scalar = AbiParam::new(types::I8);
+    let mut params = Vec::new();
+    for (&id, f) in &clif.functions {
+        if id != clif.entry {
+            assert_eq!(f.signature.returns, [scalar]);
+            params.push(f.signature.params.clone());
+        }
+    }
+    // Only leaf and forward need a context. No function needs a block base.
+    params.sort_by_key(Vec::len);
+    assert_eq!(
+        params,
+        [vec![scalar], vec![scalar, context], vec![scalar, context]]
+    );
+    let result = compile_retained(&package)?
+        .run_ir_values_with_events(&[IrValue::bool(true)], ExecutionOptions::collect_all())?;
+    assert_eq!(result.value, IrValue::bool(false));
+    assert!(
+        matches!(&result.events.cover_counts[..], [hit] if hit.node_text_id == 2 && hit.count == 1)
+    );
     Ok(())
 }
 

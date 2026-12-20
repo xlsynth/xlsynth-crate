@@ -18,8 +18,8 @@ use crate::ir_utils::{
     remap_payload_with,
 };
 
-use super::BlockEvalField;
 use super::block_call_lowering::{self, Definitions};
+use super::{BlockEvalField, BlockEvalSite, BlockEventLayout, events};
 
 /// The operations for one cycle of a block, with no synthetic return node.
 /// Sources are input ports and register reads. Each independent result is an
@@ -128,6 +128,9 @@ pub(super) struct Prepared<G = Fn> {
     pub(super) registers: Vec<BlockEvalField>,
     pub(super) updates: Vec<RegisterUpdate>,
     pub(super) origins: Vec<Option<NodeOrigin>>,
+    pub(super) call_paths: HashMap<usize, String>,
+    pub(super) event_layouts: HashMap<String, BlockEventLayout>,
+    pub(super) retained_covers: HashMap<usize, BlockEvalSite>,
     // Child update indices are relative to the corresponding child graph.
     pub(super) callee_updates: HashMap<String, Vec<RegisterUpdate>>,
 }
@@ -473,18 +476,6 @@ pub(super) fn prepare_program(
             .unwrap_or(error)
     };
     let hierarchy = collect_block_hierarchy(package, top).map_err(diagnostic)?;
-    // Keep event sites in the top graph for instance-specific diagnostics
-    // and preserve the order of independent events, including in functions.
-    if hierarchy.members.iter().any(|member| {
-        member
-            .graph()
-            .nodes
-            .iter()
-            .any(|node| node.payload.is_side_effecting())
-    }) {
-        return Ok((prepare(package, top)?, Vec::new()));
-    }
-
     // Use definition order regardless of the policy's selection order.
     let names = plan_block_inlining(&hierarchy);
     let retained: Vec<_> = hierarchy
@@ -525,13 +516,22 @@ pub(super) fn prepare_program(
             .expect("prepared definition");
         if called.contains(&callee.body.name) {
             record_calls(&callee.body, &mut called);
-            root.callee_updates
-                .insert(callee.body.name.clone(), callee.updates);
-            callees.push(callee.body);
+            callees.push(callee);
         }
     }
     callees.reverse();
-    Ok((root, callees))
+    if !callees.is_empty() {
+        events::plan_events(&mut root, &mut callees, &mut fresh_id)?;
+    }
+    let bodies = callees
+        .into_iter()
+        .map(|callee| {
+            root.callee_updates
+                .insert(callee.body.name.clone(), callee.updates);
+            callee.body
+        })
+        .collect();
+    Ok((root, bodies))
 }
 
 /// Build the evaluation graph, inlining additional instances when a retained
@@ -613,9 +613,11 @@ fn try_build_block_eval_graph<G: CycleBody>(
     };
     let mut graph = NodeGraph::new(function_name);
     let mut origins = vec![None];
+    let mut call_paths = HashMap::new();
     for (index, inst) in instances.iter().enumerate() {
         if let Some(callee) = inst.callee {
             builder.emit_call(inst, callee, &mut graph, fresh_id)?;
+            call_paths.insert(graph.nodes[inst.node_base].text_id, inst.path.clone());
             origins.resize(graph.nodes.len(), None);
             continue;
         }
@@ -698,6 +700,9 @@ fn try_build_block_eval_graph<G: CycleBody>(
         registers,
         updates: builder.updates,
         origins: sorted,
+        call_paths,
+        retained_covers: HashMap::new(),
+        event_layouts: HashMap::new(),
         callee_updates: HashMap::new(),
     }))
 }

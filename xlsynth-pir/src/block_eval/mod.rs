@@ -33,12 +33,14 @@
 
 mod block_call_lowering;
 mod block_eval_graph_builder;
+mod events;
 mod observe;
 mod plan;
 #[doc(hidden)]
 pub mod test_fixtures;
 
 pub use block_eval_graph_builder::{BlockEvalGraph, RegisterUpdate, Write as RegisterWrite};
+pub use events::{BlockEvent, BlockEventLayout};
 pub use plan::{BlockCycleEvents, BlockEvalPlan, BlockRegisterSource};
 use std::fmt;
 use std::sync::Arc;

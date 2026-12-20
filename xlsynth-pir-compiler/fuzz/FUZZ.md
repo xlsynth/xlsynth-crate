@@ -350,13 +350,17 @@ This target generates synchronous blocks with feedback or pipeline registers,
 optional helper calls, load enables, resets, and scalar or aggregate values.
 The first eight input bytes seed the initial register values and 32 cycles of
 [mixed input vectors](../../FUZZ.md#shared-concrete-input-sampling). The remaining
-bytes select the topology and generate the package.
+bytes select the topology and generate the package. The target can also
+instantiate the generated block twice with independent inputs, checking
+that shared code preserves per-instance diagnostics and register updates.
 
 Each package is compiled once. The PIR interpreter, `CompiledBlock::step`, and
 a persistent `BlockContinuation::tick` advance independently. The target
 compares pre-edge outputs, committed registers, traces, and coverage on every
-cycle. It also checks that settling between edges produces the expected
-outputs without changing registers. Failed assertions must produce the same
-diagnostics and leave the last outputs and register state intact. This catches
+cycle. For hierarchies it allows independent instances to emit events in
+different orders while preserving multiplicity. It also checks that settling
+between edges produces the expected outputs without changing registers.
+Failed assertions must produce the same diagnostics and leave the last
+outputs and register state intact. This catches
 incorrect native lowering and register updates even when the affected
 register never reaches an output.

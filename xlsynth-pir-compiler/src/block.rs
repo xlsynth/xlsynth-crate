@@ -22,7 +22,7 @@ use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
-    BlockEvalPlan, BlockState, RegisterInit,
+    BlockEvalPlan, BlockEventLayout, BlockState, RegisterInit,
 };
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{self, NodeRef, Package};
@@ -56,6 +56,7 @@ pub(super) struct LoweredBlock {
     pub(super) sources: Vec<(usize, usize)>,
     pub(super) next: Vec<NodeRef>,
     pub(super) graph: BlockEvalGraph,
+    pub(super) events: BlockEventLayout,
     pub(super) result_layout: NativeValueLayout,
     pub(super) stores: HashMap<NodeRef, Vec<Store>>,
 }
@@ -172,15 +173,23 @@ impl BlockCompilation {
                 .plan
                 .callee_register_updates(&name)
                 .expect("retained definition");
-            let (lowered, state) =
-                registers::plan_register_storage(child, updates, &[], &mut id, &states)?;
+            let (lowered, state) = registers::plan_register_storage(
+                child,
+                self.plan.event_layout(&name),
+                updates,
+                &[],
+                &mut id,
+                &states,
+            )?;
             children.insert(name.clone(), lowered);
             if !updates.is_empty() {
                 states.insert(name, state);
             }
         }
+        let events = self.plan.event_layout(&graph.name);
         let (mut top, state) = registers::plan_register_storage(
             graph,
+            events,
             self.plan.register_updates(),
             &deferred_ram_writes,
             &mut id,

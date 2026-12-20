@@ -8,7 +8,7 @@ use xlsynth_pir::ir::NodePayload;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::{BlockCompilation, CompiledBlockError};
-use crate::NativeValueLayout;
+use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
 #[test]
@@ -110,13 +110,22 @@ enum Drive {
 /// populated its next-state slot and then discarded the result.
 #[test]
 fn nested_holds_after_settle_and_ram_conflict() -> Result<(), Box<dyn std::error::Error>> {
+    // Each retained leaf inlines a monitor. The pair has no local sites,
+    // so it must forward its event base to both leaves.
     let ir = r#"package mixed
+block monitor(v: bits[8]) {
+  v: bits[8] = input_port(name=v, id=63)
+  low: bits[1] = bit_slice(v, start=0, width=1, id=64)
+  seen: () = cover(low, label="odd", id=65)
+}
 block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[8], y: bits[8], selected: bits[8]) {
   #![reset(port="rst", asynchronous=false, active_low=false)]
   reg r(bits[8], reset_value=23)
+  instantiation probe(block=monitor, kind=block)
   rst: bits[1] = input_port(name=rst, id=1)
   en: bits[1] = input_port(name=en, id=2)
   d: bits[8] = input_port(name=d, id=3)
+  watch: () = instantiation_input(d, instantiation=probe, port_name=v, id=66)
   q: bits[8] = register_read(register=r, id=4)
   a: bits[8] = add(q, d, id=5)
   b: bits[8] = xor(a, q, id=6)
@@ -168,6 +177,7 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
   rst: bits[1] = input_port(name=rst, id=37)
   en: bits[1] = input_port(name=en, id=38)
   fail: bits[1] = input_port(name=fail, id=39)
+  enabled: () = cover(en, label="enabled", id=67)
   d: bits[8] = input_port(name=d, id=40)
   old: bits[8][2] = register_read(register=mem, id=41)
   prev: bits[8] = array_index(old, indices=[en], id=42)
@@ -190,6 +200,17 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
     assert_eq!(compilation.retained.len(), 2);
+    let mut inspect = BlockCompilation::prepare(&package, "dut")?;
+    let top = inspect.lower_blocks()?.top;
+    let planned = plan_reachable_functions(
+        Some(&inspect.package),
+        Body::Block(&top),
+        NodeSchedule::Interpreter,
+    )?;
+    for name in ["leaf", "pair"] {
+        assert!(planned.plans[name].internal_abi.is_some());
+        assert!(planned.plans[name].takes_event_base);
+    }
     let code = compilation.compile()?;
     // Only the leaf needs scratch for its two-element array. The intermediate
     // block must still pass that pointer on, and both outputs return directly.
@@ -233,7 +254,14 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], fail: bits[1], d: bits[8], 
             if drive == Drive::Settle {
                 sim.settle(&inputs)?;
             } else {
-                sim.tick(&inputs)?;
+                let events = sim.tick(&inputs)?;
+                assert_eq!(events.cover_counts.len(), 5);
+                for hit in &expected.cover_counts {
+                    assert!(
+                        events.cover_counts.contains(hit),
+                        "missing {hit:?} at step {i}"
+                    );
+                }
                 state = expected.next_state;
             }
             assert_eq!(sim.output(0)?, expected.outputs[0]);

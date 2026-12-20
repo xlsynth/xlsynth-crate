@@ -13,10 +13,9 @@ The compiler inlines blocks with up to eight operations, or up to 128 at
 a single static call site. This estimate excludes wiring, literals and
 tuple packing. When whole calls would introduce a dependency cycle, the
 compiler expands the calls in the cyclic components and retries. Paths
-needed by indexed array register updates stay inline. Hierarchies with
-assertions, traces or covers use the flat projection to preserve event
-order and instance diagnostics. A caller that already flattened the
-package, including the BX test runner, uses one block graph.
+needed by indexed array register updates stay inline. Blocks containing
+assertions, covers or traces follow the same rules. A caller that already
+flattened the package, including the BX test runner, uses one block graph.
 
 Before forming maps, the JIT makes one forward simplification pass and
 removes dead operations. This can expose functions suitable for bit-sliced
@@ -84,20 +83,53 @@ the selected RAM updates and swaps the ordinary state buffers. A failed
 tick or a call to `settle` does neither. Snapshots combine the two kinds
 of storage in register preorder.
 
-Internal PIR functions and retained blocks with no events or checked callees
-take scalar inputs through 64 bits by value and wider or aggregate inputs by
+Internal PIR functions and retained blocks eligible for direct calls take
+scalar inputs through 64 bits by value and wider or aggregate inputs by
 address. An internal function returns a nonempty scalar through 64 bits
 directly. A retained block returns up to two nonempty scalars directly,
 including any controls needed to detect conflicting writes. A block without
 results needs no result buffer. Other result shapes use a per-call buffer.
-These private calls omit the execution context and status check. They pass
-the scratch pointer only when the callee or a descendant needs it.
+Direct calls omit the status check. They pass the scratch pointer only when
+the callee or a descendant needs scratch, and the execution context only
+when the callee or a descendant can report an event.
 
 Public entry points keep the checked calling convention with an argument
 pointer table. Map and counted-loop bodies, foreign functions, and callees
 with more than 64 inputs (including packed state) also keep this convention.
 A function used by both a map and an ordinary invoke has one checked
-signature for both calls.
+signature for both calls. Callers that must propagate a checked status also
+use this convention.
+
+## Event identity and ordering
+
+A retained block receives a 32-bit base index when its subtree contains
+block events. Each local event uses a fixed offset from this base. Each
+child receives the base plus the offset of its own range. The compiler
+resolves instance paths once when building the event table. Two instances
+of the same block share code but have separate coverage counters and
+qualified assertion labels. Traces keep their message and verbosity.
+
+Ordinary functions use fixed event IDs. Their coverage counts accumulate
+across all callers, map elements and loop iterations. A block that only
+calls a tracing function needs the execution context alone.
+
+Events in the same tick follow token and data dependencies. Independent
+events may be reported in a different order from the flat interpreter.
+Each execution still reports every triggered trace and assertion failure,
+subject to the caller's collection and masking options.
+
+By default, assertions are checked even on reset edges. Call
+`tick_without_assertions(&inputs)` on an edge where the testbench masks
+hardware assertions. This also masks assertions in callees. Conflicting writes,
+traces and covers are unaffected.
+
+Call `settle(&inputs)` to sample the current registers and drives between
+edges, including immediately after a tick. It refreshes the outputs without
+updating registers, checking assertions, or reporting traces or covers.
+A failed tick or settle preserves the last successful outputs. Restoring a
+snapshot clears them until the next tick or settle.
+
+## Scratch storage and reuse
 
 Each continuation shares one scratch buffer across calls.
 It contains distinct regions for each compiled body's temporaries and each
@@ -118,16 +150,7 @@ tick. Calls that can emit an event always run. Entries use at most 1 MiB
 per continuation and stay out of snapshots because they depend only on their
 arguments.
 
-By default, assertions are checked even on reset edges. Call
-`tick_without_assertions(&inputs)` on an edge where the testbench masks
-hardware assertions. This also masks assertions in callees. Conflicting writes,
-traces and covers are unaffected.
-
-Call `settle(&inputs)` to sample the current registers and drives between
-edges, including immediately after a tick. It refreshes the outputs without
-updating registers, checking assertions, or reporting traces or covers.
-A failed tick or settle preserves the last successful outputs. Restoring a
-snapshot clears them until the next tick or settle.
+## Supported operations
 
 Compiled blocks and functions, including AOT functions, ignore
 `assumed_in_bounds` during execution. Array reads clamp each out-of-range
