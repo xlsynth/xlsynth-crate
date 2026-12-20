@@ -3,7 +3,7 @@
 //! Local rewrites after unrolling and inlining. No changes to call policy,
 //! event ordering, or the identity and order of graph input/result slots.
 
-use super::{bitwise, cse, wiring};
+use super::{bitwise_simplification, cse, wiring};
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::operands;
@@ -449,7 +449,7 @@ pub fn optimize_graph(
     *last_id = max_id;
     fold_and_simplify(g, roots);
     cse::eliminate(g, roots);
-    bitwise::simplify(g, params, roots, last_id);
+    bitwise_simplification::simplify(g, params, roots, last_id);
 }
 
 #[cfg(test)]
