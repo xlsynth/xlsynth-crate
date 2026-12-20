@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-pir-opt"
-version = "0.95.0"
+version = "0.96.0"
 edition = "2024"
 description = "Analyses and optimization passes for XLS PIR"
 license = "Apache-2.0"
@@ -11,8 +11,8 @@ documentation = "https://docs.rs/xlsynth-pir-opt"
 workspace = true
 
 [dependencies]
-xlsynth = { path = "../xlsynth", version = "0.95.0" }
-xlsynth-pir = { path = "../xlsynth-pir", version = "0.95.0" }
+xlsynth = { path = "../xlsynth", version = "0.96.0" }
+xlsynth-pir = { path = "../xlsynth-pir", version = "0.96.0" }
 log = "0.4"
 smallvec = "1.13.2"
 tempfile = "3.20"
