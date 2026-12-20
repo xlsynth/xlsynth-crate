@@ -5,6 +5,7 @@
 //! slots.
 
 use super::{bitwise_simplification, cse, dce};
+use crate::ir_match::try_collect_nary_operands;
 use std::collections::HashSet;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
@@ -164,35 +165,25 @@ fn rewrite_updates_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
 
 /// Recognize a word assembled by OR-ing disjoint shifted zero extensions.
 /// Require full coverage without gaps, truncation or overlapping lanes.
-fn rewrite_or_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
+fn rewrite_or_as_concat(g: &NodeGraph, n: NodeRef) -> Option<P> {
+    let mut fields =
+        try_collect_nary_operands(g, n, N::Or, MAX_LOOKBACK, |r| match_packed_field(g, r))?;
+    // Concat takes its most significant field first, regardless of OR order.
+    fields.sort_unstable_by_key(|&(offset, _)| std::cmp::Reverse(offset));
     let mut end = get_bit_width(g, n);
-    let mut parts = Vec::new();
-    loop {
-        let (prior, (arg, offset)) = match &g.get_node(n).payload {
-            P::Nary(N::Or, args) if args.len() == 2 => {
-                let (lhs, rhs) = (args[0], args[1]);
-                if let Some(piece) = match_packed_field(g, rhs, end) {
-                    (Some(lhs), piece)
-                } else {
-                    (Some(rhs), match_packed_field(g, lhs, end)?)
-                }
-            }
-            _ => (None, match_packed_field(g, n, end)?),
-        };
-        parts.push(arg);
-        end = offset;
-        if end == 0 && prior.is_none() {
-            return Some(P::Nary(N::Concat, parts));
-        }
-        if parts.len() >= MAX_LOOKBACK {
+    let mut parts = Vec::with_capacity(fields.len());
+    for (offset, arg) in fields {
+        if offset >= end || end - offset != get_bit_width(g, arg) {
             return None;
         }
-        n = prior?;
+        parts.push(arg);
+        end = offset;
     }
+    (end == 0).then_some(P::Nary(N::Concat, parts))
 }
 
-/// Match a zero-extended field whose top bit is just below `end`.
-fn match_packed_field(g: &NodeGraph, piece: NodeRef, end: usize) -> Option<(NodeRef, usize)> {
+/// Return the low bit offset and source of a shifted zero-extended field.
+fn match_packed_field(g: &NodeGraph, piece: NodeRef) -> Option<(usize, NodeRef)> {
     let (input, offset) = match g.get_node(piece).payload {
         P::Binop(B::Shll, input, amount) => (input, get_literal_index(g, amount)?),
         _ => (piece, 0),
@@ -200,7 +191,7 @@ fn match_packed_field(g: &NodeGraph, piece: NodeRef, end: usize) -> Option<(Node
     let P::ZeroExt { arg, .. } = g.get_node(input).payload else {
         return None;
     };
-    (offset < end && offset.checked_add(get_bit_width(g, arg))? == end).then_some((arg, offset))
+    Some((offset, arg))
 }
 
 /// Find the input that contains the entire slice. Concat operands are MSB
@@ -935,6 +926,64 @@ mod tests {
             f.get_node(f.ret_node_ref.unwrap()).payload,
             P::Nary(N::Concat, _)
         ));
+    }
+
+    /// Optimize a three-field pack and check the result against the
+    /// interpreter.
+    fn optimize_packed_fields(nested: &str, operands: &str, mid: usize, hi: usize) -> Fn {
+        optimized(
+            &format!(
+                r#"fn f(x: bits[32] id=1, y: bits[32] id=2, z: bits[32] id=3) -> bits[96] {{
+  lo: bits[96] = zero_ext(x, new_bit_count=96, id=4)
+  y_ext: bits[96] = zero_ext(y, new_bit_count=96, id=5)
+  z_ext: bits[96] = zero_ext(z, new_bit_count=96, id=6)
+  a: bits[8] = literal(value={mid}, id=7)
+  b: bits[8] = literal(value={hi}, id=8)
+  mid: bits[96] = shll(y_ext, a, id=9)
+  hi: bits[96] = shll(z_ext, b, id=10)
+  pair: bits[96] = or({nested}, id=11)
+  ret result: bits[96] = or({operands}, id=12)
+}}"#
+            ),
+            &[vec![
+                IrValue::make_ubits(32, 0x8000_0001).unwrap(),
+                IrValue::make_ubits(32, 0x8000_0003).unwrap(),
+                IrValue::make_ubits(32, 0x8000_0005).unwrap(),
+            ]],
+        )
+    }
+
+    #[test]
+    fn packed_fields_ignore_or_order_and_association() {
+        for (nested, operands) in [
+            ("lo, mid", "pair, hi"),
+            ("mid, hi", "lo, pair"),
+            ("hi, lo", "pair, mid"),
+            ("lo, mid", "hi, lo, mid"),
+        ] {
+            let f = optimize_packed_fields(nested, operands, 32, 64);
+            assert_eq!(
+                f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::Nary(N::Concat, vec![f.params[2], f.params[1], f.params[0]]),
+                "pair = or({nested}), result = or({operands})"
+            );
+        }
+    }
+
+    #[test]
+    fn packed_fields_require_complete_disjoint_coverage() {
+        for (operands, mid, hi) in [
+            ("mid, hi", 32, 64),     // Missing low field.
+            ("lo, hi", 32, 64),      // Interior gap.
+            ("lo, mid, hi", 33, 64), // Overlap with the high field.
+            ("lo, mid, hi", 32, 65), // Truncated high field.
+        ] {
+            let f = optimize_packed_fields("lo, mid", operands, mid, hi);
+            assert!(matches!(
+                f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::Nary(N::Or, _)
+            ));
+        }
     }
 
     #[test]
