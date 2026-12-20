@@ -10,7 +10,7 @@ use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{FileTable, Fn, MemberType, Package, PackageMember};
 use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
 use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
-use xlsynth_pir_opt::passes::loop_unrolling::LoopUnroller;
+use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::optimize_graph;
 use xlsynth_pir_opt::passes::wiring::{simplify_graph_wiring, simplify_wiring};
 
@@ -76,9 +76,7 @@ pub(super) fn optimize_block_graphs_for_jit(
     optimize_program(package, retained, Some(top))
 }
 
-// Keep static iteration expansion bounded across all bodies in a compilation.
-const MAX_ITERATIONS: usize = 65_536;
-const MAX_ITERATION_WORDS: usize = 1 << 20;
+const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
 
 /// Collect pure functions in callee-first order. A call with an unused result
 /// can still produce an event, including in a map or loop body.
@@ -96,7 +94,6 @@ fn optimize_program(
         .map(|n| n.text_id)
         .max()
         .unwrap_or(0);
-    let mut loops = LoopUnroller::new(MAX_ITERATIONS, MAX_ITERATION_WORDS);
     let mut pure = HashMap::<&str, &Fn>::new();
     let mut eligible = Vec::new();
     for member in &mut package.members {
@@ -110,30 +107,30 @@ fn optimize_program(
                         .callee_name()
                         .is_some_and(|name| !pure.contains_key(name))
             });
-        loops
-            .unroll(
-                &mut f.graph,
-                &mut f.params,
-                f.ret_node_ref.as_mut_slice(),
-                &mut last_id,
-                |name| pure.get(name).copied(),
-            )
-            .map_err(CompilerError::InvalidFunction)?;
+        unroll_counted_loops(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            &mut last_id,
+            MAX_UNROLL_TRIP_COUNT,
+            |name| pure.get(name).copied(),
+        )
+        .map_err(CompilerError::InvalidFunction)?;
         eligible.push(can_copy);
         if can_copy {
             pure.insert(&f.name, f);
         }
     }
     for block in retained.iter_mut().chain(top.as_deref_mut()) {
-        loops
-            .unroll(
-                &mut block.graph,
-                &mut block.params,
-                &mut block.results,
-                &mut last_id,
-                |name| pure.get(name).copied(),
-            )
-            .map_err(CompilerError::InvalidFunction)?;
+        unroll_counted_loops(
+            &mut block.graph,
+            &mut block.params,
+            &mut block.results,
+            &mut last_id,
+            MAX_UNROLL_TRIP_COUNT,
+            |name| pure.get(name).copied(),
+        )
+        .map_err(CompilerError::InvalidFunction)?;
     }
     let graphs = package
         .members

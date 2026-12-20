@@ -18,9 +18,9 @@ assertions, traces or covers use the flat projection to preserve event
 order and instance diagnostics. A caller that already flattened the
 package, including the BX test runner, uses one block graph.
 
-The JIT forms maps before expanding eligible static counted loops. Each
-iteration becomes a call with a literal induction value. A shared limit on
-iterations, induction values and invariant operands bounds expansion.
+After forming maps, the JIT unrolls each eligible static counted loop
+with at most 65,536 iterations. Each iteration becomes a call with a
+literal induction value. Larger loops remain intact for runtime execution.
 Effectful loops keep their original execution and event sites. Bodies
 already eligible for bit-sliced map kernels retain their PIR so scalar
 rewrites cannot undo batch selection.
