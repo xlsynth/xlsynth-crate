@@ -29,8 +29,18 @@ as_root() {
 }
 
 echo "==> Installing system prerequisites"
-as_root bash scripts/ci_apt_retry.sh update
-as_root bash scripts/ci_apt_retry.sh install --no-install-recommends \
+# The bare Ubuntu image needs Python before the retry helper can run. Use
+# APT's built-in retries here and keep the download timer away from dpkg.
+if ! command -v python3 >/dev/null; then
+  limit="${CI_APT_DOWNLOAD_TIMEOUT_SECONDS:-300}s"
+  fetch=(timeout "$limit" apt-get -o Acquire::Retries=5 -o Acquire::ForceIPv4=true)
+  as_root "${fetch[@]}" -o APT::Update::Error-Mode=any update
+  as_root "${fetch[@]}" --download-only install -y --no-install-recommends python3
+  as_root apt-get --no-download install -y --no-install-recommends python3
+else
+  as_root python3 scripts/ci_apt_retry.py update
+fi
+as_root python3 scripts/ci_apt_retry.py install --no-install-recommends \
   ca-certificates curl unzip git cmake build-essential python3 python3-requests \
   python3-venv pre-commit pkg-config valgrind iverilog libc++-18-dev libc++abi-18-dev
 

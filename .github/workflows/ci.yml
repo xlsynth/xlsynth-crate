@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Test Ubuntu APT retries
-        run: bash scripts/ci_apt_retry_test.sh
+        run: python3 -m unittest discover -s scripts -p ci_apt_retry_test.py
 
       - name: Resolve XLS release tag
         id: resolve-xls-tag-lint
@@ -227,8 +227,8 @@ jobs:
 
       - name: Install CMake and iverilog
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake iverilog
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" update
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" install --no-install-recommends cmake iverilog
 
       - name: Set up Rust
         uses: actions-rs/toolchain@16499b5e05bf2e26879000db0c1d13f7e13fa3af # v1
@@ -298,8 +298,8 @@ jobs:
       - name: Install CMake and system Z3 dependencies
         timeout-minutes: 15
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" update
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Resolve XLS release tag
         id: resolve-xls-tag-matrix
@@ -468,9 +468,9 @@ jobs:
     container: ubuntu:20.04
 
     steps:
-      - name: Install Git for checkout
+      - name: Install Git for checkout and Python for APT retries
         run: |
-          # Bootstrap Git and CA certificates on Azure. After checkout the
+          # Bootstrap Git, CA certificates and Python on Azure. After checkout the
           # apt helper can switch to the HTTPS archive if Azure is slow.
           sed -i \
             -e 's|http://archive.ubuntu.com/ubuntu|http://azure.archive.ubuntu.com/ubuntu|g' \
@@ -485,15 +485,15 @@ jobs:
           APT::Update::Error-Mode "any";
           EOF
           apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates python3
 
       - name: Check out code
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Install build dependencies and cache compression tools
         run: |
-          bash scripts/ci_apt_retry.sh update
-          bash scripts/ci_apt_retry.sh install --no-install-recommends python3 python3-pip zstd curl unzip sudo build-essential pkg-config libssl-dev cmake libclang-dev libz3-dev zlib1g-dev
+          python3 scripts/ci_apt_retry.py update
+          python3 scripts/ci_apt_retry.py install --no-install-recommends python3-pip zstd curl unzip sudo build-essential pkg-config libssl-dev cmake libclang-dev libz3-dev zlib1g-dev
 
       - name: Resolve XLS release tag
         id: resolve-xls-tag-2004
@@ -832,8 +832,8 @@ jobs:
 
       - name: Install valgrind
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only install valgrind
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" --ubuntu-only update
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" --ubuntu-only install valgrind
 
       # Reuse the Ubuntu matrix artifacts; the downloader still runs on cache hits.
       - name: Restore xlsynth tools for Valgrind
@@ -916,8 +916,8 @@ jobs:
 
       - name: Install libc++ from llvm-18
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends libc++-18-dev libc++abi-18-dev
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" update
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" install --no-install-recommends libc++-18-dev libc++abi-18-dev
 
       - name: Run cargo tests using pre-downloaded artifacts
         env:
@@ -1080,8 +1080,8 @@ jobs:
 
       - name: Install benchmark build dependencies
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" update
+          sudo python3 "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.py" install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
