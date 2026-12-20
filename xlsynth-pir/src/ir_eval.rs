@@ -1178,22 +1178,48 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
     }
 }
 
+/// Apply the declared result width to the operations for which PIR permits a
+/// different intermediate width. Literal folding and evaluation must agree.
+fn coerce_result(node: &ir::Node, value: IrValue) -> IrValue {
+    let (ir::Type::Bits(width), IrValue::Bits(bits)) = (&node.ty, &value) else {
+        return value;
+    };
+    match node.payload {
+        P::Binop(ir::Binop::Smul, ..) => IrValue::Bits(eval_sign_resize_bits(bits, *width)),
+        P::Binop(ir::Binop::Umul, ..) => IrValue::Bits(eval_zero_resize_bits(bits, *width)),
+        P::Decode { .. } if bits.get_bit_count() > *width => {
+            IrValue::Bits(bits.width_slice(0, *width as i64))
+        }
+        _ => value,
+    }
+}
+
 /// Evaluate a pure operation in a verified graph when every operand is a
 /// literal. Skip unsupported operations and results whose type would change.
 pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrValue> {
-    if !matches!(node.ty, ir::Type::Bits(_))
-        || !matches!(
-            node.payload,
-            P::Unop(..)
-                | P::Nary(..)
-                | P::BitSlice { .. }
-                | P::ZeroExt { .. }
-                | P::SignExt { .. }
-                | P::Binop(..)
-                | P::Sel { .. }
-                | P::DynamicBitSlice { .. }
-        )
-    {
+    if !matches!(
+        node.payload,
+        P::Unop(..)
+            | P::Binop(..)
+            | P::Nary(..)
+            | P::Sel { .. }
+            | P::OneHot { .. }
+            | P::OneHotSel { .. }
+            | P::PrioritySel {
+                default: Some(_),
+                ..
+            }
+            | P::Tuple(..)
+            | P::Array(..)
+            | P::TupleIndex { .. }
+            | P::ArrayIndex { .. }
+            | P::ArrayUpdate { .. }
+            | P::BitSliceUpdate { .. }
+            | P::SignExt { .. }
+            | P::ZeroExt { .. }
+            | P::BitSlice { .. }
+            | P::DynamicBitSlice { .. }
+    ) {
         return None;
     }
     let values = operands(&node.payload)
@@ -1203,9 +1229,8 @@ pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrVal
             _ => None,
         })
         .collect::<Option<OperandValues<'_>>>()?;
-    // The pure evaluator returns full-width products. Leave any required
-    // truncation or extension to the normal lowering for that operation.
-    eval_pure_if_supported(node, &values).filter(|value| value.type_() == node.ty)
+    let value = coerce_result(node, eval_pure_if_supported(node, &values)?);
+    (value.type_() == node.ty).then_some(value)
 }
 
 pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) -> Option<IrValue> {
@@ -2563,37 +2588,7 @@ fn eval_fn_impl<'a, 'ir>(
                 eval_pure_from_env(node, &env)
             }
         };
-        // Coerce only for specific nodes where a wider internal computation is
-        // permitted by semantics but the annotated type narrows (e.g.
-        // smul/umul, or decode results). For other nodes we do not
-        // coerce.
-        let coerced: IrValue = match &node.payload {
-            ir::NodePayload::Binop(binop @ (ir::Binop::Smul | ir::Binop::Umul), _, _) => {
-                match (&node.ty, value.to_bits()) {
-                    (ir::Type::Bits(expected_w), Ok(bits)) => {
-                        if matches!(binop, ir::Binop::Smul) {
-                            IrValue::from_bits(&eval_sign_resize_bits(&bits, *expected_w))
-                        } else {
-                            IrValue::from_bits(&eval_zero_resize_bits(&bits, *expected_w))
-                        }
-                    }
-                    _ => value.clone(),
-                }
-            }
-            ir::NodePayload::Decode { .. } => match (&node.ty, value.to_bits()) {
-                (ir::Type::Bits(expected_w), Ok(bits)) => {
-                    let got_w = bits.get_bit_count();
-                    if got_w > *expected_w {
-                        let sliced = bits.width_slice(0, *expected_w as i64);
-                        IrValue::from_bits(&sliced)
-                    } else {
-                        value.clone()
-                    }
-                }
-                _ => value.clone(),
-            },
-            _ => value.clone(),
-        };
+        let coerced = coerce_result(node, value);
         // Verify the computed value conforms to the node's annotated type,
         // include node context.
         assert_value_conforms_to_type(&node.ty, &coerced, node);

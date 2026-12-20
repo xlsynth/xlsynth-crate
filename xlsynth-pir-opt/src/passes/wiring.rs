@@ -3,7 +3,7 @@
 //! Specialize combinational wiring in projected block functions.
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::ir::{Fn, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
+use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
@@ -14,7 +14,7 @@ const MAX_CONCAT_PARTS: usize = 512;
 
 /// Find the input that contains the entire slice. Concat operands are MSB
 /// first.
-fn slice_source(
+pub(super) fn slice_source(
     f: &NodeGraph,
     arg: NodeRef,
     mut start: usize,
@@ -36,6 +36,61 @@ fn slice_source(
             None
         }
         _ => None,
+    }
+}
+
+/// Keep the lightweight pass restricted to scalar wiring expressions.
+/// Multiplications requiring a resize are handled by the full simplifier.
+fn wiring_literal(g: &NodeGraph, n: NodeRef) -> Option<IrValue> {
+    let node = g.get_node(n);
+    let Type::Bits(width) = node.ty else {
+        return None;
+    };
+    match node.payload {
+        P::Binop(Binop::Smul | Binop::Umul, x, y)
+            if g.get_node_ty(x)
+                .bit_count()
+                .checked_add(g.get_node_ty(y).bit_count())
+                != Some(width) =>
+        {
+            None
+        }
+        P::Unop(..)
+        | P::Nary(..)
+        | P::BitSlice { .. }
+        | P::ZeroExt { .. }
+        | P::SignExt { .. }
+        | P::Binop(..)
+        | P::Sel { .. }
+        | P::DynamicBitSlice { .. } => fold_literal_node(g, node),
+        _ => None,
+    }
+}
+
+/// Walk in dependency order. Forward each replacement immediately into later
+/// users and the caller's output slots. Leave unused nodes for reachability
+/// analysis to avoid changing the graph's indices.
+pub(super) fn redirect_aliases(
+    g: &mut NodeGraph,
+    roots: &mut [NodeRef],
+    mut rewrite: impl FnMut(&mut NodeGraph, NodeRef) -> Option<NodeRef>,
+) {
+    let mut aliases = g.node_refs();
+    for index in 0..g.nodes.len() {
+        let node = &mut g.nodes[index];
+        match node.payload {
+            P::Param | P::InputPort { .. } | P::RegisterRead { .. } | P::Nil => continue,
+            P::Literal(_) => {
+                // CSE may share literals, but they have no operands to remap.
+            }
+            _ => node.payload = remap_payload_with(&node.payload, |(_, r)| aliases[r.index]),
+        }
+        if let Some(replacement) = rewrite(g, NodeRef { index }) {
+            aliases[index] = replacement;
+        }
+    }
+    for root in roots {
+        *root = aliases[root.index];
     }
 }
 
@@ -73,63 +128,59 @@ pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
             uses[arg.index] += 1;
         }
     }
-    let mut alias = f.node_refs();
-    for index in 0..f.nodes.len() {
-        let n = NodeRef { index };
-        if matches!(f.get_node(n).payload, P::Param | P::Literal(_) | P::Nil) {
-            continue;
+    redirect_aliases(f, roots, |f, n| {
+        if let Some(simplified) = wiring_replacement(f, n, &uses) {
+            if let P::Unop(Unop::Identity, src) = simplified {
+                return Some(src);
+            }
+            f.nodes[n.index].replace_payload(simplified);
         }
-        let payload = remap_payload_with(&f.get_node(n).payload, |(_, r)| alias[r.index]);
-        let simplified = match &payload {
-            P::DynamicBitSlice { arg, start, width }
-                if let P::Literal(IrValue::Bits(bits)) = &f.get_node(*start).payload
-                    && let Some(offset) = ir_bits_to_usize(bits)
-                    && offset
-                        .checked_add(*width)
-                        .is_some_and(|end| end <= f.get_node_ty(*arg).bit_count()) =>
-            {
-                slice(f, *arg, offset, *width)
-            }
-            P::BitSlice { arg, start, width } => slice(f, *arg, *start, *width),
-            P::SignExt { arg, .. } | P::ZeroExt { arg, .. }
-                if f.get_node(*arg).ty == f.get_node(n).ty =>
-            {
-                P::Unop(Unop::Identity, *arg)
-            }
-            P::TupleIndex { tuple, index }
-                if let P::Tuple(fields) = &f.get_node(*tuple).payload =>
-            {
-                P::Unop(Unop::Identity, fields[*index])
-            }
-            P::Nary(NaryOp::Concat, args) => {
-                // Only duplicate small concats shared by multiple users.
-                let mut flat = vec![];
-                for &arg in args {
-                    if let P::Nary(NaryOp::Concat, parts) = &f.get_node(arg).payload
-                        && (uses[arg.index] == 1 || parts.len() <= 8)
-                        && flat.len() + parts.len() <= MAX_CONCAT_PARTS
-                    {
-                        flat.extend_from_slice(parts);
-                    } else {
-                        flat.push(arg);
-                    }
-                }
-                P::Nary(NaryOp::Concat, flat)
-            }
-            _ => payload,
-        };
-        if let P::Unop(Unop::Identity, src) = simplified {
-            alias[n.index] = src;
-            continue;
-        }
-        f.nodes[n.index].replace_payload(simplified);
-        if let Some(literal) = fold_literal_node(f, f.get_node(n)) {
+        if let Some(literal) = wiring_literal(f, n) {
             f.nodes[n.index].replace_payload(P::Literal(literal));
         }
-    }
-    for root in roots {
-        *root = alias[root.index];
-    }
+        None
+    });
+}
+
+/// Find a simpler expression for a single remapped wiring operation.
+fn wiring_replacement(f: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
+    Some(match &f.get_node(n).payload {
+        P::DynamicBitSlice { arg, start, width }
+            if let P::Literal(IrValue::Bits(bits)) = &f.get_node(*start).payload
+                && let Some(offset) = ir_bits_to_usize(bits)
+                && offset
+                    .checked_add(*width)
+                    .is_some_and(|end| end <= f.get_node_ty(*arg).bit_count()) =>
+        {
+            slice(f, *arg, offset, *width)
+        }
+        P::BitSlice { arg, start, width } => slice(f, *arg, *start, *width),
+        P::SignExt { arg, .. } | P::ZeroExt { arg, .. }
+            if f.get_node(*arg).ty == f.get_node(n).ty =>
+        {
+            P::Unop(Unop::Identity, *arg)
+        }
+        P::TupleIndex { tuple, index } if let P::Tuple(fields) = &f.get_node(*tuple).payload => {
+            P::Unop(Unop::Identity, fields[*index])
+        }
+        P::Nary(NaryOp::Concat, args) => {
+            // Only duplicate small concats shared by multiple users.
+            let mut flat = vec![];
+            for &arg in args {
+                if let P::Nary(NaryOp::Concat, parts) = &f.get_node(arg).payload
+                    && (uses[arg.index] == 1 || parts.len() <= 8)
+                    && flat.len() + parts.len() <= MAX_CONCAT_PARTS
+                {
+                    flat.extend_from_slice(parts);
+                } else {
+                    flat.push(arg);
+                }
+            }
+            P::Nary(NaryOp::Concat, flat)
+        }
+        P::Unop(Unop::Identity, src) => P::Unop(Unop::Identity, *src),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -179,6 +230,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
         let expected = eval_fn(&f, &[]);
         simplify_wiring(&mut f);
         assert_eq!(eval_fn(&f, &[]), expected);
+        assert!(matches!(f.nodes[2].payload, P::Binop(Binop::Umul, ..)));
     }
 
     #[test]

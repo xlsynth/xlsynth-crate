@@ -18,15 +18,25 @@ assertions, traces or covers use the flat projection to preserve event
 order and instance diagnostics. A caller that already flattened the
 package, including the BX test runner, uses one block graph.
 
-The JIT makes a separate decision for ordinary function invokes. After
-forming maps it visits callees before callers, counting previously expanded
-descendants in the cost. It can inline up to 64 operations at a shared
-callee or 128 at a single site. The number of operations copied at other
-call sites does not affect this decision. Large operand lists have a
-separate limit. Calls that exceed a limit keep their normal calling
-convention. Foreign functions, eventful callees, map and loop bodies, and
-large leaves eligible for result caching stay out of line. CLIF capture
-uses the same decisions. AOT compilation keeps its original call graph.
+The JIT forms maps before expanding eligible static counted loops. Each
+iteration becomes a call with a literal induction value. A shared limit on
+iterations and invariant operands bounds expansion. Calls introduced by
+unrolling can inline larger bodies under a separate limit on the total number
+of nodes and operands copied, including nested iterations. Effectful loops
+keep their original execution and event sites.
+
+Functions are optimized in callee-first order. After inlining selected calls,
+the JIT folds constants, simplifies wiring, indices, slices and arithmetic,
+eliminates common subexpressions and simplifies bitwise operations on packed
+fields. It sizes each eligible function after pruning dead operations. The
+limits for ordinary calls are 64 operations for a shared callee and 128
+for a single use, with a separate bound on operand lists. Foreign functions,
+eventful callees, retained map and loop bodies, and large leaves eligible
+for result caching stay out of line for ordinary calls.
+
+The same local passes run on standalone functions and block graphs. Block
+scheduling retains output, register-write and event roots. CLIF capture
+uses the JIT pipeline. AOT compilation keeps its original call graph.
 
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to

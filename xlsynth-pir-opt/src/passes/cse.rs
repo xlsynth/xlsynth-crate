@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Local common subexpression elimination for pure PIR operations.
+//! Keep calls, events, parameters and all state or port operations distinct.
+
+use super::wiring::redirect_aliases;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Unop};
+use xlsynth_pir::ir_utils::operands;
+
+/// Hash the operation type, opcode and inputs to find candidate matches.
+/// Always compare the complete payload before substituting a value.
+fn fingerprint(node: &Node) -> Option<u64> {
+    let mut h = DefaultHasher::new();
+    node.ty.hash(&mut h);
+    std::mem::discriminant(&node.payload).hash(&mut h);
+    match &node.payload {
+        P::Literal(value) => value.hash(&mut h),
+        P::BitSlice { start, .. } => start.hash(&mut h),
+        P::TupleIndex { index, .. } => index.hash(&mut h),
+        P::Nary(op, _) => op.hash(&mut h),
+        P::Unop(op, _) => std::mem::discriminant(op).hash(&mut h),
+        P::Binop(op, ..) => std::mem::discriminant(op).hash(&mut h),
+        P::ArrayIndex {
+            assumed_in_bounds, ..
+        }
+        | P::ArrayUpdate {
+            assumed_in_bounds, ..
+        } => assumed_in_bounds.hash(&mut h),
+        P::ZeroExt { .. }
+        | P::SignExt { .. }
+        | P::DynamicBitSlice { .. }
+        | P::BitSliceUpdate { .. }
+        | P::Tuple(..)
+        | P::Array(..)
+        | P::ArraySlice { .. }
+        | P::Sel { .. }
+        | P::PrioritySel { .. }
+        | P::OneHot { .. }
+        | P::OneHotSel { .. } => {
+            // Complete payload equality disambiguates any remaining attributes.
+        }
+        _ => return None,
+    }
+    operands(&node.payload).hash(&mut h);
+    Some(h.finish())
+}
+
+/// Forward consumers to the earliest equivalent expression in node order.
+pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
+    let mut seen = HashMap::<u64, NodeRef>::new();
+    redirect_aliases(g, roots, |g, r| {
+        let n = g.get_node(r);
+        if let P::Unop(Unop::Identity, x) = n.payload {
+            return Some(x);
+        }
+        let prior = *seen.entry(fingerprint(n)?).or_insert(r);
+        if prior == r {
+            return None;
+        }
+        let other = g.get_node(prior);
+        (other.ty == n.ty && other.payload == n.payload).then_some(prior)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn match_operations_and_operands_but_never_merge_calls() {
+        let mut f = Parser::new(
+            r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> (bits[4], bits[4], bits[4], bits[8], bits[8]) {
+  x: bits[8] = add(a, b, id=3)
+  y: bits[8] = add(a, b, id=4)
+  left: bits[4] = bit_slice(x, start=1, width=4, id=5)
+  right: bits[4] = bit_slice(y, start=1, width=4, id=6)
+  other: bits[4] = bit_slice(x, start=2, width=4, id=7)
+  first: bits[8] = invoke(x, to_apply=helper, id=8)
+  second: bits[8] = invoke(y, to_apply=helper, id=9)
+  ret out: (bits[4], bits[4], bits[4], bits[8], bits[8]) = tuple(left, right, other, first, second, id=10)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the result tuple")
+        };
+        assert_eq!(v[0], v[1]);
+        assert_ne!(v[0], v[2]);
+        assert_ne!(v[3], v[4]);
+    }
+}

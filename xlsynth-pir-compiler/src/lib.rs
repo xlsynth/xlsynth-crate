@@ -664,11 +664,8 @@ impl PirFunctionCompiler {
         schedule: NodeSchedule,
     ) -> Result<Self, CompilerError> {
         let prepared = optimize_package_for_jit(package, top)?;
-        let (package, top) = match &prepared {
-            Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
-            None => (package, top),
-        };
-        Self::compile_body(package, Body::Function(top), schedule)
+        let top = prepared.get_top_fn().expect("prepared entry");
+        Self::compile_body(Some(&prepared), Body::Function(top), schedule)
     }
 
     /// Share machine-code generation across PIR functions and direct block
@@ -1276,11 +1273,8 @@ pub fn lower_package_to_clif(package: &ir::Package) -> Result<PackageClif, Compi
 /// Uses the JIT's declarations, scratch plan and lowering for every body.
 fn capture_clif(package: Option<&ir::Package>, top: &ir::Fn) -> Result<PackageClif, CompilerError> {
     let prepared = optimize_package_for_jit(package, top)?;
-    let (package, top) = match &prepared {
-        Some(pkg) => (Some(pkg), pkg.get_fn(&top.name).expect("prepared entry")),
-        None => (package, top),
-    };
-    capture_prepared_clif(package, top)
+    let top = prepared.get_top_fn().expect("prepared entry");
+    capture_prepared_clif(Some(&prepared), top)
 }
 
 /// Capture exactly the supplied call graph, including any retained callees.
@@ -8795,7 +8789,8 @@ fn unused(x: bits[17] id=1) -> bits[17] {
 }
 
 fn diff(x: bits[17] id=3) -> bits[17] {
-  ret y: bits[17] = sub(x, x, id=4)
+  one: bits[17] = literal(value=1, id=7)
+  ret y: bits[17] = sub(x, one, id=4)
 }
 
 top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
@@ -8846,7 +8841,7 @@ top fn f(xs: bits[17][3] id=5) -> bits[17][3] {
             r#"package test
 
 fn f(x: bits[17] id=1) -> bits[17] {
-  ret diff: bits[17] = sub(x, x, id=2)
+  ret double: bits[17] = add(x, x, id=2)
 }
 "#,
         );
@@ -8855,9 +8850,9 @@ fn f(x: bits[17] id=1) -> bits[17] {
         cranelift_codegen::verify_function(clif, &settings::Flags::new(settings::builder()))
             .unwrap();
         let block = clif.layout.entry_block().unwrap();
-        // Cranelift can fold x - x to zero during optimization.
+        // PIR preserves x + x. Cranelift can turn it into a shift.
         assert!(clif.layout.block_insts(block).any(|inst| {
-            clif.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Isub
+            clif.dfg.insts[inst].opcode() == cranelift_codegen::ir::Opcode::Iadd
                 && clif.dfg.value_type(clif.dfg.first_result(inst)) == types::I32
         }));
     }

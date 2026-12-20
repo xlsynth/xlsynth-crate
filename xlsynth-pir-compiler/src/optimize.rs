@@ -3,45 +3,48 @@
 //! Coordinate PIR optimizations for function and block JIT compilation.
 //! CLIF capture uses the function pipeline. AOT uses the original functions.
 
+use std::collections::HashMap;
+
 use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{Fn, MemberType, NodePayload, Package, PackageMember};
+use xlsynth_pir::ir::{FileTable, Fn, MemberType, Package, PackageMember};
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
 use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
+use xlsynth_pir_opt::passes::loop_unrolling::LoopUnroller;
+use xlsynth_pir_opt::passes::simplify::optimize_graph;
 use xlsynth_pir_opt::passes::wiring::{simplify_graph_wiring, simplify_wiring};
 
-use crate::{CompilerError, batch, function_inlining};
+use crate::{CompilerError, batch, function_inlining::Inliner};
 
-/// Form maps in the entry function, then inline calls in reachable functions
-/// in callee-first order. Return `None` to use the original package directly.
+/// Prepare an owned callee-first package. A standalone function is a
+/// single-member package and receives the same local optimizations.
 pub(super) fn optimize_package_for_jit(
     package: Option<&Package>,
     top: &Fn,
-) -> Result<Option<Package>, CompilerError> {
-    let Some(pkg) = package else {
-        return Ok(None);
-    };
+) -> Result<Package, CompilerError> {
     let mapped = batch::form_maps(package, top)?;
-    let pkg = mapped.as_ref().unwrap_or(pkg);
-    let functions = reachable_functions_in_dependency_order(pkg, &[&top.name])
-        .map_err(CompilerError::InvalidFunction)?;
-    if !functions.iter().any(|f| {
-        f.nodes
-            .iter()
-            .any(|n| matches!(n.payload, NodePayload::Invoke { .. }))
-    }) {
-        return Ok(mapped);
-    }
-    let mut prepared = Package {
-        name: pkg.name.clone(),
-        file_table: pkg.file_table.clone(),
-        members: functions
-            .into_iter()
-            .map(|f| PackageMember::Function(f.clone()))
-            .collect(),
-        top: Some((top.name.clone(), MemberType::Function)),
+    let mut prepared = if let Some(pkg) = mapped.as_ref().or(package) {
+        let functions = reachable_functions_in_dependency_order(pkg, &[&top.name])
+            .map_err(CompilerError::InvalidFunction)?;
+        Package {
+            name: pkg.name.clone(),
+            file_table: pkg.file_table.clone(),
+            members: functions
+                .into_iter()
+                .map(|f| PackageMember::Function(f.clone()))
+                .collect(),
+            top: Some((top.name.clone(), MemberType::Function)),
+        }
+    } else {
+        Package {
+            name: top.name.clone(),
+            file_table: FileTable::new(),
+            members: vec![PackageMember::Function(top.clone())],
+            top: Some((top.name.clone(), MemberType::Function)),
+        }
     };
-    function_inlining::inline_calls(&mut prepared, &mut [], None)?;
-    Ok(Some(prepared))
+    optimize_program(&mut prepared, &mut [], None)?;
+    Ok(prepared)
 }
 
 /// Simplify wiring and inline ordinary calls across the block hierarchy.
@@ -70,5 +73,224 @@ pub(super) fn optimize_block_graphs_for_jit(
     for child in retained.iter_mut() {
         simplify_graph_wiring(&mut child.graph, &mut child.results);
     }
-    function_inlining::inline_calls(package, retained, Some(top))
+    optimize_program(package, retained, Some(top))
+}
+
+// Keep static iteration expansion bounded across all bodies in a compilation.
+// The inliner separately bounds copies of the optimized iteration bodies.
+const MAX_ITERATIONS: usize = 65_536;
+const MAX_INVARIANT_OPERANDS: usize = 1 << 20;
+
+/// Collect pure functions in callee-first order. A call with an unused result
+/// can still produce an event, including in a map or loop body.
+fn optimize_program(
+    package: &mut Package,
+    retained: &mut [BlockEvalGraph],
+    mut top: Option<&mut BlockEvalGraph>,
+) -> Result<(), CompilerError> {
+    let mut last_id = package
+        .members
+        .iter()
+        .map(PackageMember::graph)
+        .chain(retained.iter().chain(top.as_deref()).map(|b| &b.graph))
+        .flat_map(|g| &g.nodes)
+        .map(|n| n.text_id)
+        .max()
+        .unwrap_or(0);
+    let mut loops = LoopUnroller::new(MAX_ITERATIONS, MAX_INVARIANT_OPERANDS);
+    let mut pure = HashMap::<&str, &Fn>::new();
+    let mut eligible = Vec::new();
+    for member in &mut package.members {
+        let PackageMember::Function(f) = member else {
+            continue;
+        };
+        let can_copy = f.ffi_proto().is_none()
+            && !f.nodes.iter().any(|n| {
+                n.payload.is_side_effecting()
+                    || n.payload
+                        .callee_name()
+                        .is_some_and(|name| !pure.contains_key(name))
+            });
+        loops
+            .unroll(
+                &mut f.graph,
+                &mut f.params,
+                f.ret_node_ref.as_mut_slice(),
+                &mut last_id,
+                |name| pure.get(name).copied(),
+            )
+            .map_err(CompilerError::InvalidFunction)?;
+        eligible.push(can_copy);
+        if can_copy {
+            pure.insert(&f.name, f);
+        }
+    }
+    for block in retained.iter_mut().chain(top.as_deref_mut()) {
+        loops
+            .unroll(
+                &mut block.graph,
+                &mut block.params,
+                &mut block.results,
+                &mut last_id,
+                |name| pure.get(name).copied(),
+            )
+            .map_err(CompilerError::InvalidFunction)?;
+    }
+    let graphs = package
+        .members
+        .iter()
+        .map(PackageMember::graph)
+        .chain(retained.iter().chain(top.as_deref()).map(|b| &b.graph));
+    let mut inliner = Inliner::new(graphs, loops.into_call_ids(), last_id);
+    let functions = package
+        .members
+        .iter_mut()
+        .filter_map(|member| match member {
+            PackageMember::Function(f) => Some(f),
+            _ => None,
+        });
+    for (f, can_copy) in functions.zip(eligible) {
+        // Optimize once after expanding callees, before pricing this body.
+        if can_copy {
+            inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
+        }
+        optimize_graph(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            &mut inliner.last_id,
+        );
+        if can_copy && f.ret_node_ref.is_some() {
+            *f = remove_dead_nodes(f);
+            inliner.consider(f);
+        }
+    }
+    // Block scheduling prunes dead operations while keeping register writes,
+    // effects and the ordered list of results as independent roots.
+    for block in retained.iter_mut().chain(top) {
+        inliner.rewrite(&mut block.graph, &mut block.params, &mut block.results)?;
+        optimize_graph(
+            &mut block.graph,
+            &mut block.params,
+            &mut block.results,
+            &mut inliner.last_id,
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir::NodePayload as P;
+    use xlsynth_pir::ir_parser::Parser;
+    use xlsynth_pir::ir_verify::verify_package;
+
+    #[test]
+    fn simplify_standalone_and_packaged_leaves_without_editing_the_input() {
+        let pkg = Parser::new(
+            r#"package leaf
+top fn f(x: bits[17] id=1) -> bits[17] {
+  ret diff: bits[17] = sub(x, x, id=2)
+}"#,
+        )
+        .parse_and_verify_package()
+        .unwrap();
+        let input = pkg.get_top_fn().unwrap();
+        for package in [None, Some(&pkg)] {
+            let compiled = optimize_package_for_jit(package, input).unwrap();
+            let f = compiled.get_top_fn().unwrap();
+            assert_eq!(
+                f.get_node(f.ret_node_ref.unwrap()).payload,
+                P::Literal(xlsynth_pir::IrValue::make_ubits(17, 0).unwrap())
+            );
+            assert_eq!(f.params.len(), 1);
+            verify_package(&compiled).unwrap();
+        }
+        assert!(matches!(
+            input.get_node(input.ret_node_ref.unwrap()).payload,
+            P::Binop(..)
+        ));
+    }
+
+    #[test]
+    fn inline_only_expanded_calls_to_a_large_shared_body() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // The inner loop expands to 40 literal/add pairs. The ordinary call
+        // to its enclosing function should retain the shared-call limit.
+        let mut package = Parser::new(
+            r#"package loops
+fn step(i: bits[8] id=1, carry: bits[8] id=2) -> bits[8] {
+  ret sum: bits[8] = add(carry, i, id=3)
+}
+fn body(i: bits[8] id=4, carry: bits[8] id=5) -> bits[8] {
+  init: bits[8] = add(i, carry, id=6)
+  ret inner: bits[8] = counted_for(init, trip_count=40, stride=1, body=step, id=7)
+}
+top fn f(x: bits[8] id=8) -> bits[8] {
+  ordinary: bits[8] = invoke(x, x, to_apply=body, id=9)
+  ret outer: bits[8] = counted_for(ordinary, trip_count=2, stride=1, body=body, id=10)
+}"#,
+        )
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+        optimize_program(&mut package, &mut [], None)?;
+        verify_package(&package)?;
+        let top = package.get_top_fn().unwrap();
+        let calls: Vec<_> = top
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.payload {
+                P::Invoke { to_apply, .. } => Some((n.text_id, to_apply.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec![(9, "body")]);
+        assert!(
+            !top.nodes
+                .iter()
+                .any(|n| matches!(n.payload, P::CountedFor { .. }))
+        );
+        // Each inner loop keeps the 39 nonzero increments. Only the
+        // second outer iteration has a nonzero initial increment.
+        assert_eq!(
+            top.nodes
+                .iter()
+                .filter(|n| matches!(n.payload, P::Binop(xlsynth_pir::ir::Binop::Add, ..)))
+                .count(),
+            2 * 39 + 1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nested_copy_budget_retains_calls_to_large_expanded_body()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut package = Parser::new(
+            r#"package loops
+fn step(i: bits[16] id=1, carry: bits[16] id=2) -> bits[16] {
+  ret sum: bits[16] = add(carry, i, id=3)
+}
+fn body(i: bits[16] id=4, carry: bits[16] id=5) -> bits[16] {
+  ret inner: bits[16] = counted_for(carry, trip_count=1024, stride=1, body=step, id=6)
+}
+top fn f(x: bits[16] id=7) -> bits[16] {
+  ret outer: bits[16] = counted_for(x, trip_count=1024, stride=1, body=body, id=8)
+}"#,
+        )
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+        optimize_program(&mut package, &mut [], None)?;
+        verify_package(&package)?;
+        let top = package.get_top_fn().unwrap();
+        assert_eq!(
+            top.nodes
+                .iter()
+                .filter(|n| matches!(&n.payload,P::Invoke{ to_apply, .. } if to_apply=="body"))
+                .count(),
+            1024
+        );
+        assert!(top.nodes.len() < 3000);
+        Ok(())
+    }
 }
