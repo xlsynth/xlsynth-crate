@@ -100,6 +100,9 @@ A function used by both a map and an ordinary invoke has one checked
 signature for both calls. Callers that must propagate a checked status also
 use this convention.
 
+See [Native calling conventions](docs/internal_abi.md) for the argument order,
+optional buffers, return values and example signatures.
+
 ## Event identity and ordering
 
 A retained block receives a 32-bit base index when its subtree contains

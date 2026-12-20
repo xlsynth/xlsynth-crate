@@ -76,9 +76,9 @@ enum NodeSchedule {
     /// Among nodes whose operands are ready, prefer those that free scalar
     /// temporaries to reduce register pressure.
     PressureAware,
-    /// Follow [`xlsynth_pir::ir_eval::evaluation_order`] so a compiled clock
-    /// reports traces and failures in the same sequence as an interpreted
-    /// clock, even across independent calls whose return values are unused.
+    /// Follow [`xlsynth_pir::ir_eval::evaluation_order`] within each optimized
+    /// body. Rewrites can renumber nodes and retained calls group events, so
+    /// independent events can differ in order from the flat interpreter.
     Interpreter,
 }
 

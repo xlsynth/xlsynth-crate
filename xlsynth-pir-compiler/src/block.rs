@@ -10,6 +10,15 @@
 //! [`BlockContinuation`] reuses native storage across edges. Both paths
 //! support assertion, trace and cover events. Per-node observers are
 //! available through the PIR interpreter.
+//!
+//! # Event ordering
+//!
+//! Within an edge, token and data dependencies determine the required
+//! event order. Subject to collection and masking options, execution
+//! preserves which events fire and how many times each fires. Independent
+//! events can appear in a different order from the flat interpreter. For
+//! example, if two independent assertions fail on one edge, both failures
+//! are reported, but either can appear first.
 
 mod block_inlining;
 mod prepared;
@@ -254,7 +263,9 @@ impl CompiledBlock {
         Ok(self.plan.initial_state(init)?)
     }
 
-    /// Executes one edge, collecting all traces and covers.
+    /// Executes one edge, collecting all traces and covers. Events respect
+    /// token and data dependencies. The relative order of independent
+    /// events, including assertion failures, is unspecified.
     pub fn step(
         &self,
         state: &BlockState,
@@ -263,8 +274,9 @@ impl CompiledBlock {
         self.step_with_options(state, inputs, ExecutionOptions::collect_all())
     }
 
-    /// Executes one edge with configurable observations. Assertion
-    /// failures are always checked before register writes are resolved.
+    /// Executes one edge with configurable observations and the event
+    /// ordering of [`Self::step`]. Assertion failures are always checked
+    /// before register writes are resolved.
     pub fn step_with_options(
         &self,
         state: &BlockState,
