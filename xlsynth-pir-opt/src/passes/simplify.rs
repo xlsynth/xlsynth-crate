@@ -3,7 +3,7 @@
 //! Local rewrites after unrolling and inlining. No changes to call policy,
 //! event ordering, or the identity and order of graph input/result slots.
 
-use super::{bitwise_simplification, cse, wiring};
+use super::{bitwise_simplification, cse, dce, wiring};
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::operands;
@@ -270,13 +270,11 @@ fn simplify_node(g: &NodeGraph, n: NodeRef) -> Option<P> {
             if let Some(i) = get_literal_index(g, *selector) {
                 return cases.get(i).copied().or(*default).map(make_identity);
             }
-            // Equal bit literals can have distinct node IDs before CSE.
-            // Avoid recursively comparing aggregate literals.
+            // CSE makes equal expressions share a reference by the next round.
             let (&first, rest) = cases.split_first()?;
-            let value = match_literal_bits(g, first);
             rest.iter()
                 .chain(default)
-                .all(|&r| r == first || (value.is_some() && match_literal_bits(g, r) == value))
+                .all(|&r| r == first)
                 .then_some(make_identity(first))
         }
         P::PrioritySel {
@@ -412,27 +410,32 @@ fn simplify_node(g: &NodeGraph, n: NodeRef) -> Option<P> {
 
 /// Propagate literal operands and aliases before simplifying any newly
 /// exposed wiring, including concatenations and tuple projections.
-fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) {
-    wiring::redirect_aliases(g, roots, |g, r| {
-        if let Some(p) = simplify_node(g, r) {
+fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
+    let mut changed = false;
+    let redirected = wiring::redirect_aliases(g, roots, |g, r| {
+        if let Some(p) = simplify_node(g, r)
+            && p != g.nodes[r.index].payload
+        {
             g.nodes[r.index].replace_payload(p);
+            changed = true;
         }
         if let P::Unop(Unop::Identity, src) = g.get_node(r).payload {
             return Some(src);
         }
         if let Some(value) = fold_literal_node(g, g.get_node(r)) {
             g.nodes[r.index].replace_payload(P::Literal(value));
+            changed = true;
         }
         None
     });
-    wiring::simplify_graph_wiring(g, roots);
+    changed || redirected
 }
 
-/// Simplify one verified function or block graph in dependency order.
+/// Simplify a verified function or block graph to a fixed point.
 /// Remap `params` and `roots` in place, advancing the caller's largest node
 /// ID for new bitwise operations. A graph with forward references is left
-/// unchanged to avoid reordering independent events. Remove dead nodes
-/// separately once all external uses are known.
+/// unchanged to avoid reordering independent events. Supply every external
+/// result slot, including register writes, so dead nodes can be removed.
 pub fn optimize_graph(
     g: &mut NodeGraph,
     params: &mut [NodeRef],
@@ -447,9 +450,18 @@ pub fn optimize_graph(
         max_id = max_id.max(node.text_id);
     }
     *last_id = max_id;
-    fold_and_simplify(g, roots);
-    cse::eliminate(g, roots);
-    bitwise_simplification::simplify(g, params, roots, last_id);
+    // Keep a single expansion limit across all rounds.
+    let max_nodes = g.nodes.len().saturating_mul(2);
+    loop {
+        let mut changed = fold_and_simplify(g, roots);
+        changed |= wiring::simplify_graph_wiring(g, roots);
+        changed |= cse::eliminate(g, roots);
+        changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
+        changed |= dce::remove_dead_graph_nodes(g, params, roots);
+        if !changed {
+            break;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -471,6 +483,57 @@ mod tests {
             assert_eq!(eval_fn(&original, inputs), eval_fn(&f, inputs));
         }
         f
+    }
+
+    #[test]
+    fn keep_simplifying_when_only_the_operand_order_changes() {
+        // The first round only orders the operands. The next removes the
+        // repeated a and shares the OR. Only then can sub fold to zero.
+        let f = optimized(
+            r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> bits[8] {
+  x: bits[8] = or(a, b, a, id=3)
+  y: bits[8] = or(a, b, id=4)
+  ret difference: bits[8] = sub(x, y, id=5)
+}"#,
+            &[vec![
+                IrValue::make_ubits(8, 5).unwrap(),
+                IrValue::make_ubits(8, 12).unwrap(),
+            ]],
+        );
+        assert!(is_zero(&f, f.ret_node_ref.unwrap()));
+        // Only the sentinel, both parameters and the literal remain.
+        assert_eq!(f.nodes.len(), 4);
+    }
+
+    #[test]
+    fn preserve_duplicate_results_and_event_order_across_compaction() {
+        let mut f = Parser::new(
+            r#"fn f(x: bits[1] id=1, unused: bits[1] id=2) -> bits[1] {
+  dead: bits[1] = neg(x, id=3)
+  condition: bits[1] = not(x, id=4)
+  first: () = cover(condition, label="first", id=5)
+  call: bits[1] = invoke(x, to_apply=helper, id=6)
+  second: () = cover(x, label="second", id=7)
+  ret out: bits[1] = identity(condition, id=8)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let ret = f.ret_node_ref.unwrap();
+        let mut results = [ret, f.params[0], ret];
+        let mut id = 8;
+        optimize_graph(&mut f.graph, &mut f.params, &mut results, &mut id);
+        let ids = f
+            .nodes
+            .iter()
+            .skip(1)
+            .map(|n| n.text_id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [1, 2, 4, 5, 6, 7]);
+        assert_eq!(results.map(|r| f.get_node(r).text_id), [4, 1, 4]);
+        assert!(
+            matches!(f.nodes[4].payload, P::Cover { predicate, .. } if predicate == results[0])
+        );
     }
 
     #[test]
@@ -497,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn select_of_equal_nonzero_literals_folds_before_cse() {
+    fn select_of_equal_nonzero_literals_folds_after_cse() {
         let f = optimized(
             r#"fn f(s: bits[1] id=1) -> bits[8] {
   a: bits[8] = literal(value=42, id=2)

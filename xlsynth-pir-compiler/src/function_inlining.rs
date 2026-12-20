@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use xlsynth_pir::block_invoke_inline::append_callee_body;
 use xlsynth_pir::ir::{Fn, Node, NodeGraph, NodePayload as P, NodeRef};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
-use xlsynth_pir_opt::passes::wiring::simplify_graph_wiring;
 
 use crate::{CompilerError, batch};
 
@@ -130,7 +129,7 @@ impl<'a> Inliner<'a> {
         .then_some(c.function)
     }
 
-    /// Splice in program order and forward newly exposed tuple projections.
+    /// Splice selected calls in program order before local optimization.
     pub(super) fn inline_calls(
         &mut self,
         graph: &mut NodeGraph,
@@ -173,7 +172,6 @@ impl<'a> Inliner<'a> {
         for r in params.iter_mut().chain(results.iter_mut()) {
             *r = aliases[r.index];
         }
-        simplify_graph_wiring(graph, results);
         Ok(())
     }
 }

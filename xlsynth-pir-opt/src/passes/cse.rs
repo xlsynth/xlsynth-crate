@@ -10,18 +10,17 @@ use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Unop};
 use xlsynth_pir::ir_utils::operands;
 
 /// Order operands by node index after earlier aliases have been resolved.
-fn canonicalize_commutative_operands(payload: &mut P) {
+fn canonicalize_commutative_operands(payload: &mut P) -> bool {
     match payload {
         P::Binop(op, lhs, rhs) if op.is_commutative() && lhs.index > rhs.index => {
             std::mem::swap(lhs, rhs);
         }
-        P::Nary(op, args) if op.is_commutative() => {
+        P::Nary(op, args) if op.is_commutative() && !args.is_sorted_by_key(|r| r.index) => {
             args.sort_unstable_by_key(|r| r.index);
         }
-        _ => {
-            // Preserve ordered operands and already canonical pairs.
-        }
+        _ => return false,
     }
+    true
 }
 
 /// Hash the operation type, opcode and inputs to find candidate matches.
@@ -63,10 +62,11 @@ fn compute_fingerprint(node: &Node) -> Option<u64> {
 }
 
 /// Forward consumers to the earliest equivalent expression in node order.
-pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
+pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
     let mut seen = HashMap::<u64, NodeRef>::new();
-    redirect_aliases(g, roots, |g, r| {
-        canonicalize_commutative_operands(&mut g.get_node_mut(r).payload);
+    let mut reordered = false;
+    let redirected = redirect_aliases(g, roots, |g, r| {
+        reordered |= canonicalize_commutative_operands(&mut g.get_node_mut(r).payload);
         let n = g.get_node(r);
         if let P::Unop(Unop::Identity, x) = n.payload {
             return Some(x);
@@ -78,6 +78,7 @@ pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
         let other = g.get_node(prior);
         (other.ty == n.ty && other.payload == n.payload).then_some(prior)
     });
+    reordered || redirected
 }
 
 #[cfg(test)]

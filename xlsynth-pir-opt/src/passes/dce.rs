@@ -1,13 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Dead-code elimination utilities for XLS IR functions.
+//! Dead-code elimination utilities for PIR functions and dependency-ordered
+//! graphs.
 
 use std::collections::HashSet;
 
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package};
-use xlsynth_pir::ir_utils::{direct_function_references, is_observable_effect_root};
-use xlsynth_pir::live_graph::{compact_function, live_function_nodes};
+use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload, NodeRef, Package};
+use xlsynth_pir::ir_utils::{
+    direct_function_references, is_observable_effect_root, remap_payload_with,
+};
+use xlsynth_pir::live_graph::{compact_function, live_function_nodes, live_nodes};
+
+/// Prune a dependency-ordered function or block graph in place. Keep
+/// events in their original order and preserve every interface slot,
+/// including unused parameters and repeated results.
+pub(super) fn remove_dead_graph_nodes(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+) -> bool {
+    let effects = g.nodes.iter().enumerate().filter_map(|(index, node)| {
+        is_observable_effect_root(&node.payload).then_some(NodeRef { index })
+    });
+    let live = live_nodes(g, params.iter().chain(roots.iter()).copied().chain(effects));
+    // Slot zero is the reserved Nil sentinel.
+    let Some(first_dead) = (1..live.len()).find(|&i| !live[i]) else {
+        return false;
+    };
+    let mut mapping = g.node_refs();
+    let mut next = first_dead;
+    for i in first_dead..live.len() {
+        if live[i] {
+            // All operands precede their users, so their new indices are known.
+            let node = &mut g.nodes[i];
+            node.payload = remap_payload_with(&node.payload, |(_, r)| mapping[r.index]);
+            mapping[i] = NodeRef { index: next };
+            g.nodes.swap(i, next);
+            next += 1;
+        }
+    }
+    g.nodes.truncate(next);
+    for r in params.iter_mut().chain(roots) {
+        *r = mapping[r.index];
+    }
+    true
+}
 
 /// Returns a list of nodes that are not required by the return value or any
 /// observable effect root.

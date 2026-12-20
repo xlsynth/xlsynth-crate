@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{FileTable, Fn, MemberType, Package, PackageMember};
-use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
 use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::optimize_graph;
@@ -149,7 +148,7 @@ fn optimize_program(
         if inliner.is_batch_body(f) {
             continue;
         }
-        // Optimize once after expanding callees, before pricing this body.
+        // Reach a local fixed point before sizing this body for its callers.
         if can_copy {
             inliner.inline_calls(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
         }
@@ -160,12 +159,10 @@ fn optimize_program(
             &mut inliner.last_id,
         );
         if can_copy && f.ret_node_ref.is_some() {
-            *f = remove_dead_nodes(f);
             inliner.consider_callee(f);
         }
     }
-    // Block scheduling prunes dead operations while keeping register writes,
-    // effects and the ordered list of results as independent roots.
+    // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
         inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
         optimize_graph(
@@ -210,6 +207,38 @@ top fn f(x: bits[17] id=1) -> bits[17] {
             input.get_node(input.ret_node_ref.unwrap()).payload,
             P::Binop(..)
         ));
+    }
+
+    #[test]
+    fn size_callee_after_simplification_reaches_a_fixed_point()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The unrolled sum exceeds the single-use limit. CSE exposes the
+        // zero difference, then DCE removes the sum before inlining body.
+        let mut package = Parser::new(
+            r#"package loops
+fn step(i: bits[16] id=1, carry: bits[16] id=2) -> bits[16] {
+  ret sum: bits[16] = add(carry, i, id=3)
+}
+fn body(x: bits[16] id=4) -> bits[16] {
+  sum: bits[16] = counted_for(x, trip_count=150, stride=1, body=step, id=5)
+  lhs: bits[16] = add(x, sum, id=6)
+  rhs: bits[16] = add(sum, x, id=7)
+  ret difference: bits[16] = sub(lhs, rhs, id=8)
+}
+top fn main(x: bits[16] id=9) -> bits[16] {
+  ret result: bits[16] = invoke(x, to_apply=body, id=10)
+}"#,
+        )
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+        optimize_program(&mut package, &mut [], None)?;
+        verify_package(&package)?;
+        let f = package.get_top_fn().unwrap();
+        let P::Literal(value) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the simplified callee to be inlined")
+        };
+        assert!(value.bits_equals_u64_value(0));
+        Ok(())
     }
 
     #[test]

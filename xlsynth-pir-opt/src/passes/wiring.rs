@@ -75,7 +75,8 @@ pub(super) fn redirect_aliases(
     g: &mut NodeGraph,
     roots: &mut [NodeRef],
     mut rewrite: impl FnMut(&mut NodeGraph, NodeRef) -> Option<NodeRef>,
-) {
+) -> bool {
+    let mut changed = false;
     let mut aliases = g.node_refs();
     for index in 0..g.nodes.len() {
         let node = &mut g.nodes[index];
@@ -87,12 +88,14 @@ pub(super) fn redirect_aliases(
             _ => node.payload = remap_payload_with(&node.payload, |(_, r)| aliases[r.index]),
         }
         if let Some(replacement) = rewrite(g, NodeRef { index }) {
+            changed = true;
             aliases[index] = replacement;
         }
     }
     for root in roots {
         *root = aliases[root.index];
     }
+    changed
 }
 
 /// A slice covering its entire operand needs no native instruction.
@@ -114,23 +117,29 @@ pub fn simplify_wiring(f: &mut Fn) {
 }
 
 /// Specialize wiring and redirect every external use of an eliminated alias.
-/// References in `roots` are updated without changing their order.
-pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
+/// Return whether a payload was changed or an alias was found.
+pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
     let Some(uses) = compute_live_use_counts(f, roots) else {
-        return;
+        return false;
     };
-    redirect_aliases(f, roots, |f, n| {
+    let mut changed = false;
+    let redirected = redirect_aliases(f, roots, |f, n| {
         if let Some(simplified) = simplify_wiring_node(f, n, &uses) {
             if let P::Unop(Unop::Identity, src) = simplified {
                 return Some(src);
             }
-            f.nodes[n.index].replace_payload(simplified);
+            if simplified != f.nodes[n.index].payload {
+                f.nodes[n.index].replace_payload(simplified);
+                changed = true;
+            }
         }
         if let Some(literal) = fold_wiring_literal(f, n) {
             f.nodes[n.index].replace_payload(P::Literal(literal));
+            changed = true;
         }
         None
     });
+    changed || redirected
 }
 
 /// Find a simpler expression for a single remapped wiring operation.

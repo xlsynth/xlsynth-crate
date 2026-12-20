@@ -26,9 +26,10 @@ already eligible for bit-sliced map kernels retain their PIR so scalar
 rewrites cannot undo batch selection.
 
 Functions are optimized in callee-first order. After inlining selected calls,
-the JIT folds constants, simplifies wiring, indices, slices and arithmetic,
-eliminates common subexpressions and simplifies bitwise operations on packed
-fields. It sizes each eligible function after pruning dead operations.
+the JIT repeats constant folding, arithmetic and wiring simplification,
+common subexpression elimination, bitwise simplification and dead-code
+elimination until the graph stops changing. It then sizes the optimized
+body for inlining into its callers. Inlining itself runs once per body.
 Foreign functions and eventful callees stay out of line.
 
 The normal inlining limits are 64 operations for shared functions and 128

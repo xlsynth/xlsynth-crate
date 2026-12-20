@@ -97,21 +97,24 @@ pub(super) fn simplify(
     params: &mut [NodeRef],
     roots: &mut [NodeRef],
     last_id: &mut usize,
-) {
+    max_nodes: usize,
+) -> bool {
     if !g
         .nodes
         .iter()
         .any(|n| match_bitwise_nary(&n.payload).is_some())
     {
-        return;
+        return false;
     }
     let Some(mut use_counts) = compute_live_use_counts(g, roots) else {
-        return;
+        return false;
     };
     let mut plans = vec![0; g.nodes.len()];
-    // At most double the number of nodes, even for highly shared inputs.
-    let mut space = g.nodes.len().min(usize::MAX - *last_id);
-    let mut changed = false;
+    let mut space = max_nodes
+        .saturating_sub(g.nodes.len())
+        .min(usize::MAX - *last_id);
+    let initial_space = space;
+    let mut flattened = false;
     // Walk from roots to leaves. A child consumed here is never expanded
     // twice, including diamond graphs and very long reduction chains.
     for i in (0..g.nodes.len()).rev() {
@@ -137,14 +140,14 @@ pub(super) fn simplify(
         if let Some(n) = match_aligned_concats(g, &flat, space) {
             plans[i] = n;
             space -= n;
-            changed = true;
         }
         if flat != args {
+            flattened = true;
             g.nodes[i].replace_payload(P::Nary(op, flat));
         }
     }
-    if !changed {
-        return;
+    if space == initial_space {
+        return flattened;
     }
     let mut mapping = g.node_refs();
     let old = std::mem::take(&mut g.nodes);
@@ -166,6 +169,7 @@ pub(super) fn simplify(
     for r in params.iter_mut().chain(roots) {
         *r = mapping[r.index];
     }
+    true
 }
 
 #[cfg(test)]
@@ -182,6 +186,7 @@ mod tests {
             &mut f.params,
             f.ret_node_ref.as_mut_slice(),
             &mut id,
+            usize::MAX,
         );
         for i in 0..64 {
             let inputs = [i, i * 31 % 64, i ^ 42].map(|x| IrValue::make_ubits(6, x).unwrap());
@@ -234,6 +239,7 @@ mod tests {
             &mut f.params,
             f.ret_node_ref.as_mut_slice(),
             &mut id,
+            usize::MAX,
         );
         assert_eq!(id, usize::MAX);
         assert!(matches!(
