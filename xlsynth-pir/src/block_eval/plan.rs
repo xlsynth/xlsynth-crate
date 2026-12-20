@@ -538,7 +538,15 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
                 .any(|n| matches!(&n.payload, NodePayload::Param)
                     || matches!(&n.payload, NodePayload::Tuple(args) if !args.is_empty()))
         );
-        assert_eq!(cycle.results, [q, x]);
+        // The projected port and register read refer to the original sources
+        // through identity nodes until the caller simplifies the wiring.
+        assert_eq!(cycle.results.len(), 2);
+        for (&result, source) in cycle.results.iter().zip([q, x]) {
+            assert_eq!(
+                cycle.get_node(result).payload,
+                NodePayload::Unop(crate::ir::Unop::Identity, source)
+            );
+        }
         assert_eq!(plan.register_write_samples().collect::<Vec<_>>(), [(q, 1)]);
         Ok(())
     }
