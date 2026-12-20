@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,9 @@ use clap::{Arg, ArgAction, ArgMatches, Command, value_parser};
 use xlsynth::dslx;
 use xlsynth_bx::invariant_prover::{
     InvariantMode, InvariantResult, InvariantSelection, InvariantTactic, check_invariant_suite,
+};
+use xlsynth_bx::reset_analysis::{
+    ResetAnalysisOptions, ResetDecision, ResetReport, RewriteTarget, analyze_resets,
 };
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, CompiledFile, ImportOptions, QuickCheckOptions, ResetBehavior,
@@ -344,22 +348,41 @@ pub fn bx2ir_command() -> Command {
         )
 }
 
+fn validity_args(command: Command) -> Command {
+    add_bx_source_args(command)
+        .arg(
+            Arg::new("top")
+                .long("top")
+                .value_name("BLOCK")
+                .help("Select the block to check"),
+        )
+        .arg(crate::solver_arg_with_toolchain(
+            "SMT solver for the validity proof",
+            false,
+        ))
+}
+
 pub fn bx_prove_validity_command() -> Command {
-    let command = add_bx_source_args(
+    let command = validity_args(
         Command::new("bx-prove-validity")
             .about("Checks observable output agreement by k-induction or bounded model checking"),
-    )
-    .arg(
-        Arg::new("top")
-            .long("top")
-            .value_name("BLOCK")
-            .help("Select the block whose validity contract to check"),
-    )
-    .arg(crate::solver_arg_with_toolchain(
-        "SMT solver for the validity proof",
-        false,
-    ));
+    );
     invariant_args(command)
+}
+
+pub fn bx_analyze_resets_command() -> Command {
+    let command = Command::new("bx-analyze-resets")
+        .about("Reports synchronous register resets proved removable together");
+    validity_args(command)
+        .arg(max_depth_arg().help("Maximum induction depth per trial and final BX comparison"))
+        .arg(time_limit_arg())
+        .arg(
+            Arg::new("bx-out")
+                .long("bx-out")
+                .value_name("NEW_FILE")
+                .value_parser(value_parser!(PathBuf))
+                .help("Write a verified BX copy with the proved reset initializers removed (default: report only)"),
+        )
 }
 
 pub fn bx_prove_quickcheck_command() -> Command {
@@ -434,15 +457,17 @@ fn invariant_args(command: Command) -> Command {
                 .default_value("induction")
                 .help("Prove an unbounded invariant or check a bounded prefix"),
         )
-        .arg(
-            Arg::new("max-depth")
-                .long("max-depth")
-                .value_name("K")
-                .default_value("16")
-                .value_parser(value_parser!(NonZeroUsize))
-                .help("Maximum induction depth or number of sampled cycles in BMC mode"),
-        )
+        .arg(max_depth_arg())
         .arg(time_limit_arg())
+}
+
+fn max_depth_arg() -> Arg {
+    Arg::new("max-depth")
+        .long("max-depth")
+        .value_name("K")
+        .default_value("16")
+        .value_parser(value_parser!(NonZeroUsize))
+        .help("Maximum induction depth or number of sampled cycles in BMC mode")
 }
 
 /// Define the Lean exporter CLI, with mutually exclusive DSLX and IR link
@@ -539,6 +564,21 @@ fn with_bx_input<T>(
     with_bx_source(matches, config, link, run)
 }
 
+/// The file's directory follows the configured import search roots.
+fn bx_search_paths(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    path: &Path,
+) -> Vec<PathBuf> {
+    let mut paths = get_dslx_search_paths(matches, config);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !paths.iter().any(|p| p == parent)
+    {
+        paths.push(parent.to_path_buf());
+    }
+    paths
+}
+
 fn with_bx_source<T>(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
@@ -567,12 +607,7 @@ fn with_bx_source<T>(
             .unwrap_or("design");
         empty_package(name)
     };
-    let mut paths = get_dslx_search_paths(matches, config);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !paths.iter().any(|p| p == parent)
-    {
-        paths.push(parent.to_path_buf());
-    }
+    let paths = bx_search_paths(matches, config, path);
     let stdlib = get_dslx_stdlib_path(matches, config);
     let imports = ImportOptions {
         dslx_stdlib_path: stdlib.as_deref().map(Path::new),
@@ -785,13 +820,18 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
     Ok(())
 }
 
+/// BX testing and formal checks model only synchronous reset edges.
+fn synchronous_reset(matches: &ArgMatches) -> ResetBehavior {
+    ResetBehavior {
+        active_low: matches.get_flag("reset-active-low"),
+        asynchronous: false,
+    }
+}
+
 /// Runs each unit test in the input file and reports all assertion failures.
 pub fn bx_test(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     with_bx_input(matches, config, |input| {
-        let reset = ResetBehavior {
-            active_low: matches.get_flag("reset-active-low"),
-            asynchronous: false,
-        };
+        let reset = synchronous_reset(matches);
         let defaults = BxTestOptions::default();
         let backend = |flag| {
             matches
@@ -911,10 +951,7 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             &input.source,
             input.path,
             input.package,
-            ResetBehavior {
-                active_low: matches.get_flag("reset-active-low"),
-                asynchronous: false,
-            },
+            synchronous_reset(matches),
             &input.imports,
             input.warnings_as_errors,
             matches.get_one::<String>("top").map(String::as_str),
@@ -931,6 +968,107 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
     })
 }
 
+/// Publish only a complete file. Never replace the input, an import, a link
+/// or an existing destination, even if it appeared while the solver ran.
+fn write_new_bx(path: &Path, source: &str) -> Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(source.as_bytes())?;
+    file.persist_noclobber(path)?;
+    Ok(())
+}
+
+/// Print the complete report before failing on any inconclusive trials.
+fn report_reset_analysis(report: &ResetReport) -> Result<()> {
+    write_stdout_line(&format!("reset analysis: {}", report.block));
+    let mut open = 0;
+    let mut trial_context = "";
+    for register in &report.registers {
+        let decision = match &register.decision {
+            ResetDecision::Removable => {
+                trial_context = " with earlier removals";
+                "removable"
+            }
+            ResetDecision::Counterexample => &format!("keep (counterexample{trial_context})"),
+            ResetDecision::Inconclusive { reason } => {
+                open += 1;
+                &format!("keep (inconclusive{trial_context}: {reason})")
+            }
+        };
+        write_stdout_line(&format!(
+            "  {} [{}]: {decision}",
+            register.name, register.bits
+        ));
+    }
+    let proof = report
+        .proof_depth
+        .map(|k| format!(" (proved together at k={k})"))
+        .unwrap_or_default();
+    write_stdout_line(&format!(
+        "{} of {} reset bits removable{proof}",
+        report.removable_bits(),
+        report.total_bits()
+    ));
+    if open > 0 {
+        bail!("reset analysis incomplete: {open} inconclusive");
+    }
+    Ok(())
+}
+
+/// Analyze one block, then optionally publish the verified source copy.
+pub fn bx_analyze_resets(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
+    let output = matches.get_one::<PathBuf>("bx-out");
+    if let Some(path) = output
+        && path.symlink_metadata().is_ok()
+    {
+        bail!(
+            "--bx-out requires a new file; '{}' already exists",
+            path.display()
+        );
+    }
+    let prover = bx_prover(matches)?;
+    with_bx_input(matches, config, |input| {
+        let paths = output
+            .map(|path| bx_search_paths(matches, config, path))
+            .unwrap_or_default();
+        let options = ResetAnalysisOptions {
+            top: matches.get_one::<String>("top").map(String::as_str),
+            reset: synchronous_reset(matches),
+            max_depth: *matches
+                .get_one::<NonZeroUsize>("max-depth")
+                .expect("default depth"),
+            warnings_as_errors: input.warnings_as_errors,
+            rewrite: output.map(|path| RewriteTarget {
+                path,
+                imports: ImportOptions {
+                    dslx_stdlib_path: input.imports.dslx_stdlib_path,
+                    additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
+                },
+            }),
+        };
+        let report = analyze_resets(
+            &input.source,
+            input.path,
+            input.package,
+            &input.imports,
+            options,
+            prover.as_ref(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        report_warnings(input.path, input.warnings_as_errors, &report.warnings)?;
+        report_reset_analysis(&report)?;
+        if let Some(path) = output {
+            let source = report
+                .rewritten_source
+                .as_deref()
+                .context("missing verified BX output")?;
+            write_new_bx(path, source)
+                .with_context(|| format!("failed to write BX output '{}'", path.display()))?;
+        }
+        Ok(())
+    })
+}
+
 /// Proves each clocked property and reports any solver counterexample.
 pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     let prover = bx_prover(matches)?;
@@ -939,10 +1077,7 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             &input.source,
             input.path,
             input.package,
-            ResetBehavior {
-                active_low: matches.get_flag("reset-active-low"),
-                asynchronous: false,
-            },
+            synchronous_reset(matches),
             &input.imports,
             input.warnings_as_errors,
         )
@@ -1053,10 +1188,7 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
         },
     );
     with_bx_input(matches, config, |input| {
-        let reset = ResetBehavior {
-            active_low: matches.get_flag("reset-active-low"),
-            asynchronous: false,
-        };
+        let reset = synchronous_reset(matches);
         let suite = if let Some(top) = top {
             prepare_selected_block_assertion_proof(
                 &input.source,

@@ -185,6 +185,37 @@ A pass that renames or removes signals must update or discard the affected
 rules. When PIR flattens a child instance, it renames register-to-register
 rules and drops rules that reference the eliminated child ports.
 
+#### Checking reset removal
+
+Suppose `transform_pipe` instead declares `reg data_q: u16 = u16:0;`.
+Reset clears `valid_q`, so the consumer ignores the payload until the
+first valid write. To check whether the zero initializer is necessary,
+keep the port rules above and run:
+
+```shell
+xlsynth-driver bx-analyze-resets transform.bx --top transform_pipe --solver bitwuzla
+```
+
+The result is **16 of 17 reset bits removable**: the payload can lose
+reset, but the valid bit cannot. Delete the output rule and the payload
+must match even when invalid, so neither reset can be removed.
+
+The original validity proof alone does not justify an edit. The
+[reset analyzer](../xlsynth-driver/README.md#bx-analyze-resets-reports-removable-synchronous-resets)
+compares the original block with the proposed implementation. It reuses
+the validity proof's input rules, output observations, checked state
+lemmas and assertion checks.
+
+Add `--bx-out optimized.bx` to write a verified copy rather than just
+reporting the result. In this example only `reg data_q: u16 = u16:0;`
+becomes `reg data_q: u16;`. The valid bit keeps its reset. Comments and
+line breaks are preserved. The analyzer refuses to drop an implicit reset
+port or overwrite an existing file.
+
+The Rust API is `xlsynth_bx::reset_analysis::analyze_resets`. Supply a
+`RewriteTarget` in `ResetAnalysisOptions::rewrite` to receive the verified
+text in `ResetReport::rewritten_source`. The library never writes files.
+
 ### Pure DSLX builtins
 
 Functions and blocks can call these builtins directly.

@@ -687,6 +687,76 @@ inconclusive results and errors return a nonzero exit status.
   The default is active-high. Traces print `rst=true` for an asserted reset
   with either polarity.
 
+### `bx-analyze-resets` reports removable synchronous resets
+
+```shell
+xlsynth-driver bx-analyze-resets transform.bx --top transform_pipe --solver bitwuzla
+```
+
+Compares one BX block against a copy with selected register resets
+removed. By default the command only reports results. For the
+[pipeline example](../xlsynth-bx/README.md#checking-reset-removal)
+with both registers initialized:
+
+```text
+reset analysis: transform_pipe
+  data_q [16]: removable
+  valid_q [1]: keep (counterexample with earlier removals)
+16 of 17 reset bits removable (proved together at k=1)
+```
+
+To write the proved changes to a **new** BX file, use:
+
+```shell
+xlsynth-driver bx-analyze-resets transform.bx --top transform_pipe --bx-out optimized.bx
+```
+
+The rewrite removes only the selected block's proved register initializers.
+It edits the original text, preserving comments (including those inside
+initializers), line breaks and the rest of the file. It reparses the copy,
+checks that only the intended initializers changed, and proves the recompiled
+block against the original under the same validity contract. No file is
+written if a proof is inconclusive, the final comparison fails, or the edit
+would drop an inferred reset port. An existing file is never overwritten.
+If the copy is in another directory, use `--dslx-path` as needed. Each BX
+and DSLX module name must still resolve to the same file.
+
+Both sides start with independent arbitrary register values and take the
+same synchronous reset edge before cycle 0. The edited registers perform
+their ordinary load or hold on that edge and on any later reset. The
+proof preserves the reset port and protocol even if the last reset is
+removed. It does not justify dropping the initialization edge.
+
+The proof uses the block's [validity contract](../xlsynth-bx/README.md#block-validity).
+Without one, all inputs must agree and all outputs are observable.
+The analyzer checks any explicit state lemmas and hardware assertions
+on the paired design. It does not prove secure erasure or check how
+downstream consumers use invalid data. Child implementations participate
+in the comparison but only registers of the selected block are candidates.
+
+Apply the `removable` lines as **one set**. In the example, removing both
+resets produced a counterexample. The analyzer then proved that `data_q`
+could lose its reset alone. The report leaves open whether removing only
+the reset on `valid_q` would work.
+
+The analyzer tries all candidates together, then splits unsuccessful
+groups, prioritizing wider registers. Each trial includes every reset
+already marked `removable` above it. The search may miss a larger safe
+set. An inconclusive proof keeps the register and returns a nonzero exit
+status. A bounded pass is never sufficient. Unsupported effects (traces
+and coverage events) are errors.
+
+- `--top <BLOCK>` defaults to the sole block or unique public block.
+- `--bx-out <NEW_FILE>` writes a verified BX copy (default: report only).
+- `--max-depth <K>` limits k-induction per trial and final comparison (default 16).
+- `--solver <SOLVER>` defaults to in-process Bitwuzla. See `--help` for
+  the solvers in your build.
+- `--time-limit-ms <MS>` limits each in-process Bitwuzla check (default unlimited).
+- `--reset-active-low[=true|false]` selects active-low synchronous reset
+  (default active-high).
+- Use the same `--link-ir`, `--dslx-path`, `--dslx-stdlib-path` and
+  `--warnings-as-errors` options as for `bx-prove-validity`.
+
 ### `bx-prove-quickcheck` proves bounded clocked properties
 
 Proves the `#[quickcheck] block` declarations in a BX file. The command unrolls

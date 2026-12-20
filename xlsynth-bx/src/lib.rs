@@ -27,6 +27,7 @@ mod test_runner;
 mod typed;
 mod warnings;
 
+use bx_import::ImportTracking;
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
@@ -43,7 +44,7 @@ pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
     prepare_block_assertion_proof, prepare_invariant_proofs,
     prepare_selected_block_assertion_proof, prepare_selected_invariant_proofs,
-    prepare_validity_proof,
+    prepare_validity_proof, reset_analysis,
 };
 pub use test_runner::{
     BlockBackend, BxProofCase, BxProofSuite, BxQuickCheckProof, BxTestOptions, BxTestReport,
@@ -94,23 +95,32 @@ pub fn check_source_with_options(
     source: &str,
     options: &ImportOptions<'_>,
 ) -> Result<CheckedModule, String> {
-    check_source(source, options, false, None)
+    parse_and_check_source(source, options, false, None).map(|(_, checked)| checked)
 }
 
-fn check_source(
+/// Keep the original syntax and the checked declarations from one read.
+fn parse_and_check_source(
     source: &str,
     options: &ImportOptions<'_>,
     retain_sources: bool,
-    dependencies: Option<&mut BTreeSet<PathBuf>>,
+    dependencies: Option<ImportTracking<'_>>,
+) -> Result<(ast::Module, CheckedModule), String> {
+    let (module, imports) = bx_import::read(source, options, retain_sources)?;
+    let checked = check_parsed_source(&module, imports, options, dependencies)?;
+    Ok((module, checked))
+}
+
+/// Record the resolved BX imports and let the loader finish the DSLX graph.
+fn check_parsed_source<'a>(
+    module: &ast::Module,
+    mut imports: bx_import::SourceImports<'a>,
+    options: &ImportOptions<'_>,
+    dependencies: Option<ImportTracking<'a>>,
 ) -> Result<CheckedModule, String> {
-    let (module, mut imports) = bx_import::read(source, options, retain_sources)?;
-    if let Some(paths) = dependencies {
-        if let Some(libraries) = &imports.libraries {
-            paths.extend(libraries.library_modules.values().map(|m| m.path.clone()));
-        }
-        imports.native.dependencies = Some(paths);
+    if let Some(tracking) = dependencies {
+        imports.track(tracking);
     }
-    check::check_sources(&module, imports, options).map_err(bx_import::diagnostic)
+    check::check_sources(module, imports, options).map_err(bx_import::diagnostic)
 }
 
 /// Check BX source without invoking the native DSLX frontend for imports.
@@ -167,7 +177,12 @@ pub fn compile_source_file_with_import_paths(
     tracking: Option<SourceTracking>,
     dependencies: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CompiledFile, String> {
-    let mut checked = check_source(source, options, tracking.is_some(), dependencies)?;
+    let (_, mut checked) = parse_and_check_source(
+        source,
+        options,
+        tracking.is_some(),
+        dependencies.map(ImportTracking::Paths),
+    )?;
     set_root_path(&mut checked, path);
     let (package, source_ranges) = match tracking {
         Some(tracking) => lower::lower_module_with_sources(&checked, package, reset, tracking)?,

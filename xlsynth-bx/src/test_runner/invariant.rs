@@ -5,7 +5,7 @@
 
 pub(crate) mod clocked_model;
 mod validity;
-pub use validity::prepare_validity_proof;
+pub use validity::{prepare_validity_proof, resets as reset_analysis};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -28,6 +28,7 @@ use super::proof_domain::{conjunction, legal_stimulus};
 use super::quickcheck::Stimulus;
 use super::trial_hierarchy::flatten_for_trials;
 use super::{InvariantProgram, compile_tests};
+use crate::ast::Module;
 use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
@@ -239,6 +240,7 @@ pub fn prepare_selected_block_assertion_proof(
     selection: BlockAssertionSelection<'_>,
 ) -> Result<BxInvariantSuite, String> {
     let BlockAssertionSelection { top, labels } = selection;
+    let (root, checked) = crate::parse_and_check_source(source, options, false, None)?;
     let PreparedBlock {
         checked,
         hardware,
@@ -246,11 +248,11 @@ pub fn prepare_selected_block_assertion_proof(
         warnings,
         ..
     } = prepare_block_program(
-        source,
+        &root,
+        checked,
         path,
         package,
         reset,
-        options,
         warnings_as_errors,
         Some(top),
     )?;
@@ -309,30 +311,41 @@ pub fn prepare_selected_block_assertion_proof(
 }
 
 /// The selected block and source declarations used to label proof failures.
-struct PreparedBlock {
+struct PreparedBlock<'src> {
     checked: CheckedModule,
     hardware: LoweredModule,
     program: InvariantProgram,
     warnings: Vec<BxWarning>,
-    validity: Vec<crate::ast::ValidityRule>,
+    validity: &'src [crate::ast::ValidityRule],
 }
 
-/// Resolve a concrete block once for inline assertions or validity.
-fn prepare_block_program(
-    source: &str,
+/// Use the same diagnostic locations, link inputs and warning policy for
+/// the original block and a recompiled candidate.
+fn lower_for_proof(
+    checked: &mut CheckedModule,
     path: &Path,
     package: Package,
     reset: ResetBehavior,
-    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+) -> Result<(LoweredModule, Vec<BxWarning>), String> {
+    crate::set_root_path(checked, path);
+    let hardware = crate::lower::lower_with_imports(checked, package, reset, |_| {})?;
+    let warnings = super::take_warnings(checked, path, warnings_as_errors)?;
+    Ok((hardware, warnings))
+}
+
+/// Resolve a concrete block once for inline assertions or validity.
+fn prepare_block_program<'src>(
+    root: &'src Module,
+    mut checked: CheckedModule,
+    path: &Path,
+    package: Package,
+    reset: ResetBehavior,
     warnings_as_errors: bool,
     requested: Option<&str>,
-) -> Result<PreparedBlock, String> {
-    let (root, imports) = crate::bx_import::read(source, options, false)?;
-    let mut checked = crate::check::check_sources(&root, imports, options)
-        .map_err(crate::bx_import::diagnostic)?;
-    crate::set_root_path(&mut checked, path);
-    let hardware = crate::lower::lower_with_imports(&checked, package, reset, |_| {})?;
-    let warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+) -> Result<PreparedBlock<'src>, String> {
+    let (hardware, warnings) =
+        lower_for_proof(&mut checked, path, package, reset, warnings_as_errors)?;
     // BX lowering selects a sole block or the unique public block. PIR's
     // get_top_block() would fall back to the first block on ambiguity.
     let top = match (requested, &hardware.package.top) {
@@ -342,7 +355,7 @@ fn prepare_block_program(
     };
     let declaration = root
         .blocks
-        .into_iter()
+        .iter()
         .find(|b| b.name == top)
         .ok_or_else(|| format!("{}: no block named '{top}'", path.display()))?;
     let position = declaration
@@ -363,7 +376,7 @@ fn prepare_block_program(
         hardware,
         program,
         warnings,
-        validity: declaration.validity,
+        validity: &declaration.validity,
     })
 }
 

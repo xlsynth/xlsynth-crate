@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::BodySpans;
-use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
+use crate::ast::{BodySpans, Module};
+use crate::bx_import::{self, ImportBindings, ImportTracking};
+use crate::{CheckedModule, EditorDiagnostic, ImportOptions, check};
 
 /// Diagnostics from a single check and paths whose creation or modification
 /// could change that result, including unsuccessful import candidates.
@@ -115,6 +116,37 @@ impl<'a> EditorFiles<'a> {
             .borrow_mut()
             .insert(path.to_owned(), source);
     }
+}
+
+/// Check a proposed source copy at its new path without writing it. Use the
+/// unsaved-file overlay so the copy cannot shadow one of its own imports.
+pub(crate) fn check_source_copy(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    original_bindings: &ImportBindings,
+) -> Result<(Module, CheckedModule), String> {
+    let open = BTreeMap::new();
+    let files = EditorFiles::new(path, source, &open);
+    let (module, imports) = bx_import::read_editor(source, options, &files)?;
+    let mut bindings = ImportBindings::default();
+    let checked = crate::check_parsed_source(
+        &module,
+        imports,
+        options,
+        Some(ImportTracking::Bindings(&mut bindings)),
+    )?;
+    if files
+        .dependencies
+        .borrow()
+        .contains(&editor_file_identity(path))
+    {
+        return Err("the BX output path would shadow an import".into());
+    }
+    if &bindings != original_bindings {
+        return Err("rewritten BX would resolve different imports at its destination".into());
+    }
+    Ok((module, checked))
 }
 
 /// Check a BX buffer with the same import precedence as the BX CLI. Import

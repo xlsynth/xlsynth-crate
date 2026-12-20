@@ -1,0 +1,4 @@
+reset analysis: pipe
+  data_q [16]: removable
+  ready [1]: keep (counterexample with earlier removals)
+16 of 17 reset bits removable (proved together at k=1)

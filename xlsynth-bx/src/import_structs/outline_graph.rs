@@ -14,6 +14,7 @@ mod type_graph;
 
 use super::runfiles::XlsRunfiles;
 use crate::ast::{StructDef, StructParametricKind, Type, UsePath};
+use crate::bx_import::ImportTracking;
 use crate::check::{MAX_ELABORATION_DEPTH, MAX_TYPE_SIZE};
 use crate::editor::EditorFiles;
 use crate::parser::outline::{
@@ -291,7 +292,7 @@ pub(crate) struct DslxSourceLoader<'a> {
     graph: OutlineGraph,
     /// Optional physical dependencies of a file compilation, including
     /// modules captured lazily during type checking.
-    pub(crate) dependencies: Option<&'a mut BTreeSet<PathBuf>>,
+    pub(crate) dependencies: Option<ImportTracking<'a>>,
 }
 
 impl<'a> DslxSourceLoader<'a> {
@@ -391,16 +392,14 @@ impl<'a> DslxSourceLoader<'a> {
                 .map_err(|error| (index, error))?;
         }
         self.graph.roots = roots;
-        if let Some(paths) = self.dependencies {
+        if let Some(mut tracking) = self.dependencies {
             // Logical paths in the outline can differ from the actual files
             // read through Bazel runfiles.
-            paths.extend(
-                self.locator
-                    .locations
-                    .into_values()
-                    .flatten()
-                    .map(|p| p.physical),
-            );
+            for (subject, path) in self.locator.locations {
+                if let Some(path) = path {
+                    tracking.record_dslx(subject, path.physical);
+                }
+            }
         }
         self.graph.member_use_names = self
             .locator

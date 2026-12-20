@@ -135,7 +135,7 @@ impl From<String> for LowerError {
 }
 
 /// Lowered IR and the destinations of BX declarations in this package.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct LoweredModule {
     pub package: Package,
     pub block_symbols: BlockSymbols,
@@ -368,7 +368,7 @@ fn lower_checked_module(
 
 /// IR symbols for library blocks, their prelinked externs, and generated
 /// specializations. Parent instances use the same mapping as definitions.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BlockSymbols {
     renamed: BTreeMap<String, String>,
 }
