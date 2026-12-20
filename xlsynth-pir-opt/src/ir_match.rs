@@ -84,6 +84,39 @@ impl Bindings {
     }
 }
 
+/// Collect matching operands in order, flattening associative operations.
+/// Stop at the first mismatch or if expansion would exceed the operand limit.
+pub(crate) fn try_collect_nary_operands<T>(
+    graph: &ir::NodeGraph,
+    node: NodeRef,
+    op: NaryOp,
+    max_operands: usize,
+    mut match_leaf: impl FnMut(NodeRef) -> Option<T>,
+) -> Option<Vec<T>> {
+    let NodePayload::Nary(node_op, operands) = &graph.get_node(node).payload else {
+        return None;
+    };
+    if *node_op != op || operands.len() > max_operands {
+        return None;
+    }
+    let mut leaves = Vec::with_capacity(operands.len());
+    let mut pending: Vec<_> = operands.iter().rev().copied().collect();
+    while let Some(r) = pending.pop() {
+        if nary_op_is_associative(op)
+            && let NodePayload::Nary(child_op, children) = &graph.get_node(r).payload
+            && *child_op == op
+        {
+            if children.len() > max_operands - leaves.len() - pending.len() {
+                return None;
+            }
+            pending.extend(children.iter().rev().copied());
+        } else {
+            leaves.push(match_leaf(r)?);
+        }
+    }
+    Some(leaves)
+}
+
 /// Context for matching nodes in one PIR function.
 pub struct MatchCtx<'a> {
     pub f: &'a ir::Fn,
@@ -102,39 +135,7 @@ impl<'a> MatchCtx<'a> {
 
     /// Returns operands of `node` for `op`, flattening nested uses of `op`.
     pub fn flattened_nary_operands(&self, node: NodeRef, op: NaryOp) -> Option<Vec<NodeRef>> {
-        let NodePayload::Nary(node_op, operands) = &self.f.get_node(node).payload else {
-            return None;
-        };
-        if *node_op != op {
-            return None;
-        }
-        let mut flattened = Vec::new();
-        self.flatten_nary_operands_into(*node_op, operands, &mut flattened);
-        Some(flattened)
-    }
-
-    fn flatten_nary_operands_into(
-        &self,
-        op: NaryOp,
-        operands: &[NodeRef],
-        flattened: &mut Vec<NodeRef>,
-    ) {
-        for operand in operands {
-            if nary_op_is_associative(op)
-                && matches!(
-                    &self.f.get_node(*operand).payload,
-                    NodePayload::Nary(child_op, _) if *child_op == op
-                )
-            {
-                let NodePayload::Nary(_, child_operands) = &self.f.get_node(*operand).payload
-                else {
-                    unreachable!("payload was checked as nary")
-                };
-                self.flatten_nary_operands_into(op, child_operands, flattened);
-            } else {
-                flattened.push(*operand);
-            }
-        }
+        try_collect_nary_operands(self.f, node, op, usize::MAX, Some)
     }
 
     /// Returns true if flattened `node` operands contain every required ref.
@@ -144,7 +145,7 @@ impl<'a> MatchCtx<'a> {
         op: NaryOp,
         required: &[NodeRef],
     ) -> bool {
-        if !nary_op_is_commutative(op) {
+        if !op.is_commutative() {
             return false;
         }
         let Some(operands) = self.flattened_nary_operands(node, op) else {
@@ -307,7 +308,7 @@ impl Pattern for PatternExpr {
                 rhs.match_node(ctx, *node_rhs, &bindings)
             }
             PatternExpr::CommutativeBinop { op, lhs, rhs } => {
-                if !binop_is_commutative(*op) {
+                if !op.is_commutative() {
                     return None;
                 }
                 let NodePayload::Binop(node_op, node_lhs, node_rhs) = &ctx.f.get_node(node).payload
@@ -360,7 +361,7 @@ impl Pattern for PatternExpr {
                 arg.match_node(ctx, *node_arg, bindings)
             }
             PatternExpr::Commutative { op, args } => {
-                if !nary_op_is_commutative(*op) {
+                if !op.is_commutative() {
                     return None;
                 }
                 let operands = ctx.flattened_nary_operands(node, *op)?;
@@ -443,17 +444,6 @@ pub fn commutative<P: IntoPattern>(op: NaryOp, args: Vec<P>) -> PatternExpr {
 
 fn nary_op_is_associative(op: NaryOp) -> bool {
     matches!(op, NaryOp::And | NaryOp::Or | NaryOp::Xor | NaryOp::Concat)
-}
-
-fn nary_op_is_commutative(op: NaryOp) -> bool {
-    matches!(op, NaryOp::And | NaryOp::Or | NaryOp::Xor)
-}
-
-fn binop_is_commutative(op: Binop) -> bool {
-    matches!(
-        op,
-        Binop::Add | Binop::Eq | Binop::Ne | Binop::Umul | Binop::Smul
-    )
 }
 
 fn match_commutative_args(
@@ -553,6 +543,29 @@ top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
     }
 
     #[test]
+    fn match_nand_and_nor_in_either_order_without_flattening() {
+        for op in [NaryOp::Nand, NaryOp::Nor] {
+            let name = ir::nary_op_to_operator(op);
+            let f = parse_top_fn(&format!(
+                r#"package sample
+
+top fn f(a: bits[1] id=1, b: bits[1] id=2, c: bits[1] id=3) -> bits[1] {{
+  inner: bits[1] = {name}(a, b, id=4)
+  ret outer: bits[1] = {name}(inner, c, id=5)
+}}"#,
+            ));
+            let ctx = MatchCtx::new(&f);
+            let inner = node_by_name(&f, "inner");
+            let outer = node_by_name(&f, "outer");
+            let c = node_by_name(&f, "c");
+            assert!(
+                ctx.commutative_pair(outer, op, exact(c), exact(inner))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn ir_match_nested_and_flattening_handles_left_and_right_association() {
         let f = parse_top_fn(
             r#"package sample
@@ -575,6 +588,14 @@ top fn f(a: bits[1] id=1, b: bits[1] id=2, c: bits[1] id=3) -> bits[1] {
 
         assert!(ctx.matches(left, pattern()).is_some());
         assert!(ctx.matches(right, pattern()).is_some());
+
+        for root in [left, right] {
+            assert_eq!(
+                try_collect_nary_operands(&f, root, NaryOp::And, 3, Some),
+                Some(vec![a, b, c])
+            );
+            assert!(try_collect_nary_operands(&f, root, NaryOp::And, 2, Some).is_none());
+        }
     }
 
     #[test]

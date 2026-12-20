@@ -30,7 +30,7 @@ pub fn ext_normalize_left_result_type(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Binop {
     Add,
     Sub,
@@ -65,6 +65,17 @@ pub enum Binop {
     Smod,
 
     Gate,
+}
+
+impl Binop {
+    /// Whether exchanging the operands preserves the entire result.
+    pub fn is_commutative(self) -> bool {
+        // For partial products only the sum of the two results is specified.
+        matches!(
+            self,
+            Self::Add | Self::Eq | Self::Ne | Self::Umul | Self::Smul
+        )
+    }
 }
 
 pub fn operator_to_binop(operator: &str) -> Option<Binop> {
@@ -134,7 +145,7 @@ pub fn binop_to_operator(binop: Binop) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unop {
     Neg,
     Not,
@@ -213,6 +224,17 @@ pub enum NaryOp {
     Concat,
 }
 
+impl NaryOp {
+    /// Whether permuting the operands preserves the result. NAND and NOR
+    /// are commutative even though they are not associative.
+    pub fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor
+        )
+    }
+}
+
 pub fn operator_to_nary_op(operator: &str) -> Option<NaryOp> {
     match operator {
         "and" => Some(NaryOp::And),
@@ -249,7 +271,7 @@ pub struct ExtNaryAddTerm {
     pub negated: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum NodePayload {
     Nil,
     /// A function parameter; its name, type, and textual ID belong to the node.

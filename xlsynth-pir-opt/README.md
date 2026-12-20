@@ -119,7 +119,7 @@ The table gives the new prefixes for the moved modules.
 | `xlsynth_pir::{ir_bool_cones, ir_fn_cone_extract, ir_fn_mffcs}` | `xlsynth_pir_opt::analysis::{ir_bool_cones, ir_fn_cone_extract, ir_fn_mffcs}` |
 | `xlsynth_pir::{ir_match, ir_query, ir_rewrite}` | `xlsynth_pir_opt::{ir_match, ir_query, ir_rewrite}` |
 | `xlsynth_pir::{dce, ir_form_maps, ir_fn_rm_asserts, ir_outline, ir_operand_gate, array_alias_rewrite}` | `xlsynth_pir_opt::passes::{dce, ir_form_maps, ir_fn_rm_asserts, ir_outline, ir_operand_gate, array_alias_rewrite}` |
-| `xlsynth_pir::block_eval::{simplify_wiring, simplify_graph_wiring}` | `xlsynth_pir_opt::passes::wiring::{simplify_wiring, simplify_graph_wiring}` |
+| `xlsynth_pir::block_eval::{simplify_wiring, simplify_graph_wiring}` | `xlsynth_pir_opt::passes::simplify::simplify_graph` (pass the graph, parameters and results) |
 | `xlsynth_pir::ir_inline::{package_with_reachable_callees, reachable_functions_in_dependency_order}` | `xlsynth_pir::call_graph::{package_with_reachable_callees, reachable_functions_in_dependency_order}` |
 | `xlsynth_pir::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text}` | `xlsynth_pir_opt::passes::ir_inline::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text}` |
 

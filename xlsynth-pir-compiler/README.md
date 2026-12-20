@@ -18,15 +18,35 @@ assertions, traces or covers use the flat projection to preserve event
 order and instance diagnostics. A caller that already flattened the
 package, including the BX test runner, uses one block graph.
 
-The JIT makes a separate decision for ordinary function invokes. After
-forming maps it visits callees before callers, counting previously expanded
-descendants in the cost. It can inline up to 64 operations at a shared
-callee or 128 at a single site. The number of operations copied at other
-call sites does not affect this decision. Large operand lists have a
-separate limit. Calls that exceed a limit keep their normal calling
-convention. Foreign functions, eventful callees, map and loop bodies, and
-large leaves eligible for result caching stay out of line. CLIF capture
-uses the same decisions. AOT compilation keeps its original call graph.
+Before forming maps, the JIT makes one forward simplification pass and
+removes dead operations. This can expose functions suitable for bit-sliced
+execution, for example by eliminating a shift by zero. The compiler groups
+independent calls in the entry graph for both functions and blocks.
+
+After forming maps, the JIT unrolls each eligible static counted loop
+with at most 65,536 iterations. Each iteration becomes a call with a
+literal induction value. Larger loops remain intact for runtime execution.
+Effectful loops keep their original execution and event sites. Bodies
+already eligible for bit-sliced map kernels retain their PIR so scalar
+rewrites cannot undo batch selection.
+
+Functions are optimized in callee-first order. After inlining selected calls,
+the JIT repeats constant folding, arithmetic and wiring simplification,
+common subexpression elimination, bitwise simplification and dead-code
+elimination until the graph stops changing. It then sizes the optimized
+body for inlining into its callers. Inlining itself runs once per body.
+Foreign functions and eventful callees stay out of line.
+
+The normal inlining limits are 64 operations for shared functions and 128
+for single-use functions, with a separate bound on operand lists. This
+policy preserves retained iteration bodies and large leaves eligible for
+result caching. A call with a literal argument, including a constant loop
+index, can inline up to 512 operations. The inliner applies this limit
+independently at each call site.
+
+The same local passes run on standalone functions and block graphs. Block
+scheduling retains output, register-write and event roots. CLIF capture
+uses the JIT pipeline. AOT compilation keeps its original call graph.
 
 Use `initial_state(RegisterInit::AllZeros)`, seeded `Random`, or `Supplied`
 register values to start. Pass the state and one `IrValue` per data input to

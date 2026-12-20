@@ -735,6 +735,30 @@ impl IrValue {
         }))
     }
 
+    /// Apply an XLS array update, copying only shared arrays along the path.
+    /// An empty path replaces the whole value. An out-of-bounds index leaves
+    /// it unchanged. The replacement must have the selected element's type.
+    pub fn update_array(&mut self, indices: &[usize], value: Self) -> Result<(), ValueError> {
+        let mut target = self;
+        for &index in indices {
+            let Self::Array(array) = target else {
+                return Err(ValueError("array update indexes a non-array value".into()));
+            };
+            if index >= array.elements.len() {
+                return Ok(());
+            }
+            target = &mut Arc::make_mut(&mut array.elements)[index];
+        }
+        let expected = target.type_();
+        if value.type_() != expected {
+            return Err(ValueError(format!(
+                "array update value does not match expected type {expected}"
+            )));
+        }
+        *target = value;
+        Ok(())
+    }
+
     pub fn from_bits(bits: &IrBits) -> Self {
         Self::Bits(bits.clone())
     }
@@ -1290,6 +1314,34 @@ mod tests {
             nested.type_(),
             Type::new_array(Type::new_array(Type::Bits(8), 0), 2)
         );
+    }
+
+    #[test]
+    fn array_update_detaches_only_the_modified_path() -> Result<(), ValueError> {
+        let row = IrValue::make_array(&[IrValue::bool(false), IrValue::bool(true)])?;
+        let original = IrValue::make_array(&[row.clone(), row.clone()])?;
+        let mut updated = original.clone();
+        updated.update_array(&[1, 0], IrValue::bool(true))?;
+        let rows = updated.as_elements()?;
+        assert_eq!(original.as_elements()?, &[row.clone(), row.clone()]);
+        assert_eq!(rows[0].as_elements()?.as_ptr(), row.as_elements()?.as_ptr());
+        assert_eq!(
+            rows[1].as_elements()?,
+            &[IrValue::bool(true), IrValue::bool(true)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn array_update_preserves_element_types_and_ignores_out_of_bounds() -> Result<(), ValueError> {
+        let row = IrValue::make_array(&[IrValue::bool(false)])?;
+        let mut a = IrValue::make_array(std::slice::from_ref(&row))?;
+        a.update_array(&[0, usize::MAX], IrValue::bool(true))?;
+        assert!(a.update_array(&[0], IrValue::bool(true)).is_err());
+        assert!(a.update_array(&[0, 0, 0], IrValue::bool(true)).is_err());
+        assert!(a.update_array(&[], IrValue::make_token()).is_err());
+        assert_eq!(a.as_elements()?, &[row]);
+        Ok(())
     }
 
     #[test]

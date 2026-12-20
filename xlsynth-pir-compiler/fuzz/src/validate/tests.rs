@@ -23,8 +23,9 @@ fn check(f: &ir::Fn, clif: &Function, scratch: Range<usize>) -> Result<(), Findi
     super::check(f, clif, scratch, &Default::default())
 }
 
-/// Exercises both free operands and a fixed count with x in {0, 1}. For
-/// the fixed count, the only possible counterexample has x = 1.
+/// Exercise free operands and a directed case whose only counterexample
+/// has x = 1 and n = count. Make the count input-dependent so the PIR
+/// simplifier leaves the shift guard in the CLIF for the mutation test.
 fn shift_samples(width: usize, count_width: usize, count: usize) -> [ir::Fn; 2] {
     let text = format!(
         r#"package shifts
@@ -35,10 +36,13 @@ fn free(x: bits[{width}] id=1, n: bits[{count_width}] id=2) -> bits[{width}] {{
 
 fn directed(b: bits[1] id=4) -> bits[{width}] {{
   x: bits[{width}] = zero_ext(b, new_bit_count={width}, id=5)
-  n: bits[{count_width}] = literal(value={count}, id=6)
-  ret result: bits[{width}] = shll(x, n, id=7)
+  k: bits[{count_width}] = literal(value={}, id=6)
+  bit: bits[{count_width}] = zero_ext(b, new_bit_count={count_width}, id=7)
+  n: bits[{count_width}] = add(k, bit, id=8)
+  ret result: bits[{width}] = shll(x, n, id=9)
 }}
-"#
+"#,
+        count - 1
     );
     let package = Parser::new(&text).parse_and_validate_package().unwrap();
     ["free", "directed"].map(|name| package.get_fn(name).unwrap().clone())

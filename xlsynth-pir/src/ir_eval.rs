@@ -880,42 +880,15 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
             }
             IrValue::make_array_typed(n.ty.get_array_element_type().clone(), &out_elems).unwrap()
         }
-        ir::NodePayload::ArrayUpdate {
-            ref indices,
-            assumed_in_bounds: _,
-            ..
-        } => {
-            // Recursively updates the array `base` at the multi-index `idxs`
-            // with `new_value`, returning a freshly constructed value.
-            fn update_at_indices(base: &IrValue, idxs: &[usize], new_value: &IrValue) -> IrValue {
-                if idxs.is_empty() {
-                    return new_value.clone();
-                }
-                let idx = idxs[0];
-                let children = base.as_elements().unwrap();
-                let mut elems: Vec<IrValue> = Vec::with_capacity(children.len());
-                for (i, elem_i) in children.iter().enumerate() {
-                    if i == idx {
-                        elems.push(update_at_indices(elem_i, &idxs[1..], new_value));
-                    } else {
-                        elems.push(elem_i.clone());
-                    }
-                }
-                IrValue::make_array_typed(base.type_().get_array_element_type().clone(), &elems)
-                    .unwrap()
-            }
-
-            let base = operand_values[0];
-            let new_value = operand_values[1];
-            let idxs: Vec<usize> = indices
+        ir::NodePayload::ArrayUpdate { .. } => {
+            let mut base = operand_values[0].clone();
+            let indices: SmallVec<[usize; 2]> = operand_values[2..]
                 .iter()
-                .zip(operand_values[2..].iter())
-                .map(|(_r, value)| {
-                    let bits = value.as_bits().unwrap();
-                    ir_bits_to_usize(bits).unwrap_or(usize::MAX)
-                })
+                .map(|v| ir_bits_to_usize(v.as_bits().unwrap()).unwrap_or(usize::MAX))
                 .collect();
-            update_at_indices(base, &idxs, new_value)
+            base.update_array(&indices, operand_values[1].clone())
+                .expect("verified array update");
+            base
         }
         ir::NodePayload::ArrayIndex {
             ref indices,
@@ -1178,22 +1151,48 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
     }
 }
 
+/// Apply the declared result width to the operations for which PIR permits a
+/// different intermediate width. Literal folding and evaluation must agree.
+fn coerce_result(node: &ir::Node, value: IrValue) -> IrValue {
+    let (ir::Type::Bits(width), IrValue::Bits(bits)) = (&node.ty, &value) else {
+        return value;
+    };
+    match node.payload {
+        P::Binop(ir::Binop::Smul, ..) => IrValue::Bits(eval_sign_resize_bits(bits, *width)),
+        P::Binop(ir::Binop::Umul, ..) => IrValue::Bits(eval_zero_resize_bits(bits, *width)),
+        P::Decode { .. } if bits.get_bit_count() > *width => {
+            IrValue::Bits(bits.width_slice(0, *width as i64))
+        }
+        _ => value,
+    }
+}
+
 /// Evaluate a pure operation in a verified graph when every operand is a
 /// literal. Skip unsupported operations and results whose type would change.
 pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrValue> {
-    if !matches!(node.ty, ir::Type::Bits(_))
-        || !matches!(
-            node.payload,
-            P::Unop(..)
-                | P::Nary(..)
-                | P::BitSlice { .. }
-                | P::ZeroExt { .. }
-                | P::SignExt { .. }
-                | P::Binop(..)
-                | P::Sel { .. }
-                | P::DynamicBitSlice { .. }
-        )
-    {
+    if !matches!(
+        node.payload,
+        P::Unop(..)
+            | P::Binop(..)
+            | P::Nary(..)
+            | P::Sel { .. }
+            | P::OneHot { .. }
+            | P::OneHotSel { .. }
+            | P::PrioritySel {
+                default: Some(_),
+                ..
+            }
+            | P::Tuple(..)
+            | P::Array(..)
+            | P::TupleIndex { .. }
+            | P::ArrayIndex { .. }
+            | P::ArrayUpdate { .. }
+            | P::BitSliceUpdate { .. }
+            | P::SignExt { .. }
+            | P::ZeroExt { .. }
+            | P::BitSlice { .. }
+            | P::DynamicBitSlice { .. }
+    ) {
         return None;
     }
     let values = operands(&node.payload)
@@ -1203,9 +1202,8 @@ pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrVal
             _ => None,
         })
         .collect::<Option<OperandValues<'_>>>()?;
-    // The pure evaluator returns full-width products. Leave any required
-    // truncation or extension to the normal lowering for that operation.
-    eval_pure_if_supported(node, &values).filter(|value| value.type_() == node.ty)
+    let value = coerce_result(node, eval_pure_if_supported(node, &values)?);
+    (value.type_() == node.ty).then_some(value)
 }
 
 pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) -> Option<IrValue> {
@@ -2495,64 +2493,6 @@ fn eval_fn_impl<'a, 'ir>(
                 }
                 value.clone()
             }
-            P::ArrayUpdate {
-                array,
-                value,
-                indices,
-                ..
-            } => {
-                // XLS semantics: if any index is out of bounds, the result is
-                // identical to the input array.
-                let arr = env.get(array).expect("array must be evaluated");
-                let val = env.get(value).expect("value must be evaluated");
-                // Gather concrete indices, preserving values that exceed host
-                // width as OOB.
-                let mut idxs: Vec<Option<usize>> = Vec::with_capacity(indices.len());
-                for r in indices.iter() {
-                    let u = env
-                        .get(r)
-                        .expect("index must be evaluated")
-                        .to_bits()
-                        .unwrap();
-                    let u = ir_bits_to_usize(&u);
-                    idxs.push(u);
-                }
-
-                // Recursively update nested arrays; returns None on OOB.
-                fn set_at_path(
-                    cur: &IrValue,
-                    path: &[Option<usize>],
-                    new_val: &IrValue,
-                ) -> Option<IrValue> {
-                    if path.is_empty() {
-                        return Some(new_val.clone());
-                    }
-                    let children = cur.as_elements().ok()?;
-                    let count = children.len();
-                    let idx = path[0]?;
-                    if idx >= count {
-                        return None;
-                    }
-                    let mut elems: Vec<IrValue> = Vec::with_capacity(count);
-                    for (i, child) in children.iter().enumerate() {
-                        if i == idx {
-                            let updated = set_at_path(child, &path[1..], new_val)?;
-                            elems.push(updated);
-                        } else {
-                            elems.push(child.clone());
-                        }
-                    }
-                    IrValue::make_array(&elems).ok()
-                }
-
-                match set_at_path(arr, &idxs, val) {
-                    Some(updated) => updated,
-                    None => {
-                        // An OOB update leaves the original array unchanged.
-                        arr.clone()
-                    }
-                }
-            }
             _ => {
                 if let Some(observer) = observer {
                     unsafe {
@@ -2563,37 +2503,7 @@ fn eval_fn_impl<'a, 'ir>(
                 eval_pure_from_env(node, &env)
             }
         };
-        // Coerce only for specific nodes where a wider internal computation is
-        // permitted by semantics but the annotated type narrows (e.g.
-        // smul/umul, or decode results). For other nodes we do not
-        // coerce.
-        let coerced: IrValue = match &node.payload {
-            ir::NodePayload::Binop(binop @ (ir::Binop::Smul | ir::Binop::Umul), _, _) => {
-                match (&node.ty, value.to_bits()) {
-                    (ir::Type::Bits(expected_w), Ok(bits)) => {
-                        if matches!(binop, ir::Binop::Smul) {
-                            IrValue::from_bits(&eval_sign_resize_bits(&bits, *expected_w))
-                        } else {
-                            IrValue::from_bits(&eval_zero_resize_bits(&bits, *expected_w))
-                        }
-                    }
-                    _ => value.clone(),
-                }
-            }
-            ir::NodePayload::Decode { .. } => match (&node.ty, value.to_bits()) {
-                (ir::Type::Bits(expected_w), Ok(bits)) => {
-                    let got_w = bits.get_bit_count();
-                    if got_w > *expected_w {
-                        let sliced = bits.width_slice(0, *expected_w as i64);
-                        IrValue::from_bits(&sliced)
-                    } else {
-                        value.clone()
-                    }
-                }
-                _ => value.clone(),
-            },
-            _ => value.clone(),
-        };
+        let coerced = coerce_result(node, value);
         // Verify the computed value conforms to the node's annotated type,
         // include node context.
         assert_value_conforms_to_type(&node.ty, &coerced, node);

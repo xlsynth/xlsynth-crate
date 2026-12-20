@@ -3,15 +3,13 @@
 //! Select ordinary function calls for inlining after map formation, before
 //! planning native signatures, liveness, scratch storage and register writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
-use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::block_invoke_inline::append_callee_body;
-use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember};
+use xlsynth_pir::ir::{Fn, Node, NodeGraph, NodePayload as P, NodeRef};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
-use xlsynth_pir_opt::passes::wiring::simplify_graph_wiring;
 
-use crate::CompilerError;
+use crate::{CompilerError, batch};
 
 // Allow common aggregate accessors to expose tuple fields and avoid a
 // round trip through a call result buffer. A single use can grow further
@@ -19,30 +17,120 @@ use crate::CompilerError;
 const SHARED_LIMIT: usize = 64;
 const SINGLE_USE_LIMIT: usize = 128;
 
-/// Collect sharing counts before rewriting. A map or loop body retains its
-/// original entry points even when also targeted by an ordinary invoke.
+// A literal operand can specialize indices, shifts and field projections.
+const CONSTANT_ARG_LIMIT: usize = 512;
+
+/// Collect sharing counts and mark iteration bodies before rewriting.
 #[derive(Default)]
 struct Uses {
     calls: usize,
     iteration_body: bool,
+    has_full_batch: bool,
 }
 
-/// Count all stored operations, including previously expanded descendants
-/// and dead nodes. Parameters and the nil sentinel are never copied.
-fn body_size(f: &Fn) -> usize {
+/// Count operations after simplifying and pruning the callee.
+/// Parameters and the nil sentinel are never copied.
+fn count_body_ops(f: &Fn) -> usize {
     f.nodes.len().saturating_sub(f.params.len() + 1)
 }
 
-/// Only ordinary functions enter this index. A retained block invoke must
-/// keep its packed state operands and independent next-state writes.
-struct Inliner<'a> {
-    candidates: HashMap<&'a str, &'a Fn>,
-    last_id: usize,
+/// Inlining eligibility computed once per simplified callee.
+struct Candidate<'a> {
+    function: &'a Fn,
+    requires_literal: bool,
 }
 
-impl Inliner<'_> {
-    /// Splice in program order and forward newly exposed tuple projections.
-    fn rewrite(
+/// Retained block invokes must keep their packed state operands and independent
+/// next-state writes. Only ordinary functions enter the candidate table.
+pub(super) struct Inliner<'a> {
+    uses: HashMap<String, Uses>,
+    candidates: HashMap<&'a str, Candidate<'a>>,
+    pub(super) last_id: usize,
+}
+
+impl<'a> Inliner<'a> {
+    pub(super) fn new<'g>(graphs: impl Iterator<Item = &'g NodeGraph>, last_id: usize) -> Self {
+        let mut uses = HashMap::<String, Uses>::new();
+        for n in graphs.flat_map(|g| &g.nodes) {
+            match &n.payload {
+                P::Invoke { to_apply, .. } => {
+                    let usage = uses.entry(to_apply.clone()).or_default();
+                    usage.calls += 1;
+                }
+                P::Map { to_apply, .. } => {
+                    let usage = uses.entry(to_apply.clone()).or_default();
+                    usage.iteration_body = true;
+                    usage.has_full_batch |= batch::get_batchable_map_length(&n.ty).is_some();
+                }
+                P::CountedFor { body, .. } => {
+                    uses.entry(body.clone()).or_default().iteration_body = true;
+                }
+                _ => {}
+            }
+        }
+        Self {
+            uses,
+            candidates: HashMap::new(),
+            last_id,
+        }
+    }
+
+    /// Keep the PIR consumed by the bit-sliced backend. Scalar simplification
+    /// can invalidate its operation set or undo the map profitability decision.
+    pub(super) fn is_batch_body(&self, f: &Fn) -> bool {
+        batch::SUPPORTED
+            && self.uses.get(&f.name).is_some_and(|u| u.has_full_batch)
+            && batch::is_batch_eligible(f)
+    }
+
+    /// Check the live body size, including any already inlined descendants.
+    pub(super) fn consider_callee(&mut self, f: &'a Fn) {
+        let Some(usage) = self.uses.get(&f.name) else {
+            return;
+        };
+        let nodes = count_body_ops(f);
+        if usage.calls == 0 || nodes > CONSTANT_ARG_LIMIT {
+            return;
+        }
+        let limit = if usage.calls == 1 {
+            SINGLE_USE_LIMIT
+        } else {
+            SHARED_LIMIT
+        };
+        let requires_literal = usage.iteration_body
+            || nodes > limit
+            || f.nodes.len() >= crate::memo::MIN_LEAF_NODES
+            || f.nodes
+                .iter()
+                .map(|n| operands(&n.payload).len())
+                .sum::<usize>()
+                > 4 * limit;
+        self.candidates.insert(
+            &f.name,
+            Candidate {
+                function: f,
+                requires_literal,
+            },
+        );
+    }
+
+    /// Apply the same rule to explicit invokes and unrolled iterations.
+    fn find_callee_to_inline(
+        &self,
+        name: &str,
+        args: &[NodeRef],
+        nodes: &[Node],
+    ) -> Option<&'a Fn> {
+        let c = self.candidates.get(name)?;
+        (!c.requires_literal
+            || args
+                .iter()
+                .any(|r| matches!(nodes[r.index].payload, P::Literal(_))))
+        .then_some(c.function)
+    }
+
+    /// Splice selected calls in program order before local optimization.
+    pub(super) fn inline_calls(
         &mut self,
         graph: &mut NodeGraph,
         params: &mut [NodeRef],
@@ -51,7 +139,7 @@ impl Inliner<'_> {
         // Leave graphs with no eligible calls untouched.
         if !graph.nodes.iter().any(|node| {
             matches!(&node.payload,
-                P::Invoke { to_apply, .. } if self.candidates.contains_key(to_apply.as_str())
+                P::Invoke { to_apply, operands } if self.find_callee_to_inline(to_apply, operands, &graph.nodes).is_some()
             )
         }) {
             return Ok(());
@@ -64,10 +152,10 @@ impl Inliner<'_> {
         for mut node in std::mem::take(&mut graph.nodes) {
             node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
             let result = if let P::Invoke { to_apply, operands } = &node.payload
-                && let Some(callee) = self.candidates.get(to_apply.as_str())
+                && let Some(callee) = self.find_callee_to_inline(to_apply, operands, &nodes)
                 // A sparse input ID can exhaust the ID space. Keep the call
                 // when we cannot assign fresh IDs to the whole body.
-                && self.last_id.checked_add(body_size(callee)).is_some()
+                && self.last_id.checked_add(count_body_ops(callee)).is_some()
             {
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
@@ -84,90 +172,8 @@ impl Inliner<'_> {
         for r in params.iter_mut().chain(results.iter_mut()) {
             *r = aliases[r.index];
         }
-        simplify_graph_wiring(graph, results);
         Ok(())
     }
-}
-
-/// Process reachable functions in dependency order, then the retained block
-/// definitions and the entry graph. Never unroll maps or counted loops.
-pub(super) fn inline_calls(
-    package: &mut Package,
-    retained: &mut [BlockEvalGraph],
-    top: Option<&mut BlockEvalGraph>,
-) -> Result<(), CompilerError> {
-    if package.members.is_empty() {
-        return Ok(());
-    }
-    let mut uses = HashMap::<String, Uses>::new();
-    let mut last_id = 0;
-    let blocks = retained.iter().chain(top.as_deref()).map(|b| &b.graph);
-    for graph in package
-        .members
-        .iter()
-        .map(PackageMember::graph)
-        .chain(blocks)
-    {
-        for n in &graph.nodes {
-            last_id = last_id.max(n.text_id);
-            match &n.payload {
-                P::Invoke { to_apply, .. } => uses.entry(to_apply.clone()).or_default().calls += 1,
-                P::Map { to_apply, .. } | P::CountedFor { body: to_apply, .. } => {
-                    uses.entry(to_apply.clone()).or_default().iteration_body = true;
-                }
-                _ => continue,
-            }
-        }
-    }
-    let mut inliner = Inliner {
-        candidates: HashMap::new(),
-        last_id,
-    };
-    let mut pure = HashSet::new();
-    for member in &mut package.members {
-        let PackageMember::Function(f) = member else {
-            continue;
-        };
-        // A callee may have observable work outside its return cone. Keep
-        // its original event identities and all eager argument dependencies.
-        if f.ffi_proto().is_some()
-            || f.nodes.iter().any(|n| {
-                n.payload.is_side_effecting()
-                    || n.payload
-                        .callee_name()
-                        .is_some_and(|name| !pure.contains(name))
-            })
-        {
-            continue;
-        }
-        inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
-        pure.insert(f.name.as_str());
-        let Some(usage) = uses.get(&f.name) else {
-            continue;
-        };
-        let limit = if usage.calls == 1 {
-            SINGLE_USE_LIMIT
-        } else {
-            SHARED_LIMIT
-        };
-        // Also bound operand lists so one enormous array is not a cheap copy.
-        if usage.iteration_body
-            || body_size(f) > limit
-            || f.nodes.len() >= crate::memo::MIN_LEAF_NODES
-            || f.nodes
-                .iter()
-                .map(|n| operands(&n.payload).len())
-                .sum::<usize>()
-                > 4 * limit
-        {
-            continue;
-        }
-        inliner.candidates.insert(&f.name, f);
-    }
-    for block in retained.iter_mut().chain(top) {
-        inliner.rewrite(&mut block.graph, &mut block.params, &mut block.results)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -199,12 +205,53 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
             (r#"hit: () = cover(x, label="hit", id=2)"#, Some("wrapper")),
         ] {
             let source = ir.replace("EFFECT", effect);
-            let mut pkg = Parser::new(&source).parse_and_verify_package().unwrap();
-            inline_calls(&mut pkg, &mut [], None).unwrap();
+            let pkg = Parser::new(&source).parse_and_verify_package().unwrap();
+            let pkg = optimize_package_for_jit(Some(&pkg), pkg.get_top_fn().unwrap()).unwrap();
             let entry = pkg.get_top_fn().unwrap();
             let result = entry.get_node(entry.ret_node_ref.unwrap());
             assert_eq!(result.payload.callee_name(), expected_callee);
         }
+    }
+
+    #[test]
+    fn literal_argument_limit_is_inclusive() -> Result<(), Box<dyn std::error::Error>> {
+        for size in [CONSTANT_ARG_LIMIT, CONSTANT_ARG_LIMIT + 1] {
+            let mut ir = String::from(
+                "package calls\nfn step(x: bits[32] id=1, v0: bits[32] id=2) -> bits[32] {\n",
+            );
+            for i in 1..=size {
+                let ret = if i == size { "ret " } else { "" };
+                writeln!(
+                    ir,
+                    "  {ret}v{i}: bits[32] = add(v{}, x, id={})",
+                    i - 1,
+                    i + 2
+                )?;
+            }
+            writeln!(
+                ir,
+                r#"}}
+top fn f(x: bits[32] id={}) -> bits[32] {{
+  k: bits[32] = literal(value=1, id={})
+  ret result: bits[32] = invoke(x, k, to_apply=step, id={})
+}}"#,
+                size + 3,
+                size + 4,
+                size + 5
+            )?;
+            let p = Parser::new(&ir)
+                .parse_and_validate_package()
+                .map_err(|e| e.to_string())?;
+            let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
+            verify_package(&prepared)?;
+            let entry = prepared.get_top_fn().unwrap();
+            let result = entry.get_node(entry.ret_node_ref.unwrap());
+            assert_eq!(
+                result.payload.callee_name(),
+                (size > CONSTANT_ARG_LIMIT).then_some("step")
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -222,7 +269,7 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
             for i in 1..=count {
                 let ret = if i == count { "ret " } else { "" };
                 let op = if name == "helper" {
-                    format!("not({arg}, id={id})")
+                    format!("neg({arg}, id={id})")
                 } else {
                     format!("invoke({arg}, to_apply=helper, id={id})")
                 };
@@ -242,10 +289,10 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
         let p = Parser::new(&ir)
             .parse_and_validate_package()
             .map_err(|e| e.to_string())?;
-        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?.unwrap();
+        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
         verify_package(&prepared)?;
         let chain = prepared.get_fn("chain").unwrap();
-        assert_eq!(body_size(chain), CALLS * SHARED_LIMIT);
+        assert_eq!(count_body_ops(chain), CALLS * SHARED_LIMIT);
         assert!(
             chain
                 .nodes
@@ -256,6 +303,44 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
         assert!(
             matches!(&entry.get_node(entry.ret_node_ref.unwrap()).payload,
             P::Invoke { to_apply, .. } if to_apply == "chain")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn size_limit_uses_simplified_callee() -> Result<(), Box<dyn std::error::Error>> {
+        // The two identical calls in each function would double its size if
+        // we waited until after all inlining decisions to run CSE and DCE.
+        let mut ir = String::from(
+            "package calls\nfn f0(x: bits[8] id=1) -> bits[8] {\n  ret r: bits[8] = not(x, id=2)\n}\n",
+        );
+        for level in 1..=10 {
+            let prefix = if level == 10 { "top " } else { "" };
+            let prev = level - 1;
+            let id = level * 4;
+            writeln!(
+                ir,
+                r#"{prefix}fn f{level}(x: bits[8] id={id}) -> bits[8] {{
+  a: bits[8] = invoke(x, to_apply=f{prev}, id={})
+  b: bits[8] = invoke(x, to_apply=f{prev}, id={})
+  ret r: bits[8] = add(a, b, id={})
+}}"#,
+                id + 1,
+                id + 2,
+                id + 3
+            )?;
+        }
+        let p = Parser::new(&ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
+        verify_package(&prepared)?;
+        let top = prepared.get_top_fn().unwrap();
+        assert_eq!(count_body_ops(top), 11);
+        assert!(
+            !top.nodes
+                .iter()
+                .any(|n| matches!(n.payload, P::Invoke { .. }))
         );
         Ok(())
     }
@@ -279,7 +364,7 @@ top fn f(x: bits[8] id=4) -> bits[8] {
         let f = p.get_fn_mut("f").unwrap();
         let ret = f.ret_node_ref.unwrap();
         f.get_node_mut(ret).text_id = usize::MAX - 2;
-        inline_calls(&mut p, &mut [], None)?;
+        let p = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
         let f = p.get_top_fn().unwrap();
         let P::Invoke { operands, .. } = &f.get_node(f.ret_node_ref.unwrap()).payload else {
             panic!("second invoke should remain");
@@ -298,6 +383,7 @@ fn f0(x: bits[8] id=1) -> bits[8] {
 }
 "#,
         );
+        // Make the second call depend on the first so CSE cannot merge them.
         // Expanding through all twenty levels would copy over a million nodes.
         for level in 1..=20 {
             let prefix = if level == 20 { "top " } else { "" };
@@ -307,7 +393,7 @@ fn f0(x: bits[8] id=1) -> bits[8] {
                 ir,
                 r#"{prefix}fn f{level}(x: bits[8] id={id}) -> bits[8] {{
   a: bits[8] = invoke(x, to_apply=f{prev}, id={})
-  b: bits[8] = invoke(x, to_apply=f{prev}, id={})
+  b: bits[8] = invoke(a, to_apply=f{prev}, id={})
   ret r: bits[8] = add(a, b, id={})
 }}"#,
                 id + 1,
@@ -318,7 +404,7 @@ fn f0(x: bits[8] id=1) -> bits[8] {
         let p = Parser::new(&ir)
             .parse_and_validate_package()
             .map_err(|e| e.to_string())?;
-        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?.unwrap();
+        let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
         verify_package(&prepared)?;
         assert!(
             prepared

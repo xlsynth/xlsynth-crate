@@ -4,7 +4,9 @@ use std::fmt::Write;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
 use xlsynth_pir::call_graph::package_with_reachable_callees;
+use xlsynth_pir::ir::{Binop, NodePayload};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_opt::passes::ir_form_maps::is_map_candidate;
 
 use super::CompiledBlock;
 use crate::PirFunctionCompiler;
@@ -97,6 +99,28 @@ top block dut(clk: clock, x: bits[{width}], q: bits[{bits}]) {{
     Ok(ir)
 }
 
+/// A body that qualifies before simplification may lose all its work.
+#[test]
+fn batch_prefilter_checks_the_simplified_two_input_body() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ir = repeated_calls(13, 13, "sub", 67, 5, false)?;
+    let pkg = Parser::new(&ir).parse_and_validate_package()?;
+    let mut mix = pkg.get_fn("mix").ok_or("missing mix")?.clone();
+    assert!(crate::is_batch_candidate_after_simplification(mix.clone())?);
+
+    // Cancel the last stage with itself. Packing alone still sees the
+    // full chain, but simplification removes it before the JIT forms maps.
+    let ret = mix.ret_node_ref.ok_or("missing result")?;
+    let NodePayload::Nary(_, args) = &mix.get_node(ret).payload else {
+        panic!("expected the final xor");
+    };
+    let last = args[0];
+    mix.get_node_mut(ret).payload = NodePayload::Binop(Binop::Sub, last, last);
+    assert!(is_map_candidate(&mix, crate::is_batch_candidate)?);
+    assert!(!crate::is_batch_candidate_after_simplification(mix)?);
+    Ok(())
+}
+
 #[test]
 fn wave_boundaries_partial_vectors_and_scalar_fallback() {
     // Count original calls handled by kernels across both groups. Two
@@ -157,11 +181,52 @@ fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
 }
 
 #[test]
+fn simplify_callees_before_forming_block_and_function_maps()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The bit-sliced backend cannot execute a shift. Removing the zero shift
+    // makes both waves of independent calls eligible for a map.
+    let original = repeated_calls(13, 13, "sub", 64, 5, false)?;
+    let ir = original.replace(
+        "a: bits[13] = bit_slice(input, start=0, width=13, id=3)",
+        r#"zero: bits[13] = literal(value=0, id=1000)
+  a: bits[13] = shll(input, zero, id=3)"#,
+    );
+    assert_ne!(
+        ir, original,
+        "expected to replace the input slice with a shift"
+    );
+    let package = Parser::new(&ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let block = CompiledBlock::compile(&package, "dut")?;
+    let plan = BlockEvalPlan::prepare(&package, "dut")?;
+    let functions = package_with_reachable_callees(&package, plan.function())?;
+    let compiler = PirFunctionCompiler::compile_package(&functions)?;
+    if crate::batch::SUPPORTED {
+        assert_eq!(block.compiler.batched_sites, 128);
+        assert_eq!(compiler.batched_sites, 128);
+    }
+    Ok(())
+}
+
+#[test]
+fn scalar_rewrites_preserve_batch_selection() {
+    // Reassociating these XORs would drop the map below the work cutoff.
+    check_mapped_function(|_| "xor");
+    // The pre-map simplifier would eliminate the repeated ANDs entirely.
+    check_mapped_function(|_| "and");
+}
+
+#[test]
 fn already_mapped_function_with_a_partial_final_word() {
+    check_mapped_function(|i| if i % 2 == 0 { "add" } else { "xor" });
+}
+
+fn check_mapped_function(operation: impl Fn(usize) -> &'static str) {
     let mut ir = String::from("package array\nfn mix(x: bits[13] id=1) -> bits[13] {\n");
     let mut source = String::from("x");
     for i in 2..=19 {
-        let op = if i % 2 == 0 { "add" } else { "xor" };
+        let op = operation(i);
         let ret = if i == 19 { "ret " } else { "" };
         writeln!(ir, "  {ret}v{i}: bits[13] = {op}({source}, x, id={i})").unwrap();
         source = format!("v{i}");
