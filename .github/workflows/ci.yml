@@ -832,8 +832,8 @@ jobs:
 
       - name: Install valgrind
         run: |
-          sudo apt-get update
-          sudo apt-get install -y valgrind
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only update
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only install valgrind
 
       # Reuse the Ubuntu matrix artifacts; the downloader still runs on cache hits.
       - name: Restore xlsynth tools for Valgrind

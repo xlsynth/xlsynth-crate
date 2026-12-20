@@ -24,9 +24,8 @@ fn warm_parametric_root_fits_on_a_worker_stack() -> Result<(), Box<dyn Error>> {
         dir.path().join("first.x"),
         "import shared; pub fn run(x: u32) -> u32 { shared::pass(x) }",
     )?;
-    // Flat declarations keep parsing shallow. The new root specializes the
-    // chain down to the same shared::pass<32> as the first root. With libxls
-    // 0.66.0 this requires more than 2 MiB during native import checking.
+    // Flat declarations keep parsing shallow. The second root reuses the
+    // first root's shared::pass<32> at the end of a deep call chain.
     let mut root =
         String::from("import shared;\nfn step_0<N: u32>(x: uN[N]) -> uN[N] { shared::pass(x) }\n");
     const DEPTH: usize = 960;
@@ -47,9 +46,18 @@ fn warm_parametric_root_fits_on_a_worker_stack() -> Result<(), Box<dyn Error>> {
             let mut session = CompilationSession::new(&options);
             session.check_source("use first;")?;
             assert_eq!(session.last_import_stats().native_contexts, 1);
-            let checked = session.check_source("use second;")?;
+            // Calling run forces native IR conversion as well as typechecking.
+            let source = r#"use second;
+pub block Deep(clk, x: u32) -> u32 {
+    reg q: u32 = 0;
+    q := second::run(x);
+    q
+}"#;
+            let reset = ResetBehavior::default();
+            let warm = session.compile(source, empty_package("p"), reset)?;
             assert_eq!(session.last_import_stats().native_contexts, 0);
-            assert!(checked.warnings().is_empty());
+            let one_shot = compile_with_options(source, empty_package("p"), reset, &options)?;
+            assert_eq!(warm.to_string(), one_shot.to_string());
             Ok(())
         })?
         .join()

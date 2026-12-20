@@ -253,6 +253,15 @@ impl NativeSession {
     }
 }
 
+/// Give libxls room to traverse deep parametric calls on the owning thread.
+///
+/// Both typechecking and IR conversion can exhaust a 2 MiB worker stack.
+/// Native recursion cannot request more space from stacker once inside libxls.
+pub(crate) fn with_native_dslx_stack<T>(run: impl FnOnce() -> T) -> T {
+    const NATIVE_STACK: usize = 32 * 1024 * 1024;
+    stacker::maybe_grow(NATIVE_STACK, NATIVE_STACK, run)
+}
+
 impl NativeContext {
     /// Install only new dependencies when the previous relocation is
     /// compatible.
@@ -647,12 +656,7 @@ impl ImportedStructs {
             Some(scope) => files.probe_name(&format!("0bx_infer_{scope}_{name}")),
             None => files.probe_name(name),
         };
-        // Resolving a new root against previously instantiated parametrics
-        // can exhaust a 2 MiB worker stack inside libxls. Native recursion
-        // cannot grow the Rust stack again, so provide the full headroom at
-        // the boundary and keep ImportData and its handles on this thread.
-        const NATIVE_STACK: usize = 32 * 1024 * 1024;
-        stacker::maybe_grow(NATIVE_STACK, NATIVE_STACK, || {
+        with_native_dslx_stack(|| {
             dslx::parse_and_typecheck(&source, &format!("{name}.x"), &module, data)
         })
         .map_err(|e| self.remap_diagnostic(e.to_string()))

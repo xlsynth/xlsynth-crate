@@ -9,12 +9,13 @@ download_timeout="${CI_APT_DOWNLOAD_TIMEOUT_SECONDS:-90}"
 usage() {
   cat >&2 <<'EOF'
 usage:
-  ci_apt_retry.sh update
-  ci_apt_retry.sh install [apt-get install args...]
+  ci_apt_retry.sh [--ubuntu-only] update
+  ci_apt_retry.sh [--ubuntu-only] install [apt-get install args...]
 
 Retry apt-get on failure. Switch Ubuntu mirrors on a slow download or repeated
 failures. CI_APT_DOWNLOAD_TIMEOUT_SECONDS sets the per-attempt download limit
 (default 90, 0 disables the limit).
+Use --ubuntu-only on hosted Ubuntu runners to skip third-party package feeds.
 EOF
 }
 
@@ -74,15 +75,15 @@ use_fallback_mirror() {
 apt_download() {
   # APT's own timeout only detects inactivity. Bound even a steady trickle,
   # but never terminate dpkg while it is unpacking or configuring packages.
-  timeout "${download_timeout}s" apt-get "$@"
+  timeout "${download_timeout}s" "${apt_command[@]}" "$@"
 }
 
 apt_attempt() {
   if [ "${download_timeout}" = 0 ]; then
-    apt-get "$@"
+    "${apt_command[@]}" "$@"
   elif [ "$1" = install ]; then
     apt_download --download-only "$@" || return $?
-    apt-get --no-download "$@"
+    "${apt_command[@]}" --no-download "$@"
   else
     apt_download "$@"
   fi
@@ -139,6 +140,23 @@ run_with_retries() {
 }
 
 main() {
+  local apt_command=(apt-get)
+  if [ "${1:-}" = --ubuntu-only ]; then
+    shift
+    # Hosted runners keep Ubuntu's mirrors in sources.list on 22.04 and
+    # ubuntu.sources on newer images. Select that file for this invocation
+    # without disabling vendor feeds for later steps.
+    local sources="${apt_dir}/sources.list.d/ubuntu.sources"
+    if [ ! -s "$sources" ]; then
+      sources="${apt_dir}/sources.list"
+    fi
+    if [ ! -s "$sources" ]; then
+      echo "No Ubuntu APT sources found in ${apt_dir}" >&2
+      return 1
+    fi
+    apt_command+=(-o "Dir::Etc::sourcelist=$sources" -o Dir::Etc::sourceparts=-)
+  fi
+
   if [ "$#" -lt 1 ]; then
     usage
     exit 2

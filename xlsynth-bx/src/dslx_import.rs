@@ -23,7 +23,7 @@ use crate::ast::{StructDef, Type, UsePath};
 use crate::check::{CheckFailure, MAX_SPECIALIZATIONS, MAX_TYPE_SIZE, source_type_nodes};
 use crate::import_structs::{
     DslxSourceLoader, FunctionAnnotation, FunctionAnnotationCache, ImportBackend, ImportedStructs,
-    NativeSession, TypeCapture, UseBinding,
+    NativeSession, TypeCapture, UseBinding, with_native_dslx_stack,
 };
 use crate::parser::{is_dslx_member_name, is_identifier_word};
 use crate::typed::{CheckedConstant, CheckedEnum};
@@ -1268,8 +1268,7 @@ fn compile_batch(
         )?;
     }
     let files = structs.source_files();
-    let ir = checked
-        .to_ir_text()
+    let ir = with_native_dslx_stack(|| checked.to_ir_text())
         .map_err(|e| files.remap_diagnostic(e.to_string()))?;
     // XLS can embed filenames in generated symbols. Restore logical names
     // before parsing as temporary paths can contain invalid PIR punctuation.
