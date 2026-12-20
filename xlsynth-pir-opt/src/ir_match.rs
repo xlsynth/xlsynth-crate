@@ -144,7 +144,7 @@ impl<'a> MatchCtx<'a> {
         op: NaryOp,
         required: &[NodeRef],
     ) -> bool {
-        if !nary_op_is_commutative(op) {
+        if !op.is_commutative() {
             return false;
         }
         let Some(operands) = self.flattened_nary_operands(node, op) else {
@@ -307,7 +307,7 @@ impl Pattern for PatternExpr {
                 rhs.match_node(ctx, *node_rhs, &bindings)
             }
             PatternExpr::CommutativeBinop { op, lhs, rhs } => {
-                if !binop_is_commutative(*op) {
+                if !op.is_commutative() {
                     return None;
                 }
                 let NodePayload::Binop(node_op, node_lhs, node_rhs) = &ctx.f.get_node(node).payload
@@ -360,7 +360,7 @@ impl Pattern for PatternExpr {
                 arg.match_node(ctx, *node_arg, bindings)
             }
             PatternExpr::Commutative { op, args } => {
-                if !nary_op_is_commutative(*op) {
+                if !op.is_commutative() {
                     return None;
                 }
                 let operands = ctx.flattened_nary_operands(node, *op)?;
@@ -443,17 +443,6 @@ pub fn commutative<P: IntoPattern>(op: NaryOp, args: Vec<P>) -> PatternExpr {
 
 fn nary_op_is_associative(op: NaryOp) -> bool {
     matches!(op, NaryOp::And | NaryOp::Or | NaryOp::Xor | NaryOp::Concat)
-}
-
-fn nary_op_is_commutative(op: NaryOp) -> bool {
-    matches!(op, NaryOp::And | NaryOp::Or | NaryOp::Xor)
-}
-
-fn binop_is_commutative(op: Binop) -> bool {
-    matches!(
-        op,
-        Binop::Add | Binop::Eq | Binop::Ne | Binop::Umul | Binop::Smul
-    )
 }
 
 fn match_commutative_args(
@@ -550,6 +539,29 @@ top fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[1] {
             ctx.commutative_pair(x1, NaryOp::Xor, exact(a), exact(b))
                 .is_some()
         );
+    }
+
+    #[test]
+    fn match_nand_and_nor_in_either_order_without_flattening() {
+        for op in [NaryOp::Nand, NaryOp::Nor] {
+            let name = ir::nary_op_to_operator(op);
+            let f = parse_top_fn(&format!(
+                r#"package sample
+
+top fn f(a: bits[1] id=1, b: bits[1] id=2, c: bits[1] id=3) -> bits[1] {{
+  inner: bits[1] = {name}(a, b, id=4)
+  ret outer: bits[1] = {name}(inner, c, id=5)
+}}"#,
+            ));
+            let ctx = MatchCtx::new(&f);
+            let inner = node_by_name(&f, "inner");
+            let outer = node_by_name(&f, "outer");
+            let c = node_by_name(&f, "c");
+            assert!(
+                ctx.commutative_pair(outer, op, exact(c), exact(inner))
+                    .is_some()
+            );
+        }
     }
 
     #[test]

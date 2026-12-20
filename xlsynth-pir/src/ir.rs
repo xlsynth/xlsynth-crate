@@ -67,6 +67,17 @@ pub enum Binop {
     Gate,
 }
 
+impl Binop {
+    /// Whether exchanging the operands preserves the entire result.
+    pub fn is_commutative(self) -> bool {
+        // For partial products only the sum of the two results is specified.
+        matches!(
+            self,
+            Self::Add | Self::Eq | Self::Ne | Self::Umul | Self::Smul
+        )
+    }
+}
+
 pub fn operator_to_binop(operator: &str) -> Option<Binop> {
     match operator {
         // Shifts
@@ -211,6 +222,17 @@ pub enum NaryOp {
     Xor,
     Nand,
     Concat,
+}
+
+impl NaryOp {
+    /// Whether permuting the operands preserves the result. NAND and NOR
+    /// are commutative even though they are not associative.
+    pub fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::And | Self::Or | Self::Xor | Self::Nand | Self::Nor
+        )
+    }
 }
 
 pub fn operator_to_nary_op(operator: &str) -> Option<NaryOp> {

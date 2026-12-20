@@ -9,6 +9,21 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Unop};
 use xlsynth_pir::ir_utils::operands;
 
+/// Order operands by node index after earlier aliases have been resolved.
+fn canonicalize_commutative_operands(payload: &mut P) {
+    match payload {
+        P::Binop(op, lhs, rhs) if op.is_commutative() && lhs.index > rhs.index => {
+            std::mem::swap(lhs, rhs);
+        }
+        P::Nary(op, args) if op.is_commutative() => {
+            args.sort_unstable_by_key(|r| r.index);
+        }
+        _ => {
+            // Preserve ordered operands and already canonical pairs.
+        }
+    }
+}
+
 /// Hash the operation type, opcode and inputs to find candidate matches.
 /// Always compare the complete payload before substituting a value.
 fn compute_fingerprint(node: &Node) -> Option<u64> {
@@ -16,9 +31,7 @@ fn compute_fingerprint(node: &Node) -> Option<u64> {
     node.ty.hash(&mut h);
     std::mem::discriminant(&node.payload).hash(&mut h);
     match &node.payload {
-        // A folded array can share the same child at every level. Recursive
-        // hashing would walk the fully expanded value even for dead nodes.
-        P::Literal(xlsynth_pir::IrValue::Bits(bits)) => bits.hash(&mut h),
+        P::Literal(value) => value.hash(&mut h),
         P::BitSlice { start, .. } => start.hash(&mut h),
         P::TupleIndex { index, .. } => index.hash(&mut h),
         P::Nary(op, _) => op.hash(&mut h),
@@ -53,6 +66,7 @@ fn compute_fingerprint(node: &Node) -> Option<u64> {
 pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
     let mut seen = HashMap::<u64, NodeRef>::new();
     redirect_aliases(g, roots, |g, r| {
+        canonicalize_commutative_operands(&mut g.get_node_mut(r).payload);
         let n = g.get_node(r);
         if let P::Unop(Unop::Identity, x) = n.payload {
             return Some(x);
@@ -72,21 +86,53 @@ mod tests {
     use xlsynth_pir::ir_parser::Parser;
 
     #[test]
-    fn only_hash_scalar_literals() {
-        let f = Parser::new(
-            r#"fn f() -> bits[4][2] {
-  x: bits[4] = literal(value=1, id=1)
-  ret xs: bits[4][2] = literal(value=[1, 1], id=2)
+    fn merge_equal_array_and_tuple_literals() {
+        let mut f = Parser::new(
+            r#"fn f() -> (bits[4][2], bits[4][2], bits[4][2], (bits[4], bits[4]), (bits[4], bits[4])) {
+  a: bits[4][2] = literal(value=[1, 2], id=1)
+  b: bits[4][2] = literal(value=[1, 2], id=2)
+  c: bits[4][2] = literal(value=[2, 1], id=3)
+  x: (bits[4], bits[4]) = literal(value=(1, 2), id=4)
+  y: (bits[4], bits[4]) = literal(value=(1, 2), id=5)
+  ret out: (bits[4][2], bits[4][2], bits[4][2], (bits[4], bits[4]), (bits[4], bits[4])) = tuple(a, b, c, x, y, id=6)
 }"#,
         )
         .parse_fn()
         .unwrap();
-        let mut literals = f
-            .nodes
-            .iter()
-            .filter(|n| matches!(n.payload, P::Literal(_)));
-        assert!(compute_fingerprint(literals.next().unwrap()).is_some());
-        assert!(compute_fingerprint(literals.next().unwrap()).is_none());
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the result tuple")
+        };
+        assert_eq!(v[0], v[1]);
+        assert_ne!(v[0], v[2]);
+        assert_eq!(v[3], v[4]);
+    }
+
+    #[test]
+    fn canonicalize_after_redirecting_commutative_operands() {
+        let mut f = Parser::new(
+            r#"fn f(a: bits[8] id=1, b: bits[8] id=2) -> (bits[8], bits[8], bits[8], bits[8], bits[16], bits[16]) {
+  x: bits[8] = add(b, a, id=3)
+  ab: bits[8] = sub(a, b, id=4)
+  y: bits[8] = add(a, b, id=5)
+  ba: bits[8] = sub(b, a, id=6)
+  p: bits[8] = xor(ab, x, a, id=7)
+  q: bits[8] = xor(a, ab, y, id=8)
+  u: bits[16] = concat(a, b, id=9)
+  v: bits[16] = concat(b, a, id=10)
+  ret out: (bits[8], bits[8], bits[8], bits[8], bits[16], bits[16]) = tuple(p, q, ab, ba, u, v, id=11)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the result tuple")
+        };
+        // Redirecting y to x moves it before ab in the canonical order.
+        assert_eq!(v[0], v[1]);
+        assert_ne!(v[2], v[3]);
+        assert_ne!(v[4], v[5]);
     }
 
     #[test]

@@ -393,21 +393,11 @@ fn validate_operand_match_mode(expr: &QueryExpr) -> Result<(), String> {
         let MatcherKind::OpName(opname) = kind else {
             return false;
         };
-        matches!(
-            opname.as_str(),
-            "add"
-                | "eq"
-                | "ne"
-                | "umul"
-                | "smul"
-                | "umulp"
-                | "smulp"
-                | "and"
-                | "or"
-                | "xor"
-                | "nand"
-                | "nor"
-        )
+        // Queries also allow either operand order when matching partial
+        // products, without rewriting the two result components.
+        matches!(opname.as_str(), "umulp" | "smulp")
+            || ir::operator_to_binop(opname).is_some_and(ir::Binop::is_commutative)
+            || ir::operator_to_nary_op(opname).is_some_and(ir::NaryOp::is_commutative)
     }
 
     fn walk(expr: &QueryExpr) -> Result<(), String> {
@@ -1345,6 +1335,10 @@ mod tests {
 
     #[test]
     fn parse_commutative_operator_matchers() {
+        for op in ["smulp", "umulp", "nand", "nor"] {
+            parse_query(&format!("{op}[comm](x, y)")).unwrap();
+        }
+
         let query = parse_query("eq[comm](x, y)").unwrap();
         let QueryExpr::Matcher(matcher) = query else {
             panic!("expected matcher");
