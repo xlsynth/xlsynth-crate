@@ -18,4 +18,3 @@ pub mod predicate_implication;
 pub mod priority_result_fusion;
 pub mod simplify;
 pub mod split_adder;
-pub mod wiring;

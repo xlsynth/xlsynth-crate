@@ -3,15 +3,18 @@
 //! Coordinate PIR optimizations for function and block JIT compilation.
 //! CLIF capture uses the function pipeline. AOT uses the original functions.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
-use xlsynth_pir::ir::{FileTable, Fn, MemberType, Package, PackageMember};
+use xlsynth_pir::ir::{
+    FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
+};
 use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
-use xlsynth_pir_opt::passes::simplify::{optimize_graph, optimize_graph_with_projected_calls};
-use xlsynth_pir_opt::passes::wiring::{simplify_graph_wiring, simplify_wiring};
+use xlsynth_pir_opt::passes::simplify::{
+    optimize_graph, optimize_graph_with_projected_calls, simplify_graph,
+};
 
 use crate::{CompilerError, batch, function_inlining::Inliner};
 
@@ -21,15 +24,16 @@ pub(super) fn optimize_package_for_jit(
     package: Option<&Package>,
     top: &Fn,
 ) -> Result<Package, CompilerError> {
-    let mapped = batch::form_maps(package, top)?;
-    let mut prepared = if let Some(pkg) = mapped.as_ref().or(package) {
+    let mut prepared = if let Some(pkg) = package {
         let functions = reachable_functions_in_dependency_order(pkg, &[&top.name])
             .map_err(CompilerError::InvalidFunction)?;
         Package {
             name: pkg.name.clone(),
             file_table: pkg.file_table.clone(),
+            // Keep the entry last, including after adding map helpers.
             members: functions
                 .into_iter()
+                .filter(|f| f.name != top.name)
                 .map(|f| PackageMember::Function(f.clone()))
                 .collect(),
             top: Some((top.name.clone(), MemberType::Function)),
@@ -38,41 +42,111 @@ pub(super) fn optimize_package_for_jit(
         Package {
             name: top.name.clone(),
             file_table: FileTable::new(),
-            members: vec![PackageMember::Function(top.clone())],
+            members: vec![],
             top: Some((top.name.clone(), MemberType::Function)),
         }
     };
-    optimize_program(&mut prepared, &mut [], None)?;
+    let mut entry = top.clone();
+    let mapped = !prepared.members.is_empty()
+        && simplify_and_form_maps(
+            &mut prepared,
+            &mut entry.graph,
+            &mut entry.params,
+            entry.ret_node_ref.as_mut_slice(),
+            &[],
+            &HashSet::new(),
+        )?;
+    prepared.members.push(PackageMember::Function(entry));
+    if mapped {
+        xlsynth_pir::ir_verify::verify_package(&prepared)
+            .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
+    }
+    optimize_program(&mut prepared, &mut [], None, &HashSet::new())?;
     Ok(prepared)
 }
 
-/// Simplify wiring and inline ordinary calls across the block hierarchy.
-/// Form maps only in the top graph, before inlining obscures repeated calls.
-pub(super) fn optimize_block_graphs_for_jit(
+/// Simplify the entry and its callees before grouping independent calls.
+/// Existing bit-sliced map bodies must keep their supported operations.
+fn simplify_and_form_maps(
     package: &mut Package,
-    top: &mut BlockEvalGraph,
-    retained: &mut [BlockEvalGraph],
-) -> Result<(), CompilerError> {
-    package.for_each_fn_mut(simplify_wiring);
-    simplify_graph_wiring(&mut top.graph, &mut top.results);
+    entry: &mut NodeGraph,
+    params: &mut [NodeRef],
+    results: &mut [NodeRef],
+    retained: &[BlockEvalGraph],
+    projected_calls: &HashSet<String>,
+) -> Result<bool, CompilerError> {
+    let existing_maps: HashSet<_> = package
+        .members
+        .iter()
+        .map(PackageMember::graph)
+        .chain(retained.iter().map(|b| &b.graph))
+        .chain(std::iter::once(&*entry))
+        .flat_map(|g| &g.nodes)
+        .filter_map(|n| match &n.payload {
+            NodePayload::Map { to_apply, .. }
+                if batch::get_batchable_map_length(&n.ty).is_some() =>
+            {
+                Some(to_apply.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    package.for_each_fn_mut(|f| {
+        if batch::SUPPORTED && existing_maps.contains(&f.name) && batch::is_batch_eligible(f) {
+            return;
+        }
+        simplify_graph(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            projected_calls,
+        );
+    });
+    simplify_graph(entry, params, results, projected_calls);
     if batch::SUPPORTED
         && let Some(mapping) = form_maps_in_graph(
             package,
-            &mut top.graph,
+            entry,
             retained.iter().map(|child| &child.graph),
             batch::LANES,
             batch::is_batch_eligible,
         )
         .map_err(CompilerError::InvalidFunction)?
     {
-        for r in top.params.iter_mut().chain(&mut top.results) {
+        for r in params.iter_mut().chain(results) {
             *r = mapping[r.index];
         }
+        return Ok(true);
     }
+    Ok(false)
+}
+
+/// Form maps only in the top graph, before inlining obscures repeated calls.
+pub(super) fn optimize_block_graphs_for_jit(
+    package: &mut Package,
+    top: &mut BlockEvalGraph,
+    retained: &mut [BlockEvalGraph],
+) -> Result<(), CompilerError> {
+    // The retained block ABI and register packing both consume each child
+    // result through individual tuple projections, even before map formation.
+    let projected_calls = retained.iter().map(|child| child.name.clone()).collect();
+    simplify_and_form_maps(
+        package,
+        &mut top.graph,
+        &mut top.params,
+        &mut top.results,
+        retained,
+        &projected_calls,
+    )?;
     for child in retained.iter_mut() {
-        simplify_graph_wiring(&mut child.graph, &mut child.results);
+        simplify_graph(
+            &mut child.graph,
+            &mut child.params,
+            &mut child.results,
+            &projected_calls,
+        );
     }
-    optimize_program(package, retained, Some(top))
+    optimize_program(package, retained, Some(top), &projected_calls)
 }
 
 const MAX_UNROLL_TRIP_COUNT: usize = 65_536;
@@ -83,6 +157,7 @@ fn optimize_program(
     package: &mut Package,
     retained: &mut [BlockEvalGraph],
     mut top: Option<&mut BlockEvalGraph>,
+    projected_calls: &HashSet<String>,
 ) -> Result<(), CompilerError> {
     let mut last_id = package
         .members
@@ -162,9 +237,6 @@ fn optimize_program(
             inliner.consider_callee(f);
         }
     }
-    // The retained block ABI and register packing both consume each child
-    // result through individual tuple projections.
-    let projected_calls = retained.iter().map(|child| child.name.clone()).collect();
     // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
         inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
@@ -173,7 +245,7 @@ fn optimize_program(
             &mut block.params,
             &mut block.results,
             &mut inliner.last_id,
-            &projected_calls,
+            projected_calls,
         );
     }
     Ok(())
@@ -235,7 +307,7 @@ top fn main(x: bits[16] id=9) -> bits[16] {
         )
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
-        optimize_program(&mut package, &mut [], None)?;
+        optimize_program(&mut package, &mut [], None, &HashSet::new())?;
         verify_package(&package)?;
         let f = package.get_top_fn().unwrap();
         let P::Literal(value) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
@@ -269,7 +341,7 @@ top fn f(x: bits[8] id=8) -> bits[8] {
         )
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
-        optimize_program(&mut package, &mut [], None)?;
+        optimize_program(&mut package, &mut [], None, &HashSet::new())?;
         verify_package(&package)?;
         let top = package.get_top_fn().unwrap();
         let calls: Vec<_> = top
@@ -314,7 +386,7 @@ top fn f(x: bits[16] id=7) -> bits[16] {
         )
         .parse_and_validate_package()
         .map_err(|e| e.to_string())?;
-        optimize_program(&mut package, &mut [], None)?;
+        optimize_program(&mut package, &mut [], None, &HashSet::new())?;
         verify_package(&package)?;
         let top = package.get_top_fn().unwrap();
         assert_eq!(

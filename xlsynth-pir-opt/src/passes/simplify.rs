@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Local rewrites after unrolling and inlining. No changes to call policy,
-//! event ordering, or the identity and order of graph input/result slots.
+//! Local rewrites before map formation and after inlining. No changes to call
+//! policy, event ordering, or the identity and order of graph input/result
+//! slots.
 
-use super::{bitwise_simplification, cse, dce, wiring};
+use super::{bitwise_simplification, cse, dce};
 use std::collections::HashSet;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
-use xlsynth_pir::ir_utils::operands;
+use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
+use xlsynth_pir::live_graph::compute_live_use_counts;
 use xlsynth_pir::{IrBits, IrValue};
 
 // Bound work per candidate on long chains of slices and aggregate updates.
 const MAX_LOOKBACK: usize = 512;
+
+// Limit both the width of newly flattened concats and the cost of searching
+// a shared concat for each slice.
+const MAX_CONCAT_PARTS: usize = 512;
 
 fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
     match &g.get_node(r).payload {
@@ -197,6 +203,33 @@ fn match_packed_field(g: &NodeGraph, piece: NodeRef, end: usize) -> Option<(Node
     (offset < end && offset.checked_add(get_bit_width(g, arg))? == end).then_some((arg, offset))
 }
 
+/// Find the input that contains the entire slice. Concat operands are MSB
+/// first.
+fn find_slice_source(
+    f: &NodeGraph,
+    arg: NodeRef,
+    mut start: usize,
+    width: usize,
+) -> Option<(NodeRef, usize)> {
+    match &f.get_node(arg).payload {
+        P::BitSlice { arg, start: lo, .. } => Some((*arg, start + lo)),
+        P::ZeroExt { arg, .. } | P::SignExt { arg, .. } => {
+            (start + width <= f.get_node_ty(*arg).bit_count()).then_some((*arg, start))
+        }
+        P::Nary(N::Concat, parts) => {
+            for &part in parts.iter().rev().take(MAX_CONCAT_PARTS) {
+                let bits = f.get_node_ty(part).bit_count();
+                if start < bits {
+                    return (width <= bits - start).then_some((part, start));
+                }
+                start -= bits;
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Trace a slice to its source while the entire field comes from one operand.
 fn simplify_slice(
     g: &NodeGraph,
@@ -266,8 +299,7 @@ fn simplify_slice(
                 arg = *base;
             }
             _ => {
-                let Some((base, offset)) = wiring::find_slice_source(g, arg, start, width_out)
-                else {
+                let Some((base, offset)) = find_slice_source(g, arg, start, width_out) else {
                     break;
                 };
                 arg = base;
@@ -282,8 +314,31 @@ fn simplify_slice(
     })
 }
 
+/// Flatten nested concats without replicating large shared operand lists.
+fn flatten_concat(g: &NodeGraph, args: &[NodeRef], uses: &[usize]) -> Option<P> {
+    let mut flat = Vec::new();
+    let mut changed = false;
+    for &arg in args {
+        if let P::Nary(N::Concat, parts) = &g.get_node(arg).payload
+            && (uses[arg.index] == 1 || parts.len() <= 8)
+            && flat.len() + parts.len() <= MAX_CONCAT_PARTS
+        {
+            flat.extend_from_slice(parts);
+            changed = true;
+        } else {
+            flat.push(arg);
+        }
+    }
+    changed.then_some(P::Nary(N::Concat, flat))
+}
+
 /// Recognize a local replacement after all operands have been simplified.
-fn simplify_node(g: &NodeGraph, n: NodeRef, projected_calls: &HashSet<String>) -> Option<P> {
+fn simplify_node(
+    g: &NodeGraph,
+    n: NodeRef,
+    uses: &[usize],
+    projected_calls: &HashSet<String>,
+) -> Option<P> {
     let node = g.get_node(n);
     let w = || node.ty.bit_count();
     match &node.payload {
@@ -342,6 +397,11 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, projected_calls: &HashSet<String>) -
                 return Some(make_identity(*array));
             }
             None
+        }
+        // Avoid expanding a large concat into a dead user.
+        P::Nary(N::Concat, args) if uses[n.index] != 0 => flatten_concat(g, args, uses),
+        P::SignExt { arg, .. } | P::ZeroExt { arg, .. } if g.get_node_ty(*arg) == &node.ty => {
+            Some(make_identity(*arg))
         }
         P::BitSlice { arg, start, width } => simplify_slice(g, *arg, *start, *width),
         P::DynamicBitSlice {
@@ -440,22 +500,57 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, projected_calls: &HashSet<String>) -
     }
 }
 
-/// Propagate literal operands and aliases before simplifying any newly
-/// exposed wiring, including concatenations and tuple projections.
+/// Walk in dependency order. Forward each replacement immediately into later
+/// users and the caller's output slots. Leave unused nodes for reachability
+/// analysis to avoid changing the graph's indices.
+pub(super) fn redirect_aliases(
+    g: &mut NodeGraph,
+    roots: &mut [NodeRef],
+    mut rewrite: impl FnMut(&mut NodeGraph, NodeRef) -> Option<NodeRef>,
+) -> bool {
+    let mut changed = false;
+    let mut aliases = g.node_refs();
+    for index in 0..g.nodes.len() {
+        let node = &mut g.nodes[index];
+        match node.payload {
+            P::Param | P::InputPort { .. } | P::RegisterRead { .. } | P::Nil => continue,
+            P::Literal(_) => {
+                // CSE may share literals, but they have no operands to remap.
+            }
+            _ => node.payload = remap_payload_with(&node.payload, |(_, r)| aliases[r.index]),
+        }
+        if let Some(replacement) = rewrite(g, NodeRef { index }) {
+            changed = true;
+            aliases[index] = replacement;
+        }
+    }
+    for root in roots {
+        *root = aliases[root.index];
+    }
+    changed
+}
+
+/// Count live uses once per sweep for concat flattening. Skip graphs with
+/// forward references to preserve event order.
 fn fold_and_simplify(
     g: &mut NodeGraph,
     roots: &mut [NodeRef],
     projected_calls: &HashSet<String>,
-) -> bool {
+) -> Option<bool> {
+    let mut uses = compute_live_use_counts(g, roots)?;
     let mut changed = false;
-    let redirected = wiring::redirect_aliases(g, roots, |g, r| {
-        if let Some(p) = simplify_node(g, r, projected_calls)
+    let redirected = redirect_aliases(g, roots, |g, r| {
+        if let Some(p) = simplify_node(g, r, &uses, projected_calls)
             && p != g.nodes[r.index].payload
         {
             g.nodes[r.index].replace_payload(p);
             changed = true;
         }
         if let P::Unop(Unop::Identity, src) = g.get_node(r).payload {
+            // Forwarding can expose a previously single-use concat to many
+            // users. Count the extra uses conservatively until the next sweep
+            // recomputes liveness after removing the alias.
+            uses[src.index] = uses[src.index].saturating_add(uses[r.index]);
             return Some(src);
         }
         if let Some(value) = fold_literal_node(g, g.get_node(r)) {
@@ -464,7 +559,22 @@ fn fold_and_simplify(
         }
         None
     });
-    changed || redirected
+    Some(changed || redirected)
+}
+
+/// Run one forward simplification pass and prune dead operations. Remap all
+/// parameters and result slots, preserving tuple projections for the named
+/// callees. This exposes simpler callees before map formation without running
+/// the bitwise rewrites that can change the cost of a bit-sliced kernel.
+pub fn simplify_graph(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+    projected_calls: &HashSet<String>,
+) {
+    if fold_and_simplify(g, roots, projected_calls).is_some() {
+        dce::remove_dead_graph_nodes(g, params, roots);
+    }
 }
 
 /// Simplify a verified function or block graph to a fixed point.
@@ -491,19 +601,12 @@ pub fn optimize_graph_with_projected_calls(
     last_id: &mut usize,
     projected_calls: &HashSet<String>,
 ) {
-    let mut max_id = *last_id;
-    for (index, node) in g.nodes.iter().enumerate() {
-        if operands(&node.payload).iter().any(|r| r.index >= index) {
-            return;
-        }
-        max_id = max_id.max(node.text_id);
+    for node in &g.nodes {
+        *last_id = (*last_id).max(node.text_id);
     }
-    *last_id = max_id;
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
-    loop {
-        let mut changed = fold_and_simplify(g, roots, projected_calls);
-        changed |= wiring::simplify_graph_wiring(g, roots);
+    while let Some(mut changed) = fold_and_simplify(g, roots, projected_calls) {
         changed |= cse::eliminate(g, roots);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots);
@@ -516,7 +619,7 @@ pub fn optimize_graph_with_projected_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlsynth_pir::{ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
+    use xlsynth_pir::{block_eval::BlockEvalPlan, ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
 
     fn optimized(s: &str, args: &[Vec<IrValue>]) -> Fn {
         let original = Parser::new(s).parse_fn().unwrap();
@@ -832,5 +935,136 @@ mod tests {
             f.get_node(f.ret_node_ref.unwrap()).payload,
             P::Nary(N::Concat, _)
         ));
+    }
+
+    #[test]
+    fn simplification_redirects_port_and_register_roots_in_order()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ir = r#"package test
+top block delay(clk: clock, x: bits[8], y: bits[8]) {
+  reg q(bits[8])
+  x: bits[8] = input_port(name=x, id=1)
+  old: bits[8] = register_read(register=q, id=2)
+  forwarded: bits[8] = identity(x, id=3)
+  delayed: bits[8] = identity(old, id=4)
+  w: () = register_write(forwarded, register=q, id=5)
+  y: () = output_port(delayed, name=y, id=6)
+}"#;
+        let package = Parser::new(ir)
+            .parse_and_validate_package()
+            .map_err(|e| e.to_string())?;
+        let plan = BlockEvalPlan::prepare_graph(&package, "delay")?;
+        let mut cycle = plan.graph().clone();
+        simplify_graph(
+            &mut cycle.graph,
+            &mut cycle.params,
+            &mut cycle.results,
+            &HashSet::new(),
+        );
+        let [x, q] = cycle.params[..] else {
+            panic!("expected input port and register read")
+        };
+        assert_eq!(cycle.results, [q, x]);
+        Ok(())
+    }
+
+    #[test]
+    fn flatten_large_concat_only_into_its_single_live_user() {
+        let f = Parser::new(
+            r#"fn f(a: bits[1] id=1, b: bits[1] id=2) -> bits[10] {
+  wide: bits[9] = concat(a, b, a, b, a, b, a, b, a, id=3)
+  other: bits[10] = concat(wide, b, id=4)
+  ret out: bits[10] = concat(wide, a, id=5)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let other = NodeRef { index: 4 };
+        let out = f.ret_node_ref.unwrap();
+        // Nine fields exceed the threshold for duplicating a shared concat.
+        for (mut roots, expected_parts) in [(vec![out], 10), (vec![out, other], 2)] {
+            let mut graph = f.graph.clone();
+            fold_and_simplify(&mut graph, &mut roots, &HashSet::new()).unwrap();
+            let P::Nary(N::Concat, parts) = &graph.get_node(out).payload else {
+                panic!("expected a concat")
+            };
+            assert_eq!(parts.len(), expected_parts);
+            assert_eq!(graph.get_node(other).payload, f.get_node(other).payload);
+        }
+    }
+
+    #[test]
+    fn forwarding_a_shared_select_does_not_duplicate_a_large_concat() {
+        let f = optimized(
+            r#"fn f(a: bits[1] id=1, b: bits[1] id=2, x: bits[9] id=3) -> (bits[10], bits[10]) {
+  wide: bits[9] = concat(a, b, a, b, a, b, a, b, a, id=4)
+  one: bits[1] = literal(value=1, id=5)
+  shared: bits[9] = sel(one, cases=[x, wide], id=6)
+  lhs: bits[10] = concat(shared, a, id=7)
+  rhs: bits[10] = concat(shared, b, id=8)
+  ret result: (bits[10], bits[10]) = tuple(lhs, rhs, id=9)
+}"#,
+            &[vec![
+                IrValue::bool(true),
+                IrValue::bool(false),
+                IrValue::all_ones_bits(9),
+            ]],
+        );
+        let sizes = f
+            .nodes
+            .iter()
+            .filter_map(|node| match &node.payload {
+                P::Nary(N::Concat, args) => Some(args.len()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [9, 2, 2]);
+    }
+
+    #[test]
+    fn remove_no_op_extensions() {
+        let f = optimized(
+            r#"fn f(x: bits[9] id=1) -> bits[9] {
+  s: bits[9] = sign_ext(x, new_bit_count=9, id=2)
+  ret z: bits[9] = zero_ext(s, new_bit_count=9, id=3)
+}"#,
+            &[vec![IrValue::all_ones_bits(9)]],
+        );
+        assert_eq!(f.ret_node_ref, Some(f.params[0]));
+    }
+
+    #[test]
+    fn narrow_product_keeps_its_declared_width_for_the_next_add() {
+        let f = optimized(
+            r#"fn offset() -> bits[32] {
+  stride: bits[32] = literal(value=65537, id=1)
+  product: bits[32] = umul(stride, stride, id=2)
+  ret sum: bits[32] = add(product, stride, id=3)
+}"#,
+            &[vec![]],
+        );
+        assert!(matches!(&f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Literal(v) if v.bits_equals_u64_value(196610)));
+    }
+
+    #[test]
+    fn wide_computed_offset_into_concatenated_fields() {
+        let mut f = Parser::new(
+            r#"fn field(a: bits[8] id=1, b: bits[8] id=2) -> bits[8] {
+  ab: bits[16] = concat(a, b, id=3)
+  four: bits[137] = literal(value=4, id=4)
+  offset: bits[137] = add(four, four, id=5)
+  ret high: bits[8] = dynamic_bit_slice(ab, offset, width=8, id=6)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        simplify_graph(
+            &mut f.graph,
+            &mut f.params,
+            f.ret_node_ref.as_mut_slice(),
+            &HashSet::new(),
+        );
+        assert_eq!(f.ret_node_ref, Some(f.params[0]));
     }
 }

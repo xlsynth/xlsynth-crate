@@ -18,6 +18,11 @@ assertions, traces or covers use the flat projection to preserve event
 order and instance diagnostics. A caller that already flattened the
 package, including the BX test runner, uses one block graph.
 
+Before forming maps, the JIT makes one forward simplification pass and
+removes dead operations. This can expose functions suitable for bit-sliced
+execution, for example by eliminating a shift by zero. The compiler groups
+independent calls in the entry graph for both functions and blocks.
+
 After forming maps, the JIT unrolls each eligible static counted loop
 with at most 65,536 iterations. Each iteration becomes a call with a
 literal induction value. Larger loops remain intact for runtime execution.

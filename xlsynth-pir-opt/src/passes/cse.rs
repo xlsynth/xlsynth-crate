@@ -3,7 +3,7 @@
 //! Local common subexpression elimination for pure PIR operations.
 //! Keep calls, events, parameters and all state or port operations distinct.
 
-use super::wiring::redirect_aliases;
+use super::simplify::redirect_aliases;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Unop};

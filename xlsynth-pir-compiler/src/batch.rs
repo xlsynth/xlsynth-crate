@@ -11,7 +11,7 @@ use cranelift_codegen::ir::{AbiParam, FuncRef, Function, InstBuilder, Signature,
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::JITModule;
 use cranelift_module::{FuncId, Module};
-use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, NodeRef, Package, Type};
+use xlsynth_pir::ir::{Binop, Fn, NaryOp, NodePayload as P, NodeRef, Type};
 
 pub(super) const SUPPORTED: bool = cfg!(all(
     target_pointer_width = "64",
@@ -92,24 +92,6 @@ pub(super) struct Kernel {
     count: usize,
     input: usize,
     output: usize,
-}
-
-/// Group independent calls before planning the scratch space for map arrays.
-pub(super) fn form_maps(
-    package: Option<&Package>,
-    top: &Fn,
-) -> Result<Option<Package>, CompilerError> {
-    let Some(pkg) = package.filter(|_| SUPPORTED) else {
-        return Ok(None);
-    };
-    let mapped =
-        xlsynth_pir_opt::passes::ir_form_maps::form_maps(pkg, &top.name, LANES, is_batch_eligible)
-            .map_err(CompilerError::InvalidFunction)?;
-    if let Some(pkg) = &mapped {
-        xlsynth_pir::ir_verify::verify_package(pkg)
-            .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
-    }
-    Ok(mapped)
 }
 
 /// One kernel per eligible map body, shared across callers and array lengths.

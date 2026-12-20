@@ -157,9 +157,40 @@ fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
 }
 
 #[test]
+fn simplify_callees_before_forming_block_and_function_maps()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The bit-sliced backend cannot execute a shift. Removing the zero shift
+    // makes both waves of independent calls eligible for a map.
+    let original = repeated_calls(13, 13, "sub", 64, 5, false)?;
+    let ir = original.replace(
+        "a: bits[13] = bit_slice(input, start=0, width=13, id=3)",
+        r#"zero: bits[13] = literal(value=0, id=1000)
+  a: bits[13] = shll(input, zero, id=3)"#,
+    );
+    assert_ne!(
+        ir, original,
+        "expected to replace the input slice with a shift"
+    );
+    let package = Parser::new(&ir)
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+    let block = CompiledBlock::compile(&package, "dut")?;
+    let plan = BlockEvalPlan::prepare(&package, "dut")?;
+    let functions = package_with_reachable_callees(&package, plan.function())?;
+    let compiler = PirFunctionCompiler::compile_package(&functions)?;
+    if crate::batch::SUPPORTED {
+        assert_eq!(block.compiler.batched_sites, 128);
+        assert_eq!(compiler.batched_sites, 128);
+    }
+    Ok(())
+}
+
+#[test]
 fn scalar_rewrites_preserve_batch_selection() {
     // Reassociating these XORs would drop the map below the work cutoff.
     check_mapped_function(|_| "xor");
+    // The pre-map simplifier would eliminate the repeated ANDs entirely.
+    check_mapped_function(|_| "and");
 }
 
 #[test]
