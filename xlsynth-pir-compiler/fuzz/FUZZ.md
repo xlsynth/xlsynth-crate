@@ -312,6 +312,10 @@ that both groups use bit-sliced kernels.
 
 The first two bytes select the lane count and width (2 to 65 bits). The
 next six seed the arithmetic, initial state and eight clocks of inputs.
+If simplification and argument packing leave the generated function outside
+the JIT's batching budget, retry the arithmetic at the same width and lane
+count. Fail after 128 attempts so a loss of batching coverage is visible.
+The block still calls the original two-argument function.
 The interpreter executes the original calls. Both compiled `step` and
 persistent `tick` must match its outputs and committed registers every
 clock. This exercises the native packing and unpacking that the

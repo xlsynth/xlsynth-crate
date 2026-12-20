@@ -14,6 +14,8 @@ mod optimize;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
 pub use batch::is_batch_eligible as is_batch_candidate;
+#[doc(hidden)]
+pub use optimize::is_batch_candidate_after_simplification;
 pub mod block;
 pub mod expr;
 

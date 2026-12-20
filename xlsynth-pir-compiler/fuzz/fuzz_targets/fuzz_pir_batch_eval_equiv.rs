@@ -16,6 +16,7 @@ use xlsynth_pir::block_eval::RegisterInit;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_random::{DepletableBytes, EntropySource};
 use xlsynth_pir::random_inputs::generate_mixed_values_with_rng;
+use xlsynth_pir_compiler::is_batch_candidate_after_simplification;
 
 fuzz_target!(|data: &[u8]| {
     // Let the fuzzer change the tail length or carrier width independently
@@ -45,15 +46,15 @@ fuzz_target!(|data: &[u8]| {
     }
 });
 
-fn block_ir(rng: &mut StdRng, lanes: usize, width: usize) -> Result<String, std::fmt::Error> {
+/// Generate the original two-input function, before packing or simplification.
+fn mix_ir(rng: &mut StdRng, width: usize) -> Result<String, std::fmt::Error> {
     // Exercise native carrier and limb boundaries while keeping arithmetic
     // narrow enough to amortize the transpose even for a 65-bit result.
     let field = width.min(8);
     let half = field.div_ceil(2);
     let mul = if rng.gen_bool(0.5) { "smul" } else { "umul" };
     let mut ir = format!(
-        r#"package batches
-fn mix(x: bits[{width}] id=1, y: bits[{width}] id=2) -> bits[{width}] {{
+        r#"fn mix(x: bits[{width}] id=1, y: bits[{width}] id=2) -> bits[{width}] {{
   a: bits[{half}] = bit_slice(x, start=0, width={half}, id=3)
   b: bits[{field}] = bit_slice(y, start=0, width={field}, id=4)
   v0: bits[{field}] = {mul}(a, b, id=5)
@@ -69,18 +70,47 @@ fn mix(x: bits[{width}] id=1, y: bits[{width}] id=2) -> bits[{width}] {{
             i + 5
         )?;
     }
-    let bits = lanes * width;
     writeln!(
         ir,
         r#"  ext: bits[{width}] = sign_ext(v16, new_bit_count={width}, id=22)
   rev: bits[{width}] = reverse(y, id=23)
   ret result: bits[{width}] = xor(x, rev, ext, id=24)
-}}
-top block dut(clk: clock, x: bits[{bits}], q: bits[{bits}]) {{
+}}"#
+    )?;
+    Ok(ir)
+}
+
+/// A cancellation such as sub(v0, v0) can make the simplified body too small
+/// to batch. Resample only the arithmetic, keeping the width and lane count.
+fn batchable_mix(rng: &mut StdRng, width: usize) -> Result<String, Box<dyn std::error::Error>> {
+    for _ in 0..128 {
+        let ir = mix_ir(rng, width)?;
+        let f = Parser::new(&ir)
+            .parse_function_declaration()
+            .map_err(|e| e.to_string())?;
+        if is_batch_candidate_after_simplification(f)? {
+            // Exercise the real optimizer on the original two-input calls.
+            return Ok(ir);
+        }
+    }
+    Err(format!("no batchable mix for width {width} after 128 attempts").into())
+}
+
+/// Build both waves only once the candidate passes the JIT's cost check.
+fn block_ir(
+    rng: &mut StdRng,
+    lanes: usize,
+    width: usize,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mix = batchable_mix(rng, width)?;
+    let bits = lanes * width;
+    let mut ir = format!(
+        r#"package batches
+{mix}top block dut(clk: clock, x: bits[{bits}], q: bits[{bits}]) {{
   reg saved(bits[{bits}])
   x: bits[{bits}] = input_port(name=x, id=25)
   prev: bits[{bits}] = register_read(register=saved, id=26)"#
-    )?;
+    );
 
     // Emit both calls per lane together. Observe the first wave directly
     // and feed the second back as an operand on the next clock.

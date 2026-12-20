@@ -4,7 +4,9 @@ use std::fmt::Write;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
 use xlsynth_pir::call_graph::package_with_reachable_callees;
+use xlsynth_pir::ir::{Binop, NodePayload};
 use xlsynth_pir::ir_parser::Parser;
+use xlsynth_pir_opt::passes::ir_form_maps::is_map_candidate;
 
 use super::CompiledBlock;
 use crate::PirFunctionCompiler;
@@ -95,6 +97,28 @@ top block dut(clk: clock, x: bits[{width}], q: bits[{bits}]) {{
         id + 1
     )?;
     Ok(ir)
+}
+
+/// A body that qualifies before simplification may lose all its work.
+#[test]
+fn batch_prefilter_checks_the_simplified_two_input_body() -> Result<(), Box<dyn std::error::Error>>
+{
+    let ir = repeated_calls(13, 13, "sub", 67, 5, false)?;
+    let pkg = Parser::new(&ir).parse_and_validate_package()?;
+    let mut mix = pkg.get_fn("mix").ok_or("missing mix")?.clone();
+    assert!(crate::is_batch_candidate_after_simplification(mix.clone())?);
+
+    // Cancel the last stage with itself. Packing alone still sees the
+    // full chain, but simplification removes it before the JIT forms maps.
+    let ret = mix.ret_node_ref.ok_or("missing result")?;
+    let NodePayload::Nary(_, args) = &mix.get_node(ret).payload else {
+        panic!("expected the final xor");
+    };
+    let last = args[0];
+    mix.get_node_mut(ret).payload = NodePayload::Binop(Binop::Sub, last, last);
+    assert!(is_map_candidate(&mix, crate::is_batch_candidate)?);
+    assert!(!crate::is_batch_candidate_after_simplification(mix)?);
+    Ok(())
 }
 
 #[test]

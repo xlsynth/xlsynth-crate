@@ -10,7 +10,7 @@ use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
     FileTable, Fn, MemberType, NodeGraph, NodePayload, NodeRef, Package, PackageMember,
 };
-use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
+use xlsynth_pir_opt::passes::ir_form_maps::{form_maps_in_graph, is_map_candidate};
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
 use xlsynth_pir_opt::passes::simplify::{
     optimize_graph, optimize_graph_with_projected_calls, simplify_graph,
@@ -63,6 +63,18 @@ pub(super) fn optimize_package_for_jit(
     }
     optimize_program(&mut prepared, &mut [], None, &HashSet::new())?;
     Ok(prepared)
+}
+
+/// Check a standalone callee before generating independent calls to it.
+/// Simplify its body before packing arguments, just as the block JIT does.
+pub fn is_batch_candidate_after_simplification(mut f: Fn) -> Result<bool, CompilerError> {
+    simplify_graph(
+        &mut f.graph,
+        &mut f.params,
+        f.ret_node_ref.as_mut_slice(),
+        &HashSet::new(),
+    );
+    is_map_candidate(&f, batch::is_batch_eligible).map_err(CompilerError::InvalidFunction)
 }
 
 /// Simplify the entry and its callees before grouping independent calls.

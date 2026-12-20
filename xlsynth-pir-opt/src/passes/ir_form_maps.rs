@@ -145,6 +145,12 @@ fn unary(f: &Fn) -> Result<Option<UnaryBody>, String> {
     Ok(Some(UnaryBody { body, args }))
 }
 
+/// Check a single callee using the same live argument packing as map formation.
+/// This does not check the number or independence of calls at any site.
+pub fn is_map_candidate(f: &Fn, eligible: impl std::ops::Fn(&Fn) -> bool) -> Result<bool, String> {
+    Ok(unary(f)?.is_some_and(|u| eligible(&u.body)))
+}
+
 /// Replace independent calls in one function of a verified package with maps.
 /// The caller chooses which pure bodies and group sizes justify packing.
 /// Returns `None` without copying the package if no group qualifies.
