@@ -76,9 +76,9 @@ enum NodeSchedule {
     /// Among nodes whose operands are ready, prefer those that free scalar
     /// temporaries to reduce register pressure.
     PressureAware,
-    /// Follow [`xlsynth_pir::ir_eval::evaluation_order`] so a compiled clock
-    /// reports traces and failures in the same sequence as an interpreted
-    /// clock, even across independent calls whose return values are unused.
+    /// Follow [`xlsynth_pir::ir_eval::evaluation_order`] within each optimized
+    /// body. Rewrites can renumber nodes and retained calls group events, so
+    /// independent events can differ in order from the flat interpreter.
     Interpreter,
 }
 
@@ -485,6 +485,8 @@ struct PlannedFunction<'a> {
     scratch_plan: ScratchPlan,
     event_sites: HashMap<NodeRef, u32>,
     internal_abi: Option<InternalCallAbi>,
+    /// Only retained block calls with instance-specific events take an index.
+    takes_event_base: bool,
 }
 
 /// Package-reachable lowering work shared by JIT and AOT compilation.
@@ -1020,9 +1022,13 @@ fn compiled_function_signature<M: Module>(module: &M, plan: &PlannedFunction<'_>
     if let Some(abi) = &plan.internal_abi {
         return abi.signature(plan, signature, pointer);
     }
-    // Inputs, output, scratch, execution context and optional next state.
+    // Inputs, output, scratch, execution context, optional next state
+    // and an optional final index for calls to retained blocks.
     let count = if plan.function.has_state() { 5 } else { 4 };
     signature.params.resize(count, AbiParam::new(pointer));
+    if plan.takes_event_base {
+        signature.params.push(AbiParam::new(types::I32));
+    }
     signature.returns.push(AbiParam::new(types::I32));
     signature
 }
@@ -1189,6 +1195,7 @@ fn plan_reachable_functions<'a>(
     let mut scratch_alignment = 1usize;
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
+    let mut block_sites = HashMap::new();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
         let param_layouts = function.param_layouts()?;
@@ -1207,7 +1214,9 @@ fn plan_reachable_functions<'a>(
             })?;
         scratch_alignment = scratch_alignment.max(scratch_plan.alignment);
         scratch_plan.rebase_offsets(scratch_base)?;
-        let event_sites = append_event_metadata(&function, &order, &mut metadata)?;
+        let event_sites = append_event_metadata(function, &order, &mut metadata, &mut block_sites)?;
+        let takes_event_base = function_name != &top.name
+            && matches!(function, Body::Block(b) if !b.events.offsets.is_empty());
         let mut plan = PlannedFunction {
             function,
             param_layouts,
@@ -1216,11 +1225,38 @@ fn plan_reachable_functions<'a>(
             scratch_plan,
             event_sites,
             internal_abi: None,
+            takes_event_base,
         };
         if function_name != &top.name && !checked_targets.contains(function_name) {
             plan.internal_abi = InternalCallAbi::plan(&plan, &plans);
         }
         plans.insert(function_name.clone(), plan);
+    }
+    // Function sites have absolute IDs shared across all calls. Block slots
+    // follow them, with one copy of the metadata per elaborated instance.
+    if let Body::Block(root) = top {
+        metadata
+            .event_sites
+            .len()
+            .checked_add(root.events.sites.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| CompilerError::UnsupportedType("too many event sites".into()))?;
+        for event in root.events.sites.iter() {
+            let mut site = block_sites
+                .get(&event.node_id)
+                .ok_or_else(|| {
+                    CompilerError::InvalidFunction(format!("missing block event {}", event.node_id))
+                })?
+                .clone();
+            site.node_text_id = event.result_id;
+            if site.kind == EventKind::Assert
+                && !event.prefix.is_empty()
+                && let Some(label) = site.label.as_mut()
+            {
+                *label = format!("{}.{}", event.prefix, label);
+            }
+            metadata.event_sites.push(site);
+        }
     }
     Ok(PlannedFunctions {
         function_names,
@@ -2830,9 +2866,10 @@ fn bits_node_is_statically_less_than(
 }
 
 fn append_event_metadata(
-    function: &ir::NodeGraph,
+    function: Body<'_>,
     order: &[NodeRef],
     metadata: &mut CompiledFunctionMetadata,
+    block_sites: &mut HashMap<usize, EventSiteMetadata>,
 ) -> Result<HashMap<NodeRef, u32>, CompilerError> {
     let mut site_ids = HashMap::new();
     for node_ref in order {
@@ -2879,6 +2916,13 @@ fn append_event_metadata(
             _ => None,
         };
         if let Some(site) = site {
+            if let Body::Block(block) = function
+                && !block.events.offsets.is_empty()
+            {
+                site_ids.insert(*node_ref, block.events.offsets[&node.text_id]);
+                block_sites.insert(node.text_id, site);
+                continue;
+            }
             let site_id = u32::try_from(metadata.event_sites.len())
                 .map_err(|_| CompilerError::UnsupportedType("too many event sites".into()))?;
             site_ids.insert(*node_ref, site_id);
@@ -3158,7 +3202,15 @@ fn lower_function(
         scratch_pointer,
         execution_context,
         next_state,
+        event_base,
     } = EntryBuffers::bind(builder, entry, plan, pointer_type);
+    let event_base = match body {
+        Body::Block(b) if !b.events.sites.is_empty() => {
+            let first = planned.metadata.event_sites.len() - b.events.sites.len();
+            Some(builder.ins().iconst(types::I32, first as i64))
+        }
+        _ => event_base,
+    };
     if let Some(offset) = scratch_plan.gate_zero_offset {
         let gate_zero_pointer = pointer_at_offset(builder, scratch_pointer, offset);
         emit_memory_zero(
@@ -3266,10 +3318,9 @@ fn lower_function(
             },
             NodePayload::AfterAll(_) => ComputedValue::ZeroSized,
             NodePayload::Cover { predicate, .. } => {
-                let site_id = event_site_id(event_sites, *node_ref, node)?;
+                let site_id = event_site_id(builder, event_base, event_sites, *node_ref, node)?;
                 let predicate = scalar_value_for(builder, &mut values, *predicate)?;
                 let predicate = builder.ins().uextend(types::I32, predicate);
-                let site_id = builder.ins().iconst(types::I32, i64::from(site_id));
                 // Record false predicates too, so an encountered zero-count
                 // cover remains distinct from a site in an unexecuted body.
                 builder.ins().call(
@@ -3284,7 +3335,7 @@ fn lower_function(
                 message: _,
                 label: _,
             } => {
-                let site_id = event_site_id(event_sites, *node_ref, node)?;
+                let site_id = event_site_id(builder, event_base, event_sites, *node_ref, node)?;
                 let condition = scalar_value_for(builder, &mut values, *activate)?;
                 let failed = builder.ins().icmp_imm(IntCC::Equal, condition, 0);
                 emit_conditional_site_call(
@@ -3303,7 +3354,7 @@ fn lower_function(
                 format: _,
                 verbosity: _,
             } => {
-                let site_id = event_site_id(event_sites, *node_ref, node)?;
+                let site_id = event_site_id(builder, event_base, event_sites, *node_ref, node)?;
                 let operand_pointers = lower_trace_operand_pointers(
                     builder,
                     function,
@@ -3356,6 +3407,21 @@ fn lower_function(
                 } else {
                     None
                 };
+                let child_base = if callee.takes_event_base {
+                    let Body::Block(caller) = body else {
+                        return Err(CompilerError::InvalidFunction(
+                            "only blocks may call blocks".into(),
+                        ));
+                    };
+                    let offset = caller.events.offsets[&node.text_id];
+                    Some(
+                        builder
+                            .ins()
+                            .iadd_imm(event_base.expect("parent block events"), i64::from(offset)),
+                    )
+                } else {
+                    None
+                };
                 if let Some(abi) = &callee.internal_abi {
                     let NodePayload::Invoke { operands, .. } = &node.payload else {
                         return Err(CompilerError::InvalidFunction(
@@ -3371,6 +3437,8 @@ fn lower_function(
                         scratch_plan.call_sites.get(node_ref),
                         scratch_pointer,
                         child_next,
+                        execution_context,
+                        child_base,
                         config,
                     )?
                 } else {
@@ -3383,6 +3451,7 @@ fn lower_function(
                         &values,
                         &layout,
                         child_next,
+                        child_base,
                         scratch_pointer,
                         execution_context,
                         scratch_plan,
@@ -4346,6 +4415,7 @@ fn lower_call(
     values: &[Option<ComputedValue>],
     result_layout: &NativeValueLayout,
     next_state: Option<Value>,
+    event_base: Option<Value>,
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
@@ -4405,6 +4475,7 @@ fn lower_call(
                     scratch_pointer,
                     execution_context,
                     next_state,
+                    event_base,
                 )
             };
             if let Some(mut entry) = memo {
@@ -4498,6 +4569,7 @@ fn lower_call(
                 output_element,
                 scratch_pointer,
                 execution_context,
+                None,
                 None,
             );
             let next = builder.ins().iadd_imm(index, 1);
@@ -4628,6 +4700,7 @@ fn lower_counted_for(
         scratch_pointer,
         execution_context,
         None,
+        None,
     );
     let next_carry = load_value_from_storage(builder, output_pointer, result_layout);
     store_nonoverlapping_value_to_storage(builder, carry_pointer, next_carry, result_layout)?;
@@ -4652,29 +4725,18 @@ fn emit_checked_compiled_function_call(
     scratch_pointer: Value,
     execution_context: Value,
     next_state: Option<Value>,
+    event_base: Option<Value>,
 ) {
-    let call = if let Some(next) = next_state {
-        builder.ins().call(
-            target,
-            &[
-                inputs_pointer,
-                output_pointer,
-                scratch_pointer,
-                execution_context,
-                next,
-            ],
-        )
-    } else {
-        builder.ins().call(
-            target,
-            &[
-                inputs_pointer,
-                output_pointer,
-                scratch_pointer,
-                execution_context,
-            ],
-        )
-    };
+    let mut args = Vec::with_capacity(6);
+    args.extend([
+        inputs_pointer,
+        output_pointer,
+        scratch_pointer,
+        execution_context,
+    ]);
+    args.extend(next_state);
+    args.extend(event_base);
+    let call = builder.ins().call(target, &args);
     let status = builder.inst_results(call)[0];
     let failed = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
     let return_status = builder.create_block();
@@ -4728,12 +4790,18 @@ fn invoke_operand_pointer(
 }
 
 fn event_site_id(
+    builder: &mut FunctionBuilder<'_>,
+    base: Option<Value>,
     event_sites: &HashMap<NodeRef, u32>,
     node_ref: NodeRef,
     node: &ir::Node,
-) -> Result<u32, CompilerError> {
-    event_sites.get(&node_ref).copied().ok_or_else(|| {
+) -> Result<Value, CompilerError> {
+    let offset = event_sites.get(&node_ref).copied().ok_or_else(|| {
         CompilerError::InvalidFunction(format!("missing event metadata for node {}", node.text_id))
+    })?;
+    Ok(match base {
+        Some(base) => builder.ins().iadd_imm(base, i64::from(offset)),
+        None => builder.ins().iconst(types::I32, i64::from(offset)),
     })
 }
 
@@ -4742,7 +4810,7 @@ fn emit_conditional_site_call(
     condition: Value,
     callback: FuncRef,
     execution_context: Value,
-    site_id: u32,
+    site_id: Value,
 ) {
     let invoke = builder.create_block();
     let after = builder.create_block();
@@ -4750,7 +4818,6 @@ fn emit_conditional_site_call(
     builder.ins().brif(condition, invoke, &[], after, &[]);
     builder.switch_to_block(invoke);
     builder.seal_block(invoke);
-    let site_id = builder.ins().iconst(types::I32, i64::from(site_id));
     builder.ins().call(callback, &[execution_context, site_id]);
     builder.ins().jump(after, &[]);
     builder.switch_to_block(after);
@@ -4762,7 +4829,7 @@ fn emit_conditional_trace_call(
     condition: Value,
     callback: FuncRef,
     execution_context: Value,
-    site_id: u32,
+    site_id: Value,
     operand_pointers: Value,
 ) {
     let invoke = builder.create_block();
@@ -4771,7 +4838,6 @@ fn emit_conditional_trace_call(
     builder.ins().brif(condition, invoke, &[], after, &[]);
     builder.switch_to_block(invoke);
     builder.seal_block(invoke);
-    let site_id = builder.ins().iconst(types::I32, i64::from(site_id));
     builder
         .ins()
         .call(callback, &[execution_context, site_id, operand_pointers]);

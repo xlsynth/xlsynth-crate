@@ -187,6 +187,9 @@ block leaf(x: bits[1]) {
   called: bits[1] = invoke(x, to_apply=helper, id=34)
   checked: token = assert(t, called, message="missing pulse", label="pulse", id=35)
   tr: token = trace(checked, called, format="pulse={}", data_operands=[x], verbosity=1, id=36)
+  last: token = trace(tr, called, format="done", data_operands=[], verbosity=1, id=38)
+  missing: bits[1] = not(called, id=39)
+  missed: () = cover(missing, label="missing", id=47)
   second: () = cover(called, label="after", id=32)
 }
 top block pair(clk: clock, a: bits[1], b: bits[1], q: bits[1]) {
@@ -219,6 +222,78 @@ fn diagnostics_from_children_and_calls_clear_each_cycle() {
         RegisterInit::AllZeros,
         &clocks,
     );
+}
+
+/// Only one child emits traces. Their token chain fixes the order even
+/// when the independent sibling fails and its assertion is masked.
+#[test]
+fn outputless_children_preserve_token_order_and_shared_function_counts() {
+    let package = Parser::new(CHILD_EVENTS).parse_package().unwrap();
+    let compiled = CompiledBlock::compile(&package, "pair").unwrap();
+    let mut sim = compiled.new_continuation(RegisterInit::AllZeros).unwrap();
+    let inputs = [IrValue::bool(true), IrValue::bool(false)];
+    for _ in 0..2 {
+        let events = sim.tick_without_assertions(&inputs).unwrap();
+        assert!(matches!(&events.trace_messages[..], [first, last]
+            if first.message == "pulse=1" && last.message == "done"));
+    }
+    let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)) =
+        sim.tick(&inputs).unwrap_err()
+    else {
+        panic!("expected the right child to fail")
+    };
+    assert!(matches!(&failure.assertion_failures[..], [a] if a.label == "right.pulse"));
+    sim.settle(&[IrValue::bool(true), IrValue::bool(true)])
+        .unwrap();
+    let events = sim.commit().unwrap();
+    let calls: Vec<_> = events
+        .cover_counts
+        .iter()
+        .filter(|c| c.site.node_text_id == 22)
+        .collect();
+    assert!(matches!(&calls[..], [hit] if hit.site.instance.is_empty() && hit.count == 2));
+    assert_eq!(events.trace_messages.len(), 4);
+}
+
+/// The checked ABI always needs the execution context here. Only the
+/// version with a block-local cover needs a per-instance event base.
+#[test]
+fn shared_loop_events_in_outputless_children() -> Result<(), Box<dyn std::error::Error>> {
+    for local in ["", r#"hit: () = cover(observed, label="local", id=17)"#] {
+        let source = format!(
+            r#"package loops
+fn tap(x: bits[1] id=1) -> bits[1] {{
+  hit: () = cover(x, label="shared", id=2)
+  ret result: bits[1] = identity(x, id=3)
+}}
+fn visit(i: bits[2] id=4, v: bits[1] id=5) -> bits[1] {{
+  ret result: bits[1] = invoke(v, to_apply=tap, id=6)
+}}
+top block worker(x: bits[1]) {{
+  x: bits[1] = input_port(name=x, id=7)
+  data: bits[1][2] = array(x, x, id=8)
+  mapped: bits[1][2] = map(data, to_apply=tap, id=9)
+  other: bits[1] = not(x, id=10)
+  a: bits[1] = array_index(mapped, indices=[x], id=11)
+  b: bits[1] = array_index(mapped, indices=[other], id=12)
+  both: bits[1] = and(a, b, id=13)
+  carry: bits[1] = counted_for(both, trip_count=2, stride=1, body=visit, id=14)
+  value: bits[1] = invoke(carry, to_apply=tap, id=15)
+  observed: bits[1] = invoke(value, to_apply=tap, id=16)
+  {local}
+}}"#
+        );
+        let mut package = Parser::new(&source)
+            .parse_package()
+            .map_err(|e| e.to_string())?;
+        block_equiv::replicate_block(&mut package)?;
+        let clocks = [[true, false], [false, true], [true, true]]
+            .map(|bits| bits.map(IrValue::bool).to_vec());
+        block_equiv::compare_block(&package, "parent", RegisterInit::AllZeros, &clocks, |_| {
+            false
+        });
+    }
+    Ok(())
 }
 
 #[test]
@@ -317,7 +392,7 @@ fn preparation_preserves_reachable_unsupported_block_errors() {
         let package = Parser::new(source).parse_package().unwrap();
         let expected = BlockEvaluator::prepare(&package, top).err().unwrap();
         let actual = CompiledBlock::compile(&package, top).err().unwrap();
-        block_equiv::check_error(&expected, &actual, source);
+        block_equiv::check_error(&expected, &actual, false, source);
     }
     compare_clocks(
         test_fixtures::OPAQUE_EXTERNAL,

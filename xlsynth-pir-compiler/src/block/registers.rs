@@ -4,7 +4,7 @@
 //! with indexed writes use a single allocation and commit after validation.
 
 use std::collections::HashMap;
-use xlsynth_pir::block_eval::{BlockEvalGraph, RegisterUpdate};
+use xlsynth_pir::block_eval::{BlockEvalGraph, BlockEventLayout, RegisterUpdate};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Type};
 
 use super::{LoweredBlock, Store, rows};
@@ -135,6 +135,7 @@ fn group_registers_by_instance<'a>(
 /// to a field of the corresponding native argument.
 pub(super) fn plan_register_storage(
     mut graph: BlockEvalGraph,
+    events: BlockEventLayout,
     updates: &[RegisterUpdate],
     deferred_ram_writes: &[Option<Box<rows::Write>>],
     id: &mut impl FnMut() -> Result<usize, CompilerError>,
@@ -256,6 +257,7 @@ pub(super) fn plan_register_storage(
             sources,
             next,
             param_layouts,
+            events,
             graph,
             result_layout,
             stores,

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Native arguments for internal invokes of PIR functions and retained blocks.
-//! Entry points and calls that can report events use the checked pointer ABI.
+//! Calls that report events forward the shared execution context. Only block
+//! instances with their own event ranges need a base index into that context.
 
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
 
-use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value};
+use cranelift_codegen::ir::{AbiParam, Block, FuncRef, InstBuilder, Signature, Type, Value, types};
 use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 use xlsynth_pir::ir::{NodePayload, NodeRef};
@@ -20,12 +21,14 @@ use super::{
 };
 
 /// A private call takes one native argument per input or packed state
-/// slice, followed by the required result, scratch and next-state pointers.
+/// slice, followed by the required buffers and event arguments.
 pub(super) struct InternalCallAbi {
     /// None means that the caller supplies a result buffer. An empty vector
     /// means a state-only block with no return values.
     pub returns: Option<Vec<ScalarLayout>>,
     pub scratch: bool,
+    /// A local event or an event in a transitive callee needs the collector.
+    context: bool,
 }
 
 impl InternalCallAbi {
@@ -43,14 +46,17 @@ impl InternalCallAbi {
         }
         // Bound native stack arguments and stay well below Cranelift's
         // signature limits for designs with exceptionally many ports.
-        if !plan.event_sites.is_empty() || plan.param_layouts.len() > 64 {
+        if plan.param_layouts.len() > 64 {
             return None;
         }
         let mut scratch = plan.scratch_plan.byte_count != 0;
+        let mut context = !plan.event_sites.is_empty();
         for &node in &plan.order {
             match &plan.function.get_node(node).payload {
                 NodePayload::Invoke { to_apply, .. } => {
-                    scratch |= callees[to_apply].internal_abi.as_ref()?.scratch;
+                    let callee = callees[to_apply].internal_abi.as_ref()?;
+                    scratch |= callee.scratch;
+                    context |= callee.context;
                 }
                 // These use ordinary function calls with a checked status.
                 NodePayload::Map { .. } | NodePayload::CountedFor { .. } => return None,
@@ -70,7 +76,11 @@ impl InternalCallAbi {
             }
             _ => None,
         };
-        Some(Self { returns, scratch })
+        Some(Self {
+            returns,
+            scratch,
+            context,
+        })
     }
 
     /// Use the platform's native scalar carriers, including for narrow bits.
@@ -93,8 +103,14 @@ impl InternalCallAbi {
         if self.scratch {
             sig.params.push(AbiParam::new(pointer));
         }
+        if self.context {
+            sig.params.push(AbiParam::new(pointer));
+        }
         if plan.function.has_state() {
             sig.params.push(AbiParam::new(pointer));
+        }
+        if plan.takes_event_base {
+            sig.params.push(AbiParam::new(types::I32));
         }
         sig
     }
@@ -112,6 +128,8 @@ impl InternalCallAbi {
         site: Option<&CallScratchPlan>,
         scratch: Value,
         next_state: Option<Value>,
+        execution_context: Value,
+        event_base: Option<Value>,
         config: TargetFrontendConfig,
     ) -> Result<ComputedValue, CompilerError> {
         let layouts = &callee.param_layouts;
@@ -120,7 +138,7 @@ impl InternalCallAbi {
                 "internal call argument count mismatch".into(),
             ));
         }
-        let mut args = Vec::with_capacity(operands.len() + 3);
+        let mut args = Vec::with_capacity(operands.len() + 5);
         for (&operand, layout) in operands.iter().zip(layouts) {
             let value = if let Some(scalar) = layout.as_scalar() {
                 if scalar.bit_count == 0 {
@@ -158,7 +176,12 @@ impl InternalCallAbi {
         if self.scratch {
             args.push(scratch);
         }
+        if self.context {
+            args.push(execution_context);
+        }
         args.extend(next_state);
+        debug_assert_eq!(event_base.is_some(), callee.takes_event_base);
+        args.extend(event_base);
         // The top-level block may cache a pure function call. Compare its
         // declared inputs only, excluding the trailing hidden pointers.
         if let Some(offset) = site.and_then(|s| s.memo_offset) {
@@ -208,12 +231,13 @@ impl InternalCallAbi {
     }
 }
 
-/// Hidden buffer arguments used by the shared function and block lowering.
+/// Hidden arguments used by the shared function and block lowering.
 pub(super) struct EntryBuffers {
     pub output_pointer: Value,
     pub scratch_pointer: Value,
     pub execution_context: Value,
     pub next_state: Option<Value>,
+    pub event_base: Option<Value>,
 }
 
 impl EntryBuffers {
@@ -224,13 +248,18 @@ impl EntryBuffers {
         plan: &PlannedFunction<'_>,
         pointer_type: Type,
     ) -> Self {
+        // Both conventions place the optional event base last.
+        let args = builder.block_params(entry);
+        let event_base = plan
+            .takes_event_base
+            .then(|| *args.last().expect("event base"));
         let Some(abi) = &plan.internal_abi else {
-            let args = builder.block_params(entry);
             return Self {
                 output_pointer: args[1],
                 scratch_pointer: args[2],
                 execution_context: args[3],
                 next_state: plan.function.has_state().then(|| args[4]),
+                event_base,
             };
         };
         // Omitted buffers are never dereferenced by this body or its callees.
@@ -249,8 +278,16 @@ impl EntryBuffers {
             } else {
                 unused
             },
-            execution_context: unused,
-            next_state: hidden.next(),
+            execution_context: if abi.context {
+                hidden.next().expect("execution context")
+            } else {
+                unused
+            },
+            next_state: plan
+                .function
+                .has_state()
+                .then(|| hidden.next().expect("next state")),
+            event_base,
         }
     }
 }

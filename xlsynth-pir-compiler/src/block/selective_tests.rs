@@ -33,6 +33,7 @@ block leaf(clk: clock, rst: bits[1], en: bits[1], d: bits[65], out: bits[65]) {{
   v9: bits[65] = add(v8, q, id=13)
   w: () = register_write(v9, register=r, load_enable=en, reset=rst, id=14)
   out: () = output_port(q, name=out, id=15)
+  hit: () = cover(en, label="write", id=30)
 }}
 
 top block dut(clk: clock, rst: bits[1], en: bits[1], x: bits[65], y: bits[65], z: bits[65]) {{
@@ -83,7 +84,13 @@ top block dut(clk: clock, rst: bits[1], en: bits[1], x: bits[65], y: bits[65], z
             IrValue::make_ubits(65, i * 17)?,
         ];
         let cycle = oracle.step(&state, &inputs)?;
-        sim.tick(&inputs)?;
+        let events = sim.tick(&inputs)?;
+        // Feedback can inline just one of the two instances. Its cover
+        // must stay distinct from the same site in the retained call.
+        assert_eq!(events.cover_counts.len(), 2);
+        for hit in &cycle.cover_counts {
+            assert!(events.cover_counts.contains(hit));
+        }
         assert_eq!([sim.output(0)?, sim.output(1)?], cycle.outputs.as_slice());
         state = cycle.next_state;
         assert_eq!(sim.snapshot()?.values(), state.values());

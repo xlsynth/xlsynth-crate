@@ -267,6 +267,7 @@ impl BlockContinuation<'_> {
     /// Advance one edge using the most recent settle, without evaluating again.
     /// The caller must settle again if any input has changed. Each settle can
     /// be consumed once, including on an edge error. Outputs remain pre-edge.
+    /// Events follow the same ordering rules as [`Self::tick`].
     pub fn commit(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
         if !self.settled {
             return Err(CompilerError::InvalidArgument(
@@ -278,14 +279,16 @@ impl BlockContinuation<'_> {
     }
 
     /// Advances one edge with inputs in the block's declared order.
+    /// Events respect token and data dependencies. Independent events may
+    /// appear in any order, including multiple failures on the same edge.
     pub fn tick(&mut self, inputs: &[IrValue]) -> Result<BlockCycleEvents, CompiledBlockError> {
         self.tick_in_order(inputs, 0..self.inputs.len(), true)
     }
 
-    /// Advances one edge in declaration order, masking assertion failures
-    /// throughout the block and its callees. Callers that mask assertions
-    /// during reset must check the reset signal themselves. Write conflicts,
-    /// traces and covers behave as in [`Self::tick`].
+    /// Advances one edge with inputs in declaration order, masking assertion
+    /// failures throughout the block and its callees. Callers that mask
+    /// assertions during reset must check the reset signal themselves. Write
+    /// conflicts, traces and covers behave as in [`Self::tick`].
     pub fn tick_without_assertions(
         &mut self,
         inputs: &[IrValue],
@@ -294,6 +297,7 @@ impl BlockContinuation<'_> {
     }
 
     /// Advances one edge with inputs in the order established by the binding.
+    /// Events follow the same ordering rules as [`Self::tick`].
     pub fn tick_bound(
         &mut self,
         binding: &BlockInputBinding<'_>,

@@ -259,7 +259,7 @@ pub mod events {
             ) -> i32;
         }
 
-        const SCRATCH_BYTE_COUNT: usize = 97;
+        const SCRATCH_BYTE_COUNT: usize = 41;
         const SCRATCH_ALIGNMENT: usize = 8;
         static FUNCTION_METADATA: LazyLock<CompiledFunctionMetadata> =
             LazyLock::new(|| CompiledFunctionMetadata { event_sites: vec![EventSiteMetadata { node_text_id: 88, kind: EventKind::Trace, label: None, message: None, format: Some("accepted x={}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 94, kind: EventKind::Cover, label: Some("accepted".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 92, kind: EventKind::Assert, label: Some("bad_condition".to_string()), message: Some("Assertion failure via assert! @ src/events.x:6:12-6:33".to_string()), format: None, verbosity: 0, operand_layouts: vec![] }, EventSiteMetadata { node_text_id: 87, kind: EventKind::Trace, label: None, message: None, format: Some("x={} y={:x}".to_string()), verbosity: 0, operand_layouts: vec![TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }, TraceValueLayout::Bits { bit_count: 8, byte_count: 1 }] }, EventSiteMetadata { node_text_id: 93, kind: EventKind::Cover, label: Some("covered".to_string()), message: None, format: None, verbosity: 0, operand_layouts: vec![] }] });

@@ -130,7 +130,8 @@ impl BlockEvalPlan<BlockEvalGraph> {
     /// Prepare the top graph and its retained child graphs in definition order.
     /// The policy receives the verified, reachable hierarchy and returns the
     /// names of child blocks to keep as calls. Preparation may still inline
-    /// instances to preserve event order or break call-induced cycles.
+    /// instances to break call-induced cycles. Independent events within
+    /// a cycle may be observed in any order.
     /// Ordinary function callees remain in the source package.
     pub fn prepare_program(
         package: &Package,
@@ -142,6 +143,17 @@ impl BlockEvalPlan<BlockEvalGraph> {
             block_eval_graph_builder::prepare_program(package, top, plan_block_inlining)
                 .map_err(BlockEvalError::Preparation)?;
         Ok((Self::new(prepared), callees))
+    }
+
+    /// Get the event layout for the top graph or one of its retained
+    /// definitions. Only block-local sites require instance-specific slots.
+    /// Ordinary functions retain their package-wide identities.
+    pub fn event_layout(&self, name: &str) -> super::BlockEventLayout {
+        self.prepared
+            .event_layouts
+            .get(name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Update indices relative to a retained child's graph results.
@@ -386,6 +398,9 @@ impl<G: Deref<Target = NodeGraph>> BlockEvalPlan<G> {
     /// Resolve a projected event back to its instance, retaining package IDs of
     /// called functions.
     fn site(&self, id: usize) -> BlockEvalSite {
+        if let Some(site) = self.prepared.retained_covers.get(&id) {
+            return site.clone();
+        }
         match self
             .origin_by_id
             .get(&id)
@@ -478,13 +493,13 @@ mod tests {
     use crate::block_eval::test_fixtures::{CALLED_COVER, MODELED_EXTERNAL, SIBLING_STATE};
     use crate::ir_parser::Parser;
 
-    /// A policy can request calls even for tiny blocks. Event ordering and
-    /// feedback still take precedence over the policy.
+    /// A policy can request calls even for tiny blocks. Only feedback
+    /// should force their expansion.
     #[test]
-    fn retain_calls_when_scheduling_and_events_allow() -> Result<(), Box<dyn std::error::Error>> {
+    fn retain_calls_when_scheduling_allows() -> Result<(), Box<dyn std::error::Error>> {
         for (ir, top, child, expected) in [
             (MODELED_EXTERNAL, "top", "delay_model", Some("delay_model")),
-            (CALLED_COVER, "pair", "leaf", None),
+            (CALLED_COVER, "pair", "leaf", Some("leaf")),
             (SIBLING_STATE, "pair", "leaf", None),
         ] {
             let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
