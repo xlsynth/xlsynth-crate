@@ -3,7 +3,7 @@
 //! Flatten single-use bitwise reductions and distribute them over
 //! concatenations with matching field boundaries.
 
-use xlsynth_pir::IrValue;
+use super::simplify::is_zero;
 use xlsynth_pir::ir::{NaryOp as N, Node, NodeGraph, NodePayload as P, NodeRef, PosData};
 use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::live_graph::compute_live_use_counts;
@@ -41,15 +41,6 @@ fn aligned(g: &NodeGraph, args: &[NodeRef], budget: usize) -> Option<usize> {
         }
     }
     Some(fields.len())
-}
-
-/// A field is zero when it is a zero literal or a selection between zeros.
-fn is_zero(g: &NodeGraph, r: NodeRef) -> bool {
-    let zero = |r: &NodeRef| matches!(&g.get_node(*r).payload, P::Literal(IrValue::Bits(v)) if v.is_zero());
-    match &g.get_node(r).payload {
-        P::Sel { cases, default, .. } => cases.iter().chain(default).all(zero),
-        _ => zero(&r),
-    }
 }
 
 /// Append one reduction per field, returning the new concatenation. Only
@@ -176,7 +167,7 @@ pub(super) fn simplify(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xlsynth_pir::{ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
+    use xlsynth_pir::{IrValue, ir::Fn, ir_eval::eval_fn, ir_parser::Parser};
 
     fn check(source: &str) -> Fn {
         let before = Parser::new(source).parse_fn().unwrap();

@@ -20,6 +20,11 @@ fn bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
     }
 }
 
+/// Recognize only literal zeros. Simplification exposes them to later users.
+pub(super) fn is_zero(g: &NodeGraph, r: NodeRef) -> bool {
+    bits(g, r).is_some_and(IrBits::is_zero)
+}
+
 /// Saturate a wide literal index. The operation determines how to treat an
 /// out-of-bounds access or shift.
 fn index(g: &NodeGraph, r: NodeRef) -> Option<usize> {
@@ -240,7 +245,6 @@ fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) ->
 fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
     let node = g.get_node(n);
     let w = || node.ty.bit_count();
-    let is_zero = |r| bits(g, r).is_some_and(IrBits::is_zero);
     match &node.payload {
         P::TupleIndex { tuple, index } => match &g.get_node(*tuple).payload {
             P::Tuple(fields) => Some(identity(fields[*index])),
@@ -254,11 +258,13 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
             if let Some(i) = index(g, *selector) {
                 return cases.get(i).copied().or(*default).map(identity);
             }
-            let first = *cases.first()?;
-            cases
-                .iter()
+            // Equal bit literals can have distinct node IDs before CSE.
+            // Avoid recursively comparing aggregate literals.
+            let (&first, rest) = cases.split_first()?;
+            let value = bits(g, first);
+            rest.iter()
                 .chain(default)
-                .all(|v| *v == first)
+                .all(|&r| r == first || (value.is_some() && bits(g, r) == value))
                 .then_some(identity(first))
         }
         P::PrioritySel {
@@ -325,14 +331,14 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
             }
             packed_updates(g, n)
         }
-        P::Binop(B::Add, x, y) if is_zero(*x) => Some(identity(*y)),
-        P::Binop(B::Add | B::Sub | B::Shll | B::Shrl | B::Shra, x, y) if is_zero(*y) => {
+        P::Binop(B::Add, x, y) if is_zero(g, *x) => Some(identity(*y)),
+        P::Binop(B::Add | B::Sub | B::Shll | B::Shrl | B::Shra, x, y) if is_zero(g, *y) => {
             Some(identity(*x))
         }
         P::Binop(B::Shll | B::Shrl, _, y) if index(g, *y).is_some_and(|k| k >= w()) => {
             Some(zero(w()))
         }
-        P::Binop(B::Umul | B::Smul, x, y) if is_zero(*x) || is_zero(*y) => Some(zero(w())),
+        P::Binop(B::Umul | B::Smul, x, y) if is_zero(g, *x) || is_zero(g, *y) => Some(zero(w())),
         P::Binop(B::Umul, x, y)
             if bits(g, *y).is_some_and(|v| v.equals_u64_value(1)) && width(g, *x) == w() =>
         {
@@ -352,7 +358,7 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => {
             let mut keep = Vec::new();
             for &r in args {
-                if is_zero(r) {
+                if is_zero(g, r) {
                     if *op == N::And {
                         return Some(zero(w()));
                     }
@@ -449,6 +455,66 @@ mod tests {
             assert_eq!(eval_fn(&original, inputs), eval_fn(&f, inputs));
         }
         f
+    }
+
+    #[test]
+    fn select_of_distinct_equal_literals_exposes_zero_to_arithmetic() {
+        let inputs: Vec<_> = (0..4)
+            .map(|i| {
+                vec![
+                    IrValue::make_ubits(2, i).unwrap(),
+                    IrValue::all_ones_bits(129),
+                ]
+            })
+            .collect();
+        let f = optimized(
+            r#"fn f(s: bits[2] id=1, x: bits[129] id=2) -> bits[129] {
+  a: bits[129] = literal(value=0, id=3)
+  b: bits[129] = literal(value=0, id=4)
+  d: bits[129] = literal(value=0, id=5)
+  z: bits[129] = sel(s, cases=[a, b], default=d, id=6)
+  ret sum: bits[129] = add(x, z, id=7)
+}"#,
+            &inputs,
+        );
+        assert_eq!(f.ret_node_ref, Some(f.params[1]));
+    }
+
+    #[test]
+    fn select_of_equal_nonzero_literals_folds_before_cse() {
+        let f = optimized(
+            r#"fn f(s: bits[1] id=1) -> bits[8] {
+  a: bits[8] = literal(value=42, id=2)
+  b: bits[8] = literal(value=42, id=3)
+  ret out: bits[8] = sel(s, cases=[a, b], id=4)
+}"#,
+            &[vec![IrValue::bool(false)], vec![IrValue::bool(true)]],
+        );
+        assert!(
+            bits(&f, f.ret_node_ref.unwrap())
+                .unwrap()
+                .equals_u64_value(42)
+        );
+    }
+
+    #[test]
+    fn equal_select_cases_do_not_hide_a_different_default() {
+        let inputs: Vec<_> = (0..4)
+            .map(|i| vec![IrValue::make_ubits(2, i).unwrap()])
+            .collect();
+        let f = optimized(
+            r#"fn f(s: bits[2] id=1) -> bits[8] {
+  a: bits[8] = literal(value=0, id=2)
+  b: bits[8] = literal(value=0, id=3)
+  d: bits[8] = literal(value=1, id=4)
+  ret out: bits[8] = sel(s, cases=[a, b], default=d, id=5)
+}"#,
+            &inputs,
+        );
+        assert!(matches!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Sel { .. }
+        ));
     }
 
     #[test]
