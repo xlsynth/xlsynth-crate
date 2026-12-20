@@ -2,8 +2,6 @@
 
 //! Bounded expansion of static counted loops into chains of function calls.
 
-use std::collections::HashSet;
-
 use xlsynth_pir::block_invoke_inline::expand_iterations;
 use xlsynth_pir::ir::{Fn as Function, NodeGraph, NodePayload, NodeRef, Unop};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
@@ -15,7 +13,6 @@ use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 pub struct LoopUnroller {
     remaining_iterations: usize,
     remaining_words: usize,
-    calls: HashSet<usize>,
 }
 
 impl LoopUnroller {
@@ -23,14 +20,7 @@ impl LoopUnroller {
         Self {
             remaining_iterations: iterations,
             remaining_words: words,
-            calls: HashSet::new(),
         }
-    }
-
-    /// IDs of the invokes introduced by this pass. Ordinary invokes may call
-    /// the same function. Their inlining policy can differ.
-    pub fn into_call_ids(self) -> HashSet<usize> {
-        self.calls
     }
 
     /// Expand loops whose body is returned by `lookup`, preserving result and
@@ -80,16 +70,12 @@ impl LoopUnroller {
                 && let Some(cost) = words.checked_mul(*trip_count)
                 && cost <= self.remaining_words
             {
-                let start = nodes.len();
                 let result = expand_iterations(&node, callee, &mut nodes, last_id)?;
                 let NodePayload::Unop(Unop::Identity, carry) = result else {
                     unreachable!("counted_for expansion returns its final carry");
                 };
                 self.remaining_iterations -= *trip_count;
                 self.remaining_words -= cost;
-                self.calls.extend(nodes[start..].iter().filter_map(|n| {
-                    matches!(n.payload, NodePayload::Invoke { .. }).then_some(n.text_id)
-                }));
                 aliases.push(carry);
             } else {
                 aliases.push(NodeRef { index: nodes.len() });
@@ -143,9 +129,14 @@ top fn f(x: bits[8] id=5) -> bits[8] {
                 |name| pkg.get_fn(name),
             )?;
             let result = f.get_node(f.ret_node_ref.unwrap());
-            let calls = unroller.into_call_ids();
+            let calls: Vec<_> = f
+                .nodes
+                .iter()
+                .filter(|node| matches!(node.payload, NodePayload::Invoke { .. }))
+                .map(|node| node.text_id)
+                .collect();
             if expanded {
-                assert_eq!(calls, HashSet::from([9, 11]));
+                assert_eq!(calls, [9, 11]);
                 assert_eq!(result.text_id, 11);
                 assert!(matches!(result.payload, NodePayload::Invoke { .. }));
             } else {

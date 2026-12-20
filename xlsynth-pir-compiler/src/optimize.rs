@@ -77,7 +77,7 @@ pub(super) fn optimize_block_graphs_for_jit(
 }
 
 // Keep static iteration expansion bounded across all bodies in a compilation.
-// The inliner separately bounds copies of the optimized iteration bodies.
+// The inliner separately bounds copies made at calls with literal arguments.
 const MAX_ITERATIONS: usize = 65_536;
 const MAX_ITERATION_WORDS: usize = 1 << 20;
 
@@ -141,7 +141,7 @@ fn optimize_program(
         .iter()
         .map(PackageMember::graph)
         .chain(retained.iter().chain(top.as_deref()).map(|b| &b.graph));
-    let mut inliner = Inliner::new(graphs, loops.into_call_ids(), last_id);
+    let mut inliner = Inliner::new(graphs, last_id);
     let functions = package
         .members
         .iter_mut()
@@ -217,10 +217,11 @@ top fn f(x: bits[17] id=1) -> bits[17] {
     }
 
     #[test]
-    fn inline_only_expanded_calls_to_a_large_shared_body() -> Result<(), Box<dyn std::error::Error>>
+    fn inline_only_literal_calls_to_a_large_shared_body() -> Result<(), Box<dyn std::error::Error>>
     {
-        // The inner loop expands to 40 literal/add pairs. The ordinary call
-        // to its enclosing function should retain the shared-call limit.
+        // After unrolling its inner loop, body exceeds the shared-call
+        // limit. Only the fully dynamic call should remain. The explicit
+        // literal call and the two unrolled calls use the same rule.
         let mut package = Parser::new(
             r#"package loops
 fn step(i: bits[8] id=1, carry: bits[8] id=2) -> bits[8] {
@@ -232,7 +233,9 @@ fn body(i: bits[8] id=4, carry: bits[8] id=5) -> bits[8] {
 }
 top fn f(x: bits[8] id=8) -> bits[8] {
   ordinary: bits[8] = invoke(x, x, to_apply=body, id=9)
-  ret outer: bits[8] = counted_for(ordinary, trip_count=2, stride=1, body=body, id=10)
+  zero: bits[8] = literal(value=0, id=10)
+  fixed: bits[8] = invoke(zero, ordinary, to_apply=body, id=11)
+  ret outer: bits[8] = counted_for(fixed, trip_count=2, stride=1, body=body, id=12)
 }"#,
         )
         .parse_and_validate_package()
@@ -261,14 +264,13 @@ top fn f(x: bits[8] id=8) -> bits[8] {
                 .iter()
                 .filter(|n| matches!(n.payload, P::Binop(xlsynth_pir::ir::Binop::Add, ..)))
                 .count(),
-            2 * 39 + 1
+            3 * 39 + 1
         );
         Ok(())
     }
 
     #[test]
-    fn nested_copy_budget_retains_calls_to_large_expanded_body()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn size_limit_retains_calls_to_large_expanded_body() -> Result<(), Box<dyn std::error::Error>> {
         let mut package = Parser::new(
             r#"package loops
 fn step(i: bits[16] id=1, carry: bits[16] id=2) -> bits[16] {

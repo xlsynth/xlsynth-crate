@@ -20,21 +20,24 @@ package, including the BX test runner, uses one block graph.
 
 The JIT forms maps before expanding eligible static counted loops. Each
 iteration becomes a call with a literal induction value. A shared limit on
-iterations, induction values and invariant operands bounds expansion. Calls introduced by
-unrolling can inline larger bodies under a separate limit on the total number
-of nodes and operands copied, including nested iterations. Effectful loops
-keep their original execution and event sites. Bodies already eligible for
-bit-sliced map kernels retain their PIR so scalar rewrites cannot undo
-batch selection.
+iterations, induction values and invariant operands bounds expansion.
+Effectful loops keep their original execution and event sites. Bodies
+already eligible for bit-sliced map kernels retain their PIR so scalar
+rewrites cannot undo batch selection.
 
 Functions are optimized in callee-first order. After inlining selected calls,
 the JIT folds constants, simplifies wiring, indices, slices and arithmetic,
 eliminates common subexpressions and simplifies bitwise operations on packed
-fields. It sizes each eligible function after pruning dead operations. The
-limits for ordinary calls are 64 operations for a shared callee and 128
-for a single use, with a separate bound on operand lists. Foreign functions,
-eventful callees, retained map and loop bodies, and large leaves eligible
-for result caching stay out of line for ordinary calls.
+fields. It sizes each eligible function after pruning dead operations.
+Foreign functions and eventful callees stay out of line.
+
+The normal inlining limits are 64 operations for shared functions and 128
+for single-use functions, with a separate bound on operand lists. This
+policy preserves retained iteration bodies and large leaves eligible for
+result caching. A call with a literal argument, including a constant loop
+index, can inline up to 512 operations. All such calls share a budget of
+1,048,576 copied nodes and operands. Counting even small bodies bounds
+the total expansion of unrolled loops.
 
 The same local passes run on standalone functions and block graphs. Block
 scheduling retains output, register-write and event roots. CLIF capture

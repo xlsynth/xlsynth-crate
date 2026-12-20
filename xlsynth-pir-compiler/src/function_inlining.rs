@@ -3,10 +3,10 @@
 //! Select ordinary function calls for inlining after map formation, before
 //! planning native signatures, liveness, scratch storage and register writes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use xlsynth_pir::block_invoke_inline::append_callee_body;
-use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload as P, NodeRef};
+use xlsynth_pir::ir::{Fn, Node, NodeGraph, NodePayload as P, NodeRef};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 use xlsynth_pir_opt::passes::wiring::simplify_graph_wiring;
 
@@ -18,16 +18,16 @@ use crate::{CompilerError, batch};
 const SHARED_LIMIT: usize = 64;
 const SINGLE_USE_LIMIT: usize = 128;
 
-// Charge unrolled calls for the whole expanded body, including nested
-// iterations. Count edges as well as nodes to bound high-arity operations.
-const LOOP_INLINE_BUDGET: usize = 1 << 20;
+// A literal operand can specialize indices, shifts and field projections.
+// Charge even small literal calls: an unrolled loop can copy one body
+// thousands of times. Include operand references for high-arity nodes.
+const CONSTANT_ARG_LIMIT: usize = 512;
+const SPECIALIZATION_BUDGET: usize = 1 << 20;
 
-/// Collect sharing counts before rewriting. A map or loop body retains its
-/// original entry points even when also targeted by an ordinary invoke.
+/// Collect sharing counts and mark iteration bodies before rewriting.
 #[derive(Default)]
 struct Uses {
     calls: usize,
-    unrolled: usize,
     iteration_body: bool,
     has_full_batch: bool,
 }
@@ -38,30 +38,30 @@ fn body_size(f: &Fn) -> usize {
     f.nodes.len().saturating_sub(f.params.len() + 1)
 }
 
+/// Eligibility and copy cost computed once per simplified callee.
+struct Candidate<'a> {
+    function: &'a Fn,
+    ordinary: bool,
+    cost: usize,
+}
+
 /// Retained block invokes must keep their packed state operands and independent
-/// next-state writes. Only ordinary functions enter the candidate lists.
+/// next-state writes. Only ordinary functions enter the candidate table.
 pub(super) struct Inliner<'a> {
     uses: HashMap<String, Uses>,
-    candidates: HashMap<&'a str, &'a Fn>,
-    iterations: HashMap<&'a str, &'a Fn>,
-    loop_calls: HashSet<usize>,
+    candidates: HashMap<&'a str, Candidate<'a>>,
     remaining: usize,
     pub(super) last_id: usize,
 }
 
 impl<'a> Inliner<'a> {
-    pub(super) fn new<'g>(
-        graphs: impl Iterator<Item = &'g NodeGraph>,
-        loop_calls: HashSet<usize>,
-        last_id: usize,
-    ) -> Self {
+    pub(super) fn new<'g>(graphs: impl Iterator<Item = &'g NodeGraph>, last_id: usize) -> Self {
         let mut uses = HashMap::<String, Uses>::new();
         for n in graphs.flat_map(|g| &g.nodes) {
             match &n.payload {
                 P::Invoke { to_apply, .. } => {
                     let usage = uses.entry(to_apply.clone()).or_default();
                     usage.calls += 1;
-                    usage.unrolled += usize::from(loop_calls.contains(&n.text_id));
                 }
                 P::Map { to_apply, .. } => {
                     let usage = uses.entry(to_apply.clone()).or_default();
@@ -77,9 +77,7 @@ impl<'a> Inliner<'a> {
         Self {
             uses,
             candidates: HashMap::new(),
-            iterations: HashMap::new(),
-            loop_calls,
-            remaining: LOOP_INLINE_BUDGET,
+            remaining: SPECIALIZATION_BUDGET,
             last_id,
         }
     }
@@ -98,41 +96,44 @@ impl<'a> Inliner<'a> {
             return;
         };
         let nodes = body_size(f);
+        if usage.calls == 0 || nodes > CONSTANT_ARG_LIMIT {
+            return;
+        }
         let edges = f
             .nodes
             .iter()
             .map(|n| operands(&n.payload).len())
             .sum::<usize>();
-        // Literal indices enable specialization of bodies that would be too
-        // large for ordinary calls. Charge every copy against one budget.
-        if usage.unrolled != 0 {
-            let cost = nodes.saturating_add(edges).saturating_mul(usage.unrolled);
-            if cost <= self.remaining {
-                self.remaining -= cost;
-                self.iterations.insert(&f.name, f);
-            }
-        }
         let limit = if usage.calls == 1 {
             SINGLE_USE_LIMIT
         } else {
             SHARED_LIMIT
         };
-        if usage.calls > usage.unrolled
-            && !usage.iteration_body
+        let ordinary = !usage.iteration_body
             && nodes <= limit
             && edges <= 4 * limit
-            && f.nodes.len() < crate::memo::MIN_LEAF_NODES
-        {
-            self.candidates.insert(&f.name, f);
-        }
+            && f.nodes.len() < crate::memo::MIN_LEAF_NODES;
+        self.candidates.insert(
+            &f.name,
+            Candidate {
+                function: f,
+                ordinary,
+                cost: nodes.saturating_add(edges),
+            },
+        );
     }
 
-    /// An ordinary call can target the same body as an expanded iteration.
-    fn candidate(&self, name: &str, id: usize) -> Option<&'a Fn> {
-        if self.loop_calls.contains(&id) {
-            self.iterations.get(name).copied()
+    /// Return the callee and the charge for this call site. The literal
+    /// argument rule covers explicit invokes and unrolled iterations alike.
+    fn candidate(&self, name: &str, args: &[NodeRef], nodes: &[Node]) -> Option<(&'a Fn, usize)> {
+        let c = self.candidates.get(name)?;
+        if args
+            .iter()
+            .any(|r| matches!(nodes[r.index].payload, P::Literal(_)))
+        {
+            (c.cost <= self.remaining).then_some((c.function, c.cost))
         } else {
-            self.candidates.get(name).copied()
+            c.ordinary.then_some((c.function, 0))
         }
     }
 
@@ -146,7 +147,7 @@ impl<'a> Inliner<'a> {
         // Leave graphs with no eligible calls untouched.
         if !graph.nodes.iter().any(|node| {
             matches!(&node.payload,
-                P::Invoke { to_apply, .. } if self.candidate(to_apply, node.text_id).is_some()
+                P::Invoke { to_apply, operands } if self.candidate(to_apply, operands, &graph.nodes).is_some()
             )
         }) {
             return Ok(());
@@ -159,11 +160,12 @@ impl<'a> Inliner<'a> {
         for mut node in std::mem::take(&mut graph.nodes) {
             node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
             let result = if let P::Invoke { to_apply, operands } = &node.payload
-                && let Some(callee) = self.candidate(to_apply, node.text_id)
+                && let Some((callee, cost)) = self.candidate(to_apply, operands, &nodes)
                 // A sparse input ID can exhaust the ID space. Keep the call
                 // when we cannot assign fresh IDs to the whole body.
                 && self.last_id.checked_add(body_size(callee)).is_some()
             {
+                self.remaining -= cost;
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
                 })
@@ -219,6 +221,41 @@ top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
             let result = entry.get_node(entry.ret_node_ref.unwrap());
             assert_eq!(result.payload.callee_name(), expected_callee);
         }
+    }
+
+    #[test]
+    fn literal_calls_share_a_budget_even_for_small_bodies() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let package = Parser::new(
+            r#"package calls
+fn step(x: bits[8] id=1, y: bits[8] id=2) -> bits[8] {
+  ret sum: bits[8] = add(x, y, id=3)
+}
+top fn f(x: bits[8] id=4) -> bits[8] {
+  k: bits[8] = literal(value=1, id=5)
+  first: bits[8] = invoke(x, k, to_apply=step, id=6)
+  second: bits[8] = invoke(k, first, to_apply=step, id=7)
+  ret last: bits[8] = invoke(second, x, to_apply=step, id=8)
+}"#,
+        )
+        .parse_and_validate_package()
+        .map_err(|e| e.to_string())?;
+        let mut f = package.get_top_fn().unwrap().clone();
+        let mut inliner = Inliner::new(std::iter::once(&f.graph), 8);
+        inliner.consider(package.get_fn("step").unwrap());
+        // One add and its two operands exhaust the budget. The last call
+        // has no literal operands and can still use the ordinary rule.
+        inliner.remaining = 3;
+        inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
+        assert_eq!(inliner.remaining, 0);
+        let calls: Vec<_> = f
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.payload, P::Invoke { .. }))
+            .map(|n| n.text_id)
+            .collect();
+        assert_eq!(calls, [7]);
+        Ok(())
     }
 
     #[test]
