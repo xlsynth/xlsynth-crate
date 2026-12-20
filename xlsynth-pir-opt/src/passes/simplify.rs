@@ -6,6 +6,7 @@
 
 use super::{bitwise_simplification, cse, dce};
 use crate::ir_match::try_collect_nary_operands;
+use smallvec::SmallVec;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::remap_payload_with;
@@ -369,8 +370,7 @@ fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
             }
             None
         }
-        // Avoid expanding a large concat into a dead user.
-        P::Nary(N::Concat, args) if uses[n.index] != 0 => flatten_concat(g, args, uses),
+        P::Nary(N::Concat, args) => flatten_concat(g, args, uses),
         P::SignExt { arg, .. } | P::ZeroExt { arg, .. } if g.get_node_ty(*arg) == &node.ty => {
             Some(make_identity(*arg))
         }
@@ -501,12 +501,46 @@ pub(super) fn redirect_aliases(
     changed
 }
 
-/// Count live uses once per sweep for concat flattening. Skip graphs with
-/// forward references to preserve event order.
+/// Move a single-use literal into its update so a chain of constant writes
+/// needs only one array. The old slot stays dead until graph compaction.
+fn take_updated_literal(g: &mut NodeGraph, r: NodeRef, uses: &[usize]) -> Option<P> {
+    let P::ArrayUpdate {
+        array,
+        value,
+        ref indices,
+        ..
+    } = g.get_node(r).payload
+    else {
+        return None;
+    };
+    // Forwarded operands retain their original use in the count, so a
+    // single live use must be this update's original edge.
+    if uses[array.index] != 1 {
+        return None;
+    }
+    let indices = indices
+        .iter()
+        .map(|&i| get_literal_index(g, i))
+        .collect::<Option<SmallVec<[usize; 2]>>>()?;
+    let [base, value] = g.nodes.get_disjoint_mut([array.index, value.index]).ok()?;
+    let (P::Literal(array), P::Literal(value)) = (&mut base.payload, &value.payload) else {
+        return None;
+    };
+    array.update_array(&indices, value.clone()).ok()?;
+    Some(std::mem::replace(&mut base.payload, P::Nil))
+}
+
+/// Count live uses once per sweep for concat flattening and array reuse.
+/// Skip graphs with forward references to preserve event order.
 fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
     let mut uses = compute_live_use_counts(g, roots)?;
     let mut changed = false;
     let redirected = redirect_aliases(g, roots, |g, r| {
+        // Dead users have no entry in their operands' live counts. In
+        // particular, a dead update must never take a live array literal.
+        if uses[r.index] == 0 {
+            return None;
+        }
         if let Some(p) = simplify_node(g, r, &uses)
             && p != g.nodes[r.index].payload
         {
@@ -514,14 +548,16 @@ fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
             changed = true;
         }
         if let P::Unop(Unop::Identity, src) = g.get_node(r).payload {
-            // Forwarding can expose a previously single-use concat to many
-            // users. Count the extra uses conservatively until the next sweep
-            // recomputes liveness after removing the alias.
+            // Keep the original edge in the count too. This prevents reuse
+            // of a forwarded array or expansion of a newly shared concat
+            // until the next sweep recomputes liveness.
             uses[src.index] = uses[src.index].saturating_add(uses[r.index]);
             return Some(src);
         }
-        if let Some(value) = fold_literal_node(g, g.get_node(r)) {
-            g.nodes[r.index].replace_payload(P::Literal(value));
+        if let Some(literal) = take_updated_literal(g, r, &uses)
+            .or_else(|| fold_literal_node(g, g.get_node(r)).map(P::Literal))
+        {
+            g.nodes[r.index].replace_payload(literal);
             changed = true;
         }
         None
@@ -808,6 +844,79 @@ mod tests {
             f.get_node(f.ret_node_ref.unwrap()).payload,
             P::DynamicBitSlice { .. }
         ));
+    }
+
+    #[test]
+    fn reuse_literal_storage_across_single_use_array_updates() {
+        let mut f = Parser::new(
+            r#"fn f() -> bits[8][3] {
+  a: bits[8][3] = literal(value=[0, 0, 0], id=1)
+  zero: bits[8] = literal(value=0, id=2)
+  one: bits[8] = literal(value=1, id=3)
+  two: bits[8] = add(one, one, id=4)
+  b: bits[8][3] = array_update(a, two, indices=[zero], id=5)
+  c: bits[8][3] = array_update(b, one, indices=[two], id=6)
+  ret d: bits[8][3] = array_update(c, one, indices=[one], id=7)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let P::Literal(base) = &f.nodes[1].payload else {
+            panic!("expected literal")
+        };
+        let allocation = base.as_elements().unwrap().as_ptr();
+        simplify_graph(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice());
+        let P::Literal(result) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected folded array")
+        };
+        assert_eq!(result.as_elements().unwrap().as_ptr(), allocation);
+        assert_eq!(
+            result,
+            &IrValue::parse_typed("[bits[8]:2, bits[8]:1, bits[8]:1]").unwrap()
+        );
+        assert_eq!(f.nodes.len(), 2); // Nil and the final literal.
+    }
+
+    #[test]
+    fn preserve_shared_array_results_across_updates_and_aliases() {
+        for input in ["a", "alias"] {
+            let mut f = Parser::new(&format!(
+                r#"fn f() -> bits[8][2] {{
+  a: bits[8][2] = literal(value=[1, 2], id=1)
+  alias: bits[8][2] = identity(a, id=2)
+  i: bits[8] = literal(value=0, id=3)
+  ret b: bits[8][2] = array_update({input}, i, indices=[i], id=4)
+}}"#
+            ))
+            .parse_fn()
+            .unwrap();
+            let mut roots = [NodeRef { index: 2 }, f.ret_node_ref.unwrap()];
+            simplify_graph(&mut f.graph, &mut f.params, &mut roots);
+            for (r, expected) in roots
+                .into_iter()
+                .zip(["[bits[8]:1, bits[8]:2]", "[bits[8]:0, bits[8]:2]"])
+            {
+                assert_eq!(
+                    f.get_node(r).payload,
+                    P::Literal(IrValue::parse_typed(expected).unwrap())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dead_array_update_cannot_consume_a_live_literal() {
+        let f = optimized(
+            r#"fn f() -> bits[8] {
+  a: bits[8][2] = literal(value=[42, 3], id=1)
+  zero: bits[8] = literal(value=0, id=2)
+  dead: bits[8][2] = array_update(a, zero, indices=[zero], id=3)
+  ret read: bits[8] = array_index(a, indices=[zero], id=4)
+}"#,
+            &[vec![]],
+        );
+        assert!(matches!(&f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Literal(value) if value.bits_equals_u64_value(42)));
     }
 
     #[test]

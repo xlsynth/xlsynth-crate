@@ -273,6 +273,36 @@ top fn f(x: bits[17] id=1) -> bits[17] {
     }
 
     #[test]
+    fn fold_unrolled_array_fill_without_mutating_the_input_package()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let pkg = Parser::new(
+            r#"package fill
+fn write(i: bits[8] id=1, a: bits[8][4] id=2) -> bits[8][4] {
+  ret updated: bits[8][4] = array_update(a, i, indices=[i], id=3)
+}
+top fn fill() -> bits[8][4] {
+  init: bits[8][4] = literal(value=[0, 0, 0, 0], id=4)
+  ret result: bits[8][4] = counted_for(init, trip_count=4, stride=1, body=write, id=5)
+}"#,
+        )
+        .parse_and_verify_package()
+        .map_err(|e| e.to_string())?;
+        let input = pkg.get_top_fn().unwrap();
+        let original = input.to_string();
+        let optimized = optimize_package_for_jit(Some(&pkg), input)?;
+        verify_package(&optimized)?;
+        let f = optimized.get_top_fn().unwrap();
+        assert_eq!(
+            f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Literal(xlsynth_pir::IrValue::parse_typed(
+                "[bits[8]:0, bits[8]:1, bits[8]:2, bits[8]:3]"
+            )?)
+        );
+        assert_eq!(input.to_string(), original);
+        Ok(())
+    }
+
+    #[test]
     fn size_callee_after_simplification_reaches_a_fixed_point()
     -> Result<(), Box<dyn std::error::Error>> {
         // The unrolled sum exceeds the single-use limit. CSE exposes the
