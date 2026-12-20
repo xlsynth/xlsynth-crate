@@ -59,7 +59,9 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
   methodology
 - `xlsynth-pir` defines, parses, verifies and evaluates Rust IR graphs
 - [`xlsynth-pir-opt`](xlsynth-pir-opt/README.md) provides PIR analyses, pattern
-  matching and optimization passes
+  matching and optimization passes, including the
+  [augmented optimizer](xlsynth-pir-opt/docs/aug_opt.md) that combines XLS
+  passes with PIR rewrites
 - [`xlsynth-pir-compiler`](xlsynth-pir-compiler/README.md) compiles PIR functions
   and synchronous blocks to native code using Cranelift.
 - [`xlsynth-bx`](xlsynth-bx/README.md): parser, type checker, and XLS block IR
@@ -69,9 +71,8 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
   provides BX ports of Bedrock components, DSLX functions and pipeline proof
   helpers. Export the sources with
   `xlsynth-driver export-bx-stdlib --output-dir third_party/bx-stdlib`.
-- `xlsynth-g8r`: _experimental_ XLS IR to gate mapping library
-- [`xlsynth-aug-opt`](xlsynth-aug-opt/README.md): augmented IR optimization that
-  combines XLS passes, PIR rewrites, and g8r cost estimates
+- [`xlsynth-g8r`](xlsynth-g8r/README.md) provides experimental XLS IR to gate
+  mapping and gate cost estimates for the augmented optimizer
 - `xlsynth-vastly`: Verilog/SystemVerilog simulation and VCD comparison utilities;
   library and CLI builds do not require `libxls`
 - [`xlsynth-fuzz-deps`](scripts/fuzz/deps/) is a private crate that aligns Cargo

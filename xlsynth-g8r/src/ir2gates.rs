@@ -226,6 +226,43 @@ pub fn prepare_ir_for_gatify_from_ir_text(
     })
 }
 
+/// Optimizes before formal array-alias analysis, range analysis, and mapping.
+///
+/// Local profitability uses the same gate folding and sharing options as the
+/// subsequent mapping. With aug-opt disabled, this calls g8r directly.
+pub fn ir2gates_from_ir_text_with_aug_opt(
+    ir_text: &str,
+    top: Option<&str>,
+    aug_options: xlsynth_pir_opt::AugOptOptions,
+    gate_options: Ir2GatesOptions,
+) -> Result<Ir2GatesOutput, String> {
+    if !aug_options.enable {
+        return ir2gates_from_ir_text(ir_text, top, gate_options);
+    }
+    let top_name = match top {
+        Some(name) => name.to_string(),
+        None => ir_parser::Parser::new(ir_text)
+            .parse_and_validate_package()
+            .map_err(|error| format!("PIR parse/validate failed: {error}"))?
+            .get_top_fn()
+            .ok_or_else(|| "PIR package has no top function".to_string())?
+            .name
+            .clone(),
+    };
+    let mut evaluator = crate::ir_cost::GateBuilderCostEvaluator::default()
+        .with_gate_builder_options(crate::gate_builder::GateBuilderOptions {
+            fold: gate_options.fold,
+            hash: gate_options.hash,
+        });
+    let optimized = xlsynth_pir_opt::run_aug_opt_over_ir_text(
+        ir_text,
+        Some(&top_name),
+        aug_options,
+        &mut evaluator,
+    )?;
+    ir2gates_from_ir_text(&optimized, Some(&top_name), gate_options)
+}
+
 pub fn ir2gates_from_ir_text(
     ir_text: &str,
     top: Option<&str>,

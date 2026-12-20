@@ -18,6 +18,26 @@
 use std::collections::HashMap;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
 
+/// The width of a bit-vector type. Aggregate widths are not flattened.
+pub fn bits_width(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Bits(width) => Some(*width),
+        _ => None,
+    }
+}
+
+pub(crate) fn literal_bits(f: &ir::Fn, node: NodeRef) -> Option<xlsynth_pir::IrBits> {
+    match &f.get_node(node).payload {
+        NodePayload::Literal(value) => value.to_bits().ok(),
+        _ => None,
+    }
+}
+
+/// A literal bit-vector as an unsigned host index, if representable.
+pub fn literal_usize_value(f: &ir::Fn, node: NodeRef) -> Option<usize> {
+    xlsynth_pir::ir_value_utils::ir_bits_to_usize(&literal_bits(f, node)?)
+}
+
 /// Match-time value bound to a placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MatchValue {
@@ -77,10 +97,7 @@ impl<'a> MatchCtx<'a> {
 
     /// Returns the bit width of `node` when it has bits type.
     pub fn bits_width(&self, node: NodeRef) -> Option<usize> {
-        match self.f.get_node(node).ty {
-            Type::Bits(width) => Some(width),
-            _ => None,
-        }
+        bits_width(self.f.get_node_ty(node))
     }
 
     /// Returns operands of `node` for `op`, flattening nested uses of `op`.

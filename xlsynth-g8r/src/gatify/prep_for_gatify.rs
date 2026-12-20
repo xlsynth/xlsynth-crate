@@ -22,12 +22,11 @@ mod shifted_nonzero;
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{self, Binop, ExtNaryAddTerm, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_utils;
-use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
+use xlsynth_pir::ir_utils::{self, push_node};
 use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 use xlsynth_pir_opt::ir_match;
-use xlsynth_pir_opt::ir_match::MatchCtx;
+use xlsynth_pir_opt::ir_match::{MatchCtx, bits_width, literal_usize_value};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrepForGatifyOptions {
@@ -234,21 +233,6 @@ fn rewrite_encode_one_hot_idioms_to_ext_ops(f: &mut ir::Fn) -> usize {
     }
 
     rewrites
-}
-
-fn bits_width(ty: &Type) -> Option<usize> {
-    match ty {
-        Type::Bits(w) => Some(*w),
-        _ => None,
-    }
-}
-
-fn literal_usize_value(f: &ir::Fn, nr: NodeRef) -> Option<usize> {
-    let NodePayload::Literal(value) = &f.get_node(nr).payload else {
-        return None;
-    };
-    let bits = value.to_bits().ok()?;
-    ir_bits_to_usize(&bits)
 }
 
 fn ext_clz_for_adjustment(
@@ -1434,28 +1418,6 @@ fn nil_out_node(f: &mut ir::Fn, node_ref: ir::NodeRef) {
     node.ty = Type::nil();
 }
 
-fn next_text_id(f: &ir::Fn) -> usize {
-    f.nodes
-        .iter()
-        .map(|n| n.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
-}
-
-fn push_node(f: &mut ir::Fn, ty: Type, payload: NodePayload) -> NodeRef {
-    let text_id = next_text_id(f);
-    let idx = f.nodes.len();
-    f.nodes.push(ir::Node {
-        text_id,
-        name: None,
-        ty,
-        payload,
-        pos: None,
-    });
-    NodeRef { index: idx }
-}
-
 fn get_or_insert_bits1_literal(f: &mut ir::Fn, value: bool) -> NodeRef {
     // Prefer reusing an existing bits[1] literal to keep node count stable.
     for (idx, n) in f.nodes.iter().enumerate() {
@@ -2394,7 +2356,7 @@ fn rewrite_shifted_shrl_all_ones_to_not_ext_mask_low(f: &mut ir::Fn) -> usize {
         // The inner `shrl(all_ones, count)` node is changing meaning to
         // `ext_mask_low(count)`; keep the outer node's text id because the
         // overall high-mask value is unchanged.
-        f.nodes[inner_shrl.index].text_id = next_text_id(f);
+        f.nodes[inner_shrl.index].text_id = ir_utils::next_node_text_id(&f.nodes);
         f.nodes[inner_shrl.index].name = None;
         ir_utils::replace_node_payload(
             f,
@@ -2445,7 +2407,7 @@ fn rewrite_shifted_all_ones_to_not_ext_mask_low(f: &mut ir::Fn) -> usize {
 
         // This node no longer has the old literal's semantics, so give it a
         // fresh text id to avoid applying stale known-bits range info.
-        f.nodes[lhs.index].text_id = next_text_id(f);
+        f.nodes[lhs.index].text_id = ir_utils::next_node_text_id(&f.nodes);
         f.nodes[lhs.index].name = None;
         ir_utils::replace_node_payload(
             f,

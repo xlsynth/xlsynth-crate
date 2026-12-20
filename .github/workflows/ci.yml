@@ -1046,7 +1046,7 @@ jobs:
         # With no corpus arguments, the example proves its deterministic matrix
         # and fails if required semantic coverage is missing or inconclusive.
         run: |
-          cargo run --release --manifest-path xlsynth-aug-opt/fuzz/Cargo.toml \
+          cargo run --release --manifest-path xlsynth-pir-opt/fuzz/Cargo.toml \
             --features with-bitwuzla-system --example priority_result_fusion_coverage \
             --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci"
 

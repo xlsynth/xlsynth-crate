@@ -7,10 +7,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process;
 use std::process::Command;
-use xlsynth_aug_opt::AugOptOptions;
 use xlsynth_pir::ir::{IrFormat, MemberType, Package, PackageMember};
 use xlsynth_pir::ir_emit::{GeneratedIr, format_generated_ir};
 use xlsynth_pir::ir_parser;
+use xlsynth_pir_opt::AugOptOptions;
 
 // By default in the driver we treat warnings as errors.
 pub const DEFAULT_WARNINGS_AS_ERRORS: bool = true;
@@ -136,6 +136,20 @@ pub fn parse_bool_flag(matches: &ArgMatches, flag_name: &str) -> Option<bool> {
 /// present on the command line.
 pub fn parse_bool_flag_or(matches: &ArgMatches, flag_name: &str, default_value: bool) -> bool {
     parse_bool_flag(matches, flag_name).unwrap_or(default_value)
+}
+
+/// All driver commands use the same synthesis cost model for aug-opt.
+pub(crate) fn run_aug_opt(
+    ir_text: &str,
+    top: &str,
+    options: AugOptOptions,
+) -> Result<String, String> {
+    xlsynth_pir_opt::run_aug_opt_over_ir_text(
+        ir_text,
+        Some(top),
+        options,
+        &mut xlsynth_g8r::ir_cost::GateBuilderCostEvaluator::default(),
+    )
 }
 
 /// Reads shared aug-opt controls for optimization and code-generation commands.

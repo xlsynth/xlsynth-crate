@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 annotate-snippets = "=0.12.16"
 xlsynth = { path = "../xlsynth", version = "0.95.0" }
-xlsynth-aug-opt = { path = "../xlsynth-aug-opt", version = "0.95.0" }
 xlsynth-bx = { path = "../xlsynth-bx", version = "0.95.0" }
 xlsynth-bx-stdlib = { path = "../xlsynth-bx-stdlib", version = "0.95.0" }
 xlsynth-codegen = { path = "../xlsynth-codegen", version = "0.95.0" }

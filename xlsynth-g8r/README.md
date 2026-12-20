@@ -11,10 +11,12 @@
 
 Most functionality is exposed via the `xlsynth_g8r` library and thin binaries under `src/bin/`.
 
-Augmented IR optimization is provided by
-[`xlsynth-aug-opt`](../xlsynth-aug-opt/README.md), which depends on g8r for local
-cost estimates. Use `xlsynth_aug_opt::ir2gates_from_ir_text` to optimize before
-mapping; `xlsynth_g8r::ir2gates::Ir2GatesOptions` contains only mapping options.
+To run the [augmented optimizer](../xlsynth-pir-opt/README.md#augmented-optimization)
+before gate mapping, use `xlsynth_g8r::ir2gates::ir2gates_from_ir_text_with_aug_opt`.
+It takes `AugOptOptions` separately from `Ir2GatesOptions` and uses the mapper's
+folding and hashing settings when comparing rewrites. For optimization alone,
+pass `xlsynth_g8r::ir_cost::GateBuilderCostEvaluator` to the optimizer in
+`xlsynth-pir-opt`. This crate also provides the `xlsynth-pir-aug-opt` debug binary.
 
 ## Explicit register controls and legalization
 

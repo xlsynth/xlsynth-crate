@@ -1947,25 +1947,7 @@ fn push_node(
     payload
         .validate(f)
         .map_err(MatchRewriteRuleApplyError::Validation)?;
-    let text_id = next_text_id(f);
-    let index = f.nodes.len();
-    f.nodes.push(ir::Node {
-        text_id,
-        name: None,
-        ty,
-        payload,
-        pos: None,
-    });
-    Ok(NodeRef { index })
-}
-
-fn next_text_id(f: &ir::Fn) -> usize {
-    f.nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1)
+    Ok(ir_utils::push_node(f, ty, payload))
 }
 
 struct RewriteTemplateParser<'a> {

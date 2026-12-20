@@ -4,13 +4,13 @@ use clap::ArgMatches;
 
 use crate::common::{
     CodegenFlags, PipelineSpec, enforce_extern_verilog_codegen_policy, extract_pipeline_spec,
-    parse_aug_opt_options, parse_bool_flag_or, pipeline_codegen_flags_proto,
+    parse_aug_opt_options, parse_bool_flag_or, pipeline_codegen_flags_proto, run_aug_opt,
     scheduling_options_proto,
 };
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
 use crate::tools::{emit_codegen, run_codegen_pipeline, run_opt_main};
-use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
+use xlsynth_pir_opt::AugOptOptions;
 
 pub fn handle_ir2pipeline(matches: &ArgMatches, config: &Option<ToolchainConfig>) {
     let input_file = matches.get_one::<String>("ir_input_file").unwrap();
@@ -81,8 +81,7 @@ fn ir2pipeline(
             let opt_ir = if aug_options.enable {
                 let input_text =
                     std::fs::read_to_string(input_file).expect("IR input file should be readable");
-                run_aug_opt_over_ir_text(&input_text, Some(top_name), aug_options)
-                    .expect("aug_opt should succeed")
+                run_aug_opt(&input_text, top_name, aug_options).expect("aug_opt should succeed")
             } else {
                 run_opt_main(input_file, Some(top_name), tool_path)
             };
@@ -139,8 +138,8 @@ fn ir2pipeline(
         if optimize {
             let top_name = ir_top.expect("--opt requires --top to be specified");
             if aug_options.enable {
-                let out_text = run_aug_opt_over_ir_text(&ir_text, Some(top_name), aug_options)
-                    .expect("aug_opt should succeed");
+                let out_text =
+                    run_aug_opt(&ir_text, top_name, aug_options).expect("aug_opt should succeed");
                 ir_package = xlsynth::IrPackage::parse_ir(
                     &out_text,
                     input_file.file_name().and_then(|s| s.to_str()),

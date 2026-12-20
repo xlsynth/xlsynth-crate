@@ -10,7 +10,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use xlsynth_pir::ir::{Fn as IrFn, Node, NodePayload, NodeRef, Package, PackageMember, Type};
-use xlsynth_pir::ir_utils::{get_topological, get_topological_nodes, operands, remap_payload_with};
+use xlsynth_pir::ir_utils::{
+    get_topological, get_topological_nodes, next_node_text_id, operands, remap_payload_with,
+};
 
 #[derive(Debug, Clone)]
 pub struct OutlineResult {
@@ -34,16 +36,6 @@ pub struct OutlineParamSpec {
 pub struct OutlineReturnSpec {
     pub node: NodeRef,
     pub rename: Option<String>,
-}
-
-fn next_text_id(nodes: &[Node]) -> usize {
-    let mut max_id: usize = 0;
-    for n in nodes.iter() {
-        if n.text_id > max_id {
-            max_id = n.text_id;
-        }
-    }
-    max_id.saturating_add(1)
 }
 
 /// Computes a stable name for an external argument derived from a source node.
@@ -322,7 +314,7 @@ pub fn outline_with_ordering(
     }];
     let mut ext_ref_to_inner_ref: HashMap<usize, NodeRef> = HashMap::new();
     let mut outlined_to_inner: HashMap<usize, NodeRef> = HashMap::new();
-    let mut next_inner_text_id: usize = next_text_id(&outer.nodes);
+    let mut next_inner_text_id: usize = next_node_text_id(&outer.nodes);
 
     // A selected Param still becomes an inner signature parameter;
     // preserving its source text id retains stable emitted IR while keeping
@@ -523,7 +515,7 @@ pub fn outline_with_ordering(
     }
 
     // Create the invoke node in outer
-    let mut next_outer_text_id: usize = next_text_id(&outer_nodes);
+    let mut next_outer_text_id: usize = next_node_text_id(&outer_nodes);
     let invoke_operands_for_node = invoke_operands.clone();
     let invoke_node_index = {
         let ret_ty = inner_fn.ret_ty.clone();

@@ -762,7 +762,7 @@ Primarily tests:
 - Optimization preserves semantics
 - Cross-engine equivalence consistency (external tool vs SMT backends)
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_aug_opt_equiv.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_aug_opt_equiv.rs
 
 Generates an upstream-standard random XLS IR function, including `gate` and
 arbitrary-width multiply but excluding product-pair operations pending formal
@@ -777,7 +777,7 @@ Primarily tests:
 - PIR aug-opt rewrites preserve semantics when they apply
 - End-to-end compatibility of PIR lowering and in-process equivalence checks
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_constant_shift_choices.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_constant_shift_choices.rs
 
 Decodes small typed DAGs directly from fuzz bytes to exercise constant-shift-choice
 fusion, including nested selects, priority/default choices, replicated Boolean
@@ -796,7 +796,7 @@ bit projections, selection semantics, lost shared users/effects, or speculative
 changes that survive rejection. Progress counters distinguish completed proofs
 from inconclusives and report exercised decision paths.
 
-From `xlsynth-aug-opt`, with the normal XLS and system Bitwuzla environment:
+Run this target from `xlsynth-pir-opt` with XLS and system Bitwuzla available.
 
 ```shell
 cargo +nightly fuzz run fuzz_constant_shift_choices \
@@ -804,7 +804,7 @@ cargo +nightly fuzz run fuzz_constant_shift_choices \
   -max_total_time=3600 -timeout=90 -print_final_stats=1
 ```
 
-### xlsynth-aug-opt/fuzz/fuzz_targets/fuzz_priority_result_fusion.rs
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_priority_result_fusion.rs
 
 Generates focused, typed priority encode/index/decode and scalar-predicate graphs
 with bounded affine
@@ -817,7 +817,7 @@ wrong wiring, zero-input/wrapping/overshift errors, incomplete overflow guards,
 unsafe sharing, speculative changes, and composition regressions. Named counters
 and a corpus replay audit require actual proved fusions and checked rejection paths;
 solver inconclusives do not count as proofs. See the
-[aug-opt fuzz guide](xlsynth-aug-opt/fuzz/FUZZ.md) for seed generation, campaign, and
+[aug-opt fuzz guide](xlsynth-pir-opt/fuzz/FUZZ.md) for seed generation, campaign, and
 coverage validation commands.
 Scalar families cover reductions and literal equality/unsigned comparisons. The
 audit requires proved real-cost acceptance in PIR-only mode for each family and
@@ -833,6 +833,24 @@ unsupported multibit/truncated/variable/arbitrary-encode inputs. Exact forced
 rewrite counts prevent a missed match from passing on equivalence alone.
 Widths, both priorities, zero sentinels and wrapping/widening arithmetic vary in
 the byte grammar; startup requires proved acceptance and rejection coverage.
+
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_low_bit_nonzero.rs
+
+`fuzz_low_bit_nonzero` checks direct and conditional negation, reversed arms,
+contiguous decomposed prefixes, and rejection controls for retained numeric
+consumers, offset/gapped slices, bitwise NOT, and dead predicates. It proves
+both forced eligible rewrites and the ordinary PIR/sandwich output with
+Bitwuzla, checks cost-tie/error rollback, and audits accepted rewrites in all
+three pipeline modes. Retained arithmetic must reject before gate costing.
+
+### xlsynth-pir-opt/fuzz/fuzz_targets/fuzz_predicate_implication.rs
+
+Checks when a sign-bit predicate makes a nonzero test redundant in an AND,
+OR or inverted expression. It exercises nested slices and shared predicates,
+and checks that wrong sources, mixed polarities and retained comparison
+users prevent unsafe rewrites. Bitwuzla proves the direct rewrite and the
+optimizer pipeline equivalent to the original. Inconclusive proofs fail the
+campaign.
 
 ### xlsynth-g8r/fuzz/fuzz_targets/fuzz_dslx_stitch_pipeline_names.rs
 
@@ -1540,15 +1558,6 @@ mapper. Generates add-only sums and signed/unsigned or constant products, mixed
 negation, delayed inputs, repeated contributions, and shared/sliced/truncated
 product boundaries. Asserts deferred-product hits and resolved negative controls
 using the actual lowering map. Solver timeouts are inconclusive, not proofs.
-
-### Low-prefix nonzero predicates
-
-`fuzz_low_bit_nonzero` checks direct and conditional negation, reversed arms,
-contiguous decomposed prefixes, and rejection controls for retained numeric
-consumers, offset/gapped slices, bitwise NOT, and dead predicates. It proves
-both forced eligible rewrites and the ordinary PIR/sandwich output with
-Bitwuzla, checks cost-tie/error rollback, and audits accepted rewrites in all
-three pipeline modes. Retained arithmetic must reject before gate costing.
 
 ### Projected positive-mask preparation
 
