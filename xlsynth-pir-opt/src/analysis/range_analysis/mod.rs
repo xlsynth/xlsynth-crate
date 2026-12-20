@@ -19,7 +19,7 @@ mod interval_set;
 mod ops;
 mod policy;
 
-pub use crate::analysis::analysis_utils::AnalysisError;
+pub use crate::analysis::AnalysisError;
 pub use interval_set::{Interval, IntervalSet};
 
 /// Type-shaped range facts; tuple/array paths retain their IR element order.

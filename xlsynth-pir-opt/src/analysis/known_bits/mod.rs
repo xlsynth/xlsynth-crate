@@ -10,7 +10,7 @@
 use xlsynth_pir::ir::{self, NodeGraph, NodePayload, NodeRef, Type};
 use xlsynth_pir::{IrValue, ir_utils, ir_verify};
 
-pub use crate::analysis::analysis_utils::AnalysisError;
+pub use crate::analysis::AnalysisError;
 
 pub(crate) mod bits;
 mod eval;
