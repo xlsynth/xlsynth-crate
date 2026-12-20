@@ -3,8 +3,8 @@
 //! Recover full-width additions from a one-bit sum and carry decomposition.
 
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef};
-use xlsynth_pir::ir_match::{MatchCtx, any, bit_slice, commutative_binop};
 use xlsynth_pir::ir_utils::{self, Users};
+use xlsynth_pir_opt::ir_match::{MatchCtx, any, bit_slice, commutative_binop};
 
 /// A matched concatenation and the full-width operands its addition recovers.
 struct RecoveredAdd {

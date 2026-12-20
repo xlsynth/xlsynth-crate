@@ -1178,6 +1178,36 @@ fn eval_pure(n: &ir::Node, operand_values: &[&IrValue]) -> IrValue {
     }
 }
 
+/// Evaluate a pure operation in a verified graph when every operand is a
+/// literal. Skip unsupported operations and results whose type would change.
+pub fn fold_literal_node(graph: &ir::NodeGraph, node: &ir::Node) -> Option<IrValue> {
+    if !matches!(node.ty, ir::Type::Bits(_))
+        || !matches!(
+            node.payload,
+            P::Unop(..)
+                | P::Nary(..)
+                | P::BitSlice { .. }
+                | P::ZeroExt { .. }
+                | P::SignExt { .. }
+                | P::Binop(..)
+                | P::Sel { .. }
+                | P::DynamicBitSlice { .. }
+        )
+    {
+        return None;
+    }
+    let values = operands(&node.payload)
+        .into_iter()
+        .map(|arg| match &graph.get_node(arg).payload {
+            P::Literal(v) => Some(v),
+            _ => None,
+        })
+        .collect::<Option<OperandValues<'_>>>()?;
+    // The pure evaluator returns full-width products. Leave any required
+    // truncation or extension to the normal lowering for that operation.
+    eval_pure_if_supported(node, &values).filter(|value| value.type_() == node.ty)
+}
+
 pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) -> Option<IrValue> {
     match n.payload {
         ir::NodePayload::Nil

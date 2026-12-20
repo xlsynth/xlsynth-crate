@@ -6,14 +6,14 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ir_cost::{IrCost, ShiftChoiceCostEvaluator};
 use xlsynth_pir::IrBits;
-use xlsynth_pir::dce::get_dead_nodes;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match::MatchCtx;
 use xlsynth_pir::ir_utils;
 use xlsynth_pir::ir_utils::{
     make_constant_shift_expr, make_constant_shrl_bit_slice_expr, push_node,
 };
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
+use xlsynth_pir_opt::ir_match::MatchCtx;
+use xlsynth_pir_opt::passes::dce::get_dead_nodes;
 
 /// Bounds for recognizing and emitting one function's constant-shift choices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

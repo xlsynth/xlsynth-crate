@@ -20,9 +20,9 @@ use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::{direct_function_references, get_topological, operands};
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::ir_verify::verify_package;
-use xlsynth_pir::known_bits::analyze_scalar_cones;
 use xlsynth_pir::source_map::SourceIndex;
 use xlsynth_pir::{IrFormatPreference, IrValue};
+use xlsynth_pir_opt::analysis::known_bits::analyze_scalar_cones;
 use xlsynth_vast::{
     Expr, IndexableExpr, LiteralFormat, LogicRef, VastDataType, VastFile, VastFileType, VastModule,
 };

@@ -3,8 +3,8 @@
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
-use xlsynth_pir::ir_fn_cone_extract;
 use xlsynth_pir::ir_parser;
+use xlsynth_pir_opt::analysis::ir_fn_cone_extract;
 
 pub fn handle_ir_fn_cone_extract(matches: &ArgMatches, _config: &Option<ToolchainConfig>) {
     let input_file = matches

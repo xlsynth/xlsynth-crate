@@ -21,6 +21,7 @@ rand = "0.8"
 tempfile = "3.20"
 xlsynth-test-helpers = { path = "../../xlsynth-test-helpers" }
 xlsynth-pir = { path = "../../xlsynth-pir" }
+xlsynth-pir-opt = { path = "../../xlsynth-pir-opt" }
 xlsynth-g8r = { path = "../../xlsynth-g8r" }
 xlsynth-prover = { path = "../../xlsynth-prover" }
 xlsynth-vastly = { path = "../../xlsynth-vastly", package = "xlsynth-vastly" }

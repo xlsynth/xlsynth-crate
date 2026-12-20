@@ -8,7 +8,7 @@ use xlsynth_g8r::gatify::prep_for_gatify::PrepForGatifyOptions;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 
 fn parse_top_fn(ir_text: &str) -> ir::Fn {
     let mut parser = ir_parser::Parser::new(ir_text);

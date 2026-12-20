@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 
 use crate::block_inline::{flatten_block_hierarchy, uniquify_name};
-use crate::dce::remove_dead_nodes;
 use crate::ir::{
     self, Block, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Register, Type,
 };
 use crate::ir_rebase_ids::package_max_emitted_node_id;
+use crate::ir_utils::is_observable_effect_root;
 use crate::ir_verify::{verify_function_in_package, verify_package};
+use crate::live_graph::compact_function;
 
 /// A data port in the original block's declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +245,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
     Ok(BlockTransition {
         // Keep output/state cones and observable effects, dropping unit-valued
         // sinks unless a user actually consumes them.
-        function: remove_dead_nodes(&function),
+        function: compact_function(&function, is_observable_effect_root),
         inputs,
         outputs,
         registers: block.registers.clone(),

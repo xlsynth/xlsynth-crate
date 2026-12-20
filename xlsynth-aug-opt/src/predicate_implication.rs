@@ -10,8 +10,8 @@
 use std::collections::BTreeSet;
 
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Unop};
-use xlsynth_pir::ir_match::{MatchCtx, any, exact};
 use xlsynth_pir::ir_utils::{UserList, compute_users};
+use xlsynth_pir_opt::ir_match::{MatchCtx, any, exact};
 
 // Bound local graph traversal independently of arithmetic width and shared DAG
 // size.
@@ -245,7 +245,7 @@ fn replacement(
 /// optimizer can still trade area against logical effort on unshared inputs.
 pub fn rewrite(f: &mut ir::Fn) -> usize {
     let mut live = vec![true; f.nodes.len()];
-    for node in xlsynth_pir::dce::get_dead_nodes(f) {
+    for node in xlsynth_pir_opt::passes::dce::get_dead_nodes(f) {
         live[node.index] = false;
     }
     // Filter dead users once: repeatedly skipping a shared predicate's dead

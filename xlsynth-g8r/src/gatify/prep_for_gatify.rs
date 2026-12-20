@@ -22,12 +22,12 @@ mod shifted_nonzero;
 
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{self, Binop, ExtNaryAddTerm, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match;
-use xlsynth_pir::ir_match::MatchCtx;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
 use xlsynth_pir::ir_utils;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::math::ceil_log2;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::ir_match;
+use xlsynth_pir_opt::ir_match::MatchCtx;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrepForGatifyOptions {
@@ -2635,7 +2635,7 @@ mod tests {
     use super::*;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
     use xlsynth_pir::ir_parser::Parser;
-    use xlsynth_pir::ir_range_info::IrRangeInfo;
+    use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum GatedIncDecKind {

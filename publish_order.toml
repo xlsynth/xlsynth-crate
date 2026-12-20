@@ -6,6 +6,7 @@ crates = [
     "xlsynth-sys",
     "xlsynth",
     "xlsynth-pir",
+    "xlsynth-pir-opt",
     "xlsynth-vastly",
     "xlsynth-pir-compiler-runtime",
     "xlsynth-pir-compiler",

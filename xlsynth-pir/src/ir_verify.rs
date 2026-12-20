@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use crate::ir::{self, Block, Fn, NodeGraph, NodePayload, Package, PackageMember, Type};
-use crate::ir_deduce::deduce_graph_result_type;
+use crate::ir_deduce::{deduce_graph_result_type, deduce_result_type};
+use crate::ir_utils;
 
 mod package;
 
@@ -289,6 +290,73 @@ pub fn verify_graph_operand_indices_in_bounds(f: &NodeGraph) -> Result<(), Strin
     Ok(())
 }
 
+/// Validates the local graph invariants required by read-only analyses.
+///
+/// Checks operand bounds once before visiting the graph and checking local
+/// operation types and semantics. Functions and blocks still require separate
+/// validation of their signatures and references to other package members.
+pub fn verify_graph_for_analysis(graph: &NodeGraph) -> Result<(), String> {
+    verify_graph_operand_indices_in_bounds(graph)?;
+    ir_utils::verify_no_cycle(graph)?;
+    verify_local_types(graph)?;
+    verify_graph_xls_node_semantics_after_bounds_check(graph)
+}
+
+/// Checks local operand/result types without requiring package call metadata.
+fn verify_local_types(graph: &NodeGraph) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for node in &graph.nodes {
+        if matches!(node.payload, NodePayload::Nil) {
+            // Removed nodes need not retain a meaningful type or unique ID.
+            continue;
+        }
+        if !ids.insert(node.text_id) {
+            return Err(format!("duplicate node id={}", node.text_id));
+        }
+        if node.ty.checked_bit_count().is_none() {
+            return Err(format!(
+                "node id={} type width overflows usize",
+                node.text_id
+            ));
+        }
+        let operands = ir_utils::operands(&node.payload);
+        let operand_types = operands
+            .iter()
+            .map(|reference| {
+                let operand = graph.get_node(*reference);
+                if matches!(operand.payload, NodePayload::Nil) {
+                    Err(format!(
+                        "node id={} references a Nil slot at index {}",
+                        node.text_id, reference.index
+                    ))
+                } else {
+                    Ok(operand.ty.clone())
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let deduced = if matches!(&node.payload, NodePayload::Array(elements) if elements.is_empty())
+        {
+            // An empty array has no element from which to infer its type.
+            if !matches!(&node.ty, Type::Array(array) if array.element_count == 0) {
+                return Err("empty array requires a zero-length array type".to_string());
+            }
+            None
+        } else {
+            deduce_result_type(&node.payload, &operand_types)
+                .map_err(|e| format!("node id={}: {e}", node.text_id))?
+        };
+        if let Some(deduced) = deduced {
+            if deduced != node.ty {
+                return Err(format!(
+                    "node id={} type mismatch: deduced {deduced}, declared {}",
+                    node.text_id, node.ty
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verifies that for all nodes we can deduce, the node's `ty` matches the
 /// type anticipated by the deduction routine.
 pub fn verify_graph_types_agree_with_deduction(f: &NodeGraph) -> Result<(), String> {
@@ -410,9 +478,7 @@ pub fn verify_graph_xls_node_semantics(f: &NodeGraph) -> Result<(), String> {
 /// Callers must first successfully call
 /// `verify_graph_operand_indices_in_bounds` on this same graph, with no
 /// intervening mutation of its nodes or operands.
-pub(crate) fn verify_graph_xls_node_semantics_after_bounds_check(
-    f: &NodeGraph,
-) -> Result<(), String> {
+fn verify_graph_xls_node_semantics_after_bounds_check(f: &NodeGraph) -> Result<(), String> {
     for (node_index, node) in f.nodes.iter().enumerate() {
         verify_node_xls_semantics(f, node_index).map_err(|reason| {
             format!(
@@ -1032,8 +1098,9 @@ mod tests {
                 verify_graph_operand_indices_in_bounds(&graph),
                 Err(expected.clone())
             );
-            // The public semantic verifier must reject bounds before any
-            // payload-specific type lookup, even on otherwise invalid nodes.
+            // Both verifiers must check bounds before payload-specific type
+            // lookups, even on otherwise invalid nodes.
+            assert_eq!(verify_graph_for_analysis(&graph), Err(expected.clone()));
             assert_eq!(verify_graph_xls_node_semantics(&graph), Err(expected));
         }
     }
@@ -1046,6 +1113,7 @@ mod tests {
 "#;
         let mut function = Parser::new(ir).parse_fn().unwrap();
         verify_graph_operand_indices_in_bounds(&function).unwrap();
+        assert_eq!(verify_graph_for_analysis(&function), Ok(()));
         assert_eq!(verify_graph_xls_node_semantics(&function), Ok(()));
         assert_eq!(
             verify_graph_xls_node_semantics_after_bounds_check(&function),
@@ -1054,6 +1122,11 @@ mod tests {
 
         function.nodes[2].ty = Type::Bits(16);
         verify_graph_operand_indices_in_bounds(&function).unwrap();
+        // Analysis checks the deduced type before operation semantics.
+        assert_eq!(
+            verify_graph_for_analysis(&function),
+            Err("node id=2 type mismatch: deduced bits[8], declared bits[16]".to_string())
+        );
         let expected = Err(
             "invalid node 2 (add) in graph 'checked': left operand must have type bits[16], got bits[8]"
                 .to_string(),

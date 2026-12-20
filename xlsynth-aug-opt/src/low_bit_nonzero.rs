@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 
 use crate::ir_cost::IrCost;
 use xlsynth_pir::ir::{self, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match::MatchCtx;
 use xlsynth_pir::ir_utils;
+use xlsynth_pir_opt::ir_match::MatchCtx;
 
 /// One scalar reduction of a contiguous low prefix of a common operand.
 struct LowPrefix {
@@ -130,7 +130,7 @@ fn candidate(f: &ir::Fn) -> Option<(ir::Fn, usize)> {
 }
 
 fn candidate_with_budget(f: &ir::Fn, remaining: &mut usize) -> Option<(ir::Fn, usize)> {
-    let dead = xlsynth_pir::dce::get_dead_nodes(f);
+    let dead = xlsynth_pir_opt::passes::dce::get_dead_nodes(f);
     let mut live = vec![true; f.nodes.len()];
     for node in dead {
         live[node.index] = false;
@@ -193,7 +193,7 @@ fn candidate_with_budget(f: &ir::Fn, remaining: &mut usize) -> Option<(ir::Fn, u
     // after all replacements, including a select's separately shared negation
     // arm. Reject the combined candidate atomically before any gate estimates.
     let mut dead = vec![false; result.nodes.len()];
-    for node in xlsynth_pir::dce::get_dead_nodes(&result) {
+    for node in xlsynth_pir_opt::passes::dce::get_dead_nodes(&result) {
         dead[node.index] = true;
     }
     if matches
@@ -270,7 +270,7 @@ mod tests {
             let (rewritten, count) = candidate(&sample(shape)).unwrap();
             assert!(count > 0);
             xlsynth_pir::ir_verify::verify_function(&rewritten).unwrap();
-            let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+            let rewritten = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
             assert!(
                 !rewritten
                     .nodes

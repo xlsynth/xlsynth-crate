@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 xlsynth = { path = "../xlsynth", version = "0.95.0" }
 xlsynth-pir = { path = "../xlsynth-pir", version = "0.95.0" }
+xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.95.0" }
 xlsynth-g8r = { path = "../xlsynth-g8r", version = "0.95.0" }
 log = "0.4"
 clap = { version = "4.5.21", features = ["derive"] }

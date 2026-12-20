@@ -2,7 +2,7 @@
 
 # Range analysis
 
-`xlsynth_pir::range_analysis` provides standalone forward interval-set analysis
+`xlsynth_pir_opt::analysis::range_analysis` provides standalone forward interval-set analysis
 for functions and blocks. It does not invoke XLS, a solver, or an external
 executable, and does not rewrite IR. Existing XLS-backed production consumers
 are unchanged.
@@ -133,9 +133,9 @@ start domains. For example, four-bit `~[3,5]` yields `[10,12]`, and
 Focused deterministic tests:
 
 ```bash
-cargo test -p xlsynth-pir --lib range_analysis
-cargo test -p xlsynth-pir --test range_interval_set_test --test range_analysis_test
-cargo test -p xlsynth-pir --doc
+cargo test -p xlsynth-pir-opt --lib range_analysis
+cargo test -p xlsynth-pir-opt --test range_interval_set_test --test range_analysis_test
+cargo test -p xlsynth-pir-opt --doc
 ```
 
 These cover exhaustive small intervals and concrete transfers, zero/limb-boundary

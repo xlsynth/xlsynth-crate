@@ -102,7 +102,7 @@ pub(super) fn form_maps(
     let Some(pkg) = package.filter(|_| SUPPORTED) else {
         return Ok(None);
     };
-    let mapped = xlsynth_pir::ir_form_maps::form_maps(pkg, &top.name, LANES, eligible)
+    let mapped = xlsynth_pir_opt::passes::ir_form_maps::form_maps(pkg, &top.name, LANES, eligible)
         .map_err(CompilerError::InvalidFunction)?;
     if let Some(pkg) = &mapped {
         xlsynth_pir::ir_verify::verify_package(pkg)

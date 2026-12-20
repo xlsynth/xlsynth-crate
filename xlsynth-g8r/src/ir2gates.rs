@@ -5,7 +5,7 @@ use crate::gatify::prep_for_gatify::PrepForGatifyOptions;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 use xlsynth_prover::prover::SolverChoice;
 
 /// Whether solver-backed array alias analysis is enabled by default.

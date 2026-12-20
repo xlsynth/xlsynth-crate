@@ -5,16 +5,16 @@
 use std::collections::{HashMap, HashSet};
 
 use xlsynth_pir::block_invoke_inline::expand_iterations;
-use xlsynth_pir::dce::{get_dead_nodes, remove_dead_nodes};
 use xlsynth_pir::ir::{
     Binop, Fn, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
-use xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_in_place;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils::{compact_and_toposort_in_place, get_topological};
 use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir_opt::passes::dce::{get_dead_nodes, remove_dead_nodes};
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_in_place;
 
 use super::proof::MAX_PROOF_WORK;
 

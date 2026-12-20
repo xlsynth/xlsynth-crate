@@ -11,11 +11,11 @@ use xlsynth_aug_opt::constant_shift_choices::{
 use xlsynth_aug_opt::cost::GateBuilderCostEvaluator;
 use xlsynth_aug_opt::ir_cost::{IrCost, ShiftChoiceCostEvaluator};
 use xlsynth_pir::IrValue;
-use xlsynth_pir::dce::get_dead_nodes;
 use xlsynth_pir::ir::{self, NodePayload, NodeRef, Type};
 use xlsynth_pir::ir_eval::eval_fn;
 use xlsynth_pir::ir_utils::{operands, push_node, remap_payload_with};
 use xlsynth_pir::ir_verify::verify_function;
+use xlsynth_pir_opt::passes::dce::get_dead_nodes;
 use xlsynth_prover::prover::types::EquivResult;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice_with_limits};
 

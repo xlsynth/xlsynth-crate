@@ -44,7 +44,7 @@ top fn main(x: bits[8] id=1) -> (bits[1], bits[1]) {{
                 .parse_and_validate_package()
                 .expect("parse/validate equality output");
             let f = pkg.get_top_fn().expect("top function");
-            let live = xlsynth_pir::dce::remove_dead_nodes(f);
+            let live = xlsynth_pir_opt::passes::dce::remove_dead_nodes(f);
             assert!(live.nodes.iter().all(|node| !matches!(
                 node.payload,
                 NodePayload::Encode { .. } | NodePayload::OneHot { .. }

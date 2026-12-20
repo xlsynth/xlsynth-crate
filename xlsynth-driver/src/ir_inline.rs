@@ -3,7 +3,9 @@
 use clap::ArgMatches;
 use std::path::PathBuf;
 use xlsynth_pir::ir_emit::GeneratedIr;
-use xlsynth_pir::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text};
+use xlsynth_pir_opt::passes::ir_inline::{
+    IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text,
+};
 
 use crate::toolchain_config::ToolchainConfig;
 

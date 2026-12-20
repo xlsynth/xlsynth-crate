@@ -5,10 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use xlsynth_pir::block_eval::{BlockEvalGraph, simplify_graph_wiring};
+use xlsynth_pir::block_eval::BlockEvalGraph;
 use xlsynth_pir::block_invoke_inline::append_callee_body;
 use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload as P, NodeRef, Package, PackageMember};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
+use xlsynth_pir_opt::passes::wiring::simplify_graph_wiring;
 
 use crate::CompilerError;
 

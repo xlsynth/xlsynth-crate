@@ -38,11 +38,11 @@ use std::collections::BTreeMap;
 
 use crate::ir_cost::IrCost;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match::{self, MatchCtx};
 use xlsynth_pir::ir_utils;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::math::ceil_log2;
 use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir_opt::ir_match::{self, MatchCtx};
 
 fn bits_width(ty: &Type) -> Option<usize> {
     match ty {
@@ -819,7 +819,7 @@ struct PredicateRewrite {
 /// has no remaining live users. Whole-function costing still checks loads.
 fn rewrite_priority_predicates(f: &mut ir::Fn) -> Option<usize> {
     let mut groups = BTreeMap::<usize, PredicateGroup>::new();
-    let dead = xlsynth_pir::dce::get_dead_nodes(f);
+    let dead = xlsynth_pir_opt::passes::dce::get_dead_nodes(f);
     let mut live = vec![true; f.nodes.len()];
     for node in dead {
         live[node.index] = false;
@@ -1081,7 +1081,8 @@ top fn main(x: bits[{input_width}] id=1) -> bits[1] {{
                             let original = package.get_top_fn().unwrap();
                             let mut rewritten = original.clone();
                             assert_eq!(rewrite_priority_predicates(&mut rewritten), Some(1));
-                            let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+                            let rewritten =
+                                xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
                             assert!(rewritten.nodes.iter().all(|node| !matches!(
                                 node.payload,
                                 NodePayload::Encode { .. } | NodePayload::OneHot { .. }
@@ -1154,7 +1155,7 @@ top fn main(x: bits[{input_width}] id=1) -> bits[1] {{
             let package = Parser::new(&source).parse_and_validate_package().unwrap();
             let mut rewritten = package.get_top_fn().unwrap().clone();
             assert_eq!(rewrite_priority_predicates(&mut rewritten), Some(1));
-            let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+            let rewritten = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
             assert!(rewritten.nodes.iter().all(|node| !matches!(
                 node.payload,
                 NodePayload::Encode { .. } | NodePayload::OneHot { .. }
@@ -1624,7 +1625,7 @@ top fn main(x: bits[8] id=1, y: bits[32] id=2) -> {result_type} {{
             // Count initially live matched roots, including the view whose
             // reduction is also rewritten and may make that view dead.
             assert_eq!(rewritten.rewrites, 3);
-            let result = xlsynth_pir::dce::remove_dead_nodes(&rewritten.function);
+            let result = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten.function);
             assert!(
                 !result
                     .nodes
@@ -1728,7 +1729,7 @@ top fn main(x: bits[8] id=1, y: bits[32] id=2) -> {result_type} {{
             let package = Parser::new(&source).parse_and_validate_package().unwrap();
             let mut rewritten = package.get_top_fn().unwrap().clone();
             assert_eq!(rewrite_priority_predicates(&mut rewritten), Some(2));
-            let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+            let rewritten = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
             assert!(
                 !rewritten
                     .nodes
@@ -1771,7 +1772,7 @@ top fn main(x: bits[8] id=1) -> (bits[4], bits[1], bits[1], bits[1]) {{
                 rewritten.nodes[retained].payload,
                 original.nodes[retained].payload
             );
-            let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+            let rewritten = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
             let remaining_encodes: Vec<_> = rewritten
                 .nodes
                 .iter()
@@ -1805,7 +1806,7 @@ top fn main(x: bits[8] id=1) -> (bits[1], bits[1], bits[4], bits[1]) {
         let package = Parser::new(source).parse_and_validate_package().unwrap();
         let mut rewritten = package.get_top_fn().unwrap().clone();
         assert_eq!(rewrite_priority_predicates(&mut rewritten), Some(2));
-        let rewritten = xlsynth_pir::dce::remove_dead_nodes(&rewritten);
+        let rewritten = xlsynth_pir_opt::passes::dce::remove_dead_nodes(&rewritten);
         let remaining_encodes: Vec<_> = rewritten
             .nodes
             .iter()

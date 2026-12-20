@@ -42,7 +42,7 @@ impl Package {
     }
 
     /// Prepare the exact emitted graph for consumers such as range analysis.
-    pub(crate) fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
+    pub fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
         prepare_members(self, format)?;
         if matches!(format, IrFormat::XlsCompatible { .. }) {
             order_xls_members(self)?;

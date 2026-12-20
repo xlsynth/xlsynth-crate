@@ -35,8 +35,6 @@ mod block_call_lowering;
 mod block_eval_graph_builder;
 mod observe;
 mod plan;
-mod wiring;
-pub use wiring::{simplify_graph_wiring, simplify_wiring};
 #[doc(hidden)]
 pub mod test_fixtures;
 

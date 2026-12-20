@@ -2,7 +2,7 @@
 
 use super::macro_utils as mu;
 use super::*;
-use xlsynth_pir::ir_match::MatchCtx;
+use xlsynth_pir_opt::ir_match::MatchCtx;
 
 /// Splits reductions over two-operand concat and merges them back.
 #[derive(Debug)]

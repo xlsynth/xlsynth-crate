@@ -16,6 +16,7 @@ members = [
     "xlsynth-pir-compiler/tests/aot-ir-test-crate",
     "xlsynth-ir-value",
     "xlsynth-pir",
+    "xlsynth-pir-opt",
     "xlsynth-bx",
     "xlsynth-bx-ls",
     "xlsynth-bx-stdlib",

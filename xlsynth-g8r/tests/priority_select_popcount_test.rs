@@ -9,11 +9,11 @@ use xlsynth_g8r::aig_sim::gate_sim::{self, Collect};
 use xlsynth_g8r::gatify::ir2gate::{GatifyOptions, gatify_prepared_fn};
 use xlsynth_pir::ir::{self, NodePayload, Type};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
-use xlsynth_pir::ir_range_info::{IrRangeInfo, NodeRangeInfo};
 use xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type;
-use xlsynth_pir::known_bits;
 use xlsynth_pir::random_inputs::generate_mixed_argument_sets_with_rng;
 use xlsynth_pir::{FnBuilder, IrBits, IrValue};
+use xlsynth_pir_opt::analysis::ir_range_info::{IrRangeInfo, NodeRangeInfo};
+use xlsynth_pir_opt::analysis::known_bits;
 
 #[derive(Clone, Copy, Debug)]
 enum Selector {

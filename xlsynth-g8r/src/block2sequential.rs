@@ -10,16 +10,16 @@ use xlsynth_pir::block_inline::{
     extract_modeled_block_hierarchy, flatten_block_hierarchy, reject_reachable_opaque_extern_blocks,
 };
 use xlsynth_pir::block_invoke_inline::BlockInvokeInliner;
-use xlsynth_pir::dce::remove_dead_nodes;
 use xlsynth_pir::ir::{
     self, Block, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef, PackageMember,
     Type,
 };
-use xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_in_place;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_utils::{get_topological, operands, remap_payload_with};
 use xlsynth_pir::ir_value_utils::flatten_ir_value_to_lsb0_bits_for_type;
 use xlsynth_pir::ir_verify;
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes;
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_in_place;
 
 use crate::aig::sequential_gate::{
     canonical_register_d_name, canonical_register_q_name, canonical_transition_name,

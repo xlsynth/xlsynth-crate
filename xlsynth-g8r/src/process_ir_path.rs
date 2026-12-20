@@ -30,8 +30,8 @@ use crate::prove_gate_fn_equiv_common::GateFormalBackend;
 use crate::prove_gate_fn_equiv_sat::DEFAULT_CADICAL_TERMINATE_LIMIT;
 use crate::use_count::get_id_to_use_count;
 use xlsynth_pir::ir;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
 use xlsynth_pir::ir_utils;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 use xlsynth_prover::prover::SolverChoice;
 
 pub use crate::gate_fn_optimize::DEFAULT_MAX_FRAIG_SIM_SAMPLES;

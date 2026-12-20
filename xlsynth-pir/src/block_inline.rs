@@ -675,7 +675,6 @@ fn prune_to_single_top_block(pkg: &mut ir::Package) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::ir_parser::Parser;
-    use crate::ir_query::{matches_node, parse_query};
 
     #[test]
     fn inlining_with_a_function_top_rejects_declaration_only_pins_before_pruning() {
@@ -992,13 +991,12 @@ top block caller(clk: clock, reset_n: bits[1], other: bits[1], data: bits[8], re
         block.output_value(block.get_output_port(name).expect("output port"))
     }
 
-    fn assert_output_matches(f: &Block, name: &str, query_text: &str) {
-        let node_ref = output_node_ref(f, name);
-        let query = parse_query(query_text)
-            .unwrap_or_else(|e| panic!("invalid query '{}': {e}", query_text));
-        if !matches_node(f, &query, node_ref) {
-            panic!("output '{}' did not match query '{}'", name, query_text);
-        }
+    fn assert_inverted_input(block: &Block, output: &str, input: &str) {
+        let node = block.get_node(output_node_ref(block, output));
+        assert_eq!(
+            node.payload,
+            NodePayload::Unop(ir::Unop::Not, block.get_input_port(input).unwrap())
+        );
     }
 
     #[test]
@@ -1020,7 +1018,10 @@ top block top(a: bits[1], y: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y", "input_port(name=\"a\")");
+        assert_eq!(
+            output_node_ref(block, "y"),
+            block.get_input_port("a").unwrap()
+        );
     }
 
     #[test]
@@ -1051,7 +1052,7 @@ top block top(a: bits[1], y: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y", "a");
     }
 
     #[test]
@@ -1086,8 +1087,8 @@ top block top(a: bits[1], y0: bits[1], y1: bits[1]) {
         let block = pkg.get_block("top").unwrap();
         assert!(block.instantiations.is_empty());
         assert_no_instantiation_nodes(block);
-        assert_output_matches(block, "y0", "not(input_port(name=\"a\"))");
-        assert_output_matches(block, "y1", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y0", "a");
+        assert_inverted_input(block, "y1", "a");
     }
 
     #[test]
@@ -1131,7 +1132,7 @@ top block top(a: bits[1], y: bits[1]) {
             assert_no_instantiation_nodes(block);
         }
         let block = pkg.get_block("top").unwrap();
-        assert_output_matches(block, "y", "not(input_port(name=\"a\"))");
+        assert_inverted_input(block, "y", "a");
     }
 
     #[test]
@@ -1164,11 +1165,14 @@ top block top(clk: clock, a: bits[1], y: bits[1]) {
             block.registers.iter().any(|r| r.name == "u0__r"),
             "expected inlined register name"
         );
-        assert_output_matches(
-            block,
-            "y",
-            "and(input_port(name=\"a\"), register_read(register=\"u0__r\"))",
-        );
+        let output = block.get_node(output_node_ref(block, "y"));
+        let NodePayload::Nary(ir::NaryOp::And, args) = &output.payload else {
+            panic!("expected and, got {output:?}");
+        };
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], block.get_input_port("a").unwrap());
+        assert!(matches!(&block.get_node(args[1]).payload,
+            NodePayload::RegisterRead { register } if register == "u0__r"));
     }
 
     #[test]

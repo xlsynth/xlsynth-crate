@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match::{self, MatchCtx};
+use xlsynth_pir_opt::ir_match::{self, MatchCtx};
 
 /// A single-use shift cone whose observed source windows are short prefixes.
 struct Window {

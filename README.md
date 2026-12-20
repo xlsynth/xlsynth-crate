@@ -57,7 +57,9 @@ The `xlsynth` crate builds on top of the shared library `libxls.{so,dylib}` rele
 - `sample-usage`: demonstrates use of the APIs provided by the `xlsynth` crate
 - `xlsynth-estimator`: Rust implementation of the XLS IR operation-level delay estimation
   methodology
-- `xlsynth-pir`: Rust IR representation, parsing, matching, analysis, and manipulation
+- `xlsynth-pir` defines, parses, verifies and evaluates Rust IR graphs
+- [`xlsynth-pir-opt`](xlsynth-pir-opt/README.md) provides PIR analyses, pattern
+  matching and optimization passes
 - [`xlsynth-pir-compiler`](xlsynth-pir-compiler/README.md) compiles PIR functions
   and synchronous blocks to native code using Cranelift.
 - [`xlsynth-bx`](xlsynth-bx/README.md): parser, type checker, and XLS block IR

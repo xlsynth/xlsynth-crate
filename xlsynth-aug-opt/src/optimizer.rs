@@ -27,13 +27,13 @@ use crate::ir_cost::ShiftChoiceCostEvaluator;
 use crate::split_adder::rewrite_split_adders;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir::{self, Binop, IrFormat, NaryOp, NodePayload, NodeRef, Type, Unop};
-use xlsynth_pir::ir_match::{MatchCtx, any, exact};
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils;
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::ir_verify::verify_package;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::ir_match::{MatchCtx, any, exact};
 
 /// Chooses PIR rewrites alone or their composition with the upstream optimizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
