@@ -1080,8 +1080,8 @@ jobs:
 
       - name: Install benchmark build dependencies
         run: |
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" update
-          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" install --no-install-recommends cmake libclang-dev libz3-dev z3
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only update
+          sudo bash "${GITHUB_WORKSPACE}/scripts/ci_apt_retry.sh" --ubuntu-only install --no-install-recommends cmake libclang-dev libz3-dev z3
 
       - name: Install protobuf compiler
         uses: ./.github/actions/setup-protoc
