@@ -2433,6 +2433,53 @@ fn f(x: bits[129] id=1, y: bits[129] id=2, c: bits[1] id=3) -> (bits[129], bits[
     );
 }
 
+/// Padding a scalar to two limbs should only write the scalar and a zero.
+#[test]
+fn wide_concat_skips_literal_zero_padding_and_stores_each_limb_once() {
+    let ir = r#"package test
+
+fn f(x: bits[32] id=1) -> bits[128] {
+  pad: bits[96] = literal(value=0, id=2)
+  ret result: bits[128] = concat(pad, x, id=3)
+}
+"#;
+    assert_matches_evaluator(ir, &[vec![bits(32, 0xcafe_babe)]]);
+    let package = Parser::new(ir).parse_and_validate_package().unwrap();
+    let clif = lower_to_clif(package.get_fn("f").unwrap()).unwrap();
+    let function = clif.entry_function();
+    let mut stores = 0;
+    for block in function.layout.blocks() {
+        for inst in function.layout.block_insts(block) {
+            let opcode = function.dfg.insts[inst].opcode();
+            assert_ne!(opcode, Opcode::Bor, "zero padding should require no merges");
+            if opcode == Opcode::Store {
+                stores += 1;
+            }
+        }
+    }
+    assert_eq!(stores, 2);
+}
+
+#[test]
+fn wide_concat_carries_unaligned_limbs_across_fields() {
+    assert_matches_evaluator(
+        r#"package test
+
+fn f(hi: bits[129] id=1, mid: bits[64] id=2, empty: bits[0] id=3, a: bits[33] id=4, b: bits[31] id=5) -> bits[353] {
+  pad: bits[96] = literal(value=0, id=6)
+  ret result: bits[353] = concat(hi, mid, pad, a, empty, b, id=7)
+}
+"#,
+        &[vec![
+            wide_bits("bits[129]:0x1_0123_4567_89ab_cdef_fedc_ba98_7654_3210"),
+            bits(64, 0xdead_beef_0123_4567),
+            bits(0, 0),
+            bits(33, 0x1_1234_5678),
+            bits(31, 0x7654_3210),
+        ]],
+    );
+}
+
 #[test]
 fn wide_runtime_backed_operations_match_evaluator() {
     assert_matches_evaluator(
