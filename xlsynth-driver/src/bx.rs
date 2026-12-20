@@ -22,7 +22,7 @@ use xlsynth_bx::{
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
 use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_lean::block;
-use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_package;
+use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
 use xlsynth_pir::ir_parser::parse_xls_ir_package;
 use xlsynth_pir::ir_utils::is_valid_package_name;
@@ -759,7 +759,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
         sidecars.check_inputs(&imports)?;
         (compiled.package, compiled.source_ranges)
     };
-    let package = inline_block_invokes_in_package(package).map_err(anyhow::Error::msg)?;
+    let package = eliminate_false_block_cycles(package).map_err(anyhow::Error::msg)?;
     // Capture the catalog before emission consumes the package. Do not
     // write either sidecar until the requested IR format has succeeded.
     let validity_output = if let Some(path) = sidecars.validity {

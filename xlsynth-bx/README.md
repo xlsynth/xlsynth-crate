@@ -1900,7 +1900,7 @@ If an imported function requires an implicit token, BX reports the DSLX call pat
 
 BX can follow a direct helper call in the body of a counted loop over a nonempty literal range, such as `for (_, acc) in u32:0..u32:1 { leaf::checked(acc) }(x)`. If the body branches between helpers, the range might be empty, or the initializer could introduce an earlier effect, BX reports the call path it can verify.
 
-Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. When writing block IR, `bx2ir` inlines calls in block bodies, including nested calls, and retains the function definitions. Rust callers can prepare the selected hierarchy for RTL with `xlsynth_codegen::inline_invokes_for_codegen`. This expands loops in imported helpers such as `std::popcount`.
+Lowering emits an ordinary IR `invoke` and includes the specialized function and its callees. `bx2ir` keeps calls and function definitions in the emitted package. It expands calls and simplifies tuple reads on feedback paths when needed for whole-node scheduling. Rust callers can prepare the selected hierarchy for RTL with `xlsynth_codegen::inline_invokes_for_codegen`. This expands loops in imported helpers such as `std::popcount`.
 
 ## Clocked blocks
 
@@ -2743,7 +2743,12 @@ Repeated references to the same wire reuse its layout.
 
 The [pipeline fixture](tests/fixtures/mul_add.bx) exercises two stages, a separately compiled DSLX multiplier, and load enables.
 
-Hierarchy checks use the dependencies in the emitted IR. An `invoke` depends on its arguments, for example, so feedback that relies on a callee ignoring one of its arguments can be rejected. Put the register boundary on the feedback path explicitly.
+Hierarchy checks follow tuple fields and ordinary function results through
+block instances. For example, a child can return its current register value
+and compute its next register value in the same function. Feeding the current
+value back to the child is legal if the selected result is independent of
+that input. `bx2ir` exposes that independence for consumers that schedule
+an entire `invoke` at once. A genuine combinational cycle is an error.
 
 BX limits each scalar to 1,000,000 bits and each array dimension to
 2,147,483,647 elements. DSLX enforces the array limit when unifying separate

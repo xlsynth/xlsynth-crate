@@ -28,9 +28,7 @@ fn run_block2fn(
         tie_input_ports: tie_map,
         drop_output_ports: drop_set,
     };
-    block_ir_to_fn(block_ir, &opts)
-        .expect("block2fn should succeed")
-        .function
+    block_ir_to_fn(block_ir, &opts).expect("block2fn should succeed")
 }
 
 fn assert_return_matches(f: &crate::ir::Fn, query_text: &str) {

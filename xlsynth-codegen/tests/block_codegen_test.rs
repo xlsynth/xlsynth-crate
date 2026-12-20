@@ -226,8 +226,8 @@ fn inout_projection_checks_only_the_selected_hierarchy() {
             .contains("ext_inout_net")
     );
     package.set_top_block("listener").unwrap();
-    let result = xlsynth_pir::block2fn::block_package_to_fn(&package, &options).unwrap();
-    assert_eq!(result.function.params.len(), 1);
+    let function = xlsynth_pir::block2fn::block_package_to_fn(&package, &options).unwrap();
+    assert_eq!(function.params.len(), 1);
 }
 
 #[test]

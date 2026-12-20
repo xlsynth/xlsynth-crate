@@ -5,7 +5,7 @@
 
 #![allow(unused)]
 
-use std::collections::{BTreeMap, HashMap, hash_map::OccupiedError};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::OccupiedError};
 
 use crate::{IrFormatPreference, IrValue};
 
@@ -1051,9 +1051,9 @@ pub struct Node {
 
 impl Node {
     /// Replaces an operator, preserving its ID, source positions and any
-    /// user-assigned name. Explicit operator.<id> names follow the new
+    /// user-assigned name. Explicit `operator.<id>` names follow the new
     /// operator.
-    pub(crate) fn replace_payload(&mut self, replacement: NodePayload) {
+    pub fn replace_payload(&mut self, replacement: NodePayload) {
         if self
             .name
             .as_deref()
@@ -1276,6 +1276,31 @@ pub struct NodeGraph {
 }
 
 impl NodeGraph {
+    /// Collects node, port and label names that must remain unique when
+    /// inlining.
+    pub(crate) fn occupied_node_names(&self) -> HashSet<String> {
+        let mut names: HashSet<_> = self
+            .nodes
+            .iter()
+            .filter_map(|node| node.name.clone())
+            .collect();
+        for node in &self.nodes {
+            match &node.payload {
+                NodePayload::InputPort { name, .. }
+                | NodePayload::ExtInoutPort { name, .. }
+                | NodePayload::OutputPort { name, .. }
+                | NodePayload::Assert { label: name, .. }
+                | NodePayload::Cover { label: name, .. } => {
+                    names.insert(name.clone());
+                }
+                _ => {
+                    // Other operations have no additional module-scoped names.
+                }
+            }
+        }
+        names
+    }
+
     /// Rejects resolved pin operations before a consumer projects the graph to
     /// two-state values.
     pub fn reject_inouts(&self, backend: &str) -> Result<(), String> {

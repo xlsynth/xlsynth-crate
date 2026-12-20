@@ -2,9 +2,9 @@
 
 //! Package-context portions of PIR verification.
 
-use crate::ir_builder::block_cycles::BlockHierarchy;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{
     self, Binop, Block, BlockPort, BlockProvenance, BlockProvenanceKind, Fn, InstantiationKind,
     MemberType, NaryOp, NodeGraph, NodePayload, NodeRef, OpaqueExternPort, OpaqueExternPortKind,

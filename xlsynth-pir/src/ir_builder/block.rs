@@ -5,9 +5,9 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::block_cycles::BlockHierarchy;
 use super::{BValue, Builder, BuilderError, check_name, check_package_name, checked_flat_width};
 use crate::IrValue;
+use crate::block_cycles::BlockHierarchy;
 use crate::ir::{
     self, Block, BlockPort, BlockReset, Instantiation, InstantiationKind, NodePayload, NodeRef,
     OpaqueExternPort, OpaqueExternPortKind, Package, PackageMember, Register, Type, Unop,

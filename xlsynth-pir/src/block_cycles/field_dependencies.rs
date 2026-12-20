@@ -9,22 +9,27 @@ use crate::ir::{self, NodePayload, NodeRef, Unop};
 use crate::ir_utils::operands;
 
 /// A node or formal parameter and the tuple indices selected from it.
-/// Store the outermost index last so tuple construction can consume it.
+/// An empty path selects the entire value.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub(super) struct Projection {
-    pub(super) index: usize,
-    pub(super) fields: Vec<usize>,
+pub struct Projection {
+    /// A graph node index for an operand, or a zero-based parameter ordinal
+    /// for a result of [`FunctionDependencies::parameters`].
+    pub index: usize,
+    /// Tuple indices from innermost to outermost. For `x.0.1` this is `[1, 0]`.
+    pub fields: Vec<usize>,
 }
 
 impl Projection {
-    pub(super) fn whole(node: NodeRef) -> Self {
+    /// Select the entire node value.
+    pub fn whole(node: NodeRef) -> Self {
         Self {
             index: node.index,
             fields: Vec::new(),
         }
     }
 
-    pub(super) fn at(node: NodeRef, fields: &[usize]) -> Self {
+    /// Select a tuple field using the same order as [`Self::fields`].
+    pub fn at(node: NodeRef, fields: &[usize]) -> Self {
         Self {
             index: node.index,
             fields: fields.to_vec(),
@@ -34,7 +39,7 @@ impl Projection {
 
 /// Memoizes the formal parameters and fields used by each demanded return
 /// projection. The caller substitutes its own operands at each invoke site.
-pub(super) struct FunctionDependencies<'a, 'p> {
+pub struct FunctionDependencies<'a, 'p> {
     get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>,
     functions: HashMap<&'p str, FunctionSummary>,
 }
@@ -77,21 +82,27 @@ enum DependencyStep<'p> {
 }
 
 impl<'a, 'p> FunctionDependencies<'a, 'p> {
-    pub(super) fn new(get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>) -> Self {
+    /// Resolve calls against one verified package. Function names must
+    /// identify the same definitions for the lifetime of the cache.
+    pub fn new(get_fn: &'a dyn Fn(&str) -> Option<&'p ir::Fn>) -> Self {
         Self {
             get_fn,
             functions: HashMap::new(),
         }
     }
 
-    /// Ordered parameter projections for a concrete function's result. The
-    /// same order determines both a restricted signature and its arguments.
-    pub(super) fn parameters(
+    /// Which parameters and fields does the selected result depend on?
+    /// Supply a concrete function from the same package as the lookup.
+    /// The returned indices are parameter ordinals in signature order.
+    pub fn parameters(
         &mut self,
         function: &'p ir::Fn,
         fields: &[usize],
     ) -> Result<&[Projection], BuilderError> {
         let name = function.name.as_str();
+        if function.ffi_proto().is_some() {
+            return Err(invalid(format!("cannot project foreign function '{name}'")));
+        }
         if !self
             .functions
             .get(name)
@@ -119,9 +130,11 @@ impl<'a, 'p> FunctionDependencies<'a, 'p> {
         Ok(params)
     }
 
-    /// Follows a projection through structural operations. Other operations
-    /// keep their ordinary dependencies on the complete operand values.
-    pub(super) fn dependencies(
+    /// Return the operand projections needed for one node or tuple field.
+    /// Supply the node's index and payload from the same graph. Result
+    /// indices refer to nodes of that graph, including for function calls.
+    /// Foreign functions conservatively depend on all arguments.
+    pub fn dependencies(
         &mut self,
         index: usize,
         fields: &[usize],
@@ -281,6 +294,36 @@ mod tests {
 
     use super::{FunctionDependencies, Projection};
     use crate::ir_parser::Parser;
+
+    #[test]
+    fn foreign_body_cannot_narrow_cached_dependencies() {
+        let source = r#"package foreign
+#[ffi_proto("code_template: 'assign {return} = {x} ^ {y};'")]
+fn external(x: bits[1] id=1, y: bits[1] id=2) -> bits[1] {
+  ret first: bits[1] = identity(x, id=3)
+}
+top fn caller(a: bits[1] id=4, b: bits[1] id=5) -> bits[1] {
+  ret result: bits[1] = invoke(a, b, to_apply=external, id=6)
+}
+"#;
+        let package = Parser::new(source).parse_and_verify_package().unwrap();
+        let get_fn = |name: &str| package.get_fn(name);
+        let mut analysis = FunctionDependencies::new(&get_fn);
+        let external = package.get_fn("external").unwrap();
+        assert!(analysis.parameters(external, &[]).is_err());
+
+        let caller = package.get_top_fn().unwrap();
+        let result = caller.ret_node_ref.unwrap();
+        assert_eq!(
+            analysis
+                .dependencies(result.index, &[], &caller.get_node(result).payload)
+                .unwrap(),
+            [
+                Projection::whole(caller.params[0]),
+                Projection::whole(caller.params[1])
+            ]
+        );
+    }
 
     #[test]
     fn deep_call_chain_preserves_selected_argument() {

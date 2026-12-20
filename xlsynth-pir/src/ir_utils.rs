@@ -521,10 +521,6 @@ where
 {
     let n = graph.nodes.len();
     let mut dependencies = vec![Vec::new(); n];
-    let mut users = vec![Vec::new(); n];
-
-    // Record both directions once. Kosaraju's algorithm walks dependencies
-    // first, then walks these edges backwards to collect each component.
     for (index, node) in graph.nodes.iter().enumerate() {
         let node_ref = NodeRef { index };
         for dependency in operands(&node.payload)
@@ -538,7 +534,18 @@ where
                 });
             }
             dependencies[index].push(dependency.index);
-            users[dependency.index].push(index);
+        }
+    }
+    Ok(sccs_from_dependencies(&dependencies))
+}
+
+/// Kosaraju's algorithm on validated edges, including implicit block wiring.
+pub(crate) fn sccs_from_dependencies(dependencies: &[Vec<usize>]) -> Vec<Scc> {
+    let n = dependencies.len();
+    let mut users = vec![Vec::new(); n];
+    for (index, inputs) in dependencies.iter().enumerate() {
+        for &input in inputs {
+            users[input].push(index);
         }
     }
 
@@ -590,7 +597,7 @@ where
 
     // The reverse-graph walk discovers users before dependencies.
     components.reverse();
-    Ok(components)
+    components
 }
 
 /// Applies [`get_topological`]'s ordering to a standalone node list.

@@ -485,7 +485,6 @@ struct PlannedFunction<'a> {
 /// Package-reachable lowering work shared by JIT and AOT compilation.
 struct PlannedFunctions<'a> {
     function_names: Vec<String>,
-    function_param_layouts: HashMap<String, Vec<NativeValueLayout>>,
     plans: HashMap<String, PlannedFunction<'a>>,
     metadata: CompiledFunctionMetadata,
     scratch_byte_count: usize,
@@ -1184,28 +1183,19 @@ fn plan_reachable_functions<'a>(
         postorder: function_names,
         checked_targets,
     } = reachable_call_graph(package, top)?;
-    let function_param_layouts = function_names
-        .iter()
-        .map(|function_name| {
-            let function = resolve_function(package, top, function_name)?;
-            let param_layouts = function.param_layouts()?;
-            Ok((function_name.clone(), param_layouts))
-        })
-        .collect::<Result<HashMap<_, _>, CompilerError>>()?;
     let mut scratch_byte_count = 0usize;
     let mut scratch_alignment = 1usize;
     let mut plans = HashMap::new();
     let mut metadata = CompiledFunctionMetadata::default();
     for function_name in &function_names {
         let function = resolve_function(package, top, function_name)?;
-        let param_layouts = function_param_layouts[function_name].clone();
+        let param_layouts = function.param_layouts()?;
         let result_layout = function.result_layout()?;
         let order = reachable_scheduled_order(function, schedule)?;
         for node_ref in &order {
             NativeValueLayout::from_type(&function.get_node(*node_ref).ty)?;
         }
-        let mut scratch_plan =
-            ScratchPlan::for_function(function, &order, &function_param_layouts, &plans)?;
+        let mut scratch_plan = ScratchPlan::for_function(function, &order, &plans)?;
         scratch_byte_count = align_up(scratch_byte_count, scratch_plan.alignment)?;
         let scratch_base = scratch_byte_count;
         scratch_byte_count = scratch_byte_count
@@ -1232,7 +1222,6 @@ fn plan_reachable_functions<'a>(
     }
     Ok(PlannedFunctions {
         function_names,
-        function_param_layouts,
         plans,
         metadata,
         scratch_byte_count,
@@ -2000,7 +1989,6 @@ impl ScratchPlan {
     fn for_function(
         body: Body<'_>,
         order: &[NodeRef],
-        function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
         callees: &HashMap<String, PlannedFunction<'_>>,
     ) -> Result<Self, CompilerError> {
         let function = &*body;
@@ -2160,12 +2148,7 @@ impl ScratchPlan {
             else {
                 continue;
             };
-            let body_param_layouts = function_param_layouts.get(body).ok_or_else(|| {
-                CompilerError::InvalidFunction(format!(
-                    "counted_for body '{body}' has no compiled parameter layouts"
-                ))
-            })?;
-            let induction_layout = body_param_layouts.first().ok_or_else(|| {
+            let induction_layout = callees[body].param_layouts.first().ok_or_else(|| {
                 CompilerError::InvalidFunction(format!(
                     "counted_for body '{body}' has no induction parameter"
                 ))
@@ -3153,7 +3136,6 @@ fn lower_function(
     let scratch_plan = &plan.scratch_plan;
     let event_sites = &plan.event_sites;
     let function = &*body;
-    let function_param_layouts = &planned.function_param_layouts;
     let config = module.target_config();
     let pointer_type = config.pointer_type();
     let entry = builder.create_block();
@@ -3422,7 +3404,7 @@ fn lower_function(
                 scratch_pointer,
                 execution_context,
                 scratch_plan,
-                function_param_layouts,
+                &planned.plans[body].param_layouts[0],
                 function_targets,
                 pointer_type,
             )?,
@@ -4541,7 +4523,7 @@ fn lower_counted_for(
     scratch_pointer: Value,
     execution_context: Value,
     scratch_plan: &ScratchPlan,
-    function_param_layouts: &HashMap<String, Vec<NativeValueLayout>>,
+    induction_layout: &NativeValueLayout,
     function_targets: &HashMap<String, FuncRef>,
     pointer_type: ClifType,
 ) -> Result<ComputedValue, CompilerError> {
@@ -4557,12 +4539,6 @@ fn lower_counted_for(
                 function.get_node(node_ref).text_id
             ))
         })?;
-    let body_param_layouts = function_param_layouts.get(body).ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("missing counted_for body layouts for '{body}'"))
-    })?;
-    let induction_layout = body_param_layouts.first().ok_or_else(|| {
-        CompilerError::InvalidFunction(format!("counted_for body '{body}' has no induction input"))
-    })?;
     let inputs_pointer = pointer_at_offset(builder, scratch_pointer, plan.pointer_array_offset);
     let induction_pointer = plan
         .induction_offset
@@ -4817,36 +4793,20 @@ fn lower_trace_operand_pointers(
     let pointer_array = pointer_at_offset(builder, scratch_pointer, plan.pointer_array_offset);
     for (index, operand) in operands.iter().enumerate() {
         let layout = NativeValueLayout::from_type(&function.get_node(*operand).ty)?;
-        let pointer = match computed_value_for(values, *operand)? {
-            ComputedValue::Scalar(value) => {
-                let offset = plan.scalar_operand_offsets[index].ok_or_else(|| {
-                    CompilerError::InvalidFunction("missing trace scalar scratch allocation".into())
-                })?;
-                let pointer = pointer_at_offset(builder, scratch_pointer, offset);
-                store_value_to_storage(builder, pointer, ComputedValue::Scalar(value), &layout)?;
-                pointer
-            }
-            ComputedValue::ScalarAddress {
-                pointer, offset, ..
-            } => pointer_at_offset(builder, pointer, offset),
-            ComputedValue::ScalarArrayIndex(value) => {
-                let value = materialize_scalar(builder, ComputedValue::ScalarArrayIndex(value))?;
-                let offset = plan.scalar_operand_offsets[index].ok_or_else(|| {
-                    CompilerError::InvalidFunction("missing trace scalar scratch allocation".into())
-                })?;
-                let pointer = pointer_at_offset(builder, scratch_pointer, offset);
-                store_value_to_storage(builder, pointer, ComputedValue::Scalar(value), &layout)?;
-                pointer
-            }
-            ComputedValue::Address(pointer) => pointer,
-            ComputedValue::ZeroSizedBits => builder.ins().iconst(pointer_type, 0),
-            ComputedValue::ZeroSized => builder.ins().iconst(pointer_type, 0),
-            ComputedValue::BlockResults(_) => {
-                return Err(CompilerError::InvalidFunction(
-                    "block results must be projected before tracing".into(),
-                ));
-            }
-        };
+        let offset = plan.scalar_operand_offsets[index];
+        if layout.as_scalar().is_some() && offset.is_none() {
+            return Err(CompilerError::InvalidFunction(
+                "missing trace scalar scratch allocation".into(),
+            ));
+        }
+        let pointer = invoke_operand_pointer(
+            builder,
+            computed_value_for(values, *operand)?,
+            &layout,
+            offset,
+            scratch_pointer,
+            pointer_type,
+        )?;
         builder.ins().store(
             MemFlags::new(),
             pointer,
