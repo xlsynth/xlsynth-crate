@@ -160,6 +160,23 @@ impl IrRangeInfo {
         false
     }
 
+    /// Analyze the named PIR function in an XLS-compatible package.
+    ///
+    /// The caller chooses how to lower extensions. The emitted text must
+    /// preserve the function name and the text IDs of its analyzed nodes.
+    pub fn from_xls_ir_text(ir_text: &str, f: &ir::Fn) -> Result<Arc<Self>, String> {
+        let mut package = xlsynth::IrPackage::parse_ir(ir_text, None)
+            .map_err(|e| format!("xlsynth parse_ir failed: {e}"))?;
+        package
+            .set_top_by_name(&f.name)
+            .map_err(|e| format!("xlsynth set_top_by_name('{}') failed: {e}", f.name))?;
+        let analysis = package
+            .create_ir_analysis()
+            .map_err(|e| format!("xlsynth create_ir_analysis failed: {e}"))?;
+        Self::build_from_analysis(&analysis, f)
+            .map_err(|e| format!("building IrRangeInfo failed: {e}"))
+    }
+
     /// Builds `IrRangeInfo` for a PIR function by querying libxls analysis for
     /// every node `text_id`.
     pub fn build_from_analysis(analysis: &IrAnalysis, f: &ir::Fn) -> Result<Arc<Self>, String> {
@@ -252,5 +269,33 @@ impl IrRangeInfo {
         }
 
         Ok(Arc::new(Self { by_text_id }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn xls_range_info_uses_requested_function_instead_of_package_top() {
+        let text = r#"package ranges
+
+top fn main(x: bits[8] id=1) -> bits[8] {
+  ret out: bits[8] = identity(x, id=2)
+}
+
+fn masked(x: bits[8] id=3) -> bits[8] {
+  mask: bits[8] = literal(value=15, id=4)
+  ret out: bits[8] = and(x, mask, id=5)
+}
+"#;
+        let package = Parser::new(text).parse_and_validate_package().unwrap();
+        let masked = package.get_fn("masked").unwrap();
+        let ranges = IrRangeInfo::from_xls_ir_text(text, masked).unwrap();
+        assert_eq!(
+            ranges.unsigned_max(5),
+            Some(&IrBits::make_ubits(8, 15).unwrap())
+        );
     }
 }

@@ -203,21 +203,10 @@ pub fn prepare_ir_for_gatify_from_ir_text(
         .get_fn(&top_fn_name)
         .ok_or_else(|| format!("PIR package has no function named '{top_fn_name}'"))?;
 
-    // Parse with xlsynth for libxls analysis.
     let lowered_ir_text = pir_package
         .emit_ir(IrFormat::XLS_COMPATIBLE)
         .map_err(|e| format!("XLS-compatible IR emission failed: {e}"))?;
-    let mut xlsynth_package = xlsynth::IrPackage::parse_ir(&lowered_ir_text, None)
-        .map_err(|e| format!("xlsynth parse_ir failed: {e}"))?;
-    xlsynth_package
-        .set_top_by_name(&top_fn_name)
-        .map_err(|e| format!("xlsynth set_top_by_name('{top_fn_name}') failed: {e}"))?;
-    let analysis = xlsynth_package
-        .create_ir_analysis()
-        .map_err(|e| format!("xlsynth create_ir_analysis failed: {e}"))?;
-
-    let range_info = IrRangeInfo::build_from_analysis(&analysis, pir_fn)
-        .map_err(|e| format!("building IrRangeInfo failed: {e}"))?;
+    let range_info = IrRangeInfo::from_xls_ir_text(&lowered_ir_text, pir_fn)?;
 
     Ok(PreparedIrForGatify {
         pir_package,

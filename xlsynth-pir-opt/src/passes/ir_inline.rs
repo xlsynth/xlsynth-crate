@@ -11,8 +11,8 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{MemberType, NodePayload, PackageMember};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_verify;
 

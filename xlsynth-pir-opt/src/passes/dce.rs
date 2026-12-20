@@ -4,8 +4,8 @@
 
 use std::collections::HashSet;
 
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::{direct_function_references, is_observable_effect_root};
 use xlsynth_pir::live_graph::{compact_function, live_function_nodes};
 

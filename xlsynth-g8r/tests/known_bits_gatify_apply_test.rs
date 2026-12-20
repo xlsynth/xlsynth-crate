@@ -12,11 +12,7 @@ fn build_pir_fn_and_range_info(ir_text: &str, top: &str) -> (ir::Fn, Arc<IrRange
     let pir_package = pir_parser.parse_and_validate_package().unwrap();
     let pir_fn = pir_package.get_fn(top).unwrap().clone();
 
-    let mut xlsynth_package = xlsynth::IrPackage::parse_ir(ir_text, None).unwrap();
-    xlsynth_package.set_top_by_name(top).unwrap();
-    let analysis = xlsynth_package.create_ir_analysis().unwrap();
-    let range_info = IrRangeInfo::build_from_analysis(&analysis, &pir_fn).unwrap();
-
+    let range_info = IrRangeInfo::from_xls_ir_text(ir_text, &pir_fn).unwrap();
     (pir_fn, range_info)
 }
 

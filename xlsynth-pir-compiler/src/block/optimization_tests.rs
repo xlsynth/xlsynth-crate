@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalPlan, BlockEvaluator, RegisterInit};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir_parser::Parser;
 
 use super::CompiledBlock;

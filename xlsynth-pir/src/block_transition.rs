@@ -35,7 +35,7 @@ pub struct TransitionReset {
 /// state. Each field retains its IR type, including aggregate and empty values.
 /// Evaluate calls in the original package with
 /// [`crate::ir_eval::eval_fn_in_package`]. For symbolic execution or IR
-/// serialization, [`crate::ir_inline::package_with_reachable_callees`] builds
+/// serialization, [`crate::call_graph::package_with_reachable_callees`] builds
 /// a standalone package containing the transition and its callees.
 #[derive(Debug, Clone)]
 pub struct BlockTransition {
@@ -259,8 +259,8 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
 #[cfg(test)]
 mod tests {
     use crate::IrValue;
+    use crate::call_graph::package_with_reachable_callees;
     use crate::ir_eval::{FnEvalResult, eval_fn_in_package};
-    use crate::ir_inline::package_with_reachable_callees;
     use crate::ir_parser::Parser;
 
     use super::*;

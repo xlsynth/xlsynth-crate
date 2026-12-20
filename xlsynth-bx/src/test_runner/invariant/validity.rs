@@ -16,10 +16,10 @@ use std::path::Path;
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::{BlockTransition, TransitionPort};
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{Package, Register, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, FunctionBatch, InvokeSignature};
 use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::validity::{self, SignalKind, SignalPath, ValidityRule};
 
 const COPIES: [&str; 2] = ["left", "right"];

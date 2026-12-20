@@ -3021,10 +3021,7 @@ top fn cone(x: bits[8] id=1, y: bits[8] id=2) -> bits[1] {
         let pkg = parser.parse_and_validate_package().unwrap();
         let f = pkg.get_top_fn().unwrap();
 
-        let mut xlsynth_pkg = xlsynth::IrPackage::parse_ir(ir_text, None).unwrap();
-        xlsynth_pkg.set_top_by_name("cone").unwrap();
-        let analysis = xlsynth_pkg.create_ir_analysis().unwrap();
-        let range_info = IrRangeInfo::build_from_analysis(&analysis, f).unwrap();
+        let range_info = IrRangeInfo::from_xls_ir_text(ir_text, f).unwrap();
 
         let optimized = prep_for_gatify(
             f,
@@ -3082,10 +3079,7 @@ top fn cone(p0: bits[9] id=1, p1: bits[9] id=2) -> bits[1] {
 
         // Build range info from libxls analysis on the same text (no
         // extensions).
-        let mut xlsynth_pkg = xlsynth::IrPackage::parse_ir(ir_text, None).unwrap();
-        xlsynth_pkg.set_top_by_name("cone").unwrap();
-        let analysis = xlsynth_pkg.create_ir_analysis().unwrap();
-        let range_info = IrRangeInfo::build_from_analysis(&analysis, pir_fn).unwrap();
+        let range_info = IrRangeInfo::from_xls_ir_text(ir_text, pir_fn).unwrap();
 
         let optimized = prep_for_gatify(
             pir_fn,

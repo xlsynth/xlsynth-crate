@@ -11,10 +11,8 @@ use xlsynth_pir::ir::{self, NodePayload, NodeRef, Type};
 use xlsynth_pir::ir_eval::eval_fn;
 use xlsynth_pir::ir_utils::{operands, push_node, remap_payload_with};
 use xlsynth_pir::ir_verify::verify_function;
-use xlsynth_pir_opt::ir_cost::{IrCost, ShiftChoiceCostEvaluator};
-use xlsynth_pir_opt::passes::constant_shift_choices::{
-    ShiftChoiceCostGraph, rewrite_constant_shift_choices_with_evaluator,
-};
+use xlsynth_pir_opt::ir_cost::{IrCost, IrRegion, RegionCostEvaluator};
+use xlsynth_pir_opt::passes::constant_shift_choices::rewrite_constant_shift_choices_with_evaluator;
 use xlsynth_pir_opt::passes::dce::get_dead_nodes;
 use xlsynth_prover::prover::types::EquivResult;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice_with_limits};
@@ -136,8 +134,8 @@ fn check_retained_outputs(
 }
 
 /// Checks the advertised cut and copies only its explicitly listed nodes.
-fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> {
-    let source = graph.function();
+fn snapshot(graph: &IrRegion<'_>) -> Result<RegionSnapshot, String> {
+    let source = graph.function;
     let mut function = ir::Fn {
         graph: ir::NodeGraph::new("cost_region"),
         params: Vec::new(),
@@ -145,7 +143,7 @@ fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> 
         ret_node_ref: None,
     };
     let mut mapping = HashMap::new();
-    for (index, &input) in graph.inputs().iter().enumerate() {
+    for (index, &input) in graph.inputs.iter().enumerate() {
         let node = source
             .nodes
             .get(input.index)
@@ -157,7 +155,7 @@ fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> 
             return Err("duplicate boundary input".to_string());
         }
     }
-    for &reference in graph.nodes() {
+    for &reference in graph.nodes {
         let node = source
             .nodes
             .get(reference.index)
@@ -174,11 +172,11 @@ fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> 
             return Err("duplicate interior node or overlap with boundary".to_string());
         }
     }
-    if graph.outputs().is_empty() {
+    if graph.outputs.is_empty() {
         return Err("cost graph has no primary result".to_string());
     }
     let outputs = graph
-        .outputs()
+        .outputs
         .iter()
         .map(|output| {
             mapping
@@ -188,9 +186,9 @@ fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> 
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let interior: HashSet<_> = graph.nodes().iter().copied().collect();
+    let interior: HashSet<_> = graph.nodes.iter().copied().collect();
     let mut reachable = HashSet::new();
-    let mut pending = graph.outputs().to_vec();
+    let mut pending = graph.outputs.to_vec();
     while let Some(reference) = pending.pop() {
         if interior.contains(&reference) && reachable.insert(reference) {
             pending.extend(operands(&source.get_node(reference).payload));
@@ -214,8 +212,8 @@ fn snapshot(graph: &ShiftChoiceCostGraph<'_>) -> Result<RegionSnapshot, String> 
     verify_function(&function).map_err(|error| format!("invalid materialized region: {error}"))?;
     Ok(RegionSnapshot {
         function,
-        inputs: graph.inputs().to_vec(),
-        retained_outputs: graph.outputs()[1..].to_vec(),
+        inputs: graph.inputs.to_vec(),
+        retained_outputs: graph.outputs[1..].to_vec(),
     })
 }
 
@@ -326,7 +324,7 @@ impl RecordingEvaluator {
 
     /// Checks completed pairs even if their cost will reject or abort the
     /// rewrite.
-    fn record(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
+    fn record(&mut self, graph: &IrRegion<'_>) -> Result<IrCost, String> {
         self.stats.evaluator_calls += 1;
         let call = self.stats.evaluator_calls as usize;
         let candidate_call = call % 2 == 0;
@@ -334,7 +332,7 @@ impl RecordingEvaluator {
         if !candidate_call {
             // Only the incumbent is connected to current function users;
             // candidate nodes are still an uncommitted alternative.
-            check_retained_outputs(graph.function(), graph.nodes(), graph.outputs())?;
+            check_retained_outputs(graph.function, graph.nodes, graph.outputs)?;
         }
         let accept = match self.mode {
             Mode::Reject => false,
@@ -392,8 +390,8 @@ impl RecordingEvaluator {
     }
 }
 
-impl ShiftChoiceCostEvaluator for RecordingEvaluator {
-    fn estimate(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
+impl RegionCostEvaluator for RecordingEvaluator {
+    fn estimate(&mut self, graph: &IrRegion<'_>) -> Result<IrCost, String> {
         let result = self.record(graph);
         if let Err(error) = &result {
             if error != INJECTED_ERROR {

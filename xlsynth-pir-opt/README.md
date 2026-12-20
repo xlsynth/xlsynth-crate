@@ -52,10 +52,10 @@ options. Plain `xlsynth_g8r::ir2gates::ir2gates_from_ir_text` maps directly.
 Both optimizer entrypoints take a final `&mut dyn AugOptCostEvaluator`. The
 [traits](src/ir_cost.rs) distinguish two kinds of comparison.
 
-- `ShiftChoiceCostEvaluator::estimate` compares local `ShiftChoiceCostGraph`
-  regions with the same boundary inputs and retained outputs. Only the nodes
-  listed in the region contribute to the cost. An error aborts the run.
-- `AugOptCostEvaluator` extends `ShiftChoiceCostEvaluator` with
+- `RegionCostEvaluator::estimate` costs an `IrRegion` with independent inputs.
+  The constant-shift pass compares regions with the same boundary inputs and
+  retained outputs. An error aborts the run.
+- `AugOptCostEvaluator` extends `RegionCostEvaluator` with
   `estimate_function(&mut self, f: &xlsynth_pir::ir::Fn) -> Result<IrCost, String>`.
   Priority-result fusion and low-bit nonzero simplification compare complete
   functions to account for sharing and loads outside the rewritten expression.
@@ -100,7 +100,9 @@ to `-p xlsynth-g8r`. The binary name and flags are unchanged.
 | `AugOptMode`, `AugOptOptions`, `AugOptRunResult`, `AugOptRewriteStats` | Same names at the `xlsynth_pir_opt` crate root |
 | `run_aug_opt_over_ir_text`, `run_aug_opt_over_ir_text_with_stats` | Same names at the `xlsynth_pir_opt` crate root with an explicit evaluator as the final argument |
 | `run_aug_opt_over_ir_text_with_evaluator` | `xlsynth_pir_opt::run_aug_opt_over_ir_text_with_stats` with a model implementing both cost traits |
-| `ir_cost` | `xlsynth_pir_opt::ir_cost` |
+| `ir_cost::ShiftChoiceCostEvaluator` | `xlsynth_pir_opt::ir_cost::RegionCostEvaluator` |
+| `constant_shift_choices::ShiftChoiceCostGraph` | `xlsynth_pir_opt::ir_cost::IrRegion` with public fields in place of accessors |
+| `ir_cost::IrCost` | `xlsynth_pir_opt::ir_cost::IrCost` |
 | `cost::GateBuilderCostEvaluator` | `xlsynth_g8r::ir_cost::GateBuilderCostEvaluator` |
 | `constant_shift_choices`, `low_bit_nonzero`, `predicate_implication`, `priority_result_fusion`, `split_adder` | Same module names under `xlsynth_pir_opt::passes` |
 | `ir2gates_from_ir_text` | `xlsynth_g8r::ir2gates::ir2gates_from_ir_text_with_aug_opt` with the same arguments |
@@ -108,8 +110,8 @@ to `-p xlsynth-g8r`. The binary name and flags are unchanged.
 ## Moving from xlsynth-pir
 
 Add `xlsynth-pir-opt` alongside the same version of `xlsynth-pir`. PIR types,
-parsing, verification, interpretation and call-graph traversal retain their
-existing paths. The table gives the new prefixes for the moved modules.
+parsing, verification and interpretation retain their existing paths.
+The table gives the new prefixes for the moved modules.
 
 | Previous path | New path |
 | --- | --- |
@@ -118,6 +120,7 @@ existing paths. The table gives the new prefixes for the moved modules.
 | `xlsynth_pir::{ir_match, ir_query, ir_rewrite}` | `xlsynth_pir_opt::{ir_match, ir_query, ir_rewrite}` |
 | `xlsynth_pir::{dce, ir_form_maps, ir_fn_rm_asserts, ir_outline, ir_operand_gate, array_alias_rewrite}` | `xlsynth_pir_opt::passes::{dce, ir_form_maps, ir_fn_rm_asserts, ir_outline, ir_operand_gate, array_alias_rewrite}` |
 | `xlsynth_pir::block_eval::{simplify_wiring, simplify_graph_wiring}` | `xlsynth_pir_opt::passes::wiring::{simplify_wiring, simplify_graph_wiring}` |
+| `xlsynth_pir::ir_inline::{package_with_reachable_callees, reachable_functions_in_dependency_order}` | `xlsynth_pir::call_graph::{package_with_reachable_callees, reachable_functions_in_dependency_order}` |
 | `xlsynth_pir::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text}` | `xlsynth_pir_opt::passes::ir_inline::{IrInlineBackend, IrInlineOptions, run_ir_inline_over_ir_text}` |
 
 The backward bit-demand analysis previously private to g8r is available as

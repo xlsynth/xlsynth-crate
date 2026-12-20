@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::lower_block_transition;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::Package;
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::{TestProgram, compile_tests, proof, proof_bounds, quickcheck, trial_hierarchy};
 use crate::{BxWarning, ImportOptions, ResetBehavior};

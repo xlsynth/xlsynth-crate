@@ -74,7 +74,7 @@ A reachable variable amount rejects the candidate; structural limits bound
 recognition and expansion.
 
 Each site is compared independently through a
-[`ShiftChoiceCostEvaluator`](../src/ir_cost.rs), using small graphs with the same
+[`RegionCostEvaluator`](../src/ir_cost.rs), using small regions with the same
 boundary inputs and any interior values still needed by outside users. Nearby
 wiring and inversion preserve shared controls. Acceptance requires no increase
 in either estimated area or delay and a strict improvement in at least one,

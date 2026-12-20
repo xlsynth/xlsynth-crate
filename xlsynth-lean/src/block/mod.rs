@@ -4,9 +4,9 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use std::borrow::Cow;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_graph;
 use xlsynth_pir::ir::{self, MemberType, PackageMember};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::direct_function_references;
 
 mod bx;

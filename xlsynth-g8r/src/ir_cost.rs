@@ -6,14 +6,12 @@ use crate::aig::dce::dce;
 use crate::aig::gate::{AigNode, GateFn};
 use crate::aig::graph_logical_effort::{GraphLogicalEffortOptions, score_graph_logical_effort};
 use crate::gate_builder::GateBuilderOptions;
-use crate::gatify::ir2gate::{GatifyOptions, IrRegion, gatify_prepared_fn, gatify_region};
+use crate::gatify::ir2gate::{GatifyOptions, gatify_prepared_fn, gatify_region};
 use crate::gatify::prep_for_gatify::{PrepForGatifyOptions, prep_for_gatify};
 use crate::ir2gate_utils::AdderMapping;
 use crate::process_ir_path::CanonicalG8rOptions;
 use xlsynth_pir::ir;
-
-use xlsynth_pir_opt::ir_cost::{AugOptCostEvaluator, IrCost, ShiftChoiceCostEvaluator};
-use xlsynth_pir_opt::passes::constant_shift_choices::ShiftChoiceCostGraph;
+use xlsynth_pir_opt::ir_cost::{AugOptCostEvaluator, IrCost, IrRegion, RegionCostEvaluator};
 
 /// Measures reachable AND count and graph logical effort for PIR rewrites.
 ///
@@ -48,17 +46,9 @@ impl GateBuilderCostEvaluator {
     }
 }
 
-impl ShiftChoiceCostEvaluator for GateBuilderCostEvaluator {
-    fn estimate(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
-        let gate_fn = gatify_region(
-            IrRegion {
-                function: graph.function(),
-                nodes: graph.nodes(),
-                inputs: graph.inputs(),
-                outputs: graph.outputs(),
-            },
-            self.options,
-        )?;
+impl RegionCostEvaluator for GateBuilderCostEvaluator {
+    fn estimate(&mut self, region: &IrRegion<'_>) -> Result<IrCost, String> {
+        let gate_fn = gatify_region(*region, self.options)?;
         measure_gate_cost(&gate_fn, &self.graph_le_options)
     }
 }

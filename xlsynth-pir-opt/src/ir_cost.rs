@@ -2,8 +2,7 @@
 
 //! Backend-supplied costs for local regions and whole PIR functions.
 
-use crate::passes::constant_shift_choices::ShiftChoiceCostGraph;
-use xlsynth_pir::ir;
+use xlsynth_pir::ir::{self, NodeRef};
 
 /// Ignores floating-point noise when comparing delays from the same model.
 const DELAY_COMPARISON_TOLERANCE: f64 = 1e-9;
@@ -36,14 +35,29 @@ impl IrCost {
     }
 }
 
-/// Costs the small alternative graphs supplied by the constant-shift rewrite.
+/// A borrowed region of a PIR function with an explicit input/output boundary.
 ///
-/// Both alternatives borrow the same function and have the same boundary inputs
-/// and retained outputs. Only the explicitly listed region belongs to the cost
-/// graph; other nodes in the containing function must not affect its cost.
-/// Evaluation errors abort the rewrite without changing its input function.
-pub trait ShiftChoiceCostEvaluator {
-    fn estimate(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String>;
+/// Inputs are distinct, independent values regardless of how the function
+/// defines them. Each interior node appears once, after all its operands,
+/// and cannot also be an input. Outputs can refer to inputs or interior
+/// nodes. Unused inputs and repeated outputs are allowed.
+#[derive(Clone, Copy, Debug)]
+pub struct IrRegion<'a> {
+    /// Contains the node payloads and types referenced by this region.
+    pub function: &'a ir::Fn,
+    /// Interior nodes in dependency order, excluding the inputs.
+    pub nodes: &'a [NodeRef],
+    /// Independent inputs in interface order.
+    pub inputs: &'a [NodeRef],
+    /// Output values in interface order, most significant first when
+    /// concatenated.
+    pub outputs: &'a [NodeRef],
+}
+
+/// Estimates the cost of the listed nodes with inputs treated as leaves.
+/// Other logic and loads in the containing function must not affect the cost.
+pub trait RegionCostEvaluator {
+    fn estimate(&mut self, region: &IrRegion<'_>) -> Result<IrCost, String>;
 }
 
 /// Cost model for the augmented optimization pipeline.
@@ -51,7 +65,7 @@ pub trait ShiftChoiceCostEvaluator {
 /// Constant-shift choices compare isolated regions. Priority-result fusion
 /// and low-bit nonzero simplification compare complete functions so their
 /// costs include sharing and fanout outside the rewritten expression.
-pub trait AugOptCostEvaluator: ShiftChoiceCostEvaluator {
+pub trait AugOptCostEvaluator: RegionCostEvaluator {
     fn estimate_function(&mut self, f: &ir::Fn) -> Result<IrCost, String>;
 }
 

@@ -5,11 +5,11 @@
 use std::collections::{HashMap, HashSet};
 
 use xlsynth_pir::block_invoke_inline::expand_iterations;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
     Binop, Fn, NaryOp, Node, NodePayload, NodeRef, Package, PackageMember, Type, Unop,
 };
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_rebase_ids::package_max_emitted_node_id;
 use xlsynth_pir::ir_utils::{compact_and_toposort_in_place, get_topological};
 use xlsynth_pir::{IrBits, IrValue};
@@ -611,9 +611,9 @@ fn replace_operation(node: &mut Node, payload: NodePayload) {
 mod tests {
     use super::instrument;
     use xlsynth_pir::IrValue;
+    use xlsynth_pir::call_graph::package_with_reachable_callees;
     use xlsynth_pir::ir::Type;
     use xlsynth_pir::ir_eval::{FnEvalResult, eval_fn_in_package};
-    use xlsynth_pir::ir_inline::package_with_reachable_callees;
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
     use xlsynth_pir::ir_verify::verify_package;

@@ -355,25 +355,16 @@ fn apply_pir_rewrites_to_ir_text(
 
     let top_fn = pir_pkg
         .get_fn(top_name)
-        .ok_or_else(|| format!("aug_opt: PIR package missing top fn '{top_name}'"))?
-        .clone();
+        .ok_or_else(|| format!("aug_opt: PIR package missing top fn '{top_name}'"))?;
 
     let wrapped_ir_text = pir_pkg
         .emit_ir(IrFormat::XLS_COMPATIBLE_WITH_FFI)
         .map_err(|e| format!("aug_opt: FFI-wrap extensions for analysis failed: {e}"))?;
-    let mut xls_pkg = xlsynth::IrPackage::parse_ir(&wrapped_ir_text, None)
-        .map_err(|e| format!("aug_opt: xlsynth parse_ir (analysis) failed: {e}"))?;
-    xls_pkg
-        .set_top_by_name(top_name)
-        .map_err(|e| format!("aug_opt: set_top_by_name('{top_name}') failed: {e}"))?;
-    let analysis = xls_pkg
-        .create_ir_analysis()
-        .map_err(|e| format!("aug_opt: create_ir_analysis failed: {e}"))?;
-    let range_info = IrRangeInfo::build_from_analysis(&analysis, &top_fn)
-        .map_err(|e| format!("aug_opt: building IrRangeInfo failed: {e}"))?;
+    let range_info = IrRangeInfo::from_xls_ir_text(&wrapped_ir_text, top_fn)
+        .map_err(|e| format!("aug_opt: {e}"))?;
 
     let (rewritten_top, rewrites_in_round, total_in_round) =
-        apply_basis_rewrites_to_fn(&top_fn, Some(range_info.as_ref()), options, evaluator)?;
+        apply_basis_rewrites_to_fn(top_fn, Some(range_info.as_ref()), options, evaluator)?;
 
     replace_top_and_validate(&mut pir_pkg, rewritten_top)?;
 
@@ -2820,10 +2811,10 @@ mod tests {
         function_calls: usize,
     }
 
-    impl crate::ir_cost::ShiftChoiceCostEvaluator for TestCosts {
+    impl crate::ir_cost::RegionCostEvaluator for TestCosts {
         fn estimate(
             &mut self,
-            _: &crate::passes::constant_shift_choices::ShiftChoiceCostGraph<'_>,
+            _: &crate::ir_cost::IrRegion<'_>,
         ) -> Result<crate::ir_cost::IrCost, String> {
             Err("local cost unavailable".into())
         }

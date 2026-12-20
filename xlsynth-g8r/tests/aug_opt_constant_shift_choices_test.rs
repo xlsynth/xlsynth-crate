@@ -20,9 +20,9 @@ use xlsynth_pir::{
     ir_parser::Parser,
     ir_utils::{self, fn_node_count},
 };
-use xlsynth_pir_opt::ir_cost::{IrCost, ShiftChoiceCostEvaluator};
+use xlsynth_pir_opt::ir_cost::{IrCost, IrRegion, RegionCostEvaluator};
 use xlsynth_pir_opt::passes::constant_shift_choices::{
-    ConstantShiftChoiceLimits, ShiftChoiceCostGraph, constant_shift_choice_candidate,
+    ConstantShiftChoiceLimits, constant_shift_choice_candidate,
     rewrite_constant_shift_choices_with_evaluator,
 };
 use xlsynth_pir_opt::{AugOptMode, AugOptOptions, run_aug_opt_over_ir_text_with_stats};
@@ -90,8 +90,8 @@ struct RecordingCostEvaluator {
     evaluations: Vec<EvaluatedChoice>,
 }
 
-impl ShiftChoiceCostEvaluator for RecordingCostEvaluator {
-    fn estimate(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
+impl RegionCostEvaluator for RecordingCostEvaluator {
+    fn estimate(&mut self, graph: &IrRegion<'_>) -> Result<IrCost, String> {
         let cost = self.inner.estimate(graph)?;
         self.evaluations.push(EvaluatedChoice {
             function: materialize_cost_graph(graph),
@@ -102,7 +102,7 @@ impl ShiftChoiceCostEvaluator for RecordingCostEvaluator {
 }
 
 /// Copies only a borrowed region into standalone IR for the equivalence tool.
-fn materialize_cost_graph(graph: &ShiftChoiceCostGraph<'_>) -> ir::Fn {
+fn materialize_cost_graph(graph: &IrRegion<'_>) -> ir::Fn {
     let mut function = ir::Fn {
         graph: ir::NodeGraph::new("shift_choice_cost"),
         params: Vec::new(),
@@ -110,25 +110,25 @@ fn materialize_cost_graph(graph: &ShiftChoiceCostGraph<'_>) -> ir::Fn {
         ret_node_ref: None,
     };
     let mut mapping = HashMap::new();
-    for (index, &input) in graph.inputs().iter().enumerate() {
+    for (index, &input) in graph.inputs.iter().enumerate() {
         let local = ir::NodeRef {
             index: function.nodes.len(),
         };
         function.nodes.push(ir::Node {
             text_id: local.index,
             name: Some(format!("input_{index}")),
-            ty: graph.function().get_node(input).ty.clone(),
+            ty: graph.function.get_node(input).ty.clone(),
             payload: ir::NodePayload::Param,
             pos: None,
         });
         function.params.push(local);
         assert!(mapping.insert(input, local).is_none());
     }
-    for &source in graph.nodes() {
+    for &source in graph.nodes {
         let local = ir::NodeRef {
             index: function.nodes.len(),
         };
-        let source_node = graph.function().get_node(source);
+        let source_node = graph.function.get_node(source);
         let payload = ir_utils::remap_payload_with(&source_node.payload, |(_, arg)| mapping[&arg]);
         function.nodes.push(ir::Node {
             text_id: local.index,
@@ -139,7 +139,7 @@ fn materialize_cost_graph(graph: &ShiftChoiceCostGraph<'_>) -> ir::Fn {
         });
         assert!(mapping.insert(source, local).is_none());
     }
-    let outputs: Vec<_> = graph.outputs().iter().map(|nr| mapping[nr]).collect();
+    let outputs: Vec<_> = graph.outputs.iter().map(|nr| mapping[nr]).collect();
     let width = outputs
         .iter()
         .map(|nr| function.get_node(*nr).ty.bit_count())
@@ -183,8 +183,8 @@ struct EqualCostEvaluator {
     calls: usize,
 }
 
-impl ShiftChoiceCostEvaluator for EqualCostEvaluator {
-    fn estimate(&mut self, _: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
+impl RegionCostEvaluator for EqualCostEvaluator {
+    fn estimate(&mut self, _: &IrRegion<'_>) -> Result<IrCost, String> {
         self.calls += 1;
         Ok(IrCost {
             area: 10,

@@ -101,10 +101,10 @@ pub fn quickcheck_ir_text_fn_equivalence_ubits_le64(
 /// Keep cost-sensitive alternatives tied in structural rewrite tests.
 pub(crate) struct TiedCosts;
 
-impl crate::ir_cost::ShiftChoiceCostEvaluator for TiedCosts {
+impl crate::ir_cost::RegionCostEvaluator for TiedCosts {
     fn estimate(
         &mut self,
-        _: &crate::passes::constant_shift_choices::ShiftChoiceCostGraph<'_>,
+        _: &crate::ir_cost::IrRegion<'_>,
     ) -> Result<crate::ir_cost::IrCost, String> {
         Ok(crate::ir_cost::IrCost {
             area: 1,

@@ -12,11 +12,11 @@ use xlsynth_pir::block_inline::{
 use xlsynth_pir::block_invoke_inline::{
     inline_block_calls_with_unrolling, inline_block_invokes_in_blocks,
 };
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{
     Binop, Block, BlockPort, InstantiationKind, MemberType, NodeGraph, NodePayload, NodeRef,
     OpaqueExternPortKind, Package, PackageMember, Register, Type, Unop,
 };
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::{direct_function_references, get_topological, operands};
 use xlsynth_pir::ir_value_utils::ir_bits_to_usize;
 use xlsynth_pir::ir_verify::verify_package;

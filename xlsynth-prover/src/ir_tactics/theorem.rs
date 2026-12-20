@@ -5,11 +5,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use xlsynth_pir::ir::{Binop, Fn, NodePayload, Package, Type};
-use xlsynth_pir::ir_builder::{BValue, FnBuilder, InvokeSignature};
-use xlsynth_pir::ir_inline::{
+use xlsynth_pir::call_graph::{
     package_with_reachable_callees, reachable_functions_in_dependency_order,
 };
+use xlsynth_pir::ir::{Binop, Fn, NodePayload, Package, Type};
+use xlsynth_pir::ir_builder::{BValue, FnBuilder, InvokeSignature};
 
 use super::{discharge, implication};
 use crate::prover::types::BoolPropertyResult;

@@ -4,14 +4,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::block_inline::flatten_block_hierarchy;
 use crate::block_invoke_inline::BlockInvokeInliner;
+use crate::call_graph::package_with_reachable_callees;
 use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
 use crate::ir_eval::eval_pure_if_supported;
-use crate::ir_inline::package_with_reachable_callees;
 use crate::ir_parser::Parser;
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::{
-    callees_in_node_order, compact_and_toposort_in_place, compute_users, is_observable_effect_root,
-    operands, verify_no_cycle,
+    callees_in_node_order, compute_users, is_observable_effect_root, operands, verify_no_cycle,
 };
 use crate::live_graph::compact_function;
 use crate::{IrBits, IrValue};
@@ -54,10 +53,7 @@ pub fn block_package_to_fn(pkg: &ir::Package, options: &Block2FnOptions) -> Resu
     collapse_registers(&mut f)?;
 
     verify_no_cycle(&f).map_err(|e| format!("block2fn: {e}"))?;
-    let mut f = compact_function(&f, is_observable_effect_root);
-    compact_and_toposort_in_place(&mut f).map_err(|e| format!("block2fn: compact failed: {e}"))?;
-
-    Ok(f)
+    Ok(compact_function(&f, is_observable_effect_root))
 }
 
 /// Converts the selected block and retains just the functions its result calls.

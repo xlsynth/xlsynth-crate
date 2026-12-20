@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ir_cost::{IrCost, ShiftChoiceCostEvaluator};
+use crate::ir_cost::{IrCost, IrRegion, RegionCostEvaluator};
 use crate::ir_match::MatchCtx;
 use crate::passes::dce::get_dead_nodes;
 use xlsynth_pir::IrBits;
@@ -38,45 +38,6 @@ impl Default for ConstantShiftChoiceLimits {
             max_emitted_nodes: 128,
             max_bit_width: 16_384,
         }
-    }
-}
-
-/// Borrows one small IR region supplied by the constant-shift-choice rewrite.
-///
-/// Each comparison uses the same boundary inputs and returns the shifted
-/// value followed by any interior values needed by users outside the region.
-/// Only matched amount operations, logical shifts, and transparent wiring or
-/// inversion occur inside the region; other computations are inputs. The
-/// containing function also holds unrelated nodes and speculative alternatives;
-/// evaluators must only lower the listed nodes and treat the inputs as leaves.
-#[derive(Clone, Copy, Debug)]
-pub struct ShiftChoiceCostGraph<'a> {
-    function: &'a ir::Fn,
-    nodes: &'a [NodeRef],
-    inputs: &'a [NodeRef],
-    outputs: &'a [NodeRef],
-}
-
-impl ShiftChoiceCostGraph<'_> {
-    /// Borrows the containing function to look up the region's node payloads.
-    pub fn function(&self) -> &ir::Fn {
-        self.function
-    }
-
-    /// Lists reachable interior nodes in dependency order, excluding inputs.
-    pub fn nodes(&self) -> &[NodeRef] {
-        self.nodes
-    }
-
-    /// Lists the shared ordered boundary, including inputs unused by this side.
-    pub fn inputs(&self) -> &[NodeRef] {
-        self.inputs
-    }
-
-    /// Lists the primary result followed by retained values in comparison
-    /// order.
-    pub fn outputs(&self) -> &[NodeRef] {
-        self.outputs
     }
 }
 
@@ -505,13 +466,13 @@ impl ShiftChoiceCostBoundary {
         &self,
         f: &ir::Fn,
         result: NodeRef,
-        evaluator: &mut dyn ShiftChoiceCostEvaluator,
+        evaluator: &mut dyn RegionCostEvaluator,
     ) -> Result<IrCost, String> {
         let outputs: Vec<_> = std::iter::once(result)
             .chain(self.retained_outputs.iter().copied())
             .collect();
         let nodes = cost_region_order(f, &self.inputs, &outputs);
-        evaluator.estimate(&ShiftChoiceCostGraph {
+        evaluator.estimate(&IrRegion {
             function: f,
             nodes: &nodes,
             inputs: &self.inputs,
@@ -679,12 +640,16 @@ pub fn rewrite_constant_shift_choices(f: &mut ir::Fn, limits: ConstantShiftChoic
 
 /// Applies each bounded choice whose local area/delay estimate improves.
 ///
+/// The regions for each comparison share the same boundary inputs. Each
+/// returns the shifted value followed by any interior values still needed
+/// outside the region. Both regions borrow the speculative working function.
+///
 /// Cost tradeoffs retain that site. Evaluation errors leave the entire input
 /// unchanged, including any earlier sites accepted during this call.
 pub fn rewrite_constant_shift_choices_with_evaluator(
     f: &mut ir::Fn,
     limits: ConstantShiftChoiceLimits,
-    evaluator: &mut dyn ShiftChoiceCostEvaluator,
+    evaluator: &mut dyn RegionCostEvaluator,
 ) -> Result<usize, String> {
     let Some(candidate) = build_candidate(f, limits, Some(evaluator))? else {
         return Ok(0);
@@ -704,7 +669,7 @@ struct ConstantShiftChoiceCandidate {
 fn build_candidate(
     f: &ir::Fn,
     limits: ConstantShiftChoiceLimits,
-    mut evaluator: Option<&mut dyn ShiftChoiceCostEvaluator>,
+    mut evaluator: Option<&mut dyn RegionCostEvaluator>,
 ) -> Result<Option<ConstantShiftChoiceCandidate>, String> {
     let mut candidate = f.clone();
     let original_len = candidate.nodes.len();
@@ -804,10 +769,9 @@ mod tests {
         containing_node_counts: Vec<usize>,
     }
 
-    impl ShiftChoiceCostEvaluator for ScriptedEvaluator {
-        fn estimate(&mut self, graph: &ShiftChoiceCostGraph<'_>) -> Result<IrCost, String> {
-            self.containing_node_counts
-                .push(graph.function().nodes.len());
+    impl RegionCostEvaluator for ScriptedEvaluator {
+        fn estimate(&mut self, graph: &IrRegion<'_>) -> Result<IrCost, String> {
+            self.containing_node_counts.push(graph.function.nodes.len());
             self.inputs.push(materialize_cost_graph(graph));
             self.answers
                 .pop_front()
@@ -833,8 +797,8 @@ mod tests {
 
     /// Materializes a borrowed region only for structural and equivalence
     /// checks.
-    fn materialize_cost_graph(graph: &ShiftChoiceCostGraph<'_>) -> ir::Fn {
-        let source = graph.function();
+    fn materialize_cost_graph(graph: &IrRegion<'_>) -> ir::Fn {
+        let source = graph.function;
         let mut function = ir::Fn {
             graph: ir::NodeGraph::new("cost_region"),
             params: Vec::new(),
@@ -842,7 +806,7 @@ mod tests {
             ret_node_ref: None,
         };
         let mut mapping = HashMap::new();
-        for (index, &input) in graph.inputs().iter().enumerate() {
+        for (index, &input) in graph.inputs.iter().enumerate() {
             let param = push_node(
                 &mut function,
                 source.get_node(input).ty.clone(),
@@ -852,13 +816,13 @@ mod tests {
             function.params.push(param);
             mapping.insert(input, param);
         }
-        for &nr in graph.nodes() {
+        for &nr in graph.nodes {
             let node = source.get_node(nr);
             let payload = ir_utils::remap_payload_with(&node.payload, |(_, arg)| mapping[&arg]);
             let mapped = push_node(&mut function, node.ty.clone(), payload);
             assert!(mapping.insert(nr, mapped).is_none());
         }
-        let outputs: Vec<_> = graph.outputs().iter().map(|nr| mapping[nr]).collect();
+        let outputs: Vec<_> = graph.outputs.iter().map(|nr| mapping[nr]).collect();
         function.ret_ty = Type::Bits(
             outputs
                 .iter()

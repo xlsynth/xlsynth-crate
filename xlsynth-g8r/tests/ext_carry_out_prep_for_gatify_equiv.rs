@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::sync::Arc;
-
 use xlsynth_g8r::check_equivalence;
 use xlsynth_g8r::gatify::ir2gate;
 use xlsynth_g8r::gatify::prep_for_gatify::PrepForGatifyOptions;
@@ -25,13 +23,6 @@ fn assert_ir_fns_equivalent(orig_fn: &ir::Fn, prepared_fn: &ir::Fn) {
     let prepared_pkg_text = format!("package prepared\n\ntop {}", prepared_desugared);
     check_equivalence::check_equivalence_via_toolchain(&orig_pkg_text, &prepared_pkg_text)
         .expect("prepared PIR should be equivalent to original PIR");
-}
-
-fn build_range_info(ir_text: &str, top: &str, pir_fn: &ir::Fn) -> Arc<IrRangeInfo> {
-    let mut xlsynth_pkg = xlsynth::IrPackage::parse_ir(ir_text, None).expect("xlsynth parse");
-    xlsynth_pkg.set_top_by_name(top).expect("set top");
-    let analysis = xlsynth_pkg.create_ir_analysis().expect("analysis");
-    IrRangeInfo::build_from_analysis(&analysis, pir_fn).expect("range info")
 }
 
 fn make_add_slice_ir_text(w: usize, start: usize) -> String {
@@ -77,7 +68,7 @@ top fn cone(x: bits[8] id=1, y: bits[8] id=2) -> bits[1] {
 ";
     let pir_fn = parse_top_fn(ir_text);
 
-    let range_info = build_range_info(ir_text, "cone", &pir_fn);
+    let range_info = IrRangeInfo::from_xls_ir_text(ir_text, &pir_fn).unwrap();
     let prepared = xlsynth_g8r::gatify::prep_for_gatify::prep_for_gatify(
         &pir_fn,
         Some(range_info.as_ref()),
@@ -226,7 +217,7 @@ top fn cone(p0: bits[9] id=1, p1: bits[9] id=2) -> bits[1] {
 }
 ";
     let pir_fn = parse_top_fn(ir_text);
-    let range_info = build_range_info(ir_text, "cone", &pir_fn);
+    let range_info = IrRangeInfo::from_xls_ir_text(ir_text, &pir_fn).unwrap();
 
     let prepared = xlsynth_g8r::gatify::prep_for_gatify::prep_for_gatify(
         &pir_fn,
