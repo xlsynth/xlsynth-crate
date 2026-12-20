@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use xlsynth_pir::IrValue;
-use xlsynth_pir::block_eval::{BlockEvalError, BlockEvaluator, RegisterInit};
+use xlsynth_pir::block_eval::{BlockEvalError, BlockEvalPlan, BlockEvaluator, RegisterInit};
 use xlsynth_pir::ir::NodePayload;
+use xlsynth_pir::ir_eval::AssertionFailure;
 use xlsynth_pir::ir_parser::Parser;
 
-use super::{BlockCompilation, CompiledBlockError};
+use super::{BlockCompilation, CompiledBlockError, callees};
 use crate::{Body, NativeValueLayout, NodeSchedule, plan_reachable_functions};
 
 /// Both state pointers travel directly, regardless of register count.
@@ -91,6 +93,71 @@ top block dut(clk: clock, x: bits[1]) {
         assert_eq!(sim.snapshot()?.values(), start.values());
         sim.tick(&inputs)?;
         assert_eq!(sim.snapshot()?.values(), expected.next_state.values());
+    }
+    Ok(())
+}
+
+/// Two retained calls supply the instance prefix for an inlined assertion.
+#[test]
+fn nested_assertions_identify_the_failing_instance() -> Result<(), Box<dyn std::error::Error>> {
+    let ir = r#"package nested_assertions
+block monitor(x: bits[1]) {
+  x: bits[1] = input_port(name=x, id=1)
+  t: token = after_all(id=2)
+  checked: token = assert(t, x, message="missing pulse", label="pulse", id=3)
+}
+block leaf(x: bits[1]) {
+  instantiation probe(block=monitor, kind=block)
+  x: bits[1] = input_port(name=x, id=4)
+  watch: () = instantiation_input(x, instantiation=probe, port_name=x, id=5)
+}
+block pair(x: bits[2]) {
+  instantiation a(block=leaf, kind=block)
+  instantiation b(block=leaf, kind=block)
+  x: bits[2] = input_port(name=x, id=6)
+  lo: bits[1] = bit_slice(x, start=0, width=1, id=7)
+  hi: bits[1] = bit_slice(x, start=1, width=1, id=8)
+  ia: () = instantiation_input(lo, instantiation=a, port_name=x, id=9)
+  ib: () = instantiation_input(hi, instantiation=b, port_name=x, id=10)
+}
+top block dut(x: bits[4]) {
+  instantiation left(block=pair, kind=block)
+  instantiation right(block=pair, kind=block)
+  x: bits[4] = input_port(name=x, id=11)
+  lo: bits[2] = bit_slice(x, start=0, width=2, id=12)
+  hi: bits[2] = bit_slice(x, start=2, width=2, id=13)
+  il: () = instantiation_input(lo, instantiation=left, port_name=x, id=14)
+  ir: () = instantiation_input(hi, instantiation=right, port_name=x, id=15)
+}"#;
+    let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
+    // Exercise both call boundaries regardless of the small-block threshold.
+    let (plan, retained) =
+        BlockEvalPlan::prepare_program(&package, "dut", |_| HashSet::from(["leaf", "pair"]))?;
+    assert_eq!(retained.len(), 2);
+    let code = BlockCompilation {
+        package: callees(&package, plan.graph(), &retained)?,
+        plan,
+        retained,
+    }
+    .compile()?;
+    let mut sim = code.new_continuation(RegisterInit::AllZeros)?;
+    for (pulses, label) in [
+        (0b1110, "left.a.probe.pulse"),
+        (0b1101, "left.b.probe.pulse"),
+        (0b1011, "right.a.probe.pulse"),
+        (0b0111, "right.b.probe.pulse"),
+    ] {
+        let error = sim.tick(&[IrValue::make_ubits(4, pulses)?]).unwrap_err();
+        let CompiledBlockError::Evaluation(BlockEvalError::Runtime(failure)) = error else {
+            return Err(error.into());
+        };
+        assert_eq!(
+            failure.assertion_failures,
+            [AssertionFailure {
+                label: label.into(),
+                message: "missing pulse".into(),
+            }]
+        );
     }
     Ok(())
 }
