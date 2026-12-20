@@ -497,6 +497,25 @@ pub enum NodePayload {
 }
 
 impl NodePayload {
+    /// Whether this operation directly produces an observable event, even
+    /// when its result is unused. Calls inherit effects from their callees.
+    /// Block ports and register writes are separate scheduling roots.
+    pub fn is_side_effecting(&self) -> bool {
+        matches!(
+            self,
+            Self::Assert { .. } | Self::Trace { .. } | Self::Cover { .. }
+        )
+    }
+
+    /// The function referenced by this operation, even for an empty iteration.
+    pub fn callee_name(&self) -> Option<&str> {
+        match self {
+            Self::Invoke { to_apply, .. } | Self::Map { to_apply, .. } => Some(to_apply),
+            Self::CountedFor { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     pub fn is_extension_op(&self) -> bool {
         matches!(
             self,

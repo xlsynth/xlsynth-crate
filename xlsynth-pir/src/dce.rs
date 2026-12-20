@@ -101,13 +101,10 @@ pub fn remove_dead_nodes_in_package(package: &Package, entry: &Fn) -> Result<Fn,
 
 /// Callers inherit the observable effects of their already classified callees.
 fn has_observable_effect(payload: &NodePayload, effectful: &HashSet<&str>) -> bool {
-    match payload {
-        NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-            effectful.contains(to_apply.as_str())
-        }
-        NodePayload::CountedFor { body, .. } => effectful.contains(body.as_str()),
-        _ => is_observable_effect_root(payload),
-    }
+    payload.is_side_effecting()
+        || payload
+            .callee_name()
+            .is_some_and(|name| effectful.contains(name))
 }
 
 /// Compact the graph around its return value and the specified effect roots.

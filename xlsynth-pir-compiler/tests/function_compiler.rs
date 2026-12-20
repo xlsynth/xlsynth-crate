@@ -96,8 +96,8 @@ fn f(x: bits[8] id=1, y: bits[7] id=2) -> bits[8] {
 }
 
 #[test]
-fn package_compiler_lowers_nested_scalar_invokes() {
-    let compiler = compile_package(
+fn package_compiler_inlines_nested_scalar_invokes() {
+    let package = Parser::new(
         r#"package test
 
 fn add_one(x: bits[8] id=1) -> bits[8] {
@@ -113,93 +113,13 @@ top fn f(x: bits[8] id=6) -> bits[8] {
   ret result: bits[8] = invoke(x, to_apply=through, id=7)
 }
 "#,
-    );
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let compiler = PirFunctionCompiler::compile_package(&package).unwrap();
+    assert_eq!(lower_package_to_clif(&package).unwrap().functions.len(), 1);
     assert_eq!(compiler.run_u64(&[41]).expect("execute"), 42);
     assert_eq!(compiler.scratch_byte_count(), 0);
-}
-
-#[test]
-fn nested_native_invokes_need_no_call_scratch() -> Result<(), Box<dyn std::error::Error>> {
-    let ir = r#"package test
-
-fn mix(seed: bits[5] id=1, data: bits[65] id=2, key: bits[64] id=3) -> bits[5] {
-  hi: bits[5] = bit_slice(data, start=60, width=5, id=4)
-  salt: bits[5] = bit_slice(key, start=59, width=5, id=5)
-  sum: bits[5] = add(seed, hi, id=6)
-  ret result: bits[5] = xor(sum, salt, id=7)
-}
-
-fn twice(data: bits[65] id=8, key: bits[64] id=9, seed: bits[5] id=10) -> bits[10] {
-  first: bits[5] = invoke(seed, data, key, to_apply=mix, id=11)
-  second: bits[5] = invoke(first, data, key, to_apply=mix, id=12)
-  ret both: bits[10] = concat(first, second, id=13)
-}
-
-top fn f(seed: bits[5] id=14, data: bits[65] id=15, key: bits[64] id=16) -> bits[10] {
-  ret result: bits[10] = invoke(data, key, seed, to_apply=twice, id=17)
-}"#;
-    let package = Parser::new(ir)
-        .parse_and_validate_package()
-        .map_err(|e| e.to_string())?;
-    let compiler = PirFunctionCompiler::compile_package(&package)?;
-    assert_eq!(compiler.scratch_byte_count(), 0);
-    for (seed, data, key) in [
-        (
-            31u8,
-            [0xf000_0000_0000_0000u64, 1],
-            0x9800_0000_0000_0000u64,
-        ),
-        (5, [0x2000_0000_0000_0000, 0], u64::MAX),
-        (3, [0, 1], 0),
-    ] {
-        let args = [
-            bits(5, seed.into()),
-            wide_bits(&format!("bits[65]:0x{:x}{:016x}", data[1], data[0])),
-            bits(64, key),
-        ];
-        let FnEvalResult::Success(expected) =
-            eval_fn_in_package(&package, package.get_top_fn().unwrap(), &args)
-        else {
-            panic!("evaluation failed for {args:?}");
-        };
-        let inputs = [
-            std::ptr::from_ref(&seed),
-            data.as_ptr().cast(),
-            std::ptr::from_ref(&key).cast(),
-        ];
-        let mut result = 0u16;
-        // SAFETY: the public entry takes pointers to a u8, two u64 limbs
-        // and a u64. All inputs are aligned and disjoint from the u16 result.
-        unsafe { compiler.run_native(&inputs, std::ptr::from_mut(&mut result).cast())? };
-        assert_eq!(bits(10, result.into()), expected.value);
-    }
-    Ok(())
-}
-
-#[test]
-fn callee_and_caller_share_the_same_literal_image() -> Result<(), Box<dyn std::error::Error>> {
-    let ir = r#"package test
-
-fn leaf() -> bits[8][3] {
-  ret data: bits[8][3] = literal(value=[1, 2, 3], id=1)
-}
-
-top fn f(s: bits[1] id=2) -> bits[8][3] {
-  a: bits[8][3] = invoke(to_apply=leaf, id=3)
-  b: bits[8][3] = literal(value=[1, 2, 3], id=4)
-  ret result: bits[8][3] = sel(s, cases=[a, b], id=5)
-}"#;
-    let package = Parser::new(ir)
-        .parse_and_validate_package()
-        .map_err(|e| e.to_string())?;
-    let clif = lower_package_to_clif(&package)?;
-    assert_eq!(clif.functions.len(), 2);
-    assert_eq!(clif.literal_data.len(), 1);
-    assert_eq!(
-        clif.literal_data.values().next().unwrap().as_ref(),
-        &[1, 2, 3]
-    );
-    Ok(())
 }
 
 #[test]
@@ -690,59 +610,6 @@ top fn f(x: bits[8] id=4, xs: bits[8][3] id=5) -> (bits[8], bits[8][3]) {
 }
 
 #[test]
-fn package_compiler_reuses_static_callee_scratch_across_invoke_sites() {
-    let compiler = compile_package(
-        r#"package test
-
-fn select_first(x: bits[8] id=1) -> bits[8] {
-  values: bits[8][32] = array(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, id=2)
-  zero: bits[5] = literal(value=0, id=3)
-  ret selected: bits[8] = array_index(values, indices=[zero], id=4)
-}
-
-top fn f(x: bits[8] id=5) -> bits[8] {
-  first: bits[8] = invoke(x, to_apply=select_first, id=6)
-  ret second: bits[8] = invoke(first, to_apply=select_first, id=7)
-}
-"#,
-    );
-    // Both calls share the callee's 32-byte array. Scalar arguments and
-    // results travel directly, so neither call site needs its own storage.
-    assert_eq!(compiler.scratch_byte_count(), 32);
-    assert_eq!(compiler.run_u64(&[42]).expect("execute"), 42);
-}
-
-#[test]
-fn package_compiler_passes_aggregate_invokes_by_native_address() {
-    let ir = r#"package test
-
-fn preserve(values: bits[8][2] id=1) -> bits[8][2] {
-  ret result: bits[8][2] = identity(values, id=2)
-}
-
-top fn f(values: bits[8][2] id=3) -> bits[8][2] {
-  ret result: bits[8][2] = invoke(values, to_apply=preserve, id=4)
-}
-"#;
-    let package = Parser::new(ir)
-        .parse_and_validate_package()
-        .expect("test PIR package should parse and validate");
-    let compiler = PirFunctionCompiler::compile_package(&package).expect("package should compile");
-    let values = array(8, &[0x12, 0xa5]);
-    let expected =
-        match eval_fn_in_package(&package, package.get_top_fn().unwrap(), &[values.clone()]) {
-            FnEvalResult::Success(success) => success.value,
-            other => panic!("PIR evaluation failed: {other:?}"),
-        };
-    assert_eq!(
-        compiler
-            .run_ir_values(&[values.clone()])
-            .expect("execute aggregate invoke"),
-        expected
-    );
-}
-
-#[test]
 fn package_compiler_accumulates_repeated_callee_events() {
     let compiler = compile_package(
         r#"package test
@@ -940,24 +807,6 @@ fn f(x: bits[0] id=1) -> bits[0] {
             .run_native(&inputs, std::ptr::null_mut())
             .expect("execute against zero-sized native storage");
     }
-}
-
-#[test]
-fn zero_width_invoke_result_feeds_zero_extension() {
-    let compiler = compile_package(
-        r#"package test
-
-fn pass(x: bits[0] id=1) -> bits[0] {
-  ret value: bits[0] = identity(x, id=2)
-}
-
-top fn f(x: bits[0] id=3) -> bits[8] {
-  empty: bits[0] = invoke(x, to_apply=pass, id=4)
-  ret widened: bits[8] = zero_ext(empty, new_bit_count=8, id=5)
-}"#,
-    );
-    assert_eq!(compiler.scratch_byte_count(), 0);
-    assert_eq!(compiler.run_u64(&[0]).expect("execute empty invoke"), 0);
 }
 
 #[test]

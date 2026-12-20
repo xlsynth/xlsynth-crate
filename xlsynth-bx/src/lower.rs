@@ -8,7 +8,7 @@ mod validity;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use xlsynth_pir::ir::{self, NodePayload, Package, PackageMember};
+use xlsynth_pir::ir::{self, Package, PackageMember};
 use xlsynth_pir::ir_builder::{
     BlockState, Builder, BuilderState, FunctionBatch, InvokeSignature, is_valid_identifier,
 };
@@ -727,10 +727,7 @@ pub(crate) fn check_function_purity(function: &ir::Fn) -> Result<(), String> {
         ));
     }
     for node in &function.nodes {
-        if matches!(
-            node.payload,
-            NodePayload::Assert { .. } | NodePayload::Trace { .. } | NodePayload::Cover { .. }
-        ) {
+        if node.payload.is_side_effecting() {
             return Err(format!(
                 "cannot lift effectful IR function '{}' into BX because it contains '{}'",
                 function.name,

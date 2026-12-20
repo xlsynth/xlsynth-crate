@@ -12,7 +12,7 @@ use crate::corners::{
 };
 use crate::ir;
 use crate::ir::NodePayload as P;
-use crate::ir_utils::{get_topological, operands};
+use crate::ir_utils::{get_topological, is_observable_effect_root, operands};
 use crate::ir_value_utils::{
     deep_or_ir_values_for_type, ir_bits_to_usize, ir_bits_to_usize_in_range, zero_ir_value_for_type,
 };
@@ -1182,8 +1182,6 @@ pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) 
     match n.payload {
         ir::NodePayload::Nil
         | ir::NodePayload::Param
-        | ir::NodePayload::Assert { .. }
-        | ir::NodePayload::Trace { .. }
         | ir::NodePayload::ExtInstantiationInout { .. }
         | ir::NodePayload::ExtInoutPort { .. }
         | ir::NodePayload::ExtInoutRead { .. }
@@ -1192,11 +1190,8 @@ pub(crate) fn eval_pure_if_supported(n: &ir::Node, operand_values: &[&IrValue]) 
         | ir::NodePayload::InstantiationOutput { .. }
         | ir::NodePayload::RegisterRead { .. }
         | ir::NodePayload::RegisterWrite { .. }
-        | ir::NodePayload::AfterAll(_)
-        | ir::NodePayload::Invoke { .. }
-        | ir::NodePayload::Map { .. }
-        | ir::NodePayload::Cover { .. }
-        | ir::NodePayload::CountedFor { .. } => None,
+        | ir::NodePayload::AfterAll(_) => None,
+        ref payload if is_observable_effect_root(payload) => None,
         _ => Some(eval_pure(n, operand_values)),
     }
 }

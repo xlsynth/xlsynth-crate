@@ -44,21 +44,20 @@ pub fn check_proof_function(function: &Fn, name: &str) -> Result<(), String> {
         ));
     }
     for node in &function.nodes {
-        if matches!(
-            node.payload,
-            NodePayload::Assert { .. }
-                | NodePayload::Trace { .. }
-                | NodePayload::Cover { .. }
-                | NodePayload::Binop(Binop::Smulp | Binop::Umulp, ..)
-                | NodePayload::ArrayIndex {
-                    assumed_in_bounds: true,
-                    ..
-                }
-                | NodePayload::ArrayUpdate {
-                    assumed_in_bounds: true,
-                    ..
-                }
-        ) {
+        if node.payload.is_side_effecting()
+            || matches!(
+                node.payload,
+                NodePayload::Binop(Binop::Smulp | Binop::Umulp, ..)
+                    | NodePayload::ArrayIndex {
+                        assumed_in_bounds: true,
+                        ..
+                    }
+                    | NodePayload::ArrayUpdate {
+                        assumed_in_bounds: true,
+                        ..
+                    }
+            )
+        {
             return Err(format!(
                 "proof function '{name}' reaches {} in '{}'; proof helpers must be pure and total",
                 node.payload.get_operator(),

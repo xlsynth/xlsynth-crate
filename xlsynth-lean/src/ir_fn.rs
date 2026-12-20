@@ -210,7 +210,7 @@ fn check_supported(f: &IrFn, node: &Node) -> Result<(), LeanError> {
     let reason = match &node.payload {
         P::Binop(Binop::Smulp | Binop::Umulp, ..) => "partial-product multiply",
         P::CountedFor { .. } => "loop",
-        P::AfterAll(_) | P::Assert { .. } | P::Trace { .. } | P::Cover { .. } => "token or event",
+        p if p.is_side_effecting() || matches!(p, P::AfterAll(_)) => "token or event",
         P::InputPort { .. }
         | P::OutputPort { .. }
         | P::InstantiationInput { .. }
