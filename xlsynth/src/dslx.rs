@@ -424,7 +424,8 @@ impl TypecheckedModule {
         }
     }
 
-    /// Converts this module using its original in-memory import graph.
+    /// Converts this module to IR text (with proc-scoped channels) using
+    /// its original in-memory import graph.
     pub fn to_ir_text(&self) -> Result<String, XlsynthError> {
         let mut error = std::ptr::null_mut();
         let mut ir = std::ptr::null_mut();

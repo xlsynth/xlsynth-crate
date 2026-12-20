@@ -710,7 +710,8 @@ pub fn chosen<T:type, V:T>() -> T { V }
 pub fn widths<T:type, N:u32, M:u32={N+u32:1}, U:type=T>(x:uN[M]) -> uN[M] { x }
 struct Count { N:u32, a:u32 }
 pub fn scoped<T:type, N:u32>(a:u8[13], labels:T[Count {N:1, a:1}.N],
-    local:T[if true { let N=u32:1; N } else { u32:1 }], b:uN[array_size(a)]) -> uN[array_size(a)] { b }
+    local:T[if true { let a = u32:1; a } else { u32:1 }],
+    b:uN[if true { let n = array_size(a); n } else { u32:1 }]) -> uN[array_size(a)] { b }
 "#,
         )?;
         let options = ImportOptions {
@@ -737,6 +738,8 @@ pub fn scoped<T:type, N:u32>(a:u8[13], labels:T[Count {N:1, a:1}.N],
         assert_eq!(partial.result, None);
         let scoped = resolver
             .explicit_function_signature("wire", "scoped", prefix.len(), |i| prefix.get(i))?;
+        // The field label and nested let are independent of the operand a.
+        // The width of b and the result both capture it.
         let fixed = Some(Type::array(mode.clone(), 1));
         assert_eq!(
             scoped.params,
@@ -799,6 +802,39 @@ pub fn scoped<T:type, N:u32>(a:u8[13], labels:T[Count {N:1, a:1}.N],
                 assert_eq!(resolver.explicit_work, prior_work);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_capture_types_do_not_count_as_operand_references() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        // Capturing a_ls generates a type named parametric_type_for_a_ls.
+        // The nested let shadows the similarly named first operand.
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+pub fn scoped<T:type>(parametric_type_for_a:T, a_ls:u8[13],
+    b:uN[if true {
+        let parametric_type_for_a = array_size(a_ls);
+        parametric_type_for_a
+    } else { u32:1 }])
+    -> u32 { b as u32 }
+"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut resolver = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
+        let signature = resolver
+            .signature_from_known_data(
+                "wire",
+                "scoped",
+                vec![Some(BoundParametricArgument::Type(Type::unsigned(8)))],
+                vec![None, Some(Type::array(Type::unsigned(8), 13)), None],
+            )
+            .ok_or("missing grounded signature")?;
+        assert_eq!(signature.params[2], Some(Type::unsigned(13)));
         Ok(())
     }
 

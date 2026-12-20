@@ -308,7 +308,7 @@ pub fn label<T:type, N:u32>(p:T[Count { N:u32:1 }.N], w:uN[N]) -> u32 {
     (p[u32:0].data as u32) + (w as u32)
 }
 pub fn from_data<T:type>(lanes:u8[13], pair:(T,uN[array_size(lanes)])) -> u32 { pair.1 as u32 }
-pub fn local<T:type, N:u32>(p:Packet[if true { let N=u32:1; N } else { u32:1 }], w:uN[N]) -> u32 {
+pub fn local<T:type, N:u32>(w:uN[N], p:Packet[if true { let w = u32:1; w } else { u32:1 }]) -> u32 {
     (p[u32:0].data as u32) + (w as u32)
 }
 "#,
@@ -323,7 +323,7 @@ fn observe(w:u8) -> u32 {
     let n = 1;
     let mask = (!n) as u32;
     let _ = wire::from_data<wire::Packet>(u8[13]:[w, ...], (b[u32:0], n));
-    mask + before + wire::label<wire::Packet>(a,w) + wire::local<u8>(b,w)
+    mask + before + wire::label<wire::Packet>(a,w) + wire::local<u8>(w,b)
 }
 #[allow(combinational_block)] block circuit(w:u8) -> u32 { observe(w) }
 "#;

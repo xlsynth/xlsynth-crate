@@ -108,11 +108,12 @@ fn dslx_source_c_string(source: &str) -> Result<CString, XlsynthError> {
     })
 }
 
-/// Converts a DSLX module's source text into an IR package. Returns the IR
-/// text.
+/// Converts DSLX source to IR text (with proc-scoped channels).
 ///
-/// `options` allows specification of standard library path and additional
-/// search paths where we look for DSLX modules.
+/// `options` sets the standard library path and additional module search paths.
+///
+/// A proc's `config` parameters must be channels or channel arrays. Use proc
+/// parametrics for other values.
 pub fn convert_dslx_to_ir_text(
     dslx: &str,
     path: &std::path::Path,
@@ -236,7 +237,7 @@ pub struct DslxToIrPackageResult {
     pub warnings: Vec<String>,
 }
 
-/// Converts DSLX source text into an IR package.
+/// Converts DSLX source into an IR package using [`convert_dslx_to_ir_text`].
 pub fn convert_dslx_to_ir(
     dslx: &str,
     path: &std::path::Path,

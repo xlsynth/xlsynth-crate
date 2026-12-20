@@ -207,10 +207,10 @@ fn dslx_struct_parametrics_resolve_formal_names_in_their_lexical_scope()
     let templates = r#"
 const N = u32:8;
 struct Dims { N: u32 }
-pub struct Local<N: u32, W: u32 = {{ let N = u32:8; N }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
+pub struct Local<K: u32, W: u32 = {{ let N = u32:7; N + u32:1 }}, X: uN[W] = {uN[W]:0}> { data: uN[K] }
 pub struct Field<N: u32, W: u32 = {(Dims { N: u32:8 }).N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct FieldType<N: u32, V: uN[(Dims { N: u32:8 }).N]> { data: uN[N] }
-pub struct ShadowDependent<N: u32, M: uN[N], W: u32 = {{ let M = u32:8; M }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
+pub struct FieldDependent<K: u32, N: uN[K], W: u32 = {(Dims { N: u32:8 }).N}, X: uN[W] = {uN[W]:0}> { data: uN[K] }
 pub struct Forward<N: u32, W: u32 = {N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct Shorthand<N: u32, W: u32 = {(Dims { N }).N}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
 pub struct Select<N: u32, W: u32 = {const if N == u32:32 { u32:32 } else { u32:8 }}, X: uN[W] = {uN[W]:0}> { data: uN[N] }
@@ -225,7 +225,7 @@ pub struct Select<N: u32, W: u32 = {const if N == u32:32 { u32:32 } else { u32:8
             ("Local", "N", "X"),
             ("Field", "N", "X"),
             ("FieldType", "N, true", "V"),
-            ("ShadowDependent", "N, 0", "X"),
+            ("FieldDependent", "N, 0", "X"),
         ] {
             let source = format!(
                 "use words; block stage<N: u32>(clk, x: words::{name}<{arguments}>) -> bool {{ true }}"

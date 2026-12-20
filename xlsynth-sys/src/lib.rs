@@ -729,6 +729,12 @@ unsafe extern "C" {
         error_out: *mut *mut std::os::raw::c_char,
         name_out: *mut *mut std::os::raw::c_char,
     ) -> bool;
+    pub fn xls_function_has_foreign_function_data(function: *const CIrFunction) -> bool;
+    pub fn xls_function_get_foreign_function_code_template(
+        function: *const CIrFunction,
+        error_out: *mut *mut std::os::raw::c_char,
+        string_out: *mut *mut std::os::raw::c_char,
+    ) -> bool;
     pub fn xls_function_to_z3_smtlib(
         function: *mut CIrFunction,
         error_out: *mut *mut std::os::raw::c_char,
