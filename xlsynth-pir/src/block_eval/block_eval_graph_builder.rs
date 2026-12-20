@@ -521,7 +521,7 @@ pub(super) fn prepare_program(
     }
     callees.reverse();
     if !callees.is_empty() {
-        events::plan_events(&mut root, &mut callees, &mut fresh_id)?;
+        events::build_hierarchy_event_layouts(&mut root, &mut callees, &mut fresh_id)?;
     }
     let bodies = callees
         .into_iter()
