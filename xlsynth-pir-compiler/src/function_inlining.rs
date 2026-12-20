@@ -129,24 +129,26 @@ impl<'a> Inliner<'a> {
         .then_some(c.function)
     }
 
-    /// Splice selected calls in program order before local optimization.
+    /// Splice eligible calls once in program order. Report actual replacements,
+    /// since a candidate can be skipped when no fresh node IDs remain.
     pub(super) fn inline_calls(
         &mut self,
         graph: &mut NodeGraph,
         params: &mut [NodeRef],
         results: &mut [NodeRef],
-    ) -> Result<(), CompilerError> {
+    ) -> Result<bool, CompilerError> {
         // Leave graphs with no eligible calls untouched.
         if !graph.nodes.iter().any(|node| {
             matches!(&node.payload,
                 P::Invoke { to_apply, operands } if self.find_callee_to_inline(to_apply, operands, &graph.nodes).is_some()
             )
         }) {
-            return Ok(());
+            return Ok(false);
         }
 
         // Splice in dependency order to preserve independent eager events.
         // Each callee has already been processed, so visit only original sites.
+        let mut changed = false;
         let mut nodes = Vec::with_capacity(graph.nodes.len());
         let mut aliases: Vec<NodeRef> = Vec::with_capacity(graph.nodes.len());
         for mut node in std::mem::take(&mut graph.nodes) {
@@ -157,6 +159,7 @@ impl<'a> Inliner<'a> {
                 // when we cannot assign fresh IDs to the whole body.
                 && self.last_id.checked_add(count_body_ops(callee)).is_some()
             {
+                changed = true;
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
                 })
@@ -172,7 +175,7 @@ impl<'a> Inliner<'a> {
         for r in params.iter_mut().chain(results.iter_mut()) {
             *r = aliases[r.index];
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
