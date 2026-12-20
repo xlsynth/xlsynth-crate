@@ -452,6 +452,39 @@ pub(crate) fn copy_callee(
     source_positions: &mut usize,
 ) -> Result<NodeRef, String> {
     let call_id = call.text_id;
+    append_callee_body(function, operands, nodes, last_id, |source, copy| {
+        if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } =
+            &mut copy.payload
+            && !label.is_empty()
+        {
+            *label = call_scoped_name(names, call_id, label);
+        }
+        let positions = merge_positions(source.pos.as_deref(), call.pos.as_deref());
+        *source_positions = source_positions
+            .checked_add(positions.len())
+            .filter(|&count| count <= MAX_INLINE_SOURCE_POSITIONS)
+            .ok_or("inlining calls exceeds the source-position budget")?;
+        copy.name = source
+            .name
+            .as_ref()
+            .map(|name| call_scoped_name(names, call_id, name));
+        copy.pos = (!positions.is_empty()).then_some(positions);
+        Ok(())
+    })
+}
+
+/// Append a verified callee in dependency order and return the reference to
+/// its result, which may be an actual argument. The caller supplies matching
+/// operands and a fresh ID range. Copies start anonymous, so a consumer that
+/// emits IR can qualify names, labels and positions in the callback while an
+/// evaluator can avoid accumulating a call stack on every copied node.
+pub fn append_callee_body(
+    function: &Fn,
+    operands: &[NodeRef],
+    nodes: &mut Vec<Node>,
+    last_id: &mut usize,
+    mut annotate: impl FnMut(&Node, &mut Node) -> Result<(), String>,
+) -> Result<NodeRef, String> {
     // Bind parameters first, including when the callee returns one directly.
     let mut mapping = vec![NodeRef { index: 0 }; function.nodes.len()];
     for (&parameter, &actual) in function.params.iter().zip(operands) {
@@ -468,27 +501,15 @@ pub(crate) fn copy_callee(
         *last_id = last_id
             .checked_add(1)
             .ok_or("node IDs overflow while inlining invoke")?;
-        let mut payload = remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]);
-        if let NodePayload::Assert { label, .. } | NodePayload::Cover { label, .. } = &mut payload
-            && !label.is_empty()
-        {
-            *label = call_scoped_name(names, call_id, label);
-        }
-        let positions = merge_positions(source.pos.as_deref(), call.pos.as_deref());
-        *source_positions = source_positions
-            .checked_add(positions.len())
-            .filter(|&count| count <= MAX_INLINE_SOURCE_POSITIONS)
-            .ok_or("inlining calls exceeds the source-position budget")?;
-        nodes.push(Node {
+        let mut copy = Node {
             text_id: *last_id,
-            name: source
-                .name
-                .as_ref()
-                .map(|name| call_scoped_name(names, call_id, name)),
+            name: None,
             ty: source.ty.clone(),
-            payload,
-            pos: (!positions.is_empty()).then_some(positions),
-        });
+            payload: remap_payload_with(&source.payload, |(_, arg)| mapping[arg.index]),
+            pos: None,
+        };
+        annotate(source, &mut copy)?;
+        nodes.push(copy);
     }
     Ok(mapping[function
         .ret_node_ref
