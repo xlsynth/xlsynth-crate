@@ -22,13 +22,14 @@ use thiserror::Error;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
-    BlockEvalPlan, BlockState, RegisterInit, simplify_graph_wiring, simplify_wiring,
+    BlockEvalPlan, BlockState, RegisterInit,
 };
 use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::direct_function_references;
 
+use crate::optimize::optimize_block_graphs_for_jit;
 use crate::{
     AssumptionFailureKind, Body, CompilerError, ExecutionOptions, ExecutionResult,
     NativeValueLayout, NodeSchedule, PirFunctionCompiler,
@@ -144,30 +145,7 @@ impl BlockCompilation {
     fn lower_blocks(&mut self) -> Result<LoweredBlockProgram, CompilerError> {
         let mut graph = self.plan.graph().clone();
         let deferred_ram_writes = rows::project(&self.plan, &mut graph);
-        self.package.for_each_fn_mut(simplify_wiring);
-        simplify_graph_wiring(&mut graph.graph, &mut graph.results);
-        if crate::batch::SUPPORTED
-            && let Some(mapping) = xlsynth_pir::ir_form_maps::form_maps_in_graph(
-                &mut self.package,
-                &mut graph.graph,
-                self.retained.iter().map(|c| &c.graph),
-                crate::batch::LANES,
-                crate::batch::eligible,
-            )
-            .map_err(CompilerError::InvalidFunction)?
-        {
-            for r in graph.params.iter_mut().chain(&mut graph.results) {
-                *r = mapping[r.index];
-            }
-        }
-        for child in &mut self.retained {
-            simplify_graph_wiring(&mut child.graph, &mut child.results);
-        }
-        crate::function_inlining::inline_calls(
-            &mut self.package,
-            &mut self.retained,
-            Some(&mut graph),
-        )?;
+        optimize_block_graphs_for_jit(&mut self.package, &mut graph, &mut self.retained)?;
         let mut ids = (1..=usize::MAX).filter({
             let used: HashSet<_> = std::iter::once(&graph)
                 .chain(&self.retained)

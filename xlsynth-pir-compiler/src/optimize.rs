@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The function JIT and CLIF capture share these PIR optimizations.
-//! AOT compilation uses the original functions.
+//! Coordinate PIR optimizations for function and block JIT compilation.
+//! CLIF capture uses the function pipeline. AOT uses the original functions.
 
+use xlsynth_pir::block_eval::{BlockEvalGraph, simplify_graph_wiring, simplify_wiring};
 use xlsynth_pir::ir::{Fn, MemberType, NodePayload, Package, PackageMember};
+use xlsynth_pir::ir_form_maps::form_maps_in_graph;
 use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 
 use crate::{CompilerError, batch, function_inlining};
@@ -39,4 +41,33 @@ pub(super) fn optimize_package_for_jit(
     };
     function_inlining::inline_calls(&mut prepared, &mut [], None)?;
     Ok(Some(prepared))
+}
+
+/// Simplify wiring and inline ordinary calls across the block hierarchy.
+/// Form maps only in the top graph, before inlining obscures repeated calls.
+pub(super) fn optimize_block_graphs_for_jit(
+    package: &mut Package,
+    top: &mut BlockEvalGraph,
+    retained: &mut [BlockEvalGraph],
+) -> Result<(), CompilerError> {
+    package.for_each_fn_mut(simplify_wiring);
+    simplify_graph_wiring(&mut top.graph, &mut top.results);
+    if batch::SUPPORTED
+        && let Some(mapping) = form_maps_in_graph(
+            package,
+            &mut top.graph,
+            retained.iter().map(|child| &child.graph),
+            batch::LANES,
+            batch::eligible,
+        )
+        .map_err(CompilerError::InvalidFunction)?
+    {
+        for r in top.params.iter_mut().chain(&mut top.results) {
+            *r = mapping[r.index];
+        }
+    }
+    for child in retained.iter_mut() {
+        simplify_graph_wiring(&mut child.graph, &mut child.results);
+    }
+    function_inlining::inline_calls(package, retained, Some(top))
 }
