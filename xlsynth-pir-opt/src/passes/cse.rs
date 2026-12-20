@@ -16,7 +16,9 @@ fn fingerprint(node: &Node) -> Option<u64> {
     node.ty.hash(&mut h);
     std::mem::discriminant(&node.payload).hash(&mut h);
     match &node.payload {
-        P::Literal(value) => value.hash(&mut h),
+        // A folded array can share the same child at every level. Recursive
+        // hashing would walk the fully expanded value even for dead nodes.
+        P::Literal(xlsynth_pir::IrValue::Bits(bits)) => bits.hash(&mut h),
         P::BitSlice { start, .. } => start.hash(&mut h),
         P::TupleIndex { index, .. } => index.hash(&mut h),
         P::Nary(op, _) => op.hash(&mut h),
@@ -68,6 +70,24 @@ pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
 mod tests {
     use super::*;
     use xlsynth_pir::ir_parser::Parser;
+
+    #[test]
+    fn only_hash_scalar_literals() {
+        let f = Parser::new(
+            r#"fn f() -> bits[4][2] {
+  x: bits[4] = literal(value=1, id=1)
+  ret xs: bits[4][2] = literal(value=[1, 1], id=2)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        let mut literals = f
+            .nodes
+            .iter()
+            .filter(|n| matches!(n.payload, P::Literal(_)));
+        assert!(fingerprint(literals.next().unwrap()).is_some());
+        assert!(fingerprint(literals.next().unwrap()).is_none());
+    }
 
     #[test]
     fn match_operations_and_operands_but_never_merge_calls() {

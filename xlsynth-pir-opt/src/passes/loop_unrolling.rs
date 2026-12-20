@@ -9,19 +9,20 @@ use xlsynth_pir::ir::{Fn as Function, NodeGraph, NodePayload, NodeRef, Unop};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 
 /// A shared expansion budget for a set of graphs using the same node ID space.
-/// Each iteration creates an index literal and an invoke. Bound invariant
-/// operands separately, since a single loop can have a very wide signature.
+/// Each iteration creates an index literal and an invoke. Charge a word
+/// per invariant reference and per 64 bits of the induction literal, so a
+/// wide signature or index cannot consume unbounded space.
 pub struct LoopUnroller {
     remaining_iterations: usize,
-    remaining_invariants: usize,
+    remaining_words: usize,
     calls: HashSet<usize>,
 }
 
 impl LoopUnroller {
-    pub fn new(iterations: usize, invariant_operands: usize) -> Self {
+    pub fn new(iterations: usize, words: usize) -> Self {
         Self {
             remaining_iterations: iterations,
-            remaining_invariants: invariant_operands,
+            remaining_words: words,
             calls: HashSet::new(),
         }
     }
@@ -70,11 +71,14 @@ impl LoopUnroller {
                 ..
             } = &node.payload
                 && *trip_count <= self.remaining_iterations
-                && let Some(args) = invariant_args.len().checked_mul(*trip_count)
-                && args <= self.remaining_invariants
                 && trip_count.saturating_sub(1).checked_mul(*stride).is_some()
                 && *trip_count <= (usize::MAX - *last_id) / 2
                 && let Some(callee) = lookup(body)
+                && let Some(words) = invariant_args
+                    .len()
+                    .checked_add(callee.get_param(0).ty.bit_count().div_ceil(64))
+                && let Some(cost) = words.checked_mul(*trip_count)
+                && cost <= self.remaining_words
             {
                 let start = nodes.len();
                 let result = expand_iterations(&node, callee, &mut nodes, last_id)?;
@@ -82,7 +86,7 @@ impl LoopUnroller {
                     unreachable!("counted_for expansion returns its final carry");
                 };
                 self.remaining_iterations -= *trip_count;
-                self.remaining_invariants -= args;
+                self.remaining_words -= cost;
                 self.calls.extend(nodes[start..].iter().filter_map(|n| {
                     matches!(n.payload, NodePayload::Invoke { .. }).then_some(n.text_id)
                 }));
@@ -110,7 +114,7 @@ mod tests {
     fn charge_only_expanded_calls_and_preserve_zero_trip_carry() -> Result<(), String> {
         let pkg = Parser::new(
             r#"package loops
-fn step(i: bits[8] id=1, x: bits[8] id=2, k: bits[8] id=3) -> bits[8] {
+fn step(i: bits[129] id=1, x: bits[8] id=2, k: bits[8] id=3) -> bits[8] {
   ret sum: bits[8] = add(x, k, id=4)
 }
 top fn f(x: bits[8] id=5) -> bits[8] {
@@ -120,13 +124,14 @@ top fn f(x: bits[8] id=5) -> bits[8] {
         )
         .parse_and_verify_package()
         .map_err(|e| e.to_string())?;
-        for (iterations, invariants, max_id, expanded) in [
-            (2, 2, 7, true),
-            (1, 2, 7, false),
-            (2, 1, 7, false),
-            (2, 2, usize::MAX - 3, false),
+        // The two iterations cost (three induction words + one invariant) each.
+        for (iterations, words, max_id, expanded) in [
+            (2, 8, 7, true),
+            (1, 8, 7, false),
+            (2, 7, 7, false),
+            (2, 8, usize::MAX - 3, false),
         ] {
-            let mut unroller = LoopUnroller::new(iterations, invariants);
+            let mut unroller = LoopUnroller::new(iterations, words);
             let mut output = pkg.clone();
             let f = output.get_fn_mut("f").unwrap();
             let mut id = max_id;

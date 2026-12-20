@@ -157,11 +157,21 @@ fn form_maps_in_the_selected_function_even_when_it_is_not_top() {
 }
 
 #[test]
+fn scalar_rewrites_preserve_batch_selection() {
+    // Reassociating these XORs would drop the map below the work cutoff.
+    check_mapped_function(|_| "xor");
+}
+
+#[test]
 fn already_mapped_function_with_a_partial_final_word() {
+    check_mapped_function(|i| if i % 2 == 0 { "add" } else { "xor" });
+}
+
+fn check_mapped_function(operation: impl Fn(usize) -> &'static str) {
     let mut ir = String::from("package array\nfn mix(x: bits[13] id=1) -> bits[13] {\n");
     let mut source = String::from("x");
     for i in 2..=19 {
-        let op = if i % 2 == 0 { "add" } else { "xor" };
+        let op = operation(i);
         let ret = if i == 19 { "ret " } else { "" };
         writeln!(ir, "  {ret}v{i}: bits[13] = {op}({source}, x, id={i})").unwrap();
         source = format!("v{i}");

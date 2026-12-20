@@ -20,10 +20,12 @@ package, including the BX test runner, uses one block graph.
 
 The JIT forms maps before expanding eligible static counted loops. Each
 iteration becomes a call with a literal induction value. A shared limit on
-iterations and invariant operands bounds expansion. Calls introduced by
+iterations, induction values and invariant operands bounds expansion. Calls introduced by
 unrolling can inline larger bodies under a separate limit on the total number
 of nodes and operands copied, including nested iterations. Effectful loops
-keep their original execution and event sites.
+keep their original execution and event sites. Bodies already eligible for
+bit-sliced map kernels retain their PIR so scalar rewrites cannot undo
+batch selection.
 
 Functions are optimized in callee-first order. After inlining selected calls,
 the JIT folds constants, simplifies wiring, indices, slices and arithmetic,

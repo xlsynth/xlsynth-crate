@@ -10,7 +10,7 @@ use xlsynth_pir::ir::{Fn, NodeGraph, NodePayload as P, NodeRef};
 use xlsynth_pir::ir_utils::{operands, remap_payload_with};
 use xlsynth_pir_opt::passes::wiring::simplify_graph_wiring;
 
-use crate::CompilerError;
+use crate::{CompilerError, batch};
 
 // Allow common aggregate accessors to expose tuple fields and avoid a
 // round trip through a call result buffer. A single use can grow further
@@ -29,6 +29,7 @@ struct Uses {
     calls: usize,
     unrolled: usize,
     iteration_body: bool,
+    has_full_batch: bool,
 }
 
 /// Charge the remaining body after simplifying and pruning each callee.
@@ -62,8 +63,13 @@ impl<'a> Inliner<'a> {
                     usage.calls += 1;
                     usage.unrolled += usize::from(loop_calls.contains(&n.text_id));
                 }
-                P::Map { to_apply, .. } | P::CountedFor { body: to_apply, .. } => {
-                    uses.entry(to_apply.clone()).or_default().iteration_body = true;
+                P::Map { to_apply, .. } => {
+                    let usage = uses.entry(to_apply.clone()).or_default();
+                    usage.iteration_body = true;
+                    usage.has_full_batch |= batch::batch_length(&n.ty).is_some();
+                }
+                P::CountedFor { body, .. } => {
+                    uses.entry(body.clone()).or_default().iteration_body = true;
                 }
                 _ => {}
             }
@@ -76,6 +82,14 @@ impl<'a> Inliner<'a> {
             remaining: LOOP_INLINE_BUDGET,
             last_id,
         }
+    }
+
+    /// Keep the PIR consumed by the bit-sliced backend. Scalar simplification
+    /// can invalidate its operation set or undo the map profitability decision.
+    pub(super) fn is_batch_body(&self, f: &Fn) -> bool {
+        batch::SUPPORTED
+            && self.uses.get(&f.name).is_some_and(|u| u.has_full_batch)
+            && batch::eligible(f)
     }
 
     /// Price the compact live body, including any expanded descendants.

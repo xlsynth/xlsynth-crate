@@ -198,15 +198,20 @@ impl Kernels {
 }
 
 /// A full word of independent elements amortizes the transpose.
+/// Map lengths for which the JIT can emit a bit-sliced kernel.
+pub(super) fn batch_length(ty: &Type) -> Option<usize> {
+    match ty {
+        Type::Array(array) if array.element_count >= LANES => Some(array.element_count),
+        _ => None,
+    }
+}
+
 fn maps<'a>(plan: &'a PlannedFunction<'_>) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
     plan.order.iter().filter_map(|&node| {
         let P::Map { to_apply, .. } = &plan.function.get_node(node).payload else {
             return None;
         };
-        let Type::Array(ty) = plan.function.get_node_ty(node) else {
-            return None;
-        };
-        (ty.element_count >= LANES).then_some((node, to_apply.as_str(), ty.element_count))
+        batch_length(plan.function.get_node_ty(node)).map(|len| (node, to_apply.as_str(), len))
     })
 }
 

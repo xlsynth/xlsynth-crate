@@ -79,7 +79,7 @@ pub(super) fn optimize_block_graphs_for_jit(
 // Keep static iteration expansion bounded across all bodies in a compilation.
 // The inliner separately bounds copies of the optimized iteration bodies.
 const MAX_ITERATIONS: usize = 65_536;
-const MAX_INVARIANT_OPERANDS: usize = 1 << 20;
+const MAX_ITERATION_WORDS: usize = 1 << 20;
 
 /// Collect pure functions in callee-first order. A call with an unused result
 /// can still produce an event, including in a map or loop body.
@@ -97,7 +97,7 @@ fn optimize_program(
         .map(|n| n.text_id)
         .max()
         .unwrap_or(0);
-    let mut loops = LoopUnroller::new(MAX_ITERATIONS, MAX_INVARIANT_OPERANDS);
+    let mut loops = LoopUnroller::new(MAX_ITERATIONS, MAX_ITERATION_WORDS);
     let mut pure = HashMap::<&str, &Fn>::new();
     let mut eligible = Vec::new();
     for member in &mut package.members {
@@ -150,6 +150,9 @@ fn optimize_program(
             _ => None,
         });
     for (f, can_copy) in functions.zip(eligible) {
+        if inliner.is_batch_body(f) {
+            continue;
+        }
         // Optimize once after expanding callees, before pricing this body.
         if can_copy {
             inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
