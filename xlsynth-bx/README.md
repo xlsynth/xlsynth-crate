@@ -354,9 +354,9 @@ the rules exercised by the pinned DSLX implementation.
 For example, `const if true { u8:7 } else { u8:1 + u16:1 }` produces
 `u8:7` even though the skipped addition has incompatible widths. Replacing
 the addition with an undeclared name is an error. The pinned DSLX sources show
-how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/frontend/parser.cc#L1554-L1597),
-[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L472-L490),
-and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.66.0/xls/dslx/ir_convert/function_converter.cc#L6000-L6014).
+how the conditional is processed by the [parser](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/frontend/parser.cc#L1554-L1597),
+[typechecker](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/type_system_v2/inference_table_converter_impl.cc#L473-L491),
+and [IR converter](https://github.com/xlsynth/xlsynth/blob/v0.67.0/xls/dslx/ir_convert/function_converter.cc#L6006-L6020).
 
 ```text
 block stage<T, BYPASS: bool>(clk, data: T) -> T {
@@ -1026,6 +1026,10 @@ Earlier data parameters are in scope in later function and block annotations.
 For example, `array_size(flags)` can supply a width because the length is
 part of the declared array type. Every value of `flags: bool[4]` gives the
 same width of four. The same rule applies to typed lets and local type aliases.
+
+BX allows a nested `let` to shadow a value parametric. The original binding
+is visible again after the nested scope ends. When sharing source with DSLX,
+give the local a distinct name because DSLX rejects parametric shadowing.
 
 Explicit arguments bind a prefix of the declared parameters in source order.
 Use a bare name, number, boolean, or typed literal for a simple argument.

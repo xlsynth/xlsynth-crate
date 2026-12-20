@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//! Resolve DSLX parametric dependencies and evaluate struct specializations
+//! in the module that declared them.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -173,6 +176,50 @@ fn binding_witness(
     ))
 }
 
+/// Decode the lambda rewriter's ordered bindings. The tagged control is the
+/// last parent parametric. Each data operand used in a type annotation then
+/// contributes a constant value and a corresponding implicit type at the end.
+/// Check the pairing so a generated type name cannot look like a free variable.
+fn captured_names(
+    bindings: &[dslx::ParametricBinding],
+    control_index: usize,
+    control: &str,
+    data_control: &str,
+) -> Option<BTreeSet<String>> {
+    let names: Vec<_> = bindings.iter().map(|b| b.get_identifier()).collect();
+    let (formals, rest) = names.split_at(control_index);
+    let (marker, data) = rest.split_first()?;
+    let suffix = marker.strip_prefix(control)?;
+    let mut result = BTreeSet::new();
+    for name in formals {
+        result.insert(name.strip_suffix(suffix)?.to_owned());
+    }
+
+    let (values, types) = data.split_at(data.len() / 2);
+    if values.len() != types.len() {
+        return None;
+    }
+    // A longer source identifier can contain the marker at both ends.
+    let (value_suffix, type_prefix) = values
+        .iter()
+        .zip(types)
+        .filter_map(|(value, ty)| {
+            Some((
+                value.strip_prefix(data_control)?,
+                ty.strip_suffix(data_control)?,
+            ))
+        })
+        .min_by_key(|(suffix, _)| suffix.len())?;
+    for (value, ty) in values.iter().zip(types) {
+        let name = value.strip_suffix(value_suffix)?;
+        if ty.strip_prefix(type_prefix)? != name {
+            return None;
+        }
+        result.insert(name.to_owned());
+    }
+    Some(result)
+}
+
 impl ImportedStructs {
     /// Ask the native lambda rewriter which lexical bindings a type or value
     /// references. The tagged control identifies the containing closure even
@@ -182,25 +229,43 @@ impl ImportedStructs {
         owner: &SourceModule,
         declaration_end: usize,
         formals: impl Iterator<Item = (&'a str, &'a str)>,
+        operands: impl Iterator<Item = &'a str>,
         syntax: &str,
         is_type: bool,
     ) -> Result<Option<BTreeSet<String>>, String> {
         let mut names = witness_names(&owner.source, "BXFormalCapture");
-        let [witness, control, control_type, local_type] = std::array::from_fn(|_| {
-            names
-                .next()
-                .expect("finite source reserves finitely many names")
-        });
-        let mut bindings = vec![format!("{control}: {control_type}")];
-        bindings.extend(formals.map(|(name, ty)| format!("{name}: {ty}")));
-        let bindings = bindings.join(", ");
+        let [witness, control, control_type, local_type, data_control] =
+            std::array::from_fn(|_| {
+                names
+                    .next()
+                    .expect("finite source reserves finitely many names")
+            });
+        let bindings = formals
+            .map(|(name, ty)| format!("{name}: {ty}"))
+            .chain(std::iter::once(format!("{control}: {control_type}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        // DSLX lets a local shadow a data parameter but forbids shadowing
+        // parametrics. Preserve that distinction in this uninstantiated probe.
+        let params = operands
+            .map(|name| format!("{name}: u32"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let use_site = if is_type {
             format!("type {local_type} = {syntax};")
         } else {
             format!("let _ = {syntax};")
         };
         let declarations = format!(
-            "\ntype {control_type} = u32;\nfn {witness}<{bindings}>() {{ let _ = map([u32:0], |_: u32| {{ let _ = {control}; {use_site} }}); }}\n"
+            r#"
+type {control_type} = u32;
+fn {witness}<{bindings}>({data_control}: u32, {params}) {{
+    let _ = map([u32:0], |_: u32| {{
+        let _ = {control} as uN[{data_control}];
+        {use_site}
+    }});
+}}
+"#
         );
         let (before, after) = owner.source.split_at(declaration_end);
         let (mut registry, mut isolated) = self.annotation_snapshot(
@@ -217,33 +282,17 @@ impl ImportedStructs {
                 match member {
                     dslx::MatchableModuleMember::StructDef(closure) => {
                         let captured = closure.parametric_bindings();
-                        let control_name = captured.iter().find_map(|binding| {
+                        let control_index = captured.iter().enumerate().find_map(|(i, binding)| {
                             let alias = binding
                                 .get_type_annotation()?
                                 .to_type_ref_type_annotation()?
                                 .get_type_ref()
                                 .get_type_definition()
                                 .to_type_alias()?;
-                            (alias.get_identifier() == control_type)
-                                .then(|| binding.get_identifier())
+                            (alias.get_identifier() == control_type).then_some(i)
                         });
-                        if let Some(suffix) = control_name
-                            .as_deref()
-                            .and_then(|n| n.strip_prefix(&control))
-                        {
-                            // DSLX appends the same lexical suffix to each
-                            // captured parent formal, including type formals.
-                            return Ok(Some(
-                                captured
-                                    .iter()
-                                    .filter_map(|binding| {
-                                        binding
-                                            .get_identifier()
-                                            .strip_suffix(suffix)
-                                            .map(str::to_owned)
-                                    })
-                                    .collect(),
-                            ));
+                        if let Some(index) = control_index {
+                            return Ok(captured_names(&captured, index, &control, &data_control));
                         }
                     }
                     dslx::MatchableModuleMember::TypeAlias(_) => break,
@@ -270,8 +319,14 @@ impl ImportedStructs {
         let formals = candidates
             .iter()
             .map(|&i| (template.formals[i].name.as_str(), "u32"));
-        let captured =
-            self.captured_formals(owner, template.declaration_end, formals, syntax, is_type)?;
+        let captured = self.captured_formals(
+            owner,
+            template.declaration_end,
+            formals,
+            std::iter::empty(),
+            syntax,
+            is_type,
+        )?;
         Ok(candidates
             .iter()
             .copied()

@@ -405,16 +405,12 @@ impl ImportedStructs {
                     .iter()
                     .filter(|f| !data_visible || !data_names.contains(f.name.as_str()))
                     .map(|f| (f.name.as_str(), f.ty.syntax.as_str()));
-                // Use uninstantiated value formals for data names so the native
-                // rewriter tags their lexical captures just like parametrics.
-                let operands = data_names
-                    .iter()
-                    .filter(|_| data_visible)
-                    .map(|&name| (name, "u32"));
+                let operands = data_names.iter().copied().filter(|_| data_visible);
                 self.captured_formals(
                     owner,
                     signature.declaration_end,
-                    formals.chain(operands),
+                    formals,
+                    operands,
                     syntax,
                     is_type,
                 )
@@ -558,13 +554,12 @@ impl ImportedStructs {
                         .iter()
                         .filter(|f| data_index(&f.name).is_none())
                         .map(|f| (f.name.as_str(), f.ty.syntax.as_str()));
-                    let operands = params[..data_limit]
-                        .iter()
-                        .map(|(name, _)| (name.as_str(), "u32"));
+                    let operands = params[..data_limit].iter().map(|(name, _)| name.as_str());
                     self.captured_formals(
                         owner,
                         sig.declaration_end,
-                        bindings.chain(operands),
+                        bindings,
+                        operands,
                         syntax,
                         is_type,
                     )
