@@ -589,10 +589,13 @@ top fn f(xs: bits[0][3] id=5) -> bits[1] {
 /// A helper used by both call paths must have a signature both can call.
 #[test]
 fn invoke_and_map_share_a_callee() {
+    // Keep the scalar call out of line so this test exercises both ABIs.
     let compiler = compile_package(
         r#"package test
 
 fn increment(x: bits[8] id=1) -> bits[8] {
+  low: bits[1] = bit_slice(x, start=0, width=1, id=9)
+  hit: () = cover(low, label="odd", id=10)
   one: bits[8] = literal(value=1, id=2)
   ret sum: bits[8] = add(x, one, id=3)
 }
@@ -604,9 +607,14 @@ top fn f(x: bits[8] id=4, xs: bits[8][3] id=5) -> (bits[8], bits[8][3]) {
 }"#,
     );
     let actual = compiler
-        .run_ir_values(&[bits(8, 41), array(8, &[0, 127, 255])])
+        .run_ir_values_with_events(
+            &[bits(8, 41), array(8, &[0, 127, 255])],
+            ExecutionOptions::collect_all(),
+        )
         .expect("execute invoke and map");
-    assert_eq!(actual, tuple(&[bits(8, 42), array(8, &[1, 128, 0])]));
+    assert_eq!(actual.events.cover_counts.len(), 1);
+    assert_eq!(actual.events.cover_counts[0].count, 3);
+    assert_eq!(actual.value, tuple(&[bits(8, 42), array(8, &[1, 128, 0])]));
 }
 
 #[test]

@@ -36,13 +36,13 @@ elimination, bitwise simplification and dead-code elimination to a fixed
 point before choosing calls to inline. After each round of inlining it
 repeats these passes so newly constant arguments can enable further
 inlining. Once no more calls inline, the JIT sizes the optimized body
-for its callers.
-Foreign functions and eventful callees stay out of line.
+for its callers. Foreign functions and eventful callees stay out of line.
 
 The normal inlining limits are 64 operations for shared functions and 128
 for single-use functions, with a separate bound on operand lists. This
-policy preserves retained iteration bodies and large leaves eligible for
-result caching. A call with a literal argument, including a constant loop
+policy counts only ordinary calls. A map or loop can still use the same
+function out of line, including as a bit-sliced kernel. Large leaves eligible
+for result caching normally stay out of line. A call with a literal argument, including a constant loop
 index, can inline up to 512 operations. The inliner applies this limit
 independently at each call site.
 

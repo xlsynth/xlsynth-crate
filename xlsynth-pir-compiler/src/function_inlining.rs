@@ -20,11 +20,11 @@ const SINGLE_USE_LIMIT: usize = 128;
 // A literal operand can specialize indices, shifts and field projections.
 const CONSTANT_ARG_LIMIT: usize = 512;
 
-/// Collect sharing counts and mark iteration bodies before rewriting.
+/// Count ordinary calls and identify potential bit-sliced kernels before
+/// rewriting.
 #[derive(Default)]
 struct Uses {
     calls: usize,
-    iteration_body: bool,
     has_full_batch: bool,
 }
 
@@ -59,12 +59,9 @@ impl<'a> Inliner<'a> {
                 }
                 P::Map { to_apply, .. } => {
                     let usage = uses.entry(to_apply.clone()).or_default();
-                    usage.iteration_body = true;
                     usage.has_full_batch |= batch::get_batchable_map_length(&n.ty).is_some();
                 }
-                P::CountedFor { body, .. } => {
-                    uses.entry(body.clone()).or_default().iteration_body = true;
-                }
+                // Retained loops and other nodes do not emit ordinary invokes.
                 _ => {}
             }
         }
@@ -97,8 +94,7 @@ impl<'a> Inliner<'a> {
         } else {
             SHARED_LIMIT
         };
-        let requires_literal = usage.iteration_body
-            || nodes > limit
+        let requires_literal = nodes > limit
             || f.nodes.len() >= crate::memo::MIN_LEAF_NODES
             || f.nodes
                 .iter()

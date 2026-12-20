@@ -225,9 +225,6 @@ fn optimize_program(
             _ => None,
         });
     for (f, can_copy) in functions.zip(eligible) {
-        if inliner.is_batch_body(f) {
-            continue;
-        }
         if !can_copy {
             optimize_graph(
                 &mut f.graph,
@@ -237,12 +234,16 @@ fn optimize_program(
             );
             continue;
         }
-        optimize_and_inline(
-            &mut f.graph,
-            &mut f.params,
-            f.ret_node_ref.as_mut_slice(),
-            &mut inliner,
-        )?;
+        // Keep the original kernel for the map. Ordinary calls may still
+        // inline a copy without changing the kernel's eligibility.
+        if !inliner.is_batch_body(f) {
+            optimize_and_inline(
+                &mut f.graph,
+                &mut f.params,
+                f.ret_node_ref.as_mut_slice(),
+                &mut inliner,
+            )?;
+        }
         if f.ret_node_ref.is_some() {
             inliner.consider_callee(f);
         }
@@ -375,6 +376,51 @@ top fn f(x: bits[8] id=8) -> bits[8] {
                 .count(),
             3 * 39 + 1
         );
+        Ok(())
+    }
+
+    #[test]
+    fn inline_ordinary_calls_independently_of_maps() -> Result<(), Box<dyn std::error::Error>> {
+        // A small scalar map and a full batch both retain the helper, while
+        // the ordinary invoke is free to inline its own copy.
+        for len in [16, 67] {
+            let mut ir = String::from("package shared\nfn mix(x: bits[8] id=1) -> bits[8] {\n");
+            let mut value = "x".to_owned();
+            for id in 2..=18 {
+                let ret = if id == 18 { "ret " } else { "" };
+                ir.push_str(&format!(
+                    "  {ret}v{id}: bits[8] = add({value}, x, id={id})\n"
+                ));
+                value = format!("v{id}");
+            }
+            ir.push_str(&format!(
+                r#"}}
+top fn f(x: bits[8] id=19, xs: bits[8][{len}] id=20) -> (bits[8], bits[8][{len}]) {{
+  single: bits[8] = invoke(x, to_apply=mix, id=21)
+  mapped: bits[8][{len}] = map(xs, to_apply=mix, id=22)
+  ret both: (bits[8], bits[8][{len}]) = tuple(single, mapped, id=23)
+}}"#
+            ));
+            let p = Parser::new(&ir)
+                .parse_and_validate_package()
+                .map_err(|e| e.to_string())?;
+            let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
+            verify_package(&prepared)?;
+            let f = prepared.get_top_fn().unwrap();
+            assert!(
+                f.nodes
+                    .iter()
+                    .any(|n| matches!(&n.payload, P::Map { to_apply, .. } if to_apply == "mix"))
+            );
+            assert!(
+                !f.nodes
+                    .iter()
+                    .any(|n| matches!(n.payload, P::Invoke { .. }))
+            );
+            if len == 67 && batch::SUPPORTED {
+                assert!(batch::is_batch_eligible(prepared.get_fn("mix").unwrap()));
+            }
+        }
         Ok(())
     }
 
