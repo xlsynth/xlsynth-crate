@@ -6,7 +6,6 @@
 
 use super::{bitwise_simplification, cse, dce};
 use crate::ir_match::try_collect_nary_operands;
-use std::collections::HashSet;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::remap_payload_with;
@@ -52,18 +51,14 @@ fn get_bit_width(g: &NodeGraph, r: NodeRef) -> usize {
 }
 
 /// Match a complete reconstruction of one tuple in its original field order.
-fn match_tuple_reconstruction(
-    g: &NodeGraph,
-    fields: &[NodeRef],
-    projected_calls: &HashSet<String>,
-) -> Option<NodeRef> {
+fn match_tuple_reconstruction(g: &NodeGraph, fields: &[NodeRef]) -> Option<NodeRef> {
     let P::TupleIndex { tuple, index: 0 } = g.get_node(*fields.first()?).payload else {
         return None;
     };
     let source = g.get_node(tuple);
-    if let P::Invoke { to_apply, .. } = &source.payload
-        && projected_calls.contains(to_apply)
-    {
+    // Calls may return fields separately. Keep tuple projections so a
+    // caller never needs the callee to materialize the entire tuple.
+    if matches!(source.payload, P::Invoke { .. }) {
         return None;
     }
     let Type::Tuple(types) = &source.ty else {
@@ -115,14 +110,6 @@ fn simplify_array_read(
                     continue;
                 }
                 array = *value;
-            }
-            P::Literal(v) => {
-                let mut value = v;
-                for &r in rest {
-                    let elems = value.as_elements().ok()?;
-                    value = &elems[get_literal_index(g, r)?.min(elems.len().checked_sub(1)?)];
-                }
-                return Some(P::Literal(value.clone()));
             }
             _ => break,
         }
@@ -324,18 +311,11 @@ fn flatten_concat(g: &NodeGraph, args: &[NodeRef], uses: &[usize]) -> Option<P> 
 }
 
 /// Recognize a local replacement after all operands have been simplified.
-fn simplify_node(
-    g: &NodeGraph,
-    n: NodeRef,
-    uses: &[usize],
-    projected_calls: &HashSet<String>,
-) -> Option<P> {
+fn simplify_node(g: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
     let node = g.get_node(n);
     let w = || node.ty.bit_count();
     match &node.payload {
-        P::Tuple(fields) => {
-            match_tuple_reconstruction(g, fields, projected_calls).map(make_identity)
-        }
+        P::Tuple(fields) => match_tuple_reconstruction(g, fields).map(make_identity),
         P::TupleIndex { tuple, index } => match &g.get_node(*tuple).payload {
             P::Tuple(fields) => Some(make_identity(fields[*index])),
             _ => None,
@@ -523,15 +503,11 @@ pub(super) fn redirect_aliases(
 
 /// Count live uses once per sweep for concat flattening. Skip graphs with
 /// forward references to preserve event order.
-fn fold_and_simplify(
-    g: &mut NodeGraph,
-    roots: &mut [NodeRef],
-    projected_calls: &HashSet<String>,
-) -> Option<bool> {
+fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> Option<bool> {
     let mut uses = compute_live_use_counts(g, roots)?;
     let mut changed = false;
     let redirected = redirect_aliases(g, roots, |g, r| {
-        if let Some(p) = simplify_node(g, r, &uses, projected_calls)
+        if let Some(p) = simplify_node(g, r, &uses)
             && p != g.nodes[r.index].payload
         {
             g.nodes[r.index].replace_payload(p);
@@ -554,16 +530,11 @@ fn fold_and_simplify(
 }
 
 /// Run one forward simplification pass and prune dead operations. Remap all
-/// parameters and result slots, preserving tuple projections for the named
-/// callees. This exposes simpler callees before map formation without running
+/// parameters and result slots, preserving tuple projections of calls.
+/// This exposes simpler callees before map formation without running
 /// the bitwise rewrites that can change the cost of a bit-sliced kernel.
-pub fn simplify_graph(
-    g: &mut NodeGraph,
-    params: &mut [NodeRef],
-    roots: &mut [NodeRef],
-    projected_calls: &HashSet<String>,
-) {
-    if fold_and_simplify(g, roots, projected_calls).is_some() {
+pub fn simplify_graph(g: &mut NodeGraph, params: &mut [NodeRef], roots: &mut [NodeRef]) {
+    if fold_and_simplify(g, roots).is_some() {
         dce::remove_dead_graph_nodes(g, params, roots);
     }
 }
@@ -579,25 +550,12 @@ pub fn optimize_graph(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
-    optimize_graph_with_projected_calls(g, params, roots, last_id, &HashSet::new());
-}
-
-/// As in [`optimize_graph`], but keep the results of the named callees
-/// accessible only through tuple projections. A backend may return those
-/// fields separately without materializing a tuple.
-pub fn optimize_graph_with_projected_calls(
-    g: &mut NodeGraph,
-    params: &mut [NodeRef],
-    roots: &mut [NodeRef],
-    last_id: &mut usize,
-    projected_calls: &HashSet<String>,
-) {
     for node in &g.nodes {
         *last_id = (*last_id).max(node.text_id);
     }
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
-    while let Some(mut changed) = fold_and_simplify(g, roots, projected_calls) {
+    while let Some(mut changed) = fold_and_simplify(g, roots) {
         changed |= cse::eliminate(g, roots);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
         changed |= dce::remove_dead_graph_nodes(g, params, roots);
@@ -644,6 +602,28 @@ mod tests {
         );
         assert_eq!(f.ret_node_ref, Some(f.params[0]));
         assert_eq!(f.nodes.len(), 2); // Nil and the tuple parameter.
+    }
+
+    #[test]
+    fn preserve_tuple_projections_of_an_invoke() {
+        let f = optimized(
+            r#"fn f(x: bits[8] id=1) -> (bits[8], bits[8]) {
+  call: (bits[8], bits[8]) = invoke(x, to_apply=helper, id=2)
+  a: bits[8] = tuple_index(call, index=0, id=3)
+  b: bits[8] = tuple_index(call, index=1, id=4)
+  ret rebuilt: (bits[8], bits[8]) = tuple(a, b, id=5)
+}"#,
+            &[],
+        );
+        let P::Tuple(fields) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected a tuple of individual call results");
+        };
+        assert_eq!(fields.len(), 2);
+        for (i, &field) in fields.iter().enumerate() {
+            assert!(matches!(f.get_node(field).payload,
+                P::TupleIndex { tuple, index } if index == i
+                    && matches!(f.get_node(tuple).payload, P::Invoke { .. })));
+        }
     }
 
     #[test]
@@ -831,6 +811,22 @@ mod tests {
     }
 
     #[test]
+    fn fold_literal_read_past_an_unrelated_update() {
+        let f = optimized(
+            r#"fn f(x: bits[8] id=1) -> bits[8] {
+  base: bits[8][2] = literal(value=[3, 42], id=2)
+  zero: bits[1] = literal(value=0, id=3)
+  far: bits[8] = literal(value=7, id=4)
+  updated: bits[8][2] = array_update(base, x, indices=[zero], id=5)
+  ret read: bits[8] = array_index(updated, indices=[far], id=6)
+}"#,
+            &[vec![IrValue::make_ubits(8, 9).unwrap()]],
+        );
+        assert!(matches!(&f.get_node(f.ret_node_ref.unwrap()).payload,
+            P::Literal(value) if value.bits_equals_u64_value(42)));
+    }
+
+    #[test]
     fn read_clamps_and_update_ignores_out_of_range_index() {
         let f = optimized(
             r#"fn f(a: bits[8] id=1, b: bits[8] id=2, c: bits[8] id=3) -> bits[8] {
@@ -1004,12 +1000,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
             .map_err(|e| e.to_string())?;
         let plan = BlockEvalPlan::prepare_graph(&package, "delay")?;
         let mut cycle = plan.graph().clone();
-        simplify_graph(
-            &mut cycle.graph,
-            &mut cycle.params,
-            &mut cycle.results,
-            &HashSet::new(),
-        );
+        simplify_graph(&mut cycle.graph, &mut cycle.params, &mut cycle.results);
         let [x, q] = cycle.params[..] else {
             panic!("expected input port and register read")
         };
@@ -1033,7 +1024,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
         // Nine fields exceed the threshold for duplicating a shared concat.
         for (mut roots, expected_parts) in [(vec![out], 10), (vec![out, other], 2)] {
             let mut graph = f.graph.clone();
-            fold_and_simplify(&mut graph, &mut roots, &HashSet::new()).unwrap();
+            fold_and_simplify(&mut graph, &mut roots).unwrap();
             let P::Nary(N::Concat, parts) = &graph.get_node(out).payload else {
                 panic!("expected a concat")
             };
@@ -1108,12 +1099,7 @@ top block delay(clk: clock, x: bits[8], y: bits[8]) {
         )
         .parse_fn()
         .unwrap();
-        simplify_graph(
-            &mut f.graph,
-            &mut f.params,
-            f.ret_node_ref.as_mut_slice(),
-            &HashSet::new(),
-        );
+        simplify_graph(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice());
         assert_eq!(f.ret_node_ref, Some(f.params[0]));
     }
 }
