@@ -2648,12 +2648,14 @@ fn check_sources_impl(
         }
         declare_item(source_name)?;
     }
+    let mut session = imports.native_session;
     let Some(mut resolver) = ImportResolver::with_bindings(
         &module.uses,
         options,
         linked.map(|l| l.dslx_bindings.as_slice()),
         imports.native,
         import_check.backend,
+        session.as_deref_mut(),
     )?
     else {
         return Ok(None);
@@ -3202,7 +3204,7 @@ fn check_sources_impl(
             })
             .collect();
     }
-    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import)?;
+    checked.imports = resolver.finish_with_calls(used.as_ref(), import_check.on_import, session)?;
     Ok(Some(checked))
 }
 

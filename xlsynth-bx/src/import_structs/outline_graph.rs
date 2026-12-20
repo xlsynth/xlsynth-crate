@@ -2,10 +2,11 @@
 
 //! Resolve DSLX declarations in the source snapshot captured for a BX check.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[path = "native_files.rs"]
 mod native_files;
@@ -136,6 +137,7 @@ impl SourceModule {
 }
 
 /// Native logical and physical filenames can differ for Bazel runfiles.
+#[derive(Clone)]
 struct SourcePath {
     logical: PathBuf,
     physical: PathBuf,
@@ -160,10 +162,24 @@ struct ModuleSearch<'a> {
     editor: Option<&'a EditorFiles<'a>>,
 }
 
-/// File lookup decisions, including missing full-module use leaves, for one
-/// check.
+/// A session freezes DSLX lookup decisions (including absent use leaves) and
+/// shares only fully outlined modules, never a root's declaration index.
+#[derive(Default)]
+pub(crate) struct SourceCache {
+    locations: BTreeMap<String, Option<SourcePath>>,
+    modules: BTreeMap<String, CachedModule>,
+}
+
+/// Preserve every dependency, including shadowed leaves in a grouped use.
+struct CachedModule {
+    source: Rc<SourceModule>,
+    dependencies: BTreeSet<String>,
+}
+
+/// File lookups and use leaves reached by one check.
 struct SourceLocator<'a> {
     search: ModuleSearch<'a>,
+    cache: Option<&'a mut SourceCache>,
     locations: BTreeMap<String, Option<SourcePath>>,
     uses: BTreeMap<Vec<String>, UseBinding>,
 }
@@ -230,7 +246,14 @@ impl SourceLocator<'_> {
     fn lookup(&mut self, subject: &str) -> Option<&SourcePath> {
         self.locations
             .entry(subject.to_owned())
-            .or_insert_with(|| self.search.file(subject, "x"))
+            .or_insert_with(|| match &mut self.cache {
+                Some(cache) => cache
+                    .locations
+                    .entry(subject.to_owned())
+                    .or_insert_with(|| self.search.file(subject, "x"))
+                    .clone(),
+                None => self.search.file(subject, "x"),
+            })
             .as_ref()
     }
 
@@ -265,10 +288,12 @@ impl SourceLocator<'_> {
 /// one immutable import graph.
 #[derive(Default)]
 pub(super) struct OutlineGraph {
+    /// Shared by the main snapshot and any private annotation snapshots.
+    pub(super) stats: Rc<Cell<crate::ImportStats>>,
     /// BX use leaves in the same order as the declarations in the linked BX
     /// module.
     pub(super) roots: Vec<UseBinding>,
-    modules: BTreeMap<String, SourceModule>,
+    modules: BTreeMap<String, Rc<SourceModule>>,
     order: Vec<String>,
     targets: BTreeMap<DeclId, DeclId>,
     /// Exported types and their concrete nominal definitions after Rust
@@ -299,12 +324,18 @@ impl<'a> DslxSourceLoader<'a> {
         Self {
             locator: SourceLocator {
                 search: ModuleSearch::new(stdlib, search_paths),
+                cache: None,
                 locations: BTreeMap::new(),
                 uses: BTreeMap::new(),
             },
             graph: OutlineGraph::default(),
             dependencies: None,
         }
+    }
+
+    /// Share a session's DSLX snapshot from the first parser lookup onward.
+    pub(crate) fn set_source_cache(&mut self, cache: &'a mut SourceCache) {
+        self.locator.cache = Some(cache);
     }
 
     pub(crate) fn has_dslx_file(&mut self, subject: &str) -> bool {
@@ -435,22 +466,43 @@ impl OutlineGraph {
     fn capture(&mut self, root: String, locator: &mut SourceLocator<'_>) -> Result<(), String> {
         enum Visit {
             Enter(String),
-            Finish(String, BTreeSet<String>),
+            Finish(Box<SourceModule>, BTreeSet<String>),
+            Reuse(Rc<SourceModule>),
         }
         let mut pending = vec![Visit::Enter(root)];
         let mut active = BTreeSet::new();
         let modules = &mut self.modules;
         while let Some(visit) = pending.pop() {
             let subject = match visit {
-                Visit::Finish(subject, dependencies) => {
-                    let mut features = modules[&subject].features;
-                    for dependency in dependencies {
-                        features.type_parameters |= modules[&dependency].features.type_parameters;
-                        features.numeric_enums |= modules[&dependency].features.numeric_enums;
+                Visit::Finish(mut module, dependencies) => {
+                    for dependency in &dependencies {
+                        let features = modules[dependency].features;
+                        module.features.type_parameters |= features.type_parameters;
+                        module.features.numeric_enums |= features.numeric_enums;
                     }
-                    modules.get_mut(&subject).expect("captured module").features = features;
-                    active.remove(&subject);
-                    self.order.push(subject);
+                    let module = Rc::<SourceModule>::from(module);
+                    if let Some(cache) = &mut locator.cache {
+                        cache.modules.insert(
+                            module.subject.clone(),
+                            CachedModule {
+                                source: Rc::clone(&module),
+                                dependencies,
+                            },
+                        );
+                    }
+                    active.remove(&module.subject);
+                    self.order.push(module.subject.clone());
+                    modules.insert(module.subject.clone(), module);
+                    continue;
+                }
+                Visit::Reuse(module) => {
+                    // Replay even shadowed leaves so the current graph reserves
+                    // the same member spellings as an independent check.
+                    for leaf in &module.outline.uses {
+                        locator.use_binding(leaf)?;
+                    }
+                    self.order.push(module.subject.clone());
+                    modules.insert(module.subject.clone(), module);
                     continue;
                 }
                 Visit::Enter(subject) => subject,
@@ -459,6 +511,18 @@ impl OutlineGraph {
                 return Err(format!("cyclic DSLX import of '{subject}'"));
             }
             if modules.contains_key(&subject) {
+                continue;
+            }
+            if let Some(cache) = &locator.cache
+                && let Some(cached) = cache.modules.get(&subject)
+            {
+                // Only complete, acyclic subgraphs enter the cache. Visit the
+                // current root's dependencies in the original DFS order.
+                locator
+                    .locations
+                    .insert(subject.clone(), cache.locations[&subject].clone());
+                pending.push(Visit::Reuse(Rc::clone(&cached.source)));
+                pending.extend(cached.dependencies.iter().rev().cloned().map(Visit::Enter));
                 continue;
             }
             let path = locator
@@ -544,11 +608,8 @@ impl OutlineGraph {
                 .cloned()
                 .map(Visit::Enter)
                 .collect();
-            pending.push(Visit::Finish(subject.clone(), dependencies));
-            pending.extend(next);
-            modules.insert(
-                subject.clone(),
-                SourceModule {
+            pending.push(Visit::Finish(
+                Box::new(SourceModule {
                     subject,
                     source_path,
                     source,
@@ -559,14 +620,18 @@ impl OutlineGraph {
                         type_parameters,
                         numeric_enums,
                     },
-                },
-            );
+                }),
+                dependencies,
+            ));
+            pending.extend(next);
         }
         Ok(())
     }
 
     pub(super) fn sources(&self) -> impl Iterator<Item = &SourceModule> {
-        self.order.iter().map(|subject| &self.modules[subject])
+        self.order
+            .iter()
+            .map(|subject| self.modules[subject].as_ref())
     }
 
     /// Give native checking a private module namespace for this snapshot.
@@ -1378,6 +1443,27 @@ pub fn make() -> Frame { zero!<Frame>() }
         assert!(graph.has_module("pkg.b"));
         assert_eq!(graph.named("facade", "Pick"), graph.named("pkg.b", "Item"));
         assert_ne!(graph.named("facade", "Pick"), graph.named("pkg.a", "Item"));
+
+        // A warm traversal must replay the shadowed leaf but not an unrelated
+        // earlier root or its member names.
+        fs::write(dir.path().join("extra.x"), "pub type Only = u32;")?;
+        let paths = [dir.path()];
+        let mut cache = SourceCache::default();
+        let mut load = |uses: &[UsePath]| {
+            let mut loader = DslxSourceLoader::new(xlsynth::default_dslx_stdlib_path(), &paths);
+            loader.set_source_cache(&mut cache);
+            loader.finish(uses).map_err(|(_, message)| message)
+        };
+        let cold = load(&crate::parse_module("use extra::Only; use facade::Pick;")?.uses)?;
+        fs::remove_file(dir.path().join("pkg/a.x"))?;
+        fs::create_dir(dir.path().join("pkg/b"))?;
+        fs::write(dir.path().join("pkg/b/Item.x"), "pub type New = u32;")?;
+        let warm = load(&uses)?;
+        assert_eq!(warm.order, graph.order);
+        assert_eq!(warm.member_use_names, graph.member_use_names);
+        for (subject, module) in &warm.modules {
+            assert!(Rc::ptr_eq(module, &cold.modules[subject]));
+        }
         Ok(())
     }
 
