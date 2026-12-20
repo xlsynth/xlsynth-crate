@@ -41,10 +41,8 @@ pub(super) fn flatten_for_trials(package: &Package, top: &str) -> Result<Package
 /// Identifies checks and events that may be observable even outside a
 /// function's return cone, including those in callees evaluated eagerly.
 fn eager_effect(node: &Node, effectful: &HashSet<&str>) -> bool {
-    matches!(
-        node.payload,
-        NodePayload::Assert { .. } | NodePayload::Cover { .. } | NodePayload::Trace { .. }
-    ) || executed_callee(node).is_some_and(|name| effectful.contains(name))
+    node.payload.is_side_effecting()
+        || executed_callee(node).is_some_and(|name| effectful.contains(name))
 }
 
 /// Only inline a block's calls if neither their bodies nor their actuals can

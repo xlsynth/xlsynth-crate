@@ -173,13 +173,10 @@ pub fn direct_function_references(graph: &NodeGraph) -> BTreeSet<&str> {
 
 /// Enumerates call sites in storage order, independent of linker renaming.
 pub(crate) fn callees_in_node_order(graph: &NodeGraph) -> impl DoubleEndedIterator<Item = &str> {
-    graph.nodes.iter().filter_map(|node| match &node.payload {
-        NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => {
-            Some(to_apply.as_str())
-        }
-        NodePayload::CountedFor { body, .. } => Some(body.as_str()),
-        _ => None,
-    })
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| node.payload.callee_name())
 }
 
 /// Returns true when `f` references another function via `invoke`, `map`, or
@@ -403,15 +400,7 @@ pub fn operands(payload: &NodePayload) -> Vec<NodeRef> {
 /// Block state and instantiation nodes are intentionally excluded:
 /// reachability of those nodes is determined by block-to-function conversion.
 pub fn is_observable_effect_root(payload: &NodePayload) -> bool {
-    matches!(
-        payload,
-        NodePayload::Assert { .. }
-            | NodePayload::Trace { .. }
-            | NodePayload::Cover { .. }
-            | NodePayload::Invoke { .. }
-            | NodePayload::Map { .. }
-            | NodePayload::CountedFor { .. }
-    )
+    payload.is_side_effecting() || payload.callee_name().is_some()
 }
 
 /// Orders every stored node after its operands using iterative DFS.

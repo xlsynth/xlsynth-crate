@@ -130,12 +130,11 @@ pub(super) fn inline_calls(
         // A callee may have observable work outside its return cone. Keep
         // its original event identities and all eager argument dependencies.
         if f.ffi_proto().is_some()
-            || f.nodes.iter().any(|n| match &n.payload {
-                P::Assert { .. } | P::Cover { .. } | P::Trace { .. } => true,
-                P::Invoke { to_apply, .. }
-                | P::Map { to_apply, .. }
-                | P::CountedFor { body: to_apply, .. } => !pure.contains(to_apply.as_str()),
-                _ => false,
+            || f.nodes.iter().any(|n| {
+                n.payload.is_side_effecting()
+                    || n.payload
+                        .callee_name()
+                        .is_some_and(|name| !pure.contains(name))
             })
         {
             continue;
@@ -177,6 +176,35 @@ mod tests {
     use std::fmt::Write;
     use xlsynth_pir::ir_parser::Parser;
     use xlsynth_pir::ir_verify::verify_package;
+
+    #[test]
+    fn inlining_accounts_for_effects_in_unused_map_results() {
+        let ir = r#"package effects
+fn leaf(x: bits[1] id=1) -> bits[1] {
+  EFFECT
+  ret result: bits[1] = identity(x, id=3)
+}
+fn wrapper(xs: bits[1][2] id=4) -> bits[1][2] {
+  unused: bits[1][2] = map(xs, to_apply=leaf, id=5)
+  ret result: bits[1][2] = identity(xs, id=6)
+}
+top fn entry(xs: bits[1][2] id=7) -> bits[1][2] {
+  ret result: bits[1][2] = invoke(xs, to_apply=wrapper, id=8)
+}
+"#;
+        // The map runs even though the wrapper returns its input unchanged.
+        for (effect, expected_callee) in [
+            ("", None),
+            (r#"hit: () = cover(x, label="hit", id=2)"#, Some("wrapper")),
+        ] {
+            let source = ir.replace("EFFECT", effect);
+            let mut pkg = Parser::new(&source).parse_and_verify_package().unwrap();
+            inline_calls(&mut pkg, &mut [], None).unwrap();
+            let entry = pkg.get_top_fn().unwrap();
+            let result = entry.get_node(entry.ret_node_ref.unwrap());
+            assert_eq!(result.payload.callee_name(), expected_callee);
+        }
+    }
 
     #[test]
     fn repeated_calls_are_independent_of_prior_expansions() -> Result<(), Box<dyn std::error::Error>>

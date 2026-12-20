@@ -274,11 +274,7 @@ pub(super) fn executed_callee(node: &Node) -> Option<&str> {
     if empty_iteration_result(node).is_some() {
         return None;
     }
-    match &node.payload {
-        NodePayload::Invoke { to_apply, .. } | NodePayload::Map { to_apply, .. } => Some(to_apply),
-        NodePayload::CountedFor { body, .. } => Some(body),
-        _ => None,
-    }
+    node.payload.callee_name()
 }
 
 /// Allocates unique package IDs and bounds additional IR materialized before

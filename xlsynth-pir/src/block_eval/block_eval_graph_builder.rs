@@ -476,12 +476,11 @@ pub(super) fn prepare_program(
     // Keep event sites in the top graph for instance-specific diagnostics
     // and preserve the order of independent events, including in functions.
     if hierarchy.members.iter().any(|member| {
-        member.graph().nodes.iter().any(|node| {
-            matches!(
-                node.payload,
-                NodePayload::Assert { .. } | NodePayload::Trace { .. } | NodePayload::Cover { .. }
-            )
-        })
+        member
+            .graph()
+            .nodes
+            .iter()
+            .any(|node| node.payload.is_side_effecting())
     }) {
         return Ok((prepare(package, top)?, Vec::new()));
     }
