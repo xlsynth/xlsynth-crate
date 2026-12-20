@@ -7,7 +7,6 @@ use super::simplify::redirect_aliases;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use xlsynth_pir::ir::{Node, NodeGraph, NodePayload as P, NodeRef, Unop};
-use xlsynth_pir::ir_utils::operands;
 
 /// Order operands by node index after earlier aliases have been resolved.
 fn canonicalize_commutative_operands(payload: &mut P) -> bool {
@@ -23,42 +22,38 @@ fn canonicalize_commutative_operands(payload: &mut P) -> bool {
     true
 }
 
-/// Hash the operation type, opcode and inputs to find candidate matches.
-/// Always compare the complete payload before substituting a value.
-fn compute_fingerprint(node: &Node) -> Option<u64> {
+/// Only merge known pure operations. New operations require explicit opt-in.
+fn is_cse_candidate(payload: &P) -> bool {
+    matches!(
+        payload,
+        P::Literal(_)
+            | P::BitSlice { .. }
+            | P::TupleIndex { .. }
+            | P::Nary(..)
+            | P::Unop(..)
+            | P::Binop(..)
+            | P::ArrayIndex { .. }
+            | P::ArrayUpdate { .. }
+            | P::ZeroExt { .. }
+            | P::SignExt { .. }
+            | P::DynamicBitSlice { .. }
+            | P::BitSliceUpdate { .. }
+            | P::Tuple(..)
+            | P::Array(..)
+            | P::ArraySlice { .. }
+            | P::Sel { .. }
+            | P::PrioritySel { .. }
+            | P::OneHot { .. }
+            | P::OneHotSel { .. }
+    )
+}
+
+/// Find candidate matches by hash, then confirm equality before forwarding.
+fn compute_fingerprint(node: &Node) -> u64 {
     let mut h = DefaultHasher::new();
     node.ty.hash(&mut h);
-    std::mem::discriminant(&node.payload).hash(&mut h);
-    match &node.payload {
-        P::Literal(value) => value.hash(&mut h),
-        P::BitSlice { start, .. } => start.hash(&mut h),
-        P::TupleIndex { index, .. } => index.hash(&mut h),
-        P::Nary(op, _) => op.hash(&mut h),
-        P::Unop(op, _) => std::mem::discriminant(op).hash(&mut h),
-        P::Binop(op, ..) => std::mem::discriminant(op).hash(&mut h),
-        P::ArrayIndex {
-            assumed_in_bounds, ..
-        }
-        | P::ArrayUpdate {
-            assumed_in_bounds, ..
-        } => assumed_in_bounds.hash(&mut h),
-        P::ZeroExt { .. }
-        | P::SignExt { .. }
-        | P::DynamicBitSlice { .. }
-        | P::BitSliceUpdate { .. }
-        | P::Tuple(..)
-        | P::Array(..)
-        | P::ArraySlice { .. }
-        | P::Sel { .. }
-        | P::PrioritySel { .. }
-        | P::OneHot { .. }
-        | P::OneHotSel { .. } => {
-            // Complete payload equality disambiguates any remaining attributes.
-        }
-        _ => return None,
-    }
-    operands(&node.payload).hash(&mut h);
-    Some(h.finish())
+    node.payload.hash(&mut h);
+    h.finish()
 }
 
 /// Forward consumers to the earliest equivalent expression in node order.
@@ -71,7 +66,10 @@ pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
         if let P::Unop(Unop::Identity, x) = n.payload {
             return Some(x);
         }
-        let prior = *seen.entry(compute_fingerprint(n)?).or_insert(r);
+        if !is_cse_candidate(&n.payload) {
+            return None;
+        }
+        let prior = *seen.entry(compute_fingerprint(n)).or_insert(r);
         if prior == r {
             return None;
         }
@@ -134,6 +132,26 @@ mod tests {
         assert_eq!(v[0], v[1]);
         assert_ne!(v[2], v[3]);
         assert_ne!(v[4], v[5]);
+    }
+
+    #[test]
+    fn merge_one_hot_nodes_with_matching_priority() {
+        let mut f = Parser::new(
+            r#"fn f(x: bits[4] id=1) -> (bits[5], bits[5], bits[5]) {
+  a: bits[5] = one_hot(x, lsb_prio=true, id=2)
+  b: bits[5] = one_hot(x, lsb_prio=false, id=3)
+  c: bits[5] = one_hot(x, lsb_prio=false, id=4)
+  ret out: (bits[5], bits[5], bits[5]) = tuple(a, b, c, id=5)
+}"#,
+        )
+        .parse_fn()
+        .unwrap();
+        eliminate(&mut f.graph, f.ret_node_ref.as_mut_slice());
+        let P::Tuple(v) = &f.get_node(f.ret_node_ref.unwrap()).payload else {
+            panic!("expected the result tuple")
+        };
+        assert_ne!(v[0], v[1]);
+        assert_eq!(v[1], v[2]);
     }
 
     #[test]
