@@ -6,11 +6,11 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::call_graph::reachable_functions_in_dependency_order;
 use crate::desugar_extensions::{
     DesugarError, desugar_extensions_in_package, normalize_member, wrap_extensions_in_package,
 };
 use crate::ir::{Block, ExtensionLowering, FileTable, IrFormat, Package, PackageMember};
-use crate::ir_inline::reachable_functions_in_dependency_order;
 use crate::ir_parser::{
     PIR_EXTENSION_MARKER, Parser, convert_ffi_invokes_to_extension_ops, emit_block,
 };
@@ -42,7 +42,7 @@ impl Package {
     }
 
     /// Prepare the exact emitted graph for consumers such as range analysis.
-    pub(crate) fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
+    pub fn prepare_for_emission(&mut self, format: IrFormat) -> Result<(), DesugarError> {
         prepare_members(self, format)?;
         if matches!(format, IrFormat::XlsCompatible { .. }) {
             order_xls_members(self)?;

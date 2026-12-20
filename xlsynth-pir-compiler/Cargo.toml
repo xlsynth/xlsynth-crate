@@ -26,6 +26,7 @@ target-lexicon = "0.13.5"
 thiserror.workspace = true
 xlsynth = { path = "../xlsynth", version = "0.95.0" }
 xlsynth-pir = { path = "../xlsynth-pir", version = "0.95.0" }
+xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.95.0" }
 xlsynth-pir-compiler-runtime = { path = "../xlsynth-pir-compiler-runtime", version = "0.95.0" }
 
 [dev-dependencies]

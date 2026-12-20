@@ -5,12 +5,13 @@
 use std::collections::HashMap;
 
 use crate::block_inline::{flatten_block_hierarchy, uniquify_name};
-use crate::dce::remove_dead_nodes;
 use crate::ir::{
     self, Block, NodeGraph, NodePayload, NodeRef, Package, PackageMember, Register, Type,
 };
 use crate::ir_rebase_ids::package_max_emitted_node_id;
+use crate::ir_utils::is_observable_effect_root;
 use crate::ir_verify::{verify_function_in_package, verify_package};
+use crate::live_graph::compact_function;
 
 /// A data port in the original block's declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub struct TransitionReset {
 /// state. Each field retains its IR type, including aggregate and empty values.
 /// Evaluate calls in the original package with
 /// [`crate::ir_eval::eval_fn_in_package`]. For symbolic execution or IR
-/// serialization, [`crate::ir_inline::package_with_reachable_callees`] builds
+/// serialization, [`crate::call_graph::package_with_reachable_callees`] builds
 /// a standalone package containing the transition and its callees.
 #[derive(Debug, Clone)]
 pub struct BlockTransition {
@@ -244,7 +245,7 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
     Ok(BlockTransition {
         // Keep output/state cones and observable effects, dropping unit-valued
         // sinks unless a user actually consumes them.
-        function: remove_dead_nodes(&function),
+        function: compact_function(&function, is_observable_effect_root),
         inputs,
         outputs,
         registers: block.registers.clone(),
@@ -258,8 +259,8 @@ fn project_transition(package: &Package, block: &Block) -> Result<BlockTransitio
 #[cfg(test)]
 mod tests {
     use crate::IrValue;
+    use crate::call_graph::package_with_reachable_callees;
     use crate::ir_eval::{FnEvalResult, eval_fn_in_package};
-    use crate::ir_inline::package_with_reachable_callees;
     use crate::ir_parser::Parser;
 
     use super::*;

@@ -26,9 +26,9 @@ use std::path::Path;
 
 use xlsynth_pir::ir::{Fn, NodePayload, NodeRef, Package, PackageMember};
 use xlsynth_pir::ir_eval::{FnEvalFailure, FnEvalResult, eval_fn_in_package};
-use xlsynth_pir::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
 use xlsynth_pir::ir_value_utils::zero_ir_value_for_type;
 use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir_opt::analysis::ir_fn_cone_extract::{SinkSelector, extract_fn_cone_to_params};
 
 use crate::ast::{SourcePosition, TestKind};
 use crate::lower::{LoweredModule, lower_with_imports};

@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use xlsynth_pir::IrValue;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Package, Type};
 use xlsynth_pir::ir_builder::{BValue, FnBuilder};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_parser::Parser;
 
 /// Provides the linked design and resource limits for lowering a proof.

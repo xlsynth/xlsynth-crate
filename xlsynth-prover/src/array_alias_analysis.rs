@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
-use xlsynth_pir::array_alias_rewrite::{
+use xlsynth_pir::ir::{self, NodePayload, NodeRef, Type};
+use xlsynth_pir_opt::passes::array_alias_rewrite::{
     ArrayAccessPair, ArrayAliasFact, ArrayAliasRelation, ArrayReadRewriteOutcome,
     rewrite_array_reads_with_alias_facts,
 };
-use xlsynth_pir::ir::{self, NodePayload, NodeRef, Type};
 
 use crate::prover::translate::{get_fn_inputs, ir_to_smt_with_node_terms};
 use crate::prover::types::{ProverFn, UfRegistry};

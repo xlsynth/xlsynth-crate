@@ -4,8 +4,8 @@ use crate::common::write_stdout;
 use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
-use xlsynth_pir::ir_fn_rm_asserts::remove_asserts_from_package;
 use xlsynth_pir::ir_parser;
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::remove_asserts_from_package;
 
 /// Handles the `ir-fn-rm-asserts` driver subcommand.
 pub fn handle_ir_fn_rm_asserts(matches: &ArgMatches, _config: &Option<ToolchainConfig>) {

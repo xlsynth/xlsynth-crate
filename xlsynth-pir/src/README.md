@@ -249,8 +249,9 @@ adapters use native values and bits directly. Range-analysis results are copied
 to native storage once, when they leave the XLS analysis API.
 
 `xlsynth-pir` depends on libxls for upstream optimization and other XLS
-integration. The [augmented optimizer](../../xlsynth-aug-opt/README.md), including
-its local PIR rewrites and g8r cost integration, lives in `xlsynth-aug-opt`.
+integration. [`xlsynth-pir-opt`](../../xlsynth-pir-opt/README.md) provides
+analyses, rewrites and the augmented optimizer. The driver supplies a gate
+cost evaluator from [`xlsynth-g8r`](../../xlsynth-g8r/README.md).
 Consumers that need only native values and `.irvals` parsing can depend directly
 on `xlsynth-ir-value`.
 

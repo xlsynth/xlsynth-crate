@@ -5,7 +5,7 @@ use crate::gatify::prep_for_gatify::PrepForGatifyOptions;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir::IrFormat;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_range_info::IrRangeInfo;
+use xlsynth_pir_opt::analysis::ir_range_info::IrRangeInfo;
 use xlsynth_prover::prover::SolverChoice;
 
 /// Whether solver-backed array alias analysis is enabled by default.
@@ -203,27 +203,53 @@ pub fn prepare_ir_for_gatify_from_ir_text(
         .get_fn(&top_fn_name)
         .ok_or_else(|| format!("PIR package has no function named '{top_fn_name}'"))?;
 
-    // Parse with xlsynth for libxls analysis.
     let lowered_ir_text = pir_package
         .emit_ir(IrFormat::XLS_COMPATIBLE)
         .map_err(|e| format!("XLS-compatible IR emission failed: {e}"))?;
-    let mut xlsynth_package = xlsynth::IrPackage::parse_ir(&lowered_ir_text, None)
-        .map_err(|e| format!("xlsynth parse_ir failed: {e}"))?;
-    xlsynth_package
-        .set_top_by_name(&top_fn_name)
-        .map_err(|e| format!("xlsynth set_top_by_name('{top_fn_name}') failed: {e}"))?;
-    let analysis = xlsynth_package
-        .create_ir_analysis()
-        .map_err(|e| format!("xlsynth create_ir_analysis failed: {e}"))?;
-
-    let range_info = IrRangeInfo::build_from_analysis(&analysis, pir_fn)
-        .map_err(|e| format!("building IrRangeInfo failed: {e}"))?;
+    let range_info = IrRangeInfo::from_xls_ir_text(&lowered_ir_text, pir_fn)?;
 
     Ok(PreparedIrForGatify {
         pir_package,
         top_fn_name,
         range_info,
     })
+}
+
+/// Optimizes before formal array-alias analysis, range analysis, and mapping.
+///
+/// Local profitability uses the same gate folding and sharing options as the
+/// subsequent mapping. With aug-opt disabled, this calls g8r directly.
+pub fn ir2gates_from_ir_text_with_aug_opt(
+    ir_text: &str,
+    top: Option<&str>,
+    aug_options: xlsynth_pir_opt::AugOptOptions,
+    gate_options: Ir2GatesOptions,
+) -> Result<Ir2GatesOutput, String> {
+    if !aug_options.enable {
+        return ir2gates_from_ir_text(ir_text, top, gate_options);
+    }
+    let top_name = match top {
+        Some(name) => name.to_string(),
+        None => ir_parser::Parser::new(ir_text)
+            .parse_and_validate_package()
+            .map_err(|error| format!("PIR parse/validate failed: {error}"))?
+            .get_top_fn()
+            .ok_or_else(|| "PIR package has no top function".to_string())?
+            .name
+            .clone(),
+    };
+    let mut evaluator = crate::ir_cost::GateBuilderCostEvaluator::default()
+        .with_gate_builder_options(crate::gate_builder::GateBuilderOptions {
+            fold: gate_options.fold,
+            hash: gate_options.hash,
+        });
+    let optimized = xlsynth_pir_opt::run_aug_opt_over_ir_text(
+        ir_text,
+        Some(&top_name),
+        aug_options,
+        &mut evaluator,
+    )?;
+    ir2gates_from_ir_text(&optimized, Some(&top_name), gate_options)
 }
 
 pub fn ir2gates_from_ir_text(

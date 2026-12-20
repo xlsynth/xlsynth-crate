@@ -6,7 +6,7 @@ use clap::ArgMatches;
 use xlsynth_pir::ir;
 use xlsynth_pir::ir_corpus::walk_ir_files_sorted;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_query;
+use xlsynth_pir_opt::ir_query;
 
 use crate::common::parse_bool_flag_or;
 use crate::common::write_stdout_line;

@@ -11,8 +11,8 @@ use xlsynth_pir::ir_eval::{EvalObserver, FnEvalResult, SelectEvent, eval_fn_with
 use xlsynth_pir::ir_random::{
     EntropySource, OperationSet, RandomFnOptions, RandomOperation, StopPolicy, generate_fn,
 };
-use xlsynth_pir::range_analysis::{IntervalSet, RangeValue, analyze_fn};
 use xlsynth_pir::{FnBuilder, IrBits, IrValue};
+use xlsynth_pir_opt::analysis::range_analysis::{IntervalSet, RangeValue, analyze_fn};
 use xlsynth_prover::prover::translate::{get_fn_inputs, ir_to_smt_with_node_terms};
 use xlsynth_prover::prover::types::{ProverFn, UfRegistry};
 use xlsynth_prover::solver::bitwuzla::{Bitwuzla, BitwuzlaOptions};

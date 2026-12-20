@@ -4,15 +4,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::block_inline::flatten_block_hierarchy;
 use crate::block_invoke_inline::BlockInvokeInliner;
-use crate::dce::remove_dead_nodes;
+use crate::call_graph::package_with_reachable_callees;
 use crate::ir::{self, Block, BlockPort, NodePayload, NodeRef, Type};
 use crate::ir_eval::eval_pure_if_supported;
-use crate::ir_inline::package_with_reachable_callees;
 use crate::ir_parser::Parser;
 use crate::ir_rebase_ids::package_max_emitted_node_id;
 use crate::ir_utils::{
-    callees_in_node_order, compact_and_toposort_in_place, compute_users, operands, verify_no_cycle,
+    callees_in_node_order, compute_users, is_observable_effect_root, operands, verify_no_cycle,
 };
+use crate::live_graph::compact_function;
 use crate::{IrBits, IrValue};
 
 #[derive(Debug, Clone, Default)]
@@ -53,10 +53,7 @@ pub fn block_package_to_fn(pkg: &ir::Package, options: &Block2FnOptions) -> Resu
     collapse_registers(&mut f)?;
 
     verify_no_cycle(&f).map_err(|e| format!("block2fn: {e}"))?;
-    let mut f = remove_dead_nodes(&f);
-    compact_and_toposort_in_place(&mut f).map_err(|e| format!("block2fn: compact failed: {e}"))?;
-
-    Ok(f)
+    Ok(compact_function(&f, is_observable_effect_root))
 }
 
 /// Converts the selected block and retains just the functions its result calls.
@@ -718,7 +715,6 @@ mod tests {
     use super::*;
     use crate::ir::{MemberType, PackageMember};
     use crate::ir_parser::Parser;
-    use crate::ir_query::{find_matching_nodes, matches_node, parse_query};
 
     #[test]
     fn combinational_projection_preserves_calls_and_unique_ids() -> Result<(), String> {
@@ -1046,32 +1042,10 @@ top block sample(x: bits[8], y: bits[8], z: (())) {
         block.get_output_port(name).is_some()
     }
 
-    fn assert_output_matches(block: &Block, name: &str, query_text: &str) {
-        let node_ref = output_node_ref(block, name);
-        let query = parse_query(query_text).expect("valid query");
-        assert!(
-            matches_node(block, &query, node_ref),
-            "output '{name}' did not match '{query_text}'"
-        );
-    }
-
-    fn assert_return_matches(function: &ir::Fn, query_text: &str) {
-        let query = parse_query(query_text).expect("valid query");
-        assert!(matches_node(
-            function,
-            &query,
-            function.ret_node_ref.unwrap()
-        ));
-    }
-
-    fn assert_no_matches(f: &ir::NodeGraph, query_text: &str) {
-        let query = parse_query(query_text)
-            .unwrap_or_else(|e| panic!("invalid query '{}': {e}", query_text));
-        let matches = find_matching_nodes(f, &query);
-        assert!(
-            matches.is_empty(),
-            "expected no matches for query '{}'",
-            query_text
+    fn assert_literal(graph: &ir::NodeGraph, value: NodeRef, expected: bool) {
+        assert_eq!(
+            graph.get_node(value).payload,
+            NodePayload::Literal(IrValue::bool(expected))
         );
     }
 
@@ -1134,8 +1108,8 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
 
-        assert_output_matches(&f, "out0", "literal(0)");
-        assert_output_matches(&f, "out1", "input_port(name=\"b\")");
+        assert_literal(&f, output_node_ref(&f, "out0"), false);
+        assert_eq!(output_node_ref(&f, "out1"), f.get_input_port("b").unwrap());
     }
 
     #[test]
@@ -1151,8 +1125,8 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
 
-        assert_output_matches(&f, "out0", "literal(0)");
-        assert_output_matches(&f, "out1", "literal(1)");
+        assert_literal(&f, output_node_ref(&f, "out0"), false);
+        assert_literal(&f, output_node_ref(&f, "out1"), true);
     }
 
     #[test]
@@ -1173,7 +1147,7 @@ top block top(out0: bits[1], out1: bits[1], out2: bits[1]) {
             f.port_type(f.get_output_port("out1").unwrap()),
             &Type::Bits(1)
         );
-        assert_output_matches(&f, "out1", "literal(1)");
+        assert_literal(&f, output_node_ref(&f, "out1"), true);
     }
 
     #[test]
@@ -1229,8 +1203,12 @@ top block top(a: bits[1], out: bits[1]) {
 "#;
         let f = run_block2fn(block_ir, &[("a", "1")], &[]);
         assert_eq!(f.params.len(), 0, "tied input should be removed");
-        assert_no_matches(&f, "param(name=\"a\")");
-        assert_return_matches(&f, "literal(1)");
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, NodePayload::Param))
+        );
+        assert_literal(&f, f.ret_node_ref.unwrap(), true);
     }
 
     #[test]
@@ -1254,9 +1232,18 @@ top block top(a: bits[1], b: bits[1], out: (bits[1], bits[1])) {
         };
         tie_input_ports(&mut f, &opts).expect("tie_input_ports succeeds");
         assert_eq!(f.input_ports().count(), 0, "tied inputs should be removed");
-        assert_no_matches(&f, "param(name=\"a\")");
-        assert_no_matches(&f, "param(name=\"b\")");
-        assert_output_matches(&f, "out", "tuple(literal(0), literal(1))");
+        assert!(
+            !f.nodes
+                .iter()
+                .any(|n| matches!(n.payload, NodePayload::Param))
+        );
+        let tuple = f.get_node(output_node_ref(&f, "out"));
+        let NodePayload::Tuple(args) = &tuple.payload else {
+            panic!("expected tuple, got {tuple:?}");
+        };
+        assert_eq!(args.len(), 2);
+        assert_literal(&f, args[0], false);
+        assert_literal(&f, args[1], true);
     }
 
     #[test]
@@ -1278,6 +1265,6 @@ top block top(a: bits[1], b: bits[1], out0: bits[1], out1: bits[1]) {
         drop_output_ports(&mut f, &opts).expect("drop_output_ports succeeds");
         assert!(has_output_port(&f, "out0"));
         assert!(!has_output_port(&f, "out1"));
-        assert_output_matches(&f, "out0", "input_port(name=\"a\")");
+        assert_eq!(output_node_ref(&f, "out0"), f.get_input_port("a").unwrap());
     }
 }

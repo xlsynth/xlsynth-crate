@@ -242,7 +242,7 @@ In general, when representing IR values with arbitrary bit widths, prefer `xlsyn
 **Process guard**: in transform/matcher code, do not use `IrValue::to_u64()` / `IrBits::to_u64()` to recognize literals. Use width-agnostic helpers (`IrBits::equals_u64_value()` or `IrValue::bits_equals_u64_value()`), so patterns keep matching for widths > 64.
 
 When writing PIR rewrites or recognizers (for example in `prep_for_gatify` or
-`aug_opt`), prefer the `xlsynth_pir::ir_match` combinators over open-coded
+`aug_opt`), prefer the `xlsynth_pir_opt::ir_match` combinators over open-coded
 operand-position checks when matching structural patterns. Rewrites should not
 depend on a fragile syntax spelling such as `xor(a, b)` but not `xor(b, a)`, or
 `and(en, x0, x1)` but not `and(x1, and(en, x0))`, unless the order or nesting is
@@ -333,33 +333,34 @@ cargo run -p xlsynth-driver -- ir2pipeline path/to/pkg.ir --top main --delay_mod
 
 ### Standalone binary: `xlsynth-pir-aug-opt`
 
-The `xlsynth-aug-opt` crate provides a dedicated debugging binary that runs the sandwich and allows multiple rounds:
+The `xlsynth-g8r` crate provides a debugging binary that runs the sandwich
+and accepts multiple rounds.
 
 ```bash
-cargo run -p xlsynth-aug-opt --bin xlsynth-pir-aug-opt -- path/to/pkg.ir --top main --rounds 1
+cargo run -p xlsynth-g8r --bin xlsynth-pir-aug-opt -- path/to/pkg.ir --top main --rounds 1
 ```
 
 This binary also accepts `-` as input to read IR text from stdin.
 
-The driver and this binary use the canonical
-`xlsynth_aug_opt::run_aug_opt_over_ir_text` entrypoint, which supplies g8r costing
-for profitability-gated rewrites. The `_with_stats` variant also reports rewrite
-counts. Optimizer options, results, and rewrites belong to `xlsynth-aug-opt`;
-PIR and g8r remain dependencies of that crate and do not re-export its APIs.
+The optimizer options, results, rewrites and cost interfaces live in
+`xlsynth-pir-opt`. Pass `&mut xlsynth_g8r::ir_cost::GateBuilderCostEvaluator::default()`
+as the last argument to `xlsynth_pir_opt::run_aug_opt_over_ir_text` to use
+the same cost model as the driver and debug binary. The `_with_stats` variant
+also reports rewrite counts.
 
 For optimization followed by gate mapping, use
-`xlsynth_aug_opt::ir2gates_from_ir_text(ir_text, top, aug_options, g8r_options)`.
+`xlsynth_g8r::ir2gates::ir2gates_from_ir_text_with_aug_opt(ir_text, top, aug_options, g8r_options)`.
 It optimizes before g8r preparation and uses the mapper's folding and hashing
 settings during costing. `Ir2GatesOptions` contains only mapping options.
-See the [crate README](xlsynth-aug-opt/README.md) for API migration and the
-[optimizer guide](xlsynth-aug-opt/docs/aug_opt.md) for rewrite details.
+See the [crate README](xlsynth-pir-opt/README.md) for API migration and the
+[optimizer guide](xlsynth-pir-opt/docs/aug_opt.md) for rewrite details.
 
 ### Aug-opt-only mode (debug binary only)
 
 For isolating aug-opt rewrites (without any libxls optimization passes), use the debug binary's `--aug-opt-only` flag:
 
 ```bash
-cargo run -p xlsynth-aug-opt --bin xlsynth-pir-aug-opt -- path/to/pkg.ir --top main --rounds 1 --aug-opt-only
+cargo run -p xlsynth-g8r --bin xlsynth-pir-aug-opt -- path/to/pkg.ir --top main --rounds 1 --aug-opt-only
 ```
 
 ## Test

@@ -8,8 +8,8 @@ use xlsynth_pir::block_inline::{
     HierarchySchedule, extract_modeled_block_hierarchy, inline_all_blocks_with_scheduling,
 };
 use xlsynth_pir::block_invoke_inline::inline_block_invokes_in_blocks;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Node, NodePayload, NodeRef, Package, PackageMember};
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::operands;
 
 use super::proof_bounds::executed_callee;

@@ -2,7 +2,6 @@
 
 use clap::ArgMatches;
 use xlsynth_pir::ir_emit::GeneratedIr;
-use xlsynth_pir::ir_outline;
 use xlsynth_pir::ir_rebase_ids::rebase_fn_ids;
 use xlsynth_pir::{
     ir, ir_parser,
@@ -13,6 +12,7 @@ use xlsynth_pir::{
         extract_dual_difference_subgraphs_with_shared_params_and_metadata,
     },
 };
+use xlsynth_pir_opt::passes::ir_outline;
 
 use crate::toolchain_config::ToolchainConfig;
 use comfy_table::presets::ASCII_MARKDOWN;

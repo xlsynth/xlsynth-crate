@@ -14,7 +14,7 @@ pub fn handle_ir_annotate_ranges(matches: &ArgMatches, _config: &Option<Toolchai
     });
 
     let annotated =
-        xlsynth_pir::ir_annotate_ranges::annotate_ranges_in_package_ir_text_with_format(
+        xlsynth_pir_opt::analysis::ir_annotate_ranges::annotate_ranges_in_package_ir_text_with_format(
             &file_content,
             top,
             crate::common::parse_ir_format(matches),

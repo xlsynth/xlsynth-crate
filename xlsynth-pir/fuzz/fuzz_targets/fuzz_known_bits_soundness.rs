@@ -10,8 +10,8 @@ use xlsynth_pir::ir_eval::{EvalObserver, FnEvalResult, SelectEvent, eval_fn_with
 use xlsynth_pir::ir_random::{
     DepletableBytes, EntropySource, RandomFnOptions, StopPolicy, generate_fn,
 };
-use xlsynth_pir::known_bits::{KnownBitsAnalysis, analyze_block, analyze_fn};
 use xlsynth_pir::random_inputs::generate_mixed_argument_sets_with_rng;
+use xlsynth_pir_opt::analysis::known_bits::{KnownBitsAnalysis, analyze_block, analyze_fn};
 
 /// Checks every computed node, including aggregate leaves and dead nodes.
 struct SoundnessObserver<'a, 'ir> {

@@ -906,18 +906,23 @@ pub fn compute_users(f: &NodeGraph) -> Users {
     Users { users }
 }
 
+/// Returns the next function-local text ID, saturating at the largest ID.
+/// Callers that must detect exhaustion should use checked addition instead.
+pub fn next_node_text_id(nodes: &[Node]) -> usize {
+    nodes
+        .iter()
+        .map(|n| n.text_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+}
+
 /// Appends an unnamed IR node with a fresh function-local text ID.
 ///
 /// The node has no source location. Existing node references remain valid;
 /// callers update the function's parameter list or return value when needed.
 pub fn push_node(f: &mut ir::Fn, ty: Type, payload: NodePayload) -> NodeRef {
-    let text_id = f
-        .nodes
-        .iter()
-        .map(|node| node.text_id)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
+    let text_id = next_node_text_id(&f.nodes);
     let index = f.nodes.len();
     f.nodes.push(ir::Node {
         text_id,

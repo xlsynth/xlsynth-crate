@@ -24,9 +24,9 @@ use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockCycleResult, BlockEvalError, BlockEvalField, BlockEvalGraph,
     BlockEvalPlan, BlockState, RegisterInit,
 };
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{self, NodeRef, Package};
 use xlsynth_pir::ir_eval;
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::direct_function_references;
 
 use crate::optimize::optimize_block_graphs_for_jit;

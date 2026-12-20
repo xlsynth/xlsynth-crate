@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use num_bigint::BigUint;
-use xlsynth_pir::range_analysis::IntervalSet;
 use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir_opt::analysis::range_analysis::IntervalSet;
 
 use super::MatchKind;
 use crate::ast::{Expr, MatchArm, MatchPattern, Type};

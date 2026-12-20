@@ -4,13 +4,13 @@ use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use serde::Serialize;
 use std::io::Write;
-use xlsynth_pir::ir_bool_cones::{
-    BoolConeConfig, enumerate_bool_cone_specs, extract_bool_cone, is_trivial_literal_return_cone,
-    is_trivial_param_return_cone,
-};
 use xlsynth_pir::ir_emit::HashedIr;
 use xlsynth_pir::ir_parser;
 use xlsynth_pir::ir_utils::{TrivialFnBody, classify_trivial_fn_body};
+use xlsynth_pir_opt::analysis::ir_bool_cones::{
+    BoolConeConfig, enumerate_bool_cone_specs, extract_bool_cone, is_trivial_literal_return_cone,
+    is_trivial_param_return_cone,
+};
 
 #[derive(Serialize)]
 struct ConeManifestLine {

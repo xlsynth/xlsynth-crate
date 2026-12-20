@@ -12,11 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_transition::{BlockTransition, lower_block_transition};
-use xlsynth_pir::dce::remove_dead_nodes_in_package;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{MemberType, NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder, InvokeSignature};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 use xlsynth_pir::ir_utils::operands;
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes_in_package;
 pub(crate) use xlsynth_prover::clocked_tactics::InductionObligation as BxInvariantObligation;
 
 use super::proof::{
@@ -267,10 +267,13 @@ pub fn prepare_selected_block_assertion_proof(
             xlsynth_pir::block_inline::extract_modeled_block_hierarchy(&hardware.package, top)?;
         for member in &mut hierarchy.members {
             if let xlsynth_pir::ir::PackageMember::Block(block) = member {
-                xlsynth_pir::ir_fn_rm_asserts::bypass_asserts_matching(&mut block.graph, |label| {
-                    missing.remove(label);
-                    !selected.contains(label)
-                });
+                xlsynth_pir_opt::passes::ir_fn_rm_asserts::bypass_asserts_matching(
+                    &mut block.graph,
+                    |label| {
+                        missing.remove(label);
+                        !selected.contains(label)
+                    },
+                );
             }
         }
         if let Some(label) = missing.first() {

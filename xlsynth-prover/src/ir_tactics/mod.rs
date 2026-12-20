@@ -8,10 +8,10 @@ mod theorem;
 
 use std::collections::BTreeMap;
 
-use xlsynth_pir::dce::remove_dead_nodes_in_package;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{NodePayload, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
+use xlsynth_pir_opt::passes::dce::remove_dead_nodes_in_package;
 
 use crate::prover::types::BoolPropertyResult;
 pub use theorem::{CheckedTheorems, TheoremDefinition, check_proof_function};

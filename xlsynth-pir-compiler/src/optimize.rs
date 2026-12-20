@@ -3,10 +3,11 @@
 //! Coordinate PIR optimizations for function and block JIT compilation.
 //! CLIF capture uses the function pipeline. AOT uses the original functions.
 
-use xlsynth_pir::block_eval::{BlockEvalGraph, simplify_graph_wiring, simplify_wiring};
+use xlsynth_pir::block_eval::BlockEvalGraph;
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{Fn, MemberType, NodePayload, Package, PackageMember};
-use xlsynth_pir::ir_form_maps::form_maps_in_graph;
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
+use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
+use xlsynth_pir_opt::passes::wiring::{simplify_graph_wiring, simplify_wiring};
 
 use crate::{CompilerError, batch, function_inlining};
 

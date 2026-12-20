@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use rayon::prelude::*;
 use xlsynth::{IrPackage, XlsIrValue, XlsynthError, optimize_ir};
 use xlsynth_pir::ir;
-use xlsynth_pir::ir_fn_rm_asserts::remove_asserts_from_fn;
 use xlsynth_pir::ir_parser::Parser;
 use xlsynth_pir::ir_value_utils::{
     flatten_ir_value_to_lsb0_bits_for_type, ir_value_from_lsb0_bits_with_layout,
     zero_ir_value_for_type,
 };
 use xlsynth_pir::{IrBits, IrValue};
+use xlsynth_pir_opt::passes::ir_fn_rm_asserts::remove_asserts_from_fn;
 
 use super::layout::verify_stage_port_widths;
 use super::verify_stage_signatures;

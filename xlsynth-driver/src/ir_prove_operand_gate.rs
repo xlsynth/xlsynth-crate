@@ -5,7 +5,7 @@
 use clap::ArgMatches;
 use serde::{Deserialize, Serialize};
 use xlsynth_pir::IrFormatPreference;
-use xlsynth_pir::ir_operand_gate::OperandGateSite;
+use xlsynth_pir_opt::passes::ir_operand_gate::OperandGateSite;
 use xlsynth_prover::ir_operand_gate::{PredicateReachability, prove_operand_gate};
 use xlsynth_prover::prover::SolverLimits;
 use xlsynth_prover::prover::types::EquivResult;

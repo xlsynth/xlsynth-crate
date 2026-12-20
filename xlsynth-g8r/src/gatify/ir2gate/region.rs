@@ -7,127 +7,110 @@ use crate::aig::dce::dce;
 use crate::aig::gate::{AigBitVector, GateFn};
 use crate::gate_builder::{GateBuilder, GateBuilderOptions};
 use std::collections::HashSet;
-use xlsynth_pir::ir::{self, Binop, NaryOp, NodePayload, NodeRef, Type, Unop};
+use xlsynth_pir::ir::{Binop, NaryOp, NodePayload, Type, Unop};
 use xlsynth_pir::ir_utils;
+pub use xlsynth_pir_opt::ir_cost::IrRegion;
 
-/// Borrows a region of bits-typed shifts, selections, and wiring.
-///
-/// Interior operations may be `literal`, `identity`, `not`, `bit_slice`,
-/// `zero_ext`, `sign_ext`, `and`, `concat`, `sel`, `priority_sel`, `shll`, or
-/// `shrl`. Boundary inputs may have any payload: they are independent values,
-/// even when the containing function defines them as literals or operations.
-///
-/// The caller must supply well-typed IR nodes. Inputs must be distinct, and
-/// interior nodes must be distinct, exclude inputs, and appear after all their
-/// operands. Outputs must refer to inputs or interior nodes. Unused inputs and
-/// repeated outputs are allowed. Only this boundary and the listed nodes are
-/// checked; the containing function is not traversed or validated.
-#[derive(Clone, Copy, Debug)]
-pub struct IrRegion<'a> {
-    /// Contains the node payloads and types referenced by this region.
-    pub function: &'a ir::Fn,
-    /// Lists interior nodes in dependency order, excluding boundary inputs.
-    pub nodes: &'a [NodeRef],
-    /// Lists independent bits-typed inputs in the desired interface order.
-    pub inputs: &'a [NodeRef],
-    /// Lists output values in concatenation order, most significant first.
-    pub outputs: &'a [NodeRef],
-}
-
-impl IrRegion<'_> {
-    /// Checks region membership, ordering, and supported operation kinds.
-    fn validate(&self) -> Result<(), String> {
-        let mut available = HashSet::new();
-        for &input in self.inputs {
-            let node = self.function.nodes.get(input.index).ok_or_else(|| {
+/// Checks region membership, ordering, and supported operation kinds.
+fn validate_region(region: &IrRegion<'_>) -> Result<(), String> {
+    let mut available = HashSet::new();
+    for &input in region.inputs {
+        let node =
+            region.function.nodes.get(input.index).ok_or_else(|| {
                 format!("gatify_region: input node {} does not exist", input.index)
             })?;
-            if !matches!(node.ty, Type::Bits(_)) {
-                return Err(format!(
-                    "gatify_region: input node {} is not bits-typed",
-                    input.index
-                ));
-            }
-            if !available.insert(input) {
-                return Err(format!(
-                    "gatify_region: duplicate input node {}",
-                    input.index
-                ));
-            }
+        if !matches!(node.ty, Type::Bits(_)) {
+            return Err(format!(
+                "gatify_region: input node {} is not bits-typed",
+                input.index
+            ));
         }
-        for &nr in self.nodes {
-            let node = self.function.nodes.get(nr.index).ok_or_else(|| {
+        if !available.insert(input) {
+            return Err(format!(
+                "gatify_region: duplicate input node {}",
+                input.index
+            ));
+        }
+    }
+    for &nr in region.nodes {
+        let node =
+            region.function.nodes.get(nr.index).ok_or_else(|| {
                 format!("gatify_region: interior node {} does not exist", nr.index)
             })?;
-            if available.contains(&nr) {
-                return Err(format!(
-                    "gatify_region: node {} is repeated or also listed as an input",
-                    nr.index
-                ));
-            }
-            if !matches!(node.ty, Type::Bits(_)) {
-                return Err(format!(
-                    "gatify_region: interior node {} is not bits-typed",
-                    nr.index
-                ));
-            }
-            if !matches!(
-                node.payload,
-                NodePayload::Literal(_)
-                    | NodePayload::Unop(Unop::Identity | Unop::Not, _)
-                    | NodePayload::BitSlice { .. }
-                    | NodePayload::ZeroExt { .. }
-                    | NodePayload::SignExt { .. }
-                    | NodePayload::Nary(NaryOp::And | NaryOp::Concat, _)
-                    | NodePayload::Sel { .. }
-                    | NodePayload::PrioritySel { .. }
-                    | NodePayload::Binop(Binop::Shll | Binop::Shrl, _, _)
-            ) {
-                return Err(format!(
-                    "gatify_region: unsupported interior operation '{}' at node {}",
-                    node.payload.get_operator(),
-                    nr.index
-                ));
-            }
-            for operand in ir_utils::operands(&node.payload) {
-                if !available.contains(&operand) {
-                    return Err(format!(
-                        "gatify_region: operand {} of node {} must be an input or an earlier interior node",
-                        operand.index, nr.index
-                    ));
-                }
-            }
-            available.insert(nr);
+        if available.contains(&nr) {
+            return Err(format!(
+                "gatify_region: node {} is repeated or also listed as an input",
+                nr.index
+            ));
         }
-        let mut output_width = 0usize;
-        for &output in self.outputs {
-            if !available.contains(&output) {
+        if !matches!(node.ty, Type::Bits(_)) {
+            return Err(format!(
+                "gatify_region: interior node {} is not bits-typed",
+                nr.index
+            ));
+        }
+        if !matches!(
+            node.payload,
+            NodePayload::Literal(_)
+                | NodePayload::Unop(Unop::Identity | Unop::Not, _)
+                | NodePayload::BitSlice { .. }
+                | NodePayload::ZeroExt { .. }
+                | NodePayload::SignExt { .. }
+                | NodePayload::Nary(NaryOp::And | NaryOp::Concat, _)
+                | NodePayload::Sel { .. }
+                | NodePayload::PrioritySel { .. }
+                | NodePayload::Binop(Binop::Shll | Binop::Shrl, _, _)
+        ) {
+            return Err(format!(
+                "gatify_region: unsupported interior operation '{}' at node {}",
+                node.payload.get_operator(),
+                nr.index
+            ));
+        }
+        for operand in ir_utils::operands(&node.payload) {
+            if !available.contains(&operand) {
                 return Err(format!(
-                    "gatify_region: output node {} is not an input or interior node",
-                    output.index
+                    "gatify_region: operand {} of node {} must be an input or an earlier interior node",
+                    operand.index, nr.index
                 ));
             }
-            output_width = output_width
-                .checked_add(self.function.get_node(output).ty.bit_count())
-                .ok_or_else(|| "gatify_region: concatenated output width overflows".to_string())?;
         }
-        Ok(())
+        available.insert(nr);
     }
+    let mut output_width = 0usize;
+    for &output in region.outputs {
+        if !available.contains(&output) {
+            return Err(format!(
+                "gatify_region: output node {} is not an input or interior node",
+                output.index
+            ));
+        }
+        output_width = output_width
+            .checked_add(region.function.get_node(output).ty.bit_count())
+            .ok_or_else(|| "gatify_region: concatenated output width overflows".to_string())?;
+    }
+    Ok(())
 }
 
 /// Lowers an explicit region with independent inputs and one concatenated
 /// output.
 ///
+/// The caller must supply well-typed bits nodes following the [`IrRegion`]
+/// ordering rules. Interior operations may be `literal`, `identity`, `not`,
+/// `bit_slice`, `zero_ext`, `sign_ext`, `and`, `concat`, `sel`, `priority_sel`,
+/// `shll`, or `shrl`. Boundary inputs may have any payload. Validation only
+/// examines the boundary and the listed nodes.
+///
 /// Uses the caller's exact gate folding and hashing settings. Preparation,
 /// range analysis, and structural peepholes are disabled so they cannot look
 /// through the boundary. Dead gates are removed while all declared inputs are
 /// preserved. Invalid boundaries and unsupported interior operations return an
-/// error; see [`IrRegion`] for the node and ordering contract.
+/// error.
 pub fn gatify_region(
     region: IrRegion<'_>,
     gate_builder_options: GateBuilderOptions,
 ) -> Result<GateFn, String> {
-    region.validate()?;
+    validate_region(&region)?;
     let f = region.function;
     let mut builder = GateBuilder::new("ir_region".to_string(), gate_builder_options);
     let mut env = GateEnv::for_region(f, region.nodes, region.outputs);

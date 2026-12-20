@@ -9,11 +9,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::desugar_extensions::desugar_extensions_in_fn;
 use xlsynth_pir::ir::{
     Binop, Fn as IrFn, FunctionType, Node, NodePayload as P, NodeRef, Package, PackageMember, Type,
 };
-use xlsynth_pir::ir_inline::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir_utils::compact_and_toposort_in_place;
 use xlsynth_pir::ir_verify::verify_package;
 

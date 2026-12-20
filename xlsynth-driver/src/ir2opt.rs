@@ -2,10 +2,10 @@
 
 use clap::ArgMatches;
 use xlsynth::IrPackage;
-use xlsynth_aug_opt::{AugOptOptions, run_aug_opt_over_ir_text};
 use xlsynth_pir::ir_emit::GeneratedIr;
+use xlsynth_pir_opt::AugOptOptions;
 
-use crate::common::parse_aug_opt_options;
+use crate::common::{parse_aug_opt_options, run_aug_opt};
 use crate::toolchain_config::ToolchainConfig;
 use crate::tools::run_opt_main;
 
@@ -29,7 +29,7 @@ fn ir2opt(
             std::process::exit(2);
         }
         let input_text = std::fs::read_to_string(input_file).unwrap();
-        return run_aug_opt_over_ir_text(&input_text, Some(top), aug_options).unwrap();
+        return run_aug_opt(&input_text, top, aug_options).unwrap();
     }
 
     if let Some(tool_path) = config.as_ref().and_then(|c| c.tool_path.as_deref()) {

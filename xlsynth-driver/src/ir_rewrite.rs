@@ -5,7 +5,7 @@ use crate::report_cli_error::report_cli_error_and_exit;
 use crate::toolchain_config::ToolchainConfig;
 use clap::ArgMatches;
 use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_rewrite::{
+use xlsynth_pir_opt::ir_rewrite::{
     MatchPattern, MatchRewritePackageError, MatchRewriteRule, RewriteApplyMode, RewriteTarget,
     RewriteTemplate, apply_rule_to_package,
 };

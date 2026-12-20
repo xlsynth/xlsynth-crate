@@ -6,12 +6,12 @@ use clap::ArgMatches;
 use serde::Serialize;
 use std::io::Write;
 use xlsynth_pir::ir_emit::HashedIr;
-use xlsynth_pir::ir_fn_mffcs::{
+use xlsynth_pir::ir_parser;
+use xlsynth_pir::ir_utils::{TrivialFnBody, classify_trivial_fn_body};
+use xlsynth_pir_opt::analysis::ir_fn_mffcs::{
     MffcConfig, enumerate_all_mffc_specs, extract_mffc, has_nonlocal_callee_refs,
     rank_and_select_mffc_specs,
 };
-use xlsynth_pir::ir_parser;
-use xlsynth_pir::ir_utils::{TrivialFnBody, classify_trivial_fn_body};
 
 #[derive(Serialize)]
 struct MffcManifestLine {

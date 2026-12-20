@@ -182,7 +182,7 @@ impl<'a> BlockInvokeInliner<'a> {
     /// order. Reject foreign implementations even through nested calls.
     pub fn concrete_callees(&self, name: &str) -> Result<Vec<&'a Fn>, String> {
         let roots: Vec<_> = callees_in_node_order(self.block(name)?).collect();
-        crate::ir_inline::visit_functions(
+        crate::call_graph::visit_functions(
             &roots,
             |target| {
                 self.functions[target]

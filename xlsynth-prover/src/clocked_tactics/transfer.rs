@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use xlsynth_pir::IrValue;
+use xlsynth_pir::call_graph::package_with_reachable_callees;
 use xlsynth_pir::ir::{Fn, Package, Type};
 use xlsynth_pir::ir_builder::{BValue, BuilderError, FnBuilder};
-use xlsynth_pir::ir_inline::package_with_reachable_callees;
 
 use super::terms::{Bindings, ProofExpr, parse_type, predicate};
 use super::{ClockedModel, Frame, FrameBudget, ProofEnvironment, conjunction, query_name};

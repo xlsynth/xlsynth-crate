@@ -3,10 +3,10 @@
 use std::fmt::Write;
 use xlsynth_pir::{
     ir::{NodePayload, Package},
-    ir_form_maps::form_maps,
     ir_parser::Parser,
     ir_verify::verify_package,
 };
+use xlsynth_pir_opt::passes::ir_form_maps::form_maps;
 use xlsynth_prover::prover::{SolverChoice, prover_for_choice, types::EquivResult};
 
 fn map_count(package: &Package) -> usize {
