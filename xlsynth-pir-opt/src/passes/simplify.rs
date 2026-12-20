@@ -4,6 +4,7 @@
 //! event ordering, or the identity and order of graph input/result slots.
 
 use super::{bitwise_simplification, cse, dce, wiring};
+use std::collections::HashSet;
 use xlsynth_pir::ir::{Binop as B, NaryOp as N, NodeGraph, NodePayload as P, NodeRef, Type, Unop};
 use xlsynth_pir::ir_eval::fold_literal_node;
 use xlsynth_pir::ir_utils::operands;
@@ -41,6 +42,34 @@ fn make_zero(w: usize) -> P {
 
 fn get_bit_width(g: &NodeGraph, r: NodeRef) -> usize {
     g.get_node_ty(r).bit_count()
+}
+
+/// Match a complete reconstruction of one tuple in its original field order.
+fn match_tuple_reconstruction(
+    g: &NodeGraph,
+    fields: &[NodeRef],
+    projected_calls: &HashSet<String>,
+) -> Option<NodeRef> {
+    let P::TupleIndex { tuple, index: 0 } = g.get_node(*fields.first()?).payload else {
+        return None;
+    };
+    let source = g.get_node(tuple);
+    if let P::Invoke { to_apply, .. } = &source.payload
+        && projected_calls.contains(to_apply)
+    {
+        return None;
+    }
+    let Type::Tuple(types) = &source.ty else {
+        return None;
+    };
+    if fields.len() != types.len() {
+        return None;
+    }
+    fields
+        .iter()
+        .enumerate()
+        .all(|(index, &field)| g.get_node(field).payload == P::TupleIndex { tuple, index })
+        .then_some(tuple)
 }
 
 /// A read clamps to the last element and an out-of-range update does
@@ -254,10 +283,13 @@ fn simplify_slice(
 }
 
 /// Recognize a local replacement after all operands have been simplified.
-fn simplify_node(g: &NodeGraph, n: NodeRef) -> Option<P> {
+fn simplify_node(g: &NodeGraph, n: NodeRef, projected_calls: &HashSet<String>) -> Option<P> {
     let node = g.get_node(n);
     let w = || node.ty.bit_count();
     match &node.payload {
+        P::Tuple(fields) => {
+            match_tuple_reconstruction(g, fields, projected_calls).map(make_identity)
+        }
         P::TupleIndex { tuple, index } => match &g.get_node(*tuple).payload {
             P::Tuple(fields) => Some(make_identity(fields[*index])),
             _ => None,
@@ -410,10 +442,14 @@ fn simplify_node(g: &NodeGraph, n: NodeRef) -> Option<P> {
 
 /// Propagate literal operands and aliases before simplifying any newly
 /// exposed wiring, including concatenations and tuple projections.
-fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) -> bool {
+fn fold_and_simplify(
+    g: &mut NodeGraph,
+    roots: &mut [NodeRef],
+    projected_calls: &HashSet<String>,
+) -> bool {
     let mut changed = false;
     let redirected = wiring::redirect_aliases(g, roots, |g, r| {
-        if let Some(p) = simplify_node(g, r)
+        if let Some(p) = simplify_node(g, r, projected_calls)
             && p != g.nodes[r.index].payload
         {
             g.nodes[r.index].replace_payload(p);
@@ -442,6 +478,19 @@ pub fn optimize_graph(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
+    optimize_graph_with_projected_calls(g, params, roots, last_id, &HashSet::new());
+}
+
+/// As in [`optimize_graph`], but keep the results of the named callees
+/// accessible only through tuple projections. A backend may return those
+/// fields separately without materializing a tuple.
+pub fn optimize_graph_with_projected_calls(
+    g: &mut NodeGraph,
+    params: &mut [NodeRef],
+    roots: &mut [NodeRef],
+    last_id: &mut usize,
+    projected_calls: &HashSet<String>,
+) {
     let mut max_id = *last_id;
     for (index, node) in g.nodes.iter().enumerate() {
         if operands(&node.payload).iter().any(|r| r.index >= index) {
@@ -453,7 +502,7 @@ pub fn optimize_graph(
     // Keep a single expansion limit across all rounds.
     let max_nodes = g.nodes.len().saturating_mul(2);
     loop {
-        let mut changed = fold_and_simplify(g, roots);
+        let mut changed = fold_and_simplify(g, roots, projected_calls);
         changed |= wiring::simplify_graph_wiring(g, roots);
         changed |= cse::eliminate(g, roots);
         changed |= bitwise_simplification::simplify(g, params, roots, last_id, max_nodes);
@@ -483,6 +532,55 @@ mod tests {
             assert_eq!(eval_fn(&original, inputs), eval_fn(&f, inputs));
         }
         f
+    }
+
+    #[test]
+    fn eliminate_reconstructed_nested_tuple_and_dead_projections() {
+        let input = IrValue::make_tuple(&[
+            IrValue::make_ubits(8, 42).unwrap(),
+            IrValue::make_tuple(&[IrValue::bool(true), IrValue::bool(false)]),
+        ]);
+        let f = optimized(
+            r#"fn f(t: (bits[8], (bits[1], bits[1])) id=1) -> (bits[8], (bits[1], bits[1])) {
+  a: bits[8] = tuple_index(t, index=0, id=2)
+  b: (bits[1], bits[1]) = tuple_index(t, index=1, id=3)
+  ret rebuilt: (bits[8], (bits[1], bits[1])) = tuple(a, b, id=4)
+}"#,
+            &[vec![input]],
+        );
+        assert_eq!(f.ret_node_ref, Some(f.params[0]));
+        assert_eq!(f.nodes.len(), 2); // Nil and the tuple parameter.
+    }
+
+    #[test]
+    fn preserve_permuted_repeated_mixed_and_partial_tuple_fields() {
+        let pair = IrValue::make_tuple(&[IrValue::bool(true), IrValue::bool(false)]);
+        let other = IrValue::make_tuple(&[IrValue::bool(false), IrValue::bool(true)]);
+        let triple = IrValue::make_tuple(&[
+            IrValue::bool(true),
+            IrValue::bool(false),
+            IrValue::bool(true),
+        ]);
+        let inputs = [vec![pair, other, triple]];
+        for fields in ["a1, a0", "a0, a0", "a0, b1", "c0, c1"] {
+            let f = optimized(
+                &format!(
+                    r#"fn f(a: (bits[1], bits[1]) id=1, b: (bits[1], bits[1]) id=2, c: (bits[1], bits[1], bits[1]) id=3) -> (bits[1], bits[1]) {{
+  a0: bits[1] = tuple_index(a, index=0, id=4)
+  a1: bits[1] = tuple_index(a, index=1, id=5)
+  b1: bits[1] = tuple_index(b, index=1, id=6)
+  c0: bits[1] = tuple_index(c, index=0, id=7)
+  c1: bits[1] = tuple_index(c, index=1, id=8)
+  ret out: (bits[1], bits[1]) = tuple({fields}, id=9)
+}}"#
+                ),
+                &inputs,
+            );
+            assert!(
+                matches!(f.get_node(f.ret_node_ref.unwrap()).payload, P::Tuple(_)),
+                "{fields}"
+            );
+        }
     }
 
     #[test]

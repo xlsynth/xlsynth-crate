@@ -108,6 +108,7 @@ fn inline_only_the_instance_on_the_register_feedback_path() -> Result {
 
 /// The first narrow result feeds the second call and stays live across it.
 /// The wide input sits between two scalar inputs of different widths.
+/// Repacking the first output must preserve the scalar return projection.
 #[test]
 fn retained_scalar_result_survives_a_second_call_with_mixed_inputs() -> Result {
     let ir = r#"package mixed
@@ -126,7 +127,7 @@ block mix(seed: bits[5], data: bits[65], key: bits[64], out: bits[5]) {
   e: bits[5] = add(d, lo, id=12)
   out: () = output_port(e, name=out, id=13)
 }
-top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10]) {
+top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10], wrapped: (bits[5])) {
   instantiation first(block=mix, kind=block)
   instantiation second(block=mix, kind=block)
   seed: bits[5] = input_port(name=seed, id=14)
@@ -142,6 +143,8 @@ top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10]) {
   y: bits[5] = instantiation_output(instantiation=second, port_name=out, id=24)
   pair: bits[10] = concat(x, y, id=25)
   result: () = output_port(pair, name=result, id=26)
+  repacked: (bits[5]) = tuple(x, id=27)
+  wrapped: () = output_port(repacked, name=wrapped, id=28)
 }"#;
     let package = Parser::new(ir).parse_package().map_err(|e| e.to_string())?;
     let compilation = BlockCompilation::prepare(&package, "dut")?;
@@ -167,7 +170,10 @@ top block dut(seed: bits[5], data: bits[65], key: bits[64], result: bits[10]) {
         ];
         let expected = oracle.step(&state, &inputs)?;
         sim.tick(&inputs)?;
-        assert_eq!(sim.output(0)?, expected.outputs[0]);
+        assert_eq!(
+            [sim.output(0)?, sim.output(1)?],
+            expected.outputs.as_slice()
+        );
     }
     Ok(())
 }

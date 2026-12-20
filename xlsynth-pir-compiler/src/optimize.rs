@@ -10,7 +10,7 @@ use xlsynth_pir::call_graph::reachable_functions_in_dependency_order;
 use xlsynth_pir::ir::{FileTable, Fn, MemberType, Package, PackageMember};
 use xlsynth_pir_opt::passes::ir_form_maps::form_maps_in_graph;
 use xlsynth_pir_opt::passes::loop_unrolling::unroll_counted_loops;
-use xlsynth_pir_opt::passes::simplify::optimize_graph;
+use xlsynth_pir_opt::passes::simplify::{optimize_graph, optimize_graph_with_projected_calls};
 use xlsynth_pir_opt::passes::wiring::{simplify_graph_wiring, simplify_wiring};
 
 use crate::{CompilerError, batch, function_inlining::Inliner};
@@ -162,14 +162,18 @@ fn optimize_program(
             inliner.consider_callee(f);
         }
     }
+    // The retained block ABI and register packing both consume each child
+    // result through individual tuple projections.
+    let projected_calls = retained.iter().map(|child| child.name.clone()).collect();
     // Every output and register-write operand is an independent result slot.
     for block in retained.iter_mut().chain(top) {
         inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
-        optimize_graph(
+        optimize_graph_with_projected_calls(
             &mut block.graph,
             &mut block.params,
             &mut block.results,
             &mut inliner.last_id,
+            &projected_calls,
         );
     }
     Ok(())
