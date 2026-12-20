@@ -75,9 +75,10 @@ shift guard and narrowing a shift count before the bounds check.
   Output bytes start arbitrary. Scalar padding bits must end zero. C
   struct alignment gaps and tail padding have no XLS value and are not
   observed. The ABI model derives offsets and access bounds from the PIR
-  signature independently of the lowering. It permits whole scalar or
-  wide limb loads and bounded output accesses at static offsets. Reads
-  from read-only data symbols use the bytes captured from the compiler.
+  signature independently of the lowering. It permits in-bounds reads of
+  whole bytes from input carriers and read-only data, including split loads
+  of small tuple literals. Output accesses use bounded static offsets.
+  Reads from read-only data symbols use the bytes captured from the compiler.
   The model checks accesses against each symbol's size and rejects stores
   to these addresses. Scratch accesses must fit the allocation reported
   by the compiler. Every scratch byte read must have been written by the
