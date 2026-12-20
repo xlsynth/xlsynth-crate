@@ -13,7 +13,7 @@ mod memo;
 mod optimize;
 /// The map proof generator samples bodies within the JIT's cost budget.
 #[doc(hidden)]
-pub use batch::eligible as is_batch_candidate;
+pub use batch::is_batch_eligible as is_batch_candidate;
 pub mod block;
 pub mod expr;
 

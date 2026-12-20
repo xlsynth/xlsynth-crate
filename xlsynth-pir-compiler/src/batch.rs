@@ -22,7 +22,7 @@ pub(super) const LANES: usize = 64;
 const MAX_WORDS: usize = 64;
 
 /// Limit both packing cost and code growth. Multipliers expand quadratically.
-pub fn eligible(f: &Fn) -> bool {
+pub fn is_batch_eligible(f: &Fn) -> bool {
     let &[param] = f.params.as_slice() else {
         return false;
     };
@@ -102,8 +102,9 @@ pub(super) fn form_maps(
     let Some(pkg) = package.filter(|_| SUPPORTED) else {
         return Ok(None);
     };
-    let mapped = xlsynth_pir_opt::passes::ir_form_maps::form_maps(pkg, &top.name, LANES, eligible)
-        .map_err(CompilerError::InvalidFunction)?;
+    let mapped =
+        xlsynth_pir_opt::passes::ir_form_maps::form_maps(pkg, &top.name, LANES, is_batch_eligible)
+            .map_err(CompilerError::InvalidFunction)?;
     if let Some(pkg) = &mapped {
         xlsynth_pir::ir_verify::verify_package(pkg)
             .map_err(|e| CompilerError::InvalidFunction(e.to_string()))?;
@@ -138,12 +139,12 @@ impl Kernels {
         // Emit anonymous functions in a stable order and inspect each body
         // once.
         let mut calls = BTreeMap::new();
-        for (_, body, count) in planned.plans.values().flat_map(maps) {
+        for (_, body, count) in planned.plans.values().flat_map(iter_batchable_maps) {
             *calls.entry(body).or_insert(0) += count;
         }
         for (body, count) in calls {
             let callee = &planned.plans[body];
-            if !callee.function.as_function().is_some_and(eligible) {
+            if !callee.function.as_function().is_some_and(is_batch_eligible) {
                 continue;
             }
             let (id, mut context) = kernel(module, callee)?;
@@ -173,7 +174,7 @@ impl Kernels {
             return result;
         }
         let mut refs = HashMap::new();
-        for (node, body, count) in maps(plan) {
+        for (node, body, count) in iter_batchable_maps(plan) {
             let Some(&id) = self.ids.get(body) else {
                 continue;
             };
@@ -199,19 +200,22 @@ impl Kernels {
 
 /// A full word of independent elements amortizes the transpose.
 /// Map lengths for which the JIT can emit a bit-sliced kernel.
-pub(super) fn batch_length(ty: &Type) -> Option<usize> {
+pub(super) fn get_batchable_map_length(ty: &Type) -> Option<usize> {
     match ty {
         Type::Array(array) if array.element_count >= LANES => Some(array.element_count),
         _ => None,
     }
 }
 
-fn maps<'a>(plan: &'a PlannedFunction<'_>) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
+fn iter_batchable_maps<'a>(
+    plan: &'a PlannedFunction<'_>,
+) -> impl Iterator<Item = (NodeRef, &'a str, usize)> {
     plan.order.iter().filter_map(|&node| {
         let P::Map { to_apply, .. } = &plan.function.get_node(node).payload else {
             return None;
         };
-        batch_length(plan.function.get_node_ty(node)).map(|len| (node, to_apply.as_str(), len))
+        get_batchable_map_length(plan.function.get_node_ty(node))
+            .map(|len| (node, to_apply.as_str(), len))
     })
 }
 
@@ -297,7 +301,7 @@ pub(super) unsafe extern "C" fn run(
             // Afterward, bit i of word[j] holds bit 64*k+j of that element.
             transpose(word);
         }
-        // SAFETY: eligible bounds the buffer and the kernel writes all
+        // SAFETY: is_batch_eligible bounds the buffer and the kernel writes all
         // output words. Calls have no cross-lane dependencies or effects.
         unsafe { entry(x.as_ptr().cast(), y.as_mut_ptr().cast()) }
         for (k, word) in y.iter_mut().enumerate() {

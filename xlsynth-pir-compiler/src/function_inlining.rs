@@ -31,7 +31,7 @@ struct Uses {
 
 /// Count operations after simplifying and pruning the callee.
 /// Parameters and the nil sentinel are never copied.
-fn body_size(f: &Fn) -> usize {
+fn count_body_ops(f: &Fn) -> usize {
     f.nodes.len().saturating_sub(f.params.len() + 1)
 }
 
@@ -61,7 +61,7 @@ impl<'a> Inliner<'a> {
                 P::Map { to_apply, .. } => {
                     let usage = uses.entry(to_apply.clone()).or_default();
                     usage.iteration_body = true;
-                    usage.has_full_batch |= batch::batch_length(&n.ty).is_some();
+                    usage.has_full_batch |= batch::get_batchable_map_length(&n.ty).is_some();
                 }
                 P::CountedFor { body, .. } => {
                     uses.entry(body.clone()).or_default().iteration_body = true;
@@ -81,15 +81,15 @@ impl<'a> Inliner<'a> {
     pub(super) fn is_batch_body(&self, f: &Fn) -> bool {
         batch::SUPPORTED
             && self.uses.get(&f.name).is_some_and(|u| u.has_full_batch)
-            && batch::eligible(f)
+            && batch::is_batch_eligible(f)
     }
 
     /// Check the live body size, including any already inlined descendants.
-    pub(super) fn consider(&mut self, f: &'a Fn) {
+    pub(super) fn consider_callee(&mut self, f: &'a Fn) {
         let Some(usage) = self.uses.get(&f.name) else {
             return;
         };
-        let nodes = body_size(f);
+        let nodes = count_body_ops(f);
         if usage.calls == 0 || nodes > CONSTANT_ARG_LIMIT {
             return;
         }
@@ -116,7 +116,12 @@ impl<'a> Inliner<'a> {
     }
 
     /// Apply the same rule to explicit invokes and unrolled iterations.
-    fn candidate(&self, name: &str, args: &[NodeRef], nodes: &[Node]) -> Option<&'a Fn> {
+    fn find_callee_to_inline(
+        &self,
+        name: &str,
+        args: &[NodeRef],
+        nodes: &[Node],
+    ) -> Option<&'a Fn> {
         let c = self.candidates.get(name)?;
         (!c.requires_literal
             || args
@@ -126,7 +131,7 @@ impl<'a> Inliner<'a> {
     }
 
     /// Splice in program order and forward newly exposed tuple projections.
-    pub(super) fn rewrite(
+    pub(super) fn inline_calls(
         &mut self,
         graph: &mut NodeGraph,
         params: &mut [NodeRef],
@@ -135,7 +140,7 @@ impl<'a> Inliner<'a> {
         // Leave graphs with no eligible calls untouched.
         if !graph.nodes.iter().any(|node| {
             matches!(&node.payload,
-                P::Invoke { to_apply, operands } if self.candidate(to_apply, operands, &graph.nodes).is_some()
+                P::Invoke { to_apply, operands } if self.find_callee_to_inline(to_apply, operands, &graph.nodes).is_some()
             )
         }) {
             return Ok(());
@@ -148,10 +153,10 @@ impl<'a> Inliner<'a> {
         for mut node in std::mem::take(&mut graph.nodes) {
             node.payload = remap_payload_with(&node.payload, |(_, arg)| aliases[arg.index]);
             let result = if let P::Invoke { to_apply, operands } = &node.payload
-                && let Some(callee) = self.candidate(to_apply, operands, &nodes)
+                && let Some(callee) = self.find_callee_to_inline(to_apply, operands, &nodes)
                 // A sparse input ID can exhaust the ID space. Keep the call
                 // when we cannot assign fresh IDs to the whole body.
-                && self.last_id.checked_add(body_size(callee)).is_some()
+                && self.last_id.checked_add(count_body_ops(callee)).is_some()
             {
                 append_callee_body(callee, operands, &mut nodes, &mut self.last_id, |_, _| {
                     Ok(())
@@ -289,7 +294,7 @@ top fn f(x: bits[32] id={}) -> bits[32] {{
         let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
         verify_package(&prepared)?;
         let chain = prepared.get_fn("chain").unwrap();
-        assert_eq!(body_size(chain), CALLS * SHARED_LIMIT);
+        assert_eq!(count_body_ops(chain), CALLS * SHARED_LIMIT);
         assert!(
             chain
                 .nodes
@@ -333,7 +338,7 @@ top fn f(x: bits[32] id={}) -> bits[32] {{
         let prepared = optimize_package_for_jit(Some(&p), p.get_top_fn().unwrap())?;
         verify_package(&prepared)?;
         let top = prepared.get_top_fn().unwrap();
-        assert_eq!(body_size(top), 11);
+        assert_eq!(count_body_ops(top), 11);
         assert!(
             !top.nodes
                 .iter()

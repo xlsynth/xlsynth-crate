@@ -62,7 +62,7 @@ pub(super) fn optimize_block_graphs_for_jit(
             &mut top.graph,
             retained.iter().map(|child| &child.graph),
             batch::LANES,
-            batch::eligible,
+            batch::is_batch_eligible,
         )
         .map_err(CompilerError::InvalidFunction)?
     {
@@ -151,7 +151,7 @@ fn optimize_program(
         }
         // Optimize once after expanding callees, before pricing this body.
         if can_copy {
-            inliner.rewrite(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
+            inliner.inline_calls(&mut f.graph, &mut f.params, f.ret_node_ref.as_mut_slice())?;
         }
         optimize_graph(
             &mut f.graph,
@@ -161,13 +161,13 @@ fn optimize_program(
         );
         if can_copy && f.ret_node_ref.is_some() {
             *f = remove_dead_nodes(f);
-            inliner.consider(f);
+            inliner.consider_callee(f);
         }
     }
     // Block scheduling prunes dead operations while keeping register writes,
     // effects and the ordered list of results as independent roots.
     for block in retained.iter_mut().chain(top) {
-        inliner.rewrite(&mut block.graph, &mut block.params, &mut block.results)?;
+        inliner.inline_calls(&mut block.graph, &mut block.params, &mut block.results)?;
         optimize_graph(
             &mut block.graph,
             &mut block.params,

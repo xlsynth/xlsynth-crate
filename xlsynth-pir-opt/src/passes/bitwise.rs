@@ -8,14 +8,14 @@ use xlsynth_pir::ir::{NaryOp as N, Node, NodeGraph, NodePayload as P, NodeRef, P
 use xlsynth_pir::ir_utils::remap_payload_with;
 use xlsynth_pir::live_graph::compute_live_use_counts;
 
-fn reduction(p: &P) -> Option<(N, &[NodeRef])> {
+fn match_bitwise_nary(p: &P) -> Option<(N, &[NodeRef])> {
     match p {
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => Some((*op, args)),
         _ => None,
     }
 }
 
-fn concat(g: &NodeGraph, arg: NodeRef) -> Option<&[NodeRef]> {
+fn match_concat(g: &NodeGraph, arg: NodeRef) -> Option<&[NodeRef]> {
     match &g.get_node(arg).payload {
         P::Nary(N::Concat, fields) => Some(fields),
         _ => None,
@@ -23,14 +23,14 @@ fn concat(g: &NodeGraph, arg: NodeRef) -> Option<&[NodeRef]> {
 }
 
 /// Count matching field boundaries without exceeding the expansion budget.
-fn aligned(g: &NodeGraph, args: &[NodeRef], budget: usize) -> Option<usize> {
+fn match_aligned_concats(g: &NodeGraph, args: &[NodeRef], budget: usize) -> Option<usize> {
     let (first, rest) = args.split_first()?;
-    let fields = concat(g, *first)?;
+    let fields = match_concat(g, *first)?;
     if rest.is_empty() || fields.len() < 2 || fields.len() > budget {
         return None;
     }
     for &arg in rest {
-        let next = concat(g, arg)?;
+        let next = match_concat(g, arg)?;
         if fields.len() != next.len()
             || fields
                 .iter()
@@ -46,7 +46,7 @@ fn aligned(g: &NodeGraph, args: &[NodeRef], budget: usize) -> Option<usize> {
 /// Append one reduction per field, returning the new concatenation. Only
 /// OR and XOR have zero as their identity. Reusing a zero operand also
 /// handles the case where a whole field was eliminated.
-fn split(
+fn distribute_over_concat(
     g: &mut NodeGraph,
     op: N,
     args: &[NodeRef],
@@ -56,10 +56,10 @@ fn split(
 ) -> P {
     let mut fields = Vec::with_capacity(count);
     for k in 0..count {
-        let first = concat(g, args[0]).expect("aligned concat")[k];
+        let first = match_concat(g, args[0]).expect("aligned concat")[k];
         let mut parts = Vec::with_capacity(args.len());
         for &r in args {
-            let part = concat(g, r).expect("aligned concat")[k];
+            let part = match_concat(g, r).expect("aligned concat")[k];
             if !is_zero(g, part) {
                 parts.push(part);
             } else if op == N::And {
@@ -98,7 +98,11 @@ pub(super) fn simplify(
     roots: &mut [NodeRef],
     last_id: &mut usize,
 ) {
-    if !g.nodes.iter().any(|n| reduction(&n.payload).is_some()) {
+    if !g
+        .nodes
+        .iter()
+        .any(|n| match_bitwise_nary(&n.payload).is_some())
+    {
         return;
     }
     let Some(mut use_counts) = compute_live_use_counts(g, roots) else {
@@ -114,14 +118,14 @@ pub(super) fn simplify(
         if use_counts[i] == 0 {
             continue;
         }
-        let Some((op, args)) = reduction(&g.nodes[i].payload) else {
+        let Some((op, args)) = match_bitwise_nary(&g.nodes[i].payload) else {
             continue;
         };
         let mut stack: Vec<_> = args.iter().rev().copied().collect();
         let mut flat = Vec::with_capacity(args.len());
         while let Some(r) = stack.pop() {
             if use_counts[r.index] == 1
-                && let Some((child, inner)) = reduction(&g.get_node(r).payload)
+                && let Some((child, inner)) = match_bitwise_nary(&g.get_node(r).payload)
                 && child == op
             {
                 use_counts[r.index] = 0;
@@ -130,7 +134,7 @@ pub(super) fn simplify(
                 flat.push(r);
             }
         }
-        if let Some(n) = aligned(g, &flat, space) {
+        if let Some(n) = match_aligned_concats(g, &flat, space) {
             plans[i] = n;
             space -= n;
             changed = true;
@@ -150,8 +154,8 @@ pub(super) fn simplify(
             node.payload = remap_payload_with(&node.payload, |(_, r)| mapping[r.index]);
         }
         if plans[i] != 0 {
-            let (op, args) = reduction(&node.payload).expect("planned reduction");
-            let fields = split(g, op, args, plans[i], last_id, &node.pos);
+            let (op, args) = match_bitwise_nary(&node.payload).expect("planned reduction");
+            let fields = distribute_over_concat(g, op, args, plans[i], last_id, &node.pos);
             node.replace_payload(fields);
         }
         mapping[i] = NodeRef {
@@ -201,10 +205,13 @@ mod tests {
   ret out: bits[15] = {op}(r, temp, id=11)
 }}"#
             ));
-            let fields = concat(&f.graph, f.ret_node_ref.unwrap()).unwrap();
+            let fields = match_concat(&f.graph, f.ret_node_ref.unwrap()).unwrap();
             assert_eq!(fields.len(), 3);
             assert_eq!(
-                reduction(&f.get_node(fields[1]).payload).unwrap().1.len(),
+                match_bitwise_nary(&f.get_node(fields[1]).payload)
+                    .unwrap()
+                    .1
+                    .len(),
                 3
             );
         }
@@ -245,7 +252,10 @@ mod tests {
 }"#,
         );
         let out = f.get_node(f.ret_node_ref.unwrap());
-        assert_eq!(reduction(&out.payload), Some((N::Or, f.params.as_slice())));
+        assert_eq!(
+            match_bitwise_nary(&out.payload),
+            Some((N::Or, f.params.as_slice()))
+        );
     }
 
     #[test]
@@ -265,6 +275,9 @@ mod tests {
             panic!("expected a tuple result")
         };
         assert!(matches!(&f.get_node(v[0]).payload, P::Nary(N::Or, _)));
-        assert_eq!(reduction(&f.get_node(v[1]).payload).unwrap().1[0], v[0]);
+        assert_eq!(
+            match_bitwise_nary(&f.get_node(v[1]).payload).unwrap().1[0],
+            v[0]
+        );
     }
 }

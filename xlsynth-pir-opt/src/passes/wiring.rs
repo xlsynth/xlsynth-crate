@@ -15,7 +15,7 @@ const MAX_CONCAT_PARTS: usize = 512;
 
 /// Find the input that contains the entire slice. Concat operands are MSB
 /// first.
-pub(super) fn slice_source(
+pub(super) fn find_slice_source(
     f: &NodeGraph,
     arg: NodeRef,
     mut start: usize,
@@ -42,7 +42,7 @@ pub(super) fn slice_source(
 
 /// Keep the lightweight pass restricted to scalar wiring expressions.
 /// Multiplications requiring a resize are handled by the full simplifier.
-fn wiring_literal(g: &NodeGraph, n: NodeRef) -> Option<IrValue> {
+fn fold_wiring_literal(g: &NodeGraph, n: NodeRef) -> Option<IrValue> {
     let node = g.get_node(n);
     let Type::Bits(width) = node.ty else {
         return None;
@@ -96,8 +96,8 @@ pub(super) fn redirect_aliases(
 }
 
 /// A slice covering its entire operand needs no native instruction.
-fn slice(f: &NodeGraph, arg: NodeRef, start: usize, width: usize) -> P {
-    let (arg, start) = slice_source(f, arg, start, width).unwrap_or((arg, start));
+fn make_slice_or_identity(f: &NodeGraph, arg: NodeRef, start: usize, width: usize) -> P {
+    let (arg, start) = find_slice_source(f, arg, start, width).unwrap_or((arg, start));
     if start == 0 && f.get_node(arg).ty == Type::Bits(width) {
         P::Unop(Unop::Identity, arg)
     } else {
@@ -120,13 +120,13 @@ pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
         return;
     };
     redirect_aliases(f, roots, |f, n| {
-        if let Some(simplified) = wiring_replacement(f, n, &uses) {
+        if let Some(simplified) = simplify_wiring_node(f, n, &uses) {
             if let P::Unop(Unop::Identity, src) = simplified {
                 return Some(src);
             }
             f.nodes[n.index].replace_payload(simplified);
         }
-        if let Some(literal) = wiring_literal(f, n) {
+        if let Some(literal) = fold_wiring_literal(f, n) {
             f.nodes[n.index].replace_payload(P::Literal(literal));
         }
         None
@@ -134,7 +134,7 @@ pub fn simplify_graph_wiring(f: &mut NodeGraph, roots: &mut [NodeRef]) {
 }
 
 /// Find a simpler expression for a single remapped wiring operation.
-fn wiring_replacement(f: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
+fn simplify_wiring_node(f: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
     Some(match &f.get_node(n).payload {
         P::DynamicBitSlice { arg, start, width }
             if let P::Literal(IrValue::Bits(bits)) = &f.get_node(*start).payload
@@ -143,9 +143,9 @@ fn wiring_replacement(f: &NodeGraph, n: NodeRef, uses: &[usize]) -> Option<P> {
                     .checked_add(*width)
                     .is_some_and(|end| end <= f.get_node_ty(*arg).bit_count()) =>
         {
-            slice(f, *arg, offset, *width)
+            make_slice_or_identity(f, *arg, offset, *width)
         }
-        P::BitSlice { arg, start, width } => slice(f, *arg, *start, *width),
+        P::BitSlice { arg, start, width } => make_slice_or_identity(f, *arg, *start, *width),
         P::SignExt { arg, .. } | P::ZeroExt { arg, .. }
             if f.get_node(*arg).ty == f.get_node(n).ty =>
         {

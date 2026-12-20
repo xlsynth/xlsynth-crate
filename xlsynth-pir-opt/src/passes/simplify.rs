@@ -13,7 +13,7 @@ use xlsynth_pir::{IrBits, IrValue};
 // Bound work per candidate on long chains of slices and aggregate updates.
 const MAX_LOOKBACK: usize = 512;
 
-fn bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
+fn match_literal_bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
     match &g.get_node(r).payload {
         P::Literal(IrValue::Bits(v)) => Some(v),
         _ => None,
@@ -22,24 +22,24 @@ fn bits(g: &NodeGraph, r: NodeRef) -> Option<&IrBits> {
 
 /// Recognize only literal zeros. Simplification exposes them to later users.
 pub(super) fn is_zero(g: &NodeGraph, r: NodeRef) -> bool {
-    bits(g, r).is_some_and(IrBits::is_zero)
+    match_literal_bits(g, r).is_some_and(IrBits::is_zero)
 }
 
 /// Saturate a wide literal index. The operation determines how to treat an
 /// out-of-bounds access or shift.
-fn index(g: &NodeGraph, r: NodeRef) -> Option<usize> {
-    Some(ir_bits_to_usize(bits(g, r)?).unwrap_or(usize::MAX))
+fn get_literal_index(g: &NodeGraph, r: NodeRef) -> Option<usize> {
+    Some(ir_bits_to_usize(match_literal_bits(g, r)?).unwrap_or(usize::MAX))
 }
 
-fn identity(r: NodeRef) -> P {
+fn make_identity(r: NodeRef) -> P {
     P::Unop(Unop::Identity, r)
 }
 
-fn zero(w: usize) -> P {
+fn make_zero(w: usize) -> P {
     P::Literal(IrValue::Bits(IrBits::zero(w)))
 }
 
-fn width(g: &NodeGraph, r: NodeRef) -> usize {
+fn get_bit_width(g: &NodeGraph, r: NodeRef) -> usize {
     g.get_node_ty(r).bit_count()
 }
 
@@ -54,12 +54,14 @@ fn simplify_array_read(
     let mut rest = indices;
     for _ in 0..MAX_LOOKBACK {
         let Some(&i) = rest.first() else {
-            return Some(identity(array));
+            return Some(make_identity(array));
         };
         let Type::Array(ty) = g.get_node_ty(array) else {
             return None;
         };
-        let Some(at) = index(g, i) else { break };
+        let Some(at) = get_literal_index(g, i) else {
+            break;
+        };
         let at = at.min(ty.element_count.checked_sub(1)?);
         match &g.get_node(array).payload {
             P::Array(values) => array = values[at],
@@ -69,7 +71,7 @@ fn simplify_array_read(
                 indices: idx,
                 ..
             } if idx.len() == 1 => {
-                let Some(offset) = index(g, idx[0]) else {
+                let Some(offset) = get_literal_index(g, idx[0]) else {
                     break;
                 };
                 if offset != at {
@@ -82,7 +84,7 @@ fn simplify_array_read(
                 let mut value = v;
                 for &r in rest {
                     let elems = value.as_elements().ok()?;
-                    value = &elems[index(g, r)?.min(elems.len().checked_sub(1)?)];
+                    value = &elems[get_literal_index(g, r)?.min(elems.len().checked_sub(1)?)];
                 }
                 return Some(P::Literal(value.clone()));
             }
@@ -91,7 +93,7 @@ fn simplify_array_read(
         rest = &rest[1..];
     }
     if rest.is_empty() {
-        Some(identity(array))
+        Some(make_identity(array))
     } else {
         Some(P::ArrayIndex {
             array,
@@ -102,8 +104,8 @@ fn simplify_array_read(
 }
 
 /// Turn a complete sequence of adjacent fixed-width writes into wiring.
-fn packed_updates(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
-    let mut end = width(g, n);
+fn rewrite_updates_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
+    let mut end = get_bit_width(g, n);
     let mut parts = Vec::new();
     while end != 0 && parts.len() < MAX_LOOKBACK {
         let P::BitSliceUpdate {
@@ -114,8 +116,8 @@ fn packed_updates(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
         else {
             return None;
         };
-        let at = index(g, start)?;
-        if at.checked_add(width(g, update_value))? != end || at == end {
+        let at = get_literal_index(g, start)?;
+        if at.checked_add(get_bit_width(g, update_value))? != end || at == end {
             return None;
         }
         parts.push(update_value);
@@ -127,20 +129,20 @@ fn packed_updates(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
 
 /// Recognize a word assembled by OR-ing disjoint shifted zero extensions.
 /// Require full coverage without gaps, truncation or overlapping lanes.
-fn packed_or(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
-    let mut end = width(g, n);
+fn rewrite_or_as_concat(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
+    let mut end = get_bit_width(g, n);
     let mut parts = Vec::new();
     loop {
         let (prior, (arg, offset)) = match &g.get_node(n).payload {
             P::Nary(N::Or, args) if args.len() == 2 => {
                 let (lhs, rhs) = (args[0], args[1]);
-                if let Some(piece) = packed_field(g, rhs, end) {
+                if let Some(piece) = match_packed_field(g, rhs, end) {
                     (Some(lhs), piece)
                 } else {
-                    (Some(rhs), packed_field(g, lhs, end)?)
+                    (Some(rhs), match_packed_field(g, lhs, end)?)
                 }
             }
-            _ => (None, packed_field(g, n, end)?),
+            _ => (None, match_packed_field(g, n, end)?),
         };
         parts.push(arg);
         end = offset;
@@ -155,35 +157,42 @@ fn packed_or(g: &NodeGraph, mut n: NodeRef) -> Option<P> {
 }
 
 /// Match a zero-extended field whose top bit is just below `end`.
-fn packed_field(g: &NodeGraph, piece: NodeRef, end: usize) -> Option<(NodeRef, usize)> {
+fn match_packed_field(g: &NodeGraph, piece: NodeRef, end: usize) -> Option<(NodeRef, usize)> {
     let (input, offset) = match g.get_node(piece).payload {
-        P::Binop(B::Shll, input, amount) => (input, index(g, amount)?),
+        P::Binop(B::Shll, input, amount) => (input, get_literal_index(g, amount)?),
         _ => (piece, 0),
     };
     let P::ZeroExt { arg, .. } = g.get_node(input).payload else {
         return None;
     };
-    (offset < end && offset.checked_add(width(g, arg))? == end).then_some((arg, offset))
+    (offset < end && offset.checked_add(get_bit_width(g, arg))? == end).then_some((arg, offset))
 }
 
 /// Trace a slice to its source while the entire field comes from one operand.
-fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) -> Option<P> {
+fn simplify_slice(
+    g: &NodeGraph,
+    mut arg: NodeRef,
+    mut start: usize,
+    width_out: usize,
+) -> Option<P> {
     for _ in 0..MAX_LOOKBACK {
-        if start == 0 && width(g, arg) == width_out {
-            return Some(identity(arg));
+        if start == 0 && get_bit_width(g, arg) == width_out {
+            return Some(make_identity(arg));
         }
         let end = start.checked_add(width_out)?;
         match &g.get_node(arg).payload {
-            P::ZeroExt { arg: base, .. } if start >= width(g, *base) => {
-                return Some(zero(width_out));
+            P::ZeroExt { arg: base, .. } if start >= get_bit_width(g, *base) => {
+                return Some(make_zero(width_out));
             }
             P::BitSliceUpdate {
                 arg: base,
                 start: offset,
                 update_value,
             } => {
-                let Some(lo) = index(g, *offset) else { break };
-                let hi = lo.saturating_add(width(g, *update_value));
+                let Some(lo) = get_literal_index(g, *offset) else {
+                    break;
+                };
+                let hi = lo.saturating_add(get_bit_width(g, *update_value));
                 if start >= hi || end <= lo {
                     arg = *base;
                 } else if start >= lo && end <= hi {
@@ -194,11 +203,11 @@ fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) ->
                 }
             }
             P::Binop(B::Shrl, base, amount) => {
-                if let Some(k) = index(g, *amount) {
-                    if k >= width(g, *base) - start {
-                        return Some(zero(width_out));
+                if let Some(k) = get_literal_index(g, *amount) {
+                    if k >= get_bit_width(g, *base) - start {
+                        return Some(make_zero(width_out));
                     }
-                    if k > width(g, *base) - end {
+                    if k > get_bit_width(g, *base) - end {
                         break;
                     }
                     start += k;
@@ -215,9 +224,11 @@ fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) ->
                 }
             }
             P::Binop(B::Shll, base, amount) => {
-                let Some(k) = index(g, *amount) else { break };
+                let Some(k) = get_literal_index(g, *amount) else {
+                    break;
+                };
                 if k >= end {
-                    return Some(zero(width_out));
+                    return Some(make_zero(width_out));
                 }
                 if k > start {
                     break;
@@ -226,7 +237,8 @@ fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) ->
                 arg = *base;
             }
             _ => {
-                let Some((base, offset)) = wiring::slice_source(g, arg, start, width_out) else {
+                let Some((base, offset)) = wiring::find_slice_source(g, arg, start, width_out)
+                else {
                     break;
                 };
                 arg = base;
@@ -242,12 +254,12 @@ fn slice(g: &NodeGraph, mut arg: NodeRef, mut start: usize, width_out: usize) ->
 }
 
 /// Recognize a local replacement after all operands have been simplified.
-fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
+fn simplify_node(g: &NodeGraph, n: NodeRef) -> Option<P> {
     let node = g.get_node(n);
     let w = || node.ty.bit_count();
     match &node.payload {
         P::TupleIndex { tuple, index } => match &g.get_node(*tuple).payload {
-            P::Tuple(fields) => Some(identity(fields[*index])),
+            P::Tuple(fields) => Some(make_identity(fields[*index])),
             _ => None,
         },
         P::Sel {
@@ -255,29 +267,29 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
             cases,
             default,
         } => {
-            if let Some(i) = index(g, *selector) {
-                return cases.get(i).copied().or(*default).map(identity);
+            if let Some(i) = get_literal_index(g, *selector) {
+                return cases.get(i).copied().or(*default).map(make_identity);
             }
             // Equal bit literals can have distinct node IDs before CSE.
             // Avoid recursively comparing aggregate literals.
             let (&first, rest) = cases.split_first()?;
-            let value = bits(g, first);
+            let value = match_literal_bits(g, first);
             rest.iter()
                 .chain(default)
-                .all(|&r| r == first || (value.is_some() && bits(g, r) == value))
-                .then_some(identity(first))
+                .all(|&r| r == first || (value.is_some() && match_literal_bits(g, r) == value))
+                .then_some(make_identity(first))
         }
         P::PrioritySel {
             selector,
             cases,
             default,
         } => {
-            let s = bits(g, *selector)?;
+            let s = match_literal_bits(g, *selector)?;
             let hit = cases
                 .iter()
                 .enumerate()
                 .find(|(i, _)| s.get_bit(*i).unwrap_or(false));
-            hit.map(|(_, r)| *r).or(*default).map(identity)
+            hit.map(|(_, r)| *r).or(*default).map(make_identity)
         }
         P::ArrayIndex {
             array,
@@ -291,28 +303,28 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
             ..
         } => {
             if indices.is_empty() {
-                return Some(identity(*value));
+                return Some(make_identity(*value));
             }
             let Type::Array(t) = &node.ty else {
                 return None;
             };
-            if index(g, indices[0])? >= t.element_count {
-                return Some(identity(*array));
+            if get_literal_index(g, indices[0])? >= t.element_count {
+                return Some(make_identity(*array));
             }
             None
         }
-        P::BitSlice { arg, start, width } => slice(g, *arg, *start, *width),
+        P::BitSlice { arg, start, width } => simplify_slice(g, *arg, *start, *width),
         P::DynamicBitSlice {
             arg,
             start,
             width: count,
         } => {
-            let k = index(g, *start)?;
-            if k >= width(g, *arg) {
-                return Some(zero(*count));
+            let k = get_literal_index(g, *start)?;
+            if k >= get_bit_width(g, *arg) {
+                return Some(make_zero(*count));
             }
-            if *count <= width(g, *arg) - k {
-                slice(g, *arg, k, *count)
+            if *count <= get_bit_width(g, *arg) - k {
+                simplify_slice(g, *arg, k, *count)
             } else {
                 None
             }
@@ -322,51 +334,55 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
             start,
             update_value,
         } => {
-            let lo = index(g, *start)?;
+            let lo = get_literal_index(g, *start)?;
             if lo >= w() {
-                return Some(identity(*arg));
+                return Some(make_identity(*arg));
             }
-            if lo == 0 && width(g, *update_value) >= w() {
-                return slice(g, *update_value, 0, w());
+            if lo == 0 && get_bit_width(g, *update_value) >= w() {
+                return simplify_slice(g, *update_value, 0, w());
             }
-            packed_updates(g, n)
+            rewrite_updates_as_concat(g, n)
         }
-        P::Binop(B::Add, x, y) if is_zero(g, *x) => Some(identity(*y)),
+        P::Binop(B::Add, x, y) if is_zero(g, *x) => Some(make_identity(*y)),
         P::Binop(B::Add | B::Sub | B::Shll | B::Shrl | B::Shra, x, y) if is_zero(g, *y) => {
-            Some(identity(*x))
+            Some(make_identity(*x))
         }
-        P::Binop(B::Shll | B::Shrl, _, y) if index(g, *y).is_some_and(|k| k >= w()) => {
-            Some(zero(w()))
+        P::Binop(B::Shll | B::Shrl, _, y) if get_literal_index(g, *y).is_some_and(|k| k >= w()) => {
+            Some(make_zero(w()))
         }
-        P::Binop(B::Umul | B::Smul, x, y) if is_zero(g, *x) || is_zero(g, *y) => Some(zero(w())),
-        P::Binop(B::Umul, x, y)
-            if bits(g, *y).is_some_and(|v| v.equals_u64_value(1)) && width(g, *x) == w() =>
-        {
-            Some(identity(*x))
+        P::Binop(B::Umul | B::Smul, x, y) if is_zero(g, *x) || is_zero(g, *y) => {
+            Some(make_zero(w()))
         }
         P::Binop(B::Umul, x, y)
-            if bits(g, *x).is_some_and(|v| v.equals_u64_value(1)) && width(g, *y) == w() =>
+            if match_literal_bits(g, *y).is_some_and(|v| v.equals_u64_value(1))
+                && get_bit_width(g, *x) == w() =>
         {
-            Some(identity(*y))
+            Some(make_identity(*x))
         }
-        P::Binop(B::Sub, x, y) if x == y => Some(zero(w())),
+        P::Binop(B::Umul, x, y)
+            if match_literal_bits(g, *x).is_some_and(|v| v.equals_u64_value(1))
+                && get_bit_width(g, *y) == w() =>
+        {
+            Some(make_identity(*y))
+        }
+        P::Binop(B::Sub, x, y) if x == y => Some(make_zero(w())),
         P::Binop(B::Eq, x, y) if x == y => Some(P::Literal(IrValue::bool(true))),
-        P::Binop(B::Ne, x, y) if x == y => Some(zero(1)),
+        P::Binop(B::Ne, x, y) if x == y => Some(make_zero(1)),
         P::Unop(Unop::Not, x) if let P::Unop(Unop::Not, y) = g.get_node(*x).payload => {
-            Some(identity(y))
+            Some(make_identity(y))
         }
         P::Nary(op @ (N::And | N::Or | N::Xor), args) => {
             let mut keep = Vec::new();
             for &r in args {
                 if is_zero(g, r) {
                     if *op == N::And {
-                        return Some(zero(w()));
+                        return Some(make_zero(w()));
                     }
                     continue;
                 }
-                if bits(g, r).is_some_and(|v| v == &IrBits::all_ones(w())) {
+                if match_literal_bits(g, r).is_some_and(|v| v == &IrBits::all_ones(w())) {
                     if *op == N::Or {
-                        return Some(identity(r));
+                        return Some(make_identity(r));
                     }
                     if *op == N::And {
                         continue;
@@ -377,14 +393,14 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
                 }
             }
             if keep.is_empty() {
-                return Some(identity(*args.first()?));
+                return Some(make_identity(*args.first()?));
             }
             if keep.len() == 1 {
-                return Some(identity(keep[0]));
+                return Some(make_identity(keep[0]));
             }
             if *op == N::Or
                 && w() > 64
-                && let Some(concat) = packed_or(g, n)
+                && let Some(concat) = rewrite_or_as_concat(g, n)
             {
                 return Some(concat);
             }
@@ -396,9 +412,9 @@ fn simplify(g: &NodeGraph, n: NodeRef) -> Option<P> {
 
 /// Propagate literal operands and aliases before simplifying any newly
 /// exposed wiring, including concatenations and tuple projections.
-fn fold(g: &mut NodeGraph, roots: &mut [NodeRef]) {
+fn fold_and_simplify(g: &mut NodeGraph, roots: &mut [NodeRef]) {
     wiring::redirect_aliases(g, roots, |g, r| {
-        if let Some(p) = simplify(g, r) {
+        if let Some(p) = simplify_node(g, r) {
             g.nodes[r.index].replace_payload(p);
         }
         if let P::Unop(Unop::Identity, src) = g.get_node(r).payload {
@@ -431,7 +447,7 @@ pub fn optimize_graph(
         max_id = max_id.max(node.text_id);
     }
     *last_id = max_id;
-    fold(g, roots);
+    fold_and_simplify(g, roots);
     cse::eliminate(g, roots);
     bitwise::simplify(g, params, roots, last_id);
 }
@@ -491,7 +507,7 @@ mod tests {
             &[vec![IrValue::bool(false)], vec![IrValue::bool(true)]],
         );
         assert!(
-            bits(&f, f.ret_node_ref.unwrap())
+            match_literal_bits(&f, f.ret_node_ref.unwrap())
                 .unwrap()
                 .equals_u64_value(42)
         );

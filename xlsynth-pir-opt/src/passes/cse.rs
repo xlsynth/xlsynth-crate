@@ -11,7 +11,7 @@ use xlsynth_pir::ir_utils::operands;
 
 /// Hash the operation type, opcode and inputs to find candidate matches.
 /// Always compare the complete payload before substituting a value.
-fn fingerprint(node: &Node) -> Option<u64> {
+fn compute_fingerprint(node: &Node) -> Option<u64> {
     let mut h = DefaultHasher::new();
     node.ty.hash(&mut h);
     std::mem::discriminant(&node.payload).hash(&mut h);
@@ -57,7 +57,7 @@ pub(super) fn eliminate(g: &mut NodeGraph, roots: &mut [NodeRef]) {
         if let P::Unop(Unop::Identity, x) = n.payload {
             return Some(x);
         }
-        let prior = *seen.entry(fingerprint(n)?).or_insert(r);
+        let prior = *seen.entry(compute_fingerprint(n)?).or_insert(r);
         if prior == r {
             return None;
         }
@@ -85,8 +85,8 @@ mod tests {
             .nodes
             .iter()
             .filter(|n| matches!(n.payload, P::Literal(_)));
-        assert!(fingerprint(literals.next().unwrap()).is_some());
-        assert!(fingerprint(literals.next().unwrap()).is_none());
+        assert!(compute_fingerprint(literals.next().unwrap()).is_some());
+        assert!(compute_fingerprint(literals.next().unwrap()).is_none());
     }
 
     #[test]
