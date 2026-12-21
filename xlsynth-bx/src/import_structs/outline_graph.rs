@@ -830,6 +830,7 @@ impl OutlineGraph {
                 private.insert(id);
             }
         }
+        self.value_aliases.clear();
         if private.is_empty() {
             return;
         }
@@ -845,12 +846,16 @@ impl OutlineGraph {
                     .ok()
             })
             .collect();
-        let names = (0..).filter(|id| !occupied.contains(id));
-        for (id, index) in private.into_iter().zip(names) {
-            self.value_aliases
-                .entry(id.subject)
-                .or_default()
-                .insert(id.name, format!("{PREFIX}{index}"));
+        // Probes qualify aliases by module. Reuse the same free suffixes so
+        // one module's private types don't renumber another module's aliases.
+        let suffixes: Vec<_> = (0..)
+            .filter(|id| !occupied.contains(id))
+            .take(private.len())
+            .collect();
+        for id in private {
+            let aliases = self.value_aliases.entry(id.subject).or_default();
+            let index = suffixes[aliases.len()];
+            aliases.insert(id.name, format!("{PREFIX}{index}"));
         }
     }
 
