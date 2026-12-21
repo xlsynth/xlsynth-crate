@@ -337,3 +337,114 @@ fn one_long_result_expands_the_whole_chain() -> Result<(), String> {
 "#,
     )
 }
+
+#[test]
+fn quickcheck_statement_and_trailing_property() -> Result<(), String> {
+    check(
+        "#[quickcheck] block prop(a:bool,b:bool)->bool{if a{assert_eq(a,b);}if a{b}else{true}}",
+        r#"#[quickcheck]
+block prop(a: bool, b: bool) -> bool {
+  if a {
+    assert_eq(a, b);
+  }
+  if a { b } else { true }
+}
+"#,
+    )
+}
+
+#[test]
+fn conditional_in_the_condition_has_its_own_branches() -> Result<(), String> {
+    check(
+        "fn choose(a:bool,b:bool)->bool{if if a{b}else{false}{a}else{b}}",
+        r#"fn choose(a: bool, b: bool) -> bool {
+  if if a { b } else { false } {
+    a
+  } else {
+    b
+  }
+}
+"#,
+    )
+}
+
+#[test]
+fn const_chain_and_block_output_share_the_same_layout() -> Result<(), String> {
+    check(
+        "fn f(a:bool,b:bool)->bool{let (x,)=(b,);const if a{x}else if b{a}else{false}}
+block pick(clk,a:bool,b:bool)->bool{if a{b}else if b{a}else{false}}",
+        r#"fn f(a: bool, b: bool) -> bool {
+  let (x,) = (b,);
+  const if a { x }
+  else if b { a }
+  else { false }
+}
+
+block pick(clk, a: bool, b: bool) -> bool {
+  if a { b }
+  else if b { a }
+  else { false }
+}
+"#,
+    )
+}
+
+#[test]
+fn final_semicolon_counts_toward_the_line_limit() -> Result<(), String> {
+    let name = "x".repeat(65);
+    let line = format!("  let y = if a {{ {name} }} else {{ false }};");
+    assert_eq!(line.len(), 100);
+    check(
+        &format!("fn f(a:bool)->bool{{let y=if a{{{name}}}else{{false}};y}}"),
+        &format!("fn f(a: bool) -> bool {{\n{line}\n  y\n}}\n"),
+    )?;
+    check(
+        &format!("fn f(a:bool)->bool{{let y=if a{{{name}x}}else{{false}};y}}"),
+        &format!(
+            r#"fn f(a: bool) -> bool {{
+  let y = if a {{
+    {name}x
+  }} else {{
+    false
+  }};
+  y
+}}
+"#
+        ),
+    )
+}
+
+#[test]
+fn multiline_field_interrupts_alignment() -> Result<(), String> {
+    check(
+        "fn tags(x:bool,y:bool)->Flags{Flags{a:x&&y,ok:y,control:if x{true}else if y{false}else{true},b:x,all:x||y,}}",
+        r#"fn tags(x: bool, y: bool) -> Flags {
+  Flags {
+    a:  x && y,
+    ok: y,
+    control:
+        if x { true }
+        else if y { false }
+        else { true },
+    b:   x,
+    all: x || y,
+  }
+}
+"#,
+    )
+}
+
+#[test]
+fn port_group_accounts_for_a_tuple_return_type() -> Result<(), String> {
+    check(
+        "fn route(current:State,rst:bool,other_value:State)->(RequestForThePrimaryOutput,RequestForTheSecondaryOutput){(current,other_value)}",
+        r#"fn route(
+  current: State,
+  rst: bool,
+  other_value: State
+) -> (RequestForThePrimaryOutput, RequestForTheSecondaryOutput) {
+  (current, other_value)
+}
+"#,
+    )
+}

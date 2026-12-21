@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Whitespace-only BX formatting. The parser resolves ambiguous punctuation,
-//! while the scanner retains comments and spellings absent from the AST.
+//! Format the lossless token stream using boundaries recorded by the BX parser.
+//! Syntax chooses groups and legal breaks. The document renderer decides
+//! which groups fit, using their actual position on the page.
+
+mod doc;
+
+use doc::Doc::{self, *};
 
 use super::{Dialect, Parser, Token, scan};
 use std::collections::BTreeMap;
@@ -10,6 +15,7 @@ const WIDTH: usize = 100;
 const INDENT: usize = 2;
 const CONTINUATION: usize = 4;
 
+/// Syntax facts recorded only when the formatter requests them.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Role {
     #[default]
@@ -21,6 +27,12 @@ pub(super) enum Role {
     Arms,
     LambdaStart,
     LambdaEnd,
+    Ports,
+    Tuple,
+    Conditional,
+    Branch,
+    Else,
+    EndConditional,
     Guard,
     MapBody,
 }
@@ -30,6 +42,13 @@ impl Parser<'_> {
     pub(super) fn mark(&mut self, index: usize, role: Role) {
         if let Some(roles) = &mut self.format_roles {
             roles.insert(self.tokens[index].start, role);
+        }
+    }
+
+    /// Rewinding a speculative parse also discards its syntax annotations.
+    pub(super) fn discard_marks_from(&mut self, index: usize) {
+        if let Some(roles) = &mut self.format_roles {
+            roles.split_off(&self.tokens[index].start);
         }
     }
 }
@@ -57,12 +76,11 @@ pub fn format_module(source: &str) -> Result<String, String> {
         }
     }
     let items = group(&mut words.into_iter().peekable(), Kind::File, "", 0)?;
-    let mut printer = Printer::default();
-    printer.sequence(&items, Kind::File, 0, true);
-    if !printer.out.is_empty() {
-        printer.out.push('\n');
+    let mut formatted = sequence(&items, Kind::File).render(WIDTH);
+    if !formatted.is_empty() {
+        formatted.push('\n');
     }
-    let output = syntax(&printer.out).map_err(|e| format!("formatted BX did not parse: {e}"))?;
+    let output = syntax(&formatted).map_err(|e| format!("formatted BX did not parse: {e}"))?;
     if input.len() != output.len()
         || input
             .iter()
@@ -71,9 +89,10 @@ pub fn format_module(source: &str) -> Result<String, String> {
     {
         return Err("formatting would change BX tokens or comments".into());
     }
-    Ok(printer.out)
+    Ok(formatted)
 }
 
+/// Original spelling and whitespace that affects layout.
 #[derive(Clone, Copy)]
 struct Word<'s> {
     text: &'s str,
@@ -123,12 +142,16 @@ fn syntax(source: &str) -> Result<Vec<Word<'_>>, String> {
     Ok(words)
 }
 
+/// Layout context for a sequence of tokens.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     File,
+    Signature,
     Leaf,
     Body,
     Fields,
+    FieldValue,
+    Term,
     Arms,
     Arguments,
     Ports,
@@ -138,20 +161,18 @@ enum Kind {
     Use,
     DefaultValue,
     Branch,
-    ChainStart,
-    ChainArm,
+    Conditional,
     MapBody,
     Logic,
 }
 
-/// A delimiter pair and its contents, or a single token. Width is the cost
-/// of keeping the entire group on one line.
+/// A token, a matched delimiter pair, or a complete conditional. A
+/// conditional includes the leading keyword in its children.
 struct Item<'s> {
     word: Word<'s>,
     kind: Kind,
     children: Vec<Item<'s>>,
     close: Option<Word<'s>>,
-    width: usize,
 }
 
 impl<'s> Item<'s> {
@@ -160,6 +181,9 @@ impl<'s> Item<'s> {
     }
 
     fn last(&self) -> &'s str {
+        if self.kind == Kind::Conditional {
+            return "}";
+        }
         self.close.map_or(self.text(), |word| word.text)
     }
 }
@@ -177,17 +201,11 @@ fn group<'s>(
     }
     let mut items: Vec<Item> = Vec::new();
     let mut previous = "";
-    let mut signature = false;
     while let Some(word) = words.next_if(|w| w.text != end || w.role == Role::Binary) {
         let text = word.text;
-        if parent == Kind::File && matches!(text, "fn" | "block") {
-            signature = true;
-        }
         let (kind, close) = match text {
-            "(" if signature => {
-                signature = false;
-                (Kind::Ports, ")")
-            }
+            _ if word.role == Role::Conditional => (Kind::Conditional, ""),
+            "(" if word.role == Role::Ports => (Kind::Ports, ")"),
             "(" => (Kind::Arguments, ")"),
             "[" if matches!(previous, "#" | "!") => (Kind::Attribute, "]"),
             "[" => (Kind::Brackets, "]"),
@@ -195,6 +213,7 @@ fn group<'s>(
             "{" => (
                 match word.role {
                     Role::Fields => Kind::Fields,
+                    Role::Branch => Kind::Branch,
                     Role::Arms => Kind::Arms,
                     Role::MapBody => Kind::MapBody,
                     _ if previous == "::" => Kind::Use,
@@ -207,6 +226,18 @@ fn group<'s>(
         };
         let (children, closing) = if kind == Kind::Leaf {
             (Vec::new(), None)
+        } else if kind == Kind::Conditional {
+            let mut clauses = group(words, kind, "", depth + 1)?;
+            clauses.insert(
+                0,
+                Item {
+                    word,
+                    kind: Kind::Leaf,
+                    children: Vec::new(),
+                    close: None,
+                },
+            );
+            (clauses, None)
         } else {
             let children = group(words, kind, close, depth + 1)?;
             let closing = words
@@ -224,140 +255,54 @@ fn group<'s>(
         } else {
             kind
         };
-        let mut width = text.chars().count() + close.len() + flat_width(&children);
-        if matches!(kind, Kind::Fields | Kind::MapBody) && !children.is_empty() {
-            width += 2;
-        }
-        if text.starts_with("//")
-            || text.contains('\n')
-            || !children.is_empty()
-                && (matches!(kind, Kind::Body | Kind::Arms)
-                    || kind == Kind::MapBody && !simple_value(&children)
-                    || trailing_comma(kind, previous, &children)
-                    || children
-                        .iter()
-                        .any(|c| c.word.lines == 2 || comment(c.text()) && c.word.lines > 0)
-                    || matches!(kind, Kind::Fields | Kind::Arguments)
-                        && children
-                            .windows(2)
-                            .any(|w| w[0].text() == "," && w[1].word.lines > 0))
-        {
-            width = WIDTH + 1;
-        }
-        if !comment(text) {
-            previous = if close.is_empty() { text } else { close };
-        }
-        items.push(Item {
+        let end_conditional = closing.is_some_and(|w| w.role == Role::EndConditional);
+        let item = Item {
             word,
             kind,
             children,
             close: closing,
-            width,
-        });
+        };
+        if !comment(text) {
+            previous = item.last();
+        }
+        items.push(item);
+        if parent == Kind::Conditional && end_conditional {
+            return Ok(items);
+        }
     }
-    compact_branches(&mut items, depth * INDENT);
+    if parent == Kind::Conditional {
+        return Err("missing end of BX conditional during formatting".into());
+    }
     Ok(items)
 }
 
-/// A singleton tuple needs its comma even when written inline.
-fn trailing_comma(kind: Kind, previous: &str, children: &[Item]) -> bool {
-    if !children.last().is_some_and(|c| c.text() == ",") {
-        return false;
-    }
-    match kind {
-        Kind::Ports | Kind::Fields | Kind::Brackets | Kind::Angles | Kind::Use => true,
-        Kind::Arguments => {
-            previous == ">"
-                || (super::is_dslx_member_name(previous) && !space_before_group(previous))
-                || children[..children.len() - 1]
-                    .iter()
-                    .any(|c| c.text() == ",")
-        }
-        _ => false,
-    }
+/// Preserve authored rows, including trailing commas used to request a
+/// multiline list. A singleton tuple always requires its comma.
+fn multiline(item: &Item) -> bool {
+    let children = &item.children;
+    let singleton =
+        item.word.role == Role::Tuple && children.iter().filter(|c| c.text() == ",").count() == 1;
+    matches!(item.kind, Kind::Body | Kind::Arms)
+        || item.kind == Kind::MapBody && !simple_value(children)
+        || !singleton && children.last().is_some_and(|c| c.text() == ",")
+        || children.iter().any(|c| {
+            c.word.lines == 2 || comment(c.text()) && c.word.lines > 0 || c.text().starts_with("//")
+        })
+        || matches!(item.kind, Kind::Fields | Kind::Arguments)
+            && children
+                .windows(2)
+                .any(|w| w[0].text() == "," && w[1].word.lines > 0)
 }
 
 fn simple_value(items: &[Item]) -> bool {
     !items.is_empty()
         && items.iter().all(|c| {
-            c.width <= WIDTH
-                && c.word.lines < 2
-                && !matches!(c.text(), ";" | "if" | "match")
+            c.word.lines < 2
+                && c.text() != ";"
                 && !comment(c.text())
+                && !matches!(c.kind, Kind::Conditional | Kind::Arms | Kind::Body)
                 && (c.children.is_empty() || simple_value(&c.children))
         })
-}
-
-/// Collect the braces of one complete conditional. A comment or a complex
-/// arm keeps the entire chain in the ordinary block layout.
-fn simple_arms(items: &[Item]) -> Option<Vec<usize>> {
-    let mut arms = Vec::new();
-    let mut start = 0;
-    loop {
-        let then = start + items[start..].iter().position(|c| c.kind == Kind::Body)?;
-        if !simple_value(&items[start + 1..then])
-            || !simple_value(&items[then].children)
-            || items.get(then + 1)?.text() != "else"
-        {
-            return None;
-        }
-        arms.push(then);
-        start = then + 2;
-        let otherwise = items.get(start)?;
-        if otherwise.text() != "if" {
-            if otherwise.kind != Kind::Body || !simple_value(&otherwise.children) {
-                return None;
-            }
-            arms.push(start);
-            return Some(arms);
-        }
-    }
-}
-
-/// A short mux can fit inline. Longer priority chains get one line per
-/// condition and result, with a shared indent for the entire expression.
-fn compact_branches(items: &mut [Item], indent: usize) {
-    for i in 0..items.len() {
-        if items[i].text() != "if" || i > 0 && items[i - 1].text() == "else" {
-            continue;
-        }
-        let Some(arms) = simple_arms(&items[i..]) else {
-            continue;
-        };
-        let chain = arms.len() > 2;
-        if chain {
-            let start = if i > 0 && items[i - 1].text() == "const" {
-                i - 1
-            } else {
-                i
-            };
-            // Reserve the continuation indent plus a space, two padded
-            // braces and the trailing comma or semicolon. One overlong
-            // arm switches the entire expression back to block layout.
-            let mut head = start;
-            let fits = arms.iter().all(|&offset| {
-                let index = i + offset;
-                let width = flat_width(&items[head..index]) + flat_width(&items[index].children);
-                head = index + 1;
-                indent + CONTINUATION + width + 6 <= WIDTH
-            });
-            if !fits {
-                continue;
-            }
-            items[start].kind = Kind::ChainStart;
-            items[start].width = WIDTH + 1;
-        }
-        for offset in arms {
-            let arm = &mut items[i + offset];
-            arm.kind = if chain { Kind::ChainArm } else { Kind::Branch };
-            arm.width = 4 + flat_width(&arm.children);
-        }
-    }
-}
-
-fn flat_width(items: &[Item]) -> usize {
-    items.iter().map(|i| i.width).sum::<usize>()
-        + items.windows(2).filter(|w| space(&w[0], &w[1])).count()
 }
 
 /// Default to one space. A few punctuation pairs must stay apart even in
@@ -417,244 +362,9 @@ fn space_before_group(previous: &str) -> bool {
     )
 }
 
-/// Line up a run of named values or ports only when the largest gap is
-/// at most one continuation indent. A comment, blank line, shorthand field
-/// or multiline expression starts a new run.
-fn field_padding(items: &[Item], indent: usize) -> Vec<usize> {
-    let mut padding = vec![0; items.len()];
-    let mut run = Vec::new();
-    let mut start = 0;
-    for row in items.split_inclusive(|x| x.text() == ",") {
-        let width = flat_width(row) + indent;
-        let named = row.len() >= 3
-            && row[1].text() == ":"
-            && width <= WIDTH
-            && !row.iter().any(|x| comment(x.text()));
-        if !named || row[0].word.lines == 2 {
-            align_run(&mut padding, &run);
-            run.clear();
-        }
-        if named {
-            run.push((start + 2, row[0].width, width));
-        }
-        start += row.len();
-    }
-    align_run(&mut padding, &run);
-    padding
-}
-
-fn align_run(padding: &mut [usize], rows: &[(usize, usize, usize)]) {
-    let widest = rows.iter().map(|&(_, name, _)| name).max().unwrap_or(0);
-    if rows
-        .iter()
-        .all(|&(_, name, width)| widest - name < CONTINUATION && width + widest - name <= WIDTH)
-    {
-        for &(index, name, _) in rows {
-            padding[index] = widest - name;
-        }
-    }
-}
-
-#[derive(Default)]
-struct Printer {
-    out: String,
-    column: usize,
-}
-
-impl Printer {
-    fn write(&mut self, text: &str) {
-        self.out.push_str(text);
-        self.column = match text.rsplit_once('\n') {
-            Some((_, last)) => last.chars().count(),
-            None => self.column + text.chars().count(),
-        };
-    }
-
-    fn newline(&mut self, lines: usize, indent: usize) {
-        self.out.extend(std::iter::repeat_n('\n', lines));
-        self.out.extend(std::iter::repeat_n(' ', indent));
-        self.column = indent;
-    }
-
-    /// Emit a list of siblings. A comma or operator may break the current
-    /// group without splitting any nested argument or expression.
-    fn sequence(&mut self, items: &[Item], parent: Kind, indent: usize, expanded: bool) {
-        let padding = if expanded && matches!(parent, Kind::Fields | Kind::Ports) {
-            field_padding(items, indent)
-        } else {
-            Vec::new()
-        };
-        let simple_slice = parent == Kind::Brackets
-            && items.first().is_some_and(|x| x.kind == Kind::Leaf)
-            && items.get(1).is_some_and(|x| x.text() == "+:");
-        let mut expand_branches = false;
-        let mut arm_indent = indent;
-        let mut chain_indent = indent;
-        for (i, item) in items.iter().enumerate() {
-            if i > 0 {
-                let prev = &items[i - 1];
-                let mut lines = line_break(parent, prev, item, expanded);
-                let mut next_indent = arm_indent;
-                if parent == Kind::Arms && prev.text() == "," {
-                    arm_indent = indent;
-                    next_indent = indent;
-                }
-                if parent == Kind::Arms && prev.text() == "=>" && !comment(item.text()) {
-                    let value = through_comma(&items[i..]);
-                    if self.column + 1 + flat_width(value) > WIDTH {
-                        arm_indent += INDENT;
-                        next_indent = arm_indent;
-                        lines = 1;
-                    }
-                }
-                if expanded
-                    && matches!(parent, Kind::Arguments | Kind::Brackets)
-                    && prev.text() == ","
-                    && !comment(item.text())
-                {
-                    let argument = through_comma(&items[i..]);
-                    if item.word.lines > 0 || self.column + 1 + flat_width(argument) > WIDTH {
-                        lines = lines.max(1);
-                    }
-                }
-                if item.kind == Kind::ChainStart {
-                    chain_indent = arm_indent;
-                    if matches!(prev.text(), "=" | ":=" | ":") {
-                        chain_indent += CONTINUATION;
-                        lines = lines.max(1);
-                        next_indent = chain_indent;
-                    }
-                }
-                if prev.kind == Kind::ChainArm && item.text() == "else" {
-                    lines = 1;
-                    next_indent = chain_indent;
-                }
-                if parent == Kind::Logic && matches!(item.text(), "&&" | "||") {
-                    if expanded {
-                        lines = lines.max(1);
-                    }
-                } else if wrap_operator(&items[i..], self.column, arm_indent) {
-                    lines = lines.max(1);
-                    next_indent += CONTINUATION;
-                }
-                if lines > 0 {
-                    self.newline(lines, next_indent);
-                } else if space(prev, item) && !(simple_slice && matches!(i, 1 | 2)) {
-                    let spaces = 1 + padding.get(i).copied().unwrap_or(0);
-                    self.out.extend(std::iter::repeat_n(' ', spaces));
-                    self.column += spaces;
-                }
-            }
-            self.write(item.text());
-            let Some(close) = item.close else { continue };
-            if item.children.is_empty() {
-                self.write(close.text);
-                continue;
-            }
-            let suffix = &items[i + 1..];
-            let trailing = suffix
-                .iter()
-                .take_while(|x| matches!(x.text(), ";" | "," | "."))
-                .count();
-            let mut split = self.column - 1 + item.width + trailing > WIDTH;
-            if item.kind == Kind::Branch {
-                if items.get(i + 1).is_some_and(|x| x.text() == "else") {
-                    expand_branches = self.column - 1 + flat_width(&items[i..i + 3]) > WIDTH;
-                }
-                split = expand_branches;
-            }
-            // Keep a single map inside its call. Its body can break
-            // independently, with the closing brace and parenthesis together.
-            if item.kind == Kind::Arguments
-                && let Some((body, head)) = item.children.split_last()
-                && body.kind == Kind::MapBody
-                && head.first().is_some_and(|c| c.text() == "unroll_map!")
-                && !head.iter().any(|c| c.text() == "," || comment(c.text()))
-                && self.column + flat_width(head) + 2 <= WIDTH
-            {
-                split = false;
-            }
-            if item.kind == Kind::Ports {
-                let n = suffix
-                    .iter()
-                    .position(|x| x.kind == Kind::Body || x.text() == ";")
-                    .unwrap_or(suffix.len());
-                split |= self.column - 1 + item.width + flat_width(&suffix[..n]) + 3 > WIDTH;
-            }
-            self.delimited(item, close, arm_indent, split);
-        }
-    }
-
-    /// Indent the contents as a unit, including any leading comments.
-    fn delimited(&mut self, item: &Item, close: Word, indent: usize, split: bool) {
-        let padded = matches!(
-            item.kind,
-            Kind::Branch | Kind::Fields | Kind::MapBody | Kind::ChainArm
-        );
-        let child_indent = if split { indent + INDENT } else { indent };
-        if split {
-            if comment(item.children[0].text()) && item.children[0].word.lines == 0 {
-                self.write(" ");
-            } else {
-                self.newline(1, child_indent);
-            }
-        } else if padded {
-            self.write(" ");
-        }
-        self.sequence(&item.children, item.kind, child_indent, split);
-        // Keep nested type closers as one token (>>) or two (> >).
-        let angles = item.kind == Kind::Angles
-            && item.children.last().is_some_and(|x| x.kind == Kind::Angles);
-        if split && !(angles && close.joined) {
-            self.newline(1, indent);
-        } else if padded || angles && !close.joined {
-            self.write(" ");
-        }
-        self.write(close.text);
-    }
-}
-
-/// Break before an operator if the next term does not fit. Stop looking at
-/// the upcoming block so a long body never forces a short condition to wrap.
-fn wrap_operator(rest: &[Item], column: usize, indent: usize) -> bool {
-    if !matches!(rest[0].text(), "&&" | "||" | "++") {
-        return false;
-    }
-    let term = &rest[1..];
-    // If a parenthesized term cannot fit even on a continuation line,
-    // keep the opening delimiter beside its operator and break inside.
-    let unary = term
-        .iter()
-        .take_while(|c| c.word.role == Role::Unary)
-        .count();
-    if let Some(group) = term.get(unary)
-        && group.kind == Kind::Logic
-    {
-        let prefix = rest[0].width + 2 + unary;
-        if indent + CONTINUATION + prefix + group.width > WIDTH && column + prefix < WIDTH {
-            return false;
-        }
-    }
-    let n = term
-        .iter()
-        .take(WIDTH)
-        .position(|x| matches!(x.text(), "&&" | "||" | "++" | "{" | "," | ";"))
-        .unwrap_or(term.len().min(WIDTH));
-    // Reserve one space on either side and room for trailing punctuation.
-    rest[0].word.lines > 0 || column + rest[0].width + 3 + flat_width(&term[..n]) > WIDTH
-}
-
-fn through_comma<'a, 's>(items: &'a [Item<'s>]) -> &'a [Item<'s>] {
-    let len = items
-        .iter()
-        .position(|x| x.text() == ",")
-        .map_or(items.len(), |i| i + 1);
-    &items[..len]
-}
-
 /// Preserve end-of-line comments and blank lines between logical sections.
 /// An attribute stays attached to its declaration.
-fn line_break(parent: Kind, prev: &Item, item: &Item, expanded: bool) -> usize {
+fn line_break(parent: Kind, prev: &Item, item: &Item) -> usize {
     let (a, b) = (prev.last(), item.text());
     if comment(b) && item.word.lines == 0 {
         return 0;
@@ -679,8 +389,204 @@ fn line_break(parent: Kind, prev: &Item, item: &Item, expanded: bool) -> usize {
     {
         return 1;
     }
-    if a == "," && expanded && !matches!(parent, Kind::Arguments | Kind::Brackets) {
-        return usize::from(!(parent == Kind::Ports && b == "rst"));
-    }
     0
+}
+
+/// Both branches of a mux belong to one group. A priority chain has one
+/// preferred row per arm, with the same block layout as its fallback.
+fn conditional<'s>(items: &[Item<'s>], assignment: bool) -> Doc<'s> {
+    let simple = simple_value(&items[1..])
+        && items.iter().any(|i| i.word.role == Role::Else)
+        && !items
+            .iter()
+            .any(|i| i.kind == Kind::Branch && i.children.is_empty());
+    if !simple {
+        return sequence(items, Kind::Body);
+    }
+    let rows = items.chunk_by(|_, b| b.word.role != Role::Else);
+    if rows.clone().count() == 2 {
+        return sequence(items, Kind::Conditional).group();
+    }
+    Rows(
+        rows.map(|row| sequence(row, Kind::Conditional)).collect(),
+        if assignment { CONTINUATION } else { 0 },
+    )
+}
+
+/// A delimiter pair supplies the breaks on either side of its contents.
+/// Branches share the choice made by the whole conditional.
+fn document<'s>(item: &Item<'s>, parent: Kind, assignment: bool) -> Doc<'s> {
+    if item.kind == Kind::Conditional {
+        return conditional(&item.children, assignment);
+    }
+    let open = Text(item.text());
+    let Some(close) = item.close else { return open };
+    let children = &item.children;
+    if children.is_empty() {
+        return Concat(vec![open, Text(close.text)]);
+    }
+    let body = if matches!(item.kind, Kind::Fields | Kind::Ports) {
+        fields(children, item.kind)
+    } else {
+        sequence(children, item.kind)
+    };
+    // A call wrapping a single map lets the map body break independently.
+    if item.kind == Kind::Arguments
+        && children.last().is_some_and(|c| c.kind == Kind::MapBody)
+        && children[0].text() == "unroll_map!"
+        && !children
+            .iter()
+            .any(|c| c.text() == "," || comment(c.text()))
+    {
+        return Concat(vec![open, body, Text(close.text)]);
+    }
+    let block = multiline(item) || item.kind == Kind::Branch && parent != Kind::Conditional;
+    let padded = matches!(item.kind, Kind::Branch | Kind::Fields | Kind::MapBody);
+    let before = if comment(children[0].text()) && children[0].word.lines == 0 {
+        Text(" ")
+    } else if block {
+        Hard(1)
+    } else {
+        Soft(if padded { " " } else { "" })
+    };
+    // Preserve the scanner's distinction between >> and > >.
+    let nested_angles =
+        item.kind == Kind::Angles && children.last().is_some_and(|c| c.kind == Kind::Angles);
+    let after = if nested_angles && close.joined {
+        Text("")
+    } else if block {
+        Hard(1)
+    } else {
+        Soft(if padded || nested_angles { " " } else { "" })
+    };
+    let doc = Concat(vec![
+        open,
+        Concat(vec![before, body]).nest(INDENT),
+        after,
+        Text(close.text),
+    ]);
+    if block || matches!(item.kind, Kind::Branch | Kind::Ports) {
+        doc
+    } else {
+        doc.group()
+    }
+}
+
+/// Collect adjacent named fields as two-column rows. Comments, shorthand
+/// and blank lines interrupt alignment. Clock and reset share a line.
+fn fields<'s>(items: &[Item<'s>], parent: Kind) -> Doc<'s> {
+    let mut docs = Vec::new();
+    let mut run = Vec::new();
+    let mut previous = None;
+    for row in items.split_inclusive(|x| x.text() == ",") {
+        let named =
+            row.len() >= 3 && row[1].text() == ":" && !row.iter().any(|c| comment(c.text()));
+        let lines = previous.map_or(0, |prev| line_break(parent, prev, &row[0]));
+        if !run.is_empty() && (!named || lines > 0) {
+            docs.push(Columns(std::mem::take(&mut run), CONTINUATION));
+        }
+        if previous.is_some() && run.is_empty() {
+            docs.push(if lines > 0 {
+                Hard(lines)
+            } else if comment(row[0].text()) || parent == Kind::Ports && row[0].text() == "rst" {
+                Text(" ")
+            } else {
+                Soft(" ")
+            });
+        }
+        if named {
+            let label = Concat(vec![Text(row[0].text()), Text(row[1].text())]);
+            let value = sequence(&row[2..], Kind::FieldValue);
+            run.push((label, value));
+        } else {
+            docs.push(sequence(row, parent));
+        }
+        previous = row.last();
+    }
+    if !run.is_empty() {
+        docs.push(Columns(run, CONTINUATION));
+    }
+    Concat(docs)
+}
+
+/// A comma, match arrow or operator can introduce an independently
+/// breakable term. Only direct siblings participate in these decisions.
+fn sequence<'s>(items: &[Item<'s>], parent: Kind) -> Doc<'s> {
+    let simple_slice = parent == Kind::Brackets
+        && items.first().is_some_and(|x| x.kind == Kind::Leaf)
+        && items.get(1).is_some_and(|x| x.text() == "+:");
+    let Some(first) = items.first() else {
+        return Text("");
+    };
+    let first = document(first, parent, parent == Kind::FieldValue);
+    let mut docs = Vec::new();
+    if parent == Kind::FieldValue && !matches!(first, Rows(_, CONTINUATION)) {
+        docs.push(Text(" "));
+    }
+    docs.push(first);
+    let mut i = 1;
+    while i < items.len() {
+        let item = &items[i];
+        let prev = &items[i - 1];
+        let assignment = matches!(prev.text(), "=" | ":=" | ":") && item.word.lines < 2;
+        let lines = line_break(parent, prev, item);
+        // Give the return type room before considering any breaks inside it.
+        if item.kind == Kind::Ports && parent == Kind::File && lines == 0 {
+            let end = items[i..]
+                .iter()
+                .position(|c| c.kind == Kind::Body || c.text() == ";")
+                .map_or(items.len(), |n| i + n);
+            docs.push(sequence(&items[i..end], Kind::Signature).group());
+            i = end;
+            continue;
+        }
+        let argument = matches!(parent, Kind::Arguments | Kind::Brackets) && prev.text() == ",";
+        let result = parent == Kind::Arms && prev.text() == "=>";
+        if (argument || result) && lines == 0 && !comment(item.text()) {
+            let end = items[i..]
+                .iter()
+                .position(|x| x.text() == ",")
+                .map_or(items.len(), |n| i + n + 1);
+            let sep = if argument && item.word.lines > 0 {
+                Hard(1)
+            } else {
+                Soft(" ")
+            };
+            let value = sequence(&items[i..end], parent);
+            let part = Concat(vec![sep, value]);
+            docs.push(if result { part.nest(INDENT) } else { part }.group());
+            i = end;
+            continue;
+        }
+        let operator = matches!(item.text(), "&&" | "||" | "++");
+        if lines == 0 && operator && parent != Kind::Logic {
+            let rest = &items[i + 1..];
+            let term = rest
+                .iter()
+                .position(|x| matches!(x.text(), "&&" | "||" | "++" | "{" | "," | ";"))
+                .unwrap_or(rest.len());
+            let value = sequence(&items[i..i + term + 1], Kind::Term);
+            docs.push(if item.word.lines > 0 {
+                Concat(vec![Hard(1), value]).nest(CONTINUATION)
+            } else {
+                Fill(Box::new(value), CONTINUATION)
+            });
+            i += term + 1;
+            continue;
+        }
+        let doc = document(item, parent, assignment);
+        if lines > 0 {
+            docs.push(Hard(lines));
+        } else if prev.text() == "," && !comment(item.text()) || parent == Kind::Logic && operator {
+            docs.push(Soft(" "));
+        } else if space(prev, item)
+            && !(simple_slice && matches!(i, 1 | 2))
+            && !matches!(doc, Rows(_, CONTINUATION))
+        {
+            docs.push(Text(" "));
+        }
+        docs.push(doc);
+        i += 1;
+    }
+    Concat(docs)
 }

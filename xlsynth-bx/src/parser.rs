@@ -2267,6 +2267,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected a BX identifier for the extern function"));
         }
         let name = self.name_or_qualified_member()?;
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let params = self.list(")", Self::function_param)?;
         self.expect("->")?;
@@ -2401,6 +2402,7 @@ impl<'s> Parser<'s> {
             })?;
         }
         self.forward_function_types.clear();
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let params = self.list(")", Self::function_param)?;
         let result = if self.eat("->") {
@@ -2672,6 +2674,7 @@ impl<'s> Parser<'s> {
         site: PatternSite,
     ) -> Result<BindingPattern, String> {
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             return self.nested(|parser| {
                 let mut rest = false;
                 let fields = parser.list(")", |p| {
@@ -2755,6 +2758,7 @@ impl<'s> Parser<'s> {
         name: String,
         mut data_param: impl FnMut(&mut Self) -> Result<Param, String>,
     ) -> Result<ExternBlock, String> {
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let clock = self.eat("clk").then(|| "clk".to_owned());
         let mut reset = None;
@@ -3030,6 +3034,7 @@ impl<'s> Parser<'s> {
             // DSLX treats parentheses in a type annotation as tuple syntax,
             // including a single parenthesized member.
             let ty = if self.eat("(") {
+                self.mark(self.pos - 1, format::Role::Tuple);
                 Type::Tuple(self.list(")", Self::ty)?)
             } else {
                 self.ty()?
@@ -3303,6 +3308,7 @@ impl<'s> Parser<'s> {
 
     fn type_atom(&mut self, singleton_tuples: bool) -> Result<ParsedType, String> {
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             return self.nested(|parser| {
                 let member = |p: &mut Self| p.parsed_ty(singleton_tuples);
                 if singleton_tuples {
@@ -3432,6 +3438,7 @@ impl<'s> Parser<'s> {
         mut item: impl FnMut(&mut Self) -> Result<T, String>,
         tuple: impl FnOnce(&Self, Vec<T>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let open = self.pos - 1;
         if self.eat(")") {
             return tuple(self, Vec::new());
         }
@@ -3440,6 +3447,7 @@ impl<'s> Parser<'s> {
             return Ok(first);
         }
         self.expect(",")?;
+        self.mark(open, format::Role::Tuple);
         let mut fields = vec![first];
         fields.extend(self.list(")", item)?);
         tuple(self, fields)
@@ -3552,11 +3560,14 @@ impl<'s> Parser<'s> {
                     "pass child inputs as call arguments; use a deferred let for feedback",
                 ));
             } else if self.eat("if") {
+                let keyword = self.pos - 1;
                 origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
                 let condition = self.full_expr(Braces::Body)?;
                 origin = Some(self.span_since(origin_start));
                 self.expect("{")?;
                 if self.delimited_followed_by(0, "{", "}", "else") {
+                    self.mark(keyword, format::Role::Conditional);
+                    self.mark(self.pos - 1, format::Role::Branch);
                     let then_value = self.nested(Self::expression_scope)?;
                     let expr = self.if_tail(condition, then_value, ConditionalKind::Runtime)?;
                     let output = self.expr_tail(expr, 0, Braces::Struct)?;
@@ -3862,7 +3873,15 @@ impl<'s> Parser<'s> {
     }
 
     fn if_expr(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
+        let start = self.pos - if kind == ConditionalKind::Const { 2 } else { 1 };
+        self.mark(start, format::Role::Conditional);
+        self.if_clause(kind)
+    }
+
+    /// An `else if` continues the same conditional, including for `const if`.
+    fn if_clause(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
         let condition = self.condition()?;
+        self.mark(self.pos - 1, format::Role::Branch);
         let then_value = self.expression_scope()?;
         self.if_tail(condition, then_value, kind)
     }
@@ -3961,6 +3980,7 @@ impl<'s> Parser<'s> {
             return Ok(MatchPattern::Wildcard);
         }
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             spellings.current.push('(');
             return self.nested(|parser| {
                 let mut seen_rest = false;
@@ -4462,10 +4482,12 @@ impl<'s> Parser<'s> {
         kind: ConditionalKind,
     ) -> Result<ParsedExpr, String> {
         let else_value = if self.eat("else") {
+            self.mark(self.pos - 1, format::Role::Else);
             if self.eat("if") {
-                self.nested(|p| p.if_expr(kind))?
+                self.nested(|p| p.if_clause(kind))?
             } else {
                 self.expect("{")?;
+                self.mark(self.pos - 1, format::Role::Branch);
                 self.expression_scope()?
             }
         } else if kind == ConditionalKind::Const || self.in_value_body() {
@@ -4473,6 +4495,7 @@ impl<'s> Parser<'s> {
         } else {
             return Err(self.error("expected 'else'"));
         };
+        self.mark(self.pos - 1, format::Role::EndConditional);
         let height = condition
             .height
             .max(then_value.height)
@@ -5461,6 +5484,7 @@ impl<'s> Parser<'s> {
         self.position_cursor = position_start;
         self.forward_map_import = false;
         let syntax = if ordinary.is_err() {
+            self.discard_marks_from(start);
             MapOperandSyntax::BuiltinOnly
         } else {
             MapOperandSyntax::OrdinaryArguments
