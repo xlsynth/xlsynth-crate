@@ -32,3 +32,7 @@ xlsynth-vastly = { path = "../xlsynth-vastly", version = "0.96.0" }
 [[bench]]
 name = "import_session"
 harness = false
+
+[[bench]]
+name = "function_annotations"
+harness = false

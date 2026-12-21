@@ -296,48 +296,90 @@ pub fn lanes<K:u32,N:u32>(p:uN[N][2])->u32 { ((p[u32:0] ^ p[u32:1]) as u32) ^ N 
 
     /// Vary value bindings independently of an identical hardware signature,
     /// including values that differ only above bit 63.
-    fn bindings(&self) -> FunctionProgram {
+    fn bindings(&self, flags: u8, seed: u64) -> Result<(), String> {
         let prefix = if self.signed { 's' } else { 'u' };
-        let width = self.width;
-        let ty = format!("{prefix}N[{width}]");
+        let imported = flags & 4 != 0;
+        let (width, ty) = if imported {
+            let width = 1 + self.width % 64;
+            (width, format!("{prefix}{width}"))
+        } else {
+            (self.width, format!("{prefix}N[{}]", self.width))
+        };
         let high_bit = IrBits::signed_min_value(width);
         let value = IrBits::from_lsb_fn(width, |i| {
             i + 1 < width && i < 8 && self.value & (1 << i) != 0
         });
         let hex = |bits: &IrBits| bits.to_string_fmt(IrFormatPreference::Hex, false);
         let base = hex(&value);
-        let functions = format!(
-            r#"const BASE = {ty}:{base};
-fn adjust<K:{ty}, ADD:bool={{true}}>(x:{ty}) -> {ty} {{
+        // In a native declaration, independently spell each position as a
+        // keyword or a private alias that the caller cannot name.
+        let annotation = |bit: u8| {
+            if imported && flags & bit != 0 {
+                "Word"
+            } else {
+                ty.as_str()
+            }
+        };
+        let function = format!(
+            r#"fn adjust<K:{}, ADD:bool={{true}}>(x:{}) -> {} {{
     if ADD {{ x + K }} else {{ x ^ K }}
-}}"#
+}}"#,
+            annotation(8),
+            annotation(16),
+            annotation(32),
         );
         let other = if self.nested_call {
             format!("{{BASE ^ {ty}:{}}}", hex(&high_bit))
         } else {
             format!("{ty}:{}", hex(&value.or(&high_bit)))
         };
-        let second = match self.mutation {
-            0 => format!("adjust<{other}>(b)"),
-            1 => format!("adjust<{other},true>(b)"),
-            2 => format!("adjust<{other},false>(b)"),
-            3 => "adjust<local_bias,false>(b)".into(),
-            4 => "adjust(b)".into(),
-            5 => "adjust<b>(b)".into(),
-            6 => "adjust<BASE,u16:1>(b)".into(),
-            _ => "adjust<BASE,true,false>(b)".into(),
+        let actuals = match self.mutation {
+            0 => format!("<{other}>"),
+            1 => format!("<{other},true>"),
+            2 => format!("<{other},false>"),
+            3 => "<local_bias,false>".into(),
+            4 => String::new(),
+            5 => "<b>".into(),
+            6 => "<BASE,u16:1>".into(),
+            _ => "<BASE,true,false>".into(),
         };
-        FunctionProgram {
+        let constant = format!("const BASE = {ty}:{base};");
+        let (functions, body) = if imported {
+            // Infer the first call from a bare literal and reuse its
+            // specialization with a typed constant in the last call.
+            (
+                format!("import ops;\n{constant}"),
+                format!(
+                    "let local_bias = BASE; let first = ops::adjust<{base}>(a);
+                     (first, ops::adjust{actuals}(b), ops::adjust<local_bias>(b))"
+                ),
+            )
+        } else {
+            (
+                format!("{constant}\n{function}"),
+                format!(
+                    "let local_bias = BASE; (adjust<local_bias>(a), adjust{actuals}(b), adjust<BASE>(b))"
+                ),
+            )
+        };
+        let program = FunctionProgram {
             functions,
             params: format!("a:{ty}, b:{ty}"),
             result: format!("({ty},{ty},{ty})"),
-            body: format!(
-                "let local_bias = BASE; (adjust<local_bias>(a), {second}, adjust<BASE>(b))"
-            ),
+            body,
             valid: Some(self.mutation < 4),
             dslx_ir: true,
             dynamic_index: None,
+        };
+        if !imported {
+            return compare_program(program, seed, DslxExecution::ConcreteConstants, Vec::new());
         }
+        let library = format!("type Word = {ty};\npub {function}");
+        let bx = format!(
+            "use ops;\n{constant}\n{}",
+            bx_source(&program.params, &program.result, &program.body)
+        );
+        compare_imported_program("ops", &library, &bx, program, seed)
     }
 
     /// Check a derived width against a binding obtained from a second
@@ -702,7 +744,7 @@ pub fn check_function_value_parametrics(data: &[u8]) -> Result<(), String> {
     };
     let program = match family {
         0 => sample.aggregate(),
-        1 => sample.bindings(),
+        1 => return sample.bindings(flags, input_seed(data)),
         2 => sample.derived_dimension(),
         3 => sample.map(),
         4 => sample.dependent_binding(),
@@ -725,6 +767,22 @@ pub fn check_function_value_parametrics(data: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::check_function_value_parametrics;
+
+    #[test]
+    fn compare_imported_scalar_bindings() -> Result<(), String> {
+        for signed in [0, 1] {
+            for width in 0..64 {
+                check_function_value_parametrics(&[1, 4 | signed, width, 0, 21, 0])?;
+            }
+            for aliases in 0..8 {
+                for mutation in 0..8 {
+                    let flags = 6 | signed | (aliases << 3);
+                    check_function_value_parametrics(&[1, flags, 7, 0, 21, mutation])?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compare_generated_value_parametrics() -> Result<(), String> {

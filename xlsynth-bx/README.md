@@ -1831,6 +1831,15 @@ four independent inference passes over imported records. The benchmark also
 measures cold, warm and partially overlapping imports separately from
 lowering and verification.
 
+Run `cargo bench -p xlsynth-bx --bench function_annotations` to measure full
+compilation of 16 distinct parametric calls into a DSLX module with a chain of
+six dependencies. All bindings use `N: u32`. The fixed workload also uses
+`u32` for every parameter and result. The mixed workload replaces half of
+those signatures with a private alias or `uN[N]`. The benchmark reports the
+median, range and fresh native context count for the first and second compile
+in each of nine sessions. Fixture generation and IR comparison are outside
+the timer.
+
 BX can check a complete DSLX import graph in Rust when its modules contain ordinary `import` declarations, concrete non-parametric structs with distinct field names, and type aliases. Fields and aliases can use bits, tuples, arrays with literal dimensions, and earlier visible types.
 
 ```text
