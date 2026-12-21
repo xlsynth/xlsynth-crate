@@ -382,6 +382,34 @@ fn watcher_registration_can_complete_during_shutdown() -> TestResult {
     editor.exit()
 }
 
+#[cfg(unix)]
+#[test]
+fn shutdown_does_not_wait_for_active_or_queued_reference_searches() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("api.bx")?;
+    let source = "pub fn sample() -> u8 { u8:1 }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+
+    // Only the workspace search reads this unopened file. Hold its import
+    // open so the worker cannot finish before the client asks to shut down.
+    let pipe = dir.path().join("slow.bx");
+    assert!(Command::new("mkfifo").arg(&pipe).status()?.success());
+    fs::write(dir.path().join("caller.bx"), "use slow::sample;")?;
+    let mut params = cursor(&uri, source, "sample");
+    params["context"] = json!({"includeDeclaration":false});
+    let query = |id: i32| Request::new(id.into(), "textDocument/references".into(), params.clone());
+    editor.send(query(3).into())?;
+    let (opened_tx, opened_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = opened_tx.send(fs::OpenOptions::new().write(true).open(pipe));
+    });
+    let _writer = opened_rx.recv_timeout(TIMEOUT)??;
+    editor.send(query(4).into())?;
+    editor.shutdown()
+}
+
 #[test]
 fn checking_an_open_library_and_its_importer_publishes_each_diagnostic_once() -> TestResult {
     let project = tempdir()?;

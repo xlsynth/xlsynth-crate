@@ -50,7 +50,7 @@ struct Lookup<'a> {
 }
 
 impl Workspace {
-    pub(crate) fn navigation(&self, request: Request) -> Response {
+    pub(crate) fn navigation(&self, request: Request, cancelled: impl Fn() -> bool) -> Response {
         let mut lookup = Lookup {
             workspace: self,
             root: PathBuf::new(),
@@ -64,9 +64,11 @@ impl Workspace {
                 .map(|p| lookup.open(&p.text_document.uri).map(|file| symbols(&file))),
             References::METHOD => serde_json::from_value::<ReferenceParams>(params).map(|p| {
                 let (target, _) = lookup.selection(p.text_document_position)?;
-                Some(json!(
-                    lookup.references(target, p.context.include_declaration)
-                ))
+                Some(json!(lookup.references(
+                    target,
+                    p.context.include_declaration,
+                    cancelled
+                )))
             }),
             GotoDefinition::METHOD => serde_json::from_value(params).map(|p| {
                 let (target, _) = lookup.selection(p)?;
@@ -218,7 +220,12 @@ impl Lookup<'_> {
 
     /// A public alias may expose fields or variants of a private type.
     /// Filter by spelling first, then require the same source and name token.
-    fn references(&mut self, target: Target, include: bool) -> Vec<Location> {
+    fn references(
+        &mut self,
+        target: Target,
+        include: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Vec<Location> {
         let Some(id) = target.id else {
             return Vec::new();
         };
@@ -228,6 +235,9 @@ impl Lookup<'_> {
         let symbol = &target.file.symbols[&id];
         if symbol.public || symbol.parent.is_some() {
             for path in self.workspace.texts.keys() {
+                if cancelled() {
+                    return Vec::new();
+                }
                 paths.insert(editor_file_identity(path), path.clone());
             }
             for folder in &self.workspace.folders {
@@ -238,6 +248,9 @@ impl Lookup<'_> {
                             && !matches!(name.as_ref(), "target" | "node_modules")
                 });
                 for entry in entries.flatten() {
+                    if cancelled() {
+                        return Vec::new();
+                    }
                     if entry.file_type().is_file()
                         && entry.path().extension().is_some_and(|e| e == "bx")
                     {
@@ -250,6 +263,9 @@ impl Lookup<'_> {
         }
         let mut locations = Vec::new();
         for (identity, path) in paths {
+            if cancelled() {
+                return Vec::new();
+            }
             if self.root.parent() != path.parent() {
                 self.imports.clear();
             }

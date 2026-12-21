@@ -6,6 +6,7 @@
 mod workspace;
 
 use std::error::Error;
+use std::sync::Arc;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
@@ -71,16 +72,28 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
     // A workspace walk must not hold up hovers, edits or diagnostics.
     // Bound queued snapshots when the user repeats a reference request.
     let (search, pending) = std::sync::mpsc::sync_channel::<(Workspace, Request)>(1);
-    let responses = connection.sender.clone();
+    // Shutdown drops the search writer. A worker blocked in a file read
+    // must not keep the stdio thread alive while the client exits.
+    let writer = Arc::new(connection.sender.clone());
+    let responses = Arc::downgrade(&writer);
     std::thread::spawn(move || {
+        let cancelled = || responses.strong_count() == 0;
         for (snapshot, request) in pending {
-            if responses.send(snapshot.navigation(request).into()).is_err() {
+            if cancelled() {
+                break;
+            }
+            let response = snapshot.navigation(request, cancelled);
+            let Some(writer) = responses.upgrade() else {
+                break;
+            };
+            if writer.send(response.into()).is_err() {
                 break;
             }
         }
     });
-    let mut shutdown = false;
+    let mut search_writer = Some(writer);
     for message in &connection.receiver {
+        let shutdown = search_writer.is_none();
         match message {
             Message::Request(request) => {
                 let response = if shutdown {
@@ -90,7 +103,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                         "Server is shutting down".into(),
                     )
                 } else if request.method == "shutdown" {
-                    shutdown = true;
+                    search_writer = None;
                     Response::new_ok(request.id, ())
                 } else if request.method == "textDocument/references" {
                     let id = request.id.clone();
@@ -106,7 +119,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                         "Reference search busy".into(),
                     )
                 } else {
-                    workspace.navigation(request)
+                    workspace.navigation(request, || false)
                 };
                 connection.sender.send(response.into())?;
             }
