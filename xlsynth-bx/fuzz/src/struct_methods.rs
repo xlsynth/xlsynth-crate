@@ -9,7 +9,7 @@ use crate::input_seed;
 /// Observe the original receiver, each updated field, and the width that
 /// `Self` denotes, even when a local alias shadows the struct's name.
 pub fn check_struct_methods(data: &[u8]) -> Result<(), String> {
-    let [flags, width, tag, depth, mutation] =
+    let [flags, width, tag, depth, mutation, operands] =
         std::array::from_fn(|i| data.get(i).copied().unwrap_or(0));
     let sign = if flags & 1 == 0 { 'u' } else { 's' };
     let word = format!("{sign}N[{}]", width % 96 + 1);
@@ -55,17 +55,20 @@ fn width(p: Packet) -> u32 {{ bit_count<Packet>() }}
 "#,
         update("p")
     );
+    // Mutate only the first call so both spellings have the same bad argument
+    // list.
+    let mut invalid_args = match mutation % 8 {
+        1 => Some("(y, valid)"),
+        2 => Some(""),
+        3 => Some("y, x"),
+        _ => None,
+    };
+    let valid = invalid_args.is_none();
     let mut method = "p".to_owned();
     let mut free = "p".to_owned();
-    let mutation = mutation % 8;
     for i in 0..=depth % 4 {
-        let args = match (i, mutation) {
-            (0, 1) => "(y, valid)",
-            (0, 2) => "",
-            (0, 3) => "y, x",
-            _ if (flags >> (i + 4)) & 1 == 0 => "y",
-            _ => "x",
-        };
+        let operand = if operands & (1 << i) == 0 { "y" } else { "x" };
+        let args = invalid_args.take().unwrap_or(operand);
         method = format!("{method}.step({args})");
         let comma = if args.is_empty() { "" } else { ", " };
         free = format!("step({free}{comma}{args})");
@@ -84,14 +87,14 @@ let marker: u8 = const if {guard} > u32:32 {{ n }} else {{ u8:0 }};
 "#
         )
     };
-    let method_body = body(&method, "q.width()", "zero!<Packet>().width()", "1");
+    let method_body = |literal| body(&method, "q.width()", "zero!<Packet>().width()", literal);
     let free_body = body(&free, "width(q)", "width(zero!<Packet>())", "1");
     // The pinned DSLX converter emits a u1 for the untyped binding in the
     // selected arm despite the u8 annotation. Give only the reference the
     // expected width so both BX spellings still exercise inference.
-    let native = body(&method, "q.width()", "zero!<Packet>().width()", "u8:1");
+    let native = method_body("u8:1");
     let seed = input_seed(data);
-    for (decls, sample) in [(&methods, method_body), (&helpers, free_body)] {
+    for (decls, sample) in [(&methods, method_body("1")), (&helpers, free_body)] {
         let bx = format!("{decls}\n{}", bx_source(&params, &result, &sample));
         compare_bx_program(
             &bx,
@@ -100,7 +103,7 @@ let marker: u8 = const if {guard} > u32:32 {{ n }} else {{ u8:0 }};
                 params: params.clone(),
                 result: result.clone(),
                 body: native.clone(),
-                valid: Some(!matches!(mutation, 1..=3)),
+                valid: Some(valid),
                 dslx_ir: true,
                 dynamic_index: None,
             },
@@ -122,7 +125,9 @@ mod tests {
         // Include both sides of the 32-bit branch and words wider than u64.
         for (flags, width) in [(0, 0), (9, 22), (16, 23), (31, 24), (42, 64), (255, 95)] {
             for mutation in 0..=3 {
-                check_struct_methods(&[flags, width, 7, 2, mutation])?;
+                for operands in [0b010, 0b101] {
+                    check_struct_methods(&[flags, width, 7, 2, mutation, operands])?;
+                }
             }
         }
         Ok(())
