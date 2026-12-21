@@ -3,9 +3,11 @@
 mod navigation;
 mod symbols;
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, InitializeParams, Position,
@@ -57,6 +59,8 @@ impl Settings {
 struct Document {
     uri: Url,
     version: i32,
+    /// Build the navigation index only when an editor asks for it.
+    index: OnceCell<Option<Rc<symbols::Source>>>,
     dependencies: BTreeSet<PathBuf>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
 }
@@ -116,6 +120,7 @@ impl Workspace {
             Document {
                 uri: item.uri.clone(),
                 version: item.version,
+                index: OnceCell::new(),
                 dependencies: BTreeSet::new(),
                 diagnostics: BTreeMap::new(),
             },
@@ -172,6 +177,8 @@ impl Workspace {
             if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
                 continue;
             }
+            // The tokens or the winner of an import search may have changed.
+            doc.index.take();
             let checked = self.settings.with_imports(&self.folders, path, |options| {
                 check_editor_source(&self.texts[path], path, options, &self.texts)
             });
@@ -278,7 +285,11 @@ fn render_diagnostics(
                         &disk_text
                     }
                 };
-                positions_at(text, offsets)
+                let mut position = position_reader(text);
+                offsets
+                    .into_iter()
+                    .map(|offset| (offset, position(offset)))
+                    .collect()
             };
             let rendered = diagnostics
                 .into_iter()
@@ -315,27 +326,24 @@ fn file_path(uri: &Url) -> Option<PathBuf> {
 
 /// Convert sorted byte offsets to LSP UTF-16 positions in one pass over the
 /// text.
-fn positions_at(text: &str, offsets: BTreeSet<usize>) -> BTreeMap<usize, Position> {
+fn position_reader(text: &str) -> impl FnMut(usize) -> Position + '_ {
     let mut characters = text.char_indices().peekable();
     let mut position = Position::default();
     let mut after_cr = false;
-    offsets
-        .into_iter()
-        .map(|offset| {
-            while let Some((_, c)) = characters.next_if(|&(i, c)| i + c.len_utf8() <= offset) {
-                match c {
-                    '\n' if after_cr => { /* CRLF already advanced the line. */ }
-                    '\r' | '\n' => {
-                        position.line += 1;
-                        position.character = 0;
-                    }
-                    _ => position.character += c.len_utf16() as u32,
+    move |offset| {
+        while let Some((_, c)) = characters.next_if(|&(i, c)| i + c.len_utf8() <= offset) {
+            match c {
+                '\n' if after_cr => { /* CRLF already advanced the line. */ }
+                '\r' | '\n' => {
+                    position.line += 1;
+                    position.character = 0;
                 }
-                after_cr = c == '\r';
+                _ => position.character += c.len_utf16() as u32,
             }
-            (offset, position)
-        })
-        .collect()
+            after_cr = c == '\r';
+        }
+        position
+    }
 }
 
 #[cfg(test)]

@@ -252,20 +252,9 @@ pub(crate) fn editor_tokens(
         dslx_tokens(source)?
     } else {
         let mut parser = Parser::new(source, false).map_err(String::from)?;
-        while !parser.peek(0).is_empty() {
-            if parser.eat("use") {
-                let mut paths = Vec::new();
-                if parser
-                    .use_tree(&mut paths, Some(&mut BTreeSet::new()))
-                    .is_ok()
-                    && parser.eat(";")
-                {
-                    uses.extend(paths);
-                }
-            } else {
-                parser.pos += 1;
-            }
-        }
+        // Keep every complete import before an unfinished use tree.
+        // The checker reports the parse error independently.
+        let _ = parser.scan_module_bindings(|path, _| uses.push(path));
         parser.tokens
     };
     Ok(tokens

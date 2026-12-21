@@ -3,68 +3,92 @@
 //! An editor may ask about a declaration while its body is incomplete. Index
 //! the frontend's significant tokens and retain source slices for hovers.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
 use lsp_types::{Position, Range as LspRange, SymbolKind};
 use xlsynth_bx::{EditorImport, EditorIndex, ast::SourceSpan};
 
-use super::positions_at;
+use super::position_reader;
 
 /// All indices refer to tokens in the declaring source.
 pub(super) struct Symbol {
     pub kind: SymbolKind,
     pub extent: Range<usize>,
     pub parent: Option<usize>,
-    pub ty: Option<usize>,
+    type_start: Option<usize>,
     pub public: bool,
     signature_end: usize,
+}
+
+/// Offsets, editor coordinates and nesting all refer to the same token.
+/// An unfinished delimiter has no mate.
+struct Token {
+    span: SourceSpan,
+    range: LspRange,
+    parent: Option<usize>,
+    mate: Option<usize>,
+    in_use: bool,
+}
+
+fn index_tokens(text: &str, spans: Vec<SourceSpan>) -> Vec<Token> {
+    let mut tokens: Vec<Token> = Vec::with_capacity(spans.len());
+    let mut stack = Vec::new();
+    let mut position = position_reader(text);
+    for span in spans {
+        let i = tokens.len();
+        let mut token = Token {
+            span,
+            range: LspRange::new(position(span.start), position(span.end)),
+            parent: stack.last().copied(),
+            mate: None,
+            in_use: false,
+        };
+        match &text[span.start..span.end] {
+            "(" | "[" | "{" => stack.push(i),
+            ")" | "]" | "}" => {
+                if let Some(open) = stack.pop() {
+                    tokens[open].mate = Some(i);
+                    token.mate = Some(open);
+                }
+            }
+            _ => { /* Only delimiter pairs affect nesting. */ }
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+/// A local decision. Only imports and member lookups may need another file.
+pub(super) enum Binding<'a> {
+    DefinedHere(usize),
+    Imported(&'a EditorImport),
+    MemberOf(usize),
 }
 
 /// One immutable source snapshot, including its lexical scopes.
 pub(super) struct Source {
     pub path: PathBuf,
-    pub imports: BTreeMap<String, EditorImport>,
-    pub use_leaves: BTreeSet<usize>,
+    imports: BTreeMap<String, EditorImport>,
     pub symbols: BTreeMap<usize, Symbol>,
     pub globals: BTreeMap<String, usize>,
-    pub pairs: BTreeMap<usize, usize>,
-    pub tokens: Vec<SourceSpan>,
+    tokens: Vec<Token>,
     text: String,
-    positions: BTreeMap<usize, Position>,
     locals: BTreeMap<String, Vec<(Range<usize>, usize)>>,
 }
 
 impl Source {
     pub fn new(path: PathBuf, text: String, index: EditorIndex) -> Self {
-        let offsets: BTreeSet<_> = index.tokens.iter().flat_map(|s| [s.start, s.end]).collect();
-        let positions = positions_at(&text, offsets);
         let mut file = Self {
             path,
+            tokens: index_tokens(&text, index.tokens),
             text,
-            positions,
             imports: index.imports,
-            use_leaves: BTreeSet::new(),
-            tokens: index.tokens,
-            pairs: BTreeMap::new(),
             globals: BTreeMap::new(),
             symbols: BTreeMap::new(),
             locals: BTreeMap::new(),
         };
-        let mut stack = Vec::new();
-        for i in 0..file.tokens.len() {
-            match file.word(i) {
-                "(" | "[" | "{" => stack.push(i),
-                ")" | "]" | "}" => {
-                    if let Some(open) = stack.pop() {
-                        file.pairs.insert(open, i);
-                        file.pairs.insert(i, open);
-                    }
-                }
-                _ => { /* Only delimiter pairs affect nesting. */ }
-            }
-        }
         file.declarations();
         file
     }
@@ -72,31 +96,88 @@ impl Source {
     pub fn word(&self, i: usize) -> &str {
         self.tokens
             .get(i)
-            .map_or("", |s| &self.text[s.start..s.end])
+            .map_or("", |t| &self.text[t.span.start..t.span.end])
+    }
+
+    fn mate(&self, i: usize) -> Option<usize> {
+        self.tokens.get(i)?.mate
     }
 
     pub fn range(&self, span: Range<usize>) -> LspRange {
         LspRange::new(
-            self.positions[&self.tokens[span.start].start],
-            self.positions[&self.tokens[span.end - 1].end],
+            self.tokens[span.start].range.start,
+            self.tokens[span.end - 1].range.end,
         )
     }
 
     pub fn at(&self, position: Position) -> Option<usize> {
         let i = self
             .tokens
-            .partition_point(|t| self.positions[&t.start] <= position)
+            .partition_point(|t| t.range.start <= position)
             .checked_sub(1)?;
-        (identifier(self.word(i)) && position < self.positions[&self.tokens[i].end]).then_some(i)
+        (identifier(self.word(i)) && position < self.tokens[i].range.end).then_some(i)
     }
 
-    pub fn local(&self, i: usize) -> Option<usize> {
-        self.locals
-            .get(self.word(i))?
-            .iter()
-            .rev()
-            .find(|(scope, _)| scope.contains(&i))
-            .map(|(_, id)| *id)
+    pub fn occurrences<'a>(&'a self, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+        (0..self.tokens.len()).filter(move |&i| self.word(i) == name)
+    }
+
+    pub fn binding(&self, i: usize) -> Option<Binding<'_>> {
+        let token = self.tokens.get(i)?;
+        let name = self.word(i);
+        if self.symbols.contains_key(&i) {
+            return Some(Binding::DefinedHere(i));
+        }
+        if token.in_use {
+            // Only the last component in a use path introduces a name.
+            return self
+                .imports
+                .get(name)
+                .filter(|_| self.word(i + 1) != "::")
+                .map(Binding::Imported);
+        }
+        let prev = i.checked_sub(1).map(|p| self.word(p)).unwrap_or("");
+        if matches!(prev, "." | "::") {
+            let mut receiver = i.checked_sub(2)?;
+            if self.word(receiver) == ")" {
+                receiver = self.mate(receiver)?.checked_sub(1)?;
+            }
+            return Some(Binding::MemberOf(receiver));
+        }
+        // In Packet { valid: x }, the enclosing brace identifies the type.
+        if self.word(i + 1) == ":"
+            && matches!(prev, "{" | ",")
+            && let Some(brace) = token.parent
+            && self.word(brace) == "{"
+        {
+            return Some(Binding::MemberOf(brace.checked_sub(1)?));
+        }
+        if let Some(locals) = self.locals.get(name)
+            && let Some((_, id)) = locals.iter().rev().find(|(scope, _)| scope.contains(&i))
+        {
+            return Some(Binding::DefinedHere(*id));
+        }
+        if let Some(&id) = self.globals.get(name) {
+            return Some(Binding::DefinedHere(id));
+        }
+        self.imports.get(name).map(Binding::Imported)
+    }
+
+    /// Follow a written type or a simple initializer to its last name.
+    /// For example, in `let v = bus::read(p).payload` this is `payload`.
+    pub fn type_name(&self, symbol: &Symbol) -> Option<usize> {
+        let mut i = symbol.type_start?;
+        while i < symbol.signature_end {
+            let mut next = i + 1;
+            if self.word(next) == "(" {
+                next = self.mate(next)? + 1;
+            }
+            if !matches!(self.word(next), "::" | ".") {
+                return Some(i);
+            }
+            i = next + 1;
+        }
+        None
     }
 
     pub fn member(&self, owner: usize, name: &str) -> Option<usize> {
@@ -123,7 +204,7 @@ impl Source {
                     _ => { /* Other tokens leave the angle depth unchanged. */ }
                 }
             }
-            i = self.pairs.get(&i).copied().unwrap_or(i).max(i) + 1;
+            i = self.mate(i).unwrap_or(i).max(i) + 1;
         }
         i.min(end)
     }
@@ -158,42 +239,38 @@ impl Source {
                 signature_end: extent.end,
                 extent,
                 parent: None,
-                ty,
+                type_start: ty,
                 public: false,
             },
         );
     }
 
     fn body(&mut self, start: usize, end: usize) {
-        let mut scopes = vec![end];
         for i in start..end {
-            let loop_var = matches!(self.word(i), "for" | "unroll_for!" | "unroll_map!");
-            match self.word(i) {
-                "{" => scopes.push(self.pairs.get(&i).copied().unwrap_or(end)),
-                "}" => {
-                    scopes.pop();
-                }
-                "let" | "reg" | "const" | "for" | "unroll_for!" | "unroll_map!" => {
-                    let name = i + 1;
-                    let last = self.pairs.get(&name).copied().unwrap_or(name);
-                    if last < name || last >= end || matches!(self.word(name), "if" | "match") {
-                        continue;
-                    }
-                    let limit = scopes.last().copied().unwrap_or(end);
-                    let terminator = if loop_var { "{" } else { ";" };
-                    let stop = self.find(last + 1, limit, &[terminator], false);
-                    let until = if loop_var {
-                        self.pairs.get(&stop).copied().unwrap_or(limit)
-                    } else {
-                        limit
-                    };
-                    let ty = (last == name && matches!(self.word(name + 1), ":" | "="))
-                        .then_some(name + 2);
-                    for id in name..=last {
-                        self.bind(id, i..stop, stop + 1..until, ty);
-                    }
-                }
-                _ => { /* Expression tokens introduce no local bindings. */ }
+            let loop_var = match self.word(i) {
+                "let" | "reg" | "const" => false,
+                "for" | "unroll_for!" | "unroll_map!" => true,
+                _ => continue,
+            };
+            let name = i + 1;
+            let last = self.mate(name).unwrap_or(name);
+            if last < name || last >= end || matches!(self.word(name), "if" | "match") {
+                continue;
+            }
+            let limit = self.tokens[i]
+                .parent
+                .and_then(|p| self.mate(p))
+                .unwrap_or(end);
+            let terminator = if loop_var { "{" } else { ";" };
+            let stop = self.find(last + 1, limit, &[terminator], false);
+            let until = if loop_var {
+                self.mate(stop).unwrap_or(limit)
+            } else {
+                limit
+            };
+            let ty = (last == name && matches!(self.word(name + 1), ":" | "=")).then_some(name + 2);
+            for id in name..=last {
+                self.bind(id, i..stop, stop + 1..until, ty);
             }
         }
     }
@@ -211,11 +288,8 @@ impl Source {
                 "const" => SymbolKind::CONSTANT,
                 "use" => {
                     let end = self.find(i + 1, n, &[";"], false);
-                    for leaf in i + 1..end {
-                        if self.word(leaf + 1) != "::" && self.imports.contains_key(self.word(leaf))
-                        {
-                            self.use_leaves.insert(leaf);
-                        }
+                    for token in &mut self.tokens[i + 1..end] {
+                        token.in_use = true;
                     }
                     i = end + 1;
                     continue;
@@ -244,12 +318,12 @@ impl Source {
             }
             if kind == SymbolKind::FUNCTION
                 && self.word(cursor) == "("
-                && let Some(&right) = self.pairs.get(&cursor)
+                && let Some(right) = self.mate(cursor)
             {
                 params.extend(self.entries(cursor + 1, right));
                 cursor = right + 1;
             }
-            let ty = matches!(self.word(cursor), "->" | "=").then_some(cursor + 1);
+            let ty = matches!(self.word(cursor), "->" | "=" | ":").then_some(cursor + 1);
             let stops: &[&str] = if kind == SymbolKind::CONSTANT {
                 &[";"]
             } else {
@@ -258,7 +332,7 @@ impl Source {
             let body = self.find(cursor, n, stops, kind != SymbolKind::CONSTANT);
             let braced = self.word(body) == "{";
             let end = if braced {
-                self.pairs.get(&body).copied().unwrap_or(n)
+                self.mate(body).unwrap_or(n)
             } else {
                 body
             };
@@ -270,7 +344,7 @@ impl Source {
                     extent: start..(end + 1).min(n),
                     signature_end: body,
                     parent: None,
-                    ty,
+                    type_start: ty,
                     public,
                 },
             );
@@ -294,7 +368,7 @@ impl Source {
                             signature_end: field.end,
                             extent: field,
                             parent: Some(name),
-                            ty,
+                            type_start: ty,
                             public,
                         },
                     );
@@ -309,8 +383,8 @@ impl Source {
     pub fn hover(&self, id: usize) -> Option<String> {
         let symbol = self.symbols.get(&id)?;
         let start = symbol.extent.start;
-        let signature =
-            &self.text[self.tokens[start].start..self.tokens[symbol.signature_end - 1].end];
+        let signature = &self.text
+            [self.tokens[start].span.start..self.tokens[symbol.signature_end - 1].span.end];
         let mut lines = signature.lines();
         let mut header = lines.by_ref().take(12).collect::<Vec<_>>().join("\n");
         if lines.next().is_some() {
@@ -321,20 +395,16 @@ impl Source {
         let mut content = format!("{fence}bx\n{header}\n{fence}");
         let mut first = start;
         while first >= 3 && self.word(first - 1) == "]" {
-            let Some(hash) = self
-                .pairs
-                .get(&(first - 1))
-                .and_then(|open| open.checked_sub(1))
-            else {
+            let Some(hash) = self.mate(first - 1).and_then(|open| open.checked_sub(1)) else {
                 break;
             };
-            let gap = &self.text[self.tokens[first - 1].end..self.tokens[first].start];
+            let gap = &self.text[self.tokens[first - 1].span.end..self.tokens[first].span.start];
             if self.word(hash) != "#" || gap.matches('\n').count() > 1 || !gap.trim().is_empty() {
                 break;
             }
             first = hash;
         }
-        let docs = documentation(&self.text[..self.tokens[first].start]);
+        let docs = documentation(&self.text[..self.tokens[first].span.start]);
         if !docs.is_empty() {
             content.push_str("\n\n");
             content.push_str(&docs);
@@ -353,10 +423,10 @@ fn documentation(prefix: &str) -> String {
     let Some((before, indent)) = prefix.rsplit_once('\n') else {
         return String::new();
     };
-    if !indent.trim().is_empty() || before.trim_end_matches([' ', '\r', '\t']).ends_with('\n') {
+    let before = before.trim_end_matches([' ', '\r', '\t']);
+    if !indent.trim().is_empty() || before.ends_with('\n') {
         return String::new();
     }
-    let before = before.trim_end_matches([' ', '\r', '\t']);
     if let Some(body) = before.strip_suffix("*/")
         && let Some((head, doc)) = body.rsplit_once("/**")
         && !doc.contains("*/")

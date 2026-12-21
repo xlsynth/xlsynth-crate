@@ -127,6 +127,12 @@ impl Editor {
         Ok(response)
     }
 
+    /// Requests are synchronous. IDs 1 and 2 belong to initialize and shutdown.
+    fn query(&mut self, method: &str, params: Value) -> TestResult<Value> {
+        let reply = self.request(3, &format!("textDocument/{method}"), params)?;
+        Ok(reply.result.unwrap_or(Value::Null))
+    }
+
     fn open(&mut self, uri: &Url, version: i32, text: &str) -> io::Result<()> {
         self.notify(
             "textDocument/didOpen",
@@ -456,31 +462,26 @@ pub fn pass(p: Packet) -> Packet { p }
 struct Status {
   // Queue state.
   valid: bool,
+  packet: Packet,
 }
 fn read(p: Packet, s: Status) -> bool {
   let q = pass(p);
-  q.valid && s.valid
+  let nested = current(s).packet;
+  q.valid && nested.valid && s.valid
 }
+fn current(s: Status) -> Status { s }
 "#;
     let mut editor = Editor::start(&folder, json!({"importPaths":["lib"]}), false)?;
     editor.open(&caller, 1, source)?;
-    let at = cursor(&caller, source, "valid &&");
-    let definition = editor
-        .request(3, "textDocument/definition", at.clone())?
-        .result
-        .unwrap();
+    let at = |needle| cursor(&caller, source, needle);
+    let definition = editor.query("definition", at("valid && nested"))?;
+    assert_eq!(editor.query("definition", at("valid && s"))?, definition);
+    assert_eq!(definition["uri"], json!(lib));
     assert_eq!(
-        definition,
-        json!({"uri":lib,"range":Range::new(Position::new(7,2),Position::new(7,7))})
+        definition["range"],
+        json!(Range::new(Position::new(7, 2), Position::new(7, 7)))
     );
-    let ty = editor
-        .request(
-            4,
-            "textDocument/typeDefinition",
-            cursor(&caller, source, "q.valid"),
-        )?
-        .result
-        .unwrap();
+    let ty = editor.query("typeDefinition", at("q.valid"))?;
     assert_eq!(ty["uri"], json!(lib));
     assert_eq!(ty["range"]["start"], json!(Position::new(3, 11)));
     for (needle, expected) in [
@@ -498,44 +499,29 @@ fn read(p: Packet, s: Status) -> bool {
         ),
         ("valid\n}", "```bx\nvalid: bool\n```\n\nQueue state."),
     ] {
-        let hover = editor
-            .request(5, "textDocument/hover", cursor(&caller, source, needle))?
-            .result
-            .unwrap();
+        let hover = editor.query("hover", at(needle))?;
         assert_eq!(
             hover["contents"],
             json!({"kind":"markdown","value":expected}),
             "{needle}"
         );
     }
+    let original = editor.query("hover", at("valid &&"))?;
     editor.open(&lib, 1, library)?;
     editor.change(
         &lib,
         2,
         &library.replace("A sample is present.", "New description."),
     )?;
-    let hover = editor
-        .request(6, "textDocument/hover", at.clone())?
-        .result
-        .unwrap();
+    let edited = editor.query("hover", at("valid &&"))?;
     assert_eq!(
-        hover["contents"]["value"],
+        edited["contents"]["value"],
         "```bx\nvalid: bool\n```\n\nNew description.\n\nRead once."
     );
     editor.close(&lib)?;
-    let hover = editor.request(7, "textDocument/hover", at)?.result.unwrap();
-    assert_eq!(
-        hover["contents"]["value"],
-        "```bx\nvalid: bool\n```\n\nA sample is present.\n\nRead once."
-    );
-    let symbols = editor
-        .request(
-            8,
-            "textDocument/documentSymbol",
-            json!({"textDocument":{"uri":caller}}),
-        )?
-        .result
-        .unwrap();
+    assert_eq!(editor.query("hover", at("valid &&"))?, original);
+
+    let symbols = editor.query("documentSymbol", json!({"textDocument":{"uri":caller}}))?;
     assert_eq!(symbols[0]["name"], "Status");
     assert_eq!(symbols[0]["children"][0]["name"], "valid");
     assert_eq!(symbols[1]["name"], "read");
@@ -559,37 +545,23 @@ fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
     )?;
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&library, 1, source)?;
-    let hover = editor
-        .request(3, "textDocument/hover", cursor(&library, source, "echo"))?
-        .result
-        .unwrap();
+    let at = |needle| cursor(&library, source, needle);
+    let hover = editor.query("hover", at("echo"))?;
     assert_eq!(
         hover["contents"]["value"],
         "```bx\npub fn echo(x:u8) -> u8\n```"
     );
     for (word, decl) in [("x +", "x:u8"), ("x }", "x =")] {
-        let def = editor
-            .request(4, "textDocument/definition", cursor(&library, source, word))?
-            .result
-            .unwrap();
-        assert_eq!(
-            def["range"]["start"],
-            cursor(&library, source, decl)["position"]
-        );
+        let def = editor.query("definition", at(word))?;
+        assert_eq!(def["range"]["start"], at(decl)["position"]);
     }
-    let mut params = cursor(&library, source, "echo");
+    let mut params = at("echo");
     params["context"] = json!({"includeDeclaration":false});
-    let refs = editor
-        .request(5, "textDocument/references", params.clone())?
-        .result
-        .unwrap();
+    let refs = editor.query("references", params.clone())?;
     assert_eq!(refs.as_array().unwrap().len(), 1);
     assert_eq!(refs[0]["uri"], json!(caller));
     params["context"]["includeDeclaration"] = json!(true);
-    let refs = editor
-        .request(6, "textDocument/references", params)?
-        .result
-        .unwrap();
+    let refs = editor.query("references", params)?;
     assert_eq!(refs.as_array().unwrap().len(), 2);
     editor.shutdown()
 }
@@ -602,17 +574,21 @@ fn hover_ranges_are_utf16_and_exclude_comments() -> TestResult {
     let source = "block stage(clk,x:u8)->u8{ /* 😀 x */ x }";
     let mut editor = Editor::start(&folder, json!({}), false)?;
     editor.open(&uri, 1, source)?;
-    let hover = editor
-        .request(3, "textDocument/hover", cursor(&uri, source, "x }"))?
-        .result
-        .unwrap();
-    assert_eq!(
-        hover["range"]["start"],
-        cursor(&uri, source, "x }")["position"]
-    );
+    let at = cursor(&uri, source, "x }");
+    let hover = editor.query("hover", at.clone())?;
+    assert_eq!(hover["range"]["start"], at["position"]);
     assert_eq!(hover["contents"]["value"], "```bx\nx:u8\n```");
-    let comment = editor.request(4, "textDocument/hover", cursor(&uri, source, "x */"))?;
-    assert!(comment.result.is_none_or(|v| v.is_null()));
+    assert!(
+        editor
+            .query("hover", cursor(&uri, source, "x */"))?
+            .is_null()
+    );
+
+    // A local edit must invalidate both the signature and the token positions.
+    let changed = source.replace("u8", "u16");
+    editor.change(&uri, 2, &changed)?;
+    let hover = editor.query("hover", cursor(&uri, &changed, "x }"))?;
+    assert_eq!(hover["contents"]["value"], "```bx\nx:u16\n```");
     editor.shutdown()
 }
 
@@ -641,13 +617,10 @@ block stage(clk, x: bool) -> bool {
     editor.open(&uri, 1, source)?;
     for needle in ["valid: x", "valid\n}"] {
         let at = cursor(&uri, source, needle);
-        let target = editor
-            .request(3, "textDocument/definition", at.clone())?
-            .result
-            .unwrap();
+        let target = editor.query("definition", at.clone())?;
         assert_eq!(target["uri"], json!(library));
         assert_eq!(target["range"]["start"], json!(Position::new(2, 2)));
-        let hover = editor.request(4, "textDocument/hover", at)?.result.unwrap();
+        let hover = editor.query("hover", at)?;
         assert_eq!(
             hover["contents"]["value"],
             "```bx\nvalid: bool\n```\n\nFrom DSLX."
