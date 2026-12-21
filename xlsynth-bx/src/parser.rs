@@ -2,6 +2,7 @@
 
 //! Parser for BX's structural declarations and DSLX-style value expressions.
 
+mod editor;
 pub mod outline;
 pub(crate) mod source_bytes;
 mod test_declarations;
@@ -697,6 +698,7 @@ struct Parser<'s> {
     /// Structured companion to an error traveling through legacy String APIs.
     last_error: RefCell<Option<SyntaxError>>,
     editor_spans: Option<BTreeMap<String, BodySpans>>,
+    navigation: Option<Box<crate::EditorIndex>>,
     retain_sources: bool,
     /// Wires (including in unrolled expressions) and assertions need a source
     /// snapshot even when the caller did not request IR source positions.
@@ -1159,6 +1161,7 @@ impl<'s> Parser<'s> {
             source,
             last_error: RefCell::default(),
             editor_spans: None,
+            navigation: None,
             retain_sources: false,
             needs_block_source: false,
             diagnostic_source: None,
@@ -1229,6 +1232,9 @@ impl<'s> Parser<'s> {
 
     fn eat(&mut self, text: &str) -> bool {
         if self.peek(0) == text {
+            if text == "<" && self.navigation.is_some() {
+                self.record_angles();
+            }
             self.pos += 1;
             true
         } else if text == ">" && matches!(self.peek(0), ">>" | ">=") {
@@ -1567,6 +1573,16 @@ impl<'s> Parser<'s> {
                     self.expect(";")?;
                     for path in paths.drain(..) {
                         self.forward_map_import |= path.binding() == Some("map");
+                        if let Some(index) = &mut self.navigation {
+                            let name = path.binding().expect("parsed use").to_owned();
+                            index.imports.insert(
+                                name,
+                                crate::EditorUse::Bx {
+                                    path: path.clone(),
+                                    offset: token.start,
+                                },
+                            );
+                        }
                         visit(path, token.start);
                     }
                 }
@@ -1637,12 +1653,15 @@ impl<'s> Parser<'s> {
             let first_declaration = module.declaration_order.len();
             let (mut allowed_warnings, derives) = match self.attributes(&mut module)? {
                 DeclarationAttributes::Test { quickcheck } => {
+                    let start = self.pos;
                     let test = self.with_name_scope(|p| p.test_declaration(quickcheck))?;
+                    self.record_item(start, true);
                     module.declaration_order.push(test.name.clone());
                     module.tests.push(test);
                     continue;
                 }
                 DeclarationAttributes::Invariant => {
+                    let start = self.pos;
                     if !self.eat("block") {
                         return Err(self.error("expected private block after #[invariant]"));
                     }
@@ -1651,6 +1670,7 @@ impl<'s> Parser<'s> {
                     let block = self.with_name_scope(|p| {
                         p.block(false, position, BTreeSet::new(), Some(&mut lemmas))
                     })?;
+                    self.record_item(start, true);
                     let mut labels = HashSet::new();
                     for lemma in &lemmas {
                         if !labels.insert(&lemma.name) {
@@ -1679,6 +1699,7 @@ impl<'s> Parser<'s> {
             if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives.any() {
                 break;
             }
+            let start = self.pos;
             let public = self.eat("pub");
             if derives.any() && self.peek(0) != "struct" {
                 return Err(self.error("#[derive(...)] requires a struct declaration"));
@@ -1821,6 +1842,7 @@ impl<'s> Parser<'s> {
                     "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or prove_validity! declaration",
                 ));
             }
+            self.record_item(start, false);
             if !allowed_warnings.is_empty() {
                 let name = &module.declaration_order[first_declaration];
                 module
@@ -2682,12 +2704,14 @@ impl<'s> Parser<'s> {
     /// Field labels are independent of the names introduced by the pattern.
     fn struct_pattern(
         &mut self,
+        start: usize,
         ty: Type,
         names: &mut BTreeSet<String>,
     ) -> Result<BindingPattern, String> {
         let mut fields = Vec::new();
         let mut seen = BTreeSet::new();
         let mut rest = false;
+        let mut bindings = Vec::new();
         while !self.eat("}") {
             if self.eat("..") {
                 if !self.eat("}") {
@@ -2714,11 +2738,20 @@ impl<'s> Parser<'s> {
             if name != "_" && !names.insert(name.clone()) {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
+            if let Some(index) = &self.navigation
+                && name != "_"
+            {
+                bindings.push(index.file_token(self.tokens[self.pos - 1]));
+            }
             fields.push((field, name));
             if self.eat("}") {
                 break;
             }
             self.expect(",")?;
+        }
+        if let Some(index) = &mut self.navigation {
+            let start = index.file_token(self.tokens[start]);
+            index.struct_bindings.insert(start, bindings);
         }
         Ok(BindingPattern::Struct { ty, fields, rest })
     }
@@ -3742,9 +3775,10 @@ impl<'s> Parser<'s> {
             && !tuple_pattern
             && matches!(self.peek(1), "{" | "<" | "::")
         {
+            let start = self.pos;
             let ty = self.type_atom(self.dslx_value_grammar())?.value;
             self.expect("{")?;
-            self.struct_pattern(ty, &mut names)?
+            self.struct_pattern(start, ty, &mut names)?
         } else {
             self.binding_pattern(
                 &mut names,
@@ -5847,15 +5881,18 @@ impl<'s> Parser<'s> {
     ) -> Result<ParsedExpr, String> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
+                let acc = p.pos;
                 let accumulator = p.lambda_parameter()?;
                 p.hide_pattern_name(&accumulator.name);
                 p.expect(",")?;
+                let item = p.pos;
                 let element = p.lambda_parameter()?;
                 if element.name != "_" && element.name == accumulator.name {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
                 p.hide_pattern_name(&element.name);
                 let (result_type, body) = p.lambda_body(None)?;
+                p.record_callback(&[acc, item]);
                 Ok((accumulator, element, result_type, body))
             })?
         } else {
@@ -5915,8 +5952,10 @@ impl<'s> Parser<'s> {
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
             p.bind_local_name(p.peek(0));
+            let item = p.pos;
             let parameter = p.lambda_parameter()?;
             let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
+            p.record_callback(&[item]);
             Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();
