@@ -1268,6 +1268,11 @@ impl<'a> Scope<'a> {
                     .collect::<Result<_, _>>()?,
                 args: self.expressions(args)?,
             },
+            Expr::MethodCall { name, args } => Expr::MethodCall {
+                // The receiver's type supplies the module at type checking.
+                name: name.clone(),
+                args: self.expressions(args)?,
+            },
             Expr::Tuple(fields) => Expr::Tuple(self.expressions(fields)?),
             Expr::Array(items) => Expr::Array(self.expressions(items)?),
             Expr::Range {

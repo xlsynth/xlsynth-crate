@@ -429,6 +429,7 @@ pub(crate) struct LibraryModuleInfo {
     pub path: PathBuf,
     pub allow_block_reset_signal: bool,
     pub require_block_timing: bool,
+    pub require_define_before_use: bool,
 }
 
 /// The checked frontend consumes a single declaration graph. Each DSLX use
@@ -723,6 +724,7 @@ impl<'a> Graph<'a> {
                 path: source.target.path.clone(),
                 allow_block_reset_signal: module.allow_block_reset_signal,
                 require_block_timing: module.require_block_timing,
+                require_define_before_use: module.require_define_before_use,
             },
         );
         Ok(Library {

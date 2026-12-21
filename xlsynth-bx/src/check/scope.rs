@@ -2181,7 +2181,7 @@ fn capture_names(expr: &mut Expr, aliases: &mut BTreeMap<String, String>) {
                 capture_names(arg, aliases);
             }
         }
-        Expr::Tuple(fields) | Expr::Array(fields) => {
+        Expr::Tuple(fields) | Expr::Array(fields) | Expr::MethodCall { args: fields, .. } => {
             fields.iter_mut().for_each(|f| capture_names(f, aliases))
         }
         Expr::ArrayLiteral {

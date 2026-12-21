@@ -614,6 +614,12 @@ pub enum FunctionParametricRef<'a> {
 }
 
 impl Function {
+    /// A dot cannot occur in a source identifier. Qualifying this symbol
+    /// during import also qualifies its receiver, e.g. `$bx$lib$Pos.next`.
+    pub(crate) fn method_name(record: &str, method: &str) -> String {
+        format!("{record}.{method}")
+    }
+
     /// Whether a call must bind type or value parameters to specialize this
     /// function.
     pub fn has_inferred_parametrics(&self) -> bool {
@@ -798,6 +804,11 @@ pub enum Expr {
     Field {
         value: Box<Expr>,
         name: String,
+    },
+    /// A call awaiting the nominal type of its first argument (`self`).
+    MethodCall {
+        name: String,
+        args: Vec<Expr>,
     },
     Index {
         value: Box<Expr>,

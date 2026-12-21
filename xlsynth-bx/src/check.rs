@@ -832,6 +832,7 @@ struct FunctionInterface {
     /// in the specialization key.
     callback_indices: BTreeMap<String, usize>,
     local: bool,
+    public: bool,
 }
 
 /// A resolved callback signature and the cost of validating a new actual
@@ -899,6 +900,9 @@ struct Declarations<'a> {
     block_clocks: BTreeMap<&'a str, bool>,
     zero_uses: Option<&'a BTreeMap<String, String>>,
     positions: BTreeMap<&'a str, usize>,
+    /// Method targets become known after lexical declaration-order checking.
+    /// None denotes the root module.
+    ordered_modules: BTreeSet<Option<&'a str>>,
     /// Canonical types evaluated in each alias's declaration scope.
     type_aliases: BTreeMap<&'a str, CheckedTypeAlias>,
     /// Aggregate type nodes copied when substituting transparent aliases.
@@ -1903,6 +1907,7 @@ impl<'a> Declarations<'a> {
                     .collect(),
                 callback_params,
                 local: local.is_some(),
+                public: local.is_some_and(|f| f.public),
             },
         );
         Ok(())
@@ -2742,6 +2747,13 @@ fn check_sources_impl(
             )
             .collect(),
         zero_uses: linked.map(|l| &l.zero_uses),
+        ordered_modules: linked
+            .into_iter()
+            .flat_map(|l| &l.library_modules)
+            .filter(|(_, info)| info.require_define_before_use)
+            .map(|(subject, _)| Some(subject.as_str()))
+            .chain(root.require_define_before_use.then_some(None))
+            .collect(),
         positions: module
             .declaration_order
             .iter()
@@ -5184,6 +5196,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 })
             }
             Expr::Field { value, name } => self.project_field(value, name),
+            Expr::MethodCall { name, args } => self.method_call(name, args),
             Expr::Call { name, args } => self.function_call(name, args, expected),
             Expr::MapBeforeUse {
                 name,
@@ -6994,6 +7007,47 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
     }
 
+    /// Resolve a method on the concrete receiver, keeping the checked value
+    /// so a chained call elaborates each receiver exactly once.
+    fn method_call(&mut self, name: &str, args: &[Expr]) -> Result<(Type, K), String> {
+        let (receiver, args) = args
+            .split_first()
+            .ok_or("method call requires a receiver")?;
+        let receiver = self.expr(receiver, None)?;
+        let Type::Named(record) = &receiver.ty else {
+            return Err(format!(
+                "method '{name}' requires a struct receiver, got {}",
+                receiver.ty
+            ));
+        };
+        let callee = Function::method_name(record, name);
+        let caller = self
+            .warning_owner
+            .and_then(crate::bx_import::library_item)
+            .map(|(m, _)| m);
+        let position = if self.decls.ordered_modules.contains(&caller) {
+            self.function_position.or(self.block_position)
+        } else {
+            self.function_position
+        };
+        if !self.decls.visible(&callee, position) {
+            return Err(format!("method '{callee}' is declared later in the module"));
+        }
+        let f = self
+            .decls
+            .functions
+            .get(callee.as_str())
+            .filter(|f| f.params.first().is_some_and(|p| p.ty == receiver.ty))
+            .ok_or_else(|| format!("struct '{record}' has no method '{name}'"))?;
+        if !f.public
+            && let Some((module, _)) = crate::bx_import::library_item(record)
+            && caller != Some(module)
+        {
+            return Err(format!("method '{name}' is private to module '{module}'"));
+        }
+        self.direct_function_call(&callee, f, args, Some(receiver))
+    }
+
     /// Resolve a local or extern signature or infer an imported DSLX
     /// specialization.
     fn function_call(
@@ -7124,22 +7178,37 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 f.callback_params.len()
             ));
         }
+        self.direct_function_call(callee, f, args, None)
+    }
+
+    /// Check the remaining operands of an ordinary function or method call.
+    fn direct_function_call(
+        &mut self,
+        callee: &str,
+        f: &FunctionInterface,
+        args: &[Expr],
+        receiver: Option<TypedExpr>,
+    ) -> Result<(Type, K), String> {
         if f.local && self.kind == BodyKind::Function {
             self.local_callees.insert(callee.to_owned());
         }
         // BX block-to-extern calls use their declared port width as context.
         // Restore the outer argument's rules after checking a nested call.
         let dslx_arguments = f.local || self.kind == BodyKind::Function;
-        let args = self.call_arguments(
-            name,
+        let params = &f.params[usize::from(receiver.is_some())..];
+        let mut args = self.call_arguments(
+            callee,
             args,
-            f.params.iter().map(|p| (Some(p.name.as_str()), &p.ty)),
+            params.iter().map(|p| (Some(p.name.as_str()), &p.ty)),
             dslx_arguments,
         )?;
+        if let Some(receiver) = receiver {
+            args.insert(0, receiver);
+        }
         Ok((
             f.result.clone(),
             K::Call {
-                name: name.to_owned(),
+                name: callee.to_owned(),
                 args,
             },
         ))

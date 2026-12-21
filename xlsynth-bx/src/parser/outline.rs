@@ -394,6 +394,7 @@ fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
         forward_callables: false,
         instance_names: None,
         in_function_body: false,
+        impl_target: None,
         expression_grammar: ExpressionGrammar::Block,
         type_params: BTreeSet::new(),
         forward_function_types: BTreeSet::new(),
