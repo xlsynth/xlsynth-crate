@@ -508,7 +508,11 @@ under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
 Run `xlsynth-driver bx-fmt FILE` to print a formatted module to stdout. Use
 `-` for stdin. The formatter uses two spaces per level, puts each declared
 struct field on its own line, and aims for 100 columns. It preserves the
-spelling and order of tokens and comments, including trailing commas.
+spelling and order of tokens and comments. A trailing comma requests a
+multiline list, except for the required comma in a singleton tuple.
+Short two-way conditionals can stay inline. Simple `else if` chains get
+one line per condition and result. If an arm contains statements or a
+nested decision, or would exceed the line width, the whole chain expands.
 
 - `--check` reports files that would change and exits with a nonzero status.
   It never writes source files.

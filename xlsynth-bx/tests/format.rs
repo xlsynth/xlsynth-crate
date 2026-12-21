@@ -77,13 +77,9 @@ fn priority_and_match() -> Result<(), String> {
         r#"fn f(sel: bool, a: bool, b: bool) -> u8 {
   match sel {
     true =>
-      if a {
-        u8:1
-      } else if b {
-        u8:2
-      } else {
-        u8:3
-      },
+      if a { u8:1 }
+      else if b { u8:2 }
+      else { u8:3 },
     false => u8:0,
   }
 }
@@ -220,6 +216,123 @@ fn f(x: bool) -> Flags {
     ok: x,
     overflow: !x,
   }
+}
+"#,
+    )
+}
+
+#[test]
+fn simple_chains_and_statement_bodies() -> Result<(), String> {
+    check(
+        "fn choose(a:bool,b:bool)->u8{let x=if a{u8:1}else if b{u8:2}else{u8:0};if a{let y=x+x;y}else if b{x}else{u8:0}}",
+        r#"fn choose(a: bool, b: bool) -> u8 {
+  let x =
+      if a { u8:1 }
+      else if b { u8:2 }
+      else { u8:0 };
+  if a {
+    let y = x + x;
+    y
+  } else if b {
+    x
+  } else {
+    u8:0
+  }
+}
+"#,
+    )
+}
+
+#[test]
+fn nested_decisions_and_comments_stay_expanded() -> Result<(), String> {
+    check(
+        "fn choose(a:bool,b:bool)->u8{if a{if b{u8:1}else{u8:0}}else if b{u8:2}else{u8:3}}",
+        r#"fn choose(a: bool, b: bool) -> u8 {
+  if a {
+    if b { u8:1 } else { u8:0 }
+  } else if b {
+    u8:2
+  } else {
+    u8:3
+  }
+}
+"#,
+    )?;
+    check(
+        "fn f(a:bool,b:bool)->bool{if a{true}else if b{\n// Fallback.\nfalse}else{a}}",
+        r#"fn f(a: bool, b: bool) -> bool {
+  if a {
+    true
+  } else if b {
+    // Fallback.
+    false
+  } else {
+    a
+  }
+}
+"#,
+    )
+}
+
+#[test]
+fn break_inside_a_large_boolean_group() -> Result<(), String> {
+    check(
+        "fn ready(valid:bool)->bool{valid&&(can_accept_request(primary_queue,request_id)||(retry_enabled&&can_accept_request(retry_queue,request_id)))}",
+        r#"fn ready(valid: bool) -> bool {
+  valid && (
+    can_accept_request(primary_queue, request_id)
+    || (retry_enabled && can_accept_request(retry_queue, request_id))
+  )
+}
+"#,
+    )
+}
+
+#[test]
+fn map_wrapper_and_single_expression_body() -> Result<(), String> {
+    check(
+        "fn total(xs:u8[4][4])->u8{sum(unroll_map! row in xs{let ys=sum(unroll_map! x in row{x+u8:1});ys})}",
+        r#"fn total(xs: u8[4][4]) -> u8 {
+  sum(unroll_map! row in xs {
+    let ys = sum(unroll_map! x in row { x + u8:1 });
+    ys
+  })
+}
+"#,
+    )
+}
+
+#[test]
+fn trailing_commas_request_multiline_lists_except_singleton_tuples() -> Result<(), String> {
+    check(
+        "block b(clk,rst,x:u8,)->(u8,){(f(x,),)}",
+        r#"block b(
+  clk, rst,
+  x: u8,
+) -> (u8,) {
+  (
+    f(
+      x,
+    ),
+  )
+}
+"#,
+    )
+}
+
+#[test]
+fn one_long_result_expands_the_whole_chain() -> Result<(), String> {
+    check(
+        "fn f(a:bool,b:bool)->u8{let y=if a{u8:0}else if b{combine(first_operand,second_operand,third_operand,fourth_operand,fifth_operand)}else{u8:1};y}",
+        r#"fn f(a: bool, b: bool) -> u8 {
+  let y = if a {
+    u8:0
+  } else if b {
+    combine(first_operand, second_operand, third_operand, fourth_operand, fifth_operand)
+  } else {
+    u8:1
+  };
+  y
 }
 "#,
     )

@@ -4389,6 +4389,7 @@ impl<'s> Parser<'s> {
         )?;
         self.expect("in")?;
         let (iterable, height) = self.for_iterable(Braces::Body)?.into_iterable();
+        self.mark(self.pos, format::Role::MapBody);
         let body = self.unrolled_body(names)?;
         self.compose(
             height.max(body.height),

@@ -22,6 +22,7 @@ pub(super) enum Role {
     LambdaStart,
     LambdaEnd,
     Guard,
+    MapBody,
 }
 
 impl Parser<'_> {
@@ -137,6 +138,10 @@ enum Kind {
     Use,
     DefaultValue,
     Branch,
+    ChainStart,
+    ChainArm,
+    MapBody,
+    Logic,
 }
 
 /// A delimiter pair and its contents, or a single token. Width is the cost
@@ -191,6 +196,7 @@ fn group<'s>(
                 match word.role {
                     Role::Fields => Kind::Fields,
                     Role::Arms => Kind::Arms,
+                    Role::MapBody => Kind::MapBody,
                     _ if previous == "::" => Kind::Use,
                     _ if parent == Kind::Angles => Kind::DefaultValue,
                     _ => Kind::Body,
@@ -208,17 +214,26 @@ fn group<'s>(
                 .ok_or_else(|| format!("missing '{close}' during formatting"))?;
             (children, Some(closing))
         };
-        if !comment(text) {
-            previous = if close.is_empty() { text } else { close };
-        }
+        let kind = if kind == Kind::Arguments
+            && children.iter().any(|c| matches!(c.text(), "&&" | "||"))
+            && !children
+                .iter()
+                .any(|c| c.text() == "," || c.word.role == Role::LambdaStart)
+        {
+            Kind::Logic
+        } else {
+            kind
+        };
         let mut width = text.chars().count() + close.len() + flat_width(&children);
-        if kind == Kind::Fields && !children.is_empty() {
+        if matches!(kind, Kind::Fields | Kind::MapBody) && !children.is_empty() {
             width += 2;
         }
         if text.starts_with("//")
             || text.contains('\n')
             || !children.is_empty()
                 && (matches!(kind, Kind::Body | Kind::Arms)
+                    || kind == Kind::MapBody && !simple_value(&children)
+                    || trailing_comma(kind, previous, &children)
                     || children
                         .iter()
                         .any(|c| c.word.lines == 2 || comment(c.text()) && c.word.lines > 0)
@@ -229,6 +244,9 @@ fn group<'s>(
         {
             width = WIDTH + 1;
         }
+        if !comment(text) {
+            previous = if close.is_empty() { text } else { close };
+        }
         items.push(Item {
             word,
             kind,
@@ -237,38 +255,102 @@ fn group<'s>(
             width,
         });
     }
-    compact_branches(&mut items);
+    compact_branches(&mut items, depth * INDENT);
     Ok(items)
 }
 
-/// Only a simple two-way conditional is a candidate for a single line.
-/// Keep both branches of a priority chain or statement-bearing scope expanded.
-fn compact_branches(items: &mut [Item]) {
-    for i in 1..items.len().saturating_sub(2) {
-        if items[i].kind != Kind::Body
-            || items[i + 1].text() != "else"
-            || items[i + 2].kind != Kind::Body
+/// A singleton tuple needs its comma even when written inline.
+fn trailing_comma(kind: Kind, previous: &str, children: &[Item]) -> bool {
+    if !children.last().is_some_and(|c| c.text() == ",") {
+        return false;
+    }
+    match kind {
+        Kind::Ports | Kind::Fields | Kind::Brackets | Kind::Angles | Kind::Use => true,
+        Kind::Arguments => {
+            previous == ">"
+                || (super::is_dslx_member_name(previous) && !space_before_group(previous))
+                || children[..children.len() - 1]
+                    .iter()
+                    .any(|c| c.text() == ",")
+        }
+        _ => false,
+    }
+}
+
+fn simple_value(items: &[Item]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|c| {
+            c.width <= WIDTH
+                && c.word.lines < 2
+                && !matches!(c.text(), ";" | "if" | "match")
+                && !comment(c.text())
+                && (c.children.is_empty() || simple_value(&c.children))
+        })
+}
+
+/// Collect the braces of one complete conditional. A comment or a complex
+/// arm keeps the entire chain in the ordinary block layout.
+fn simple_arms(items: &[Item]) -> Option<Vec<usize>> {
+    let mut arms = Vec::new();
+    let mut start = 0;
+    loop {
+        let then = start + items[start..].iter().position(|c| c.kind == Kind::Body)?;
+        if !simple_value(&items[start + 1..then])
+            || !simple_value(&items[then].children)
+            || items.get(then + 1)?.text() != "else"
         {
+            return None;
+        }
+        arms.push(then);
+        start = then + 2;
+        let otherwise = items.get(start)?;
+        if otherwise.text() != "if" {
+            if otherwise.kind != Kind::Body || !simple_value(&otherwise.children) {
+                return None;
+            }
+            arms.push(start);
+            return Some(arms);
+        }
+    }
+}
+
+/// A short mux can fit inline. Longer priority chains get one line per
+/// condition and result, with a shared indent for the entire expression.
+fn compact_branches(items: &mut [Item], indent: usize) {
+    for i in 0..items.len() {
+        if items[i].text() != "if" || i > 0 && items[i - 1].text() == "else" {
             continue;
         }
-        let simple = |item: &Item| {
-            !item
-                .children
-                .iter()
-                .any(|c| matches!(c.text(), ";" | "if") || c.width > WIDTH || comment(c.text()))
+        let Some(arms) = simple_arms(&items[i..]) else {
+            continue;
         };
-        if !simple(&items[i]) || !simple(&items[i + 2]) {
-            continue;
+        let chain = arms.len() > 2;
+        if chain {
+            let start = if i > 0 && items[i - 1].text() == "const" {
+                i - 1
+            } else {
+                i
+            };
+            // Reserve the continuation indent plus a space, two padded
+            // braces and the trailing comma or semicolon. One overlong
+            // arm switches the entire expression back to block layout.
+            let mut head = start;
+            let fits = arms.iter().all(|&offset| {
+                let index = i + offset;
+                let width = flat_width(&items[head..index]) + flat_width(&items[index].children);
+                head = index + 1;
+                indent + CONTINUATION + width + 6 <= WIDTH
+            });
+            if !fits {
+                continue;
+            }
+            items[start].kind = Kind::ChainStart;
+            items[start].width = WIDTH + 1;
         }
-        let Some(start) = items[..i].iter().rposition(|c| c.text() == "if") else {
-            continue;
-        };
-        if start > 0 && items[start - 1].text() == "else" {
-            continue;
-        }
-        for branch in [i, i + 2] {
-            items[branch].kind = Kind::Branch;
-            items[branch].width = 4 + flat_width(&items[branch].children);
+        for offset in arms {
+            let arm = &mut items[i + offset];
+            arm.kind = if chain { Kind::ChainArm } else { Kind::Branch };
+            arm.width = 4 + flat_width(&arm.children);
         }
     }
 }
@@ -305,30 +387,34 @@ fn space(left: &Item, right: &Item) -> bool {
     }
     if matches!(
         right.kind,
-        Kind::Arguments | Kind::Brackets | Kind::Ports | Kind::Attribute
+        Kind::Arguments | Kind::Logic | Kind::Brackets | Kind::Ports | Kind::Attribute
     ) {
-        return matches!(
-            a,
-            "let"
-                | "if"
-                | "match"
-                | "in"
-                | "for"
-                | "unroll_for!"
-                | "unroll_map!"
-                | "else"
-                | "as"
-                | "="
-                | ":="
-                | ":"
-                | "->"
-                | "=>"
-                | ","
-                | ";"
-                | "|"
-        );
+        return space_before_group(a);
     }
     true
+}
+
+fn space_before_group(previous: &str) -> bool {
+    matches!(
+        previous,
+        "let"
+            | "if"
+            | "match"
+            | "in"
+            | "for"
+            | "unroll_for!"
+            | "unroll_map!"
+            | "else"
+            | "as"
+            | "="
+            | ":="
+            | ":"
+            | "->"
+            | "=>"
+            | ","
+            | ";"
+            | "|"
+    )
 }
 
 /// Line up a run of named values or ports only when the largest gap is
@@ -403,6 +489,7 @@ impl Printer {
             && items.get(1).is_some_and(|x| x.text() == "+:");
         let mut expand_branches = false;
         let mut arm_indent = indent;
+        let mut chain_indent = indent;
         for (i, item) in items.iter().enumerate() {
             if i > 0 {
                 let prev = &items[i - 1];
@@ -430,7 +517,23 @@ impl Printer {
                         lines = lines.max(1);
                     }
                 }
-                if wrap_operator(&items[i..], self.column) {
+                if item.kind == Kind::ChainStart {
+                    chain_indent = arm_indent;
+                    if matches!(prev.text(), "=" | ":=" | ":") {
+                        chain_indent += CONTINUATION;
+                        lines = lines.max(1);
+                        next_indent = chain_indent;
+                    }
+                }
+                if prev.kind == Kind::ChainArm && item.text() == "else" {
+                    lines = 1;
+                    next_indent = chain_indent;
+                }
+                if parent == Kind::Logic && matches!(item.text(), "&&" | "||") {
+                    if expanded {
+                        lines = lines.max(1);
+                    }
+                } else if wrap_operator(&items[i..], self.column, arm_indent) {
                     lines = lines.max(1);
                     next_indent += CONTINUATION;
                 }
@@ -460,6 +563,17 @@ impl Printer {
                 }
                 split = expand_branches;
             }
+            // Keep a single map inside its call. Its body can break
+            // independently, with the closing brace and parenthesis together.
+            if item.kind == Kind::Arguments
+                && let Some((body, head)) = item.children.split_last()
+                && body.kind == Kind::MapBody
+                && head.first().is_some_and(|c| c.text() == "unroll_map!")
+                && !head.iter().any(|c| c.text() == "," || comment(c.text()))
+                && self.column + flat_width(head) + 2 <= WIDTH
+            {
+                split = false;
+            }
             if item.kind == Kind::Ports {
                 let n = suffix
                     .iter()
@@ -473,7 +587,10 @@ impl Printer {
 
     /// Indent the contents as a unit, including any leading comments.
     fn delimited(&mut self, item: &Item, close: Word, indent: usize, split: bool) {
-        let padded = matches!(item.kind, Kind::Branch | Kind::Fields);
+        let padded = matches!(
+            item.kind,
+            Kind::Branch | Kind::Fields | Kind::MapBody | Kind::ChainArm
+        );
         let child_indent = if split { indent + INDENT } else { indent };
         if split {
             if comment(item.children[0].text()) && item.children[0].word.lines == 0 {
@@ -499,11 +616,25 @@ impl Printer {
 
 /// Break before an operator if the next term does not fit. Stop looking at
 /// the upcoming block so a long body never forces a short condition to wrap.
-fn wrap_operator(rest: &[Item], column: usize) -> bool {
+fn wrap_operator(rest: &[Item], column: usize, indent: usize) -> bool {
     if !matches!(rest[0].text(), "&&" | "||" | "++") {
         return false;
     }
     let term = &rest[1..];
+    // If a parenthesized term cannot fit even on a continuation line,
+    // keep the opening delimiter beside its operator and break inside.
+    let unary = term
+        .iter()
+        .take_while(|c| c.word.role == Role::Unary)
+        .count();
+    if let Some(group) = term.get(unary)
+        && group.kind == Kind::Logic
+    {
+        let prefix = rest[0].width + 2 + unary;
+        if indent + CONTINUATION + prefix + group.width > WIDTH && column + prefix < WIDTH {
+            return false;
+        }
+    }
     let n = term
         .iter()
         .take(WIDTH)
