@@ -13,6 +13,7 @@ use crate::netlist::bit_ref;
 use crate::netlist::connectivity::binding::{Binding, LibraryIndex};
 use crate::netlist::normalized::{BitSource, NormalizedBitIndex, NormalizedNetlistModule};
 use crate::netlist::parse::{Net, NetlistModule, PortDirection};
+use crate::netlist::sta::is_sequential_boundary_cell;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -124,10 +125,14 @@ fn bind_instances(
             cell,
         });
 
-        instance.for_each_pin(false, |pin_idx, source| {
+        instance.for_each_pin(is_sequential_boundary_cell(lib), |pin_idx, source| {
             let pin = &lib.pins[pin_idx];
             let port = library.resolve_string(&pin.name);
             let Some(source) = source else {
+                // An explicitly open register output has no wire terminal.
+                if pin.direction == PinDirection::Output as i32 {
+                    return Ok(());
+                }
                 bail!("expected scalar connection for {name}:{port}");
             };
             let BitSource::Bit(bit) = source else {

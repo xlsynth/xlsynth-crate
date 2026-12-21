@@ -6,7 +6,7 @@ use super::layout::MoveMode;
 use super::*;
 use crate::liberty_proto::LibraryUnits;
 use crate::netlist::io::{ParsedNetlist, read_gv_from_str};
-use crate::netlist::resize::tests::library;
+use crate::netlist::resize::tests::{library, with_complementary_outputs};
 use anyhow::Result;
 
 mod layout;
@@ -207,16 +207,18 @@ fn cell_output_cannot_drive_an_assigned_net() -> Result<()> {
 }
 
 #[test]
-fn cell_output_must_drive_a_wire() -> Result<()> {
+fn combinational_output_must_drive_a_wire() -> Result<()> {
     let (_, lib) = fixture()?;
-    let parsed = read_gv_from_str(
-        "module m(input a, output y); BUF1 l(.A(a),.Y(1'b0)); BUF1 r(.A(a),.Y(y)); endmodule",
-    )?;
-    let error = place(&parsed, &lib, inputs(DEF, 0.5)?).unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "instance 'l' output pin 'BUF1.Y' uses unsupported literal or unconnected binding"
-    );
+    for output in ["1'b0", ""] {
+        let parsed = read_gv_from_str(&format!(
+            "module m(input a, output y); BUF1 l(.A(a),.Y({output})); assign y = a; endmodule"
+        ))?;
+        let error = place(&parsed, &lib, inputs(DEF, 0.5)?).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "instance 'l' output pin 'BUF1.Y' uses unsupported literal or unconnected binding"
+        );
+    }
     Ok(())
 }
 
@@ -335,6 +337,49 @@ fn mirrored_pins_include_the_cell_origin() -> Result<()> {
     Ok(())
 }
 
+/// Only the connected register pins need LEF geometry.
+fn flop_inputs() -> Result<PhysicalInputs> {
+    let def = DEF
+        .replace("PINS 2", "PINS 3")
+        .replace("END PINS", "- c + FIXED ( 0 100 ) S ; END PINS");
+    let flop = r#"MACRO DFF1
+    CLASS CORE ; SITE tall ; SIZE 2 BY 4 ; SYMMETRY X Y ;
+    PIN D PORT LAYER route ; RECT 0 1 0.2 1.2 ; END END D
+    PIN Q PORT LAYER route ; RECT 1 2 1.2 2.2 ; END END Q
+    PIN CLK PORT LAYER route ; RECT 0 3 0.2 3.2 ; END END CLK
+    END DFF1"#;
+    PhysicalInputs::parse(&def, TECH, &[&cells(), flop], wire_config(0.5))
+}
+
+#[test]
+fn open_register_output_has_no_wire_terminal() -> Result<()> {
+    let (_, lib) = fixture()?;
+    let lib = with_complementary_outputs(lib)?;
+    let place_ff = |pins: &str| {
+        let parsed = read_gv_from_str(&format!(
+            "module m(input a, input c, output y); DFF1 ff(.CLK(c), .Q(y), {pins}); endmodule"
+        ))?;
+        place(&parsed, &lib, flop_inputs()?)
+    };
+    let omitted = place_ff(".D(a)")?;
+    let open = place_ff(".D(a), .QN()")?;
+    assert_eq!(open.report().estimated_nets, 1);
+    assert_eq!(open.wire_caps, omitted.wire_caps);
+
+    for (pins, diagnostic) in [
+        (".D(a), .QN(), .QN()", "connects pin 'QN' more than once"),
+        (
+            ".D(a), .QN(1'b0)",
+            "output pin 'DFF1.QN' uses unsupported literal",
+        ),
+        (".D()", "expected scalar connection for ff:D"),
+    ] {
+        let err = place_ff(pins).unwrap_err();
+        assert!(err.to_string().contains(diagnostic), "{err}");
+    }
+    Ok(())
+}
+
 #[test]
 fn no_clock_or_primary_input_wire_load_and_tall_cell_on_overlay() -> Result<()> {
     let (_, lib) = fixture()?;
@@ -345,24 +390,7 @@ fn no_clock_or_primary_input_wire_load_and_tall_cell_on_overlay() -> Result<()> 
     DFF1 ff(.D(a),.CLK(clk),.Q(y));
     endmodule"#,
     )?;
-    let def = DEF
-        .replace("PINS 2", "PINS 3")
-        .replace("END PINS", "- c + FIXED ( 0 100 ) S ; END PINS");
-    let flop = r#"MACRO DFF1
-    CLASS CORE ; SITE tall ; SIZE 2 BY 4 ; SYMMETRY X Y ;
-    PIN D PORT LAYER route ; RECT 0 1 0.2 1.2 ; END END D
-    PIN Q PORT LAYER route ; RECT 1 2 1.2 2.2 ; END END Q
-    PIN CLK PORT LAYER route ; RECT 0 3 0.2 3.2 ; END END CLK
-    END DFF1"#;
-    let inputs = PhysicalInputs::parse(
-        &def,
-        TECH,
-        &[&cells(), flop],
-        PhysicalConfig {
-            capacitance_ff_per_um: 0.5,
-        },
-    )?;
-    let placed = place(&parsed, &lib, inputs)?;
+    let placed = place(&parsed, &lib, flop_inputs()?)?;
     assert_eq!(placed.report().occupied_sites, 5);
     assert_eq!(placed.report().estimated_nets, 1);
     let p = placed.layout.poses[1];
