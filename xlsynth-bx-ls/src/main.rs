@@ -9,8 +9,8 @@ use std::error::Error;
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidChangeWatchedFiles, DidCloseTextDocument, DidOpenTextDocument,
-    DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
+    DidChangeTextDocument, DidChangeWatchedFiles, DidChangeWorkspaceFolders, DidCloseTextDocument,
+    DidOpenTextDocument, DidSaveTextDocument, Exit, Notification as _, PublishDiagnostics,
 };
 use lsp_types::{InitializeParams, Url};
 use serde_json::json;
@@ -48,7 +48,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                 "hoverProvider": true,
                 "referencesProvider": true,
                 "documentSymbolProvider": true,
-                "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": false } },
+                "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } },
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true }
             },
             "serverInfo": { "name": "xlsynth-bx-ls", "version": env!("CARGO_PKG_VERSION") }
@@ -68,6 +68,17 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
         );
         connection.sender.send(request.into())?;
     }
+    // A workspace walk must not hold up hovers, edits or diagnostics.
+    // Bound queued snapshots when the user repeats a reference request.
+    let (search, pending) = std::sync::mpsc::sync_channel::<(Workspace, Request)>(1);
+    let responses = connection.sender.clone();
+    std::thread::spawn(move || {
+        for (snapshot, request) in pending {
+            if responses.send(snapshot.navigation(request).into()).is_err() {
+                break;
+            }
+        }
+    });
     let mut shutdown = false;
     for message in &connection.receiver {
         match message {
@@ -81,6 +92,19 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                 } else if request.method == "shutdown" {
                     shutdown = true;
                     Response::new_ok(request.id, ())
+                } else if request.method == "textDocument/references" {
+                    let id = request.id.clone();
+                    if search
+                        .try_send((workspace.reference_snapshot(), request))
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                    Response::new_err(
+                        id,
+                        ErrorCode::ServerCancelled as i32,
+                        "Reference search busy".into(),
+                    )
                 } else {
                     workspace.navigation(request)
                 };
@@ -148,6 +172,11 @@ fn file_event(
             let p: lsp_types::DidSaveTextDocumentParams =
                 serde_json::from_value(notification.params)?;
             vec![p.text_document.uri]
+        }
+        DidChangeWorkspaceFolders::METHOD => {
+            let p: lsp_types::DidChangeWorkspaceFoldersParams =
+                serde_json::from_value(notification.params)?;
+            workspace.folders_changed(p.event)
         }
         DidChangeWatchedFiles::METHOD => {
             let p: lsp_types::DidChangeWatchedFilesParams =

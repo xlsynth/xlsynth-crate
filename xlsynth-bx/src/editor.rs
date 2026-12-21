@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::ast::BodySpans;
+use crate::ast::{BodySpans, SourceSpan, UsePath};
 use crate::{EditorDiagnostic, ImportOptions, bx_import, check};
 
 /// Diagnostics from a single check and paths whose creation or modification
@@ -128,38 +128,71 @@ fn editor_options<'a>(path: &'a Path, options: &ImportOptions<'a>) -> ImportOpti
     options
 }
 
-/// The source file and optional member selected by a BX use leaf.
+/// Unresolved imports belong to a file. Their targets depend on the root
+/// document and the open buffers at the time of the request.
+pub enum EditorUse {
+    Bx { path: UsePath, offset: usize },
+    DslxModule(String),
+    DslxUse(Vec<String>),
+}
+
+impl EditorUse {
+    /// An import only shadows a builtin at its declaration.
+    pub fn visible_at(&self, offset: usize) -> bool {
+        match self {
+            Self::Bx {
+                path,
+                offset: start,
+            } if offset < *start => {
+                let name = path.binding().expect("parsed use");
+                name != "map" && !crate::check::is_call_builtin(name)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Token numbers always refer to the original lexer stream, without EOF.
+#[derive(Default)]
+pub struct EditorIndex {
+    pub tokens: Vec<SourceSpan>,
+    pub imports: BTreeMap<String, EditorUse>,
+    /// Matched type and parametric arguments, including combined closers.
+    pub angles: BTreeMap<usize, usize>,
+    /// Top-level declarations end just after their bodies or semicolons.
+    pub item_ends: BTreeMap<usize, usize>,
+    /// Tests and invariants are outlines, never call targets.
+    pub tests: BTreeSet<usize>,
+    /// Bound names in a struct pattern, excluding type names and field labels.
+    pub struct_bindings: BTreeMap<usize, Vec<usize>>,
+    /// Lambda parameters and the exclusive end of their lexical scope.
+    pub callbacks: BTreeMap<usize, usize>,
+}
+
+/// One import target in the current editor snapshot.
+#[derive(Clone)]
 pub struct EditorImport {
     pub path: PathBuf,
     pub member: Option<String>,
 }
 
-/// Significant token spans and resolved imports for source navigation.
-pub struct EditorIndex {
-    pub tokens: Vec<crate::ast::SourceSpan>,
-    pub imports: BTreeMap<String, EditorImport>,
-}
+/// Share open file identities across all root documents in a single search.
+pub struct EditorResolver<'a>(EditorFiles<'a>);
 
-/// Index a BX buffer or imported DSLX file without requiring a complete body.
-pub fn editor_index(
-    source: &str,
-    path: &Path,
-    options: &ImportOptions<'_>,
-    open_bx: &BTreeMap<PathBuf, String>,
-) -> Result<EditorIndex, String> {
-    let mut uses = Vec::new();
-    let tokens = crate::parser::editor_tokens(
-        source,
-        path.extension().is_some_and(|ext| ext == "x"),
-        &mut uses,
-    )?;
-    let imports = if uses.is_empty() {
-        BTreeMap::new()
-    } else {
-        let files = EditorFiles::new(path, source, open_bx);
-        bx_import::editor_imports(uses, &editor_options(path, options), &files)?
-    };
-    Ok(EditorIndex { tokens, imports })
+impl<'a> EditorResolver<'a> {
+    pub fn new(root: &'a Path, open: &'a BTreeMap<PathBuf, String>) -> Option<Self> {
+        Some(Self(EditorFiles::new(root, open.get(root)?, open)))
+    }
+
+    /// Use the same root and search order throughout a transitive lookup.
+    pub fn resolve(
+        &self,
+        import: &EditorUse,
+        root: &Path,
+        options: &ImportOptions<'_>,
+    ) -> Option<EditorImport> {
+        bx_import::editor_import(import, &editor_options(root, options), &self.0)
+    }
 }
 
 /// Check a BX buffer with the same import precedence as the BX CLI. Import

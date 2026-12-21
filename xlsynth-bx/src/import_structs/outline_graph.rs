@@ -344,6 +344,19 @@ impl<'a> DslxSourceLoader<'a> {
             .map(|source| source.physical.as_path())
     }
 
+    pub(crate) fn dslx_use_file(
+        &mut self,
+        components: &[String],
+    ) -> Option<(PathBuf, Option<String>)> {
+        let binding = self.locator.use_binding(components).ok()?;
+        let path = self.dslx_file(binding.subject())?.to_owned();
+        let member = match binding {
+            UseBinding::Module(_) => None,
+            UseBinding::Member(id) => Some(id.name),
+        };
+        Some((path, member))
+    }
+
     /// Include unsaved BX files in lookup and record all dependencies probed.
     pub(crate) fn set_editor_files(&mut self, editor: &'a EditorFiles<'a>) {
         self.locator.search.editor = Some(editor);

@@ -18,7 +18,7 @@ use crate::ast::{
     CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
-use crate::editor::{EditorFiles, EditorImport};
+use crate::editor::{EditorFiles, EditorImport, EditorUse};
 use crate::import_structs::{DslxSourceLoader, NativeSession, SourceCache};
 use crate::parser;
 use declaration_order::DeclarationOrder;
@@ -27,20 +27,18 @@ use lookup::{BxUse, ResolvedUse, UseLookup};
 pub(crate) use lookup::validate_use_path;
 pub(crate) use names::{UnlinkedBlockScope, local_callee_name, mark_local_callee};
 
-/// Resolve physical paths without linking or checking imported bodies.
-pub(crate) fn editor_imports(
-    uses: Vec<UsePath>,
+/// Resolve a use without linking or checking imported bodies.
+pub(crate) fn editor_import(
+    import: &EditorUse,
     options: &ImportOptions<'_>,
     files: &EditorFiles<'_>,
-) -> Result<BTreeMap<String, EditorImport>, String> {
-    let mut imports = BTreeMap::new();
+) -> Option<EditorImport> {
     let mut lookup = UseLookup::new(options);
     lookup.native.set_editor_files(files);
-    for leaf in uses {
-        let Some(source) = lookup.resolve(&leaf)? else {
-            continue;
-        };
-        let (path, member) = match source {
+    let (path, member) = match import {
+        EditorUse::DslxModule(subject) => (lookup.native.dslx_file(subject)?.to_owned(), None),
+        EditorUse::DslxUse(components) => lookup.native.dslx_use_file(components)?,
+        EditorUse::Bx { path, .. } => match lookup.resolve(path).ok()?? {
             ResolvedUse::Dslx { path, member } => (path, member),
             ResolvedUse::Bx(bx) => {
                 let path = files
@@ -48,11 +46,9 @@ pub(crate) fn editor_imports(
                     .map_or(bx.path, |file| file.path.to_owned());
                 (path, bx.member)
             }
-        };
-        let name = leaf.binding().expect("validated use").to_owned();
-        imports.insert(name, EditorImport { path, member });
-    }
-    Ok(imports)
+        },
+    };
+    Some(EditorImport { path, member })
 }
 
 /// Return the dotted module name and local item name encoded by the BX linker.

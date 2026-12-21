@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 
 use lsp_types::{Position, Range as LspRange, SymbolKind};
-use xlsynth_bx::{EditorImport, EditorIndex, ast::SourceSpan};
+use xlsynth_bx::{EditorIndex, EditorUse, ast::SourceSpan};
 
 use super::position_reader;
 
@@ -63,14 +63,14 @@ fn index_tokens(text: &str, spans: Vec<SourceSpan>) -> Vec<Token> {
 /// A local decision. Only imports and member lookups may need another file.
 pub(super) enum Binding<'a> {
     DefinedHere(usize),
-    Imported(&'a EditorImport),
+    Imported(&'a EditorUse),
     MemberOf(usize),
 }
 
 /// One immutable source snapshot, including its lexical scopes.
 pub(super) struct Source {
     pub path: PathBuf,
-    imports: BTreeMap<String, EditorImport>,
+    imports: BTreeMap<String, EditorUse>,
     pub symbols: BTreeMap<usize, Symbol>,
     pub globals: BTreeMap<String, usize>,
     tokens: Vec<Token>,
@@ -79,18 +79,25 @@ pub(super) struct Source {
 }
 
 impl Source {
-    pub fn new(path: PathBuf, text: String, index: EditorIndex) -> Self {
+    pub fn parse(path: PathBuf, text: String) -> Option<Self> {
+        let mut index = EditorIndex::parse(&text, &path).ok()?;
+        let mut tokens = index_tokens(&text, std::mem::take(&mut index.tokens));
+        for (&open, &close) in &index.angles {
+            tokens[open].mate = Some(close);
+            // The outer list owns a shared closing token in Foo<Bar<N>>.
+            tokens[close].mate.get_or_insert(open);
+        }
         let mut file = Self {
             path,
-            tokens: index_tokens(&text, index.tokens),
+            tokens,
             text,
-            imports: index.imports,
+            imports: std::mem::take(&mut index.imports),
             globals: BTreeMap::new(),
             symbols: BTreeMap::new(),
             locals: BTreeMap::new(),
         };
-        file.declarations();
-        file
+        file.declarations(&index);
+        Some(file)
     }
 
     pub fn word(&self, i: usize) -> &str {
@@ -122,6 +129,26 @@ impl Source {
         (0..self.tokens.len()).filter(move |&i| self.word(i) == name)
     }
 
+    /// The identifier before a call or struct literal, including Foo::<N>.
+    fn head_before(&self, delimiter: usize) -> Option<usize> {
+        let mut i = delimiter.checked_sub(1)?;
+        if matches!(self.word(i), ">" | ">>") {
+            i = self.mate(i)?.checked_sub(1)?;
+            if self.word(i) == "::" {
+                i = i.checked_sub(1)?;
+            }
+        }
+        Some(i)
+    }
+
+    pub fn declaration_name(&self, i: usize) -> String {
+        if i >= 2 && self.word(i - 1) == "::" {
+            format!("{}::{}", self.word(i - 2), self.word(i))
+        } else {
+            self.word(i).to_owned()
+        }
+    }
+
     pub fn binding(&self, i: usize) -> Option<Binding<'_>> {
         let token = self.tokens.get(i)?;
         let name = self.word(i);
@@ -139,8 +166,14 @@ impl Source {
         let prev = i.checked_sub(1).map(|p| self.word(p)).unwrap_or("");
         if matches!(prev, "." | "::") {
             let mut receiver = i.checked_sub(2)?;
+            if prev == "::" {
+                let qualified = self.declaration_name(i);
+                if let Some(&id) = self.globals.get(&qualified) {
+                    return Some(Binding::DefinedHere(id));
+                }
+            }
             if self.word(receiver) == ")" {
-                receiver = self.mate(receiver)?.checked_sub(1)?;
+                receiver = self.head_before(self.mate(receiver)?)?;
             }
             return Some(Binding::MemberOf(receiver));
         }
@@ -150,7 +183,7 @@ impl Source {
             && let Some(brace) = token.parent
             && self.word(brace) == "{"
         {
-            return Some(Binding::MemberOf(brace.checked_sub(1)?));
+            return Some(Binding::MemberOf(self.head_before(brace)?));
         }
         if let Some(locals) = self.locals.get(name)
             && let Some((_, id)) = locals.iter().rev().find(|(scope, _)| scope.contains(&i))
@@ -160,20 +193,34 @@ impl Source {
         if let Some(&id) = self.globals.get(name) {
             return Some(Binding::DefinedHere(id));
         }
-        self.imports.get(name).map(Binding::Imported)
+        self.imports
+            .get(name)
+            .filter(|import| import.visible_at(token.span.start))
+            .map(Binding::Imported)
     }
 
     /// Follow a written type or a simple initializer to its last name.
     /// For example, in `let v = bus::read(p).payload` this is `payload`.
     pub fn type_name(&self, symbol: &Symbol) -> Option<usize> {
         let mut i = symbol.type_start?;
+        let inferred = symbol.kind == SymbolKind::VARIABLE
+            && self.word(i - 1) == "="
+            && self.word(symbol.extent.start) != "type";
         while i < symbol.signature_end {
             let mut next = i + 1;
-            if self.word(next) == "(" {
+            if self.word(next) == "::" && self.word(next + 1) == "<" {
+                next += 1;
+            }
+            if self.word(next) == "<" {
+                next = self.mate(next)? + 1;
+            }
+            if matches!(self.word(next), "(" | "{") && next < symbol.signature_end {
                 next = self.mate(next)? + 1;
             }
             if !matches!(self.word(next), "::" | ".") {
-                return Some(i);
+                // An unconsumed operator, e.g. in a == b, changes the
+                // result. Do not claim the type of the first operand.
+                return (!inferred || next == symbol.signature_end).then_some(i);
             }
             i = next + 1;
         }
@@ -196,10 +243,18 @@ impl Source {
             if angles == 0 && stops.contains(&w) {
                 break;
             }
+            if signature
+                && w == "<"
+                && let Some(right) = self.mate(i)
+            {
+                i = right + 1;
+                continue;
+            }
             if signature {
                 match w {
                     "<" => angles += 1,
                     ">" => angles = angles.saturating_sub(1),
+                    ">>" if angles <= 1 && stops.contains(&">") => break,
                     ">>" => angles = angles.saturating_sub(2),
                     _ => { /* Other tokens leave the angle depth unchanged. */ }
                 }
@@ -245,10 +300,19 @@ impl Source {
         );
     }
 
-    fn body(&mut self, start: usize, end: usize) {
+    fn body(&mut self, start: usize, end: usize, index: &EditorIndex) {
         for i in start..end {
+            if let Some(&until) = index.callbacks.get(&i) {
+                let last = self.find(i, until, &[",", "|"], true);
+                self.bind(
+                    i,
+                    i..last,
+                    i..until,
+                    (self.word(i + 1) == ":").then_some(i + 2),
+                );
+            }
             let loop_var = match self.word(i) {
-                "let" | "reg" | "const" => false,
+                "let" | "reg" | "const" | "type" => false,
                 "for" | "unroll_for!" | "unroll_map!" => true,
                 _ => continue,
             };
@@ -269,14 +333,21 @@ impl Source {
                 limit
             };
             let ty = (last == name && matches!(self.word(name + 1), ":" | "=")).then_some(name + 2);
-            for id in name..=last {
-                self.bind(id, i..stop, stop + 1..until, ty);
+            if let Some(names) = index.struct_bindings.get(&name) {
+                for &id in names {
+                    self.bind(id, i..stop, stop + 1..until, ty);
+                }
+            } else if self.word(name + 1) != "{" {
+                // Single names and tuple patterns have no field labels.
+                for id in name..=last {
+                    self.bind(id, i..stop, stop + 1..until, ty);
+                }
             }
         }
     }
 
     /// Top-level headers are sufficient for signatures and named return types.
-    fn declarations(&mut self) {
+    fn declarations(&mut self, index: &EditorIndex) {
         let n = self.tokens.len();
         let mut i = 0;
         while i + 1 < n {
@@ -309,10 +380,17 @@ impl Source {
                 start -= 1;
             }
             let public = self.word(start) == "pub";
+            let qualified = self.word(i.saturating_sub(1)) == "extern"
+                && self.word(name + 1) == "::"
+                && identifier(self.word(name + 2));
+            let name = if qualified { name + 2 } else { name };
+            let item_end = index.item_ends.get(&start).copied();
             let mut cursor = name + 1;
             let mut params = Vec::new();
             if self.word(cursor) == "<" {
-                let right = self.find(cursor + 1, n, &[">"], true);
+                let right = self
+                    .mate(cursor)
+                    .unwrap_or_else(|| self.find(cursor + 1, item_end.unwrap_or(n), &[">"], true));
                 params.extend(self.entries(cursor + 1, right));
                 cursor = (right + 1).min(n);
             }
@@ -329,14 +407,22 @@ impl Source {
             } else {
                 &["{", ";"]
             };
-            let body = self.find(cursor, n, stops, kind != SymbolKind::CONSTANT);
+            // A completed declaration has an exact closing token from the
+            // frontend. Scan for the body only while the parse is incomplete.
+            let body = match item_end {
+                Some(end) if self.word(end - 1) == "}" => self.mate(end - 1).unwrap_or(end - 1),
+                Some(end) => end - 1,
+                None => self.find(cursor, n, stops, kind != SymbolKind::CONSTANT),
+            };
             let braced = self.word(body) == "{";
             let end = if braced {
                 self.mate(body).unwrap_or(n)
             } else {
                 body
             };
-            self.globals.insert(self.word(name).to_owned(), name);
+            if !index.tests.contains(&start) {
+                self.globals.insert(self.declaration_name(name), name);
+            }
             self.symbols.insert(
                 name,
                 Symbol {
@@ -374,7 +460,7 @@ impl Source {
                     );
                 }
             } else if braced && kind == SymbolKind::FUNCTION {
-                self.body(body + 1, end);
+                self.body(body + 1, end, index);
             }
             i = end + 1;
         }

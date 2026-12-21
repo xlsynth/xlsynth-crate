@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, InitializeParams, Position,
@@ -19,7 +19,7 @@ use xlsynth_bx::{
 };
 
 /// Search paths supplied by the editor at initialization.
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Settings {
     import_paths: Vec<PathBuf>,
@@ -60,16 +60,17 @@ struct Document {
     uri: Url,
     version: i32,
     /// Build the navigation index only when an editor asks for it.
-    index: OnceCell<Option<Rc<symbols::Source>>>,
+    index: OnceCell<Option<Arc<symbols::Source>>>,
     dependencies: BTreeSet<PathBuf>,
     diagnostics: BTreeMap<PathBuf, Vec<Diagnostic>>,
 }
 
 /// Current editor-owned BX text and the last reports sent to the client.
+#[derive(Default)]
 pub(crate) struct Workspace {
     settings: Settings,
     folders: Vec<PathBuf>,
-    texts: BTreeMap<PathBuf, String>,
+    texts: Arc<BTreeMap<PathBuf, String>>,
     documents: BTreeMap<PathBuf, Document>,
     published: BTreeMap<PathBuf, PublishDiagnosticsParams>,
     /// Files whose previous contributions were removed on document close.
@@ -100,11 +101,33 @@ impl Workspace {
         Ok(Self {
             settings,
             folders,
-            texts: BTreeMap::new(),
-            documents: BTreeMap::new(),
-            published: BTreeMap::new(),
-            cleared: BTreeSet::new(),
+            ..Self::default()
         })
+    }
+
+    /// Reference searches run off the request thread on the exact buffers
+    /// visible when the request arrived. Diagnostics stay on the main thread.
+    pub(crate) fn reference_snapshot(&self) -> Self {
+        Self {
+            settings: self.settings.clone(),
+            folders: self.folders.clone(),
+            texts: Arc::clone(&self.texts),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn folders_changed(
+        &mut self,
+        event: lsp_types::WorkspaceFoldersChangeEvent,
+    ) -> Vec<Url> {
+        for removed in event.removed {
+            if let Some(path) = file_path(&removed.uri) {
+                self.folders.retain(|p| p != &path);
+            }
+        }
+        self.folders
+            .extend(event.added.iter().filter_map(|f| file_path(&f.uri)));
+        self.documents.values().map(|doc| doc.uri.clone()).collect()
     }
 
     pub(crate) fn open(&mut self, item: TextDocumentItem) -> Vec<Url> {
@@ -114,7 +137,7 @@ impl Workspace {
         let Some(path) = file_path(&item.uri) else {
             return Vec::new();
         };
-        self.texts.insert(path.clone(), item.text);
+        Arc::make_mut(&mut self.texts).insert(path.clone(), item.text);
         if let Some(previous) = self.documents.insert(
             path,
             Document {
@@ -145,7 +168,8 @@ impl Workspace {
             return Vec::new();
         }
         doc.version = params.text_document.version;
-        self.texts.insert(path, change.text);
+        doc.index.take();
+        Arc::make_mut(&mut self.texts).insert(path, change.text);
         vec![uri]
     }
 
@@ -155,7 +179,7 @@ impl Workspace {
                 self.cleared.extend(doc.diagnostics.into_keys());
                 self.cleared.insert(path.clone());
             }
-            self.texts.remove(&path);
+            Arc::make_mut(&mut self.texts).remove(&path);
         }
         vec![uri.clone()]
     }
@@ -177,8 +201,6 @@ impl Workspace {
             if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
                 continue;
             }
-            // The tokens or the winner of an import search may have changed.
-            doc.index.take();
             let checked = self.settings.with_imports(&self.folders, path, |options| {
                 check_editor_source(&self.texts[path], path, options, &self.texts)
             });

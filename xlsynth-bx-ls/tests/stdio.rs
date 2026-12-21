@@ -628,3 +628,300 @@ block stage(clk, x: bool) -> bool {
     }
     editor.shutdown()
 }
+
+#[test]
+fn navigation_uses_parser_boundaries_and_projected_types() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("test.bx")?;
+    let source = r#"struct Mask<N: u32> { value: bits[N] }
+block masked<M: Mask<128>>(x: uN[128]) -> uN[128] { x ^ M.value }
+pub block circuit(clk, x: u8) -> u8 { x }
+struct Inner { valid: bool }
+struct Outer { inner: Inner, valid: u8 }
+fn wrap<N: u8>(v: bool) -> Outer {
+    Outer { inner: Inner { valid: v }, valid: N }
+}
+fn read(v: bool) -> bool {
+    let x = wrap<u8:0>(v).inner;
+    x.valid
+}
+struct Output<W: u32> { pop_valid: bool, data: uN[W] }
+fn send<W: u32>(v: bool, d: uN[W]) -> Output<W> {
+    Output<W> { pop_valid: v, data: d }
+}
+enum Op: u1 { Fast = 0, Slow = 1 }
+fn test_flag(op: Op) -> bool { let fast = op == Op::Fast; fast }"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let at = |needle| cursor(&uri, source, needle);
+    let symbols = editor.query("documentSymbol", json!({"textDocument":{"uri":uri}}))?;
+    assert_eq!(symbols[1]["name"], "masked");
+    assert_eq!(symbols[2]["name"], "circuit");
+    for (use_site, decl) in [
+        ("valid\n}", "valid: bool"),
+        ("pop_valid: v", "pop_valid: bool"),
+    ] {
+        let def = editor.query("definition", at(use_site))?;
+        assert_eq!(def["range"]["start"], at(decl)["position"], "{use_site}");
+    }
+    assert!(editor.query("typeDefinition", at("fast }"))?.is_null());
+    editor.shutdown()
+}
+
+#[test]
+fn patterns_local_types_callbacks_and_qualified_externs() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("scopes.bx")?;
+    let source = r#"struct Taps { saved: u8, live: u8 }
+type Word = u16;
+fn read(data: Taps) -> u8 {
+    type Word = u8;
+    let Taps { saved: data, live }: Taps = data;
+    let a: Word = data + live;
+    a
+}
+const OFFSET = u8:7;
+fn lanes(xs: u8[2]) -> u8[2] { map(xs, |OFFSET| OFFSET + u8:1) }
+fn shifted(xs: u8[2]) -> u8[2] { map(xs, |x| x + OFFSET) }
+fn sum(xs: u8[2]) -> u8 { fold(xs, u8:0, |acc, x| acc + x) }
+extern fn arithmetic::transform(x: u8) -> u8;
+extern fn logic::transform(y: u8) -> u8;
+extern fn transform(z: u8) -> u8;
+block top(clk, x: u8) -> u8 { arithmetic::transform(x) + logic::transform(x) - transform(x) }
+"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let at = |needle| cursor(&uri, source, needle);
+    for (use_site, decl) in [
+        ("Word = data", "Word = u8"),
+        ("Taps = data", "Taps { saved: u8"),
+        ("saved: data", "saved: u8"),
+        ("data;", "data: Taps"),
+        ("data +", "data, live"),
+        ("live;", "live }"),
+        ("OFFSET +", "OFFSET|"),
+        ("acc +", "acc, x"),
+        ("x) }\nextern", "x| acc"),
+        ("transform(x) +", "transform(x: u8)"),
+        ("transform(x) -", "transform(y: u8)"),
+        ("transform(x) }", "transform(z: u8)"),
+    ] {
+        let def = editor.query("definition", at(use_site))?;
+        assert_eq!(def["range"]["start"], at(decl)["position"], "{use_site}");
+    }
+    let mut params = at("OFFSET =");
+    params["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", params)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["range"]["start"], at("OFFSET) }")["position"]);
+    let symbols = editor.query("documentSymbol", json!({"textDocument":{"uri":uri}}))?;
+    let names: Vec<_> = symbols
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .filter(|name| name.ends_with("transform"))
+        .collect();
+    assert_eq!(
+        names,
+        ["arithmetic::transform", "logic::transform", "transform"]
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn builtins_ignore_test_names_and_later_imports() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("calls.bx")?;
+    fs::write(dir.path().join("ops.bx"), "pub fn map() -> u8 { u8:4 }")?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    let source = "fn f(x: u8) -> u8[1] { map([x], |v| v) }\nuse ops::map; fn g() -> u8 { map() }";
+    editor.open(&uri, 1, source)?;
+    assert!(
+        editor
+            .query("definition", cursor(&uri, source, "map(["))?
+            .is_null()
+    );
+    assert_eq!(
+        editor.query("definition", cursor(&uri, source, "map() }"))?["uri"],
+        json!(folder.join("ops.bx")?)
+    );
+    let mut params = cursor(&uri, source, "map() }");
+    params["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", params)?;
+    let positions: Vec<_> = refs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|loc| loc["range"]["start"].clone())
+        .collect();
+    assert_eq!(
+        positions,
+        [
+            cursor(&uri, source, "map;")["position"].clone(),
+            cursor(&uri, source, "map() }")["position"].clone()
+        ]
+    );
+    let source = "#[test] fn map() {} block demo(clk, xs: u8[2]) -> u8[2] { map(xs, |x| x + x) }";
+    editor.change(&uri, 2, source)?;
+    assert!(
+        editor
+            .query("definition", cursor(&uri, source, "map(xs"))?
+            .is_null()
+    );
+    editor.shutdown()
+}
+
+#[test]
+fn transitive_imports_keep_the_callers_root_and_follow_dslx_aliases() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir_all(dir.path().join("src/pkg"))?;
+    let uri = folder.join("src/top.bx")?;
+    let facade = folder.join("src/pkg/facade.bx")?;
+    let library = "use wire::Packet; pub type Frame = Packet;";
+    fs::write(dir.path().join("src/pkg/facade.bx"), library)?;
+    for path in ["src/wire.bx", "src/pkg/wire.bx"] {
+        fs::write(dir.path().join(path), "pub struct Packet { valid: bool }")?;
+    }
+    let source = "use pkg::facade; fn read(p: facade::Frame) -> bool { p.valid }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    for opened in [false, true] {
+        if opened {
+            editor.open(&facade, 1, library)?;
+        }
+        let def = editor.query("definition", cursor(&uri, source, "valid"))?;
+        assert_eq!(def["uri"], json!(folder.join("src/wire.bx")?));
+    }
+    fs::write(
+        dir.path().join("src/leaf.x"),
+        "pub struct Header { valid: bool }",
+    )?;
+    fs::write(
+        dir.path().join("src/bus.x"),
+        "import leaf as wire; pub type Payload = wire::Header;",
+    )?;
+    let source = "use bus::Payload; fn read(p: Payload) -> bool { p.valid }";
+    editor.change(&uri, 2, source)?;
+    let def = editor.query("definition", cursor(&uri, source, "valid"))?;
+    assert_eq!(def["uri"], json!(folder.join("src/leaf.x")?));
+    editor.shutdown()
+}
+
+#[test]
+fn completing_a_missing_import_does_not_require_editing_the_caller() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("incomplete.bx")?;
+    let lib = folder.join("bus.bx")?;
+    let source = "use bus::Packet; use unfinished::";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let at = cursor(&uri, source, "Packet");
+    assert!(editor.query("definition", at.clone())?.is_null());
+    editor.open(&lib, 1, "pub struct Packet { valid: bool }")?;
+    assert_eq!(editor.query("definition", at.clone())?["uri"], json!(lib));
+    editor.close(&lib)?;
+    assert!(editor.query("definition", at)?.is_null());
+    editor.shutdown()
+}
+
+#[test]
+fn public_aliases_expose_fields_and_variants_to_reference_search() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let caller = folder.join("caller.bx")?;
+    fs::write(
+        dir.path().join("device.bx"),
+        "struct Hidden { x: u8 } pub type Packet = Hidden; enum State: u1 { On = 1 } pub type Phase = State;",
+    )?;
+    let source =
+        "use device::{Packet, Phase}; fn read(p: Packet) -> (u8, Phase) { (p.x, Phase::On) }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&caller, 1, source)?;
+    for word in ["x,", "On)"] {
+        let mut at = cursor(&caller, source, word);
+        for include in [false, true] {
+            at["context"] = json!({"includeDeclaration":include});
+            let refs = editor.query("references", at.clone())?;
+            let refs = refs.as_array().unwrap();
+            assert_eq!(refs.len(), 1 + usize::from(include), "{word}");
+            assert!(refs.iter().any(|loc| loc["uri"] == json!(caller)));
+        }
+    }
+    editor.shutdown()
+}
+
+#[cfg(unix)]
+#[test]
+fn reference_search_prefers_unsaved_symlink_buffers() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    fs::create_dir(dir.path().join("src"))?;
+    std::os::unix::fs::symlink(dir.path().join("src"), dir.path().join("alias"))?;
+    let caller = folder.join("alias/caller.bx")?;
+    let lib = folder.join("src/device.bx")?;
+    let source = "use device; fn read() -> u8 { device::answer() }";
+    fs::write(dir.path().join("src/caller.bx"), source)?;
+    let library = "pub fn answer() -> u8 { u8:1 }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&lib, 1, library)?;
+    editor.open(&caller, 1, source)?;
+    let mut at = cursor(&lib, library, "answer");
+    at["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", at.clone())?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(caller));
+    editor.change(&caller, 2, "fn read() -> u8 { u8:0 }")?;
+    assert_eq!(editor.query("references", at)?, json!([]));
+    editor.shutdown()
+}
+
+#[test]
+fn adding_and_removing_folders_refreshes_imports_and_references() -> TestResult {
+    let first = tempdir()?;
+    let second = tempdir()?;
+    let root = Url::from_directory_path(first.path()).unwrap();
+    let other = Url::from_directory_path(second.path()).unwrap();
+    for path in ["src", "lib"] {
+        fs::create_dir(second.path().join(path))?;
+    }
+    let caller = other.join("src/caller.bx")?;
+    let lib = other.join("lib/bus.bx")?;
+    let source = "use bus; fn read() -> u8 { bus::answer() }";
+    let library = "pub fn answer() -> u8 { u8:1 }";
+    fs::write(second.path().join("lib/bus.bx"), library)?;
+    fs::write(second.path().join("src/other.bx"), source)?;
+    let mut editor = Editor::start(&root, json!({"importPaths":["lib"]}), false)?;
+    editor.open(&caller, 1, source)?;
+    editor.open(&lib, 1, library)?;
+    let at = cursor(&caller, source, "answer");
+    let mut symbol = cursor(&lib, library, "answer");
+    symbol["context"] = json!({"includeDeclaration":false});
+    let folder = json!({"uri":other,"name":"other"});
+    assert!(editor.query("definition", at.clone())?.is_null());
+    editor.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event":{"added":[folder],"removed":[]}}),
+    )?;
+    assert_eq!(editor.query("definition", at.clone())?["uri"], json!(lib));
+    assert_eq!(
+        editor
+            .query("references", symbol.clone())?
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    editor.notify(
+        "workspace/didChangeWorkspaceFolders",
+        json!({"event":{"added":[],"removed":[folder]}}),
+    )?;
+    assert!(editor.query("definition", at)?.is_null());
+    assert_eq!(editor.query("references", symbol)?, json!([]));
+    editor.shutdown()
+}

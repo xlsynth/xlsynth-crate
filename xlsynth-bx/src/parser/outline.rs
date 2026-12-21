@@ -381,6 +381,7 @@ fn outline_parser(source: &str) -> Result<Parser<'_>, String> {
         source,
         last_error: Default::default(),
         editor_spans: None,
+        navigation: None,
         diagnostic_source: None,
         dialect: Dialect::Dslx,
         tokens: lex(source, Dialect::Dslx, None)?,
