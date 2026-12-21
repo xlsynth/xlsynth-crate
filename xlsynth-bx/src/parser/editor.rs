@@ -20,6 +20,12 @@ fn spans(tokens: &[Token<'_>]) -> Vec<SourceSpan> {
 }
 
 impl EditorIndex {
+    /// Inline block callbacks are lexed again with function rules. Only the
+    /// byte offsets are shared with the file, including the callback's EOF.
+    pub(super) fn file_token(&self, token: Token<'_>) -> usize {
+        self.tokens.partition_point(|span| span.end <= token.start)
+    }
+
     /// Collect syntax independently of the importing root and file system.
     pub fn parse(source: &str, path: &Path) -> Result<Self, String> {
         if path.extension().is_some_and(|e| e == "x") {
@@ -52,6 +58,16 @@ impl EditorIndex {
 }
 
 impl Parser<'_> {
+    pub(super) fn record_callback(&mut self, parameters: &[usize]) {
+        if let Some(index) = &mut self.navigation {
+            let end = index.file_token(self.tokens[self.pos]);
+            for &param in parameters {
+                let name = index.file_token(self.tokens[param]);
+                index.callbacks.insert(name, end);
+            }
+        }
+    }
+
     pub(super) fn record_item(&mut self, start: usize, test: bool) {
         if let Some(index) = &mut self.navigation {
             index.item_ends.insert(start, self.pos);
@@ -65,7 +81,9 @@ impl Parser<'_> {
         if let Some(close) = self.type_arguments_end(self.pos)
             && let Some(index) = &mut self.navigation
         {
-            index.angles.insert(self.pos, close);
+            let open = index.file_token(self.tokens[self.pos]);
+            let close = index.file_token(self.tokens[close]);
+            index.angles.insert(open, close);
         }
     }
 }

@@ -2738,8 +2738,10 @@ impl<'s> Parser<'s> {
             if name != "_" && !names.insert(name.clone()) {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
-            if self.navigation.is_some() && name != "_" {
-                bindings.push(self.pos - 1);
+            if let Some(index) = &self.navigation
+                && name != "_"
+            {
+                bindings.push(index.file_token(self.tokens[self.pos - 1]));
             }
             fields.push((field, name));
             if self.eat("}") {
@@ -2748,6 +2750,7 @@ impl<'s> Parser<'s> {
             self.expect(",")?;
         }
         if let Some(index) = &mut self.navigation {
+            let start = index.file_token(self.tokens[start]);
             index.struct_bindings.insert(start, bindings);
         }
         Ok(BindingPattern::Struct { ty, fields, rest })
@@ -5889,10 +5892,7 @@ impl<'s> Parser<'s> {
                 }
                 p.hide_pattern_name(&element.name);
                 let (result_type, body) = p.lambda_body(None)?;
-                if let Some(index) = &mut p.navigation {
-                    index.callbacks.insert(acc, p.pos);
-                    index.callbacks.insert(item, p.pos);
-                }
+                p.record_callback(&[acc, item]);
                 Ok((accumulator, element, result_type, body))
             })?
         } else {
@@ -5955,9 +5955,7 @@ impl<'s> Parser<'s> {
             let item = p.pos;
             let parameter = p.lambda_parameter()?;
             let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
-            if let Some(index) = &mut p.navigation {
-                index.callbacks.insert(item, p.pos);
-            }
+            p.record_callback(&[item]);
             Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();

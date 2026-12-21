@@ -732,6 +732,98 @@ block top(clk, x: u8) -> u8 { arithmetic::transform(x) + logic::transform(x) - t
 }
 
 #[test]
+fn block_callbacks_shadow_inputs_only_inside_the_lambda() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("callbacks.bx")?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    let source = "block b(clk, xs: u8[2], x: u8) -> u8[2] { map(xs, |x| x) }";
+    editor.open(&uri, 1, source)?;
+    let at = |needle| cursor(&uri, source, needle);
+    let def = editor.query("definition", at("x)"))?;
+    assert_eq!(def["range"]["start"], at("x|")["position"]);
+    let mut input = at("x: u8");
+    input["context"] = json!({"includeDeclaration":false});
+    assert_eq!(editor.query("references", input)?, json!([]));
+
+    for (version, op) in [(2, "fold"), (3, "rfold")] {
+        let source = format!(
+            "block b(clk, xs: u8[2], acc: u8, x: u8) -> u8 {{
+    let sum = {op}(xs, acc, ((|acc, x| acc + x)),);
+    sum + x
+}}"
+        );
+        editor.change(&uri, version, &source)?;
+        let at = |needle| cursor(&uri, &source, needle);
+        for (use_site, binding) in [
+            ("acc +", "acc, x|"),
+            ("x))", "x|"),
+            ("acc, ((", "acc: u8"),
+            ("x\n", "x: u8"),
+        ] {
+            let def = editor.query("definition", at(use_site))?;
+            assert_eq!(
+                def["range"]["start"],
+                at(binding)["position"],
+                "{op} {use_site}"
+            );
+        }
+    }
+    editor.shutdown()
+}
+
+#[test]
+fn local_aliases_and_destructured_callback_fields_resolve_to_their_bindings() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("bindings.bx")?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    let source = r#"struct Packet { valid: bool }
+type Alias = u8;
+fn read(x: Packet) -> bool {
+    type Alias = Packet;
+    let p: Alias = x;
+    p.valid
+}
+block b(clk, xs: Packet[2]) -> bool[2] {
+    map(xs, |x| {
+        let Packet { valid: v } = x;
+        v
+    })
+}"#;
+    editor.open(&uri, 1, source)?;
+    let diagnostics = editor.diagnostics(&uri)?;
+    assert!(
+        diagnostics
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != Some(DiagnosticSeverity::ERROR)),
+        "{diagnostics:?}"
+    );
+    let at = |needle| cursor(&uri, source, needle);
+    for (method, use_site, binding) in [
+        ("definition", "Alias = x", "Alias = Packet"),
+        ("typeDefinition", "p.valid", "Packet { valid: bool"),
+        ("definition", "valid\n", "valid: bool"),
+        ("definition", "v\n", "v }"),
+    ] {
+        let def = editor.query(method, at(use_site))?;
+        assert_eq!(def["range"]["start"], at(binding)["position"], "{use_site}");
+    }
+    let hover = editor.query("hover", at("Alias = x"))?;
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\ntype Alias = Packet\n```"
+    );
+    let mut binding = at("v }");
+    binding["context"] = json!({"includeDeclaration":false});
+    let refs = editor.query("references", binding)?;
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["range"]["start"], at("v\n")["position"]);
+    editor.shutdown()
+}
+
+#[test]
 fn builtins_ignore_test_names_and_later_imports() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
