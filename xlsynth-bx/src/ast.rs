@@ -13,7 +13,7 @@ use std::{
 use crate::BxWarningKind;
 
 mod source_nodes;
-pub(crate) use source_nodes::{ScopedSourceNodes, SourceNode};
+pub(crate) use source_nodes::{ReceiverTypes, ScopedSourceNodes, SourceNode};
 
 // Generate both directions of the spelling map from the same operator list.
 macro_rules! operator_enum {
@@ -618,6 +618,15 @@ impl Function {
     /// during import also qualifies its receiver, e.g. `$bx$lib$Pos.next`.
     pub(crate) fn method_name(record: &str, method: &str) -> String {
         format!("{record}.{method}")
+    }
+
+    /// Only a method can declare a leading `self` parameter.
+    pub(crate) fn receiver_type(&self) -> Option<&str> {
+        self.params
+            .first()
+            .filter(|p| p.name == "self")?
+            .ty
+            .constructor_head()
     }
 
     /// Whether a call must bind type or value parameters to specialize this

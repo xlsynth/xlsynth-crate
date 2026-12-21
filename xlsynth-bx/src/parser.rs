@@ -2146,15 +2146,18 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// `Self` is a type in scope throughout a method, including its signature.
+    fn path_head(&mut self) -> Result<String, String> {
+        if self.impl_target.is_some() && self.eat("Self") {
+            return Ok("Self".into());
+        }
+        self.take_identifier(is_value_identifier)
+    }
+
     /// Parse a local name or a member of an imported DSLX module.
     fn name_or_qualified_member(&mut self) -> Result<String, String> {
-        if let Some(target) = self.impl_target
-            && self.eat("Self")
-        {
-            return Ok(target.to_owned());
-        }
         let start = self.tokens[self.pos].start;
-        let head = self.take_identifier(is_value_identifier)?;
+        let head = self.path_head()?;
         let name = if self.peek(1) != "<" && self.eat("::") {
             let member = self.take_identifier(is_dslx_member_name)?;
             format!("{head}::{member}")
@@ -2466,6 +2469,7 @@ impl<'s> Parser<'s> {
         let params = if let Some(target) = self.impl_target {
             self.expect("self")?;
             self.bind_local_name("self");
+            self.bind_local("Self", NameKind::LocalType);
             let mut params = vec![Param {
                 name: "self".into(),
                 ty: Type::Named(target.to_owned()),
@@ -5787,7 +5791,7 @@ impl<'s> Parser<'s> {
     /// A simple head must leave the method's separator unconsumed.
     fn bit_method_owner(&mut self, separator: usize) -> Result<ParsedType, String> {
         if self.pos + 1 == separator {
-            let name = self.take_identifier(is_value_identifier)?;
+            let name = self.path_head()?;
             if self.in_discarded_function_dimension() {
                 self.record_overwritten_type(&name)?;
             }

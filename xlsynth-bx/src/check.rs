@@ -1115,6 +1115,12 @@ fn resolve_type<'m>(
             resolve_struct_application(ty, is_local, bindings, dimensions, types, remaining)
         }
         Type::Named(name) | Type::Applied { name, .. } => {
+            if name == "Self"
+                && matches!(ty, Type::Named(_))
+                && let Some(record) = dimensions.method_receiver
+            {
+                return Ok(Type::Named(record.to_owned()));
+            }
             if is_local(name) {
                 return Err(format!("'{name}' names a local value here"));
             }
@@ -1858,14 +1864,9 @@ impl<'a> Declarations<'a> {
                 self.function_templates.insert(name, function);
             }
         }
-        let (params, result) = resolve_signature(
-            params,
-            result,
-            &names,
-            None,
-            self.module_dimensions(name),
-            types,
-        )?;
+        let mut dimensions = self.module_dimensions(name);
+        dimensions.method_receiver = local.and_then(Function::receiver_type);
+        let (params, result) = resolve_signature(params, result, &names, None, dimensions, types)?;
         let TypeResolver {
             resolver, structs, ..
         } = types;
@@ -4101,6 +4102,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         })
     }
 
+    /// Bind the receiver's nominal type before any parameter or local can
+    /// shadow its source name.
+    fn bind_self_type(&mut self, record: &str) {
+        self.local_type_aliases.insert(
+            "Self".into(),
+            scope::LocalTypeAlias {
+                ty: Type::Named(record.to_owned()),
+                can_construct: true,
+                constructor: Some(Rc::from(record)),
+            },
+        );
+    }
+
     /// Check ordered let bindings and a return expression in a pure scope.
     fn check_function(&mut self, function: &'m Function) -> Result<CheckedFunction, String> {
         self.warning_owner = Some(&function.name);
@@ -4138,6 +4152,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         }
         for p in &interface.params {
             self.bind_data_parameter(&p.name, &p.ty);
+        }
+        if let Some(record) = function.receiver_type() {
+            self.bind_self_type(record);
         }
         let body = self.infer_function_bindings(&function.body, &interface.result)?;
         let spans = self
@@ -7025,12 +7042,15 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .warning_owner
             .and_then(crate::bx_import::library_item)
             .map(|(m, _)| m);
+        let owner = crate::bx_import::library_item(record).map(|(m, _)| m);
         let position = if self.decls.ordered_modules.contains(&caller) {
             self.function_position.or(self.block_position)
         } else {
             self.function_position
         };
-        if !self.decls.visible(&callee, position) {
+        // A generic caller can receive a type from a different module.
+        // Sibling modules' positions depend on import traversal order.
+        if owner == caller && !self.decls.visible(&callee, position) {
             return Err(format!("method '{callee}' is declared later in the module"));
         }
         let f = self
@@ -7039,11 +7059,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             .get(callee.as_str())
             .filter(|f| f.params.first().is_some_and(|p| p.ty == receiver.ty))
             .ok_or_else(|| format!("struct '{record}' has no method '{name}'"))?;
-        if !f.public
-            && let Some((module, _)) = crate::bx_import::library_item(record)
-            && caller != Some(module)
-        {
-            return Err(format!("method '{name}' is private to module '{module}'"));
+        if !f.public && owner != caller {
+            return Err(format!(
+                "method '{name}' is private to module '{}'",
+                owner.unwrap_or("<root>")
+            ));
         }
         self.direct_function_call(&callee, f, args, Some(receiver))
     }

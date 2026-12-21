@@ -3,13 +3,96 @@
 //! Traverse source annotations and expressions with optional lexical scope
 //! tracking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use super::{
-    BindingPattern, Expr, ForIterable, ForSyntax, LetBinding, ScopeStatement, Stmt, StructArgument,
-    TestStmt, TestStmtKind, Type, WidthSliceType,
+    BindingPattern, Expr, ForIterable, ForSyntax, Function, LetBinding, Module, ScopeStatement,
+    Stmt, StructArgument, TestStmt, TestStmtKind, Type, WidthSliceType,
 };
 use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
+
+/// Nominal types available before elaboration for declaration order and
+/// layout dependencies. Leave generic results to the ordinary type checker.
+#[derive(Default)]
+pub(crate) struct ReceiverTypes {
+    records: BTreeMap<String, Arc<str>>,
+}
+
+impl ReceiverTypes {
+    pub(crate) fn new(module: &Module) -> Self {
+        let mut types = Self::default();
+        if !module.functions.iter().any(|f| f.receiver_type().is_some()) {
+            return types;
+        }
+        for def in &module.structs {
+            if !def.is_parametric() {
+                types
+                    .records
+                    .insert(def.name.clone(), Arc::from(def.name.as_str()));
+            }
+        }
+        for alias in &module.type_aliases {
+            if let Type::Named(name) = &alias.ty {
+                types.insert(&alias.name, name);
+            }
+        }
+        for f in &module.functions {
+            if !f.has_inferred_parametrics()
+                && let Type::Named(name) = &f.result
+            {
+                let result = if name == "Self" {
+                    f.receiver_type().unwrap_or(name)
+                } else {
+                    name
+                };
+                types.insert(&f.name, result);
+            }
+        }
+        for c in &module.constants {
+            if let Some(Type::Named(name)) = &c.ty {
+                types.insert(&c.name, name);
+            } else if let Expr::Struct { name, .. } | Expr::Name(name) = &c.value {
+                types.insert(&c.name, name);
+            }
+        }
+        types
+    }
+
+    fn insert(&mut self, binding: &str, name: &str) {
+        if let Some(record) = self.records.get(name) {
+            self.records.insert(binding.to_owned(), Arc::clone(record));
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.records.get(name).map(AsRef::as_ref)
+    }
+
+    /// Resolve a bounded receiver chain using each method's declared result.
+    pub(crate) fn receiver<'a>(
+        &'a self,
+        mut expr: &Expr,
+        lookup: &impl Fn(&str) -> Option<&'a str>,
+    ) -> Option<&'a str> {
+        let mut methods = Vec::new();
+        while let Expr::MethodCall { name, args } = expr {
+            methods.push(name);
+            expr = args.first()?;
+        }
+        let mut record = match expr {
+            Expr::Name(name)
+            | Expr::Struct { name, .. }
+            | Expr::Call { name, .. }
+            | Expr::Zero(Type::Named(name)) => lookup(name),
+            _ => None,
+        }?;
+        for method in methods.into_iter().rev() {
+            record = self.get(&Function::method_name(record, method))?;
+        }
+        Some(record)
+    }
+}
 
 /// A source node whose children can contain value expressions.
 #[derive(Clone, Copy)]
