@@ -39,7 +39,7 @@ pub use parser::outline::{
     DslxOutline, OutlineDecl, OutlineFunctionParametric, OutlineKind, OutlineShape, OutlineType,
     parse_dslx_outline,
 };
-pub use parser::parse_module;
+pub use parser::{format_module, parse_module};
 pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,

@@ -27,6 +27,7 @@ impl Parser<'_> {
         if self.peek(0) == "<" {
             return Err(self.error("BX tests cannot have parametric bindings"));
         }
+        self.mark(self.pos, super::format::Role::Ports);
         self.expect("(")?;
         let signature = if quickcheck {
             let params = self.list(")", Self::param)?;
@@ -144,6 +145,7 @@ impl Parser<'_> {
             return Some(expr.value);
         }
         self.pos = start;
+        self.discard_marks_from(start);
         self.position_cursor = position_cursor;
         self.overwritten_literal_types = previous_types;
         for (index, token) in saved_tokens {

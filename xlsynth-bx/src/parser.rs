@@ -2,7 +2,9 @@
 
 //! Parser for BX's structural declarations and DSLX-style value expressions.
 
+mod format;
 pub mod outline;
+pub use format::format_module;
 pub(crate) mod source_bytes;
 mod test_declarations;
 
@@ -248,7 +250,19 @@ fn lex(
     dialect: Dialect,
     function_body: Option<std::ops::Range<usize>>,
 ) -> Result<Vec<Token<'_>>, SyntaxError> {
+    scan(source, dialect, function_body, false)
+}
+
+/// Keep comments in source order for formatting. Only significant tokens
+/// influence the lexical context of the next token.
+fn scan(
+    source: &str,
+    dialect: Dialect,
+    function_body: Option<std::ops::Range<usize>>,
+    keep_comments: bool,
+) -> Result<Vec<Token<'_>>, SyntaxError> {
     let mut tokens = Vec::new();
+    let mut previous = None;
     let callback = function_body.is_some();
     let span = function_body.unwrap_or(0..source.len());
     let bytes = &source.as_bytes()[..span.end];
@@ -279,9 +293,7 @@ fn lex(
         }
         if rest.starts_with("//") {
             i += rest.find('\n').unwrap_or(rest.len());
-            continue;
-        }
-        if let Some(comment) = rest.strip_prefix("/*") {
+        } else if let Some(comment) = rest.strip_prefix("/*") {
             if dialect == Dialect::Bx && (dslx_item.is_some() || callback) {
                 let message = match dslx_item {
                     Some("const") => "use a // comment in a constant",
@@ -296,6 +308,15 @@ fn lex(
                 .find("*/")
                 .ok_or_else(|| error(2, "unterminated block comment"))?;
             i += end + 4;
+        }
+        if i != start {
+            if keep_comments {
+                tokens.push(Token {
+                    text: source[start..i].trim_end_matches('\r'),
+                    start,
+                    character: None,
+                });
+            }
             continue;
         }
         let negative_number = b == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit);
@@ -381,10 +402,8 @@ fn lex(
         let text = &source[start..i];
         // DSLX consumes a trailing bang in a name even when '=' immediately
         // follows it. Keep BX's compact inequality spelling in block bodies.
-        let item_start = brace_depth == 0
-            && tokens
-                .last()
-                .is_none_or(|t: &Token| matches!(t.text, "pub" | ";" | "}" | "]"));
+        let item_start =
+            brace_depth == 0 && previous.is_none_or(|t| matches!(t, "pub" | ";" | "}" | "]"));
         match text {
             "fn" | "const" | "const_assert!" | "enum" | "type"
                 if item_start && dslx_item.is_none() =>
@@ -401,9 +420,7 @@ fn lex(
                 if dslx_item == Some("fn")
                     && brace_depth == 0
                     && signature_depth == 0
-                    && tokens
-                        .last()
-                        .is_some_and(|t| !matches!(t.text, "=" | "<" | ","))
+                    && previous.is_some_and(|t| !matches!(t, "=" | "<" | ","))
                 {
                     in_function_body = true;
                 }
@@ -421,6 +438,7 @@ fn lex(
             dslx_item = None;
             in_function_body = false;
         }
+        previous = Some(text);
         tokens.push(Token {
             text,
             start,
@@ -706,6 +724,7 @@ struct Parser<'s> {
     position_cursor: (usize, SourcePosition),
     dialect: Dialect,
     tokens: Vec<Token<'s>>,
+    format_roles: Option<BTreeMap<usize, format::Role>>,
     /// Original angle tokens split during a speculative expression parse.
     saved_angle_tokens: Option<Vec<(usize, Token<'s>)>>,
     pos: usize,
@@ -1115,6 +1134,10 @@ fn declared_parametrics<'s>(
 impl<'s> Parser<'s> {
     fn new(source: &'s str, dslx_type_display: bool) -> Result<Self, SyntaxError> {
         let tokens = lex(source, Dialect::Bx, None)?;
+        Ok(Self::from_tokens(source, dslx_type_display, tokens))
+    }
+
+    fn from_tokens(source: &'s str, dslx_type_display: bool, tokens: Vec<Token<'s>>) -> Self {
         let mut callable_templates = BTreeMap::new();
         let mut type_structs = BTreeMap::new();
         let mut literal_type_heads = BTreeSet::new();
@@ -1155,7 +1178,7 @@ impl<'s> Parser<'s> {
                 _ => { /* Other tokens do not identify a callable template. */ }
             }
         }
-        Ok(Self {
+        Self {
             source,
             last_error: RefCell::default(),
             editor_spans: None,
@@ -1165,6 +1188,7 @@ impl<'s> Parser<'s> {
             position_cursor: (0, SOURCE_START),
             dialect: Dialect::Bx,
             tokens,
+            format_roles: None,
             saved_angle_tokens: None,
             pos: 0,
             depth: 0,
@@ -1190,7 +1214,7 @@ impl<'s> Parser<'s> {
             match_module_names: BTreeSet::new(),
             local_names: Vec::new(),
             literal_type_context: LiteralTypeContext::Live,
-        })
+        }
     }
 
     /// Advance from the preceding diagnostic site so many sites on one line
@@ -2243,6 +2267,7 @@ impl<'s> Parser<'s> {
             return Err(self.error("expected a BX identifier for the extern function"));
         }
         let name = self.name_or_qualified_member()?;
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let params = self.list(")", Self::function_param)?;
         self.expect("->")?;
@@ -2377,6 +2402,7 @@ impl<'s> Parser<'s> {
             })?;
         }
         self.forward_function_types.clear();
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let params = self.list(")", Self::function_param)?;
         let result = if self.eat("->") {
@@ -2648,6 +2674,7 @@ impl<'s> Parser<'s> {
         site: PatternSite,
     ) -> Result<BindingPattern, String> {
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             return self.nested(|parser| {
                 let mut rest = false;
                 let fields = parser.list(")", |p| {
@@ -2731,6 +2758,7 @@ impl<'s> Parser<'s> {
         name: String,
         mut data_param: impl FnMut(&mut Self) -> Result<Param, String>,
     ) -> Result<ExternBlock, String> {
+        self.mark(self.pos, format::Role::Ports);
         self.expect("(")?;
         let clock = self.eat("clk").then(|| "clk".to_owned());
         let mut reset = None;
@@ -3006,6 +3034,7 @@ impl<'s> Parser<'s> {
             // DSLX treats parentheses in a type annotation as tuple syntax,
             // including a single parenthesized member.
             let ty = if self.eat("(") {
+                self.mark(self.pos - 1, format::Role::Tuple);
                 Type::Tuple(self.list(")", Self::ty)?)
             } else {
                 self.ty()?
@@ -3279,6 +3308,7 @@ impl<'s> Parser<'s> {
 
     fn type_atom(&mut self, singleton_tuples: bool) -> Result<ParsedType, String> {
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             return self.nested(|parser| {
                 let member = |p: &mut Self| p.parsed_ty(singleton_tuples);
                 if singleton_tuples {
@@ -3408,6 +3438,7 @@ impl<'s> Parser<'s> {
         mut item: impl FnMut(&mut Self) -> Result<T, String>,
         tuple: impl FnOnce(&Self, Vec<T>) -> Result<T, String>,
     ) -> Result<T, String> {
+        let open = self.pos - 1;
         if self.eat(")") {
             return tuple(self, Vec::new());
         }
@@ -3416,6 +3447,7 @@ impl<'s> Parser<'s> {
             return Ok(first);
         }
         self.expect(",")?;
+        self.mark(open, format::Role::Tuple);
         let mut fields = vec![first];
         fields.extend(self.list(")", item)?);
         tuple(self, fields)
@@ -3528,11 +3560,14 @@ impl<'s> Parser<'s> {
                     "pass child inputs as call arguments; use a deferred let for feedback",
                 ));
             } else if self.eat("if") {
+                let keyword = self.pos - 1;
                 origin_start = self.tokens.get(self.pos).map_or(start, |t| t.start);
                 let condition = self.full_expr(Braces::Body)?;
                 origin = Some(self.span_since(origin_start));
                 self.expect("{")?;
                 if self.delimited_followed_by(0, "{", "}", "else") {
+                    self.mark(keyword, format::Role::Conditional);
+                    self.mark(self.pos - 1, format::Role::Branch);
                     let then_value = self.nested(Self::expression_scope)?;
                     let expr = self.if_tail(condition, then_value, ConditionalKind::Runtime)?;
                     let output = self.expr_tail(expr, 0, Braces::Struct)?;
@@ -3546,6 +3581,7 @@ impl<'s> Parser<'s> {
                         output: Some((output, span)),
                     });
                 }
+                self.mark(self.pos - 1, format::Role::Guard);
                 let then_body = self.nested(|p| {
                     p.with_name_scope(|p| {
                         p.block_body_contents(None, /* guarded= */ true, assertion_labels)
@@ -3837,7 +3873,15 @@ impl<'s> Parser<'s> {
     }
 
     fn if_expr(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
+        let start = self.pos - if kind == ConditionalKind::Const { 2 } else { 1 };
+        self.mark(start, format::Role::Conditional);
+        self.if_clause(kind)
+    }
+
+    /// An `else if` continues the same conditional, including for `const if`.
+    fn if_clause(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
         let condition = self.condition()?;
+        self.mark(self.pos - 1, format::Role::Branch);
         let then_value = self.expression_scope()?;
         self.if_tail(condition, then_value, kind)
     }
@@ -3868,6 +3912,7 @@ impl<'s> Parser<'s> {
     /// tree. The result height depends on the deepest arm, not their count.
     fn match_expr(&mut self, kind: ConditionalKind) -> Result<ParsedExpr, String> {
         let subject = self.match_value(Braces::MatchArms)?;
+        self.mark(self.pos, format::Role::Arms);
         self.expect("{")?;
         let mut height = subject.height;
         let mut spellings = MatchPatternSpellings::default();
@@ -3935,6 +3980,7 @@ impl<'s> Parser<'s> {
             return Ok(MatchPattern::Wildcard);
         }
         if self.eat("(") {
+            self.mark(self.pos - 1, format::Role::Tuple);
             spellings.current.push('(');
             return self.nested(|parser| {
                 let mut seen_rest = false;
@@ -4363,6 +4409,7 @@ impl<'s> Parser<'s> {
         )?;
         self.expect("in")?;
         let (iterable, height) = self.for_iterable(Braces::Body)?.into_iterable();
+        self.mark(self.pos, format::Role::MapBody);
         let body = self.unrolled_body(names)?;
         self.compose(
             height.max(body.height),
@@ -4435,10 +4482,12 @@ impl<'s> Parser<'s> {
         kind: ConditionalKind,
     ) -> Result<ParsedExpr, String> {
         let else_value = if self.eat("else") {
+            self.mark(self.pos - 1, format::Role::Else);
             if self.eat("if") {
-                self.nested(|p| p.if_expr(kind))?
+                self.nested(|p| p.if_clause(kind))?
             } else {
                 self.expect("{")?;
+                self.mark(self.pos - 1, format::Role::Branch);
                 self.expression_scope()?
             }
         } else if kind == ConditionalKind::Const || self.in_value_body() {
@@ -4446,6 +4495,7 @@ impl<'s> Parser<'s> {
         } else {
             return Err(self.error("expected 'else'"));
         };
+        self.mark(self.pos - 1, format::Role::EndConditional);
         let height = condition
             .height
             .max(then_value.height)
@@ -4569,6 +4619,7 @@ impl<'s> Parser<'s> {
                 {
                     return Err(self.error("comparison operators cannot be chained"));
                 }
+                self.mark(self.pos, format::Role::Binary);
                 self.pos += 1;
                 let right = self.expr_at(op.precedence() + 1, braces)?;
                 left = self.compose(
@@ -4685,6 +4736,7 @@ impl<'s> Parser<'s> {
             return Ok(ParsedExpr::leaf(Expr::Bool(text == "true")));
         }
         if let Some(op) = UnaryOp::from_spelling(text) {
+            self.mark(self.pos, format::Role::Unary);
             self.pos += 1;
             let value = self.unary_operand(braces)?;
             return self.compose(
@@ -4887,6 +4939,7 @@ impl<'s> Parser<'s> {
 
     /// Parse fields and an optional DSLX-style splat before the closing brace.
     fn struct_members(&mut self, height: &mut usize) -> Result<StructMembers, String> {
+        self.mark(self.pos - 1, format::Role::Fields);
         let mut fields = Vec::new();
         while !self.eat("}") {
             if self.eat("..") {
@@ -5431,6 +5484,7 @@ impl<'s> Parser<'s> {
         self.position_cursor = position_start;
         self.forward_map_import = false;
         let syntax = if ordinary.is_err() {
+            self.discard_marks_from(start);
             MapOperandSyntax::BuiltinOnly
         } else {
             MapOperandSyntax::OrdinaryArguments
@@ -5846,6 +5900,7 @@ impl<'s> Parser<'s> {
         reverse: bool,
     ) -> Result<ParsedExpr, String> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
+            self.mark(self.pos - 1, format::Role::LambdaStart);
             self.with_name_scope(|p| {
                 let accumulator = p.lambda_parameter()?;
                 p.hide_pattern_name(&accumulator.name);
@@ -5912,6 +5967,7 @@ impl<'s> Parser<'s> {
     /// explicit return annotation requires a braced body.
     fn map_lambda(&mut self, iterable: ParsedExpr) -> Result<ParsedExpr, String> {
         self.expect("|")?;
+        self.mark(self.pos - 1, format::Role::LambdaStart);
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
             p.bind_local_name(p.peek(0));
@@ -5951,6 +6007,7 @@ impl<'s> Parser<'s> {
     ) -> Result<(Option<Type>, ParsedExpr), String> {
         self.eat(",");
         self.expect("|")?;
+        self.mark(self.pos - 1, format::Role::LambdaEnd);
         let result_type = if self.eat("->") {
             Some(self.ty()?)
         } else {
@@ -6161,6 +6218,9 @@ impl<'s> Parser<'s> {
     /// Parse a literal term after a type annotation. Parentheses group the
     /// literal, and the outermost annotation supplies its final type.
     fn annotated_literal(&mut self, ty: ParsedType) -> Result<ParsedExpr, String> {
+        if self.tokens[self.pos - 1].text == ":" {
+            self.mark(self.pos - 1, format::Role::Literal);
+        }
         if self.eat("[") {
             return self.array_literal(Some(ty));
         }

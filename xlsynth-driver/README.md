@@ -503,6 +503,38 @@ Exporting does not change import resolution. Instead of passing `--dslx-path`
 on each invocation, add `"third_party/bx-stdlib"` to the `dslx_path` array
 under `[toolchain.dslx]` in `xlsynth-toolchain.toml`.
 
+### `bx-fmt` formats BX source
+
+Run `xlsynth-driver bx-fmt FILE` to print a formatted module to stdout. Use
+`-` for stdin. The formatter uses two spaces per level, puts each declared
+struct field on its own line, and aims for 100 columns. It preserves the
+spelling and order of tokens and comments. A trailing comma requests a
+multiline list, except for the required comma in a singleton tuple.
+Short two-way conditionals can stay inline. Simple `else if` chains get
+one line per condition and result. If an arm contains statements or a
+nested decision, or would exceed the line width, the whole chain expands.
+
+- `--check` reports files that would change and exits with a nonzero status.
+  It never writes source files.
+- `--in-place` replaces changed files after all inputs have been formatted
+  successfully. Each replacement is atomic. A file system error during
+  replacement can leave earlier updates in place.
+
+Both flags default to off. Choose one of them for multiple files.
+Stdin supports stdout and `--check` only.
+
+```bash
+xlsynth-driver bx-fmt counter.bx
+xlsynth-driver bx-fmt - < counter.bx
+xlsynth-driver bx-fmt --check src/*.bx
+xlsynth-driver bx-fmt --in-place counter.bx counter_test.bx
+```
+
+The formatter parses each file in isolation, without resolving imports or
+type checking. Syntax that needs imported declarations to parse can fail.
+It reparses the result and checks the token and comment sequence before
+returning formatted source.
+
 ### `bx2ir`: BX to Block IR
 
 Compiles a `.bx` file to a block IR package on stdout. A BX pipeline

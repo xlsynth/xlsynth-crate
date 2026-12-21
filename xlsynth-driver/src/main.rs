@@ -957,6 +957,7 @@ fn main() {
                 )
         )
         .subcommand(bx::export_bx_stdlib_command())
+        .subcommand(bx::bx_fmt_command())
         .subcommand(bx::bx2ir_command())
         .subcommand(bx::bx_to_lean_command())
         .subcommand(bx::extern_to_lean_command())
@@ -4152,7 +4153,13 @@ interpreted before lift. See docs/bit_blasted_output_ordering.md, section
         );
 
     let matches = cmd.get_matches();
-    // Exporting bundled sources needs no project or toolchain configuration.
+    // Source-only commands need no project or toolchain configuration.
+    if let Some(subm) = matches.subcommand_matches("bx-fmt") {
+        if let Err(error) = bx::bx_fmt(subm) {
+            report_cli_error_and_exit(&format!("{error:#}"), Some("bx-fmt"), vec![]);
+        }
+        return;
+    }
     if let Some(subm) = matches.subcommand_matches("export-bx-stdlib") {
         if let Err(error) = bx::export_bx_stdlib(subm) {
             report_cli_error_and_exit(&format!("{error:#}"), Some("export-bx-stdlib"), vec![]);
