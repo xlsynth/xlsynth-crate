@@ -38,7 +38,20 @@ and graph-literal generation keep their existing distributions.
 
 ### Running the smoke suite
 
-With Python 3.11+ and cargo-fuzz installed, run the smoke suite with:
+Each `*/fuzz` package has its own Cargo workspace. CI runs the ordinary Rust
+tests in all of them before fuzzing. You can run this step on its own with
+Python 3.11+.
+
+```shell
+python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys
+```
+
+This runs library, integration, and example tests even in packages whose fuzz
+targets are all disabled. Cargo skips ignored tests by default. The
+`external-yosys` feature lets the codegen preflight tests check startup errors
+in the mapping binaries without running a mapping campaign.
+
+The mutation smoke runs also require cargo-fuzz.
 
 ```shell
 python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci

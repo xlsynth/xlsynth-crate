@@ -439,24 +439,6 @@ jobs:
           fi
           cargo test --features "with-boolector-system,with-z3-system,with-bitwuzla-system,with-easy-smt,with-z3-binary-test${EXTERNAL_TEST_FEATURES:+,$EXTERNAL_TEST_FEATURES}" --workspace --exclude sample-usage
 
-      - name: Test PIR to Cranelift translation validation and replay
-        if: matrix.os == 'ubuntu-24.04'
-        env:
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          cargo test --manifest-path xlsynth-pir-compiler/fuzz/Cargo.toml \
-            --features with-bitwuzla-system --lib --example replay_clif
-
-      - name: Check codegen fuzz targets, native simulation, and preflight
-        if: matrix.os == 'ubuntu-24.04'
-        env:
-          # The fuzz manifest is a separate workspace. Reuse compatible dependencies.
-          CARGO_TARGET_DIR: ${{ github.workspace }}/target
-        run: |
-          cargo check --manifest-path xlsynth-codegen/fuzz/Cargo.toml --all-targets --features external-yosys
-          cargo test --manifest-path xlsynth-codegen/fuzz/Cargo.toml --lib --test preflight_test --features external-yosys
-
-
   # -----------------------------------------------------------
   # 4) Ubuntu 20.04 job (no Slang download)
   # -----------------------------------------------------------
@@ -1034,6 +1016,18 @@ jobs:
       - name: Install cargo-fuzz
         run: |
           cargo install --locked --version 0.13.2 cargo-fuzz
+
+      - name: Run Rust tests in fuzz crates
+        env:
+          XLSYNTH_TOOLS: /tmp/xlsynth_tools_smoke
+          XLS_DSO_PATH: /usr/lib/libxls-rocky8.so
+          DSLX_STDLIB_PATH: /tmp/xlsynth_tools_smoke/xls/dslx/stdlib
+        # The codegen preflight tests require external-yosys to build the
+        # binaries whose startup errors they check. Smoke runs exclude them.
+        run: |
+          python3 scripts/run_all_fuzz_tests.py --rust-tests-only \
+            --features with-bitwuzla-system,external-yosys \
+            --target-dir "$GITHUB_WORKSPACE/target/fuzz-ci"
 
       - name: Audit priority-result fusion coverage
         env:

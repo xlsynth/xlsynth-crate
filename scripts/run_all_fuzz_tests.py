@@ -9,6 +9,9 @@ Requires Python 3.11 or newer.
 Usage:
   python3 scripts/run_all_fuzz_tests.py
 
+  # Run the Rust tests in each fuzz workspace, as in CI:
+  python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys
+
   # Override the default shared build directory (target/fuzz-ci):
   python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci
 
@@ -126,27 +129,30 @@ def enabled_features(
     return enabled
 
 
-def fuzz_build_args(
-    fuzz_dir: Path,
+def cargo_build_args(
     features: dict[str, list[str]],
     requested_features: list[str],
-    sanitizer: str,
-    extra_args: list[str],
     target_dir: Path,
 ) -> list[str]:
-    """Use identical build settings for prebuilds and subsequent fuzz runs."""
-    args = ["--fuzz-dir", str(fuzz_dir), "--sanitizer", sanitizer]
+    """Select the package's supported features and shared Cargo output directory."""
+    args = []
     supported_features = [
         feature for feature in sorted(features) if feature in requested_features
     ]
     if supported_features:
         args.extend(["--features", ",".join(supported_features)])
     args.extend(["--target-dir", str(target_dir)])
-    return args + extra_args
+    return args
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--rust-tests-only",
+        action="store_true",
+        help="Run Rust unit, integration, and example tests in each fuzz workspace "
+        "without starting a fuzz campaign.",
+    )
     parser.add_argument(
         "--fuzz-run-args",
         default=DEFAULT_FUZZ_RUN_ARGS,
@@ -227,19 +233,24 @@ def main() -> int:
             manifest = tomllib.load(stream)
         features = manifest.get("features", {})
         known_features.update(features)
+        cargo_args = cargo_build_args(features, args.features, target_dir)
+        if args.rust_tests_only:
+            # A package can have library tests even when all fuzz bins are gated.
+            build_args[fuzz_dir] = cargo_args
+            continue
         enabled = enabled_features(
             features,
             args.features,
             defaults="--no-default-features" not in fuzz_run_args_list,
         )
-        build_args[fuzz_dir] = fuzz_build_args(
-            fuzz_dir,
-            features,
-            args.features,
+        build_args[fuzz_dir] = [
+            "--fuzz-dir",
+            str(fuzz_dir),
+            "--sanitizer",
             args.sanitizer,
-            fuzz_run_args_list,
-            target_dir,
-        )
+            *cargo_args,
+            *fuzz_run_args_list,
+        ]
         targets = []
         for target in manifest.get("bin", []):
             name = target["name"]
@@ -272,6 +283,23 @@ def main() -> int:
     unknown = set(args.features) - known_features
     if unknown:
         parser.error(f"unknown fuzz features: {', '.join(sorted(unknown))}")
+
+    if args.rust_tests_only:
+        # --tests includes libraries and respects test = false on libFuzzer
+        # binaries. --examples also runs tests in tools such as replay_clif.
+        for fuzz_dir in fuzz_dirs:
+            run_cmd(
+                [
+                    "cargo",
+                    "test",
+                    "--manifest-path",
+                    str(fuzz_dir / "Cargo.toml"),
+                    "--tests",
+                    "--examples",
+                    *build_args[fuzz_dir],
+                ]
+            )
+        return 0
 
     # Build workspaces sequentially to reuse artifacts without competing for the
     # shared Cargo target-directory lock. Fuzz executions still run concurrently.
