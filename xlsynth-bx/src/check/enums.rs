@@ -202,7 +202,7 @@ impl StructTable<'_> {
                                 receivers.get(name).filter(|_| !pending.is_local(name))
                             };
                             if let Some(target) =
-                                args.first().and_then(|e| receivers.receiver(e, &lookup))
+                                args.first().and_then(|e| receivers.receiver(e, lookup))
                             {
                                 record(&Function::method_name(target, name));
                             } else {

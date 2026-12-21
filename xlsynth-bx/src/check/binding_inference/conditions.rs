@@ -284,11 +284,10 @@ impl<'m> BindingInference<'_, 'm> {
             // Methods are concrete BX functions. The ordinary checker
             // resolves the receiver and checks visibility in this scope.
             SourceNode::Expression(Expr::MethodCall { .. }) => self.constant_functions.is_some(),
-            // A zero-initialized receiver is safe to probe once its layout
-            // is known and zero! cannot specialize a user function.
-            SourceNode::Expression(Expr::Zero(Type::Named(name))) => {
-                self.resolved_record(name)
-                    && !self.decls.declares_function(&self.zero_binding)
+            // The annotation walk checks the type, including aliases like
+            // Self. Only the intrinsic zero! avoids specializing a function.
+            SourceNode::Expression(Expr::Zero(Type::Named(_))) => {
+                !self.decls.declares_function(&self.zero_binding)
                     && matches!(self.resolver.lookup(&self.zero_binding), Ok(None))
             }
             SourceNode::Expression(Expr::Struct { name, .. }) => self.resolved_record(name),

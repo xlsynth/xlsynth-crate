@@ -711,13 +711,14 @@ impl BindingInference<'_, '_> {
                     .iter()
                     .map(|arg| self.expr(arg, None))
                     .collect::<Vec<_>>();
+                let Some(&receiver) = terms.first() else {
+                    return self.fresh();
+                };
+                let root = self.root(receiver);
                 let result = self.fresh();
-                if let Some(&receiver) = terms.first() {
-                    let root = self.root(receiver);
-                    if let Some(Type::Named(record)) = &self.nodes[root.0].nominal {
-                        let callee = Function::method_name(record, name);
-                        self.call(&callee, &[], &terms, Some((expr, args)), result);
-                    }
+                if let Some(Type::Named(record)) = &self.nodes[root.0].nominal {
+                    let callee = Function::method_name(record, name);
+                    self.call(&callee, &[], &terms, Some((expr, args)), result);
                 }
                 result
             }

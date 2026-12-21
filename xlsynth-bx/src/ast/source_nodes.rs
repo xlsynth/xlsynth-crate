@@ -4,7 +4,6 @@
 //! tracking.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use super::{
     BindingPattern, Expr, ForIterable, ForSyntax, Function, LetBinding, Module, ScopeStatement,
@@ -15,66 +14,64 @@ use SourceNode::{Annotation, Expression, Iterable, Statement, TestStatement};
 /// Nominal types available before elaboration for declaration order and
 /// layout dependencies. Leave generic results to the ordinary type checker.
 #[derive(Default)]
-pub(crate) struct ReceiverTypes {
-    records: BTreeMap<String, Arc<str>>,
+pub(crate) struct ReceiverTypes<'m> {
+    records: BTreeMap<&'m str, &'m str>,
 }
 
-impl ReceiverTypes {
-    pub(crate) fn new(module: &Module) -> Self {
+impl<'m> ReceiverTypes<'m> {
+    pub(crate) fn new(module: &'m Module) -> Self {
         let mut types = Self::default();
         if !module.functions.iter().any(|f| f.receiver_type().is_some()) {
             return types;
         }
         for def in &module.structs {
             if !def.is_parametric() {
-                types
-                    .records
-                    .insert(def.name.clone(), Arc::from(def.name.as_str()));
+                types.records.insert(&def.name, &def.name);
             }
         }
         for alias in &module.type_aliases {
-            if let Type::Named(name) = &alias.ty {
-                types.insert(&alias.name, name);
+            if let Type::Named(name) = &alias.ty
+                && let Some(record) = types.get(name)
+            {
+                types.records.insert(&alias.name, record);
             }
         }
         for f in &module.functions {
-            if !f.has_inferred_parametrics()
-                && let Type::Named(name) = &f.result
-            {
-                let result = if name == "Self" {
-                    f.receiver_type().unwrap_or(name)
-                } else {
-                    name
-                };
-                types.insert(&f.name, result);
+            if f.has_inferred_parametrics() {
+                continue;
+            }
+            let record = match &f.result {
+                Type::Named(name) if name == "Self" => f.receiver_type(),
+                Type::Named(name) => types.get(name),
+                _ => None,
+            };
+            if let Some(record) = record {
+                types.records.insert(&f.name, record);
             }
         }
         for c in &module.constants {
-            if let Some(Type::Named(name)) = &c.ty {
-                types.insert(&c.name, name);
-            } else if let Expr::Struct { name, .. } | Expr::Name(name) = &c.value {
-                types.insert(&c.name, name);
+            let record = match &c.ty {
+                Some(Type::Named(name)) => types.get(name),
+                Some(_) => None,
+                None => types.receiver(&c.value, |name| types.get(name)),
+            };
+            if let Some(record) = record {
+                types.records.insert(&c.name, record);
             }
         }
         types
     }
 
-    fn insert(&mut self, binding: &str, name: &str) {
-        if let Some(record) = self.records.get(name) {
-            self.records.insert(binding.to_owned(), Arc::clone(record));
-        }
-    }
-
-    pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.records.get(name).map(AsRef::as_ref)
+    pub(crate) fn get(&self, name: &str) -> Option<&'m str> {
+        self.records.get(name).copied()
     }
 
     /// Resolve a bounded receiver chain using each method's declared result.
-    pub(crate) fn receiver<'a>(
-        &'a self,
+    pub(crate) fn receiver(
+        &self,
         mut expr: &Expr,
-        lookup: &impl Fn(&str) -> Option<&'a str>,
-    ) -> Option<&'a str> {
+        lookup: impl Fn(&str) -> Option<&'m str>,
+    ) -> Option<&'m str> {
         let mut methods = Vec::new();
         while let Expr::MethodCall { name, args } = expr {
             methods.push(name);
@@ -85,6 +82,11 @@ impl ReceiverTypes {
             | Expr::Struct { name, .. }
             | Expr::Call { name, .. }
             | Expr::Zero(Type::Named(name)) => lookup(name),
+            Expr::TypeBuiltin { name, types, .. }
+                if matches!(name.as_str(), "from_bits" | "all_ones!") =>
+            {
+                lookup(types.first()?.constructor_head()?)
+            }
             _ => None,
         }?;
         for method in methods.into_iter().rev() {

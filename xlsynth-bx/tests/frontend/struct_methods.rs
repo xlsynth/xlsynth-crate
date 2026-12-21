@@ -76,7 +76,7 @@ const RESULT = read(u8:3);
 }
 
 #[test]
-fn method_arguments_constrain_earlier_bindings() -> Result<(), Box<dyn Error>> {
+fn method_arguments_constrain_earlier_bindings() -> Result<(), String> {
     let source = r#"
 struct Word { data: u8 }
 impl Word {
@@ -88,17 +88,14 @@ fn observe(w: Word) -> (u16, u8) {
     (seen, w.add(n))
 }
 const RESULT = observe(Word { data: u8:42 });
+const_assert!(RESULT == (u16:254, u8:43));
 "#;
-    let checked = check_module(&parse_module(source)?)?;
-    assert_eq!(
-        checked.constants()[0].value,
-        IrValue::parse_typed("(bits[16]:254, bits[8]:43)")?
-    );
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
 #[test]
-fn self_keeps_the_receiver_type_under_shadowing() -> Result<(), Box<dyn Error>> {
+fn self_keeps_the_receiver_type_under_shadowing() -> Result<(), String> {
     let source = r#"
 #[derive(FromBits)]
 struct S { x: u8 }
@@ -110,34 +107,36 @@ impl S {
     }
 }
 const RESULT = S { x: u8:0 }.with_x(u8:2).decode(u8:3);
+const_assert!(RESULT == (S { x: u8:5 }, u32:8, u32:16));
 "#;
-    let checked = check_module(&parse_module(source)?)?;
-    assert_eq!(
-        checked.constants()[0].value,
-        IrValue::parse_typed("((bits[8]:5), bits[32]:8, bits[32]:16)")?
-    );
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
 #[test]
-fn field_dimensions_wait_for_method_definitions() -> Result<(), Box<dyn Error>> {
+fn field_dimensions_wait_for_method_definitions() -> Result<(), String> {
     let source = r#"
 struct S { x: u32 }
 const W = S { x: u32:5 };
 impl S { fn width(self) -> u32 { self.x } }
 struct Packet { a: uN[(S { x: u32:8 }).width()], b: uN[W.width()] }
-const WIDTH = bit_count<Packet>();
+const_assert!(bit_count<Packet>() == u32:13);
 "#;
-    let checked = check_module(&parse_module(source)?)?;
-    assert_eq!(checked.constants()[1].value, IrValue::make_ubits(32, 13)?);
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
 #[test]
-fn method_predicate_selects_the_binding_width() -> Result<(), Box<dyn Error>> {
+fn method_predicate_selects_the_binding_width() -> Result<(), String> {
     let source = r#"
 struct Word { data: u8 }
-impl Word { fn enabled(self) -> bool { self.data != u8:0 } }
+impl Word {
+    fn enabled(self) -> bool { self.data != u8:0 }
+    fn pick(self) -> u8 {
+        let n = 1;
+        const if zero!<Self>().enabled() { u8:0 } else { n }
+    }
+}
 const W = Word { data: u8:2 };
 fn sample() -> u8 {
     let n = 1;
@@ -147,20 +146,24 @@ fn empty() -> u8 {
     let n = 1;
     const if zero!<Word>().enabled() { u8:0 } else { n }
 }
-const N = sample() + empty();
+const_assert!(sample() == u8:1);
+const_assert!(empty() == u8:1);
+const_assert!(W.pick() == u8:1);
 "#;
-    let checked = check_module(&parse_module(source)?)?;
-    assert_eq!(checked.constants()[1].value, IrValue::make_ubits(8, 2)?);
+    check_module(&parse_module(source)?)?;
     Ok(())
 }
 
 #[test]
 fn block_method_calls_follow_the_module_declaration_order_policy() -> Result<(), String> {
     let record = r#"
+#[derive(FromBits)]
 struct S { x: u8 }
 type Alias = S;
 const C = S { x: u8:0 };
 impl S { fn copy(self) -> Self { self } }
+const Z = zero!<S>();
+const COPY = C.copy();
 "#;
     let method = "impl S { fn get(self) -> u8 { self.x } }";
     let strict = "#![require_define_before_use]";
@@ -169,16 +172,23 @@ impl S { fn copy(self) -> Self { self } }
         "block read(s: S) -> u8 { const match true { true => s.x, false => s.get() } }",
         "block read(s: Alias) -> u8 { const if true { s.x } else { s.copy().get() } }",
         "block read() -> u8 { const if true { C.x } else { C.get() } }",
+        "block read() -> u8 { const if true { Z.x } else { Z.get() } }",
+        "block read() -> u8 { const if true { COPY.x } else { COPY.get() } }",
+        "block read() -> u8 { const if true { C.x } else { S::from_bits(u8:0).get() } }",
+        "block read() -> u8 { const if true { C.x } else { all_ones!<S>().get() } }",
         "block read<T>(s: S, t: T) -> u8 { s.get() }",
         "block read(s: S) -> u8 { unroll_for! (_, acc) in u32:0..u32:0 { s.get() }(s.x) }",
     ] {
         let forward = format!("{record} {block} {method}");
         check_module(&parse_module(&forward)?)?;
-        check_module(&parse_module(&format!(
-            "{strict}\n{record} {method} {block}"
-        ))?)?;
-        let error = check_module(&parse_module(&format!("{strict}\n{forward}"))?).unwrap_err();
-        assert_eq!(error, "in 'read': 'S.get' is declared later in the module");
+        let ordered = format!("{strict}\n{record} {method} {block}");
+        check_module(&parse_module(&ordered)?)?;
+        let strict_forward = parse_module(&format!("{strict}\n{forward}"))?;
+        let error = check_module(&strict_forward).expect_err(block);
+        assert_eq!(
+            error, "in 'read': 'S.get' is declared later in the module",
+            "{block}"
+        );
     }
     // The nearer binding is a different struct whose method is already visible.
     let shadow = r#"
@@ -189,11 +199,12 @@ block read(s: S) -> u8 {
     s.get()
 }
 "#;
-    check_module(&parse_module(&format!(
-        "{strict}\n{record} {shadow} {method}"
-    ))?)?;
+    let shadowed = format!("{strict}\n{record} {shadow} {method}");
+    check_module(&parse_module(&shadowed)?)?;
     Ok(())
 }
+
+const PUBLIC_GET: &str = "pub struct S { x: u8 } impl S { pub fn get(self) -> u8 { self.x } }";
 
 #[test]
 fn method_visibility_is_independent_of_import_order() -> Result<(), Box<dyn Error>> {
@@ -202,20 +213,27 @@ fn method_visibility_is_independent_of_import_order() -> Result<(), Box<dyn Erro
         dir.path().join("helper.bx"),
         "pub fn read<T>(s: T) -> u8 { s.get() }",
     )?;
-    let record = "pub struct S { x: u8 } impl S { pub fn get(self) -> u8 { self.x } }";
-    fs::write(dir.path().join("types.bx"), record)?;
+    fs::write(dir.path().join("types.bx"), PUBLIC_GET)?;
     let options = search_paths(&[dir.path()]);
     for imports in ["use types::S; use helper;", "use helper; use types::S;"] {
         let source = format!("{imports} const N = helper::read(S {{ x: u8:42 }});");
         let checked = check_source_with_options(&source, &options)?;
         assert_eq!(checked.constants()[0].value, IrValue::make_ubits(8, 42)?);
     }
+    Ok(())
+}
+
+#[test]
+fn imported_generic_block_can_only_call_public_root_methods() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
     fs::write(
         dir.path().join("stage.bx"),
         "pub block read<T>(clk, s: T) -> u8 { s.get() }",
     )?;
-    let source =
-        format!("use stage; {record} block top(clk, s: S) -> u8 {{ let y = stage::read(s); y }}");
+    let options = search_paths(&[dir.path()]);
+    let source = format!(
+        "use stage; {PUBLIC_GET} block top(clk, s: S) -> u8 {{ let y = stage::read(s); y }}"
+    );
     check_source_with_options(&source, &options)?;
     let private = source.replace("pub fn", "fn");
     let error = check_source_with_options(&private, &options).unwrap_err();
@@ -236,25 +254,20 @@ impl Counter {
 }
 "#,
     )?;
-    let paths = [dir.path()];
-    let options = search_paths(&paths);
+    let options = search_paths(&[dir.path()]);
     let checked = check_source_with_options(
         "use counter::Counter; const N = Counter { n: u8:4 }.next().n;",
         &options,
     )?;
     assert_eq!(checked.constants()[0].value, IrValue::make_ubits(8, 5)?);
-    assert!(
-        check_source_with_options(
-            "use counter; fn f(c: counter::Counter) -> u8 { c.increment() }",
-            &options,
-        )
-        .is_err()
-    );
+    let private = "use counter; fn f(c: counter::Counter) -> u8 { c.increment() }";
+    let error = check_source_with_options(private, &options).unwrap_err();
+    assert!(error.contains("method 'increment' is private"), "{error}");
     Ok(())
 }
 
 #[test]
-fn methods_require_a_struct_receiver_and_a_pure_function_body() {
+fn parser_rejects_invalid_impl_targets_and_method_syntax() {
     for invalid in [
         "impl Unknown { fn f(self) {} }",
         "type Alias = S; impl Alias { fn f(self) {} }",
@@ -266,7 +279,16 @@ fn methods_require_a_struct_receiver_and_a_pure_function_body() {
         "impl S { fn f(self: S) {} }",
         "impl S { fn f(self) { self.x = u8:0; } }",
         "impl S { fn f(self) { reg q: u8; } }",
-        "impl S { fn f(self) { let q = child(); } }",
+    ] {
+        let source = format!("struct S {{ x: u8 }} {invalid}");
+        assert!(parse_module(&source).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn checker_rejects_invalid_method_definitions_and_calls() -> Result<(), String> {
+    for invalid in [
+        "block child(clk) -> u8 { u8:0 } impl S { fn f(self) { let q = child(); } }",
         "impl S { fn f(self) { self.f() } }",
         "impl S { fn f(self) {} fn f(self) {} }",
         "fn f(s: S) {} fn g(s: S) { s.f() }",
@@ -274,12 +296,8 @@ fn methods_require_a_struct_receiver_and_a_pure_function_body() {
         "impl S { fn f(self) {} } fn g(s: S) { s.f(true) }",
         "impl S { fn f(self, x: u8) {} } fn g(s: S) { s.f(u16:0) }",
     ] {
-        let source = format!("struct S {{ x: u8 }} block child(clk) -> u8 {{ u8:0 }} {invalid}");
-        assert!(
-            parse_module(&source)
-                .and_then(|m| check_module(&m))
-                .is_err(),
-            "{invalid}"
-        );
+        let module = parse_module(&format!("struct S {{ x: u8 }} {invalid}"))?;
+        assert!(check_module(&module).is_err(), "{invalid}");
     }
+    Ok(())
 }

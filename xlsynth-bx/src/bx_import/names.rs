@@ -202,7 +202,7 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
             }
         }
         if let Some(target) = def.receiver_type() {
-            scope.bind_record("Self", Local::TypeAlias, scope.record_type(target));
+            scope.bind_record("Self", Local::TypeAlias, names.receivers.get(target));
         }
         let params = scope.params(&def.params, Local::Lexical)?;
         let result = scope.ty(&def.result)?;
@@ -313,7 +313,7 @@ fn qualify_block(
 /// Resolve local callees in an unlinked, uninstantiated block template whose
 /// possible child names overlap data binders.
 pub(crate) struct UnlinkedBlockScope<'m> {
-    names: Names,
+    names: Names<'m>,
     hardware_callees: BTreeSet<&'m str>,
 }
 
@@ -381,7 +381,7 @@ struct LocalBinding<'a> {
 
 /// Local binders hide module names until the end of their lexical scope.
 struct Scope<'a> {
-    names: &'a Names,
+    names: &'a Names<'a>,
     at: Option<usize>,
     value_at: Option<usize>,
     /// Source declaration whose selected references are being verified.
@@ -401,7 +401,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(names: &'a Names, at: Option<usize>, owner: &'a str) -> Self {
+    fn new(names: &'a Names<'a>, at: Option<usize>, owner: &'a str) -> Self {
         Self {
             names,
             at,
@@ -431,7 +431,7 @@ impl<'a> Scope<'a> {
             self.formals.insert(name.to_owned());
         }
         let binding = LocalBinding { kind, record };
-        if (name != "_" || matches!(binding.kind, Local::Hardware | Local::TypeAlias))
+        if (name != "_" || matches!(kind, Local::Hardware | Local::TypeAlias))
             && self.locals.get(name) != Some(&binding)
         {
             let previous = self.locals.insert(name.to_owned(), binding);
@@ -440,26 +440,28 @@ impl<'a> Scope<'a> {
     }
 
     /// Only local structs have method positions in this source file.
-    fn record_type(&self, name: &str) -> Option<&'a str> {
-        let order = self.names.order.as_ref()?;
+    fn record_type(&self, ty: &Type) -> Option<&'a str> {
+        self.names.order.as_ref()?;
+        let name = ty.constructor_head()?;
         match self.locals.get(name) {
             Some(binding) if binding.kind == Local::TypeAlias => binding.record,
             Some(_) => None,
-            None => order.receivers.get(name),
+            None => self.names.receivers.get(name),
         }
     }
 
     fn receiver(&self, expr: &Expr) -> Option<&'a str> {
-        let receivers = &self.names.order.as_ref()?.receivers;
-        receivers.receiver(expr, &|name| match self.locals.get(name) {
-            Some(binding) => binding.record,
-            None => receivers.get(name),
-        })
+        self.names.order.as_ref()?;
+        self.names
+            .receivers
+            .receiver(expr, |name| match self.locals.get(name) {
+                Some(binding) => binding.record,
+                None => self.names.receivers.get(name),
+            })
     }
 
     fn binding_record(&self, ty: Option<&Type>, value: &Expr) -> Option<&'a str> {
-        ty.and_then(Type::constructor_head)
-            .and_then(|name| self.record_type(name))
+        ty.and_then(|ty| self.record_type(ty))
             .or_else(|| self.receiver(value))
     }
 
@@ -784,10 +786,7 @@ impl<'a> Scope<'a> {
         params
             .iter()
             .map(|p| {
-                let record =
-                    p.ty.constructor_head()
-                        .and_then(|name| self.record_type(name));
-                self.bind_record(&p.name, local, record);
+                self.bind_record(&p.name, local, self.record_type(&p.ty));
                 self.param(p)
             })
             .collect()
@@ -856,9 +855,10 @@ impl<'a> Scope<'a> {
                 let kind = match &stmt.kind {
                     TestStmtKind::Property(value) => TestStmtKind::Property(self.expr(value)?),
                     TestStmtKind::Reg { name, ty, init } => {
+                        let record = self.record_type(ty);
                         let ty = self.ty(ty)?;
                         let init = init.as_ref().map(|e| self.expr(e)).transpose()?;
-                        self.bind(name);
+                        self.bind_record(name, Local::Lexical, record);
                         TestStmtKind::Reg {
                             name: name.clone(),
                             ty,
@@ -1005,9 +1005,7 @@ impl<'a> Scope<'a> {
                 position: *position,
             },
             Stmt::Reg { name, ty, reset } => {
-                let record = ty
-                    .constructor_head()
-                    .and_then(|name| self.record_type(name));
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
                 self.bind_record(name, local, record);
                 Stmt::Reg {
@@ -1042,9 +1040,7 @@ impl<'a> Scope<'a> {
             }
             Stmt::LetPattern(binding) => Stmt::LetPattern(self.binding(binding)?),
             Stmt::Wire { name, ty } => {
-                let record = ty
-                    .constructor_head()
-                    .and_then(|name| self.record_type(name));
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
                 self.bind_record(name, local, record);
                 Stmt::Wire {
@@ -1236,10 +1232,7 @@ impl<'a> Scope<'a> {
                             }
                             ScopeStatement::TypeAlias(alias) => {
                                 let ty = scope.ty(&alias.ty)?;
-                                let record = alias
-                                    .ty
-                                    .constructor_head()
-                                    .and_then(|name| scope.record_type(name));
+                                let record = scope.record_type(&alias.ty);
                                 scope.bind_record(&alias.name, Local::TypeAlias, record);
                                 Ok(ScopeStatement::TypeAlias(TypeAlias {
                                     name: alias.name.clone(),

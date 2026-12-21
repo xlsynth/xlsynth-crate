@@ -8,14 +8,13 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{BxUse, Names, qualified};
-use crate::ast::{Module, ReceiverTypes};
+use crate::ast::Module;
 use crate::check::CheckFailure;
 use crate::dslx_import::ImportResolver;
 
 /// Declarations in one source file and its candidate forward references in
 /// source order.
 pub(crate) struct DeclarationOrder {
-    pub(super) receivers: ReceiverTypes,
     references: RefCell<BTreeMap<usize, DeclarationReferences>>,
     library: Option<(String, PathBuf)>,
 }
@@ -46,7 +45,6 @@ impl DeclarationOrder {
             return Err("require_define_before_use needs a declaration_order containing each declaration and use binding once".into());
         }
         Ok(Self {
-            receivers: ReceiverTypes::new(module),
             references: RefCell::default(),
             library: library.map(|source| (source.subject.clone(), source.path.clone())),
         })

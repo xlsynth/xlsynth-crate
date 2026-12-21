@@ -18,6 +18,7 @@ use crate::ast::{
     Module, Param, SourceNode, SourcePosition, SourceSpan, StatementOrigin, Stmt, StructArgument,
     StructDef, StructLiteralArgs, StructSplat, Type, UnaryOp, WidthSliceType,
 };
+use crate::bx_import::library_subject;
 use crate::dslx_import::ImportResolver;
 use crate::import_structs::{CapturedSources, ImportBackend, TypeCapture};
 use crate::infer_literal::{
@@ -7038,20 +7039,19 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             ));
         };
         let callee = Function::method_name(record, name);
-        let caller = self
-            .warning_owner
-            .and_then(crate::bx_import::library_item)
-            .map(|(m, _)| m);
-        let owner = crate::bx_import::library_item(record).map(|(m, _)| m);
-        let position = if self.decls.ordered_modules.contains(&caller) {
-            self.function_position.or(self.block_position)
-        } else {
-            self.function_position
-        };
-        // A generic caller can receive a type from a different module.
-        // Sibling modules' positions depend on import traversal order.
-        if owner == caller && !self.decls.visible(&callee, position) {
-            return Err(format!("method '{callee}' is declared later in the module"));
+        let caller = self.warning_owner.and_then(library_subject);
+        let owner = library_subject(record);
+        // A generic caller can receive a type from another module. Only
+        // declarations in the same source file have a meaningful order.
+        if owner == caller {
+            let position = if self.decls.ordered_modules.contains(&caller) {
+                self.function_position.or(self.block_position)
+            } else {
+                self.function_position
+            };
+            if !self.decls.visible(&callee, position) {
+                return Err(format!("method '{callee}' is declared later in the module"));
+            }
         }
         let f = self
             .decls
@@ -7215,7 +7215,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         // BX block-to-extern calls use their declared port width as context.
         // Restore the outer argument's rules after checking a nested call.
         let dslx_arguments = f.local || self.kind == BodyKind::Function;
-        let params = &f.params[usize::from(receiver.is_some())..];
+        let params = if receiver.is_some() {
+            &f.params[1..]
+        } else {
+            &f.params
+        };
         let mut args = self.call_arguments(
             callee,
             args,

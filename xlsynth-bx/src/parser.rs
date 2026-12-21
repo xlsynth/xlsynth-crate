@@ -721,8 +721,6 @@ struct Parser<'s> {
     instance_names: Option<HashSet<String>>,
     /// A function body and its nested scopes accept compile-time declarations.
     in_function_body: bool,
-    /// The concrete struct denoted by `Self` in a method.
-    impl_target: Option<&'s str>,
     /// Pure operands such as counted-loop iterables and map inputs permit
     /// lexical value scopes while keeping the enclosing identifier dialect.
     expression_grammar: ExpressionGrammar,
@@ -1178,7 +1176,6 @@ impl<'s> Parser<'s> {
             forward_callables: false,
             instance_names: None,
             in_function_body: false,
-            impl_target: None,
             expression_grammar: ExpressionGrammar::Block,
             block_map_shadowed: false,
             forward_map_import: false,
@@ -1729,7 +1726,7 @@ impl<'s> Parser<'s> {
             {
                 return Err(self.error("expected a block definition after #[allow(...)]"));
             } else if self.eat("fn") {
-                self.add_function(public, &mut module)?;
+                self.add_function(&mut module, public, None)?;
             } else if self.eat("const") {
                 self.value_context = ValueContext::DslxItem;
                 let (constant, _) = self.with_name_scope(|p| p.const_def(public))?;
@@ -1769,14 +1766,7 @@ impl<'s> Parser<'s> {
                 if !allowed_warnings.is_empty() {
                     return Err(self.error("an impl block cannot have a warning allowance"));
                 }
-                let target = self.peek(0);
-                if !concrete_structs.contains(target) {
-                    return Err(self.error(&format!(
-                        "impl target '{target}' must be a non-parametric struct declared earlier in this module"
-                    )));
-                }
-                self.pos += 1;
-                self.impl_block(target, &mut module)?;
+                self.impl_block(&mut module, &concrete_structs)?;
                 self.record_item(start, false);
                 continue;
             } else if self.eat("prove_validity!") {
@@ -1867,12 +1857,7 @@ impl<'s> Parser<'s> {
                     .declaration_allowances
                     .insert(name.clone(), allowed_warnings);
             }
-            if !self.overwritten_literal_types.is_empty() {
-                module.overwritten_literal_types.insert(
-                    module.declaration_order[first_declaration].clone(),
-                    std::mem::take(&mut self.overwritten_literal_types),
-                );
-            }
+            self.record_overwritten_types(&mut module, first_declaration);
             if is_const_assert {
                 continue;
             }
@@ -2148,7 +2133,8 @@ impl<'s> Parser<'s> {
 
     /// `Self` is a type in scope throughout a method, including its signature.
     fn path_head(&mut self) -> Result<String, String> {
-        if self.impl_target.is_some() && self.eat("Self") {
+        if self.peek(0) == "Self" && self.visible_name("Self") == Some(NameKind::LocalType) {
+            self.pos += 1;
             return Ok("Self".into());
         }
         self.take_identifier(is_value_identifier)
@@ -2385,30 +2371,51 @@ impl<'s> Parser<'s> {
         ))
     }
 
+    /// Attribute discarded literal types to their declaration, including
+    /// individual methods inside the same impl.
+    fn record_overwritten_types(&mut self, module: &mut Module, index: usize) {
+        if !self.overwritten_literal_types.is_empty() {
+            module.overwritten_literal_types.insert(
+                module.declaration_order[index].clone(),
+                std::mem::take(&mut self.overwritten_literal_types),
+            );
+        }
+    }
+
     /// Each method occupies its own position in declaration order.
-    fn impl_block(&mut self, target: &'s str, module: &mut Module) -> Result<(), String> {
+    fn impl_block(
+        &mut self,
+        module: &mut Module,
+        concrete_structs: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let target = self.peek(0);
+        if !concrete_structs.contains(target) {
+            return Err(self.error(&format!(
+                "impl target '{target}' must be a non-parametric struct declared earlier in this module"
+            )));
+        }
+        self.pos += 1;
         self.expect("{")?;
-        self.impl_target = Some(target);
         while !self.eat("}") {
             let public = self.eat("pub");
             self.expect("fn")?;
-            self.add_function(public, module)?;
+            let index = module.declaration_order.len();
+            self.add_function(module, public, Some(target))?;
+            self.record_overwritten_types(module, index);
         }
-        self.impl_target = None;
         Ok(())
     }
 
     /// Parse a free function or method with DSLX value and scope rules.
-    fn add_function(&mut self, public: bool, module: &mut Module) -> Result<(), String> {
+    fn add_function(
+        &mut self,
+        module: &mut Module,
+        public: bool,
+        target: Option<&str>,
+    ) -> Result<(), String> {
         self.value_context = ValueContext::DslxItem;
-        let function = self.with_name_scope(|p| p.function(public))?;
+        let function = self.with_name_scope(|p| p.function(public, target))?;
         self.value_context = ValueContext::Block;
-        if !self.overwritten_literal_types.is_empty() {
-            module.overwritten_literal_types.insert(
-                function.name.clone(),
-                std::mem::take(&mut self.overwritten_literal_types),
-            );
-        }
         module.declaration_order.push(function.name.clone());
         module.functions.push(function);
         Ok(())
@@ -2416,8 +2423,8 @@ impl<'s> Parser<'s> {
 
     /// Parse pure local lets and a trailing value. A body ending in a
     /// semicolon or an empty body returns unit, as in DSLX.
-    fn function(&mut self, public: bool) -> Result<Function, String> {
-        let name = if let Some(target) = self.impl_target {
+    fn function(&mut self, public: bool, target: Option<&str>) -> Result<Function, String> {
+        let name = if let Some(target) = target {
             if self.peek(0) == "to_bits" {
                 return Err(self.error("to_bits is reserved for #[derive(ToBits)]"));
             }
@@ -2466,7 +2473,7 @@ impl<'s> Parser<'s> {
         }
         self.forward_function_types.clear();
         self.expect("(")?;
-        let params = if let Some(target) = self.impl_target {
+        let params = if let Some(target) = target {
             self.expect("self")?;
             self.bind_local_name("self");
             self.bind_local("Self", NameKind::LocalType);
