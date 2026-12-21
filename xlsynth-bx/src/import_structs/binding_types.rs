@@ -14,7 +14,7 @@ use crate::ast::Type;
 use crate::dslx_import::{ProbeCapture, SignatureInputs, TypeWitness};
 use crate::parser::outline::argument_identity;
 use crate::parser::source_bytes::decode_dslx_source;
-use crate::parser::{dslx_tokens, parse_value_type};
+use crate::parser::{dslx_tokens, fixed_width, parse_value_type};
 use crate::typed::BoundParametricArgument;
 use crate::{OutlineFunctionParametric, OutlineShape, OutlineType};
 
@@ -352,6 +352,14 @@ impl ImportedStructs {
         };
         if matches!(position, FunctionAnnotation::Binding(_)) && annotation.syntax == "type" {
             return Ok(FunctionAnnotationPlan::TypeFormal);
+        }
+        // Written keywords like u32 are concrete, but parse_value_type expects
+        // the type checker's display spelling (uN[32]).
+        if let Some(width) = fixed_width(&annotation.syntax) {
+            return Ok(FunctionAnnotationPlan::Concrete(Type::Bits {
+                signed: annotation.syntax.starts_with('s'),
+                width,
+            }));
         }
         if let Ok(ty) = parse_value_type(&annotation.syntax) {
             return Ok(FunctionAnnotationPlan::Concrete(ty));

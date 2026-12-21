@@ -14,8 +14,8 @@ use tempfile::tempdir;
 use xlsynth::dslx::{ImportData, parse_and_typecheck};
 use xlsynth_bx::ast::Type;
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, check_module_with_options, check_source_with_options,
-    compile_with_options, empty_package, lower_module, parse_module,
+    CompilationSession, ImportOptions, ResetBehavior, check_module_with_options,
+    check_source_with_options, compile_with_options, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block2fn::combinational_block_to_fn;
@@ -1216,6 +1216,81 @@ fn invalid_explicit_import_arguments_are_rejected_for_direct_and_mapped_calls()
             assert_import_rejected("logic", &call, result, &options);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn fixed_width_native_annotations_preserve_signedness_and_specialization_checks()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "ops.x",
+        r#"
+pub fn increase<K: u1>(x: u64) -> u64 {
+    const_assert!(K == u1:1);
+    x + (K as u64)
+}
+pub fn offset<K: s1>(x: s64) -> s64 { x + (K as s64) }
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    let source = r#"use ops;
+#[allow(combinational_block)]
+block sample(x: u8) -> (u64, s64) {
+    let a = ops::increase<1>(x as u64);
+    let b = ops::offset<s1:-1>(x as s64);
+    (a, b)
+}"#;
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    session.compile(source, empty_package("test"), reset)?;
+    let package = session.compile(source, empty_package("test"), reset)?;
+    // Once the ordinary and inference contexts are warm, these annotations
+    // should require no isolated typechecking snapshots.
+    let stats = session.last_import_stats();
+    assert!(stats.inference_probes > 0);
+    assert_eq!(stats.native_contexts, 0);
+    assert_eq!(
+        run_block(&package, 2)?,
+        IrValue::parse_typed("(bits[64]:3, bits[64]:1)")?
+    );
+    // The signature accepts zero, but the specialized DSLX body rejects it.
+    assert_import_rejected("ops", "ops::increase<0>(x as u64)", "u64", &options);
+    Ok(())
+}
+
+#[test]
+fn native_annotation_names_outside_the_keyword_set_resolve_as_declared()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "ops.x",
+        r#"
+type u65 = u3;
+pub enum s128 : u8 { MAX = 255 }
+type u032 = u5;
+pub fn mix<N: u32, K: u65>(x: s128, y: u032) -> (uN[N], u032) {
+    (((x as u8) as uN[N]) + (K as uN[N]), y)
+}
+"#,
+    )?;
+    let package = compile_with_options(
+        r#"use ops;
+#[allow(combinational_block)]
+block sample(x: u8) -> (u9, u5) {
+    let pair = ops::mix<9, 3>(ops::s128::MAX, x as u5);
+    pair
+}"#,
+        empty_package("test"),
+        ResetBehavior::default(),
+        &search_paths(&[root.path()]),
+    )?;
+    assert_eq!(
+        run_block(&package, 255)?,
+        IrValue::parse_typed("(bits[9]:258, bits[5]:31)")?
+    );
     Ok(())
 }
 
