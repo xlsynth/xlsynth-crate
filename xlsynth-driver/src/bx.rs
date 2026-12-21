@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{self, Write};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,90 @@ use crate::common::{
 use crate::mapped_netlist_output::{output_paths_alias, path_aliases_stream};
 use crate::toolchain_config::{ToolchainConfig, get_dslx_search_paths, get_dslx_stdlib_path};
 use crate::{g8r2gv, ir2gates};
+
+/// Format one module to stdout, or check or update a set of files.
+pub fn bx_fmt_command() -> Command {
+    Command::new("bx-fmt")
+        .about("Format BX source without loading imports")
+        .arg(
+            Arg::new("files")
+                .value_name("FILE")
+                .num_args(1..)
+                .required(true)
+                .value_parser(value_parser!(PathBuf))
+                .help("BX file paths, or - to read a single module from stdin"),
+        )
+        .arg(
+            Arg::new("check")
+                .long("check")
+                .action(ArgAction::SetTrue)
+                .conflicts_with("in-place")
+                .help("Fail if any input would change, without writing files"),
+        )
+        .arg(
+            Arg::new("in-place")
+                .long("in-place")
+                .action(ArgAction::SetTrue)
+                .help("Replace changed files instead of printing to stdout"),
+        )
+}
+
+/// Validate the entire batch before replacing any files.
+pub fn bx_fmt(matches: &ArgMatches) -> Result<()> {
+    let files = matches
+        .get_many::<PathBuf>("files")
+        .expect("required by clap");
+    let check = matches.get_flag("check");
+    let in_place = matches.get_flag("in-place");
+    let single = files.len() == 1;
+    if !single && !check && !in_place {
+        bail!("multiple files require --check or --in-place");
+    }
+    let mut changes = Vec::new();
+    for path in files {
+        let source = if path == Path::new("-") {
+            if in_place || !single {
+                bail!("stdin requires a single input and cannot be used with --in-place");
+            }
+            io::read_to_string(io::stdin().lock()).context("reading stdin")?
+        } else {
+            fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+        };
+        let formatted = xlsynth_bx::format_module(&source)
+            .map_err(|err| anyhow!("{}: {err}", path.display()))?;
+        if !check && !in_place {
+            write_stdout(&formatted);
+        } else if source != formatted {
+            changes.push((path, formatted));
+        }
+    }
+    if check && !changes.is_empty() {
+        let paths = changes
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect::<Vec<_>>();
+        bail!("would reformat {}", paths.join(", "));
+    }
+    for (path, formatted) in changes {
+        replace_source(path, &formatted).with_context(|| format!("updating {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Write beside the resolved file so a short write leaves the original
+/// intact and formatting through a symlink preserves the link.
+fn replace_source(path: &Path, source: &str) -> Result<()> {
+    let target = path.canonicalize()?;
+    let metadata = target.metadata()?;
+    if !metadata.is_file() || metadata.permissions().readonly() {
+        bail!("expected a writable regular file");
+    }
+    let mut output = tempfile::NamedTempFile::new_in(target.parent().context("missing parent")?)?;
+    output.write_all(source.as_bytes())?;
+    output.as_file().set_permissions(metadata.permissions())?;
+    output.persist(target)?;
+    Ok(())
+}
 
 /// Defines the command for vendoring the driver's bundled BX and DSLX sources.
 pub fn export_bx_stdlib_command() -> Command {
