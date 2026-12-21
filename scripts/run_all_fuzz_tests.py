@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 
-"""Run all fuzz targets beneath xlsynth-crate.
+"""Run fuzz targets or the Rust tests in their workspaces.
 
-Builds each existing fuzz package and runs its targets for a short period of time.
-Requires Python 3.11 or newer.
+By default, build and run fuzz targets for a short period of time.
+Use --rust-tests-only to run ordinary Cargo tests. Requires Python 3.11+.
 
 Usage:
   python3 scripts/run_all_fuzz_tests.py
 
-  # Run the Rust tests in each fuzz workspace, as in CI:
-  python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys
+  # Reuse compatible workspace test artifacts as in the Ubuntu 24.04 job.
+  python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys --target-dir target
 
   # Override the default shared build directory (target/fuzz-ci):
   python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci

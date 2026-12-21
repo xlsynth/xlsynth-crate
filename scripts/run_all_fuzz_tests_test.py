@@ -117,9 +117,14 @@ class FuzzRunnerTest(unittest.TestCase):
         codegen = self.project(
             "codegen", ["native"], ["with-bitwuzla-system", "external-yosys"]
         )
+        workspace_target = self.root / "target"
         self.assertEqual(
             self.run_suite(
-                "--rust-tests-only", "--features", "with-bitwuzla-system,external-yosys"
+                "--rust-tests-only",
+                "--features",
+                "with-bitwuzla-system,external-yosys",
+                "--target-dir",
+                str(workspace_target),
             ),
             0,
         )
@@ -135,7 +140,7 @@ class FuzzRunnerTest(unittest.TestCase):
                     "--examples",
                     *features,
                     "--target-dir",
-                    str(self.output),
+                    str(workspace_target),
                 ]
                 for path, features in [
                     (gated, []),

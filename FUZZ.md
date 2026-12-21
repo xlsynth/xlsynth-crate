@@ -36,14 +36,16 @@ Explicit directed/exhaustive cases and adaptive/autocov inputs remain additional
 coverage, not replacements for this policy. Uniform-only statistical workloads
 and graph-literal generation keep their existing distributions.
 
-### Running the smoke suite
+### Running the Rust tests and the fuzz smoke suite
 
-Each `*/fuzz` package has its own Cargo workspace. CI runs the ordinary Rust
-tests in all of them before fuzzing. You can run this step on its own with
+Each `*/fuzz` package has its own Cargo workspace. The Ubuntu 24.04 job runs
+the Rust tests in these packages after the main workspace tests. They share
+`target/` so Cargo can reuse compatible builds. Both runner modes require
 Python 3.11+.
 
 ```shell
-python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys
+python3 scripts/run_all_fuzz_tests.py --rust-tests-only \
+  --features with-bitwuzla-system,external-yosys --target-dir target
 ```
 
 This runs library, integration, and example tests even in packages whose fuzz
@@ -51,16 +53,16 @@ targets are all disabled. Cargo skips ignored tests by default. The
 `external-yosys` feature lets the codegen preflight tests check startup errors
 in the mapping binaries without running a mapping campaign.
 
-The mutation smoke runs also require cargo-fuzz.
+The separate Fuzz Smoke Test job uses the runner's default mode. It requires
+cargo-fuzz and keeps its instrumented builds in `target/fuzz-ci`.
 
 ```shell
 python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci
 ```
 
-The runner builds each existing fuzz package once, sequentially, using a shared
-`target/fuzz-ci` output directory. Cargo reuses compatible dependencies across
-packages. There is no generated package or workspace; each package retains its
-own manifest and lockfile, and individual `cargo fuzz` commands are unchanged.
+The runner builds fuzz packages sequentially so Cargo can reuse compatible
+dependencies across packages. Each package retains its own manifest and
+lockfile, and individual `cargo fuzz` commands are unchanged.
 
 `--features` selects common features (default: `with-bitwuzla-system`), forwarded
 to each fuzz package that declares them. A package's prebuild and subsequent runs
@@ -76,8 +78,8 @@ across packages; the runner checks this before any builds. Corpora and crash
 artifacts stay in each original fuzz package's `corpus/` and `artifacts/`
 directories, separate from the build cache.
 
-Each CI run starts with an empty `target/fuzz-ci`. The smoke job pins its Rust
-nightly and restores the most recent sccache archive available for that
+The smoke job starts with an empty `target/fuzz-ci`. It pins its Rust nightly
+and restores the most recent sccache archive available for that
 toolchain and runner platform. A fresh checkout can reuse compilations whose
 inputs match even when Cargo sees new source timestamps. Successful `main`
 runs save the updated compiler cache for subsequent pushes and pull requests.
@@ -834,9 +836,8 @@ solver inconclusives do not count as proofs. See the
 coverage validation commands.
 Scalar families cover reductions and literal equality/unsigned comparisons. The
 audit requires proved real-cost acceptance in PIR-only mode for each family and
-priority direction, and checks width/wrap/sentinel/sharing controls. The Fuzz
-Smoke Test job validates the deterministic matrix in the fuzz crate's Rust
-tests before starting mutation.
+priority direction, and checks width/wrap/sentinel/sharing controls. The Ubuntu
+24.04 job validates the deterministic matrix in the fuzz crate's Rust tests.
 
 The existing target also runs a bounded scalar-bit proof matrix during
 initialization, before random mutation, with no additional binary or CI step.
