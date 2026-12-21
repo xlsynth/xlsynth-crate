@@ -69,6 +69,50 @@ END DESIGN"#,
 }
 
 #[test]
+fn fixed_components_reject_overlapping_footprints() {
+    for (first, second) in [
+        // Identical footprints outside the rows are invisible to the site mask.
+        ("BUF1 + FIXED ( -100 0 ) N", "BUF1 + FIXED ( -100 0 ) N"),
+        // Rotating the first cell makes the intersection one DBU on each axis.
+        ("BUF1 + FIXED ( 0 0 ) W", "BUF1 + COVER ( 199 99 ) N"),
+        // A larger cell completely contains the rotated one.
+        ("BUF4 + FIXED ( 0 0 ) N", "BUF1 + FIXED ( 0 50 ) FE"),
+    ] {
+        let def = DEF.replace(
+            "END DESIGN",
+            &format!("COMPONENTS 2 ; - a {first} ; - b {second} ; END COMPONENTS END DESIGN"),
+        );
+        let err = inputs(&def, 1.).unwrap_err();
+        assert_eq!(err.to_string(), "fixed components a and b overlap", "{def}");
+    }
+}
+
+#[test]
+fn fixed_components_allow_touching_edges_and_overlapping_halos() -> Result<()> {
+    // a and b touch inside a site. c touches a from above. Only the halos
+    // of b and d overlap, and the blockage covers part of a.
+    let def = DEF.replace(
+        "END DESIGN",
+        r#"
+COMPONENTS 4 ;
+- a BUF1 + FIXED ( 50 0 ) N ;
+- b BUF1 + FIXED ( 150 0 ) N + HALO 0 0 75 0 ;
+- c BUF1 + FIXED ( 50 200 ) FS ;
+- d BUF1 + COVER ( 350 0 ) N + HALO 75 0 0 0 ;
+END COMPONENTS
+BLOCKAGES 1 ;
+- PLACEMENT RECT ( 50 0 ) ( 100 100 ) ;
+END BLOCKAGES
+END DESIGN"#,
+    );
+    assert_eq!(
+        inputs(&def, 1.)?.grid.capacity(),
+        [[500., 0., 800., 200.], [200., 200., 800., 400.]]
+    );
+    Ok(())
+}
+
+#[test]
 fn grid_rejects_out_of_range_origins_without_overflow() -> Result<()> {
     let input = inputs(DEF, 1.)?;
     let cell = input.grid.footprint(&input.geometry.masters["BUF1"])?;
@@ -90,6 +134,7 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
     for (class, name) in ["BUF1", "BUF2"].into_iter().enumerate() {
         let geometry = input.geometry.masters.remove(name).expect("test master");
         shapes.push(Some(Shape {
+            name: name.into(),
             footprint: Some(grid.footprint(&geometry)?),
             geometry,
             class,
@@ -119,6 +164,13 @@ fn layout_with_rows(min_run: usize, clearance: usize, rows: [&str; 2]) -> Result
     let moves: Vec<_> = poses.iter().copied().enumerate().collect();
     let layout = Layout::new(&grid, poses);
     let mut design = Placement {
+        units: input.fp.units,
+        ff_per_um: input.ff_per_um,
+        unit_ff: 1.,
+        port_bits: 0,
+        wires: Vec::new(),
+        wire_caps: Vec::new(),
+
         grid,
         shapes,
         instances,
