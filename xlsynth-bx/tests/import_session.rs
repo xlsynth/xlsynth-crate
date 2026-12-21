@@ -269,6 +269,53 @@ fn native_specializations_stay_local_to_each_caller() -> Result<(), Box<dyn Erro
 }
 
 #[test]
+fn private_aggregate_members_do_not_invalidate_overlapping_imports() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let library = r#"struct Hidden { data: u8 }
+enum Mode: u2 { Off = 0, On = 3 }
+pub type Pair = (Hidden, Mode);
+pub struct Word { data: u8 }
+pub fn add<P: Pair>(x: u8) -> u8 { x + P.0.data + (P.1 as u8) }"#;
+    for module in ["alpha", "zed"] {
+        fs::write(dir.path().join(format!("{module}.x")), library)?;
+    }
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    let reset = ResetBehavior::default();
+    // Adding a lexically earlier module used to renumber the private type
+    // witnesses in zed.x. Both the ordinary and inference contexts can stay
+    // warm even though each graph has different nominal declarations.
+    for (i, with_alpha) in [false, true, false, true].into_iter().enumerate() {
+        let (extra_use, input) = if with_alpha {
+            ("use alpha;", "alpha::add<{zero!<alpha::Pair>()}>(x)")
+        } else {
+            ("", "x")
+        };
+        let source = format!(
+            r#"use zed;
+{extra_use}
+fn bias() -> u8 {{
+    let n = 1;
+    let word = zed::Word {{ data: n }};
+    word.data
+}}
+pub block Pipe(clk, x: u8) -> u8 {{
+    reg q: u8 = 0;
+    q := zed::add<{{all_ones!<zed::Pair>()}}>({input}) + bias();
+    q
+}}"#
+        );
+        let expected = compile_with_options(&source, empty_package("p"), reset, &options)?;
+        let actual = session.compile(&source, empty_package("p"), reset)?;
+        assert_eq!(actual.to_string(), expected.to_string());
+        let stats = session.last_import_stats();
+        assert!(stats.inference_probes > 0);
+        assert_eq!(stats.native_contexts, if i == 0 { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[test]
 fn a_new_root_cannot_see_a_previous_graphs_private_type_witness() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(
