@@ -834,9 +834,9 @@ solver inconclusives do not count as proofs. See the
 coverage validation commands.
 Scalar families cover reductions and literal equality/unsigned comparisons. The
 audit requires proved real-cost acceptance in PIR-only mode for each family and
-priority direction, and checks width/wrap/sentinel/sharing controls. CI's Fuzz Smoke
-Test job requires this standalone audit to pass before the short mutation smoke
-test and retains the coverage counts in its log.
+priority direction, and checks width/wrap/sentinel/sharing controls. The Fuzz
+Smoke Test job validates the deterministic matrix in the fuzz crate's Rust
+tests before starting mutation.
 
 The existing target also runs a bounded scalar-bit proof matrix during
 initialization, before random mutation, with no additional binary or CI step.
