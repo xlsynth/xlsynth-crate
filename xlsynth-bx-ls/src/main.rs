@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! BX diagnostics over the Language Server Protocol's stdio transport.
+//! BX diagnostics and navigation over the Language Server Protocol's stdio
+//! transport.
 
 mod workspace;
 
@@ -42,6 +43,11 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
         json!({
             "capabilities": {
                 "positionEncoding": "utf-16",
+                "definitionProvider": true,
+                "typeDefinitionProvider": true,
+                "hoverProvider": true,
+                "referencesProvider": true,
+                "documentSymbolProvider": true,
                 "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": false } },
                 "textDocumentSync": { "openClose": true, "change": 1, "save": true }
             },
@@ -76,11 +82,7 @@ fn serve(connection: &Connection) -> Result<(), Box<dyn Error>> {
                     shutdown = true;
                     Response::new_ok(request.id, ())
                 } else {
-                    Response::new_err(
-                        request.id,
-                        ErrorCode::MethodNotFound as i32,
-                        format!("Unsupported method '{}'", request.method),
-                    )
+                    workspace.navigation(request)
                 };
                 connection.sender.send(response.into())?;
             }

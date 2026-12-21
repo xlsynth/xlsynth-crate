@@ -241,6 +241,43 @@ pub(crate) fn dslx_tokens(source: &str) -> Result<Vec<Token<'_>>, String> {
     lex(source, Dialect::Dslx, None).map_err(String::from)
 }
 
+/// Read complete use trees even while a later expression is being edited.
+/// Keep the scanner's original offsets, excluding the synthetic EOF.
+pub(crate) fn editor_tokens(
+    source: &str,
+    dslx: bool,
+    uses: &mut Vec<UsePath>,
+) -> Result<Vec<SourceSpan>, String> {
+    let tokens = if dslx {
+        dslx_tokens(source)?
+    } else {
+        let mut parser = Parser::new(source, false).map_err(String::from)?;
+        while !parser.peek(0).is_empty() {
+            if parser.eat("use") {
+                let mut paths = Vec::new();
+                if parser
+                    .use_tree(&mut paths, Some(&mut BTreeSet::new()))
+                    .is_ok()
+                    && parser.eat(";")
+                {
+                    uses.extend(paths);
+                }
+            } else {
+                parser.pos += 1;
+            }
+        }
+        parser.tokens
+    };
+    Ok(tokens
+        .into_iter()
+        .filter(|t| !t.text.is_empty())
+        .map(|t| SourceSpan {
+            start: t.start,
+            end: t.start + t.text.len(),
+        })
+        .collect())
+}
+
 /// Tokenize a module, or a callback span using the lexical rules of a local
 /// function. Offsets always refer to the full source for diagnostics.
 fn lex(

@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod navigation;
+mod symbols;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, InitializeParams, Position,
@@ -19,6 +22,34 @@ use xlsynth_bx::{
 struct Settings {
     import_paths: Vec<PathBuf>,
     stdlib_path: Option<PathBuf>,
+}
+
+impl Settings {
+    /// Resolve client settings identically for diagnostics and navigation.
+    fn with_imports<T>(
+        &self,
+        folders: &[PathBuf],
+        path: &Path,
+        f: impl FnOnce(&ImportOptions<'_>) -> T,
+    ) -> T {
+        let base = folders
+            .iter()
+            .filter(|folder| path.starts_with(folder))
+            .max_by_key(|folder| folder.components().count())
+            .map(PathBuf::as_path)
+            .or_else(|| path.parent())
+            .unwrap_or(path);
+        let paths = self
+            .import_paths
+            .iter()
+            .map(|p| base.join(p))
+            .collect::<Vec<_>>();
+        let stdlib = self.stdlib_path.as_ref().map(|p| base.join(p));
+        f(&ImportOptions {
+            additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
+            dslx_stdlib_path: stdlib.as_deref(),
+        })
+    }
 }
 
 /// The editor's URI and version for a buffer, and the diagnostics it
@@ -141,26 +172,9 @@ impl Workspace {
             if !changed.contains(path) && doc.dependencies.is_disjoint(&changed) {
                 continue;
             }
-            let base = self
-                .folders
-                .iter()
-                .filter(|folder| path.starts_with(folder))
-                .max_by_key(|folder| folder.components().count())
-                .map(PathBuf::as_path)
-                .or_else(|| path.parent())
-                .unwrap_or(path);
-            let paths = self
-                .settings
-                .import_paths
-                .iter()
-                .map(|p| base.join(p))
-                .collect::<Vec<_>>();
-            let stdlib = self.settings.stdlib_path.as_ref().map(|p| base.join(p));
-            let options = ImportOptions {
-                additional_search_paths: paths.iter().map(PathBuf::as_path).collect(),
-                dslx_stdlib_path: stdlib.as_deref(),
-            };
-            let checked = check_editor_source(&self.texts[path], path, &options, &self.texts);
+            let checked = self.settings.with_imports(&self.folders, path, |options| {
+                check_editor_source(&self.texts[path], path, options, &self.texts)
+            });
             affected.extend(doc.diagnostics.keys().cloned());
             doc.diagnostics = render_diagnostics(checked.diagnostics, &self.texts);
             doc.dependencies = checked.dependencies;

@@ -338,8 +338,10 @@ impl<'a> DslxSourceLoader<'a> {
         self.locator.cache = Some(cache);
     }
 
-    pub(crate) fn has_dslx_file(&mut self, subject: &str) -> bool {
-        self.locator.lookup(subject).is_some()
+    pub(crate) fn dslx_file(&mut self, subject: &str) -> Option<&Path> {
+        self.locator
+            .lookup(subject)
+            .map(|source| source.physical.as_path())
     }
 
     /// Include unsaved BX files in lookup and record all dependencies probed.

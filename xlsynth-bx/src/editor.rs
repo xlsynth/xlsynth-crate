@@ -117,6 +117,51 @@ impl<'a> EditorFiles<'a> {
     }
 }
 
+/// Search the opened document's directory after configured roots.
+fn editor_options<'a>(path: &'a Path, options: &ImportOptions<'a>) -> ImportOptions<'a> {
+    let mut options = options.clone();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !options.additional_search_paths.contains(&parent)
+    {
+        options.additional_search_paths.push(parent);
+    }
+    options
+}
+
+/// The source file and optional member selected by a BX use leaf.
+pub struct EditorImport {
+    pub path: PathBuf,
+    pub member: Option<String>,
+}
+
+/// Significant token spans and resolved imports for source navigation.
+pub struct EditorIndex {
+    pub tokens: Vec<crate::ast::SourceSpan>,
+    pub imports: BTreeMap<String, EditorImport>,
+}
+
+/// Index a BX buffer or imported DSLX file without requiring a complete body.
+pub fn editor_index(
+    source: &str,
+    path: &Path,
+    options: &ImportOptions<'_>,
+    open_bx: &BTreeMap<PathBuf, String>,
+) -> Result<EditorIndex, String> {
+    let mut uses = Vec::new();
+    let tokens = crate::parser::editor_tokens(
+        source,
+        path.extension().is_some_and(|ext| ext == "x"),
+        &mut uses,
+    )?;
+    let imports = if uses.is_empty() {
+        BTreeMap::new()
+    } else {
+        let files = EditorFiles::new(path, source, open_bx);
+        bx_import::editor_imports(uses, &editor_options(path, options), &files)?
+    };
+    Ok(EditorIndex { tokens, imports })
+}
+
 /// Check a BX buffer with the same import precedence as the BX CLI. Import
 /// search includes the document's parent after the configured directories.
 /// Open BX files supply the current text even before their first save.
@@ -127,12 +172,7 @@ pub fn check_editor_source(
     open_bx: &BTreeMap<PathBuf, String>,
 ) -> EditorCheck {
     let files = EditorFiles::new(path, source, open_bx);
-    let mut options = options.clone();
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && !options.additional_search_paths.contains(&parent)
-    {
-        options.additional_search_paths.push(parent);
-    }
+    let options = editor_options(path, options);
     let result = bx_import::read_editor(source, &options, &files)
         .map_err(|error| {
             files

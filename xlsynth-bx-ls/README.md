@@ -6,6 +6,36 @@ an imported BX library rechecks its open dependents using the unsaved text.
 Closing the library restores the version on disk. Imported DSLX modules are
 read from disk.
 
+## Navigation and documentation
+
+Go to Definition, Go to Type Definition, Find References, Hover and Document
+Symbols use the current editor buffers. For example, hovering over `valid` in
+`p.valid` shows `valid: bool` and the field's documentation. Going to the type
+definition of `p` opens `Packet`.
+
+```bx
+/// One transfer.
+pub struct Packet {
+    /// True when the receiver can read the payload.
+    valid: bool,
+    payload: u8,
+}
+
+/// Check whether the receiver can read this transfer.
+pub fn readable(p: Packet) -> bool { p.valid }
+```
+
+Use `///` immediately above a declaration for Markdown documentation. A bare
+`///` separates paragraphs. Hovers also recognize standalone `/** ... */`
+comments where BX permits them and adjacent `//` comments in existing files.
+Leave a blank line to keep a comment separate from the declaration.
+
+Navigation uses BX tokens and import lookup so it can work while a body is
+incomplete. It follows named types, function return types and simple field
+accesses. It can miss fields whose receiver needs full type inference.
+For public declarations, Find References also searches unopened `.bx` files
+under workspace folders, skipping hidden entries, `target` and `node_modules`.
+
 ## Running the server
 
 Build the executable from the workspace and configure an LSP client to launch

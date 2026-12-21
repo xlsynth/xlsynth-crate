@@ -58,6 +58,15 @@ impl Editor {
             }),
         )?;
         let capabilities = &init.result.ok_or("missing initialize result")?["capabilities"];
+        for provider in [
+            "definitionProvider",
+            "typeDefinitionProvider",
+            "hoverProvider",
+            "referencesProvider",
+            "documentSymbolProvider",
+        ] {
+            assert_eq!(capabilities[provider], true, "{provider}");
+        }
         let sync = &capabilities["textDocumentSync"];
         if sync.is_object() {
             assert_eq!(sync["openClose"], true);
@@ -411,6 +420,238 @@ fn checking_an_open_library_and_its_importer_publishes_each_diagnostic_once() ->
             panic!("{report:?}")
         };
         assert_eq!(diagnostic.severity, Some(severity));
+    }
+    editor.shutdown()
+}
+
+/// Address a particular occurrence using LSP UTF-16 columns.
+fn cursor(uri: &Url, source: &str, needle: &str) -> Value {
+    let (before, _) = source.split_once(needle).expect("test occurrence");
+    let line = before.matches('\n').count();
+    let column = before.rsplit('\n').next().unwrap().encode_utf16().count();
+    json!({"textDocument":{"uri":uri},"position":{"line":line,"character":column}})
+}
+
+#[test]
+fn imported_docs_follow_the_receiver_and_unsaved_edits() -> TestResult {
+    let root = tempdir()?;
+    let folder = Url::from_directory_path(root.path()).unwrap();
+    fs::create_dir(root.path().join("lib"))?;
+    let lib = folder.join("lib/bus.bx")?;
+    let caller = folder.join("reader.bx")?;
+    let library = r#"//! Module notes.
+/// A **packet**.
+#[derive(ToBits)]
+pub struct Packet {
+  /// A sample is present.
+  ///
+  /// Read once.
+  valid: bool,
+}
+/// Pass through a packet.
+pub fn pass(p: Packet) -> Packet { p }
+"#;
+    fs::write(root.path().join("lib/bus.bx"), library)?;
+    let source = r#"use bus::{Packet, pass};
+struct Status {
+  // Queue state.
+  valid: bool,
+}
+fn read(p: Packet, s: Status) -> bool {
+  let q = pass(p);
+  q.valid && s.valid
+}
+"#;
+    let mut editor = Editor::start(&folder, json!({"importPaths":["lib"]}), false)?;
+    editor.open(&caller, 1, source)?;
+    let at = cursor(&caller, source, "valid &&");
+    let definition = editor
+        .request(3, "textDocument/definition", at.clone())?
+        .result
+        .unwrap();
+    assert_eq!(
+        definition,
+        json!({"uri":lib,"range":Range::new(Position::new(7,2),Position::new(7,7))})
+    );
+    let ty = editor
+        .request(
+            4,
+            "textDocument/typeDefinition",
+            cursor(&caller, source, "q.valid"),
+        )?
+        .result
+        .unwrap();
+    assert_eq!(ty["uri"], json!(lib));
+    assert_eq!(ty["range"]["start"], json!(Position::new(3, 11)));
+    for (needle, expected) in [
+        (
+            "Packet, pass",
+            "```bx\npub struct Packet\n```\n\nA **packet**.",
+        ),
+        (
+            "pass(p)",
+            "```bx\npub fn pass(p: Packet) -> Packet\n```\n\nPass through a packet.",
+        ),
+        (
+            "valid &&",
+            "```bx\nvalid: bool\n```\n\nA sample is present.\n\nRead once.",
+        ),
+        ("valid\n}", "```bx\nvalid: bool\n```\n\nQueue state."),
+    ] {
+        let hover = editor
+            .request(5, "textDocument/hover", cursor(&caller, source, needle))?
+            .result
+            .unwrap();
+        assert_eq!(
+            hover["contents"],
+            json!({"kind":"markdown","value":expected}),
+            "{needle}"
+        );
+    }
+    editor.open(&lib, 1, library)?;
+    editor.change(
+        &lib,
+        2,
+        &library.replace("A sample is present.", "New description."),
+    )?;
+    let hover = editor
+        .request(6, "textDocument/hover", at.clone())?
+        .result
+        .unwrap();
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\nvalid: bool\n```\n\nNew description.\n\nRead once."
+    );
+    editor.close(&lib)?;
+    let hover = editor.request(7, "textDocument/hover", at)?.result.unwrap();
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\nvalid: bool\n```\n\nA sample is present.\n\nRead once."
+    );
+    let symbols = editor
+        .request(
+            8,
+            "textDocument/documentSymbol",
+            json!({"textDocument":{"uri":caller}}),
+        )?
+        .result
+        .unwrap();
+    assert_eq!(symbols[0]["name"], "Status");
+    assert_eq!(symbols[0]["children"][0]["name"], "valid");
+    assert_eq!(symbols[1]["name"], "read");
+    editor.shutdown()
+}
+
+#[test]
+fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("sample_ops.bx")?;
+    let caller = folder.join("caller.bx")?;
+    let source = "/// Detached.\n\npub fn echo(x:u8) -> u8 { let x = x + u8:1; x }";
+    fs::write(
+        dir.path().join("caller.bx"),
+        "use sample_ops; fn read(y:u8) -> u8 { sample_ops::echo(y) }",
+    )?;
+    fs::write(
+        dir.path().join("other.bx"),
+        "fn echo(x:u8) -> u8 { x } // echo",
+    )?;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, source)?;
+    let hover = editor
+        .request(3, "textDocument/hover", cursor(&library, source, "echo"))?
+        .result
+        .unwrap();
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\npub fn echo(x:u8) -> u8\n```"
+    );
+    for (word, decl) in [("x +", "x:u8"), ("x }", "x =")] {
+        let def = editor
+            .request(4, "textDocument/definition", cursor(&library, source, word))?
+            .result
+            .unwrap();
+        assert_eq!(
+            def["range"]["start"],
+            cursor(&library, source, decl)["position"]
+        );
+    }
+    let mut params = cursor(&library, source, "echo");
+    params["context"] = json!({"includeDeclaration":false});
+    let refs = editor
+        .request(5, "textDocument/references", params.clone())?
+        .result
+        .unwrap();
+    assert_eq!(refs.as_array().unwrap().len(), 1);
+    assert_eq!(refs[0]["uri"], json!(caller));
+    params["context"]["includeDeclaration"] = json!(true);
+    let refs = editor
+        .request(6, "textDocument/references", params)?
+        .result
+        .unwrap();
+    assert_eq!(refs.as_array().unwrap().len(), 2);
+    editor.shutdown()
+}
+
+#[test]
+fn hover_ranges_are_utf16_and_exclude_comments() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("stage.bx")?;
+    let source = "block stage(clk,x:u8)->u8{ /* 😀 x */ x }";
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let hover = editor
+        .request(3, "textDocument/hover", cursor(&uri, source, "x }"))?
+        .result
+        .unwrap();
+    assert_eq!(
+        hover["range"]["start"],
+        cursor(&uri, source, "x }")["position"]
+    );
+    assert_eq!(hover["contents"]["value"], "```bx\nx:u8\n```");
+    let comment = editor.request(4, "textDocument/hover", cursor(&uri, source, "x */"))?;
+    assert!(comment.result.is_none_or(|v| v.is_null()));
+    editor.shutdown()
+}
+
+#[test]
+fn dslx_import_precedes_bx_for_register_and_literal_fields() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("stage.bx")?;
+    let library = folder.join("wire.x")?;
+    fs::write(
+        dir.path().join("wire.x"),
+        "pub struct Packet {\n  /// From DSLX.\n  valid: bool,\n}",
+    )?;
+    fs::write(
+        dir.path().join("wire.bx"),
+        "pub struct Packet { valid: bool, }",
+    )?;
+    let source = r#"use wire::Packet;
+block stage(clk, x: bool) -> bool {
+    reg p: Packet;
+    p := Packet { valid: x };
+    p.valid
+}
+"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    for needle in ["valid: x", "valid\n}"] {
+        let at = cursor(&uri, source, needle);
+        let target = editor
+            .request(3, "textDocument/definition", at.clone())?
+            .result
+            .unwrap();
+        assert_eq!(target["uri"], json!(library));
+        assert_eq!(target["range"]["start"], json!(Position::new(2, 2)));
+        let hover = editor.request(4, "textDocument/hover", at)?.result.unwrap();
+        assert_eq!(
+            hover["contents"]["value"],
+            "```bx\nvalid: bool\n```\n\nFrom DSLX."
+        );
     }
     editor.shutdown()
 }

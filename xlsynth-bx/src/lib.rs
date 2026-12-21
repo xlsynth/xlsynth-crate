@@ -31,7 +31,9 @@ mod warnings;
 pub use bx_import::library_item;
 pub use check::{CheckedModule, check_module, check_module_with_options};
 pub use dslx_import::ImportedCall;
-pub use editor::{EditorCheck, check_editor_source, editor_file_identity};
+pub use editor::{
+    EditorCheck, EditorImport, EditorIndex, check_editor_source, editor_file_identity, editor_index,
+};
 pub use editor_diagnostic::{EditorDiagnostic, EditorSeverity};
 pub use import_structs::{ImportNames, LinkedTypes, LinkedTypes as LinkedStructs};
 pub use lower::{BlockSymbols, SourceTracking, lower_module};

@@ -17,6 +17,15 @@ pub(super) struct BxUse {
     pub member: Option<String>,
 }
 
+/// Physical source selected for an import before native DSLX linking.
+pub(super) enum ResolvedUse {
+    Bx(BxUse),
+    Dslx {
+        path: PathBuf,
+        member: Option<String>,
+    },
+}
+
 /// File lookup decisions shared by all BX modules in one compilation.
 pub(super) struct UseLookup<'a> {
     pub(super) native: DslxSourceLoader<'a>,
@@ -53,7 +62,7 @@ impl<'a> UseLookup<'a> {
 
     /// Prefer a full module to a member of its parent, matching DSLX use
     /// semantics. For each subject, an existing DSLX source takes precedence.
-    pub(super) fn resolve(&mut self, path: &UsePath) -> Result<Option<BxUse>, String> {
+    pub(super) fn resolve(&mut self, path: &UsePath) -> Result<Option<ResolvedUse>, String> {
         validate_use_path(path)?;
         let (leaf, parent) = path.components.split_last().expect("validated use path");
         for (components, member) in [(path.components.as_slice(), None), (parent, Some(leaf))] {
@@ -61,19 +70,22 @@ impl<'a> UseLookup<'a> {
                 continue;
             }
             let subject = components.join(".");
-            if self.native.has_dslx_file(&subject) {
-                return Ok(None);
+            if let Some(file) = self.native.dslx_file(&subject) {
+                return Ok(Some(ResolvedUse::Dslx {
+                    path: file.to_owned(),
+                    member: member.cloned(),
+                }));
             }
             if let Some(path) = self
                 .bx_files
                 .entry(subject.clone())
                 .or_insert_with(|| self.native.bx_file(&subject))
             {
-                return Ok(Some(BxUse {
+                return Ok(Some(ResolvedUse::Bx(BxUse {
                     subject,
                     path: path.clone(),
                     member: member.cloned(),
-                }));
+                })));
             }
         }
         // The native import pass diagnoses a missing source after the checker
