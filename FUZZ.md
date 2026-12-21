@@ -587,6 +587,12 @@ Compares BX struct `let` patterns in blocks and functions with the same patterns
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_let_patterns -- -max_len=14 -len_control=0`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_methods.rs
+
+Compares BX method chains and equivalent free functions with native DSLX methods on the same inputs. Generated structs vary field widths, signedness, nested payloads, and local aliases that shadow the receiver type. The target checks rejection of bad arguments and compares the original receiver, updated fields, and `bit_count<Self>()` through BX block IR, DSLX IR, and DSLX constant evaluation. A method on a zero-initialized receiver selects a `const if` arm. Both BX forms must infer its literal width from the result annotation. The DSLX reference supplies the width explicitly because the pinned converter can emit a narrower value.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_methods -- -max_len=16 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs
 
 Generates native BX and DSLX struct templates with scalar and array fields. Cases vary explicit and inferred arguments, derived defaults, nested symbolic applications, widths inferred from unsized fields, and `xN[S][N]` signedness with signed or unsigned width parameters. Signed arguments vary decimal, hexadecimal, and binary spellings at the sign bit and beyond the declared width. Phantom parameters distinguish instances with identical fields using enum members or bit patterns that can differ only above bit 63. Nested records forward values between signed, unsigned, and boolean formals and check whether each value fits the destination. Some BX cases use turbofish for the same applications spelled with plain angle brackets in DSLX. Rejected programs exercise incompatible specializations, wrong nominal values, conflicting field types, and extra arguments. The target compares source acceptance and checks projected data and inferred bindings against both compiled DSLX IR and concrete DSLX calls.
