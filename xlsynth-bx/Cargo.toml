@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx"
-version = "0.96.0"
+version = "0.97.0"
 edition = "2024"
 authors = ["Christopher D. Leary <cdleary@gmail.com>"]
 description = "A DSLX-like frontend for XLS block IR"
@@ -20,14 +20,14 @@ rand_pcg = "0.3.1"
 serde = { version = "1.0", features = ["derive"] }
 stacker = "0.1.25"
 tempfile = "3.20"
-xlsynth = { path = "../xlsynth", version = "0.96.0" }
-xlsynth-codegen = { path = "../xlsynth-codegen", version = "0.96.0" }
-xlsynth-pir = { path = "../xlsynth-pir", version = "0.96.0" }
-xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.96.0" }
-xlsynth-pir-compiler = { path = "../xlsynth-pir-compiler", version = "0.96.0" }
-xlsynth-prover = { path = "../xlsynth-prover", version = "0.96.0" }
-xlsynth-vast = { path = "../xlsynth-vast", version = "0.96.0" }
-xlsynth-vastly = { path = "../xlsynth-vastly", version = "0.96.0" }
+xlsynth = { path = "../xlsynth", version = "0.97.0" }
+xlsynth-codegen = { path = "../xlsynth-codegen", version = "0.97.0" }
+xlsynth-pir = { path = "../xlsynth-pir", version = "0.97.0" }
+xlsynth-pir-opt = { path = "../xlsynth-pir-opt", version = "0.97.0" }
+xlsynth-pir-compiler = { path = "../xlsynth-pir-compiler", version = "0.97.0" }
+xlsynth-prover = { path = "../xlsynth-prover", version = "0.97.0" }
+xlsynth-vast = { path = "../xlsynth-vast", version = "0.97.0" }
+xlsynth-vastly = { path = "../xlsynth-vastly", version = "0.97.0" }
 
 [[bench]]
 name = "import_session"
@@ -38,4 +38,4 @@ name = "function_annotations"
 harness = false
 
 [dev-dependencies]
-xlsynth-pir-compiler-runtime = { path = "../xlsynth-pir-compiler-runtime", version = "0.96.0" }
+xlsynth-pir-compiler-runtime = { path = "../xlsynth-pir-compiler-runtime", version = "0.97.0" }

@@ -1,6 +1,6 @@
 [package]
 name = "xlsynth-bx-fuzz"
-version = "0.96.0"
+version = "0.97.0"
 publish = false
 edition = "2024"
 
@@ -12,9 +12,9 @@ xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = "0.4"
 num-bigint = "0.4.6"
 tempfile = "3.20"
-xlsynth = { path = "../../xlsynth", version = "0.96.0" }
-xlsynth-bx = { path = "..", version = "0.96.0" }
-xlsynth-pir = { path = "../../xlsynth-pir", version = "0.96.0" }
+xlsynth = { path = "../../xlsynth", version = "0.97.0" }
+xlsynth-bx = { path = "..", version = "0.97.0" }
+xlsynth-pir = { path = "../../xlsynth-pir", version = "0.97.0" }
 
 [workspace]
 members = ["."]
@@ -182,6 +182,12 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_bx_dslx_imported_struct_methods"
+path = "fuzz_targets/fuzz_bx_dslx_imported_struct_methods.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_bx_dslx_imported_struct_parametrics"
 path = "fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs"
 test = false
@@ -196,6 +202,12 @@ doc = false
 [[bin]]
 name = "fuzz_bx_dslx_struct_let_patterns"
 path = "fuzz_targets/fuzz_bx_dslx_struct_let_patterns.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_bx_dslx_struct_methods"
+path = "fuzz_targets/fuzz_bx_dslx_struct_methods.rs"
 test = false
 doc = false
 

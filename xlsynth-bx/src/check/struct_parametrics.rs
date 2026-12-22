@@ -1773,6 +1773,9 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
     ) -> Self {
         let mut checker = Self::new(dimensions.decls, resolver, structs, BodyKind::Function);
         checker.signature_parameters = dimensions.data_parameters;
+        if let Some(record) = dimensions.method_receiver {
+            checker.bind_self_type(record);
+        }
         checker.function_position = dimensions.position;
         checker.warning_owner = dimensions.warning_owner;
         checker.zero_binding = dimensions.zero_binding();

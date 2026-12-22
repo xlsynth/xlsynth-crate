@@ -103,6 +103,7 @@ pub(super) struct SourceModule {
     pub source_path: PathBuf,
     pub source: Vec<u8>,
     pub outline: DslxOutline,
+    pub(super) binding_witness_name: OnceCell<String>,
     type_declarations: ImportedTypeDeclarations,
     bindings: BTreeMap<String, UseBinding>,
     features: ImportFeatures,
@@ -629,6 +630,7 @@ impl OutlineGraph {
                     source_path,
                     source,
                     outline,
+                    binding_witness_name: OnceCell::new(),
                     type_declarations,
                     bindings,
                     features: ImportFeatures {
@@ -656,6 +658,13 @@ impl OutlineGraph {
 
     pub(super) fn has_module(&self, subject: &str) -> bool {
         self.modules.contains_key(subject)
+    }
+
+    /// Include nominal argument owners as well as the called module.
+    pub(super) fn can_reuse_concrete(&self) -> bool {
+        self.modules
+            .values()
+            .all(|m| !m.features.type_parameters && !m.type_declarations.has_specialized_dispatch)
     }
 
     pub(super) fn features(&self, subject: &str) -> ImportFeatures {

@@ -944,7 +944,7 @@ With the same `XLSYNTH_LEAN` setting, run the CLI proof tests with
 
 The block tests check BX field order across a BX constructor and a separately compiled DSLX selector.
 
-Ubuntu 24.04 CI runs this suite with the official Linux x86-64 Lean release.
+The Ubuntu 24.04 aux job runs this suite with the official Linux x86-64 Lean release.
 When updating `lean/lean-toolchain`, update the [release checksum](../scripts/lean_linux_x64.sha256) to match.
 
 The differential fuzz target generates bounded graphs, permutes their node

@@ -298,6 +298,7 @@ struct BindingInference<'a, 'm> {
     type_probe: Option<Box<conditions::TypeProbe<'m>>>,
     constant_budgets: super::ConstantBudgets,
     function_position: Option<usize>,
+    warning_owner: Option<&'m str>,
     zero_binding: String,
     block_position: Option<usize>,
     shadows: Vec<expressions::Shadow>,
@@ -628,6 +629,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
             type_probe: None,
             constant_budgets: super::ConstantBudgets::default(),
             function_position: self.function_position,
+            warning_owner: self.warning_owner,
             zero_binding: self.zero_binding.clone(),
             block_position: self.block_position,
             shadows: Vec::new(),
@@ -673,6 +675,10 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
         } else {
             for (name, ty) in &self.values {
                 add_value(name, ty, self.function_values.get(name));
+            }
+            for (name, alias) in &self.local_type_aliases {
+                let term = infer.canonical(&alias.ty);
+                infer.aliases.insert(name.clone(), term);
             }
         }
         infer

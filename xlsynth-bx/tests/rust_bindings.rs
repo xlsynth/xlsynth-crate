@@ -21,11 +21,16 @@ pub struct Request { tag: u3, delta: s5, payload: uN[67] }
 pub struct Bus { valid: u2, requests: Request[2] }
 pub struct Reply { selected: Request, prev_valid: bool }
 
+impl Bus {
+    fn selected(self) -> Request {
+        self.requests[self.valid[1+:u1]]
+    }
+}
+
 pub block exchange(clk, bus: Bus) -> Reply {
     reg valid_q: bool = false;
-    let pick = bus.valid[1+:u1];
-    valid_q := pick;
-    Reply { selected: bus.requests[pick], prev_valid: valid_q }
+    valid_q := bus.valid[1+:u1];
+    Reply { selected: bus.selected(), prev_valid: valid_q }
 }
 "#;
 

@@ -813,6 +813,9 @@ keep it across ticks.
 The generator preserves named structs, fixed-size arrays, booleans, and
 nonzero-width signed and unsigned bit vectors. A packed bit vector stays
 a bit vector: only a BX array declares an element type and count.
+[Struct methods](#struct-methods) run in the compiled block. For example,
+Rust drives the two requests and the mask. BX calls `bus.selected()` to
+choose which request appears on the output.
 
 ### Struct updates
 
@@ -946,6 +949,37 @@ wider call, but its interpreter can retain the narrower value and IR conversion
 can fail on the mismatched signature.
 
 Define a helper before the functions that call it, as in DSLX. By default, a BX block can call a local function declared anywhere in the file. Calls in value expressions become XLS IR `invoke` nodes. Functions can also call imported DSLX functions and declared externs. Registers, register writes, and child instances belong in blocks. The checker rejects direct and indirect recursion.
+
+### Struct methods
+
+Use an `impl` block to define combinational helpers on a struct. The first
+parameter, `self`, is an immutable value of the enclosing type (`Self`).
+Return a new value to update a field.
+
+```text
+struct Pos { row: u8, col: u8 }
+
+impl Pos {
+    fn next_row(self, stride: u8) -> Self {
+        Self { row: self.row + stride, ..self }
+    }
+
+    fn is_legal(self) -> bool { self.row < u8:16 && self.col < u8:16 }
+}
+
+fn can_advance(pos: Pos, stride: u8) -> bool {
+    pos.next_row(stride).is_legal()
+}
+```
+
+BX resolves the method on the receiver's struct type and passes the
+receiver once as the first argument of an ordinary function call. Methods
+follow the same purity and declaration order rules as functions. Use
+`pub fn` to expose a method to other BX modules.
+
+Declare the struct earlier in the same module. Both the struct and the
+method must be non-parametric. The name `to_bits` is reserved for
+[`#[derive(ToBits)]`](#packing-a-struct-with-tobits).
 
 ### Module declaration order
 

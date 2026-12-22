@@ -131,6 +131,8 @@ pub(crate) struct ImportedTypeDeclarations {
     /// Attributes, items, or import spellings that the Rust import
     /// checker does not validate. This includes private and skipped items.
     pub(crate) needs_native_items: bool,
+    /// Dispatch or control flow that can change across specializations.
+    pub(crate) has_specialized_dispatch: bool,
     /// Written imports and concrete types, in lexical binding order.
     pub(crate) items: Vec<ConcreteTypeItem>,
     /// First namespace collision, for use once the whole graph's syntax is
@@ -420,6 +422,14 @@ fn parse_outline_with_functions<'s>(
     mut imported: Option<&mut ImportedTypeDeclarations>,
 ) -> Result<DslxOutline, String> {
     let mut parser = outline_parser(source)?;
+    if let Some(imported) = &mut imported {
+        // XLS can revisit old loop expansions or retain edges from other
+        // const branches. Include defaults and skipped function bodies.
+        imported.has_specialized_dispatch = parser.tokens.windows(2).any(|pair| {
+            matches!(pair[0].text, "impl" | "derive" | "unroll_for!")
+                || (pair[0].text == "const" && matches!(pair[1].text, "for" | "if" | "match"))
+        });
+    }
     let mut module = DslxOutline::default();
     let mut uses = Vec::new();
     let mut pending_domain = None;
