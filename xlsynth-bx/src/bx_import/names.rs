@@ -201,6 +201,9 @@ pub(super) fn qualify(module: &Module, names: &Names) -> Result<Module, String> 
                 }
             }
         }
+        if let Some(target) = def.receiver_type() {
+            scope.bind_record("Self", Local::TypeAlias, names.receivers.get(target));
+        }
         let params = scope.params(&def.params, Local::Lexical)?;
         let result = scope.ty(&def.result)?;
         out.functions.push(Function {
@@ -310,7 +313,7 @@ fn qualify_block(
 /// Resolve local callees in an unlinked, uninstantiated block template whose
 /// possible child names overlap data binders.
 pub(crate) struct UnlinkedBlockScope<'m> {
-    names: Names,
+    names: Names<'m>,
     hardware_callees: BTreeSet<&'m str>,
 }
 
@@ -368,18 +371,26 @@ enum DeclarationRegion {
     BlockBody,
 }
 
+/// The source order pass also tracks a known receiver across shadowing.
+/// A generic receiver stays unresolved until specialization.
+#[derive(Clone, Copy, PartialEq)]
+struct LocalBinding<'a> {
+    kind: Local,
+    record: Option<&'a str>,
+}
+
 /// Local binders hide module names until the end of their lexical scope.
 struct Scope<'a> {
-    names: &'a Names,
+    names: &'a Names<'a>,
     at: Option<usize>,
     value_at: Option<usize>,
     /// Source declaration whose selected references are being verified.
     source_owner: Option<&'a str>,
-    locals: BTreeMap<String, Local>,
+    locals: BTreeMap<String, LocalBinding<'a>>,
     /// A declaration's type and callable formals keep module callees hidden
     /// even when a nearer data binding shadows the formal itself.
     formals: BTreeSet<String>,
-    introduced: Vec<(String, Option<Local>)>,
+    introduced: Vec<(String, Option<LocalBinding<'a>>)>,
     hardware_callees: Option<&'a BTreeSet<&'a str>>,
     region: DeclarationRegion,
     /// Branches retain type-qualified source names until the checker selects an
@@ -390,7 +401,7 @@ struct Scope<'a> {
 }
 
 impl<'a> Scope<'a> {
-    fn new(names: &'a Names, at: Option<usize>, owner: &'a str) -> Self {
+    fn new(names: &'a Names<'a>, at: Option<usize>, owner: &'a str) -> Self {
         Self {
             names,
             at,
@@ -407,16 +418,51 @@ impl<'a> Scope<'a> {
         }
     }
 
-    fn bind_as(&mut self, name: &str, binding: Local) {
-        if binding.is_formal() {
+    fn local(&self, name: &str) -> Option<&Local> {
+        self.locals.get(name).map(|binding| &binding.kind)
+    }
+
+    fn bind_as(&mut self, name: &str, kind: Local) {
+        self.bind_record(name, kind, None);
+    }
+
+    fn bind_record(&mut self, name: &str, kind: Local, record: Option<&'a str>) {
+        if kind.is_formal() {
             self.formals.insert(name.to_owned());
         }
-        if (name != "_" || matches!(binding, Local::Hardware | Local::TypeAlias))
+        let binding = LocalBinding { kind, record };
+        if (name != "_" || matches!(kind, Local::Hardware | Local::TypeAlias))
             && self.locals.get(name) != Some(&binding)
         {
             let previous = self.locals.insert(name.to_owned(), binding);
             self.introduced.push((name.to_owned(), previous));
         }
+    }
+
+    /// Only local structs have method positions in this source file.
+    fn record_type(&self, ty: &Type) -> Option<&'a str> {
+        self.names.order.as_ref()?;
+        let name = ty.constructor_head()?;
+        match self.locals.get(name) {
+            Some(binding) if binding.kind == Local::TypeAlias => binding.record,
+            Some(_) => None,
+            None => self.names.receivers.get(name),
+        }
+    }
+
+    fn receiver(&self, expr: &Expr) -> Option<&'a str> {
+        self.names.order.as_ref()?;
+        self.names
+            .receivers
+            .receiver(expr, |name| match self.locals.get(name) {
+                Some(binding) => binding.record,
+                None => self.names.receivers.get(name),
+            })
+    }
+
+    fn binding_record(&self, ty: Option<&Type>, value: &Expr) -> Option<&'a str> {
+        ty.and_then(|ty| self.record_type(ty))
+            .or_else(|| self.receiver(value))
     }
 
     fn bind(&mut self, name: &str) {
@@ -457,7 +503,7 @@ impl<'a> Scope<'a> {
         if matches!(
             name,
             FOLD_ACCUMULATOR_NAME | FOLD_ELEMENT_NAME | MAP_BITS_ELEMENT_NAME
-        ) && self.locals.get(name) == Some(&Local::Lexical)
+        ) && self.local(name) == Some(&Local::Lexical)
         {
             return Ok(name.to_owned());
         }
@@ -467,7 +513,7 @@ impl<'a> Scope<'a> {
                 .unresolved(name, format!("invalid source reference '{name}'"));
         }
         if let Some((head, member)) = name.split_once("::") {
-            if let Some(binding) = self.locals.get(head) {
+            if let Some(binding) = self.local(head) {
                 if *binding == Local::TypeAlias || self.in_const_arm && binding.is_formal() {
                     // The checker determines which formals can qualify a
                     // member.
@@ -498,7 +544,7 @@ impl<'a> Scope<'a> {
     fn callee(&self, name: &str, site: CallSite) -> Result<String, String> {
         let head = name.split_once("::").map_or(name, |(head, _)| head);
         if self.formals.contains(head)
-            && !self.locals.get(head).is_some_and(Local::is_formal)
+            && !self.local(head).is_some_and(Local::is_formal)
             && self.names.definitions.contains(name)
         {
             // Keep the source spelling so the checker sees both the formal
@@ -509,7 +555,7 @@ impl<'a> Scope<'a> {
         // value called `chip` does not hide the extern `chip::step`.
         if let Some((head, _)) = name.split_once("::")
             && self.names.definitions.contains(name)
-            && !self.locals.get(head).is_some_and(Local::is_formal)
+            && !self.local(head).is_some_and(Local::is_formal)
         {
             return self.names.resolve(
                 name,
@@ -519,7 +565,7 @@ impl<'a> Scope<'a> {
                 self.in_const_arm,
             );
         }
-        match self.locals.get(name) {
+        match self.local(name) {
             Some(Local::Hardware)
                 if site != CallSite::Parametric
                     && self
@@ -740,7 +786,7 @@ impl<'a> Scope<'a> {
         params
             .iter()
             .map(|p| {
-                self.bind_as(&p.name, local);
+                self.bind_record(&p.name, local, self.record_type(&p.ty));
                 self.param(p)
             })
             .collect()
@@ -781,7 +827,12 @@ impl<'a> Scope<'a> {
             ty: self.optional_type(&binding.ty)?,
             value: self.expr(&binding.value)?,
         };
-        self.bind_pattern(&result.pattern);
+        if let BindingPattern::Name(name) = &result.pattern {
+            let record = self.binding_record(binding.ty.as_ref(), &binding.value);
+            self.bind_record(name, Local::Lexical, record);
+        } else {
+            self.bind_pattern(&result.pattern);
+        }
         Ok(result)
     }
 
@@ -804,9 +855,10 @@ impl<'a> Scope<'a> {
                 let kind = match &stmt.kind {
                     TestStmtKind::Property(value) => TestStmtKind::Property(self.expr(value)?),
                     TestStmtKind::Reg { name, ty, init } => {
+                        let record = self.record_type(ty);
                         let ty = self.ty(ty)?;
                         let init = init.as_ref().map(|e| self.expr(e)).transpose()?;
-                        self.bind(name);
+                        self.bind_record(name, Local::Lexical, record);
                         TestStmtKind::Reg {
                             name: name.clone(),
                             ty,
@@ -953,8 +1005,9 @@ impl<'a> Scope<'a> {
                 position: *position,
             },
             Stmt::Reg { name, ty, reset } => {
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_as(name, local);
+                self.bind_record(name, local, record);
                 Stmt::Reg {
                     name: name.clone(),
                     ty,
@@ -967,18 +1020,17 @@ impl<'a> Scope<'a> {
                 value,
                 instance_name,
             } => {
+                let record = self.binding_record(ty.as_ref(), value);
                 let ty = self.optional_type(ty)?;
                 let value = self.expr(value)?;
                 // After the initializer, a rebound data name also hides a
                 // same-named structural callee, just like a tuple-pattern leaf.
-                if matches!(
-                    self.locals.get(name),
-                    Some(Local::Hardware | Local::Lexical)
-                ) {
-                    self.bind(name);
+                let kind = if matches!(self.local(name), Some(Local::Hardware | Local::Lexical)) {
+                    Local::Lexical
                 } else {
-                    self.bind_as(name, local);
-                }
+                    local
+                };
+                self.bind_record(name, kind, record);
                 Stmt::Let {
                     instance_name: instance_name.clone(),
                     name: name.clone(),
@@ -988,8 +1040,9 @@ impl<'a> Scope<'a> {
             }
             Stmt::LetPattern(binding) => Stmt::LetPattern(self.binding(binding)?),
             Stmt::Wire { name, ty } => {
+                let record = self.record_type(ty);
                 let ty = self.ty(ty)?;
-                self.bind_as(name, local);
+                self.bind_record(name, local, record);
                 Stmt::Wire {
                     name: name.clone(),
                     ty,
@@ -1054,7 +1107,7 @@ impl<'a> Scope<'a> {
         let (head, member) = name
             .split_once("::")
             .map_or((name.as_str(), None), |(h, m)| (h, Some(m)));
-        if let Some(local) = self.locals.get(head) {
+        if let Some(local) = self.local(head) {
             return matches!(local, Local::TypeAlias | Local::TypeFormal) && member.is_none();
         }
         let export = match (self.names.uses.get(head), member) {
@@ -1168,7 +1221,8 @@ impl<'a> Scope<'a> {
                             ScopeStatement::Const(def) => {
                                 let ty = scope.optional_type(&def.ty)?;
                                 let value = scope.expr(&def.value)?;
-                                scope.bind(&def.name);
+                                let record = scope.binding_record(def.ty.as_ref(), &def.value);
+                                scope.bind_record(&def.name, Local::Lexical, record);
                                 Ok(ScopeStatement::Const(ConstDef {
                                     name: def.name.clone(),
                                     public: def.public,
@@ -1178,7 +1232,8 @@ impl<'a> Scope<'a> {
                             }
                             ScopeStatement::TypeAlias(alias) => {
                                 let ty = scope.ty(&alias.ty)?;
-                                scope.bind_as(&alias.name, Local::TypeAlias);
+                                let record = scope.record_type(&alias.ty);
+                                scope.bind_record(&alias.name, Local::TypeAlias, record);
                                 Ok(ScopeStatement::TypeAlias(TypeAlias {
                                     name: alias.name.clone(),
                                     public: alias.public,
@@ -1268,6 +1323,22 @@ impl<'a> Scope<'a> {
                     .collect::<Result<_, _>>()?,
                 args: self.expressions(args)?,
             },
+            Expr::MethodCall { name, args } => {
+                let qualified_args = self.expressions(args)?;
+                // A skipped arm or unused template may never reach type
+                // checking.
+                if let Some(record) = args.first().and_then(|e| self.receiver(e)) {
+                    let method = Function::method_name(record, name);
+                    if self.names.positions.contains_key(&method) {
+                        self.names
+                            .record_reference(self.source_owner, &method, &method, None);
+                    }
+                }
+                Expr::MethodCall {
+                    name: name.clone(),
+                    args: qualified_args,
+                }
+            }
             Expr::Tuple(fields) => Expr::Tuple(self.expressions(fields)?),
             Expr::Array(items) => Expr::Array(self.expressions(items)?),
             Expr::Range {

@@ -1462,6 +1462,7 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                 callback_params: callbacks,
                 callback_indices: self.decls.value_template_callbacks[f.name.as_str()].clone(),
                 local: true,
+                public: f.public,
             },
         })
     }

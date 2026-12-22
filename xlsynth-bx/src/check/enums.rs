@@ -12,7 +12,10 @@ use super::{
     BodyChecker, CheckFailure, CheckedEnum, Declarations, StructTable, bits, dependency_order,
     type_dependencies,
 };
-use crate::ast::{BitTypeAttribute, EnumDef, Expr, Module, ScopedSourceNodes, SourceNode, Type};
+use crate::ast::{
+    BitTypeAttribute, EnumDef, Expr, Function, Module, ReceiverTypes, ScopedSourceNodes,
+    SourceNode, Type,
+};
 
 impl StructTable<'_> {
     /// Only BX declarations have unqualified keys. Imported enum references
@@ -97,6 +100,7 @@ impl StructTable<'_> {
             .iter()
             .map(|c| (c.name.as_str(), position(&c.name)))
             .collect();
+        let receivers = ReceiverTypes::new(module);
         let mut graph = Vec::new();
         let mut preferences = Vec::new();
         let mut ready = Vec::new();
@@ -190,6 +194,21 @@ impl StructTable<'_> {
                         | Expr::Call { name, .. }
                         | Expr::ParametricCall { name, .. }
                         | Expr::MapBeforeUse { name, .. } => record(name),
+                        Expr::MethodCall { name, args } => {
+                            // Keep forward layouts available as soon as their
+                            // helpers have been checked. A dependent receiver
+                            // needs the struct's full declaration scope.
+                            let lookup = |name: &str| {
+                                receivers.get(name).filter(|_| !pending.is_local(name))
+                            };
+                            if let Some(target) =
+                                args.first().and_then(|e| receivers.receiver(e, lookup))
+                            {
+                                record(&Function::method_name(target, name));
+                            } else {
+                                has_symbolic_application = true;
+                            }
+                        }
                         Expr::Map(map) => record(&map.target),
                         Expr::NamedMap {
                             target, callback, ..
