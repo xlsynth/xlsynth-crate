@@ -1,0 +1,22 @@
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package xlsynth.replace;
+
+import "scoped_instance_path.proto";
+
+message ReplaceConfig {
+  // Resolve every target in the original package before rewriting any instance.
+  repeated Replacement replacements = 1;
+}
+
+message Replacement {
+  repeated xlsynth.instance.ScopedInstancePath targets = 1;
+  oneof implementation {
+    // Concrete block in the same package, used for evaluation and RTL.
+    string replacement_block = 2;
+    // Supplied RTL module. Evaluation keeps the original behavioral model.
+    string external_module = 3;
+  }
+}

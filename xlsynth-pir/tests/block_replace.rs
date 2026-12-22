@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use xlsynth_pir::IrValue;
+use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit, test_fixtures};
+use xlsynth_pir::block_replace::{Implementation, Replacement, replace_instances};
+use xlsynth_pir::instance_path::{BlockReference, ScopedInstancePath};
+use xlsynth_pir::ir_parser::Parser;
+
+const DESIGN: &str = r#"package design
+block identity(d: bits[8], q: bits[8]) {
+  d: bits[8] = input_port(name=d, id=1)
+  q: () = output_port(d, name=q, id=2)
+}
+#[source_block("ip/chain.bx:chain")]
+block chain(d: bits[8], q: bits[8]) {
+  instantiation step(block=identity, source_name=step, kind=block)
+  d: bits[8] = input_port(name=d, id=3)
+  send: () = instantiation_input(d, instantiation=step, port_name=d, id=4)
+  read: bits[8] = instantiation_output(instantiation=step, port_name=q, id=5)
+  q: () = output_port(read, name=q, id=6)
+}
+top block design(d: bits[8], a: bits[8], b: bits[8], c: bits[8]) {
+  instantiation first(block=chain, source_name=first, kind=block)
+  instantiation second(block=chain, source_name=second, kind=block)
+  instantiation third(block=chain, kind=block)
+  d: bits[8] = input_port(name=d, id=7)
+  one: () = instantiation_input(d, instantiation=first, port_name=d, id=8)
+  two: () = instantiation_input(d, instantiation=second, port_name=d, id=9)
+  three: () = instantiation_input(d, instantiation=third, port_name=d, id=10)
+  x: bits[8] = instantiation_output(instantiation=first, port_name=q, id=11)
+  y: bits[8] = instantiation_output(instantiation=second, port_name=q, id=12)
+  z: bits[8] = instantiation_output(instantiation=third, port_name=q, id=13)
+  a: () = output_port(x, name=a, id=14)
+  b: () = output_port(y, name=b, id=15)
+  c: () = output_port(z, name=c, id=16)
+}
+block invert(q: bits[8], d: bits[8]) {
+  d: bits[8] = input_port(name=d, id=17)
+  negated: bits[8] = not(d, id=18)
+  q: () = output_port(negated, name=q, id=19)
+}
+"#;
+
+fn replace(path: &[&str], name: &str) -> Replacement {
+    Replacement {
+        targets: vec![ScopedInstancePath {
+            scope: None,
+            path: path.iter().map(|s| s.to_string()).collect(),
+        }],
+        implementation: Implementation::Block(name.into()),
+    }
+}
+
+#[test]
+fn distinct_paths_share_only_identical_edits_and_use_named_ports() {
+    let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
+    let rules = [
+        replace(&["first", "step"], "invert"),
+        replace(&["second", "step"], "invert"),
+    ];
+    let result = replace_instances(&package, "design", &rules).unwrap();
+    let instances = &result.get_top_block().unwrap().instantiations;
+    assert_eq!(instances[0].block, instances[1].block);
+    assert_eq!(instances[2].block, "chain");
+    assert_ne!(instances[0].block, instances[2].block);
+    let variant = result.get_block(&instances[0].block).unwrap();
+    assert_eq!(variant.source_block(), Some(("ip/chain.bx", "chain")));
+    assert_eq!(
+        variant.instantiations[0].source_name.as_deref(),
+        Some("step")
+    );
+    assert_eq!(
+        package.get_block("chain").unwrap().instantiations[0].block,
+        "identity"
+    );
+    let evaluator = BlockEvaluator::prepare(&result, "design").unwrap();
+    let state = evaluator.initial_state(RegisterInit::AllZeros).unwrap();
+    let input = IrValue::make_ubits(8, 17).unwrap();
+    let inverted = IrValue::make_ubits(8, 238).unwrap();
+    let outputs = evaluator
+        .step(&state, std::slice::from_ref(&input))
+        .unwrap()
+        .outputs;
+    assert_eq!(outputs, [inverted.clone(), inverted, input]);
+}
+
+#[test]
+fn different_implementations_specialize_in_a_stable_order() {
+    let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
+    let mut rules = [
+        replace(&["first", "step"], "invert"),
+        Replacement {
+            targets: vec![ScopedInstancePath {
+                scope: None,
+                path: vec!["second".into(), "step".into()],
+            }],
+            implementation: Implementation::ExternalModule("GateCell".into()),
+        },
+    ];
+    let result = replace_instances(&package, "design", &rules).unwrap();
+    let instances = &result.get_top_block().unwrap().instantiations;
+    assert_ne!(instances[0].block, instances[1].block);
+    let second = result.get_block(&instances[1].block).unwrap();
+    assert_eq!(second.instantiations[0].block, "identity");
+    assert_eq!(second.instantiations[0].rtl_module_name(), Some("GateCell"));
+    let err = replace_instances(&result, "design", &rules[1..]).unwrap_err();
+    assert!(err.contains("external instance"), "{err}");
+    rules.reverse();
+    assert_eq!(
+        replace_instances(&package, "design", &rules)
+            .unwrap()
+            .to_string(),
+        result.to_string()
+    );
+}
+
+#[test]
+fn scoped_rule_follows_unnamed_ancestors_and_conflicts_per_occurrence() {
+    let package = Parser::new(DESIGN).parse_and_verify_package().unwrap();
+    let mut rule = replace(&["step"], "invert");
+    rule.targets[0].scope = Some(BlockReference {
+        source_file: None,
+        block_name: "chain".into(),
+    });
+    let result = replace_instances(&package, "design", std::slice::from_ref(&rule)).unwrap();
+    assert!(result.get_block("identity").is_none());
+    assert_eq!(result.members.len(), 3);
+    for other in [
+        replace(&["first", "step"], "invert"),
+        replace(&["first"], "invert"),
+    ] {
+        let error = replace_instances(&package, "design", &[rule.clone(), other]).unwrap_err();
+        assert!(
+            error.contains("overlapping")
+                && error.contains("chain/step")
+                && error.contains("first"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn rejects_incompatible_bindings_before_emitting_a_package() {
+    let source = format!(
+        r#"{DESIGN}
+block packed(d: bits[4][2], q: bits[8]) {{
+  d: bits[4][2] = input_port(name=d, id=20)
+  zero: bits[8] = literal(value=0, id=21)
+  q: () = output_port(zero, name=q, id=22)
+}}
+block swapped(d: bits[8], q: bits[8]) {{
+  q: bits[8] = input_port(name=q, id=23)
+  d: () = output_port(q, name=d, id=24)
+}}
+block clocked(clk: clock) {{}}
+block resettable(rst: bits[1]) {{
+  #![reset(port="rst", asynchronous=false, active_low=true)]
+  rst: bits[1] = input_port(name=rst, id=25)
+}}
+block missing() {{}}
+block extra(d: bits[8], q: bits[8], en: bits[1]) {{
+  d: bits[8] = input_port(name=d, id=26)
+  en: bits[1] = input_port(name=en, id=27)
+  q: () = output_port(d, name=q, id=28)
+}}
+"#
+    );
+    let package = Parser::new(&source).parse_and_verify_package().unwrap();
+    for (block, expected) in [
+        ("packed", "input bits[4][2]"),
+        ("swapped", "output bits[8]"),
+        ("clocked", "clock mismatch"),
+        ("resettable", "reset mismatch"),
+        ("missing", "missing input port 'd'"),
+        ("extra", "unexpected input port 'en'"),
+        ("design", "recursive"),
+    ] {
+        let err = replace_instances(&package, "design", &[replace(&["first", "step"], block)])
+            .unwrap_err();
+        assert!(
+            err.contains("first.step") && err.contains(expected),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn detects_combinational_feedback_introduced_by_replacement() {
+    let source = test_fixtures::SIBLING_STATE
+        .replace("left(block=leaf,", "left(block=leaf, source_name=left,")
+        .replace("right(block=leaf,", "right(block=leaf, source_name=right,");
+    let source = format!(
+        r#"{source}
+block wire_through(clk: clock, d: bits[32], out: bits[32]) {{
+  d: bits[32] = input_port(name=d, id=11)
+  out: () = output_port(d, name=out, id=12)
+}}
+"#
+    );
+    let package = Parser::new(&source).parse_and_verify_package().unwrap();
+    let rules = [
+        replace(&["left"], "wire_through"),
+        replace(&["right"], "wire_through"),
+    ];
+    replace_instances(&package, "pair", &rules[..1]).unwrap();
+    let err = replace_instances(&package, "pair", &rules).unwrap_err();
+    assert!(err.contains("cycle"), "{err}");
+}

@@ -4,14 +4,16 @@ syntax = "proto3";
 
 package xlsynth.hoist;
 
+import "scoped_instance_path.proto";
+
 // Requests are resolved together against the original block hierarchy.
 message HoistConfig {
   repeated HoistSpec hoists = 1;
 }
 
 message HoistSpec {
-  // Each dotted path starts at the input top and selects all replicas.
-  repeated string instance_paths = 1;
+  // Legacy dotted paths from the input top. Mutually exclusive with targets.
+  repeated string instance_paths = 1 [deprecated = true];
 
   // Omit this field when the caller supplies the implementation.
   optional string emit_block = 2;
@@ -21,6 +23,8 @@ message HoistSpec {
 
   // Bind each non-clock port once. The same bindings apply to every path.
   repeated PortBinding ports = 4;
+
+  repeated xlsynth.instance.ScopedInstancePath targets = 5;
 }
 
 message PortBinding {

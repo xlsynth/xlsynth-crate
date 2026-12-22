@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvaluator, RegisterInit, test_fixtures};
 use xlsynth_pir::block_hoist::{HoistSpec, LogicDirection, PortBinding, hoist_paths};
+use xlsynth_pir::instance_path::ScopedInstancePath;
 use xlsynth_pir::ir::{IrFormat, Type};
 use xlsynth_pir::ir_parser::Parser;
 
@@ -15,7 +16,13 @@ fn hoist(
     hoisted: &[(&str, &str)],
 ) -> HoistSpec {
     HoistSpec {
-        instance_paths: instance_paths.iter().map(|path| path.to_string()).collect(),
+        targets: instance_paths
+            .iter()
+            .map(|path| ScopedInstancePath {
+                scope: None,
+                path: path.split('.').map(str::to_owned).collect(),
+            })
+            .collect(),
         emit_block: emit_block.map(str::to_owned),
         ports: external
             .iter()
@@ -755,7 +762,7 @@ fn rejects_hoisting_through_external_instances() {
     let err = hoist_paths(&package, "top", "core", &[spec]).unwrap_err();
     assert_eq!(
         err.to_string(),
-        "cannot hoist through external instance 'top.delay'"
+        "cannot select external instance 'top.delay'"
     );
 }
 
@@ -1430,5 +1437,73 @@ fn rejects_invalid_conflicting_and_unreachable_hoists() {
     check(
         &[stage_hoist(&["first"], Some("../unit"))],
         "invalid logic module name",
+    );
+}
+
+#[test]
+fn scoped_hoist_starts_below_unnamed_ancestors_and_requires_every_specialization() {
+    let source = r#"package design
+block leaf() {}
+#[source_block("other.bx:Lane")]
+block unused() {}
+#[source_block("lib.bx:Lane")]
+block lane_a() {
+  instantiation first(block=leaf, source_name=tap, kind=block)
+}
+#[source_block("lib.bx:Lane")]
+block lane_b() {
+  instantiation second(block=leaf, source_name=tap, kind=block)
+}
+top block design() {
+  instantiation a(block=lane_a, kind=block)
+  instantiation b(block=lane_b, kind=block)
+}
+"#;
+    let mut spec = hoist(&["tap"], None, &[], &[]);
+    spec.targets[0].scope = Some(xlsynth_pir::instance_path::BlockReference {
+        block_name: "Lane".to_string(),
+        source_file: None,
+    });
+    let run = |text: &str| {
+        let package = Parser::new(text).parse_and_verify_package().unwrap();
+        hoist_paths(&package, "design", "core", std::slice::from_ref(&spec))
+    };
+    let (_, manifest) = run(source).unwrap();
+    let instances = &manifest.modules["core"].instances;
+    assert_eq!(instances.len(), 2);
+    assert_eq!(instances[0].instance_path, "a.tap");
+    assert_eq!(instances[0].wiring.path, ["a", "first"]);
+    assert_eq!(instances[1].instance_path, "b.tap");
+    assert_eq!(instances[1].wiring.path, ["b", "second"]);
+
+    let missing = source.replace("second(block=leaf, source_name=tap,", "second(block=leaf,");
+    let error = run(&missing).unwrap_err().to_string();
+    assert!(
+        error.contains("Lane/tap") && error.contains("lane_b"),
+        "{error}"
+    );
+
+    let collision = source.replace("a(block=lane_a,", "a(block=lane_a, source_name=b,");
+    let error = run(&collision).unwrap_err().to_string();
+    assert!(
+        error.contains("ambiguous manifest path 'design.b'"),
+        "{error}"
+    );
+
+    // A scoped path can cross a heterogeneous group even though its
+    // first explicit step is below the group. Its pins cannot form one array.
+    let mixed = source
+        .replace(
+            "a(block=lane_a,",
+            "a(block=lane_a, source_name=lane, source_replica_index=[0],",
+        )
+        .replace(
+            "b(block=lane_b,",
+            "b(block=lane_b, source_name=lane, source_replica_index=[1],",
+        );
+    let error = run(&mixed).unwrap_err().to_string();
+    assert!(
+        error.contains("design.lane") && error.contains("different blocks"),
+        "{error}"
     );
 }
