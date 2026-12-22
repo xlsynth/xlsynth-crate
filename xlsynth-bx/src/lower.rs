@@ -331,13 +331,17 @@ fn lower_checked_module(
         } else {
             &mut EmptyArrayBudget::new("body", empty_array_limit)
         };
-        let body = LowerBody::new(
-            BlockBuilder::new(ir_block),
-            &mut destination,
-            &functions,
-            &mut layouts,
-            budget,
-        );
+        let mut builder = BlockBuilder::new(ir_block);
+        if let Some(root) = &module.root_file {
+            match library_item(&block.source_name) {
+                Some((module, name)) => {
+                    builder.set_source_block(&crate::module_file(module)?, name)
+                }
+                None => builder.set_source_block(root, &block.source_name),
+            }
+            .map_err(|e| e.to_string())?;
+        }
+        let body = LowerBody::new(builder, &mut destination, &functions, &mut layouts, budget);
         let (builder, sources) = body
             .build_block(block, &block_symbols, reset)
             .map_err(|error| format!("block '{}': {error}", block.name))?;

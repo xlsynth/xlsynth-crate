@@ -1314,6 +1314,15 @@ fn validate_block_resources(block: &Block) -> Result<(), ValidationError> {
         block: block.name.clone(),
         reason,
     };
+    if block
+        .outer_attrs
+        .iter()
+        .filter_map(|attr| attr.as_source_block())
+        .nth(1)
+        .is_some()
+    {
+        return Err(violation("duplicate source_block attribute".to_string()));
+    }
     let has_clock = block.clock_port_name().is_some();
     if !block.registers.is_empty() && !has_clock {
         return Err(violation("registers require a clock port".to_string()));

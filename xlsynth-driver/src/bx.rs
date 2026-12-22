@@ -15,8 +15,8 @@ use xlsynth_bx::invariant_prover::{
 };
 use xlsynth_bx::{
     BlockBackend, BxTestOptions, CompiledFile, FunctionEvalMode, FunctionEvaluator, ImportOptions,
-    QuickCheckOptions, ResetBehavior, SourceTracking, compile_source_file_with_import_paths,
-    empty_package, prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
+    QuickCheckOptions, ResetBehavior, SourceTracking, compile_source_module, empty_package,
+    prepare_quickcheck_proofs, prepare_selected_block_assertion_proof,
     prepare_selected_invariant_proofs, run_tests_with_options,
 };
 use xlsynth_g8r::block2sequential::optimize_and_lower_bx_block;
@@ -24,7 +24,7 @@ use xlsynth_g8r::process_ir_path::CanonicalG8rOptions;
 use xlsynth_lean::block;
 use xlsynth_pir::block_cycles::eliminate_false_block_cycles;
 use xlsynth_pir::ir::{MemberType, Package, PackageMember};
-use xlsynth_pir::ir_parser::parse_xls_ir_package;
+use xlsynth_pir::ir_parser::{Parser, parse_xls_ir_package};
 use xlsynth_pir::ir_utils::is_valid_package_name;
 use xlsynth_prover::prover::types::{BoolPropertyResult, ProverFn};
 use xlsynth_prover::prover::{SolverChoice, SolverLimits, prover_for_choice_with_limits};
@@ -348,7 +348,7 @@ pub fn bx_test_command() -> Command {
 pub fn bx2ir_command() -> Command {
     add_bx_args(Command::new("bx2ir").about("Compiles BX source to a block IR package"))
         .args(ir_output_args())
-        .arg(module_name_arg().requires("verified-contract"))
+        .arg(module_name_arg())
         .arg(
             Arg::new("verified-contract")
                 .long("verified-contract")
@@ -586,12 +586,21 @@ fn with_bx_source<T>(
     let package = if let Some(link) = link {
         let ir = fs::read_to_string(link)
             .with_context(|| format!("failed to read linked IR file '{}'", link.display()))?;
-        parse_xls_ir_package(&ir).map_err(|error| {
-            anyhow!(
-                "failed to parse linked IR file '{}': {error}",
-                link.display()
+        // A BX dependency can carry PIR source identities. Retain the native
+        // XLS parser for linked XLS source with implicit node IDs.
+        parse_xls_ir_package(&ir)
+            .or_else(
+                |native_error| match Parser::new(&ir).parse_and_verify_package() {
+                    Ok(package) if package.uses_pir_extensions() => Ok(package),
+                    _ => Err(native_error),
+                },
             )
-        })?
+            .map_err(|error| {
+                anyhow!(
+                    "failed to parse linked IR file '{}': {error}",
+                    link.display()
+                )
+            })?
     } else {
         let name = path
             .file_stem()
@@ -628,6 +637,7 @@ fn with_bx_source<T>(
 fn compile_input(
     matches: &ArgMatches,
     config: &Option<ToolchainConfig>,
+    module_name: Option<&str>,
     tracking: Option<SourceTracking>,
     import_paths: Option<&mut BTreeSet<PathBuf>>,
 ) -> Result<CompiledFile> {
@@ -636,9 +646,10 @@ fn compile_input(
             active_low: matches.get_flag("reset-active-low"),
             asynchronous: matches.get_flag("reset-asynchronous"),
         };
-        let mut compiled = compile_source_file_with_import_paths(
+        let mut compiled = compile_source_module(
             &input.source,
             input.path,
+            module_name,
             &input.imports,
             input.package,
             reset,
@@ -755,11 +766,15 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
             if reset.active_low || reset.asynchronous {
                 bail!("verified contracts require synchronous active-high reset");
             }
-            let mut linked = xlsynth_bx::compile_with_source(
+            let module = matches
+                .get_one::<String>("module-name")
+                .expect("required --module-name");
+            let mut linked = xlsynth_bx::compile_module_with_source(
                 &input.source,
                 input.package,
                 reset,
                 &input.imports,
+                Some(module),
             )
             .map_err(|error| anyhow!("{}: {error}", input.path.display()))?;
             select_top(
@@ -771,12 +786,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
                 input.warnings_as_errors,
                 linked.checked.warnings(),
             )?;
-            contract.check_link(
-                &linked,
-                matches
-                    .get_one::<String>("module-name")
-                    .expect("required --module-name"),
-            )?;
+            contract.check_link(&linked, module)?;
             Ok(linked.package)
         })?;
         (package, Vec::new())
@@ -786,6 +796,7 @@ pub fn bx2ir(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<(
         let compiled = compile_input(
             matches,
             config,
+            matches.get_one::<String>("module-name").map(String::as_str),
             tracking,
             writing_sidecars.then_some(&mut imports),
         )?;
@@ -1330,7 +1341,7 @@ pub fn bx_to_lean(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Res
 /// requested cells.
 pub fn bx2gv(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
     g8r2gv::map_design(matches, || {
-        let compiled = compile_input(matches, config, None, None)?;
+        let compiled = compile_input(matches, config, None, None, None)?;
         let options = ir2gates::block_gatify_options(&CanonicalG8rOptions::default());
         optimize_and_lower_bx_block(&compiled.package, options).map_err(anyhow::Error::msg)
     })

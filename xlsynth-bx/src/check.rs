@@ -3173,6 +3173,7 @@ fn check_sources_impl(
                 declarations.is_block(name)
             });
     let mut checked = CheckedModule {
+        root_file: None,
         warnings,
         functions_with_test_discards: BTreeSet::new(),
         structs: structs

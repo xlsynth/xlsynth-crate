@@ -50,6 +50,8 @@ pub(crate) fn is_constexpr_only_name(name: &str) -> bool {
 /// hierarchy.
 #[derive(Clone, Debug)]
 pub struct CheckedModule {
+    /// Logical file of root declarations for file-based PIR emission.
+    pub(crate) root_file: Option<String>,
     pub(crate) warnings: Vec<BxWarning>,
     /// Pure-test callees and harnesses containing discarded field observations.
     pub(crate) functions_with_test_discards: BTreeSet<String>,
