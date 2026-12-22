@@ -231,12 +231,10 @@ impl BodyChecker<'_, '_> {
                     checker.charge_expansion("DSLX call arguments", work)?;
                 }
                 let operands = if checked.iter().any(Option::is_none) {
-                    let types = checker.resolver.contextual_data_types(
-                        module,
-                        function,
-                        &parametrics,
-                        &evidence,
-                    )?;
+                    let types = checker
+                        .resolver
+                        .contextual_data_types(module, function, &parametrics, &evidence)
+                        .map_err(|e| format!("{module}::{function}: {e}"))?;
                     checker.structs.update_imports(checker.resolver)?;
                     args.iter()
                         .zip(checked)

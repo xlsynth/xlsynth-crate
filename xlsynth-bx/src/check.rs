@@ -7138,7 +7138,11 @@ impl<'a, 'm> BodyChecker<'a, 'm> {
                     "{kind} '{spelling}' cannot be called as a function"
                 ));
             }
-            if args.iter().any(|arg| self.needs_contextual_import(arg)) {
+            // Only a standalone integer needs this extra context. A compound
+            // argument like `1 + 2` can supply its own width to a generic.
+            if args.iter().any(|arg| {
+                matches!(arg, Expr::Literal { ty: None, .. }) || self.needs_contextual_import(arg)
+            }) {
                 let value = self.contextual_import_call(&subject, &function, &[], args)?;
                 return Ok((value.ty, value.kind));
             }

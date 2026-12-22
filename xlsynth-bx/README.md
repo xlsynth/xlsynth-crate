@@ -1891,7 +1891,13 @@ fn as_header(x: Payload) -> Header { x }
 
 `compile_with_source` checks imports with the native DSLX frontend so it can return the original checked type annotations alongside the lowered package. For native checking, BX gives DSLX a private copy of the snapshot with relocated import paths, so DSLX evaluates dimensions and specializes functions against the selected modules. Emitted IR uses the original module names and source positions. For separate checking and lowering, pass the same options to `check_module_with_options`. The checked module retains the imported type definitions and function implementations, so `lower_module` uses the sources resolved at check time.
 
-BX checks the arguments, then asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization. Write a standalone integer argument with its type, as in `std::round_up_to_nearest(x, u32:4)`.
+BX asks the DSLX typechecker to infer the concrete function signature. Here `std::umul` returns `u13` because its result width is the sum of the operand widths. A call with `u8` and `u12` in the same block gets a separate `u20` specialization.
+
+A bare integer argument takes its width and signedness from the parameter.
+For example, `std::round_up_to_nearest(x, 4)` takes a `u32` as its second
+argument. For a parametric function, another argument can determine the type:
+in `std::ceil_div(x, 4)`, both arguments have the same unsigned width.
+If the width is independent, specify it explicitly, as in `std::umul(x, u5:3)`.
 
 An imported DSLX function accepts an explicit prefix of type and value
 parametrics in declaration order. This DSLX helper returns the supplied
