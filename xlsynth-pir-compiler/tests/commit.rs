@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use bitvec::field::BitField;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{BlockEvalError, RegisterInit, test_fixtures};
 use xlsynth_pir::ir_parser::Parser;
@@ -142,63 +141,5 @@ top block dut(clk: clock, addr: bits[1], data: bits[1], out: bits[1]) {
     );
     dut.tick(&idle)?;
     assert_eq!(dut.output(0)?, IrValue::bool(true));
-    Ok(())
-}
-
-#[test]
-fn native_drives_hold_between_ticks() -> Result<(), Box<dyn std::error::Error>> {
-    let package = Parser::new(test_fixtures::MIXED_RESET)
-        .parse_and_validate_package()
-        .map_err(|e| e.to_string())?;
-    let block = CompiledBlock::compile(&package, "pair")?;
-    let mut native = block.new_continuation(RegisterInit::AllZeros)?;
-    let mut reference = block.new_continuation(RegisterInit::AllZeros)?;
-    let zeros = [
-        IrValue::bool(false),
-        IrValue::bool(false),
-        IrValue::bool(false),
-    ];
-    // An invalid second port must not leave a stale idle-cache hit on
-    // retry: the next native edge should see the last successful drives.
-    for _ in 0..2 {
-        native.tick(&zeros)?;
-        reference.tick(&zeros)?;
-    }
-    let invalid = [IrValue::bool(true), IrValue::Token, IrValue::bool(false)];
-    assert!(native.tick(&invalid).is_err());
-    native.tick(&zeros)?;
-    reference.tick(&zeros)?;
-    assert!(!native.input_bits(0)?[0]);
-
-    native.input_bits_mut(0)?.set(0, true);
-    native.tick(&zeros)?;
-    assert!(!native.input_bits(0)?[0]);
-    reference.tick(&zeros)?;
-
-    native.settle(&zeros)?;
-    native.input_bits_mut(0)?.set(0, true);
-    assert!(native.commit().is_err());
-
-    for control in [1, 3, 7, 0, 2, 4, 5, 6] {
-        let inputs = [1, 2, 4].map(|mask| IrValue::bool(control & mask != 0));
-        for (index, value) in inputs.iter().enumerate() {
-            native.input_bits_mut(index)?.set(0, value.to_bool()?);
-        }
-        // Repeat the same drives without rewriting them.
-        for _ in 0..2 {
-            reference.tick(&inputs)?;
-            native.tick_native()?;
-            for index in 0..2 {
-                assert_eq!(
-                    native.output_bits(index)?.load_le::<u64>(),
-                    reference.output(index)?.to_u64()?
-                );
-            }
-            assert_eq!(native.snapshot()?.values(), reference.snapshot()?.values());
-        }
-        reference.tick(&zeros)?;
-        native.tick(&zeros)?;
-        assert!(!native.input_bits(0)?[0]);
-    }
     Ok(())
 }

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod native;
+pub use native::{NativeBlock, NativeField, NativeRecord, NativeType};
+
 use std::{mem, ptr};
 
-use bitvec::order::Lsb0;
-use bitvec::view::BitView;
 use xlsynth_pir::IrValue;
 use xlsynth_pir::block_eval::{
     BlockCycleEvents, BlockEvalError, BlockRegisterSource, BlockState, BlockValueKind, RegisterInit,
 };
 
-use super::native::{NativeTuple, PortBits, check_tuple, port_width};
 use super::{CompiledBlock, CompiledBlockError};
 use crate::{
     CompilerError, ExecutionContext, ExecutionOptions, NativeTupleFieldLayout, NativeValueLayout,
@@ -65,12 +65,11 @@ impl Samples<'_> {
 
 /// Mutable state and reusable buffers for one simulation of a compiled block.
 ///
-/// Supply every input to tick or settle, or use persistent native drives
-/// with [`Self::tick_native`]. A tick samples the pre-edge state and advances
-/// the registers. Settling samples
+/// Supply every input, including reset, when ticking or settling. A tick
+/// samples the pre-edge state and advances the registers. Settling samples
 /// the current state without an edge. Either operation preserves registers
-/// and previously sampled outputs on failure. Native views borrow the
-/// continuation. Owned outputs remain valid across later operations.
+/// and previously sampled outputs on failure. Output accessors produce owned
+/// values that remain valid across later operations.
 pub struct BlockContinuation<'block> {
     block: &'block CompiledBlock,
     inputs: Vec<NativeValueStorage>,
@@ -91,14 +90,10 @@ pub struct BlockContinuation<'block> {
     context: ExecutionContext<'block>,
     has_outputs: bool,
     settled: bool,
-    idle_inputs: Option<IdleInputs>,
-}
-
-// Save the last idle drives in the caller's format. Comparing before
-// conversion avoids both the JIT and marshaling on repeated idle ticks.
-enum IdleInputs {
-    Values(Vec<IrValue>),
-    Native(Vec<u64>),
+    // The caller lends us inputs for one tick. After an idle tick, keep a
+    // copy so we can reuse the outputs while those inputs repeat. A state
+    // change, settle or restore invalidates the copy.
+    idle_inputs: Option<Vec<IrValue>>,
 }
 
 /// Committed state in the two storage classes of the root cycle.
@@ -259,114 +254,7 @@ impl CompiledBlock {
     }
 }
 
-impl<'block> BlockContinuation<'block> {
-    /// Drive one bits input in place. Other drives hold until overwritten.
-    /// Inputs start at zero. Taking a mutable view cancels a pending settle.
-    pub fn input_bits_mut(&mut self, index: usize) -> Result<&mut PortBits, CompiledBlockError> {
-        let width = port_width(self.input_layout(index)?)?;
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut self.drive(index).words);
-        Ok(&mut bytes.view_bits_mut::<Lsb0>()[..width])
-    }
-
-    /// Inspect the current drive without invalidating it.
-    pub fn input_bits(&self, index: usize) -> Result<&PortBits, CompiledBlockError> {
-        let width = port_width(self.input_layout(index)?)?;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.inputs[index].words);
-        Ok(&bytes.view_bits::<Lsb0>()[..width])
-    }
-
-    /// Drive a tuple without copying uninitialized Rust padding into the JIT.
-    pub fn set_input_tuple<T: NativeTuple>(
-        &mut self,
-        index: usize,
-        value: &T,
-    ) -> Result<(), CompiledBlockError> {
-        let fields = check_tuple::<T>(self.input_layout(index)?)?;
-        let dst = self.drive(index).as_mut_ptr();
-        let src = ptr::from_ref(value).cast::<u8>();
-        for field in fields {
-            let offset = field.offset;
-            // SAFETY: check_tuple matched the native offsets and field widths.
-            // Only the initialized carrier bytes are copied. The destination
-            // belongs to this continuation and cannot alias the caller's value.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    src.add(offset),
-                    dst.add(offset),
-                    field.layout.byte_count(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Borrow the last successful sample until the next mutable operation.
-    pub fn output_bits(&self, index: usize) -> Result<&PortBits, CompiledBlockError> {
-        let field = self.output_field(index)?;
-        let width = port_width(&field.layout)?;
-        let bytes: &[u8] = bytemuck::cast_slice(&self.last_samples.words);
-        Ok(&bytes[field.offset..].view_bits::<Lsb0>()[..width])
-    }
-
-    /// Borrow a tuple directly from the native result buffer. No field copies.
-    pub fn output_tuple<T: NativeTuple>(&self, index: usize) -> Result<&T, CompiledBlockError> {
-        let field = self.output_field(index)?;
-        check_tuple::<T>(&field.layout)?;
-        // SAFETY: the sample is aligned and initialized for the verified
-        // native tuple. Its borrow prevents recycling the buffer.
-        Ok(unsafe { &*self.last_samples.as_ptr().add(field.offset).cast::<T>() })
-    }
-
-    /// Clock the current native drives with the same edge and event semantics
-    /// as tick(). An ordinary tick or settle also overwrites the input drives.
-    pub fn tick_native(&mut self) -> Result<BlockCycleEvents, CompiledBlockError> {
-        self.settled = false;
-        if let Some(IdleInputs::Native(saved)) = &self.idle_inputs
-            && self.input_words().eq(saved)
-        {
-            return Ok(BlockCycleEvents::default());
-        }
-        let cached = self.idle_inputs.take();
-        self.evaluate_native()?;
-        let (events, unchanged) = self.apply_edge(true)?;
-        if unchanged {
-            let mut saved = match cached {
-                Some(IdleInputs::Native(words)) => words,
-                _ => Vec::new(),
-            };
-            saved.clear();
-            saved.extend(self.input_words());
-            self.idle_inputs = Some(IdleInputs::Native(saved));
-        }
-        self.publish_outputs();
-        Ok(events)
-    }
-
-    fn input_words(&self) -> impl Iterator<Item = &u64> {
-        self.inputs.iter().flat_map(|input| &input.words)
-    }
-
-    fn drive(&mut self, index: usize) -> &mut NativeValueStorage {
-        self.settled = false;
-        // Native ticks compare the actual drives. A value-based cache
-        // hit would skip writing them back after an in-place edit.
-        if matches!(self.idle_inputs, Some(IdleInputs::Values(_))) {
-            self.idle_inputs = None;
-        }
-        &mut self.inputs[index]
-    }
-
-    /// The register and RAM arguments after the last port are private.
-    fn input_layout(&self, index: usize) -> Result<&'block NativeValueLayout, CompiledBlockError> {
-        if index >= self.inputs.len() {
-            return Err(CompilerError::InvalidArgument(format!(
-                "invalid block input index {index}"
-            ))
-            .into());
-        }
-        Ok(&self.block.compiler.param_layouts()[index])
-    }
-
+impl BlockContinuation<'_> {
     /// Makes combinational outputs available for the supplied inputs and
     /// current registers without advancing the clock. Inputs follow declaration
     /// order. Register writes, assertions, traces and covers are only
@@ -455,16 +343,14 @@ impl<'block> BlockContinuation<'block> {
                     value,
                 )?;
             }
+            self.pointers[index] = self.inputs[index].as_ptr();
         }
         self.evaluate_native()
     }
 
-    /// Both input APIs feed the same JIT entry and register buffers.
+    /// The caller has prepared all data input buffers and their pointers.
     fn evaluate_native(&mut self) -> Result<(), CompiledBlockError> {
         let compiler = &self.block.compiler;
-        for (arg, storage) in self.pointers.iter_mut().zip(&self.inputs) {
-            *arg = storage.as_ptr();
-        }
         // A successful tick swaps current and next. Restore can replace
         // both input allocations, so always refresh their base addresses.
         let mut state_args = self.pointers[self.inputs.len()..].iter_mut();
@@ -503,25 +389,22 @@ impl<'block> BlockContinuation<'block> {
         // Bindings can change between ticks, so compare by port. A match
         // skips evaluate(), including its input validation. Iterator equality
         // checks the count and IrValue equality includes the type.
-        if let Some(IdleInputs::Values(saved)) = &self.idle_inputs
+        if let Some(saved) = &self.idle_inputs
             && order.clone().map(|i| &saved[i]).eq(inputs)
         {
             return Ok(BlockCycleEvents::default());
         }
-        // Even a failed edge can change the drives visible to tick_native.
-        // Only reuse the cache once the new samples have been accepted.
-        let cached = self.idle_inputs.take();
         self.evaluate(inputs, order.clone())?;
         let (events, unchanged) = self.apply_edge(check_assertions)?;
         if unchanged {
-            let mut saved = match cached {
-                Some(IdleInputs::Values(values)) => values,
-                _ => vec![IrValue::Token; inputs.len()],
-            };
+            let saved = self
+                .idle_inputs
+                .get_or_insert_with(|| vec![IrValue::Token; inputs.len()]);
             for (value, i) in inputs.iter().zip(order) {
                 saved[i].clone_from(value);
             }
-            self.idle_inputs = Some(IdleInputs::Values(saved));
+        } else {
+            self.idle_inputs = None;
         }
         self.publish_outputs();
         Ok(events)
@@ -606,8 +489,8 @@ impl<'block> BlockContinuation<'block> {
         self.has_outputs = true;
     }
 
-    /// Restrict access to published ports, not the private samples after them.
-    fn output_field(&self, index: usize) -> Result<&NativeTupleFieldLayout, CompiledBlockError> {
+    /// Reads an owned, typed output from the last successful tick or settle.
+    pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
         if index >= self.block.plan.outputs().len() {
             return Err(CompilerError::InvalidArgument(format!(
                 "invalid block output index {index}"
@@ -620,12 +503,7 @@ impl<'block> BlockContinuation<'block> {
             )
             .into());
         }
-        Ok(&self.fields[index])
-    }
-
-    /// Reads an owned, typed output from the last successful tick or settle.
-    pub fn output(&self, index: usize) -> Result<IrValue, CompiledBlockError> {
-        let field = self.output_field(index)?;
+        let field = &self.fields[index];
         // SAFETY: output fields prefix the native result tuple, whose storage
         // remains intact until outputs are published or the continuation is
         // restored.

@@ -760,57 +760,59 @@ Each nested struct that the decoder constructs must also derive
 DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
 handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
 
-### Using BX records in Rust
+### Driving a BX block from Rust
 
-A BX struct passed to a block becomes a tuple in IR. Packing it with
-`to_bits()` also erases the field widths. Generate the Rust binding from the
-checked BX declaration so the testbench doesn't have to repeat the layout.
+A BX testbench can name a field like `bus.requests[1].tag`. After lowering,
+IR knows the tuple positions and widths but not the field names. Generate
+the Rust interface from the checked BX block, before lowering.
 
-For the `Header` above, a `build.rs` can write the bindings to `OUT_DIR`:
+For example, the [exchange block](tests/rust_bindings.rs) has this input:
+
+```text
+pub struct Request { tag: u3, delta: s5, payload: uN[67] }
+pub struct Bus { valid: u2, requests: Request[2] }
+```
+
+In `build.rs`, use `xlsynth-bx` as a build dependency:
 
 ```rust,no_run
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_struct};
+use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_bindings};
 
-println!("cargo:rerun-if-changed=header.bx");
-let source = std::fs::read_to_string("header.bx")?;
+println!("cargo:rerun-if-changed=exchange.bx");
+let source = std::fs::read_to_string("exchange.bx")?;
 let module = check_source_with_options(&source, &ImportOptions::default())?;
-let header = module.structs().iter()
-    .find(|s| s.name == "Header")
-    .ok_or("missing Header")?;
 let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-std::fs::write(out.join("header.rs"), emit_rust_struct(header)?)?;
+std::fs::write(out.join("exchange.rs"), emit_rust_bindings(&module, "exchange")?)?;
 # Ok(())
 # }
 ```
 
-Include the file in a simulator that depends on `xlsynth-pir-compiler` and
-`xlsynth-pir-compiler-runtime`. The generated `#[repr(C)]` struct uses the
-same checked bit types as the typed AOT bindings.
+Include the generated file in its own module. The client needs
+`xlsynth-pir-compiler` and `xlsynth-pir-compiler-runtime`. Given a compiled
+`exchange` block and a `Request`, drive the second request like this:
 
-```text
-use xlsynth_pir_compiler::block::NativeTuple;
-include!(concat!(env!("OUT_DIR"), "/header.rs"));
-
-// A tuple port uses native field alignment. A bus packs two 8-bit
-// headers into 16 bits, with lane zero at the low end.
-sim.set_input_tuple(0, &header)?;
-header.write_lane(sim.input_bits_mut(1)?, 0)?;
-sim.tick_native()?;
-
-let reply = sim.output_tuple::<Header>(0)?;
-if reply.urgent.to_bool() {
-    let next = Header::read_lane(sim.output_bits(1)?, 1)?;
+```rust,ignore
+mod exchange {
+    include!(concat!(env!("OUT_DIR"), "/exchange.rs"));
 }
+
+let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
+sim.inputs.bus.requests[1] = request;
+sim.inputs.bus.valid.set(1);
+sim.tick_native()?;
+assert_eq!(sim.outputs()?.selected.tag, request.tag);
+sim.inputs.bus.valid.clear(1);
 ```
 
-Tuple access checks the field widths and offsets against the compiled
-port. Reading a packed lane copies only that record. Writing it preserves
-neighboring lanes, even across a shared byte. The caller chooses the record
-type because a bus width alone does not identify it.
+The clock is implicit. Inputs, including any reset pin, start at zero and
+hold until changed. A tick samples outputs before advancing the registers.
+Borrow the last successful sample with `outputs()?` or copy a field to
+keep it across ticks.
 
-Bindings support nonempty, concrete structs of booleans and nonzero-width
-bit vectors. Packed access requires a little-endian host.
+The generator preserves named structs, fixed-size arrays, booleans, and
+nonzero-width signed and unsigned bit vectors. A packed bit vector stays
+a bit vector: only a BX array declares an element type and count.
 
 ### Struct updates
 

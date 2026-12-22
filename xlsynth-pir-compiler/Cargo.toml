@@ -12,7 +12,6 @@ documentation = "https://docs.rs/xlsynth"
 workspace = true
 
 [dependencies]
-bitvec = "1.0.1"
 bytemuck = "1"
 cranelift-codegen = "0.132.0"
 cranelift-frontend = "0.132.0"

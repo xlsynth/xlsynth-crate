@@ -346,6 +346,18 @@ macro_rules! define_public_bits_wrappers {
                 Self($raw_name::<BIT_COUNT>::from_raw_bits(value))
             }
 
+            /// Set a bit in an unsigned mask. Bit zero is the least significant.
+            pub fn set(&mut self, index: usize) {
+                assert!(index < BIT_COUNT, "bit index out of range");
+                *self = Self::from_raw_bits(self.raw_bits() | (1u64 << index));
+            }
+
+            /// Clear a bit in an unsigned mask.
+            pub fn clear(&mut self, index: usize) {
+                assert!(index < BIT_COUNT, "bit index out of range");
+                *self = Self::from_raw_bits(self.raw_bits() & !(1u64 << index));
+            }
+
             /// Returns the unsigned value in its narrowest native carrier.
             pub const fn $to_unsigned(self) -> $unsigned_carrier {
                 self.0.get()

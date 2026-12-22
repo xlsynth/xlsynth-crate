@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use ::xlsynth_pir_compiler::block::{NativeField, NativeRecord, NativeType};
+
+pub type Simulation<'a> = ::xlsynth_pir_compiler::block::NativeBlock<'a, BlockInputs, BlockOutputs>;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub tag: ::xlsynth_pir_compiler_runtime::UnsignedBitsInU8<3>,
+    pub delta: ::xlsynth_pir_compiler_runtime::SignedBitsInU8<5>,
+    pub payload: ::xlsynth_pir_compiler_runtime::UnsignedWideBits<67, 2>,
+}
+
+impl ::core::default::Default for Request {
+    fn default() -> Self {
+        Self {
+            tag: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            delta: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            payload: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+        }
+    }
+}
+
+impl ::xlsynth_pir_compiler_runtime::AllZeros for Request {
+    fn all_zeros() -> Self { ::core::default::Default::default() }
+}
+
+// SAFETY: fields and layout come from the same checked types. Leaves
+// use native AOT carriers and Rust supplies the actual C offsets.
+unsafe impl NativeRecord for Request {
+    const FIELDS: &'static [NativeField] = &[
+        NativeField { name: "tag", offset: ::core::mem::offset_of!(Self, tag), ty: NativeType::Bits(3) },
+        NativeField { name: "delta", offset: ::core::mem::offset_of!(Self, delta), ty: NativeType::Bits(5) },
+        NativeField { name: "payload", offset: ::core::mem::offset_of!(Self, payload), ty: NativeType::Bits(67) },
+    ];
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bus {
+    pub valid: ::xlsynth_pir_compiler_runtime::UnsignedBitsInU8<2>,
+    pub requests: [Request; 2],
+}
+
+impl ::core::default::Default for Bus {
+    fn default() -> Self {
+        Self {
+            valid: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            requests: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+        }
+    }
+}
+
+impl ::xlsynth_pir_compiler_runtime::AllZeros for Bus {
+    fn all_zeros() -> Self { ::core::default::Default::default() }
+}
+
+// SAFETY: fields and layout come from the same checked types. Leaves
+// use native AOT carriers and Rust supplies the actual C offsets.
+unsafe impl NativeRecord for Bus {
+    const FIELDS: &'static [NativeField] = &[
+        NativeField { name: "valid", offset: ::core::mem::offset_of!(Self, valid), ty: NativeType::Bits(2) },
+        NativeField { name: "requests", offset: ::core::mem::offset_of!(Self, requests), ty: NativeType::Array(&NativeType::Record(Request::FIELDS), 2) },
+    ];
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockInputs {
+    pub rst: ::xlsynth_pir_compiler_runtime::Bool,
+    pub bus: Bus,
+}
+
+impl ::core::default::Default for BlockInputs {
+    fn default() -> Self {
+        Self {
+            rst: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            bus: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+        }
+    }
+}
+
+impl ::xlsynth_pir_compiler_runtime::AllZeros for BlockInputs {
+    fn all_zeros() -> Self { ::core::default::Default::default() }
+}
+
+// SAFETY: fields and layout come from the same checked types. Leaves
+// use native AOT carriers and Rust supplies the actual C offsets.
+unsafe impl NativeRecord for BlockInputs {
+    const FIELDS: &'static [NativeField] = &[
+        NativeField { name: "rst", offset: ::core::mem::offset_of!(Self, rst), ty: NativeType::Bits(1) },
+        NativeField { name: "bus", offset: ::core::mem::offset_of!(Self, bus), ty: NativeType::Record(Bus::FIELDS) },
+    ];
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockOutputs {
+    pub selected: Request,
+    pub prev_valid: ::xlsynth_pir_compiler_runtime::Bool,
+}
+
+impl ::core::default::Default for BlockOutputs {
+    fn default() -> Self {
+        Self {
+            selected: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            prev_valid: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+        }
+    }
+}
+
+impl ::xlsynth_pir_compiler_runtime::AllZeros for BlockOutputs {
+    fn all_zeros() -> Self { ::core::default::Default::default() }
+}
+
+// SAFETY: fields and layout come from the same checked types. Leaves
+// use native AOT carriers and Rust supplies the actual C offsets.
+unsafe impl NativeRecord for BlockOutputs {
+    const FIELDS: &'static [NativeField] = &[
+        NativeField { name: "selected", offset: ::core::mem::offset_of!(Self, selected), ty: NativeType::Record(Request::FIELDS) },
+        NativeField { name: "prev_valid", offset: ::core::mem::offset_of!(Self, prev_valid), ty: NativeType::Bits(1) },
+    ];
+}

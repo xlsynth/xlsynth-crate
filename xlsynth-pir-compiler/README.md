@@ -69,19 +69,13 @@ and read selected outputs using `output(index)`. To bind a caller's port order o
 them. Output reads return owned values. Wide operations, materializing typed
 outputs, and event collection can allocate.
 
-For direct access to the JIT buffers, use `input_bits_mut(index)` for a flat
-port or `set_input_tuple(index, &record)` for a generated native tuple.
-Inputs, including reset, start at zero and hold until changed. Call
-`tick_native()` to advance one edge. Borrow the pre-edge outputs with
-`output_bits(index)` or `output_tuple::<Record>(index)`. The borrow prevents
-another tick from recycling the sample while it is in use. Take an owned
-`output(index)` instead if you need to keep a value across ticks.
-
-Flat views expose just the logical bits, least significant first, on
-little-endian hosts. Tuple ports use `NativeValueLayout`, including C
-alignment and padding. The two representations are not interchangeable.
-See [BX Rust bindings](../xlsynth-bx/README.md#using-bx-records-in-rust)
-for an example.
+For [generated BX bindings](../xlsynth-bx/README.md#driving-a-bx-block-from-rust),
+`NativeBlock` wraps the same continuation. At construction it checks the
+top-level port names and order, field offsets, bit widths and array lengths.
+Nested IR tuples do not retain member names. Each `tick_native()` copies
+the data fields from `inputs` into native argument buffers, skipping Rust
+padding. `outputs()?` borrows the sampled output record directly. Neither
+operation requires converting the ports to `IrValue`.
 
 Ordinary registers occupy two aligned buffers with identical layouts.
 Each retained stateful child receives one pointer into the current buffer

@@ -1,117 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compile the golden bindings as a client would and compare with BX's own
-//! packing and unpacking. A Rust-only round trip could hide a reversed layout.
+//! Compile the generated bindings as a client would. Compare both sides
+//! of the clock edge against the ordinary IrValue path.
 
 use std::error::Error;
-
 use xlsynth_bx::{
-    ResetBehavior, check_module, emit_rust_struct, empty_package, lower_module, parse_module,
+    ResetBehavior, check_module, emit_rust_bindings, empty_package, lower_module, parse_module,
 };
 use xlsynth_pir::block_eval::RegisterInit;
 use xlsynth_pir::{IrBits, IrValue};
-use xlsynth_pir_compiler::block::{CompiledBlock, NativeTuple};
+use xlsynth_pir_compiler::block::CompiledBlock;
 use xlsynth_pir_compiler_runtime::{Bool, SignedBitsInU8, UnsignedBitsInU8, UnsignedWideBits};
 
-include!("fixtures/reply.golden.rs");
+mod exchange {
+    include!("fixtures/exchange.golden.rs");
+}
 
 const SOURCE: &str = r#"
-#[derive(ToBits, FromBits)]
-pub struct Reply { valid: bool, tag: u3, delta: s5, payload: uN[67] }
+pub struct Request { tag: u3, delta: s5, payload: uN[67] }
+pub struct Bus { valid: u2, requests: Request[2] }
+pub struct Reply { selected: Request, prev_valid: bool }
 
-pub block exchange(clk, bus: uN[152], lo: Reply, hi: Reply) -> (Reply, Reply, uN[152]) {
-    (Reply::from_bits(bus[0+:uN[76]]), Reply::from_bits(bus[76+:uN[76]]),
-     hi.to_bits() ++ lo.to_bits())
+pub block exchange(clk, bus: Bus) -> Reply {
+    reg valid_q: bool = false;
+    let pick = bus.valid[1+:u1];
+    valid_q := pick;
+    Reply { selected: bus.requests[pick], prev_valid: valid_q }
 }
 "#;
 
 #[test]
-fn tuple_ports_and_packed_lanes_agree_with_bx() -> Result<(), Box<dyn Error>> {
+fn drive_nested_requests_and_sample_the_selected_record() -> Result<(), Box<dyn Error>> {
     let checked = check_module(&parse_module(SOURCE)?)?;
-    let rust = emit_rust_struct(&checked.structs()[0])?;
+    let rust = emit_rust_bindings(&checked, "exchange")?;
     assert_eq!(
         format!("// SPDX-License-Identifier: Apache-2.0\n\n{rust}"),
-        include_str!("fixtures/reply.golden.rs")
+        include_str!("fixtures/exchange.golden.rs")
     );
 
-    let lo = Reply {
-        valid: Bool::new(true),
+    let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
+    let block = CompiledBlock::compile(&package, "exchange")?;
+    let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
+    let mut reference = block.new_continuation(RegisterInit::AllZeros)?;
+    assert!(sim.outputs().is_err());
+
+    // The signed field and the wide payload leave padding in each request.
+    let lo = exchange::Request {
         tag: UnsignedBitsInU8::new(5),
         delta: SignedBitsInU8::new(-7),
         payload: UnsignedWideBits::from_limbs([u64::MAX, 7])?,
     };
-    let hi = Reply {
+    let hi = exchange::Request {
         tag: UnsignedBitsInU8::new(2),
         delta: SignedBitsInU8::new(12),
         payload: UnsignedWideBits::from_limbs([3, 0])?,
-        ..Default::default()
     };
-    let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
-    let block = CompiledBlock::compile(&package, "exchange")?;
-    let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
-    assert!(sim.output_tuple::<Reply>(0).is_err());
-
-    // The two 76-bit lanes share a byte. Drive them in reverse order.
-    let bus = sim.input_bits_mut(0)?;
-    hi.write_lane(bus, 1)?;
-    lo.write_lane(bus, 0)?;
-    assert!(hi.write_lane(bus, 2).is_err());
-    assert!(Reply::read_lane(&bus[1..], 0).is_err());
-    sim.set_input_tuple(1, &lo)?;
-    sim.set_input_tuple(2, &hi)?;
-    sim.tick_native()?;
-
-    assert_eq!(sim.output_tuple::<Reply>(0)?, &lo);
-    assert_eq!(sim.output_tuple::<Reply>(1)?, &hi);
-    let packed = sim.output_bits(2)?;
-    assert_eq!(packed, sim.input_bits(0)?);
-    assert_eq!(Reply::read_lane(packed, 0)?, lo);
-    assert_eq!(Reply::read_lane(packed, 1)?, hi);
-    // The existing IrValue path must see the same fields, including the
-    // sign bit and all 67 bits of payload.
-    assert_eq!(
-        sim.output(0)?,
+    let requests = IrValue::make_array(&[
         IrValue::make_tuple(&[
-            IrValue::bool(true),
             IrValue::make_ubits(3, 5)?,
             IrValue::make_sbits(5, -7)?,
             IrValue::from_bits(&IrBits::all_ones(67)),
-        ])
-    );
+        ]),
+        IrValue::make_tuple(&[
+            IrValue::make_ubits(3, 2)?,
+            IrValue::make_sbits(5, 12)?,
+            IrValue::make_ubits(67, 3)?,
+        ]),
+    ])?;
+    sim.inputs.bus.requests[1] = hi;
+    sim.inputs.bus.requests[0] = lo;
+    sim.inputs.bus.valid.set(0);
+    sim.inputs.bus.valid.set(1);
+    // Exercise a held drive, idle reuse, a reset edge, and a changed mask.
+    for (reset, mask) in [(false, 3), (false, 3), (false, 3), (true, 3), (false, 1)] {
+        sim.inputs.rst = Bool::new(reset);
+        if mask == 1 {
+            sim.inputs.bus.valid.clear(1);
+        }
+        sim.tick_native()?;
+        reference.tick(&[
+            IrValue::bool(reset),
+            IrValue::make_tuple(&[IrValue::make_ubits(2, mask)?, requests.clone()]),
+        ])?;
+        let reply = sim.outputs()?;
+        assert_eq!(reply.selected, if mask == 3 { hi } else { lo });
+        assert_eq!(
+            reference.output(0)?,
+            requests.get_element(usize::from(mask == 3))?
+        );
+        assert_eq!(
+            IrValue::bool(reply.prev_valid.to_bool()),
+            reference.output(1)?
+        );
+    }
 
-    // A changed tuple must invalidate an idle sample even when all
-    // packed inputs are held, and vice versa.
+    sim.inputs.bus.requests[0] = hi;
     sim.tick_native()?;
-    sim.set_input_tuple(1, &hi)?;
-    sim.tick_native()?;
-    assert_eq!(Reply::read_lane(sim.output_bits(2)?, 0)?, hi);
-    hi.write_lane(sim.input_bits_mut(0)?, 0)?;
-    sim.tick_native()?;
-    assert_eq!(sim.output_tuple::<Reply>(0)?, &hi);
+    assert_eq!(sim.outputs()?.selected, hi);
     Ok(())
 }
 
 #[test]
-fn reject_mismatched_tuple_layouts() -> Result<(), Box<dyn Error>> {
-    // Same native size, offsets and bit count as Reply, different field widths.
-    let source = SOURCE.replace("tag: u3, delta: s5", "tag: u4, delta: s4");
-    let checked = check_module(&parse_module(&source)?)?;
-    let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
-    let block = CompiledBlock::compile(&package, "exchange")?;
-    let mut sim = block.new_continuation(RegisterInit::AllZeros)?;
-    assert!(sim.set_input_tuple(1, &Reply::default()).is_err());
-    assert!(sim.input_bits_mut(1).is_err());
-    assert!(sim.input_bits(3).is_err());
-    sim.tick_native()?;
-    assert!(sim.output_tuple::<Reply>(0).is_err());
-    assert!(sim.output_bits(0).is_err());
-    assert!(sim.output_bits(3).is_err());
-    Ok(())
-}
-
-#[test]
-fn reject_aggregate_fields_instead_of_erasing_their_shape() -> Result<(), Box<dyn Error>> {
-    let checked = check_module(&parse_module("struct Pair { parts: (u4, u4) }")?)?;
-    assert!(emit_rust_struct(&checked.structs()[0]).is_err());
+fn reject_stale_bindings_before_the_first_tick() -> Result<(), Box<dyn Error>> {
+    for source in [
+        SOURCE.replace("tag: u3, delta: s5", "tag: u4, delta: s4"),
+        SOURCE.replace("Request[2]", "Request[3]"),
+        SOURCE.replace("prev_valid", "old_valid"),
+        SOURCE.replace("bus", "renamed"),
+    ] {
+        let checked = check_module(&parse_module(&source)?)?;
+        let package = lower_module(&checked, empty_package("packets"), ResetBehavior::default())?;
+        let block = CompiledBlock::compile(&package, "exchange")?;
+        assert!(exchange::Simulation::new(&block, RegisterInit::AllZeros).is_err());
+    }
     Ok(())
 }

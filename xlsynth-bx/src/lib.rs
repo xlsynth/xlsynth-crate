@@ -44,7 +44,7 @@ pub use parser::outline::{
     parse_dslx_outline,
 };
 pub use parser::parse_module;
-pub use rust_bindings::emit_rust_struct;
+pub use rust_bindings::emit_rust_bindings;
 pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
