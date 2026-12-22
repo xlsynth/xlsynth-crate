@@ -9,7 +9,7 @@ Use --rust-tests-only to run ordinary Cargo tests. Requires Python 3.11+.
 Usage:
   python3 scripts/run_all_fuzz_tests.py
 
-  # Reuse compatible workspace test artifacts as in the Ubuntu 24.04 job.
+  # Reuse compatible test artifacts as in the Ubuntu 24.04 aux job.
   python3 scripts/run_all_fuzz_tests.py --rust-tests-only --features with-bitwuzla-system,external-yosys --target-dir target
 
   # Override the default shared build directory (target/fuzz-ci):

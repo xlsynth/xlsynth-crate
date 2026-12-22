@@ -38,10 +38,10 @@ and graph-literal generation keep their existing distributions.
 
 ### Running the Rust tests and the fuzz smoke suite
 
-Each `*/fuzz` package has its own Cargo workspace. The Ubuntu 24.04 job runs
-the Rust tests in these packages after the main workspace tests. They share
-`target/` so Cargo can reuse compatible builds. Both runner modes require
-Python 3.11+.
+Each `*/fuzz` package has its own Cargo workspace. The Ubuntu 24.04 aux job
+runs their Rust tests alongside the Lean, Icarus, and Yosys suites. They share
+`target/` so Cargo can reuse compatible builds. Both modes of the fuzz runner
+require Python 3.11+.
 
 ```shell
 python3 scripts/run_all_fuzz_tests.py --rust-tests-only \

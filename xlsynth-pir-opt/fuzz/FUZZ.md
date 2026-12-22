@@ -92,7 +92,7 @@ supported. All widths receive a concrete zero-input check in addition to SMT.
 The replay audit requires forced and real-cost proved fusions for every scalar
 family in both priority directions, specifically in PIR-only mode, so later XLS
 canonicalization cannot fill a missing scalar hit. It also rejects any
-inconclusive proof. The Ubuntu 24.04 job runs the deterministic matrix in the
+inconclusive proof. The Ubuntu 24.04 aux job runs the deterministic matrix in the
 `deterministic_corpus_exercises_required_semantic_cases` unit test.
 To print the coverage counts locally, run the
 `priority_result_fusion_coverage` example without corpus arguments.
