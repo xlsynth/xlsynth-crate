@@ -11,13 +11,22 @@ cargo-fuzz = true
 xlsynth-fuzz-deps = { path = "../../scripts/fuzz/deps" }
 libfuzzer-sys = "0.4"
 num-bigint = "0.4.6"
+rand = "0.8"
 tempfile = "3.20"
 xlsynth = { path = "../../xlsynth", version = "0.97.0" }
 xlsynth-bx = { path = "..", version = "0.97.0" }
 xlsynth-pir = { path = "../../xlsynth-pir", version = "0.97.0" }
+xlsynth-pir-compiler = { path = "../../xlsynth-pir-compiler", version = "0.97.0" }
+xlsynth-pir-compiler-runtime = { path = "../../xlsynth-pir-compiler-runtime", version = "0.97.0" }
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "fuzz_bx_rust_bindings"
+path = "fuzz_targets/fuzz_bx_rust_bindings.rs"
+test = false
+doc = false
 
 [[bin]]
 name = "fuzz_bx_dslx_annotation_scope"
