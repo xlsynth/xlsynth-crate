@@ -1295,6 +1295,58 @@ block sample(x: u8) -> (u9, u5) {
 }
 
 #[test]
+fn imported_calls_infer_integer_arguments_without_explicit_parametrics()
+-> Result<(), Box<dyn Error>> {
+    let root = tempdir()?;
+    write_module(
+        root.path(),
+        "operands.x",
+        r#"
+pub fn decode(command: u8, step: u7) -> u8 { command + (step as u8) }
+pub fn offset(step: s7) -> s16 { step as s16 }
+pub fn add<S: bool, N: u32>(x: xN[S][N], y: xN[S][N]) -> xN[S][N] { x + y }
+pub fn widen<N: u32, M: u32 = {N + u32:1}>(x: uN[N], y: uN[M]) -> uN[M] { (x as uN[M]) + y }
+"#,
+    )?;
+    let options = search_paths(&[root.path()]);
+    let source = r#"
+use operands;
+use operands::add;
+fn sample(command: u8) -> (u8, s16, s16, u8, s8) {
+    (operands::decode(command, 3), operands::offset(-3), operands::offset(0x7f),
+     add(command, 3), add(-3, command as s8))
+}
+#[allow(combinational_block)]
+block circuit(x: u8) -> ((u8, s16, s16, u8, s8), u9) {
+    (sample(x), operands::widen(x, 3))
+}
+"#;
+    let package = compile_with_options(
+        source,
+        empty_package("design"),
+        ResetBehavior::default(),
+        &options,
+    )?;
+    assert_eq!(
+        run_block(&package, 255)?,
+        IrValue::parse_typed(
+            "((bits[8]:2, bits[16]:-3, bits[16]:-1, bits[8]:2, bits[8]:-4), bits[9]:258)"
+        )?
+    );
+    for body in [
+        "operands::decode(x, 128)",
+        "operands::decode(x, -1)",
+        "operands::decode(x, u6:3)",
+        "operands::offset(64) as u8",
+        "operands::add(1, 3) as u8",
+        "operands::add(1, if x == 0 { 1 } else { 2 }) as u8",
+    ] {
+        assert_import_rejected("operands", body, "u8", &options);
+    }
+    Ok(())
+}
+
+#[test]
 fn native_value_arguments_supply_context_to_scalar_and_aggregate_data_literals()
 -> Result<(), Box<dyn Error>> {
     let root = tempdir()?;
