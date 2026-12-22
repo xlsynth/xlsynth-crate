@@ -7,7 +7,7 @@
 - **`aig_sim`**: scalar and SIMD gate-level simulators.
 - **`liberty` / `liberty_proto`**: Liberty parsing, indexing, and proto bindings.
 - **`netlist`**: Verilog-like gate-level netlist parsing, connectivity, cone traversal, and GV→IR.
-- **`transforms`**: local gate-level rewrite passes used by optimization and MCMC logic.
+- **`transforms`**: local gate-level rewrites and their candidate selection logic.
 
 Most functionality is exposed via the `xlsynth_g8r` library and thin binaries under `src/bin/`.
 
