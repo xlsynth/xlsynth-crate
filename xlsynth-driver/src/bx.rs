@@ -362,6 +362,19 @@ fn proof_names_arg(flag: &'static str) -> Arg {
         .conflicts_with("test-filter")
 }
 
+pub fn bx_prove_all_command() -> Command {
+    let command = add_bx_source_args(
+        Command::new("bx-prove-all")
+            .about("Check BX invariants, assertions, validity contracts and clocked QuickChecks"),
+    )
+    .arg(test_filter_arg())
+    .arg(crate::solver_arg_with_toolchain(
+        "SMT solver for all proofs",
+        false,
+    ));
+    invariant_args(command)
+}
+
 pub fn bx_prove_validity_command() -> Command {
     let command = add_bx_source_args(
         Command::new("bx-prove-validity")
@@ -930,8 +943,10 @@ enum ProofSelection<'a> {
 }
 
 impl<'a> ProofSelection<'a> {
-    fn from_args(matches: &'a ArgMatches, flag: &str) -> Result<Self> {
-        if let Some(values) = matches.get_many::<String>(flag) {
+    fn from_args(matches: &'a ArgMatches, flag: Option<&str>) -> Result<Self> {
+        if let Some(flag) = flag
+            && let Some(values) = matches.get_many::<String>(flag)
+        {
             let names: BTreeSet<_> = values.map(|name| name.trim()).collect();
             if names.contains("") {
                 bail!("--{flag} expects a nonempty name");
@@ -973,8 +988,42 @@ impl<'a> ProofSelection<'a> {
     }
 }
 
-fn no_targets(matches: &ArgMatches, path: &Path) -> Result<()> {
+/// Returns true if the group ran any proofs.
+type ProofGroup = fn(&ArgMatches, &Option<ToolchainConfig>, &ProofSelection<'_>) -> Result<bool>;
+
+/// Run each requested group, then handle failures and unmatched filters once.
+pub fn bx_prove(
+    command: &str,
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+) -> Result<()> {
+    let (name_flag, groups): (Option<&str>, &[ProofGroup]) = match command {
+        "bx-prove-invariant" => (Some("invariant"), &[prove_invariants]),
+        "bx-prove-validity" => (Some("top"), &[prove_validity]),
+        "bx-prove-quickcheck" => (Some("quickcheck"), &[prove_quickchecks]),
+        "bx-prove-all" => (None, &[prove_invariants, prove_validity, prove_quickchecks]),
+        _ => unreachable!("BX proof command"),
+    };
+    let selected = ProofSelection::from_args(matches, name_flag)?;
+    let mut matched = false;
+    let mut failures = Vec::new();
+    for prove in groups {
+        match prove(matches, config, &selected) {
+            Ok(found) => matched |= found,
+            Err(error) => failures.push(format!("{error:#}")),
+        }
+    }
+    if !failures.is_empty() {
+        failures.dedup();
+        bail!("{}", failures.join("; "));
+    }
+    if matched {
+        return Ok(());
+    }
     if let Some(pattern) = matches.get_one::<String>("test-filter") {
+        let path = matches
+            .get_one::<PathBuf>("input")
+            .expect("clap requires BX_FILE");
         bail!(
             "no proof targets matched --test-filter '{pattern}' in {}",
             path.display()
@@ -1005,8 +1054,11 @@ impl BxInput<'_> {
     }
 }
 
-pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "top")?;
+fn prove_validity(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    selected: &ProofSelection<'_>,
+) -> Result<bool> {
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let reset = ResetBehavior {
@@ -1016,14 +1068,14 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
         let kind = BlockProofKind::Validity {
             explicit: matches!(selected, ProofSelection::Names(_)),
         };
-        let mut suite = input.block_proofs(reset, kind, &selected)?;
+        let mut suite = input.block_proofs(reset, kind, selected)?;
         selected.select(
             &mut suite.properties,
             |c| &c.name,
             |name| format!("block '{name}' has no prove_validity! rules"),
         )?;
         if suite.properties.is_empty() {
-            return no_targets(matches, input.path);
+            return Ok(false);
         }
         run_invariant_suite(
             matches,
@@ -1032,13 +1084,17 @@ pub fn bx_prove_validity(matches: &ArgMatches, config: &Option<ToolchainConfig>)
             prover.as_ref(),
             "validity",
             None,
-        )
+        )?;
+        Ok(true)
     })
 }
 
 /// Proves each clocked property and reports any solver counterexample.
-pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "quickcheck")?;
+fn prove_quickchecks(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    selected: &ProofSelection<'_>,
+) -> Result<bool> {
     let prover = bx_prover(matches)?;
     with_bx_input(matches, config, |input| {
         let mut suite = prepare_quickcheck_proofs(
@@ -1062,7 +1118,7 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
             |name| format!("no #[quickcheck] block named '{name}'"),
         )?;
         if suite.properties.is_empty() {
-            return no_targets(matches, input.path);
+            return Ok(false);
         }
         let mut proved = 0;
         let mut disproved = 0;
@@ -1126,27 +1182,36 @@ pub fn bx_prove_quickcheck(matches: &ArgMatches, config: &Option<ToolchainConfig
         if disproved + inconclusive + errors != 0 {
             bail!("BX QuickCheck proof suite did not pass");
         }
-        Ok(())
+        Ok(true)
     })
 }
 
 /// Check invariants or inline assertions and distinguish reachable failures
 /// from induction steps that remain open.
-pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>) -> Result<()> {
-    let selected = ProofSelection::from_args(matches, "invariant")?;
-    let top = matches.get_one::<String>("top").map(String::as_str);
-    let invariant_name = match &selected {
+fn prove_invariants(
+    matches: &ArgMatches,
+    config: &Option<ToolchainConfig>,
+    selected: &ProofSelection<'_>,
+) -> Result<bool> {
+    // Only bx-prove-invariant accepts --top and its assertion labels.
+    let (top, labels) = match matches.try_get_one::<String>("top") {
+        Ok(Some(top)) => (Some(top.as_str()), matches.get_many::<String>("assertions")),
+        _ => (None, None),
+    };
+    let invariant_name = match selected {
         ProofSelection::Names(names) if names.len() == 1 => names.first().copied(),
         _ => None,
     };
-    let labels = matches.get_many::<String>("assertions").map(|values| {
+    let labels = labels.map(|values| {
         let mut seen = BTreeSet::new();
         values
             .map(|name| name.trim())
             .filter(|name| seen.insert(*name))
             .collect::<Vec<_>>()
     });
-    let tactic = if let Some(path) = matches.get_one::<PathBuf>("tactic-json") {
+    let tactic = if matches!(selected, ProofSelection::Names(_))
+        && let Some(path) = matches.get_one::<PathBuf>("tactic-json")
+    {
         if invariant_name.is_none() {
             bail!("--tactic-json requires exactly one --invariant");
         }
@@ -1197,7 +1262,8 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             if suite.properties.is_empty() {
                 bail!("block '{top}' has no reachable inline assertions");
             }
-            return run(suite, "block assertions");
+            run(suite, "block assertions")?;
+            return Ok(true);
         }
         let mut invariants = prepare_selected_invariant_proofs(
             &input.source,
@@ -1218,16 +1284,18 @@ pub fn bx_prove_invariant(matches: &ArgMatches, config: &Option<ToolchainConfig>
             |name| format!("no #[invariant] block named '{name}'"),
         )?;
         if matches!(selected, ProofSelection::Names(_)) {
-            return run(invariants, "invariant");
+            run(invariants, "invariant")?;
+            return Ok(true);
         }
-        let mut blocks = input.block_proofs(reset, BlockProofKind::Assertions, &selected)?;
+        let mut blocks = input.block_proofs(reset, BlockProofKind::Assertions, selected)?;
         if invariants.properties.is_empty() && blocks.properties.is_empty() {
-            return no_targets(matches, input.path);
+            return Ok(false);
         }
         if !invariants.properties.is_empty() {
             blocks.warnings.clear();
         }
-        run(invariants, "invariant").and(run(blocks, "block assertions"))
+        run(invariants, "invariant").and(run(blocks, "block assertions"))?;
+        Ok(true)
     })
 }
 

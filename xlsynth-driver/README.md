@@ -672,6 +672,40 @@ Exact lists run each named target once in declaration order. An unknown
 name, an empty list entry, or a filter matching nothing is an error.
 Ordinary `#[test]` cases run under `bx-test`.
 
+### `bx-prove-all` runs all three proof groups
+
+```shell
+xlsynth-driver bx-prove-all design.bx
+xlsynth-driver bx-prove-all design.bx --test-filter 'counter.*'
+```
+
+The driver runs invariants and assertions, validity contracts, then clocked
+QuickChecks. It skips empty groups and continues after failures. The command
+fails if any group fails or if a filter matches no targets across all groups.
+Use the individual commands for exact names, assertion labels or tactics.
+
+- `--test-filter <REGEX>` (alias `--test_filter`) matches full target names
+  across all groups. By default every target runs.
+- `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
+  Use `bmc` to check a bounded prefix.
+- `--max-depth <K>` defaults to 16 induction steps or sampled BMC cycles.
+  QuickChecks always use their own tick schedules regardless of mode or depth.
+- `--solver <SOLVER>` defaults to in-process Bitwuzla. See `--help` for the
+  solvers available in your build.
+- `--time-limit-ms <MS>` sets a positive limit per in-process Bitwuzla
+  check. The default is unlimited.
+- `--reset-active-low[=true|false]` selects synchronous reset polarity.
+  The default is active-high.
+- `--link-ir <PACKAGE>` supplies implementations of externs. The default
+  is an empty package.
+- `--toolchain <PATH>` selects a configuration file. The driver looks for
+  `xlsynth-toolchain.toml` in the working directory by default.
+- `--dslx-path <DIRS>` overrides the toolchain's semicolon-separated import
+  paths. The input directory is always searched.
+- `--dslx-stdlib-path <DIR>` overrides the configured or bundled DSLX
+  standard library.
+- `--warnings-as-errors[=true|false]` defaults to `true`.
+
 ### `bx-prove-validity` checks validity contracts
 
 ```shell
