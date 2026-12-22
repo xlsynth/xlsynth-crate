@@ -1216,10 +1216,8 @@ still lands at the nearest enclosing emitted module or the logic top.
   [`xlsynth.hoist.HoistConfig`](proto/hoist.proto) protobuf. Use
   `.textproto` for a hand-written spec. The driver reads `.pb` and
   `.proto` as binary protobuf and all other suffixes as textproto.
-  Each entry in `hoists` requires `targets` and a binding for each non-clock
-  port. Legacy dotted `instance_paths` are accepted as top-relative paths
-  and cannot be mixed with `targets` in a rule.
-  Set `emit_block` to generate one shared
+  Each entry in `hoists` requires at least one `targets` entry and a
+  binding for each non-clock port. Set `emit_block` to generate one shared
   implementation for the listed instances. Omit it to supply their
   implementations externally.
 - `--output-dir <DIR>` receives a version 5 `manifest.json` and one
