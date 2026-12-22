@@ -557,6 +557,99 @@ fn current(s: Status) -> Status { s }
 }
 
 #[test]
+fn methods_follow_the_receiver_across_unsaved_impl_edits() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let library = folder.join("arb.bx")?;
+    let caller = folder.join("caller.bx")?;
+    let types = r#"pub struct Arbiter { ready: bool }
+pub struct Selection { valid: bool }
+pub struct State { arbiter: Arbiter }
+"#;
+    let methods = r#"impl Arbiter {
+    /// Pick the next request.
+    pub fn select(self) -> Selection { Selection { valid: self.ready } }
+}
+impl Selection {
+    pub fn select(self) -> Self { self }
+}"#;
+    let lib = format!("{types}{methods}");
+    let source = r#"use arb::State;
+fn read(s: State) -> bool {
+    let chosen = s.arbiter.select();
+    chosen.select().valid
+}"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&library, 1, types)?;
+    editor.open(&caller, 1, source)?;
+    let at = |needle| cursor(&caller, source, needle);
+    let decl = |needle| cursor(&library, &lib, needle);
+    let call = at("select();");
+    assert!(editor.query("definition", call.clone())?.is_null());
+    editor.change(&library, 2, &lib)?;
+    for (site, name) in [
+        (call.clone(), "select(self) -> Selection"),
+        (at("select().valid"), "select(self) -> Self"),
+        (at("valid"), "valid: bool"),
+        (decl("ready }"), "ready: bool"),
+        (decl("Self {"), "Selection { valid: bool"),
+    ] {
+        let def = editor.query("definition", site)?;
+        assert_eq!(def["uri"], json!(library), "{name}");
+        assert_eq!(def["range"]["start"], decl(name)["position"], "{name}");
+    }
+    let hover = editor.query("hover", call.clone())?;
+    assert_eq!(
+        hover["contents"]["value"],
+        "```bx\npub fn select(self) -> Selection\n```\n\nPick the next request."
+    );
+    let mut refs = call.clone();
+    refs["context"] = json!({"includeDeclaration":false});
+    let hits = editor.query("references", refs)?;
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["range"]["start"], call["position"]);
+    let outline = editor.query("documentSymbol", json!({"textDocument":{"uri":library}}))?;
+    assert_eq!(outline[3]["name"], "impl Arbiter");
+    assert_eq!(outline[3]["children"][0]["name"], "select");
+    assert_eq!(
+        outline[3]["children"][0]["kind"],
+        json!(lsp_types::SymbolKind::METHOD)
+    );
+    editor.change(&library, 3, types)?;
+    assert!(editor.query("definition", call)?.is_null());
+    editor.shutdown()
+}
+
+#[test]
+fn impl_methods_are_scoped_to_their_receiver() -> TestResult {
+    let dir = tempdir()?;
+    let folder = Url::from_directory_path(dir.path()).unwrap();
+    let uri = folder.join("arb.bx")?;
+    let source = r#"struct Selection { word: u8 }
+fn pick(s: Selection) -> u8 {
+    let north_word = s.choose().north_word();
+    north_word
+}
+impl Selection { fn choose(self) -> Self { self } }
+impl Selection { fn north_word(self) -> u8 { self.word } }
+"#;
+    let mut editor = Editor::start(&folder, json!({}), false)?;
+    editor.open(&uri, 1, source)?;
+    let at = |needle| cursor(&uri, source, needle);
+    for (site, expected) in [
+        ("north_word();", "north_word(self)"),
+        ("north_word\n", "north_word ="),
+        ("word }", "word: u8"),
+    ] {
+        let def = editor.query("definition", at(site))?;
+        assert_eq!(def["range"]["start"], at(expected)["position"], "{site}");
+    }
+    let ty = editor.query("typeDefinition", at("choose()."))?;
+    assert_eq!(ty["range"]["start"], at("Selection { word")["position"]);
+    editor.shutdown()
+}
+
+#[test]
 fn references_resolve_across_files_and_respect_shadowing() -> TestResult {
     let dir = tempdir()?;
     let folder = Url::from_directory_path(dir.path()).unwrap();
