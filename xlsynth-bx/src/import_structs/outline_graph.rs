@@ -103,6 +103,7 @@ pub(super) struct SourceModule {
     pub source_path: PathBuf,
     pub source: Vec<u8>,
     pub outline: DslxOutline,
+    pub(super) binding_witness_name: OnceCell<String>,
     type_declarations: ImportedTypeDeclarations,
     bindings: BTreeMap<String, UseBinding>,
     features: ImportFeatures,
@@ -629,6 +630,7 @@ impl OutlineGraph {
                     source_path,
                     source,
                     outline,
+                    binding_witness_name: OnceCell::new(),
                     type_declarations,
                     bindings,
                     features: ImportFeatures {

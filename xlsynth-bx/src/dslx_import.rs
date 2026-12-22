@@ -126,7 +126,7 @@ pub(crate) struct ImportResolver {
     ids: HashMap<CallInputs, usize>,
     binding_types: BTreeMap<(String, String, FunctionAnnotation), FunctionAnnotationCache>,
     context_types: HashMap<value_parametrics::ContextInputs, Vec<Type>>,
-    data_signatures: HashMap<value_parametrics::SignatureInputs, Option<FixedNativeSignature>>,
+    data_signatures: HashMap<value_parametrics::SignatureInputs, FixedNativeSignature>,
     data_signature_probes: usize,
     calls: Vec<ImportedCall>,
     constant_calls: HashMap<ConstantCall, IrValue>,
@@ -305,19 +305,26 @@ impl ImportResolver {
             .fold(witness.expr.len() + witness.imports.len(), |total, arg| {
                 total.saturating_add(crate::typed::constant_work(arg))
             });
-        self.reserve_constant_work(input_work)?;
-        let call = &self.calls[id];
         let result_ty = call.result.clone();
         let callee = format!("{}::{}", call.module, call.function);
+        let diagnostic = |structs: &ImportedStructs, error| {
+            format!(
+                "constexpr call to '{callee}': {}",
+                structs.remap_diagnostic(error)
+            )
+        };
+        // Inference inherits call IDs but not result layouts. A missing
+        // layout is retryable and hasn't touched the native context.
+        self.imports.as_ref().map_err(Clone::clone)?;
+        let layout = self
+            .structs
+            .constant_layout(&result_ty)
+            .map_err(|e| diagnostic(&self.structs, e))?;
+        self.reserve_constant_work(input_work)?;
         let value = self.with_imports(|structs, data| {
             structs
-                .evaluate_constant_call(&result_ty, &witness, data)
-                .map_err(|error| {
-                    format!(
-                        "constexpr call to '{callee}': {}",
-                        structs.remap_diagnostic(error)
-                    )
-                })
+                .evaluate_constant_call(&result_ty, &layout, &witness, data)
+                .map_err(|e| diagnostic(structs, e))
         })?;
         self.reserve_constant_work(crate::typed::constant_work(&value))?;
         self.constant_calls.insert(key, value.clone());
@@ -802,7 +809,8 @@ impl ImportResolver {
                 .fold(0usize, |sum, ty| sum.saturating_add(source_type_nodes(ty)));
             // The call table and cache key each retain the input types and
             // bindings.
-            self.reserve_explicit_probe(self.explicit_count, &key.parametrics, work, 2)?;
+            self.explicit_work =
+                self.explicit_probe_work(self.explicit_count, &key.parametrics, work, 2)?;
             self.explicit_count += 1;
         }
         let id = self.calls.len();
@@ -885,16 +893,15 @@ fn probe_{id}({}) {{ capture({}) }}
         })
     }
 
-    /// Reserve memory for a new explicit invocation or literal-context probe
-    /// before generating native source or asking libxls to specialize the
-    /// callee.
-    fn reserve_explicit_probe(
-        &mut self,
+    /// Check the expansion limit before rendering native source. Commit the
+    /// returned total only for probes we actually run or retain.
+    fn explicit_probe_work(
+        &self,
         count: usize,
         parametrics: &[BoundParametricArgument],
         data_work: usize,
         copies: usize,
-    ) -> Result<(), String> {
+    ) -> Result<usize, String> {
         if count >= MAX_SPECIALIZATIONS {
             return Err(format!(
                 "native DSLX function specialization limit of {MAX_SPECIALIZATIONS} exceeded"
@@ -910,8 +917,7 @@ fn probe_{id}({}) {{ capture({}) }}
                 "native DSLX parametric bindings exceed the function specialization expansion limit of {MAX_TYPE_SIZE}"
             ));
         }
-        self.explicit_work = total;
-        Ok(())
+        Ok(total)
     }
 
     /// Compile each imported module's requested specializations together.
@@ -1418,6 +1424,128 @@ pub fn identity(x: u8) -> u8 { x }"#,
         assert!(live.struct_defs().is_empty());
         assert_eq!(live.resolve("wire", "word", vec![word])?.0, 1);
         assert_eq!(live.finish()?.batches[0].call_ids, [0, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn inference_retries_an_inherited_constexpr_call_after_registering_its_layout()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"pub struct Byte { x: u8 }
+pub struct Size { width: u32 }
+pub fn make() -> Size { Size { width: 8 } }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut live = ImportResolver::new(&uses, &options)?;
+        let (id, size) = live.resolve("wire", "make", vec![])?;
+        let mut probe = live.for_inference_probe();
+        probe.resolve_named("wire", "Byte")?;
+        assert_eq!(probe.structs.type_witnesses(), 1);
+        let work = probe.constant_work;
+        for _ in 0..3 {
+            assert_eq!(
+                probe.evaluate_constant_call(id, vec![]).unwrap_err(),
+                "constexpr call to 'wire::make': unknown struct 'wire::Size'"
+            );
+        }
+        assert_eq!(probe.constant_work, work);
+        assert_eq!(probe.resolve_named("wire", "Size")?, size);
+        assert_eq!(
+            probe.evaluate_constant_call(id, vec![])?,
+            IrValue::make_tuple(&[IrValue::u32(8)])
+        );
+        probe.recycle_inference();
+
+        let mut next = live.for_inference_probe();
+        next.resolve_named("wire", "Byte")?;
+        assert_eq!(next.structs.type_witnesses(), 0);
+
+        // A failed native call still takes precedence over a missing layout.
+        let error = next
+            .resolve("wire", "make", vec![Type::unsigned(8)])
+            .unwrap_err();
+        assert_eq!(next.evaluate_constant_call(id, vec![]).unwrap_err(), error);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_inference_retries_an_unrenderable_signature_without_losing_declarations()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"pub struct Byte { x: u8 }
+pub struct Packet<N: u32> { data: uN[N] }
+pub fn payload<N: u32, M: u32 = {N + u32:1}>(p: Packet<N>)
+    -> uN[if true { let w = M; w } else { M }] { p.data as uN[M] }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let uses = crate::parse_module("use wire;")?.uses;
+        let mut session = NativeSession::default();
+        let live = ImportResolver::with_bindings(
+            &uses,
+            &options,
+            None,
+            DslxSourceLoader::new(
+                xlsynth::default_dslx_stdlib_path(),
+                &options.additional_search_paths,
+            ),
+            ImportBackend::Native,
+            Some(&mut session),
+        )
+        .map_err(|failure| failure.message)?
+        .ok_or("missing native imports")?;
+        let mut outer = live.for_inference_probe();
+        let width = u32_args(&[8]);
+        let packet = outer.resolve_applied("wire", "Packet", &width)?;
+        let mut nested = outer.for_inference_probe();
+        nested.resolve_named("wire", "Byte")?;
+        assert_eq!(nested.structs.type_witnesses(), 1);
+
+        // The outer probe knows this specialization, but the nested probe
+        // cannot spell it until it has reflected the same layout itself.
+        let data = vec![Some(packet.clone())];
+        // The local let requires native capture analysis, but only once.
+        let contexts = session.stats.get().native_contexts;
+        let work = nested.explicit_work;
+        for _ in 0..3 {
+            assert!(
+                nested
+                    .signature_from_known_data("wire", "payload", vec![], data.clone())
+                    .is_none()
+            );
+        }
+        assert_eq!(session.stats.get().native_contexts, contexts + 1);
+        assert_eq!(nested.data_signature_probes, 0);
+        assert_eq!(nested.explicit_work, work);
+
+        // Overriding M removes its dependency on N, so the result no longer
+        // needs a spelling for Packet or a value for the first formal.
+        let explicit = BoundParametricArgument::Value(width[0].clone());
+        let overridden = nested
+            .signature_from_known_data("wire", "payload", vec![None, Some(explicit)], data.clone())
+            .ok_or("missing independent signature")?;
+        assert_eq!(overridden.result, Some(Type::unsigned(8)));
+        assert_eq!(nested.resolve_applied("wire", "Packet", &width)?, packet);
+        let signature = nested
+            .signature_from_known_data("wire", "payload", vec![], data)
+            .ok_or("missing signature after registering Packet")?;
+        assert_eq!(signature.result, Some(Type::unsigned(9)));
+        nested.recycle_inference();
+
+        let mut next = outer.for_inference_probe();
+        next.resolve_named("wire", "Byte")?;
+        assert_eq!(next.structs.type_witnesses(), 0);
+        assert_eq!(outer.struct_defs().len(), 1);
         Ok(())
     }
 
