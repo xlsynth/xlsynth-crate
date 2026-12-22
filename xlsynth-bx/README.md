@@ -800,7 +800,7 @@ mod exchange {
 let mut sim = exchange::Simulation::new(&block, RegisterInit::AllZeros)?;
 sim.inputs.bus.requests[1] = request;
 sim.inputs.bus.valid.set(1);
-sim.tick_native()?;
+sim.tick()?;
 assert_eq!(sim.outputs()?.selected.tag, request.tag);
 sim.inputs.bus.valid.clear(1);
 ```

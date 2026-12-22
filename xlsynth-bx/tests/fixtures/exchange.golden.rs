@@ -11,19 +11,24 @@ pub struct Request {
     pub delta: ::xlsynth_pir_compiler_runtime::SignedBitsInU8<5>,
     pub payload: ::xlsynth_pir_compiler_runtime::UnsignedWideBits<67, 2>,
 }
-
-impl ::core::default::Default for Request {
-    fn default() -> Self {
+impl Request {
+    /// Constructs a value whose DSLX/PIR data bits are all zero.
+    pub fn all_zeros() -> Self {
         Self {
-            tag: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
-            delta: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
-            payload: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            tag: <::xlsynth_pir_compiler_runtime::UnsignedBitsInU8<3> as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
+            delta: <::xlsynth_pir_compiler_runtime::SignedBitsInU8<5> as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
+            payload: <::xlsynth_pir_compiler_runtime::UnsignedWideBits<67, 2> as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
         }
     }
 }
-
 impl ::xlsynth_pir_compiler_runtime::AllZeros for Request {
-    fn all_zeros() -> Self { ::core::default::Default::default() }
+    fn all_zeros() -> Self {
+        Request::all_zeros()
+    }
+}
+
+impl ::core::default::Default for Request {
+    fn default() -> Self { Self::all_zeros() }
 }
 
 // SAFETY: fields and layout come from the same checked types. Leaves
@@ -42,18 +47,23 @@ pub struct Bus {
     pub valid: ::xlsynth_pir_compiler_runtime::UnsignedBitsInU8<2>,
     pub requests: [Request; 2],
 }
-
-impl ::core::default::Default for Bus {
-    fn default() -> Self {
+impl Bus {
+    /// Constructs a value whose DSLX/PIR data bits are all zero.
+    pub fn all_zeros() -> Self {
         Self {
-            valid: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
-            requests: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            valid: <::xlsynth_pir_compiler_runtime::UnsignedBitsInU8<2> as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
+            requests: <[Request; 2] as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
         }
     }
 }
-
 impl ::xlsynth_pir_compiler_runtime::AllZeros for Bus {
-    fn all_zeros() -> Self { ::core::default::Default::default() }
+    fn all_zeros() -> Self {
+        Bus::all_zeros()
+    }
+}
+
+impl ::core::default::Default for Bus {
+    fn default() -> Self { Self::all_zeros() }
 }
 
 // SAFETY: fields and layout come from the same checked types. Leaves
@@ -71,18 +81,23 @@ pub struct BlockInputs {
     pub rst: ::xlsynth_pir_compiler_runtime::Bool,
     pub bus: Bus,
 }
-
-impl ::core::default::Default for BlockInputs {
-    fn default() -> Self {
+impl BlockInputs {
+    /// Constructs a value whose DSLX/PIR data bits are all zero.
+    pub fn all_zeros() -> Self {
         Self {
-            rst: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
-            bus: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            rst: <::xlsynth_pir_compiler_runtime::Bool as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
+            bus: <Bus as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
         }
     }
 }
-
 impl ::xlsynth_pir_compiler_runtime::AllZeros for BlockInputs {
-    fn all_zeros() -> Self { ::core::default::Default::default() }
+    fn all_zeros() -> Self {
+        BlockInputs::all_zeros()
+    }
+}
+
+impl ::core::default::Default for BlockInputs {
+    fn default() -> Self { Self::all_zeros() }
 }
 
 // SAFETY: fields and layout come from the same checked types. Leaves
@@ -98,20 +113,25 @@ unsafe impl NativeRecord for BlockInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockOutputs {
     pub selected: Request,
-    pub prev_valid: ::xlsynth_pir_compiler_runtime::Bool,
+    pub previous: Bus,
 }
-
-impl ::core::default::Default for BlockOutputs {
-    fn default() -> Self {
+impl BlockOutputs {
+    /// Constructs a value whose DSLX/PIR data bits are all zero.
+    pub fn all_zeros() -> Self {
         Self {
-            selected: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
-            prev_valid: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),
+            selected: <Request as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
+            previous: <Bus as ::xlsynth_pir_compiler_runtime::AllZeros>::all_zeros(),
         }
     }
 }
-
 impl ::xlsynth_pir_compiler_runtime::AllZeros for BlockOutputs {
-    fn all_zeros() -> Self { ::core::default::Default::default() }
+    fn all_zeros() -> Self {
+        BlockOutputs::all_zeros()
+    }
+}
+
+impl ::core::default::Default for BlockOutputs {
+    fn default() -> Self { Self::all_zeros() }
 }
 
 // SAFETY: fields and layout come from the same checked types. Leaves
@@ -119,6 +139,6 @@ impl ::xlsynth_pir_compiler_runtime::AllZeros for BlockOutputs {
 unsafe impl NativeRecord for BlockOutputs {
     const FIELDS: &'static [NativeField] = &[
         NativeField { name: "selected", offset: ::core::mem::offset_of!(Self, selected), ty: NativeType::Record(Request::FIELDS) },
-        NativeField { name: "prev_valid", offset: ::core::mem::offset_of!(Self, prev_valid), ty: NativeType::Bits(1) },
+        NativeField { name: "previous", offset: ::core::mem::offset_of!(Self, previous), ty: NativeType::Record(Bus::FIELDS) },
     ];
 }

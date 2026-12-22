@@ -19,7 +19,7 @@ mod exchange {
 const SOURCE: &str = r#"
 pub struct Request { tag: u3, delta: s5, payload: uN[67] }
 pub struct Bus { valid: u2, requests: Request[2] }
-pub struct Reply { selected: Request, prev_valid: bool }
+pub struct Reply { selected: Request, previous: Bus }
 
 impl Bus {
     fn selected(self) -> Request {
@@ -28,9 +28,9 @@ impl Bus {
 }
 
 pub block exchange(clk, bus: Bus) -> Reply {
-    reg valid_q: bool = false;
-    valid_q := bus.valid[1+:u1];
-    Reply { selected: bus.selected(), prev_valid: valid_q }
+    reg previous: Bus = zero!();
+    previous := bus;
+    Reply { selected: bus.selected(), previous }
 }
 "#;
 
@@ -76,13 +76,14 @@ fn drive_nested_requests_and_sample_the_selected_record() -> Result<(), Box<dyn 
     sim.inputs.bus.requests[0] = lo;
     sim.inputs.bus.valid.set(0);
     sim.inputs.bus.valid.set(1);
-    // Exercise a held drive, idle reuse, a reset edge, and a changed mask.
+    // The register captures the whole bus, including both padded requests.
+    let mut previous = exchange::Bus::default();
     for (reset, mask) in [(false, 3), (false, 3), (false, 3), (true, 3), (false, 1)] {
         sim.inputs.rst = Bool::new(reset);
         if mask == 1 {
             sim.inputs.bus.valid.clear(1);
         }
-        sim.tick_native()?;
+        sim.tick()?;
         reference.tick(&[
             IrValue::bool(reset),
             IrValue::make_tuple(&[IrValue::make_ubits(2, mask)?, requests.clone()]),
@@ -93,15 +94,26 @@ fn drive_nested_requests_and_sample_the_selected_record() -> Result<(), Box<dyn 
             reference.output(0)?,
             requests.get_element(usize::from(mask == 3))?
         );
+        assert_eq!(reply.previous, previous);
         assert_eq!(
-            IrValue::bool(reply.prev_valid.to_bool()),
-            reference.output(1)?
+            reference.output(1)?.get_element(0)?.to_u64()?,
+            previous.valid.raw_bits()
         );
+        previous = if reset {
+            exchange::Bus::default()
+        } else {
+            sim.inputs.bus
+        };
     }
 
+    // Moving the simulation must not leave the JIT reading stale pointers.
+    let mut sim = Box::new(sim);
     sim.inputs.bus.requests[0] = hi;
-    sim.tick_native()?;
+    sim.tick()?;
     assert_eq!(sim.outputs()?.selected, hi);
+    assert_eq!(sim.outputs()?.previous.requests[0], lo);
+    sim.tick()?;
+    assert_eq!(sim.outputs()?.previous.requests[0], hi);
     Ok(())
 }
 
@@ -110,7 +122,7 @@ fn reject_stale_bindings_before_the_first_tick() -> Result<(), Box<dyn Error>> {
     for source in [
         SOURCE.replace("tag: u3, delta: s5", "tag: u4, delta: s4"),
         SOURCE.replace("Request[2]", "Request[3]"),
-        SOURCE.replace("prev_valid", "old_valid"),
+        SOURCE.replace("previous", "held"),
         SOURCE.replace("bus", "renamed"),
     ] {
         let checked = check_module(&parse_module(&source)?)?;

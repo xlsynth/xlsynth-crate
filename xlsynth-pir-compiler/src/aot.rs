@@ -1239,39 +1239,54 @@ fn render_pir_aot_runtime_items(
     Ok(output)
 }
 
+/// Render a native Rust record and its zero initializer for BX and AOT.
+/// Field names, field types and the path to AllZeros are Rust spellings
+/// resolved by the caller in the target module.
+pub fn render_native_struct(
+    name: &str,
+    fields: &[(String, String)],
+    all_zeros_trait: &str,
+) -> String {
+    let mut members = String::new();
+    let mut zeros = String::new();
+    for (field, ty) in fields {
+        members.push_str(&format!("    pub {field}: {ty},\n"));
+        zeros.push_str(&format!(
+            "            {field}: <{ty} as {all_zeros_trait}>::all_zeros(),\n"
+        ));
+    }
+    format!(
+        r#"#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct {name} {{
+{members}}}
+impl {name} {{
+    /// Constructs a value whose DSLX/PIR data bits are all zero.
+    pub fn all_zeros() -> Self {{
+        Self {{
+{zeros}        }}
+    }}
+}}
+impl {all_zeros_trait} for {name} {{
+    fn all_zeros() -> Self {{
+        {name}::all_zeros()
+    }}
+}}
+"#
+    )
+}
+
 fn render_generated_tuple_type(
     package: &ValidatedPirAotPackage<'_>,
     tuple_types: &GeneratedTupleTypes,
     tuple_type: &GeneratedTupleType,
 ) -> Result<String, CompilerError> {
-    let fields = tuple_type
-        .elements
-        .iter()
-        .enumerate()
-        .map(|(index, element)| {
-            Ok(format!(
-                "    pub field{index}: {},\n",
-                render_pir_aot_type(package, tuple_types, element, &[])?
-            ))
-        })
-        .collect::<Result<Vec<_>, CompilerError>>()?
-        .concat();
-    let all_zeros = tuple_type
-        .elements
-        .iter()
-        .enumerate()
-        .map(|(index, element)| {
-            Ok(format!(
-                "            field{index}: {},\n",
-                render_pir_aot_all_zeros_expr(package, tuple_types, element, &[])?
-            ))
-        })
-        .collect::<Result<Vec<_>, CompilerError>>()?
-        .concat();
-    Ok(format!(
-        "#[repr(C)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct {name} {{\n{fields}}}\nimpl {name} {{\n    /// Constructs a value whose DSLX/PIR data bits are all zero.\n    pub fn all_zeros() -> Self {{\n        Self {{\n{all_zeros}        }}\n    }}\n}}\nimpl AllZeros for {name} {{\n    fn all_zeros() -> Self {{\n        {name}::all_zeros()\n    }}\n}}\n",
-        name = tuple_type.name,
-    ))
+    let mut fields = Vec::new();
+    for (index, element) in tuple_type.elements.iter().enumerate() {
+        let ty = render_pir_aot_type(package, tuple_types, element, &[])?;
+        fields.push((format!("field{index}"), ty));
+    }
+    Ok(render_native_struct(&tuple_type.name, &fields, "AllZeros"))
 }
 
 fn insert_render_module_items(
@@ -1471,36 +1486,12 @@ fn render_pir_aot_decl(
     match decl {
         PirAotDecl::Struct { name, fields } => {
             let all_zeros_trait = render_root_item_path(module_path, "AllZeros");
-            let rendered_fields = fields
-                .iter()
-                .map(|field| {
-                    Ok(format!(
-                        "    pub {}: {},\n",
-                        sanitize_identifier(&field.name),
-                        render_pir_aot_type(package, tuple_types, &field.ty, module_path)?
-                    ))
-                })
-                .collect::<Result<Vec<_>, CompilerError>>()?
-                .concat();
-            let all_zeros = fields
-                .iter()
-                .map(|field| {
-                    Ok(format!(
-                        "            {}: {},\n",
-                        sanitize_identifier(&field.name),
-                        render_pir_aot_all_zeros_expr(
-                            package,
-                            tuple_types,
-                            &field.ty,
-                            module_path,
-                        )?
-                    ))
-                })
-                .collect::<Result<Vec<_>, CompilerError>>()?
-                .concat();
-            Ok(format!(
-                "#[repr(C)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct {name} {{\n{rendered_fields}}}\nimpl {name} {{\n    /// Constructs a value whose DSLX/PIR data bits are all zero.\n    pub fn all_zeros() -> Self {{\n        Self {{\n{all_zeros}        }}\n    }}\n}}\nimpl {all_zeros_trait} for {name} {{\n    fn all_zeros() -> Self {{\n        {name}::all_zeros()\n    }}\n}}\n"
-            ))
+            let mut members = Vec::new();
+            for field in fields {
+                let ty = render_pir_aot_type(package, tuple_types, &field.ty, module_path)?;
+                members.push((sanitize_identifier(&field.name), ty));
+            }
+            Ok(render_native_struct(name, &members, &all_zeros_trait))
         }
         PirAotDecl::Enum {
             name,
@@ -1574,19 +1565,6 @@ fn render_pir_aot_type(
             Ok(render_relative_type_path(current_module_path, module, name))
         }
     }
-}
-
-fn render_pir_aot_all_zeros_expr(
-    package: &ValidatedPirAotPackage<'_>,
-    tuple_types: &GeneratedTupleTypes,
-    ty: &PirAotType,
-    current_module_path: &[String],
-) -> Result<String, CompilerError> {
-    Ok(format!(
-        "<{} as {}>::all_zeros()",
-        render_pir_aot_type(package, tuple_types, ty, current_module_path)?,
-        render_root_item_path(current_module_path, "AllZeros"),
-    ))
 }
 
 fn render_relative_type_path(current: &[String], target_module: &[String], name: &str) -> String {
@@ -2005,21 +1983,13 @@ fn render_value_type(
             Ok(format!("[{element}; {}]", array.element_count))
         }
         Type::Tuple(fields) => {
-            let mut rendered_fields = Vec::new();
-            let mut all_zeros = Vec::new();
+            let mut members = Vec::new();
             for (index, field) in fields.iter().enumerate() {
                 let field_name = format!("{name}Field{index}");
-                let rendered = render_value_type(field, &field_name, declarations)?;
-                rendered_fields.push(format!("    pub field{index}: {rendered},\n"));
-                all_zeros.push(format!(
-                    "            field{index}: <{rendered} as AllZeros>::all_zeros(),\n"
-                ));
+                let ty = render_value_type(field, &field_name, declarations)?;
+                members.push((format!("field{index}"), ty));
             }
-            declarations.push(format!(
-                "#[repr(C)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\npub struct {name} {{\n{fields}}}\nimpl {name} {{\n    /// Constructs a value whose DSLX/PIR data bits are all zero.\n    pub fn all_zeros() -> Self {{\n        Self {{\n{all_zeros}        }}\n    }}\n}}\nimpl AllZeros for {name} {{\n    fn all_zeros() -> Self {{\n        {name}::all_zeros()\n    }}\n}}\n",
-                fields = rendered_fields.concat(),
-                all_zeros = all_zeros.concat()
-            ));
+            declarations.push(render_native_struct(name, &members, "AllZeros"));
             Ok(name.to_string())
         }
     }

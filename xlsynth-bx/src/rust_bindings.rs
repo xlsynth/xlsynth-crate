@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use xlsynth_pir_compiler::aot::{PirAotSignedness, scalar_runtime_type};
+use xlsynth_pir_compiler::aot::{PirAotSignedness, render_native_struct, scalar_runtime_type};
 
 use crate::ast::{Param, StructDef, Type};
 use crate::parser::is_identifier_word;
@@ -14,7 +14,7 @@ use crate::{CheckedModule, library_item};
 /// Generate Rust input and output records and a `Simulation` alias for
 /// one checked block. Include the result in its own Rust module.
 ///
-/// The clock is implicit in `tick_native`. The physical reset, if present,
+/// The clock is implicit in `tick`. The physical reset, if present,
 /// precedes the data inputs just as it does in the lowered block.
 pub fn emit_rust_bindings(module: &CheckedModule, block_name: &str) -> Result<String, String> {
     let block = module
@@ -55,39 +55,29 @@ struct Bindings<'a> {
 
 impl Bindings<'_> {
     fn record(&mut self, name: &str, params: &[Param]) -> Result<(), String> {
-        let mut members = String::new();
-        let mut defaults = String::new();
+        let mut members = Vec::new();
         let mut fields = String::new();
         for param in params {
             let id = rust_ident(&param.name)?;
             let (ty, shape) = self
                 .field_type(&param.ty)
                 .map_err(|error| format!("{name}.{id}: {error}"))?;
-            members.push_str(&format!("    pub {id}: {ty},\n"));
-            defaults.push_str(&format!(
-                "            {id}: ::xlsynth_pir_compiler_runtime::AllZeros::all_zeros(),\n"
-            ));
             fields.push_str(&format!(
                 "        NativeField {{ name: {:?}, offset: ::core::mem::offset_of!(Self, {id}), ty: {shape} }},\n",
                 param.name,
             ));
+            members.push((id, ty));
         }
+        self.source.push('\n');
+        self.source.push_str(&render_native_struct(
+            name,
+            &members,
+            "::xlsynth_pir_compiler_runtime::AllZeros",
+        ));
         self.source.push_str(&format!(
             r#"
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct {name} {{
-{members}}}
-
 impl ::core::default::Default for {name} {{
-    fn default() -> Self {{
-        Self {{
-{defaults}        }}
-    }}
-}}
-
-impl ::xlsynth_pir_compiler_runtime::AllZeros for {name} {{
-    fn all_zeros() -> Self {{ ::core::default::Default::default() }}
+    fn default() -> Self {{ Self::all_zeros() }}
 }}
 
 // SAFETY: fields and layout come from the same checked types. Leaves
