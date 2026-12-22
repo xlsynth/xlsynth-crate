@@ -32,8 +32,9 @@ use crate::invariant_prover::{InvariantSelection, InvariantTactic};
 use crate::lower::LoweredModule;
 use crate::{BxWarning, CheckedModule, ImportOptions, ResetBehavior};
 
-/// The root file's declared invariants in source order, or a single joint
-/// proof of a selected block's inline assertions or validity contract.
+/// Proofs of declared invariants, block assertions or validity contracts
+/// in source order. A block's assertions form one joint proof.
+#[derive(Default)]
 pub struct BxInvariantSuite {
     pub warnings: Vec<BxWarning>,
     pub properties: Vec<BxInvariantCase>,
@@ -196,6 +197,85 @@ pub fn prepare_selected_invariant_proofs(
     })
 }
 
+/// The direct block obligations supported by the induction commands.
+#[derive(Clone, Copy)]
+pub enum BlockProofKind {
+    Assertions,
+    /// Report a named template separately from automatic discovery.
+    Validity {
+        explicit: bool,
+    },
+}
+
+/// Apply the existing single-block checks to matching root declarations.
+/// An unselected block or a block without obligations contributes no cases.
+pub fn prepare_block_proofs(
+    source: &str,
+    path: &Path,
+    package: &Package,
+    reset: ResetBehavior,
+    options: &ImportOptions<'_>,
+    warnings_as_errors: bool,
+    select: impl Fn(&str) -> Option<BlockProofKind>,
+) -> Result<BxInvariantSuite, String> {
+    let (root, imports) = crate::bx_import::read(source, options, false)?;
+    let mut suite = BxInvariantSuite::default();
+    let mut prepared = false;
+    for block in &root.blocks {
+        let name = block.name.as_str();
+        let Some(kind) = select(name) else { continue };
+        if block.is_parametric() {
+            if matches!(kind, BlockProofKind::Validity { explicit: true }) {
+                return Err(concrete_block_required(name));
+            }
+            continue;
+        }
+        let check = match kind {
+            BlockProofKind::Assertions => prepare_block_assertion_proof(
+                source,
+                path,
+                package.clone(),
+                reset,
+                options,
+                warnings_as_errors,
+                name,
+            ),
+            BlockProofKind::Validity { .. } if block.validity.is_empty() => continue,
+            BlockProofKind::Validity { .. } => prepare_validity_proof(
+                source,
+                path,
+                package.clone(),
+                reset,
+                options,
+                warnings_as_errors,
+                Some(name),
+            ),
+        };
+        prepared = true;
+        match check {
+            Ok(result) => {
+                suite.warnings = result.warnings;
+                suite.properties.extend(result.properties);
+            }
+            Err(reason) => suite.properties.push(BxInvariantCase {
+                name: block.name.clone(),
+                proof: Err(reason),
+            }),
+        }
+    }
+    if !prepared {
+        // Even an empty selection must type-check and link. A block that
+        // yielded no obligations already went through this validation.
+        let mut checked = crate::check::check_sources(&root, imports, options)
+            .map_err(crate::bx_import::diagnostic)?;
+        crate::set_root_path(&mut checked, path);
+        crate::lower_module(&checked, package.clone(), reset)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        suite.warnings = super::take_warnings(&mut checked, path, warnings_as_errors)?;
+    }
+    Ok(suite)
+}
+
 /// Prove a concrete block's inline assertions, including those in children,
 /// and check that marked out-of-range operations cannot change sampled data
 /// outputs or committed registers. The suite uses the same typed input
@@ -228,7 +308,8 @@ pub struct BlockAssertionSelection<'a> {
 }
 
 /// Restrict the joint proof to the selected assertion labels while retaining
-/// the checks on sampled outputs and committed register values.
+/// the checks on sampled outputs and committed register values. Blocks
+/// with neither assertions nor marked accesses produce an empty suite.
 pub fn prepare_selected_block_assertion_proof(
     source: &str,
     path: &Path,
@@ -293,12 +374,21 @@ pub fn prepare_selected_block_assertion_proof(
         // output logic the assertion prover may not support.
         harness.retain_outputs(&[], package)?;
     }
-    let proof = BxInvariantProof::new(harness, Arc::new(hardware), None).and_then(|proof| {
-        if proof.checks.assertion_index.is_none() && !has_marked {
-            return Err(format!("block '{top}' has no reachable inline assertions"));
-        }
-        Ok(proof)
-    });
+    // Determine whether there is anything to prove before checking solver
+    // support for register updates. Include assertions in reachable callees.
+    let transition = package_with_reachable_callees(package, &harness.transition.function)?;
+    let has_assertions = transition
+        .members
+        .iter()
+        .flat_map(|m| &m.graph().nodes)
+        .any(|n| matches!(n.payload, NodePayload::Assert { .. }));
+    if !has_marked && !has_assertions {
+        return Ok(BxInvariantSuite {
+            warnings,
+            properties: Vec::new(),
+        });
+    }
+    let proof = BxInvariantProof::from_package(harness, Arc::new(hardware), None, transition);
     Ok(BxInvariantSuite {
         warnings,
         properties: vec![BxInvariantCase {
@@ -315,6 +405,12 @@ struct PreparedBlock {
     program: InvariantProgram,
     warnings: Vec<BxWarning>,
     validity: Vec<crate::ast::ValidityRule>,
+}
+
+fn concrete_block_required(top: &str) -> String {
+    format!(
+        "block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments"
+    )
 }
 
 /// Resolve a concrete block once for inline assertions or validity.
@@ -348,9 +444,11 @@ fn prepare_block_program(
     let position = declaration
         .name_position
         .ok_or("missing block declaration position")?;
-    let block = checked.blocks().iter().find(|b| b.name == top).ok_or_else(|| {
-        format!("block '{top}' needs a concrete instantiation. Select a wrapper with concrete arguments")
-    })?;
+    let block = checked
+        .blocks()
+        .iter()
+        .find(|b| b.name == top)
+        .ok_or_else(|| concrete_block_required(top))?;
     let program = InvariantProgram {
         name: top.to_owned(),
         position,
@@ -590,8 +688,17 @@ impl BxInvariantProof {
         hardware: Arc<LoweredModule>,
         tactic: Option<&InvariantTactic>,
     ) -> Result<Self, String> {
-        let mut package =
+        let package =
             package_with_reachable_callees(&hardware.package, &harness.transition.function)?;
+        Self::from_package(harness, hardware, tactic, package)
+    }
+
+    fn from_package(
+        harness: InvariantHarness,
+        hardware: Arc<LoweredModule>,
+        tactic: Option<&InvariantTactic>,
+        mut package: Package,
+    ) -> Result<Self, String> {
         let checks = TransitionChecks::prepare(&mut package)?;
         let frame_work = frame_work(&harness.transition, &package, &checks)?;
         Ok(Self {

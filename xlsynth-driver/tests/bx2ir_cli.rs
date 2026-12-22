@@ -2471,7 +2471,7 @@ fn unused(x: bits[1] id=1) -> bits[1] {
 
 #[test]
 #[cfg(feature = "has-bitwuzla")]
-fn validity_requires_a_unique_or_explicit_top() -> Result<()> {
+fn validity_checks_every_contract_unless_filtered() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let source = r#"
@@ -2490,31 +2490,31 @@ prove_validity!(leaky, { x when v });
 "#;
     let args = ["bx-prove-validity", "design.bx"];
     let select_safe = ["bx-prove-validity", "design.bx", "--top=safe"];
-    for ambiguous in [source.to_owned(), source.replace("pub block", "block")] {
-        fs::write(root.join("design.bx"), ambiguous)?;
+    for design in [
+        source.to_owned(),
+        source.replace("pub block", "block"),
+        source.replace("pub block safe", "block safe"),
+    ] {
+        fs::write(root.join("design.bx"), design)?;
         let result = driver(root, &args)?;
+        assert!(!result.status.success(), "{result:?}");
+        let report = std::str::from_utf8(&result.stdout)?;
         assert!(
-            !result.status.success() && result.stdout.is_empty(),
+            std::str::from_utf8(&result.stderr)?.contains("BX validity suite did not pass"),
             "{result:?}"
         );
-        assert!(
-            std::str::from_utf8(&result.stderr)?.contains("no unique top block; specify --top"),
-            "{result:?}"
-        );
+        assert!(report.contains("validity safe ... proved"), "{report}");
+        assert!(report.contains("validity leaky ... DISPROVED"), "{report}");
         let proved = stdout(root, &select_safe)?;
         assert!(proved.contains("validity safe ... proved"), "{proved}");
+        assert_eq!(
+            stdout(
+                root,
+                &["bx-prove-validity", "design.bx", "--test-filter=s.*"]
+            )?,
+            proved
+        );
     }
-    // The unique public block wins even when it is second. An explicit
-    // selection overrides it, without checking the other block's contract.
-    fs::write(
-        root.join("design.bx"),
-        source.replace("pub block safe", "block safe"),
-    )?;
-    let result = driver(root, &args)?;
-    assert!(!result.status.success());
-    assert!(std::str::from_utf8(&result.stdout)?.contains("validity leaky ... DISPROVED"));
-    let proved = stdout(root, &select_safe)?;
-    assert!(proved.contains("validity safe ... proved"), "{proved}");
     Ok(())
 }
 
@@ -2538,12 +2538,6 @@ prove_validity!(capture, { req.1 when req.0, out.data when out.valid });
         fs::write(root.join("capture.bx"), text)?;
         Ok(driver(root, &["bx-prove-validity", "capture.bx"])?)
     };
-    let missing = run(source.split_once("prove_validity!").unwrap().0)?;
-    assert!(!missing.status.success());
-    assert!(
-        String::from_utf8_lossy(&missing.stderr).contains("has no prove_validity! rules"),
-        "{missing:?}"
-    );
     let with_assertion = source.replace(
         "valid := req.0;",
         "valid := req.0; assert!(req.0 == req.0, \"identity\");",

@@ -141,6 +141,21 @@ block observe(clk, rst, enable: bool) -> bool {
         bounded,
         "block assertions wrapper ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n"
     );
+    // The imported child contributes to the wrapper, not a separate entry
+    // point.
+    let (all, _) = run(
+        dir.path(),
+        source,
+        "bx-prove-invariant",
+        &["--mode=bmc", "--max-depth=2"],
+        true,
+    )?;
+    assert_eq!(
+        all,
+        format!(
+            "invariant observe ... passed 2 bounded cycles\n0 proved; 1 bounded; 0 disproved; 0 inconclusive; 0 errors\n{bounded}"
+        )
+    );
     for selection in ["--top=wrapper", "--invariant=observe"] {
         for mode in ["--mode=bmc", "--mode=induction"] {
             let (report, trace) = run(
@@ -199,8 +214,11 @@ block empty(clk, x: bool) -> bool { reg q: bool; q := x; q }
             "cannot be used with",
         ),
     ] {
-        let (_, diagnostic) = run(dir.path(), source, "bx-prove-invariant", &flags, false)?;
+        let (report, diagnostic) = run(dir.path(), source, "bx-prove-invariant", &flags, false)?;
         assert!(diagnostic.contains(expected), "{diagnostic}");
+        if flags == ["--top=empty"] {
+            assert!(report.is_empty(), "{report}");
+        }
     }
     Ok(())
 }
@@ -292,6 +310,7 @@ fn tactic_json_requires_a_named_induction_goal() -> Result<()> {
     let goal = "--invariant=registers_stay_clear";
     for (flags, expected) in [
         (vec![tactic], "--invariant"),
+        (vec![tactic, "--invariant=a,b"], "exactly one --invariant"),
         (
             vec![tactic, goal, "--mode=bmc"],
             "Induct requires --mode induction",
@@ -836,6 +855,7 @@ pub block wrapper(clk, x: bool) -> bool {
         };
         let (report, _) = check("--assertions=safe", true)?;
         assert!(report.contains("wrapper [safe]"), "{report}");
+        assert_eq!(check("--assertions=safe, safe", true)?.0, report);
         let (_, trace) = check("--assertions=safe,second", false)?;
         assert!(trace.contains("IR assertion 'second' failed"), "{trace}");
     }
@@ -982,5 +1002,199 @@ block guarded(clk, i: u2) -> u8 {
         );
         assert!(trace.contains("node 3=bits[8]:"), "{trace}");
     }
+    Ok(())
+}
+
+#[test]
+fn invariant_filter_matches_full_names() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"#[invariant] block safe(clk, x: u8) -> bool { (x % u8:10) < u8:10 }
+#[invariant] block unsafe_case(clk, x: u8) -> bool { x == u8:0 }"#;
+    let command = "bx-prove-invariant";
+    let (report, _) = run(
+        dir.path(),
+        source,
+        command,
+        &["--test_filter=s.fe", "--solver=bitwuzla"],
+        true,
+    )?;
+    assert!(report.contains("invariant safe ... proved"), "{report}");
+    for (args, expected) in [
+        (vec!["--test-filter=afe"], "no proof targets matched"),
+        (
+            vec!["--test-filter=.*", "--assertions=label"],
+            "cannot be used with",
+        ),
+        (vec!["--test-filter=["], "invalid --test-filter"),
+        (vec!["--test-filter=safe)|(?:case"], "invalid --test-filter"),
+        (
+            vec!["--test-filter=.*", "--top=safe"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--test-filter=.*", "--invariant=safe"],
+            "cannot be used with",
+        ),
+    ] {
+        let (_, error) = run(dir.path(), source, command, &args, false)?;
+        assert!(error.contains(expected), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn default_invariant_proof_includes_independent_assertions() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block check_range(x: u8) -> u8 { assert!(x < u8:10); x }
+#[invariant] block unrelated(clk, x: u8) -> bool { (x % u8:10) < u8:10 }"#;
+    let check =
+        |args: &[&str], ok| run(dir.path(), source, "bx-prove-invariant", args, ok).map(|r| r.0);
+    let invariant = check(&["--invariant=unrelated"], true)?;
+    let assertion = check(&["--test-filter=check_range"], false)?;
+    assert!(assertion.contains("block assertions check_range ... DISPROVED"));
+    assert_eq!(check(&[], false)?, format!("{invariant}{assertion}"));
+    Ok(())
+}
+
+#[test]
+fn unasserted_register_logic_does_not_require_prover_support() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"pub block product(clk, x: u4) -> u4 {
+    reg q: u4 = 0;
+    let (lo, hi) = umulp(x, x);
+    q := lo + hi;
+    q
+}
+#[invariant] block unrelated(clk) -> bool { true }"#;
+    let prove = |src, args: &[&str], ok| run(dir.path(), src, "bx-prove-invariant", args, ok);
+    assert_eq!(
+        prove(source, &[], true)?,
+        prove(source, &["--invariant=unrelated"], true)?
+    );
+    let checked = source.replace("q := lo + hi;", "q := lo + hi; assert!(q == 0);");
+    let (_, error) = prove(&checked, &[], false)?;
+    assert!(
+        error.contains("reachable partial-product multiply"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn validity_selects_concrete_wrappers_without_proving_templates() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block lane<N: u32>(clk, v: bool, x: uN[N]) -> uN[N] {
+    reg data: uN[N] = 0;
+    data := if v { x } else { uN[N]:0 };
+    data
+}
+prove_validity!(lane, { x when v });
+pub block wrapper(clk, v: bool, x: u8) -> u8 {
+    let data = lane<8>(v, x);
+    data
+}
+prove_validity!(wrapper, { x when v });"#;
+    let prove = |args: &[&str], ok| run(dir.path(), source, "bx-prove-validity", args, ok);
+    let expected = prove(&["--top=wrapper"], true)?;
+    assert_eq!(prove(&[], true)?, expected);
+    assert_eq!(prove(&["--test-filter=.*"], true)?, expected);
+    let (report, error) = prove(&["--top=lane"], false)?;
+    assert!(
+        report.is_empty() && error.contains("needs a concrete instantiation"),
+        "{report}{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn each_proof_command_checks_exact_lists_in_source_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block a(clk, v: bool, x: bool) -> bool { reg q: bool = false; q := v && x; q }
+block b(clk, v: bool, x: bool) -> bool { reg q: bool = false; q := v && x; q }
+prove_validity!(a, { x when v });
+prove_validity!(b, { x when v });
+block bad(x: bool) -> bool { assert!(x); x }
+#[invariant] block ia(clk) -> bool { true }
+#[invariant] block ib(clk) -> bool { true }
+#[invariant] block ic(clk) -> bool { false }
+#[quickcheck] block qa() -> bool { tick!(); true }
+#[quickcheck] block qb() -> bool { tick!(); true }
+#[quickcheck] block qc() -> bool { tick!(); false }"#;
+    for (command, selector, first, second) in [
+        ("bx-prove-invariant", "--invariant", "ia", "ib"),
+        ("bx-prove-quickcheck", "--quickcheck", "qa", "qb"),
+        ("bx-prove-validity", "--top", "a", "b"),
+    ] {
+        let check = |args: &[&str], ok| run(dir.path(), source, command, args, ok);
+        let names = format!("{second}, {first},{second}");
+        let (report, _) = check(&[selector, &names], true)?;
+        let cases: Vec<_> = report
+            .lines()
+            .filter_map(|line| line.split_once(" ... "))
+            .map(|(s, _)| s.split_whitespace().last().unwrap())
+            .collect();
+        assert_eq!(cases, [first, second], "{report}");
+        assert_eq!(
+            report,
+            check(&["--test-filter", &format!("{first}|{second}")], true)?.0
+        );
+        for (args, expected) in [
+            (vec![selector, &format!("{first},missing")], "missing"),
+            (vec![selector, &format!("{first},")], "nonempty name"),
+            (
+                vec![selector, first, "--test-filter=.*"],
+                "cannot be used with",
+            ),
+        ] {
+            let (report, error) = check(&args, false)?;
+            assert!(
+                report.is_empty() && error.contains(expected),
+                "{report}{error}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_proof_suites_succeed_only_without_a_selector() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = "pub block plain(clk, x: bool) -> bool { reg q: bool = false; q := x; q }";
+    for command in [
+        "bx-prove-invariant",
+        "bx-prove-quickcheck",
+        "bx-prove-validity",
+    ] {
+        let (report, _) = run(dir.path(), source, command, &[], true)?;
+        assert_eq!(report, "No BX proof obligations found\n");
+        let (_, error) = run(dir.path(), source, command, &["--test-filter=.*"], false)?;
+        assert!(error.contains("no proof targets matched"), "{error}");
+        run(dir.path(), "pub block broken(", command, &[], false)?;
+        let invalid = "pub block broken(x: u8) -> bool { x }";
+        run(dir.path(), invalid, command, &[], false)?;
+        let unlinked = r#"extern block child(clk, x: u8) -> u8;
+pub block wrapper(clk, x: u8) -> u8 { let y = child(x); y }"#;
+        let (_, error) = run(dir.path(), unlinked, command, &[], false)?;
+        assert!(error.contains("no linked IR block"), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
+fn child_assertions_are_checked_with_and_without_parent_constraints() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = r#"block child(clk, x: bool) -> bool { assert!(x, "guard"); x }
+pub block parent(clk) -> bool { let safe = child(true); safe }"#;
+    let check =
+        |args: &[&str], ok| run(dir.path(), source, "bx-prove-invariant", args, ok).map(|r| r.0);
+    let report = check(&[], false)?;
+    assert_eq!(
+        report,
+        "block assertions child ... DISPROVED\nblock assertions parent ... proved at k=1\n1 proved; 0 bounded; 1 disproved; 0 inconclusive; 0 errors\n"
+    );
+    assert_eq!(
+        check(&["--test-filter=parent"], true)?,
+        check(&["--top=parent"], true)?
+    );
     Ok(())
 }

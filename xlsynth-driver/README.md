@@ -651,14 +651,35 @@ combinational assertions and a clocked test with a table of drive/expect pairs.
 The [clocked QuickCheck example](../xlsynth-bx/README.md#clocked-quickcheck-properties)
 checks a counter against a reference using a randomly generated sequence of drives.
 
-### `bx-prove-validity` checks a block's validity contract
+### Selecting BX proof targets
+
+With just a BX file, each command checks every target of its kind in that
+file. A file without any such targets succeeds and reports that none were found.
+
+| Command | Default targets | Exact selection |
+| --- | --- | --- |
+| `bx-prove-invariant` | Declared invariants and direct block assertions | `--invariant NAME,...` or `--top BLOCK [--assertions LABEL,...]` |
+| `bx-prove-quickcheck` | Clocked QuickChecks | `--quickcheck NAME,...` |
+| `bx-prove-validity` | Validity contracts | `--top BLOCK,...` |
+
+All three accept `--test-filter REGEX` (alias `--test_filter`) in place of an
+exact selection. It matches the **full** invariant, QuickCheck or block name.
+For example, `--test-filter 'counter.*'` matches names starting with `counter`.
+For inline assertions the filter matches the root block name. Use
+`--top BLOCK --assertions LABEL,...` to select labels within that hierarchy.
+
+Exact lists run each named target once in declaration order. An unknown
+name, an empty list entry, or a filter matching nothing is an error.
+Ordinary `#[test]` cases run under `bx-test`.
+
+### `bx-prove-validity` checks validity contracts
 
 ```shell
 xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --solver bitwuzla
 xlsynth-driver bx-prove-validity transform.bx --top transform_pipe --mode bmc --max-depth 8
 ```
 
-Checks the selected block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
+Checks each root block's [`prove_validity!` declaration](../xlsynth-bx/README.md#block-validity).
 Write port rules as `x when valid_in` or `out.data when out.valid`.
 Only register lemmas use a prefix, as in `state data_q when valid_q`.
 Two copies may differ on invalid inputs but must always agree on observable
@@ -670,11 +691,13 @@ The BX invariant runner checks the port contract directly. If induction
 stays open, raise `--max-depth` or add a `state` rule. Each such rule is a
 lemma that the runner must prove, not an assumption. A counterexample
 replays the initialized trace with inputs and registers for both copies.
-An open induction step is inconclusive. Missing rules, counterexamples,
-inconclusive results and errors return a nonzero exit status.
+An open induction step is inconclusive. A selected block without rules,
+counterexamples, inconclusive results and errors return a nonzero exit status.
 
-- `--top <BLOCK>` selects the block. BX defaults to the sole block or the
-  unique `pub block`. If neither is unique, specify `--top` explicitly.
+- `--top BLOCK,...` selects contracts on the listed concrete blocks. Without a
+  selector the driver checks every concrete root with a contract, including
+  private blocks. For a parametric block, declare the contract on a concrete
+  wrapper and select that wrapper.
 - `--mode <induction|bmc>` defaults to `induction` for an unbounded proof.
   `bmc` checks a bounded prefix only.
 - `--max-depth <K>` sets the maximum induction depth or number of sampled
@@ -700,6 +723,7 @@ can control reset, load enables, and the values sampled at each edge.
 
 ```shell
 xlsynth-driver bx-prove-quickcheck counter.bx
+xlsynth-driver bx-prove-quickcheck counter.bx --quickcheck increments,holds
 xlsynth-driver bx-prove-quickcheck design.bx --solver=bitwuzla --time-limit-ms=30000
 ```
 
@@ -725,8 +749,8 @@ check fails, BX reports the solver's inputs, initial register values and
 arbitrary values for marked accesses without replay. A solver that
 returns unknown, an unsupported property, or a property
 that exceeds the expansion limit yields an inconclusive result. The command
-checks the remaining properties and exits successfully when it finds at least one and proves
-every property for the number of edges specified in its body. A clocked
+checks the remaining properties and succeeds if it proves every selected
+property for the number of edges specified in its body. A clocked
 counter example and the current proof limits are in the
 [BX guide](../xlsynth-bx/README.md#bounded-proofs-for-clocked-properties).
 
@@ -742,7 +766,11 @@ sampled prefix. The command checks every named `#[lemma]` by default. An
 arbitrary out-of-range results of marked array operations cannot change
 the selected observations or any committed register.
 Both modes also check inline `assert!` statements in the selected hierarchy.
-Use `--top` for a direct proof without an invariant harness.
+In addition to invariant harnesses, the default checks direct assertions
+and observable marked accesses for each concrete block declared in the file.
+A child assertion can be checked both with independent inputs and under
+a parent's constraints. This includes private blocks. Imported and parametric
+children contribute through their callers.
 
 ```shell
 xlsynth-driver bx-prove-invariant parity.bx --engine=bitwuzla --max-depth 8
@@ -750,7 +778,7 @@ xlsynth-driver bx-prove-invariant fifo.bx --mode=bmc --max-depth 32
 xlsynth-driver bx-prove-invariant counter.bx --top counter
 ```
 
-- `--engine bitwuzla` uses the in-process Bitwuzla engine (default). Build the
+- `--solver` (alias `--engine`) defaults to in-process Bitwuzla. Build the
   driver with `with-bitwuzla-system` or `with-bitwuzla-built` to enable it.
 - `--mode induction|bmc` selects k-induction (default) or bounded model checking.
 - `--top BLOCK` checks the conjunction of the inline assertions in a concrete
@@ -761,10 +789,9 @@ xlsynth-driver bx-prove-invariant counter.bx --top counter
   [inline assertion example](../xlsynth-bx/README.md#proving-inline-block-assertions).
 - `--assertions LABEL,...` requires `--top` and selects all instances of the
   listed labels. By default all inline assertions are checked.
-- `--invariant NAME` checks the private `#[invariant]` block with that exact
-  name. By default the command checks every invariant in the input file.
-- `--tactic-json PATH` (alias `--tactic_json`) reads a proof tactic for the
-  block selected by `--invariant`. In induction mode, `Induct` checks one
+- `--invariant NAME,...` checks only the listed `#[invariant]` blocks.
+- `--tactic-json PATH` (alias `--tactic_json`) requires induction mode and
+  exactly one invariant selected by `--invariant`. `Induct` checks one
   clock step on the selected block. Each child used by `UseInvariant` is
   proved independently by k-induction up to `--max-depth`.
 - `--max-depth <K>` sets the maximum induction depth or the number of BMC
