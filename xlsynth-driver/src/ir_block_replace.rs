@@ -23,7 +23,8 @@ pub fn command() -> Command {
                 .help("xlsynth.replace.ReplaceConfig in textproto or binary protobuf (.pb or .proto) format"),
         )
         .after_help(
-            r#"Paths start at the selected top unless a scope names a BX block declaration.
+            r#"Paths match contiguous named instances anywhere under the selected top.
+A scope anchors the first step at each use of that BX block declaration.
 Each step matches all replicas of that source_name. Set replacement_block to
 a block in the input package, or external_module to supply an RTL module
 while keeping the original model for evaluation.

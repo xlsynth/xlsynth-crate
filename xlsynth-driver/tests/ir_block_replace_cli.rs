@@ -123,6 +123,90 @@ hoists {{
 }
 
 #[test]
+fn unscoped_paths_match_complete_sequences_at_any_depth() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(
+        root.join("design.ir"),
+        r#"package design
+block leaf() {}
+block alternate() {}
+block lane() {
+  instantiation tap(block=leaf, source_name=tap, kind=block)
+}
+block wrapper() {
+  instantiation left(block=lane, source_name=left, kind=block)
+  instantiation right(block=lane, source_name=right, kind=block)
+}
+block other() {
+  instantiation left(block=wrapper, source_name=left, kind=block)
+}
+#[source_block("pair.bx:pair")]
+top block pair() {
+  instantiation left(block=lane, source_name=left, kind=block)
+  instantiation nested(block=other, kind=block)
+}
+"#,
+    )?;
+    // The first "left" below nested is only a partial match. The next
+    // "left" starts a complete path, while "right" breaks the sequence.
+    for (scope, nested) in [("", true), (r#"scope { block_name: "pair" }"#, false)] {
+        let target = format!(r#"targets {{ {scope} path: ["left", "tap"] }}"#);
+        fs::write(
+            root.join("replace.textproto"),
+            format!(r#"replacements {{ {target} replacement_block: "alternate" }}"#),
+        )?;
+        let output = run(
+            root,
+            &["ir-block-replace", "design.ir", "--spec=replace.textproto"],
+        )?;
+        let package = Parser::new(&output).parse_and_verify_package()?;
+        let model = |path: &str| {
+            let mut block = package.get_top_block().unwrap();
+            for step in path.split('.') {
+                let inst = block
+                    .instantiations
+                    .iter()
+                    .find(|i| i.name == step)
+                    .unwrap();
+                block = package.get_block(&inst.block).unwrap();
+            }
+            block.name.as_str()
+        };
+        assert_eq!(model("left.tap"), "alternate");
+        assert_eq!(
+            model("nested.left.left.tap"),
+            if nested { "alternate" } else { "leaf" }
+        );
+        assert_eq!(model("nested.left.right.tap"), "leaf");
+
+        fs::write(
+            root.join("hoists.textproto"),
+            format!("hoists {{ {target} }}"),
+        )?;
+        run(
+            root,
+            &[
+                "ir-block-hoist",
+                "design.ir",
+                "--logic-top=core",
+                "--hoists=hoists.textproto",
+                "--output-dir=out",
+            ],
+        )?;
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("out/manifest.json"))?)?;
+        let taps = manifest["modules"]["core"]["instances"].as_array().unwrap();
+        assert_eq!(taps.len(), if nested { 2 } else { 1 });
+        assert_eq!(taps[0]["instance_path"], "left.tap");
+        if nested {
+            assert_eq!(taps[1]["instance_path"], "nested.left.left.tap");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qualify_the_scope_before_matching_the_child_path() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

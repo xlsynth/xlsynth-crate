@@ -17,7 +17,8 @@ pub fn command() -> Command {
     ir_block_spec::command("ir-block-hoist")
         .about("Hoist named instances from a block IR package")
         .after_help(
-            r#"Paths start at the selected top unless a scope names a BX block declaration.
+            r#"Paths match contiguous named instances anywhere under the selected top.
+A scope anchors the first step at each use of that BX block declaration.
 Each step matches all replicas of that source_name.
 Bind each non-clock instance_port once. Set hoisted_port to create a named
 logic port, even for a feedthrough. Set external: true to wire in the wrapper
