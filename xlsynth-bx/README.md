@@ -760,6 +760,51 @@ Each nested struct that the decoder constructs must also derive
 DSLX compiler cannot yet derive `FromBits` inside DSLX code. To use a
 handwritten DSLX decoder from BX, call an exported DSLX wrapper function.
 
+### Using BX records in Rust
+
+A BX struct passed to a block becomes a tuple in IR. Packing it with
+`to_bits()` also erases the field widths. Generate the Rust binding from the
+checked BX declaration so the testbench doesn't have to repeat the layout.
+
+For the `Header` above, a `build.rs` can write the bindings to `OUT_DIR`:
+
+```rust,no_run
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use xlsynth_bx::{ImportOptions, check_source_with_options, emit_rust_struct};
+
+println!("cargo:rerun-if-changed=header.bx");
+let source = std::fs::read_to_string("header.bx")?;
+let module = check_source_with_options(&source, &ImportOptions::default())?;
+let header = module.structs().iter()
+    .find(|s| s.name == "Header")
+    .ok_or("missing Header")?;
+let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+std::fs::write(out.join("header.rs"), emit_rust_struct(header)?)?;
+# Ok(())
+# }
+```
+
+Include the generated file in the simulator. The generated code uses
+`xlsynth-pir`, not the BX frontend or a particular execution backend.
+
+```text
+include!(concat!(env!("OUT_DIR"), "/header.rs"));
+
+let header = Header::from_ir_value(&sim.output(0)?)?;
+assert_eq!(header.tag, 2);
+assert!(header.urgent);
+```
+
+Use `header.to_ir_value()?` for a tuple input. For a packed port, use
+`Header::pack_lanes(&headers)?` and `Header::unpack_lane(&bus, lane)?`.
+Lane zero occupies the low bits, and within each lane the first field is
+most significant. The caller chooses the record type; the bus width alone
+does not identify it.
+
+Bindings support nonempty, concrete records of booleans and bit vectors.
+Signed and unsigned fields through 64 bits use `i64` and `u64`; wider
+fields use `IrBits`. Encoding checks widths rather than truncating.
+
 ### Struct updates
 
 Use `..base` at the end of a struct literal to copy fields that the literal

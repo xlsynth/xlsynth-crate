@@ -23,6 +23,7 @@ mod ir_timing_tests;
 mod layout;
 pub mod lower;
 pub mod parser;
+mod rust_bindings;
 mod session;
 mod test_runner;
 mod typed;
@@ -43,6 +44,7 @@ pub use parser::outline::{
     parse_dslx_outline,
 };
 pub use parser::parse_module;
+pub use rust_bindings::emit_rust_struct;
 pub use session::{CompilationSession, ImportStats};
 pub use test_runner::invariant::{
     BlockAssertionSelection, BxInvariantCase, BxInvariantProof, BxInvariantSuite,
