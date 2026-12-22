@@ -21,6 +21,8 @@ xlsynth-ir-value = { path = "../xlsynth-ir-value", version = "0.97.0" }
 
 [dev-dependencies]
 xlsynth = { path = "../xlsynth", version = "0.97.0" }
+xlsynth-test-helpers = { path = "../xlsynth-test-helpers", version = "0.97.0" }
+xlsynth-vast = { path = "../xlsynth-vast", version = "0.97.0" }
 
 [features]
 default = []

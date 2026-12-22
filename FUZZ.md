@@ -1434,7 +1434,7 @@ satisfy the structural mapper's literal-free contract. It generates ordinary
 registers without explicit reset/enable controls because resizing consumes
 already-legalized mapped netlists.
 
-### xlsynth-vastly/fuzz/fuzz_targets/diff_iverilog.rs
+### xlsynth-vastly/fuzz/fuzz_targets/diff_refsim_4value.rs
 
 Builds random expression+environment pairs, normalizes expressions through the
 local parser/renderer, and compares evaluation results against an
@@ -1447,6 +1447,10 @@ Primarily tests:
   `iverilog`/`vvp` semantics on shared accepted inputs
 - Stability of parser+pretty-printer normalization before differential
   evaluation
+
+### xlsynth-vastly/fuzz/fuzz_targets/vast_assignments.rs
+
+Checks that Verilog and SystemVerilog assignments emitted by VAST produce the expected bits in Vastly and Icarus. An independent arbitrary-precision model catches sign extension, sizing and cast errors even if both simulators agree. The target varies operand types, selects, casts, arithmetic and destination widths from 1 to 257 bits. Icarus alone checks `**`, including signed negative exponents. See [fixed-seed coverage and the wide division workaround](xlsynth-vastly/fuzz/FUZZ.md#vast_assignments).
 
 ### xlsynth-vastly/fuzz/fuzz_targets/xls_ir_codegen_semantics.rs
 
