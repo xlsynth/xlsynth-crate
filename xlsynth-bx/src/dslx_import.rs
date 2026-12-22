@@ -955,21 +955,22 @@ fn probe_{id}({}) {{ capture({}) }}
                     .any(|ty| self.structs.contains_parametric_instance(ty));
                 groups.entry((&call.module, concrete)).or_default().push(id);
             }
+            let reuse = session.is_some()
+                && groups.keys().any(|(_, concrete)| *concrete)
+                && self.structs.can_reuse_concrete();
             for (index, ((subject, concrete), ids)) in groups.into_iter().enumerate() {
-                // Keep invocation metadata for the supported concrete instances
-                // independent of earlier type probes and ordinary imports.
-                let mut isolated = concrete.then(|| self.structs.fresh_import_data());
                 let (batch, checked) = compile_batch(
                     BatchRoots {
                         subject,
                         call_ids: ids,
                         has_instances: concrete,
+                        reuse,
                     },
                     index,
                     &self.calls,
-                    isolated.as_mut().unwrap_or(&mut data),
+                    &mut data,
                     &self.stdlib_path,
-                    &self.structs,
+                    &mut self.structs,
                 )
                 .map_err(|e| {
                     format!(
@@ -1214,6 +1215,7 @@ struct BatchRoots<'a> {
     subject: &'a str,
     call_ids: Vec<usize>,
     has_instances: bool,
+    reuse: bool,
 }
 
 /// Recover each specialization's exact IR symbol from its generated probe.
@@ -1226,12 +1228,13 @@ fn compile_batch(
     calls: &[ImportedCall],
     imports: &mut ImportData,
     stdlib_path: &Path,
-    structs: &ImportedStructs,
+    structs: &mut ImportedStructs,
 ) -> Result<(ImportBatch, TypecheckedModule), String> {
     let BatchRoots {
         subject,
         call_ids,
         has_instances,
+        reuse,
     } = roots;
     let mut probe_imports = ProbeImports::default();
     let mut probes = String::new();
@@ -1249,7 +1252,6 @@ fn compile_batch(
     }
     let source = probe_imports.declarations() + &probes;
     let module = format!("0bx_batch_{index}");
-    let checked = structs.check_probe(&source, &module, imports)?;
     let explicit_values = call_ids.iter().any(|&id| !calls[id].parametrics.is_empty());
     let type_parameters = structs.import_features(subject).type_parameters;
     // The probe imports the selected subject and the public spellings of
@@ -1259,20 +1261,53 @@ fn compile_batch(
             .aliases
             .keys()
             .any(|owner| structs.import_features(owner).numeric_enums);
-    if has_instances || type_parameters || explicit_values {
-        conversion_guard::check(
-            &checked,
-            &structs.effect_sources(),
-            if has_instances {
-                conversion_guard::GuardMode::ConcreteStructs
-            } else if enum_specializations {
-                conversion_guard::GuardMode::NumericEnums
-            } else {
-                conversion_guard::GuardMode::TypeBindings
-            },
-            explicit_values,
-        )?;
-    }
+    let checked = if has_instances {
+        // Never share concrete invocation metadata with inference or ordinary
+        // imports. Even an unused declaration in an earlier root can have
+        // specialized a nested call site in a shared dependency.
+        let mut context = structs.concrete_context(reuse);
+        let check = |data: &mut ImportData| {
+            let checked = structs.check_probe(&source, &module, data)?;
+            let scope = conversion_guard::check(
+                &checked,
+                &structs.effect_sources(),
+                conversion_guard::GuardMode::ConcreteStructs,
+                explicit_values,
+            )?;
+            Ok::<_, String>((checked, scope))
+        };
+        match check(&mut context.data) {
+            Ok((checked, conversion_guard::InvocationScope::WrapperOnly)) => {
+                if reuse {
+                    structs.recycle_concrete(context);
+                }
+                checked
+            }
+            result if context.is_reused() => {
+                // Neither convert nested sites nor report diagnostics from a
+                // potentially contaminated context. Retry once in isolation.
+                drop(result);
+                drop(context);
+                check(&mut structs.source_files().import_data())?.0
+            }
+            result => result?.0,
+        }
+    } else {
+        let checked = structs.check_probe(&source, &module, imports)?;
+        if type_parameters || explicit_values {
+            conversion_guard::check(
+                &checked,
+                &structs.effect_sources(),
+                if enum_specializations {
+                    conversion_guard::GuardMode::NumericEnums
+                } else {
+                    conversion_guard::GuardMode::TypeBindings
+                },
+                explicit_values,
+            )?;
+        }
+        checked
+    };
     let files = structs.source_files();
     let ir = with_native_dslx_stack(|| checked.to_ir_text())
         .map_err(|e| files.remap_diagnostic(e.to_string()))?;
