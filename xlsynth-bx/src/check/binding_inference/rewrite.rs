@@ -309,7 +309,8 @@ macro_rules! annotation_walk {
                             let origin = std::ptr::from_ref(expr);
                             match expr {
                                 Expr::Literal { ty: ty @ None, .. } => return Some((AnnotationSite::Literal, origin, ty)),
-                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
+                                Expr::Tuple(items) | Expr::Array(items) | Expr::Call { args: items, .. }
+                                | Expr::MethodCall { args: items, .. } => pending.extend(items.$iter().map(Self::Value)),
                                 Expr::ArrayLiteral { members, annotation, .. } => {
                                     pending.extend(members.$iter().map(Self::Value));
                                     pending.extend(annotation.$iter().map(Self::Annotation));

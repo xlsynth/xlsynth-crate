@@ -36,18 +36,33 @@ Explicit directed/exhaustive cases and adaptive/autocov inputs remain additional
 coverage, not replacements for this policy. Uniform-only statistical workloads
 and graph-literal generation keep their existing distributions.
 
-### Running the smoke suite
+### Running the Rust tests and the fuzz smoke suite
 
-With Python 3.11+ and cargo-fuzz installed, run the smoke suite with:
+Each `*/fuzz` package has its own Cargo workspace. The Ubuntu 24.04 aux job
+runs their Rust tests alongside the Lean, Icarus, and Yosys suites. They share
+`target/` so Cargo can reuse compatible builds. Both modes of the fuzz runner
+require Python 3.11+.
+
+```shell
+python3 scripts/run_all_fuzz_tests.py --rust-tests-only \
+  --features with-bitwuzla-system,external-yosys --target-dir target
+```
+
+This runs library, integration, and example tests even in packages whose fuzz
+targets are all disabled. Cargo skips ignored tests by default. The
+`external-yosys` feature lets the codegen preflight tests check startup errors
+in the mapping binaries without running a mapping campaign.
+
+The separate Fuzz Smoke Test job uses the runner's default mode. It requires
+cargo-fuzz and keeps its instrumented builds in `target/fuzz-ci`.
 
 ```shell
 python3 scripts/run_all_fuzz_tests.py --target-dir target/fuzz-ci
 ```
 
-The runner builds each existing fuzz package once, sequentially, using a shared
-`target/fuzz-ci` output directory. Cargo reuses compatible dependencies across
-packages. There is no generated package or workspace; each package retains its
-own manifest and lockfile, and individual `cargo fuzz` commands are unchanged.
+The runner builds fuzz packages sequentially so Cargo can reuse compatible
+dependencies across packages. Each package retains its own manifest and
+lockfile, and individual `cargo fuzz` commands are unchanged.
 
 `--features` selects common features (default: `with-bitwuzla-system`), forwarded
 to each fuzz package that declares them. A package's prebuild and subsequent runs
@@ -63,8 +78,8 @@ across packages; the runner checks this before any builds. Corpora and crash
 artifacts stay in each original fuzz package's `corpus/` and `artifacts/`
 directories, separate from the build cache.
 
-Each CI run starts with an empty `target/fuzz-ci`. The smoke job pins its Rust
-nightly and restores the most recent sccache archive available for that
+The smoke job starts with an empty `target/fuzz-ci`. It pins its Rust nightly
+and restores the most recent sccache archive available for that
 toolchain and runner platform. A fresh checkout can reuse compilations whose
 inputs match even when Cargo sees new source timestamps. Successful `main`
 runs save the updated compiler cache for subsequent pushes and pull requests.
@@ -569,6 +584,12 @@ value equality.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run fuzz_bx_dslx_module_graph --sanitizer none`.
 
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_methods.rs
+
+Two BX modules define `Packet` with identical fields and methods that return complementary values. Direct calls and calls through an imported generic function or block must match a DSLX expression in both import orders. The target varies which type the caller sees first, root and library ownership, aliases across modules, declaration order rules, and signed and unsigned widths from 1 to 96 bits. The private helper `mix` must work inside `Packet.step`. Calling it from the generic client must produce a privacy error naming the defining module.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_imported_struct_methods -- -max_len=11 -len_control=0`.
+
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_imported_struct_parametrics.rs
 
 Generates imported DSLX structs with two value parameters. For two `u32` parameters, one can be phantom or both can contribute to the same field width. For a `bool` and a `u32`, the Boolean can select field signedness with `xN[S][N]` or distinguish records with identical field types. The generator varies parameter order, Boolean and integer literal spellings, omitted trailing defaults, public aliases, and qualified or directly imported struct names. An imported function infers the returned record’s Boolean and width from a scalar argument. BX and pinned DSLX widen the inferred record’s field with its high bit set at widths from 1 through 129, making lost signedness observable. Both frontends also compare inferred parameter values, check the stamp inherited from a struct update in the two-`u32` cases, and reject passing or assigning an incompatible specialization.
@@ -586,6 +607,12 @@ Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dsl
 Compares BX struct `let` patterns in blocks and functions with the same patterns in DSLX, using both DSLX IR and constant evaluation. Independent named projections and distinct inputs expose equal-width field swaps across reordered declarations, renames, shadowing, discards and rest patterns. Inference cases bind a constructor directly so only the pattern fixes its unsized field's width. Others vary annotations and struct updates on a destructured `const if` selector; the DSLX reference explicitly types the earlier integer whose width BX must infer from the selected arm. Both frontends must reject nested, malformed or non-exhaustive patterns. Each rejection has a valid control.
 
 Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_let_patterns -- -max_len=14 -len_control=0`.
+
+### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_methods.rs
+
+Compares BX method chains and equivalent free functions with native DSLX methods on the same inputs. Generated structs vary field widths, signedness, nested payloads, and local aliases that shadow the receiver type. The target checks rejection of bad arguments and compares the original receiver, updated fields, and `bit_count<Self>()` through BX block IR, DSLX IR, and DSLX constant evaluation. A method on a zero-initialized receiver selects a `const if` arm. Both BX forms must infer its literal width from the result annotation. The DSLX reference supplies the width explicitly because the pinned converter can emit a narrower value.
+
+Run from `xlsynth-bx` with `cargo +nightly fuzz run --sanitizer none fuzz_bx_dslx_struct_methods -- -max_len=16 -len_control=0`.
 
 ### xlsynth-bx/fuzz/fuzz_targets/fuzz_bx_dslx_struct_parametrics.rs
 
@@ -821,9 +848,8 @@ solver inconclusives do not count as proofs. See the
 coverage validation commands.
 Scalar families cover reductions and literal equality/unsigned comparisons. The
 audit requires proved real-cost acceptance in PIR-only mode for each family and
-priority direction, and checks width/wrap/sentinel/sharing controls. CI's Fuzz Smoke
-Test job requires this standalone audit to pass before the short mutation smoke
-test and retains the coverage counts in its log.
+priority direction, and checks width/wrap/sentinel/sharing controls. The Ubuntu
+24.04 job validates the deterministic matrix in the fuzz crate's Rust tests.
 
 The existing target also runs a bounded scalar-bit proof matrix during
 initialization, before random mutation, with no additional binary or CI step.

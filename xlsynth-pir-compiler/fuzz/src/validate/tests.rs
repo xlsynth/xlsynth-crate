@@ -358,6 +358,56 @@ top fn f(xs: bits[65][3] id=5) -> bits[65][3] {
 }
 
 #[test]
+fn three_byte_tuple_literal_is_proved_across_split_loads() {
+    let package = Parser::new(
+        r#"package small
+fn fields() -> (bits[8], bits[8], bits[8]) {
+  a: bits[8] = literal(value=0x12, id=1)
+  b: bits[8] = literal(value=0x34, id=2)
+  c: bits[8] = literal(value=0x56, id=3)
+  ret result: (bits[8], bits[8], bits[8]) = tuple(a, b, c, id=4)
+}
+"#,
+    )
+    .parse_and_validate_package()
+    .unwrap();
+    let f = package.get_fn("fields").unwrap();
+    let mut code = lower_to_clif(f).unwrap();
+    let verify = |clif: &Function| super::check(f, clif, 0..code.scratch_bytes, &code.literal_data);
+    verify(code.entry_function()).unwrap();
+
+    // The copy reads bytes 0 and 1 together, then byte 2 separately.
+    // Reading byte 1 again is in bounds but changes the result.
+    let mut clif = code.entry_function().clone();
+    let block = clif.layout.entry_block().unwrap();
+    let tail = clif
+        .layout
+        .block_insts(block)
+        .find(|&inst| {
+            clif.dfg.insts[inst].opcode() == Opcode::Load
+                && clif.dfg.insts[inst].load_store_offset() == Some(2)
+        })
+        .expect("last byte of the literal");
+    for (new_offset, expected) in [(1, "counterexample"), (3, "ABI access out of bounds")] {
+        let InstructionData::Load { offset, .. } = &mut clif.dfg.insts[tail] else {
+            unreachable!();
+        };
+        *offset = new_offset.into();
+        match verify(&clif) {
+            Err(Finding::Failure(msg)) => assert!(msg.starts_with(expected), "{msg}"),
+            other => panic!("expected {expected}, got {other:?}"),
+        }
+    }
+
+    // Corrupt the literal itself, leaving the original loads intact.
+    code.literal_data.values_mut().next().unwrap()[2] ^= 1;
+    assert!(matches!(
+        super::check(f, code.entry_function(), 0..code.scratch_bytes, &code.literal_data),
+        Err(Finding::Failure(msg)) if msg.starts_with("counterexample")
+    ));
+}
+
+#[test]
 fn mixed_carriers_follow_c_layout_and_little_endian_byte_order() {
     let package = Parser::new(
         r#"package layout

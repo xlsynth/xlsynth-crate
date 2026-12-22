@@ -2,17 +2,18 @@
 
 //! Resolve native function annotations under the caller's explicit bindings.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use xlsynth::dslx::ImportData;
 
-use super::outline_graph::SourceModule;
+use super::outline_graph::{DeclId, SourceModule};
 use super::specialization::{can_bind_local, unqualified_tokens};
 use super::{ImportedStructs, NativeSourceFiles, ResolvedShape, probe_callee, probe_function};
 use crate::ast::Type;
 use crate::dslx_import::{ProbeCapture, SignatureInputs, TypeWitness};
-use crate::parser::outline::argument_identity;
+use crate::parser::outline::{WrittenFunctionSignature, argument_identity};
 use crate::parser::source_bytes::decode_dslx_source;
 use crate::parser::{dslx_tokens, fixed_width, parse_value_type};
 use crate::typed::BoundParametricArgument;
@@ -91,6 +92,8 @@ impl FunctionAnnotation {
 #[derive(Default)]
 pub(crate) struct FunctionAnnotationCache {
     pub(crate) plans: BTreeMap<usize, FunctionAnnotationPlan>,
+    /// Count isolated native attempts even when they produce no cached type.
+    pub(crate) probes: usize,
     /// Only supplied bindings that influence the annotation identify a result.
     /// Their positions distinguish explicit overrides from declaration
     /// defaults.
@@ -99,7 +102,6 @@ pub(crate) struct FunctionAnnotationCache {
 
 /// Declaration positions included in an annotation witness, with supplied
 /// arguments preceding the bindings evaluated from their written defaults.
-#[derive(Clone)]
 pub(crate) struct FunctionAnnotationBindings {
     indices: Vec<usize>,
     supplied_count: usize,
@@ -109,6 +111,21 @@ impl FunctionAnnotationBindings {
     pub(crate) fn supplied(&self) -> &[usize] {
         &self.indices[..self.supplied_count]
     }
+}
+
+/// Dependencies of a written signature for one explicit prefix length. Only
+/// the omitted formals can contribute references from their defaults.
+pub(super) struct DataSignaturePlan {
+    formal_refs: Vec<SignatureReferences>,
+    field_refs: Vec<SignatureReferences>,
+    names: OnceCell<DataSignatureNames>,
+}
+
+/// Collision-free names for the isolated witness and its empty-array slots.
+struct DataSignatureNames {
+    name: String,
+    capture: String,
+    slots: Vec<String>,
 }
 
 /// The original declaration slots referenced by one native type or default.
@@ -430,20 +447,34 @@ impl ImportedStructs {
         ))
     }
 
-    /// Reflect a field specialized under the same native bindings as the
-    /// original annotation. A typed probe parameter also gives every nominal
+    /// All isolated annotation witnesses for this frozen source can use the
+    /// same name. Do not scan the module until the needed actuals are bound.
+    pub(crate) fn binding_witness_name(&self, subject: &str) -> Result<&str, String> {
+        let owner = self
+            .graph
+            .module_reference(subject, &[])
+            .ok_or("unknown DSLX declaring module")?;
+        Ok(owner.binding_witness_name.get_or_init(|| {
+            witness_names(&owner.source, "BXBindingType")
+                .next()
+                .expect("finite source")
+        }))
+    }
+
+    /// Reflect the annotation in an isolated registry, retaining its aggregate
+    /// spellings for rebinding. A typed probe parameter gives every nominal
     /// member a concrete projection, including enums without a zero value.
     pub(crate) fn reflect_function_annotation(
-        &mut self,
+        &self,
         subject: &str,
         function: &str,
         position: FunctionAnnotation,
         bindings: &FunctionAnnotationBindings,
-        make_witness: impl FnOnce(&str, &Self) -> Result<TypeWitness, String>,
-        data: &mut ImportData,
-    ) -> Result<Type, String> {
-        let graph = Rc::clone(&self.graph);
-        let owner = graph
+        name: &str,
+        witness: &TypeWitness,
+    ) -> Result<(Self, Type), String> {
+        let owner = self
+            .graph
             .module_reference(subject, &[])
             .ok_or("unknown DSLX declaring module")?;
         let (annotation, preceding) = position.written(owner, function)?;
@@ -451,9 +482,6 @@ impl ImportedStructs {
         let signature = owner
             .function_signature(function)
             .ok_or("missing DSLX function signature")?;
-        let name = witness_names(&owner.source, "BXBindingType")
-            .next()
-            .expect("finite source reserves finitely many names");
         let bindings = if bindings.indices.is_empty() {
             String::new()
         } else {
@@ -482,7 +510,6 @@ impl ImportedStructs {
         let (before, after) = owner.source.split_at(signature.declaration_end);
         let (mut registry, mut isolated) =
             self.annotation_snapshot(subject, [before, declaration.as_bytes(), after].concat())?;
-        let witness = make_witness(&name, self)?;
         let source = format!(
             "#![feature(generics)]\n{}fn probe({}) {{}}",
             witness.imports, witness.params
@@ -500,44 +527,37 @@ impl ImportedStructs {
             .get_type_info()
             .get_type_for_type_annotation(&probe.get_param(0).get_type_annotation())
             .ok_or("missing concrete DSLX binding annotation")?;
-        let shape = graph.resolve_type(subject, annotation);
+        let shape = self.graph.resolve_type(subject, annotation);
         let ty = registry.reflect_at(
             &wrapper.get_struct_member_type(0),
             &mut isolated,
-            Some(&witness),
+            Some(witness),
             Some(&shape),
             false,
             0,
         )?;
-        self.import_binding_type(&registry, ty, data)
+        Ok((registry, ty))
     }
 
-    /// Ask DSLX which signature the independently typed data operands select.
-    /// Empty-array operands carry open annotations at their original positions
-    /// so later operand names cannot shadow earlier module bindings.
-    pub(crate) fn signature_from_known_data(
+    /// Reuse lexical dependencies, including native captures for ambiguous
+    /// syntax. Availability and nominal spellings belong to the current query.
+    fn data_signature_plan(
         &mut self,
-        request: &SignatureInputs,
-        mut reserve_retry: impl FnMut(usize) -> bool,
-        make_probe: impl Fn(&str, &Self, &BTreeSet<usize>, &BTreeSet<usize>) -> Result<String, String>,
-        data: &mut ImportData,
-    ) -> Result<Option<crate::dslx_import::FixedNativeSignature>, String> {
-        let subject = request.module.as_str();
-        let function = request.function.as_str();
-        let arguments = &request.arguments;
-        let data_types = &request.data;
-        let graph = Rc::clone(&self.graph);
-        let owner = graph
-            .module_reference(subject, &[])
-            .ok_or("missing DSLX module")?;
-        let sig = owner
-            .function_signature(function)
-            .ok_or("missing DSLX function signature")?;
-        let Some(params) = &sig.params else {
-            return Ok(None);
-        };
-        if params.len() != data_types.len() {
-            return Ok(None);
+        owner: &SourceModule,
+        function: &str,
+        supplied: usize,
+        sig: &WrittenFunctionSignature,
+        params: &[(String, OutlineType)],
+    ) -> Result<Rc<DataSignaturePlan>, String> {
+        let key = (
+            DeclId {
+                subject: owner.subject.clone(),
+                name: function.into(),
+            },
+            supplied,
+        );
+        if let Some(plan) = self.data_signature_plans.get(&key) {
+            return Ok(Rc::clone(plan));
         }
         let formals = &owner.outline.function_parametrics[function];
         let by_formal = formals
@@ -588,7 +608,7 @@ impl ImportedStructs {
             .enumerate()
             .map(|(i, f)| {
                 let mut refs = references(&f.ty.syntax, true, i, 0)?;
-                if i >= arguments.len()
+                if i >= supplied
                     && let Some(default) = &sig.defaults[i]
                 {
                     refs.formals
@@ -597,23 +617,58 @@ impl ImportedStructs {
                 Ok::<_, String>(refs)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let result = owner.outline.functions.get(function);
-        let fields = params
+        let field_refs = params
             .iter()
             .map(|(_, ty)| ty)
-            .chain(result)
-            .collect::<Vec<_>>();
-        let field_refs = fields
-            .iter()
+            .chain(owner.outline.functions.get(function))
             .enumerate()
             .map(|(i, ty)| references(&ty.syntax, true, formals.len(), (i + 1).min(params.len())))
             .collect::<Result<Vec<_>, _>>()?;
+        let plan = Rc::new(DataSignaturePlan {
+            formal_refs,
+            field_refs,
+            names: OnceCell::new(),
+        });
+        self.data_signature_plans.insert(key, Rc::clone(&plan));
+        Ok(plan)
+    }
+
+    /// Ask DSLX which signature the independently typed data operands select.
+    /// Empty-array operands carry open annotations at their original positions
+    /// so later operand names cannot shadow earlier module bindings.
+    pub(crate) fn signature_from_known_data(
+        &mut self,
+        request: &SignatureInputs,
+        mut reserve_retry: impl FnMut(usize) -> bool,
+        make_probe: impl Fn(&str, &Self, &BTreeSet<usize>, &BTreeSet<usize>) -> Result<String, String>,
+        data: &mut ImportData,
+    ) -> Result<Option<crate::dslx_import::FixedNativeSignature>, String> {
+        let subject = request.module.as_str();
+        let function = request.function.as_str();
+        let arguments = &request.arguments;
+        let data_types = &request.data;
+        let graph = Rc::clone(&self.graph);
+        let owner = graph
+            .module_reference(subject, &[])
+            .ok_or("missing DSLX module")?;
+        let sig = owner
+            .function_signature(function)
+            .ok_or("missing DSLX function signature")?;
+        let Some(params) = &sig.params else {
+            return Ok(None);
+        };
+        if params.len() != data_types.len() {
+            return Ok(None);
+        }
+        let plan = self.data_signature_plan(owner, function, arguments.len(), sig, params)?;
+        let formal_refs = &plan.formal_refs;
+        let field_refs = &plan.field_refs;
         let grounded = grounded_fields(
             arguments,
             data_types,
             &sig.defaults,
-            &formal_refs,
-            &field_refs,
+            formal_refs,
+            field_refs,
         );
         if grounded.slots.is_empty() {
             return Ok(Some(crate::dslx_import::FixedNativeSignature {
@@ -621,15 +676,35 @@ impl ImportedStructs {
                 result: None,
             }));
         }
-        let mut names = witness_names(&owner.source, "BXDataSignature");
-        let name = names.next().expect("finite source");
-        let capture = names.next().expect("finite source");
-        let slot_names: Vec<_> = names.take(fields.len()).collect();
+        let formals = &owner.outline.function_parametrics[function];
+        let fields = params
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain(owner.outline.functions.get(function))
+            .collect::<Vec<_>>();
+        let DataSignatureNames {
+            name,
+            capture,
+            slots: slot_names,
+        } = plan.names.get_or_init(|| {
+            let mut names = witness_names(&owner.source, "BXDataSignature");
+            DataSignatureNames {
+                name: names.next().expect("finite source"),
+                capture: names.next().expect("finite source"),
+                slots: names.take(fields.len()).collect(),
+            }
+        });
         let mut reflected = data_types.to_vec();
         reflected.push(None);
         let mut reflect = |projection: &GroundedProjection,
                            retry_source: Option<usize>|
          -> Result<Option<bool>, String> {
+            // A nominal operand may not yet have a spelling in this registry.
+            // Rendering hasn't touched the native context, so it's safe to
+            // reuse.
+            let Ok(source) = make_probe(name, self, &projection.formals, &projection.data) else {
+                return Ok(None);
+            };
             let bindings = projection
                 .formals
                 .iter()
@@ -706,7 +781,6 @@ impl ImportedStructs {
                 inputs.join(", "),
                 actuals.join(", ")
             );
-            let source = make_probe(&name, self, &projection.formals, &projection.data)?;
             if let Some(bytes) = retry_source
                 && !reserve_retry(
                     bytes
@@ -726,14 +800,14 @@ impl ImportedStructs {
             else {
                 return Ok(Some(false));
             };
-            let (outer, outer_info) = probe_callee(&checked, &name)?;
+            let (outer, outer_info) = probe_callee(&checked, name)?;
             let native_owner = outer.get_body().get_owner_module();
             let calls = outer_info
                 .build_function_call_graph(&native_owner)
                 .map_err(|e| e.to_string())?;
             let callee = (0..calls.callee_count(&outer))
                 .filter_map(|i| calls.get_callee(&outer, i))
-                .find(|f| f.get_identifier() == capture)
+                .find(|f| f.get_identifier() == *capture)
                 .ok_or("missing signature capture function")?;
             let info = if callee.is_parametric() {
                 outer_info
@@ -766,8 +840,13 @@ impl ImportedStructs {
             }
             Ok(Some(true))
         };
-        let projection = grounded.projection(&grounded.slots, |_| true, &formal_refs, &field_refs);
-        if reflect(&projection, None)? == Some(false) {
+        let projection = grounded.projection(&grounded.slots, |_| true, formal_refs, field_refs);
+        // Only retry subsets after an attempted check. An unrenderable probe
+        // is a temporary miss, not a partially resolved signature to cache.
+        let Some(complete) = reflect(&projection, None)? else {
+            return Ok(None);
+        };
+        if !complete {
             // A combined result can consume two independent sets of bindings.
             // Only a known operand can supply evidence back to those bindings.
             let mut groups = BTreeMap::<&SignatureReferences, Vec<usize>>::new();
@@ -780,7 +859,7 @@ impl ImportedStructs {
             let mut incomplete = Vec::new();
             let mut exhausted = false;
             for slots in groups.into_values() {
-                let projected = grounded.projection(&slots, |_| true, &formal_refs, &field_refs);
+                let projected = grounded.projection(&slots, |_| true, formal_refs, field_refs);
                 if projected == projection {
                     incomplete.push(projected);
                 } else {
@@ -800,7 +879,7 @@ impl ImportedStructs {
                 // and let native inference decide which optional subset works.
                 'groups: for part in incomplete {
                     let required =
-                        grounded.projection(&part.fields, |_| false, &formal_refs, &field_refs);
+                        grounded.projection(&part.fields, |_| false, formal_refs, field_refs);
                     let optional: Vec<_> = part.data.difference(&required.data).copied().collect();
                     for count in 0..optional.len() {
                         let mut selected: Vec<_> = (0..count).collect();
@@ -810,8 +889,8 @@ impl ImportedStructs {
                             let trial = grounded.projection(
                                 &part.fields,
                                 |i| evidence.contains(&i),
-                                &formal_refs,
-                                &field_refs,
+                                formal_refs,
+                                field_refs,
                             );
                             match reflect(&trial, Some(bytes))? {
                                 Some(true) => continue 'groups,
@@ -905,7 +984,7 @@ impl ImportedStructs {
     /// Rebind nominal layouts reflected in the type-only snapshot to handles
     /// in the main import graph. Concrete struct spellings include every
     /// binding.
-    fn import_binding_type(
+    pub(crate) fn import_binding_type(
         &mut self,
         registry: &Self,
         ty: Type,

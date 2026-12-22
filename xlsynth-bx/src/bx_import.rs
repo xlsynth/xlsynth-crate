@@ -15,17 +15,42 @@ use std::rc::Rc;
 
 use crate::ImportOptions;
 use crate::ast::{
-    CallParametricKind, CallParametricRef, Module, StructParametricKind, TestKind, UsePath,
+    CallParametricKind, CallParametricRef, Module, ReceiverTypes, StructParametricKind, TestKind,
+    UsePath,
 };
 use crate::check::MAX_ELABORATION_DEPTH;
-use crate::editor::EditorFiles;
+use crate::editor::{EditorFiles, EditorImport, EditorUse};
 use crate::import_structs::{DslxSourceLoader, NativeSession, SourceCache};
 use crate::parser;
 use declaration_order::DeclarationOrder;
-use lookup::{BxUse, UseLookup};
+use lookup::{BxUse, ResolvedUse, UseLookup};
 
 pub(crate) use lookup::validate_use_path;
 pub(crate) use names::{UnlinkedBlockScope, local_callee_name, mark_local_callee};
+
+/// Resolve a use without linking or checking imported bodies.
+pub(crate) fn editor_import(
+    import: &EditorUse,
+    options: &ImportOptions<'_>,
+    files: &EditorFiles<'_>,
+) -> Option<EditorImport> {
+    let mut lookup = UseLookup::new(options);
+    lookup.native.set_editor_files(files);
+    let (path, member) = match import {
+        EditorUse::DslxModule(subject) => (lookup.native.dslx_file(subject)?.to_owned(), None),
+        EditorUse::DslxUse(components) => lookup.native.dslx_use_file(components)?,
+        EditorUse::Bx { path, .. } => match lookup.resolve(path).ok()?? {
+            ResolvedUse::Dslx { path, member } => (path, member),
+            ResolvedUse::Bx(bx) => {
+                let path = files
+                    .open_file(&bx.path)
+                    .map_or(bx.path, |file| file.path.to_owned());
+                (path, bx.member)
+            }
+        },
+    };
+    Some(EditorImport { path, member })
+}
 
 /// Return the dotted module name and local item name encoded by the BX linker.
 ///
@@ -35,12 +60,17 @@ pub fn library_item(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix("$bx$")?.split_once('$')
 }
 
+/// The module that owns a linked declaration, or None for the root.
+pub(crate) fn library_subject(name: &str) -> Option<&str> {
+    library_item(name).map(|(subject, _)| subject)
+}
+
 fn qualified(subject: Option<&str>, name: &str) -> String {
     subject.map_or_else(|| name.to_owned(), |s| format!("$bx${s}${name}"))
 }
 
 pub(crate) fn zero_binding(owner: &str) -> String {
-    qualified(library_item(owner).map(|(subject, _)| subject), "zero!")
+    qualified(library_subject(owner), "zero!")
 }
 
 pub(crate) const BUILTIN_MAP: &str = "$builtin$map";
@@ -110,9 +140,10 @@ enum ReferenceKind<'a> {
 }
 
 /// Bindings available in one file before its declarations are linked together.
-struct Names {
+struct Names<'m> {
     subject: Option<String>,
     order: Option<DeclarationOrder>,
+    receivers: ReceiverTypes<'m>,
     /// The unlinked checker handles ordinary binding errors on the original
     /// AST.
     verification_only: bool,
@@ -131,7 +162,7 @@ struct Names {
     positions: BTreeMap<String, usize>,
 }
 
-impl Names {
+impl<'m> Names<'m> {
     fn new(
         module: &Module,
         subject: Option<&str>,
@@ -212,6 +243,7 @@ impl Names {
         Ok(Self {
             subject: subject.map(str::to_owned),
             order: None,
+            receivers: ReceiverTypes::default(),
             verification_only: false,
             zero_binding,
             definitions,
@@ -243,13 +275,14 @@ impl Names {
     /// Enable source-reference collection only for the initial pass over an
     /// opted-in file. Subsequent elaboration uses the ordinary namespace.
     fn for_source(
-        module: &Module,
+        module: &'m Module,
         library: Option<&BxUse>,
         uses: BTreeMap<String, Binding>,
     ) -> Result<Self, String> {
         let mut names = Self::new(module, library.map(|lib| lib.subject.as_str()), uses)?;
         if module.require_define_before_use {
             names.order = Some(DeclarationOrder::new(module, &names, library)?);
+            names.receivers = ReceiverTypes::new(module);
         }
         Ok(names)
     }
@@ -405,6 +438,7 @@ pub(crate) struct LibraryModuleInfo {
     pub path: PathBuf,
     pub allow_block_reset_signal: bool,
     pub require_block_timing: bool,
+    pub require_define_before_use: bool,
 }
 
 /// The checked frontend consumes a single declaration graph. Each DSLX use
@@ -572,7 +606,7 @@ impl<'a> Graph<'a> {
             if current.bindings.contains_key(&leaf) {
                 return Err(format!("duplicate use binding '{leaf}'"));
             }
-            let Some(mut target) = target else {
+            let Some(ResolvedUse::Bx(mut target)) = target else {
                 let subject = current.source.as_ref().map(|s| s.target.subject.as_str());
                 let alias = qualified(subject, &leaf);
                 current.bindings.insert(leaf, Binding::Dslx(alias));
@@ -699,6 +733,7 @@ impl<'a> Graph<'a> {
                 path: source.target.path.clone(),
                 allow_block_reset_signal: module.allow_block_reset_signal,
                 require_block_timing: module.require_block_timing,
+                require_define_before_use: module.require_define_before_use,
             },
         );
         Ok(Library {

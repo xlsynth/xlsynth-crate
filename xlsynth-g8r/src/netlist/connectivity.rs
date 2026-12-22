@@ -7,6 +7,7 @@
 //! continuous assigns, and plain `tran` aliases is lowered before cone-like
 //! consumers walk the graph.
 
+pub(crate) mod binding;
 pub(crate) mod directed;
 pub mod exact;
 
@@ -513,6 +514,117 @@ mod tests {
         let indexed = IndexedLibrary::new(builder.finish());
 
         (module, nets, interner, indexed)
+    }
+
+    #[test]
+    fn binding_follows_assigns_and_preserves_sink_order_without_timing_arcs() -> Result<()> {
+        let (_, _, _, library) = make_simple_module_and_lib();
+        let parsed = crate::netlist::io::read_gv_from_str(
+            "module m(input a, output y, output z);
+                 wire n, link;
+                 assign link = n;
+                 INV first(.Y(y), .A(link));
+                 INV driver(.A(a), .Y(n));
+                 INV second(.A(n), .Y(z));
+             endmodule",
+        )?;
+        let normalized =
+            NormalizedNetlistModule::new(&parsed.modules[0], &parsed.nets, &parsed.interner)?;
+        let index = binding::LibraryIndex::new(library.library())?;
+        let mut bound = binding::Binding::new(&normalized, &parsed.nets, &parsed.interner, &index)?;
+        let mut pins = Vec::new();
+        for i in 0..normalized.instances.len() {
+            let instance = bound.instance(i)?;
+            let cell = instance.cell_index();
+            instance.for_each_pin(false, |pin_idx, source| {
+                let pin = &library.library().cells[cell].pins[pin_idx];
+                pins.push((i, library.library().resolve_string(&pin.name), source));
+                Ok(())
+            })?;
+        }
+        bound.validate()?.check_driven()?;
+        let [a, y, z] = [0, 1, 2].map(|i| Some(BitSource::Bit(normalized.ports[i].bits[0])));
+        let n = Some(normalized.instances[1].connections[1].bits[0]);
+        assert_eq!(
+            pins,
+            [
+                (0, "Y", y),
+                (0, "A", n),
+                (1, "A", a),
+                (1, "Y", n),
+                (2, "A", n),
+                (2, "Y", z)
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn binding_rejects_skipped_and_repeated_instances() -> Result<()> {
+        let (module, nets, interner, library) = make_simple_module_and_lib();
+        let normalized = NormalizedNetlistModule::new(&module, &nets, &interner)?;
+        let index = binding::LibraryIndex::new(library.library())?;
+        let start = || binding::Binding::new(&normalized, &nets, &interner, &index);
+
+        let mut skipped = start()?;
+        assert!(skipped.instance(1).is_err());
+
+        let mut missing_last = start()?;
+        missing_last
+            .instance(0)?
+            .for_each_pin(false, |_, _| Ok(()))?;
+        assert!(missing_last.validate().is_err());
+
+        let mut repeated = start()?;
+        repeated.instance(0)?.for_each_pin(false, |_, _| Ok(()))?;
+        assert!(repeated.instance(0).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn binding_cannot_resume_or_validate_an_interrupted_visit() -> Result<()> {
+        let (module, nets, interner, library) = make_simple_module_and_lib();
+        let normalized = NormalizedNetlistModule::new(&module, &nets, &interner)?;
+        let index = binding::LibraryIndex::new(library.library())?;
+
+        let mut abandoned = binding::Binding::new(&normalized, &nets, &interner, &index)?;
+        let _ = abandoned.instance(0)?;
+        assert!(abandoned.instance(0).is_err());
+
+        let mut failed = binding::Binding::new(&normalized, &nets, &interner, &index)?;
+        failed.instance(0)?.for_each_pin(false, |_, _| Ok(()))?;
+        let mut calls = 0;
+        let error = failed
+            .instance(1)?
+            .for_each_pin(false, |_, _| {
+                calls += 1;
+                anyhow::bail!("stop at the first pin")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "stop at the first pin");
+        assert_eq!(calls, 1);
+        assert!(failed.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn binding_visits_empty_instances_exactly_once() -> Result<()> {
+        let (mut module, nets, interner, library) = make_simple_module_and_lib();
+        module.instances[0].connections.clear();
+        let normalized = NormalizedNetlistModule::new(&module, &nets, &interner)?;
+        let index = binding::LibraryIndex::new(library.library())?;
+        let mut binding = binding::Binding::new(&normalized, &nets, &interner, &index)?;
+        binding
+            .instance(0)?
+            .for_each_pin(false, |_, _| panic!("empty instance"))?;
+        binding.instance(1)?.for_each_pin(false, |_, _| Ok(()))?;
+        // Removing the first inverter's pins leaves the second input floating.
+        let error = binding.validate()?.check_driven().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "net bit 'n1' is undriven and is not a module input; basic STA does not support floating source nets"
+        );
+        Ok(())
     }
 
     #[test]

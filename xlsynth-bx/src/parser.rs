@@ -2,6 +2,7 @@
 
 //! Parser for BX's structural declarations and DSLX-style value expressions.
 
+mod editor;
 pub mod outline;
 pub(crate) mod source_bytes;
 mod test_declarations;
@@ -254,8 +255,8 @@ fn lex(
     let bytes = &source.as_bytes()[..span.end];
     let mut i = span.start;
     let mut brace_depth = 0usize;
-    // Functions and enums end at a closing brace. Constants, assertions and
-    // type aliases end at a semicolon outside braced expressions.
+    // Functions, impls and enums end at a closing brace. Constants, assertions
+    // and type aliases end at a semicolon outside braced expressions.
     let mut dslx_item = None;
     let mut signature_depth = 0usize;
     let mut in_function_body = false;
@@ -386,7 +387,7 @@ fn lex(
                 .last()
                 .is_none_or(|t: &Token| matches!(t.text, "pub" | ";" | "}" | "]"));
         match text {
-            "fn" | "const" | "const_assert!" | "enum" | "type"
+            "fn" | "impl" | "const" | "const_assert!" | "enum" | "type"
                 if item_start && dslx_item.is_none() =>
             {
                 dslx_item = Some(text);
@@ -415,7 +416,7 @@ fn lex(
         if brace_depth == 0
             && (matches!(
                 (dslx_item, text),
-                (Some("enum"), "}") | (Some("const" | "const_assert!" | "type"), ";")
+                (Some("enum" | "impl"), "}") | (Some("const" | "const_assert!" | "type"), ";")
             ) || (in_function_body && text == "}"))
         {
             dslx_item = None;
@@ -697,6 +698,7 @@ struct Parser<'s> {
     /// Structured companion to an error traveling through legacy String APIs.
     last_error: RefCell<Option<SyntaxError>>,
     editor_spans: Option<BTreeMap<String, BodySpans>>,
+    navigation: Option<Box<crate::EditorIndex>>,
     retain_sources: bool,
     /// Wires (including in unrolled expressions) and assertions need a source
     /// snapshot even when the caller did not request IR source positions.
@@ -1159,6 +1161,7 @@ impl<'s> Parser<'s> {
             source,
             last_error: RefCell::default(),
             editor_spans: None,
+            navigation: None,
             retain_sources: false,
             needs_block_source: false,
             diagnostic_source: None,
@@ -1229,6 +1232,9 @@ impl<'s> Parser<'s> {
 
     fn eat(&mut self, text: &str) -> bool {
         if self.peek(0) == text {
+            if text == "<" && self.navigation.is_some() {
+                self.record_angles();
+            }
             self.pos += 1;
             true
         } else if text == ">" && matches!(self.peek(0), ">>" | ">=") {
@@ -1567,6 +1573,16 @@ impl<'s> Parser<'s> {
                     self.expect(";")?;
                     for path in paths.drain(..) {
                         self.forward_map_import |= path.binding() == Some("map");
+                        if let Some(index) = &mut self.navigation {
+                            let name = path.binding().expect("parsed use").to_owned();
+                            index.imports.insert(
+                                name,
+                                crate::EditorUse::Bx {
+                                    path: path.clone(),
+                                    offset: token.start,
+                                },
+                            );
+                        }
                         visit(path, token.start);
                     }
                 }
@@ -1631,18 +1647,22 @@ impl<'s> Parser<'s> {
 
     fn module(&mut self) -> Result<Module, String> {
         let mut module = Module::default();
+        let mut concrete_structs = BTreeSet::new();
         let mut use_bindings = BTreeSet::new();
         let mut validity = BTreeMap::new();
         while !self.peek(0).is_empty() {
             let first_declaration = module.declaration_order.len();
             let (mut allowed_warnings, derives) = match self.attributes(&mut module)? {
                 DeclarationAttributes::Test { quickcheck } => {
+                    let start = self.pos;
                     let test = self.with_name_scope(|p| p.test_declaration(quickcheck))?;
+                    self.record_item(start, true);
                     module.declaration_order.push(test.name.clone());
                     module.tests.push(test);
                     continue;
                 }
                 DeclarationAttributes::Invariant => {
+                    let start = self.pos;
                     if !self.eat("block") {
                         return Err(self.error("expected private block after #[invariant]"));
                     }
@@ -1651,6 +1671,7 @@ impl<'s> Parser<'s> {
                     let block = self.with_name_scope(|p| {
                         p.block(false, position, BTreeSet::new(), Some(&mut lemmas))
                     })?;
+                    self.record_item(start, true);
                     let mut labels = HashSet::new();
                     for lemma in &lemmas {
                         if !labels.insert(&lemma.name) {
@@ -1679,6 +1700,7 @@ impl<'s> Parser<'s> {
             if self.peek(0).is_empty() && allowed_warnings.is_empty() && !derives.any() {
                 break;
             }
+            let start = self.pos;
             let public = self.eat("pub");
             if derives.any() && self.peek(0) != "struct" {
                 return Err(self.error("#[derive(...)] requires a struct declaration"));
@@ -1704,11 +1726,7 @@ impl<'s> Parser<'s> {
             {
                 return Err(self.error("expected a block definition after #[allow(...)]"));
             } else if self.eat("fn") {
-                self.value_context = ValueContext::DslxItem;
-                let function = self.with_name_scope(|p| p.function(public))?;
-                self.value_context = ValueContext::Block;
-                module.declaration_order.push(function.name.clone());
-                module.functions.push(function);
+                self.add_function(&mut module, public, None)?;
             } else if self.eat("const") {
                 self.value_context = ValueContext::DslxItem;
                 let (constant, _) = self.with_name_scope(|p| p.const_def(public))?;
@@ -1723,7 +1741,11 @@ impl<'s> Parser<'s> {
                 module.declaration_order.push(def.name.clone());
                 module.type_aliases.push(def);
             } else if self.eat("struct") {
+                let name = self.peek(0);
                 let def = self.with_name_scope(|p| p.struct_def(public, derives))?;
+                if !def.is_parametric() {
+                    concrete_structs.insert(name);
+                }
                 // A parametric struct shadows the map builtin from its
                 // declaration.
                 self.block_map_shadowed |= def.name == "map";
@@ -1740,6 +1762,13 @@ impl<'s> Parser<'s> {
                 return Err(
                     self.error("expected block, const, enum, fn, struct, or type after pub")
                 );
+            } else if self.eat("impl") {
+                if !allowed_warnings.is_empty() {
+                    return Err(self.error("an impl block cannot have a warning allowance"));
+                }
+                self.impl_block(&mut module, &concrete_structs)?;
+                self.record_item(start, false);
+                continue;
             } else if self.eat("prove_validity!") {
                 if !allowed_warnings.is_empty() {
                     return Err(
@@ -1818,21 +1847,17 @@ impl<'s> Parser<'s> {
                 }
             } else {
                 return Err(self.error(
-                    "expected a block, const, const_assert!, enum, fn, struct, type, extern, use, or prove_validity! declaration",
+                    "expected a block, const, const_assert!, enum, fn, impl, struct, type, extern, use, or prove_validity! declaration",
                 ));
             }
+            self.record_item(start, false);
             if !allowed_warnings.is_empty() {
                 let name = &module.declaration_order[first_declaration];
                 module
                     .declaration_allowances
                     .insert(name.clone(), allowed_warnings);
             }
-            if !self.overwritten_literal_types.is_empty() {
-                module.overwritten_literal_types.insert(
-                    module.declaration_order[first_declaration].clone(),
-                    std::mem::take(&mut self.overwritten_literal_types),
-                );
-            }
+            self.record_overwritten_types(&mut module, first_declaration);
             if is_const_assert {
                 continue;
             }
@@ -2106,10 +2131,19 @@ impl<'s> Parser<'s> {
         }
     }
 
+    /// `Self` is a type in scope throughout a method, including its signature.
+    fn path_head(&mut self) -> Result<String, String> {
+        if self.peek(0) == "Self" && self.visible_name("Self") == Some(NameKind::LocalType) {
+            self.pos += 1;
+            return Ok("Self".into());
+        }
+        self.take_identifier(is_value_identifier)
+    }
+
     /// Parse a local name or a member of an imported DSLX module.
     fn name_or_qualified_member(&mut self) -> Result<String, String> {
         let start = self.tokens[self.pos].start;
-        let head = self.take_identifier(is_value_identifier)?;
+        let head = self.path_head()?;
         let name = if self.peek(1) != "<" && self.eat("::") {
             let member = self.take_identifier(is_dslx_member_name)?;
             format!("{head}::{member}")
@@ -2337,10 +2371,71 @@ impl<'s> Parser<'s> {
         ))
     }
 
+    /// Attribute discarded literal types to their declaration, including
+    /// individual methods inside the same impl.
+    fn record_overwritten_types(&mut self, module: &mut Module, index: usize) {
+        if !self.overwritten_literal_types.is_empty() {
+            module.overwritten_literal_types.insert(
+                module.declaration_order[index].clone(),
+                std::mem::take(&mut self.overwritten_literal_types),
+            );
+        }
+    }
+
+    /// Each method occupies its own position in declaration order.
+    fn impl_block(
+        &mut self,
+        module: &mut Module,
+        concrete_structs: &BTreeSet<&str>,
+    ) -> Result<(), String> {
+        let target = self.peek(0);
+        if !concrete_structs.contains(target) {
+            return Err(self.error(&format!(
+                "impl target '{target}' must be a non-parametric struct declared earlier in this module"
+            )));
+        }
+        self.pos += 1;
+        self.expect("{")?;
+        while !self.eat("}") {
+            let public = self.eat("pub");
+            self.expect("fn")?;
+            let index = module.declaration_order.len();
+            self.add_function(module, public, Some(target))?;
+            self.record_overwritten_types(module, index);
+        }
+        Ok(())
+    }
+
+    /// Parse a free function or method with DSLX value and scope rules.
+    fn add_function(
+        &mut self,
+        module: &mut Module,
+        public: bool,
+        target: Option<&str>,
+    ) -> Result<(), String> {
+        self.value_context = ValueContext::DslxItem;
+        let function = self.with_name_scope(|p| p.function(public, target))?;
+        self.value_context = ValueContext::Block;
+        module.declaration_order.push(function.name.clone());
+        module.functions.push(function);
+        Ok(())
+    }
+
     /// Parse pure local lets and a trailing value. A body ending in a
     /// semicolon or an empty body returns unit, as in DSLX.
-    fn function(&mut self, public: bool) -> Result<Function, String> {
-        let name = self.ident()?;
+    fn function(&mut self, public: bool, target: Option<&str>) -> Result<Function, String> {
+        let name = if let Some(target) = target {
+            if self.peek(0) == "to_bits" {
+                return Err(self.error("to_bits is reserved for #[derive(ToBits)]"));
+            }
+            let method = self.take_identifier(is_use_identifier)?;
+            if self.peek(0) == "<" {
+                return Err(self.error("parametric methods are not supported"));
+            }
+            Function::method_name(target, &method)
+        } else {
+            self.ident()?
+        };
         let mut type_params = Vec::new();
         let mut type_parametric_declarations = Vec::new();
         let mut value_parametrics = Vec::new();
@@ -2378,7 +2473,22 @@ impl<'s> Parser<'s> {
         }
         self.forward_function_types.clear();
         self.expect("(")?;
-        let params = self.list(")", Self::function_param)?;
+        let params = if let Some(target) = target {
+            self.expect("self")?;
+            self.bind_local_name("self");
+            self.bind_local("Self", NameKind::LocalType);
+            let mut params = vec![Param {
+                name: "self".into(),
+                ty: Type::Named(target.to_owned()),
+            }];
+            if !self.eat(")") {
+                self.expect(",")?;
+                params.extend(self.list(")", Self::function_param)?);
+            }
+            params
+        } else {
+            self.list(")", Self::function_param)?
+        };
         let result = if self.eat("->") {
             self.ty()?
         } else {
@@ -2682,12 +2792,14 @@ impl<'s> Parser<'s> {
     /// Field labels are independent of the names introduced by the pattern.
     fn struct_pattern(
         &mut self,
+        start: usize,
         ty: Type,
         names: &mut BTreeSet<String>,
     ) -> Result<BindingPattern, String> {
         let mut fields = Vec::new();
         let mut seen = BTreeSet::new();
         let mut rest = false;
+        let mut bindings = Vec::new();
         while !self.eat("}") {
             if self.eat("..") {
                 if !self.eat("}") {
@@ -2714,11 +2826,20 @@ impl<'s> Parser<'s> {
             if name != "_" && !names.insert(name.clone()) {
                 return Err(self.error(&format!("duplicate name '{name}' in binding pattern")));
             }
+            if let Some(index) = &self.navigation
+                && name != "_"
+            {
+                bindings.push(index.file_token(self.tokens[self.pos - 1]));
+            }
             fields.push((field, name));
             if self.eat("}") {
                 break;
             }
             self.expect(",")?;
+        }
+        if let Some(index) = &mut self.navigation {
+            let start = index.file_token(self.tokens[start]);
+            index.struct_bindings.insert(start, bindings);
         }
         Ok(BindingPattern::Struct { ty, fields, rest })
     }
@@ -3146,6 +3267,37 @@ impl<'s> Parser<'s> {
     /// bracket.
     fn plain_dimension(&self, offset: usize) -> bool {
         number_token(self.peek(offset)) && self.peek(offset + 1) == "]"
+    }
+
+    /// Parse a postfix projection or a call with the receiver as argument zero.
+    fn field_or_method(&mut self, receiver: ParsedExpr) -> Result<ParsedExpr, String> {
+        let name = self.field_selector()?;
+        if !self.eat("(") {
+            return self.compose(
+                receiver.height,
+                Expr::Field {
+                    value: Box::new(receiver.value),
+                    name,
+                },
+            );
+        }
+        if name == "to_bits" {
+            self.expect(")")?;
+            return self.compose(
+                receiver.height,
+                Expr::TypeBuiltin {
+                    name,
+                    types: Vec::new(),
+                    args: vec![receiver.value],
+                },
+            );
+        }
+        if !is_use_identifier(&name) {
+            return Err(self.error("expected a method name after '.'"));
+        }
+        let mut args = vec![receiver];
+        args.extend(self.list(")", Self::expr)?);
+        self.aggregate(args, |args| Expr::MethodCall { name, args })
     }
 
     /// Read a named field or a tuple index following a dot.
@@ -3742,9 +3894,10 @@ impl<'s> Parser<'s> {
             && !tuple_pattern
             && matches!(self.peek(1), "{" | "<" | "::")
         {
+            let start = self.pos;
             let ty = self.type_atom(self.dslx_value_grammar())?.value;
             self.expect("{")?;
-            self.struct_pattern(ty, &mut names)?
+            self.struct_pattern(start, ty, &mut names)?
         } else {
             self.binding_pattern(
                 &mut names,
@@ -4527,21 +4680,7 @@ impl<'s> Parser<'s> {
                 );
             }
             if self.eat(".") {
-                let name = self.field_selector()?;
-                let projection = if name == "to_bits" && self.eat("(") {
-                    self.expect(")")?;
-                    Expr::TypeBuiltin {
-                        name,
-                        types: Vec::new(),
-                        args: vec![left.value],
-                    }
-                } else {
-                    Expr::Field {
-                        value: Box::new(left.value),
-                        name,
-                    }
-                };
-                left = self.compose(left.height, projection)?;
+                left = self.field_or_method(left)?;
             } else if self.peek(0) == "[" {
                 left = self.subscript(left)?;
             } else if min <= 10 && self.eat("as") {
@@ -5659,7 +5798,7 @@ impl<'s> Parser<'s> {
     /// A simple head must leave the method's separator unconsumed.
     fn bit_method_owner(&mut self, separator: usize) -> Result<ParsedType, String> {
         if self.pos + 1 == separator {
-            let name = self.take_identifier(is_value_identifier)?;
+            let name = self.path_head()?;
             if self.in_discarded_function_dimension() {
                 self.record_overwritten_type(&name)?;
             }
@@ -5847,15 +5986,18 @@ impl<'s> Parser<'s> {
     ) -> Result<ParsedExpr, String> {
         let (accumulator, element, result_type, body) = if self.eat("|") {
             self.with_name_scope(|p| {
+                let acc = p.pos;
                 let accumulator = p.lambda_parameter()?;
                 p.hide_pattern_name(&accumulator.name);
                 p.expect(",")?;
+                let item = p.pos;
                 let element = p.lambda_parameter()?;
                 if element.name != "_" && element.name == accumulator.name {
                     return Err(p.error(&format!("duplicate lambda parameter '{}'", element.name)));
                 }
                 p.hide_pattern_name(&element.name);
                 let (result_type, body) = p.lambda_body(None)?;
+                p.record_callback(&[acc, item]);
                 Ok((accumulator, element, result_type, body))
             })?
         } else {
@@ -5915,8 +6057,10 @@ impl<'s> Parser<'s> {
         let (parameter, result_type, body) = self.with_name_scope(|p| {
             // DSLX's map parameter is visible in its own annotation.
             p.bind_local_name(p.peek(0));
+            let item = p.pos;
             let parameter = p.lambda_parameter()?;
             let (result_type, body) = p.lambda_body(Some(&parameter.name))?;
+            p.record_callback(&[item]);
             Ok((parameter, result_type, body))
         })?;
         let (iterable, height) = iterable.into_iterable();

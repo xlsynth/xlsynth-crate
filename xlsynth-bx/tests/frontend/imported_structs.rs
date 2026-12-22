@@ -6,8 +6,9 @@ use std::{error::Error, fs, io, path::Path};
 use tempfile::{TempDir, tempdir};
 use xlsynth_bx::check::CheckedStmtKind;
 use xlsynth_bx::{
-    ImportOptions, ResetBehavior, check_module_with_options, check_source_with_options,
-    check_source_with_rust_imports, empty_package, lower_module, parse_module,
+    CompilationSession, ImportOptions, ResetBehavior, check_module_with_options,
+    check_source_with_options, check_source_with_rust_imports, empty_package, lower_module,
+    parse_module,
 };
 use xlsynth_pir::IrValue;
 use xlsynth_pir::ir_eval::eval_fn_in_package_value;
@@ -17,6 +18,69 @@ use super::directed_expr_eval::compile_dslx_module;
 use super::expr_eval::{
     BlockEvaluator, ExpressionEvaluator, bx_source, compile_bundled_module, dslx_source,
 };
+
+#[test]
+fn concrete_session_specializations_match_fresh_ir_and_execution() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    for (dep, bias) in [("shared", 10), ("separate", 20)] {
+        fs::write(
+            dir.path().join(format!("{dep}.x")),
+            format!("pub fn add(x: u8) -> u32 {{ (x as u32) + {bias} }}"),
+        )?;
+    }
+    for (root, dep) in [
+        ("left", "shared"),
+        ("right", "shared"),
+        ("other", "separate"),
+    ] {
+        fs::write(
+            dir.path().join(format!("{root}.x")),
+            format!(
+                r#"import {dep};
+pub struct Tag<N: u32> {{ value: u8 }}
+pub struct Byte {{ value: u8 }}
+pub fn read<N: u32>(x: Tag<N>) -> u32 {{ N + {dep}::add(x.value) }}"#
+            ),
+        )?;
+    }
+    let options = search_paths(&[dir.path()]);
+    for (a, b) in [(3, 7), (7, 3)] {
+        let mut session = CompilationSession::new(&options);
+        for (root, n, bias, contexts) in [
+            ("left", a, 10, 3),
+            ("left", b, 10, 0),
+            ("right", a, 10, 0),
+            ("other", b, 20, 1),
+            ("left", a, 10, 1),
+        ] {
+            // Infer the literal through Byte before the mandatory call. Tag's
+            // layout is independent of N: checking widths alone cannot catch
+            // an accidental reuse of the previous specialization.
+            let source = format!(
+                r#"use {root};
+fn input() -> u8 {{ let v = 1; let x = {root}::Byte {{ value: v }}; x.value }}
+#[allow(combinational_block)]
+pub block sample(clk, x: u8) -> u32 {{
+    let tag = {root}::Tag<{n}> {{ value: x + input() }};
+    {root}::read(tag)
+}}"#
+            );
+            let checked = session.check_source(&source)?;
+            let stats = session.last_import_stats();
+            assert!(stats.inference_probes > 0);
+            assert_eq!(stats.native_contexts, contexts, "{root} {n}");
+            let fresh = check_source_with_options(&source, &options)?;
+            let lower = |module| lower_module(module, empty_package("p"), ResetBehavior::default());
+            assert_eq!(lower(&checked)?.to_string(), lower(&fresh)?.to_string());
+            let evaluator = BlockEvaluator::lower(&checked, &source)?;
+            assert_eq!(
+                evaluator.evaluate(&[IrValue::make_ubits(8, 4)?])?,
+                IrValue::u32(n + bias + 5)
+            );
+        }
+    }
+    Ok(())
+}
 
 #[test]
 fn concrete_struct_aliases_keep_the_same_bx_layout_through_both_import_checkers()

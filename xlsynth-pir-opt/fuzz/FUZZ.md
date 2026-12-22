@@ -92,10 +92,10 @@ supported. All widths receive a concrete zero-input check in addition to SMT.
 The replay audit requires forced and real-cost proved fusions for every scalar
 family in both priority directions, specifically in PIR-only mode, so later XLS
 canonicalization cannot fill a missing scalar hit. It also rejects any
-inconclusive proof. CI's Fuzz Smoke Test job runs this standalone audit against
-the deterministic matrix in a separate step before the short mutation smoke run
-and retains its coverage counts in the job log. A passing smoke run alone does
-not demonstrate these hits.
+inconclusive proof. The Ubuntu 24.04 aux job runs the deterministic matrix in the
+`deterministic_corpus_exercises_required_semantic_cases` unit test.
+To print the coverage counts locally, run the
+`priority_result_fusion_coverage` example without corpus arguments.
 
 For bounded campaigns, set `XLSYNTH_FUZZ_REPORT_SAMPLES=1` to log exact input
 bytes, family/feature labels, accepted rewrites, and completed/inconclusive proof

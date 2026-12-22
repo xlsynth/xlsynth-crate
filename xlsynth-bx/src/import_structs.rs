@@ -156,6 +156,7 @@ pub(crate) struct ImportedStructs {
     bindings: HashMap<dslx::StructDef, StructBinding>,
     declarations: BTreeMap<DeclId, dslx::StructDef>,
     struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
+    data_signature_plans: BTreeMap<(DeclId, usize), Rc<binding_types::DataSignaturePlan>>,
     struct_default_values: BTreeMap<(DeclId, usize), specialization::StructDefaultValues>,
     explicit_types: BTreeMap<String, dslx::Type>,
     /// Concrete non-record exports already resolved in this source snapshot.
@@ -216,8 +217,22 @@ struct NativeContext {
 /// its own bindings, even when replaying a checked declaration witness.
 #[derive(Default)]
 struct ProbeCache {
+    concrete: Option<ConcreteContext>,
     export_witness: Option<ExportWitness>,
     idle: Rc<Cell<Option<InferenceContext>>>,
+}
+
+/// A conversion-only context. Never populated by inference or signature probes.
+pub(crate) struct ConcreteContext {
+    pub(crate) data: ImportData,
+    batches: usize,
+    graph: Rc<OutlineGraph>,
+}
+
+impl ConcreteContext {
+    pub(crate) fn is_reused(&self) -> bool {
+        self.batches > 1
+    }
 }
 
 /// A successful declaration probe can be replayed only for the same ordered
@@ -367,6 +382,7 @@ impl ImportedStructs {
             bindings: HashMap::new(),
             declarations: BTreeMap::new(),
             struct_formal_types: BTreeMap::new(),
+            data_signature_plans: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
             capture: None,
@@ -662,9 +678,41 @@ impl ImportedStructs {
         .map_err(|e| self.remap_diagnostic(e.to_string()))
     }
 
-    /// Start an independent native type context over the same frozen sources.
-    pub(crate) fn fresh_import_data(&self) -> ImportData {
-        self.source_files().import_data()
+    /// Require fixed dispatch at each imported call site. Derived methods,
+    /// type arguments and compile-time control flow can make the native
+    /// call graph or conversion depend on earlier specializations.
+    pub(crate) fn can_reuse_concrete(&self) -> bool {
+        self.graph.can_reuse_concrete()
+    }
+
+    /// Check out the dedicated context, rotating before native probe modules
+    /// accumulate indefinitely. Disjoint graphs have nothing worth retaining.
+    pub(crate) fn concrete_context(&mut self, reuse: bool) -> ConcreteContext {
+        const MAX_BATCHES: usize = 8;
+        if reuse
+            && let Some(mut context) = self.probes.concrete.take()
+            && context.batches < MAX_BATCHES
+            && (Rc::ptr_eq(&context.graph, &self.graph)
+                || self
+                    .graph
+                    .sources()
+                    .any(|m| context.graph.has_module(&m.subject)))
+        {
+            context.batches += 1;
+            context.graph = Rc::clone(&self.graph);
+            return context;
+        }
+        ConcreteContext {
+            data: self.source_files().import_data(),
+            batches: 1,
+            graph: Rc::clone(&self.graph),
+        }
+    }
+
+    /// Retained only if the enclosing check subsequently publishes its
+    /// snapshot.
+    pub(crate) fn recycle_concrete(&mut self, context: ConcreteContext) {
+        self.probes.concrete = Some(context);
     }
 
     pub(crate) fn source_files(&self) -> &NativeSourceFiles {

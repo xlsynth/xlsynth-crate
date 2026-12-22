@@ -32,9 +32,9 @@ cargo +nightly fuzz run --fuzz-dir xlsynth-vastly/fuzz --sanitizer none \
 
 ### Icarus bugs and workarounds
 
-CI adds `-- --include-ignored` to the `cargo test` command above to run [three checks specific to the pinned Icarus](src/vast_assignments/icarus_workarounds.rs). They simulate handwritten SystemVerilog without the fuzzer's workarounds. Ordinary local runs skip them so developers can use a newer simulator.
+CI runs the regular tests through the shared fuzz workspace runner. It uses `--lib icarus_workarounds -- --ignored` separately for [three checks specific to the pinned Icarus](src/vast_assignments/icarus_workarounds.rs). They simulate handwritten SystemVerilog without the fuzzer's workarounds. Ordinary local runs skip them so developers can use a newer simulator.
 
-**A “Good news!” failure means Icarus returned the correct answer.** If the CI pin produced that result, follow the message to remove the corresponding workaround and its check, update this section and rerun the tests. Keep the other workarounds until their checks also report fixes. After removing the last check, delete the `icarus_workarounds` module and drop `-- --include-ignored` from the CI step. Any other failure needs investigation.
+**A “Good news!” failure means Icarus returned the correct answer.** If the CI pin produced that result, follow the message to remove the corresponding workaround and its check, update this section and rerun the tests. Keep the other workarounds until their checks also report fixes. After removing the last check, delete the `icarus_workarounds` module and remove its dedicated command from the CI step. Any other failure needs investigation.
 
 The [Icarus build pinned for fuzzing](https://github.com/steveicarus/iverilog/commit/ea26587b5ef485f2ca82a3e4364e58ec3307240f) can silently compute the wrong result on wires even when constant folding gives the expected bits. The generator keeps literal-only expressions unchanged.
 

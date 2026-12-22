@@ -2234,6 +2234,7 @@ impl BodyChecker<'_, '_> {
             Expr::Tuple(items)
             | Expr::Array(items)
             | Expr::ArrayLiteral { members: items, .. }
+            | Expr::MethodCall { args: items, .. }
             | Expr::Call { args: items, .. }
             | Expr::MapBeforeUse { args: items, .. } => {
                 if let Expr::ArrayLiteral {

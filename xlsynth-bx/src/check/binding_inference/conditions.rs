@@ -281,6 +281,15 @@ impl<'m> BindingInference<'_, 'm> {
                     })
             }
             SourceNode::Expression(Expr::Call { name, .. }) => self.can_probe_call(name),
+            // Methods are concrete BX functions. The ordinary checker
+            // resolves the receiver and checks visibility in this scope.
+            SourceNode::Expression(Expr::MethodCall { .. }) => self.constant_functions.is_some(),
+            // The annotation walk checks the type, including aliases like
+            // Self. Only the intrinsic zero! avoids specializing a function.
+            SourceNode::Expression(Expr::Zero(Type::Named(_))) => {
+                !self.decls.declares_function(&self.zero_binding)
+                    && matches!(self.resolver.lookup(&self.zero_binding), Ok(None))
+            }
             SourceNode::Expression(Expr::Struct { name, .. }) => self.resolved_record(name),
             SourceNode::Expression(Expr::TypeBuiltin { name, .. }) => name != "to_bits",
             SourceNode::Annotation(Type::Named(name)) => {
@@ -430,6 +439,7 @@ impl<'m> BindingInference<'_, 'm> {
             BodyChecker::new(self.decls, self.resolver, self.structs, BodyKind::Function)
         };
         checker.function_position = self.function_position;
+        checker.warning_owner = self.warning_owner;
         checker.zero_binding.clone_from(&self.zero_binding);
         checker.block_position = self.block_position;
         checker.local_type_aliases = aliases;
