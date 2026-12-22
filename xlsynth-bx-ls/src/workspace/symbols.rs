@@ -64,7 +64,7 @@ fn index_tokens(text: &str, spans: Vec<SourceSpan>) -> Vec<Token> {
 pub(super) enum Binding<'a> {
     DefinedHere(usize),
     Imported(&'a EditorUse),
-    MemberOf(usize),
+    MemberOf { receiver: usize, method: bool },
 }
 
 /// One immutable source snapshot, including its lexical scopes.
@@ -73,6 +73,8 @@ pub(super) struct Source {
     imports: BTreeMap<String, EditorUse>,
     pub symbols: BTreeMap<usize, Symbol>,
     pub globals: BTreeMap<String, usize>,
+    // Methods can be declared in several impl blocks outside the struct's span.
+    methods: BTreeMap<usize, Vec<usize>>,
     tokens: Vec<Token>,
     text: String,
     locals: BTreeMap<String, Vec<(Range<usize>, usize)>>,
@@ -93,6 +95,7 @@ impl Source {
             text,
             imports: std::mem::take(&mut index.imports),
             globals: BTreeMap::new(),
+            methods: BTreeMap::new(),
             symbols: BTreeMap::new(),
             locals: BTreeMap::new(),
         };
@@ -142,7 +145,9 @@ impl Source {
     }
 
     pub fn declaration_name(&self, i: usize) -> String {
-        if i >= 2 && self.word(i - 1) == "::" {
+        if self.word(i) == "impl" {
+            format!("impl {}", self.word(i + 1))
+        } else if i >= 2 && self.word(i - 1) == "::" {
             format!("{}::{}", self.word(i - 2), self.word(i))
         } else {
             self.word(i).to_owned()
@@ -175,7 +180,10 @@ impl Source {
             if self.word(receiver) == ")" {
                 receiver = self.head_before(self.mate(receiver)?)?;
             }
-            return Some(Binding::MemberOf(receiver));
+            return Some(Binding::MemberOf {
+                receiver,
+                method: prev == "." && self.word(i + 1) == "(",
+            });
         }
         // In Packet { valid: x }, the enclosing brace identifies the type.
         if self.word(i + 1) == ":"
@@ -183,7 +191,10 @@ impl Source {
             && let Some(brace) = token.parent
             && self.word(brace) == "{"
         {
-            return Some(Binding::MemberOf(self.head_before(brace)?));
+            return Some(Binding::MemberOf {
+                receiver: self.head_before(brace)?,
+                method: false,
+            });
         }
         if let Some(locals) = self.locals.get(name)
             && let Some((_, id)) = locals.iter().rev().find(|(scope, _)| scope.contains(&i))
@@ -203,6 +214,9 @@ impl Source {
     /// For example, in `let v = bus::read(p).payload` this is `payload`.
     pub fn type_name(&self, symbol: &Symbol) -> Option<usize> {
         let mut i = symbol.type_start?;
+        if self.word(symbol.extent.start) == "self" {
+            return Some(i);
+        }
         let inferred = symbol.kind == SymbolKind::VARIABLE
             && self.word(i - 1) == "="
             && self.word(symbol.extent.start) != "type";
@@ -225,6 +239,14 @@ impl Source {
             i = next + 1;
         }
         None
+    }
+
+    pub fn method(&self, owner: usize, name: &str) -> Option<usize> {
+        self.methods
+            .get(&owner)?
+            .iter()
+            .copied()
+            .find(|&id| self.word(id) == name)
     }
 
     pub fn member(&self, owner: usize, name: &str) -> Option<usize> {
@@ -346,12 +368,50 @@ impl Source {
         }
     }
 
-    /// Top-level headers are sufficient for signatures and named return types.
+    /// The outline groups methods by impl block. Lookup uses the struct itself.
+    fn implementation(&mut self, start: usize) {
+        let brace = start + 2;
+        let end = self.mate(brace).unwrap_or(self.tokens.len());
+        let owner = self
+            .globals
+            .get(self.word(start + 1))
+            .copied()
+            .filter(|id| self.symbols[id].kind == SymbolKind::STRUCT);
+        if let Some(owner) = owner {
+            self.locals
+                .entry("Self".into())
+                .or_default()
+                .push((brace + 1..end, owner));
+        }
+        self.symbols.insert(
+            start,
+            Symbol {
+                kind: SymbolKind::OBJECT,
+                extent: start..(end + 1).min(self.tokens.len()),
+                signature_end: brace,
+                parent: None,
+                type_start: owner,
+                public: false,
+            },
+        );
+    }
+
+    /// Index declarations even while a method body is incomplete.
     fn declarations(&mut self, index: &EditorIndex) {
         let n = self.tokens.len();
         let mut i = 0;
+        let mut enclosing_impl = None;
         while i + 1 < n {
+            let parent = enclosing_impl
+                .filter(|&start| self.word(i) == "fn" && self.tokens[i].parent == Some(start + 2));
             let kind = match self.word(i) {
+                "impl" if identifier(self.word(i + 1)) && self.word(i + 2) == "{" => {
+                    self.implementation(i);
+                    enclosing_impl = Some(i);
+                    i += 3;
+                    continue;
+                }
+                "fn" if parent.is_some() => SymbolKind::METHOD,
                 "fn" | "block" => SymbolKind::FUNCTION,
                 "struct" => SymbolKind::STRUCT,
                 "enum" => SymbolKind::ENUM,
@@ -394,7 +454,8 @@ impl Source {
                 params.extend(self.entries(cursor + 1, right));
                 cursor = (right + 1).min(n);
             }
-            if kind == SymbolKind::FUNCTION
+            let callable = matches!(kind, SymbolKind::FUNCTION | SymbolKind::METHOD);
+            if callable
                 && self.word(cursor) == "("
                 && let Some(right) = self.mate(cursor)
             {
@@ -420,7 +481,10 @@ impl Source {
             } else {
                 body
             };
-            if !index.tests.contains(&start) {
+            let receiver = parent.and_then(|id| self.symbols[&id].type_start);
+            if let Some(owner) = receiver {
+                self.methods.entry(owner).or_default().push(name);
+            } else if parent.is_none() && !index.tests.contains(&start) {
                 self.globals.insert(self.declaration_name(name), name);
             }
             self.symbols.insert(
@@ -429,14 +493,18 @@ impl Source {
                     kind,
                     extent: start..(end + 1).min(n),
                     signature_end: body,
-                    parent: None,
+                    parent,
                     type_start: ty,
                     public,
                 },
             );
             for param in params {
                 let p = param.start;
-                let ty = (self.word(p + 1) == ":").then_some(p + 2);
+                let ty = if self.word(p) == "self" {
+                    receiver
+                } else {
+                    (self.word(p + 1) == ":").then_some(p + 2)
+                };
                 self.bind(p, param, p..end, ty);
             }
             if braced && matches!(kind, SymbolKind::STRUCT | SymbolKind::ENUM) {
@@ -459,7 +527,7 @@ impl Source {
                         },
                     );
                 }
-            } else if braced && kind == SymbolKind::FUNCTION {
+            } else if braced && callable {
                 self.body(body + 1, end, index);
             }
             i = end + 1;

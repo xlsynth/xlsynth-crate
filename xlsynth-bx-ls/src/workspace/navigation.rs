@@ -202,7 +202,7 @@ impl Lookup<'_> {
                 };
                 Some(Target { file, id })
             }
-            Binding::MemberOf(receiver) => {
+            Binding::MemberOf { receiver, method } => {
                 let name = file.word(i);
                 let owner = self.resolve(file, receiver, depth + 1)?;
                 let (file, id) = if owner.id.is_none() {
@@ -210,7 +210,11 @@ impl Lookup<'_> {
                     (owner.file, id)
                 } else {
                     let ty = self.ty(owner, depth + 1)?;
-                    let id = ty.file.member(ty.id?, name)?;
+                    let id = if method {
+                        ty.file.method(ty.id?, name)?
+                    } else {
+                        ty.file.member(ty.id?, name)?
+                    };
                     (ty.file, id)
                 };
                 Some(Target { file, id: Some(id) })
@@ -233,7 +237,7 @@ impl Lookup<'_> {
         let target_path = editor_file_identity(&target.file.path);
         let mut paths = BTreeMap::from([(target_path.clone(), target.file.path.clone())]);
         let symbol = &target.file.symbols[&id];
-        if symbol.public || symbol.parent.is_some() {
+        if symbol.public || matches!(symbol.kind, SymbolKind::FIELD | SymbolKind::ENUM_MEMBER) {
             for path in self.workspace.texts.keys() {
                 if cancelled() {
                     return Vec::new();
