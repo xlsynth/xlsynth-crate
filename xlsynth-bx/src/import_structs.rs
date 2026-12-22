@@ -156,6 +156,7 @@ pub(crate) struct ImportedStructs {
     bindings: HashMap<dslx::StructDef, StructBinding>,
     declarations: BTreeMap<DeclId, dslx::StructDef>,
     struct_formal_types: BTreeMap<(DeclId, usize), specialization::StructFormalTypes>,
+    data_signature_plans: BTreeMap<(DeclId, usize), Rc<binding_types::DataSignaturePlan>>,
     struct_default_values: BTreeMap<(DeclId, usize), specialization::StructDefaultValues>,
     explicit_types: BTreeMap<String, dslx::Type>,
     /// Concrete non-record exports already resolved in this source snapshot.
@@ -367,6 +368,7 @@ impl ImportedStructs {
             bindings: HashMap::new(),
             declarations: BTreeMap::new(),
             struct_formal_types: BTreeMap::new(),
+            data_signature_plans: BTreeMap::new(),
             struct_default_values: BTreeMap::new(),
             explicit_types: BTreeMap::new(),
             capture: None,

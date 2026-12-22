@@ -505,8 +505,13 @@ fn probe() {{ capture({}) }}"#,
             default,
         )?;
         let (mut registry, mut isolated) = self.annotation_snapshot(&owner.subject, bytes)?;
-        let value =
-            registry.evaluate_constant_call(&inputs.expected_type, &witness, &mut isolated)?;
+        let layout = registry.constant_layout(&inputs.expected_type)?;
+        let value = registry.evaluate_constant_call(
+            &inputs.expected_type,
+            &layout,
+            &witness,
+            &mut isolated,
+        )?;
         let bound = BoundParametricValue {
             ty: inputs.expected_type.clone(),
             value,

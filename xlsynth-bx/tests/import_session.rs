@@ -126,6 +126,90 @@ pub block Pipe_{i}(clk) -> u32 {{
 }
 
 #[test]
+fn bare_struct_inference_defers_only_required_arguments() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("records.x"),
+        r#"pub struct Word<N: u32, M: u32 = {N + u32:1}> { data: uN[M] }
+pub type Byte = Word<7>;
+pub struct Defaulted<N: u32 = {7}, M: u32 = {N + u32:1}> { data: uN[M] }
+pub struct Marker { data: u8 }"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    // The annotation supplies Word's missing N. The other two constructors
+    // must still provide field widths to inference without an annotation.
+    let source = r#"use records;
+fn required(x: u8) -> u8 {
+    let n = 1;
+    let a: records::Byte = records::Word { data: x };
+    let b = records::Marker { data: n };
+    a.data + b.data
+}
+fn defaults() -> u8 { let n = 2; let a = records::Defaulted { data: n }; !a.data }
+fn alias() -> u8 { let n = 3; let a = records::Byte { data: n }; !a.data }
+"#;
+    session.compile(source, empty_package("p"), ResetBehavior::default())?;
+    assert_eq!(
+        session.last_import_stats(),
+        ImportStats {
+            inference_probes: 3,
+            native_contexts: 2,
+            declaration_checks: 2,
+        }
+    );
+
+    // A mandatory annotation still goes through DSLX and reports the missing N.
+    let error = session
+        .check_source("use records; fn bad(x: records::Word) -> u8 { x.data }")
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "fn 'bad': xlsynth error: INVALID_ARGUMENT: TypeInferenceError: 0bx_named_0.x:2:19-2:34 Could not infer parametric(s) for instance of struct Word: N"
+    );
+    Ok(())
+}
+
+#[test]
+fn forwarded_u1_uses_the_imported_bool_formal_during_inference() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    fs::write(
+        dir.path().join("records.x"),
+        r#"pub struct Flag<B: bool> { x: uN[if B { 8 } else { 4 }] }
+pub struct Result { x: u32 }"#,
+    )?;
+    let options = search_paths(&[dir.path()]);
+    let mut session = CompilationSession::new(&options);
+    // Only take's Flag<B> argument fixes the width of n. The earlier
+    // complements must reflect that width, even before checking the call.
+    let source = r#"use records;
+fn take<B: u1>(a: records::Flag<B>) -> records::Result {
+    records::Result { x: a.x as u32 }
+}
+fn wide() -> u32 {
+    let n = 1;
+    const_assert!((!n) as u32 == 254);
+    take<u1:1>(records::Flag { x: n }).x
+}
+fn narrow() -> u32 {
+    let n = 1;
+    const_assert!((!n) as u32 == 14);
+    take<u1:0>(records::Flag { x: n }).x
+}
+"#;
+    session.compile(source, empty_package("p"), ResetBehavior::default())?;
+    assert_eq!(
+        session.last_import_stats(),
+        ImportStats {
+            inference_probes: 2,
+            native_contexts: 2,
+            declaration_checks: 2,
+        }
+    );
+    Ok(())
+}
+
+#[test]
 fn imported_word_matches_a_local_type_across_distinct_blocks() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     fs::write(

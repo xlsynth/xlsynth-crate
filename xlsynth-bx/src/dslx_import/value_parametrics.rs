@@ -411,36 +411,40 @@ impl ImportResolver {
                 if let Some(ty) = cache.results.get(&actuals) {
                     return Ok(Some(NativeParametricFormal::Value(ty.clone())));
                 }
-                (bindings.clone(), actuals)
+                (bindings, actuals)
             }
         };
         let work = actuals.iter().fold(1usize, |sum, (_, arg)| {
             sum.saturating_add(arg.storage_work())
         });
-        self.reserve_explicit_probe(cache.results.len(), &[], work, 1)?;
-        let ty = self.with_imports(|structs, data| {
-            structs.reflect_function_annotation(
-                module,
-                function,
-                position,
-                &bindings,
-                |name, registry| {
-                    let mut imports = ProbeImports::default();
-                    let wrapper = imports.specialized_name(
-                        module,
-                        name,
-                        actuals.iter().map(|(_, arg)| arg.type_and_value()),
-                        registry,
-                    )?;
-                    Ok(TypeWitness {
-                        imports: imports.declarations(),
-                        params: format!("wrapper: {wrapper}"),
-                        expr: "wrapper.value".into(),
-                    })
-                },
-                data,
-            )
-        })?;
+        let total = self.explicit_probe_work(cache.probes, &[], work, 1)?;
+        // Rendering can fail until this probe knows an argument's nominal
+        // spelling. Only rebinding a checked annotation uses shared imports.
+        self.imports.as_ref().map_err(Clone::clone)?;
+        let name = self.structs.binding_witness_name(module)?;
+        let mut imports = ProbeImports::default();
+        let wrapper = imports.specialized_name(
+            module,
+            name,
+            actuals.iter().map(|(_, arg)| arg.type_and_value()),
+            &self.structs,
+        )?;
+        let witness = TypeWitness {
+            imports: imports.declarations(),
+            params: format!("wrapper: {wrapper}"),
+            expr: "wrapper.value".into(),
+        };
+        self.explicit_work = total;
+        let reflected = self
+            .structs
+            .reflect_function_annotation(module, function, position, bindings, name, &witness);
+        self.binding_types
+            .get_mut(&key)
+            .expect("registered native annotation")
+            .probes += 1;
+        let (registry, ty) = reflected?;
+        let ty =
+            self.with_imports(|structs, data| structs.import_binding_type(&registry, ty, data))?;
         self.binding_types
             .get_mut(&key)
             .expect("registered native annotation")
@@ -465,7 +469,7 @@ impl ImportResolver {
             data: data_types,
         };
         if let Some(cached) = self.data_signatures.get(&key) {
-            return cached.clone();
+            return Some(cached.clone());
         }
         let work = key.data.iter().flatten().fold(key.data.len(), |work, ty| {
             work.saturating_add(crate::check::source_type_nodes(ty))
@@ -475,10 +479,10 @@ impl ImportResolver {
             .iter()
             .flatten()
             .fold(work, |work, arg| work.saturating_add(arg.storage_work()));
-        self.reserve_explicit_probe(self.data_signature_probes, &[], work, 1)
+        let mut total = self
+            .explicit_probe_work(self.data_signature_probes, &[], work, 1)
             .ok()?;
         let mut probes = self.data_signature_probes + 1;
-        let mut total = self.explicit_work;
         let resolved = self.with_imports(|structs, data| {
             structs.signature_from_known_data(
                 &key,
@@ -520,11 +524,16 @@ impl ImportResolver {
                 data,
             )
         });
+        // A later lookup can register a nominal spelling for the same inputs.
+        // A miss before rendering a probe consumes neither a slot nor its work.
+        if matches!(resolved, Ok(None)) {
+            return None;
+        }
         self.data_signature_probes = probes;
         self.explicit_work = total;
-        let resolved = resolved.ok()?;
+        let resolved = resolved.ok()??;
         self.data_signatures.insert(key, resolved.clone());
-        resolved
+        Some(resolved)
     }
 
     /// Typecheck synthetic operands under the concrete native call's
@@ -548,7 +557,8 @@ impl ImportResolver {
         let work = args
             .iter()
             .fold(0usize, |sum, arg| sum.saturating_add(arg.storage_work()));
-        self.reserve_explicit_probe(self.context_types.len(), parametrics, work, 1)?;
+        self.explicit_work =
+            self.explicit_probe_work(self.context_types.len(), parametrics, work, 1)?;
         let mut imports = ProbeImports::default();
         let target = imports.specialized_name(
             subject,
@@ -695,6 +705,65 @@ mod tests {
     use crate::{ImportOptions, parse_module};
     use std::{error::Error, fs};
     use tempfile::tempdir;
+
+    #[test]
+    fn explicit_annotation_can_retry_after_registering_an_enum() -> Result<(), Box<dyn Error>> {
+        let dir = tempdir()?;
+        fs::write(
+            dir.path().join("wire.x"),
+            r#"#![feature(generics)]
+pub struct Byte { x: u8 }
+pub enum Mode: u8 { A = 0, B = 1 }
+pub fn first<T: type>(xs: T[1]) -> T { xs[0] }"#,
+        )?;
+        let options = ImportOptions {
+            additional_search_paths: vec![dir.path()],
+            ..Default::default()
+        };
+        let mut live = ImportResolver::new(&parse_module("use wire;")?.uses, &options)?;
+        let mode = live.resolve_named("wire", "Mode")?;
+        let args = [BoundParametricArgument::Type(mode.clone())];
+        let signature = |resolver: &mut ImportResolver| {
+            resolver.explicit_function_signature("wire", "first", args.len(), |i| args.get(i))
+        };
+
+        // The private registry has checked the declarations but cannot spell
+        // the live resolver's enum as a type argument yet.
+        let mut probe = live.for_inference_probe();
+        probe.resolve_named("wire", "Byte")?;
+        assert_eq!(probe.structs.type_witnesses(), 1);
+        let work = probe.explicit_work;
+        for _ in 0..3 {
+            assert_eq!(
+                signature(&mut probe).err().as_deref(),
+                Some("unsupported nominal type 'wire::Mode' in imported function signature")
+            );
+        }
+        assert_eq!(probe.explicit_work, work);
+
+        // A value in place of T renders, but the isolated checker rejects
+        // it. Charge that attempt without discarding the shared context.
+        let wrong = BoundParametricArgument::Value(BoundParametricValue {
+            ty: Type::unsigned(8),
+            value: IrValue::make_ubits(8, 1)?,
+        });
+        assert!(
+            probe
+                .explicit_function_signature("wire", "first", 1, |_| Some(&wrong))
+                .is_err()
+        );
+        assert!(probe.explicit_work > work);
+        assert_eq!(probe.resolve_named("wire", "Mode")?, mode);
+        let resolved = signature(&mut probe)?;
+        assert_eq!(resolved.params, [Some(Type::array(mode.clone(), 1))]);
+        assert_eq!(resolved.result, Some(mode));
+        probe.recycle_inference();
+
+        let mut next = live.for_inference_probe();
+        next.resolve_named("wire", "Byte")?;
+        assert_eq!(next.structs.type_witnesses(), 0);
+        Ok(())
+    }
 
     #[test]
     fn explicit_prefix_resolves_native_formals_and_partial_data_signatures()
